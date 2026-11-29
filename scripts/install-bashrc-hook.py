@@ -6,10 +6,16 @@ import sys
 BEGIN = "# >>> agent-board-boot >>>"
 END = "# <<< agent-board-boot <<<"
 BLOCK = f"""{BEGIN}
-# Idempotent: starts Tailscale and the board if they are not already running.
-if [ -x /workspace/agent-board-ops/start.sh ]; then
-  /workspace/agent-board-ops/start.sh >/dev/null 2>&1 &
-fi
+# Idempotent: restores missing box pieces (GB-66 restore.sh --auto, <2s when all present),
+# then starts Tailscale, the board and its loops if they are not already running.
+(
+  if [ -x /workspace/box-restore/restore.sh ]; then
+    /workspace/box-restore/restore.sh --auto >/dev/null 2>&1
+  fi
+  if [ -x /workspace/agent-board-ops/start.sh ]; then
+    BOX_RESTORE_CHILD=1 /workspace/agent-board-ops/start.sh >/dev/null 2>&1
+  fi
+) &
 {END}
 """
 

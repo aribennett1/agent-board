@@ -3,6 +3,13 @@
 # Safe to run at boot, from a shell hook, or by hand. No notifications.
 set -euo pipefail
 
+# GB-66: self-heal a box after "Update Bot's computer". Quick check (<2s); if anything is
+# missing (packages, docker, Sail stack, tailscale, ...) it starts a full restore in the
+# background, which calls this script again with BOX_RESTORE_CHILD=1.
+if [ -z "${BOX_RESTORE_CHILD:-}" ] && [ -x /workspace/box-restore/restore.sh ]; then
+  /workspace/box-restore/restore.sh --auto 9>&- >/dev/null 2>&1 || true
+fi
+
 OPS_DIR=/workspace/agent-board-ops
 BOARD_DIR=/workspace/agent-board
 DATA_DIR=/workspace/agent-board-data
