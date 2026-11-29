@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { open } from '../src/db.ts';
-import { buildContext, slimPayload, clip } from '../src/context.ts';
+import { buildContext, slimPayload, clip, clipKeepLines } from '../src/context.ts';
 
 const NOW = new Date('2026-11-26T20:00:00.000Z'); // 3:00 PM ET
 const card = (id: string, extra: object = {}) => ({ id, title: `Card ${id}`, context: 'ctx '.repeat(50), question: 'What now?', options: [{ id: 'a', label: 'Yes' }, { id: 'b', label: 'No' }], priority: 'medium', created_at: '2026-11-26T17:00:00.000Z', ...extra });
@@ -107,4 +107,26 @@ test('ab open is one compact line by default and the old pretty view with --full
   const pretty = ab(dbPath, 'open', '--full');
   assert.ok(pretty.split('\n').length > 5);
   assert.ok(pretty.length > compact.length);
+});
+
+test('webhook payloads keep newlines in the words he typed, including answer_label', () => {
+  const words = 'line one\nline two\n\nline four';
+  const s = slimPayload({ event: 'decision.answered', decision_id: 'd1', question: 'Q?', answer: 'custom', answer_label: words, custom_text: words, answered_at: 't', to_bot: 'QA' }, 'QA');
+  assert.equal(s.custom_text, words);
+  assert.equal(s.answer_label, words);
+  const msg = slimPayload({ event: 'item.message', message_id: 'm', item_title: 'T', text: words, sent_at: 't' }, 'Planner');
+  assert.equal(msg.text, words);
+});
+
+test("compact context keeps newlines in Eric's answers and messages, indented", () => {
+  assert.equal(clipKeepLines('  line one \n  line two  ', 100), 'line one\nline two');
+  const b = board() as ReturnType<typeof board> & { decisions: Array<Record<string, unknown>> };
+  b.asks[0].text = 'first line\nsecond line';
+  b.decisions[1] = { ...b.decisions[1], answer: { answer: 'custom', answer_label: 'Yes\nand no', custom_text: 'Yes\nand no', answered_at: '2026-11-26T18:00:00.000Z' } };
+  b.asks[1].text = 'Yes\nand no';
+  const t = buildContext(b, opts).text;
+  assert.match(t, /Eric: first line\n    second line/);
+  assert.match(t, /\[answer\]: Yes\n    and no/);
+  const full = buildContext(b, { ...opts, full: true }).text;
+  assert.match(full, /Answer: Yes\n    and no \(/);
 });

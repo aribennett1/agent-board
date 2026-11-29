@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-// Keyboard sending for the two free-text boxes: the Message your assistant composer (textarea) and a decision card's own-answer
-// field (single-line input). Plain Enter must take the same path as the button: one POST, same payload shape.
+// Keyboard sending for the two free-text boxes: the Message your assistant composer and a decision card's own-answer
+// field. Both are growing textareas. Enter adds a newline. Cmd+Enter or Ctrl+Enter takes the same path as the button:
+// one POST, same payload shape, newlines kept.
 import { act, cleanup, fireEvent, render, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Board } from "../src/data/types";
@@ -87,77 +88,64 @@ describe("Message your assistant composer: keyboard", () => {
     await renderApp();
     const { field } = open("Item A");
     const hint = document.getElementById(field.getAttribute("aria-describedby")!)!;
-    expect(hint.textContent).toBe("Enter to send, Shift+Enter for a new line");
+    expect(hint.textContent).toBe("Enter for a new line, Cmd+Enter or Ctrl+Enter to send");
     expect(hint.className).toBe("hint");
   });
 
-  it("Enter sends once, with the same payload shape as the Send button", async () => {
+  it("the composer is a wrapping growing textarea", async () => {
+    await renderApp();
+    const { field } = open("Item A");
+    expect(field.tagName).toBe("TEXTAREA");
+    expect(field.wrap).not.toBe("off");
+    expect(field.className.split(/\s+/)).toEqual(expect.arrayContaining(["growing-input", "composer-input"]));
+    expect(field.rows).toBe(3);
+  });
+
+  it("Cmd+Enter and Ctrl+Enter send once, with the same payload shape as the Send button, newlines kept", async () => {
     await renderApp();
     const a = open("Item A");
-    fireEvent.change(a.field, { target: { value: "  same note  " } });
+    fireEvent.change(a.field, { target: { value: "  first line\nsecond line  " } });
     await act(async () => fireEvent.click(a.w.getByRole("button", { name: "Send to assistant" })));
     await flush();
     expect(posted).toHaveLength(1);
 
     const b = open("Item B");
-    fireEvent.change(b.field, { target: { value: "  same note  " } });
-    expect(key(b.field)).toBe(false);
-    // A second Enter after the first sends nothing more.
-    key(b.field);
+    fireEvent.change(b.field, { target: { value: "  first line\nsecond line  " } });
+    expect(key(b.field, { metaKey: true })).toBe(false);
+    // A second chord after the first sends nothing more.
+    key(b.field, { ctrlKey: true });
     await flush();
     expect(posted).toHaveLength(2);
 
     const [viaButton, viaEnter] = posted;
     expect(Object.keys(viaEnter)).toEqual(Object.keys(viaButton));
-    expect(viaEnter.text).toBe("same note");
+    expect(viaEnter.text).toBe("first line\nsecond line");
     expect(viaEnter.message_id).not.toBe(viaButton.message_id);
     expect(shape(viaEnter, "message_id", "sent_at", "item_id", "item_title")).toEqual(shape(viaButton, "message_id", "sent_at", "item_id", "item_title"));
     expect(viaEnter.item_title).toBe("Item B");
   });
 
-  it("Enter twice in a row before delivery delivers once (the composer locks on the first)", async () => {
+  it("Cmd+Enter twice in a row before delivery delivers once (the composer locks on the first)", async () => {
     await renderApp();
     const { field } = open("Item A");
     fireEvent.change(field, { target: { value: "once" } });
-    key(field);
+    key(field, { metaKey: true });
     expect(field.readOnly).toBe(true);
-    key(field);
+    key(field, { metaKey: true });
     await flush();
     expect(posted).toHaveLength(1);
   });
 
-  it("Shift+Enter and Alt+Enter leave the newline to the browser and do not send", async () => {
+  it("plain Enter, Shift+Enter and Alt+Enter leave the newline to the browser and do not send", async () => {
     await renderApp();
     const { field } = open("Item A");
     fireEvent.change(field, { target: { value: "line one" } });
+    expect(key(field)).toBe(true);
     expect(key(field, { shiftKey: true })).toBe(true);
     expect(key(field, { altKey: true })).toBe(true);
     await flush();
     expect(posted).toHaveLength(0);
     expect(field.value).toBe("line one");
-  });
-
-  it("Cmd+Enter and Ctrl+Enter insert a newline at the caret and do not send", async () => {
-    await renderApp();
-    const { field } = open("Item A");
-    fireEvent.change(field, { target: { value: "ab" } });
-    field.setSelectionRange(1, 1);
-    expect(key(field, { metaKey: true })).toBe(false);
-    expect(field.value).toBe("a\nb");
-    expect(field.selectionStart).toBe(2);
-    expect(key(field, { ctrlKey: true })).toBe(false);
-    expect(field.value).toBe("a\n\nb");
-    expect(field.selectionStart).toBe(3);
-    // A selection is replaced, like typing.
-    field.setSelectionRange(0, 4);
-    key(field, { metaKey: true });
-    expect(field.value).toBe("\n");
-    await flush();
-    expect(posted).toHaveLength(0);
-    // State stayed in sync: plain Enter then sends the text as shown, which trims to blank, so nothing goes.
-    key(field);
-    await flush();
-    expect(posted).toHaveLength(0);
   });
 
   it("does not send while an IME is composing", async () => {
@@ -166,17 +154,18 @@ describe("Message your assistant composer: keyboard", () => {
     fireEvent.change(field, { target: { value: "にほん" } });
     expect(key(field, { isComposing: true })).toBe(true);
     expect(key(field, { keyCode: 229 })).toBe(true);
+    expect(key(field, { isComposing: true, metaKey: true })).toBe(true);
     await flush();
     expect(posted).toHaveLength(0);
     expect(field.value).toBe("にほん");
   });
 
-  it("Enter on empty or whitespace-only text does nothing, not even a newline", async () => {
+  it("Cmd+Enter on empty or whitespace-only text does nothing", async () => {
     await renderApp();
     const { field } = open("Item A");
-    expect(key(field)).toBe(false);
+    expect(key(field, { metaKey: true })).toBe(false);
     fireEvent.change(field, { target: { value: "  \n\t " } });
-    expect(key(field)).toBe(false);
+    expect(key(field, { ctrlKey: true })).toBe(false);
     await flush();
     expect(posted).toHaveLength(0);
     expect(field.value).toBe("  \n\t ");
@@ -186,47 +175,56 @@ describe("Message your assistant composer: keyboard", () => {
 
 describe("Decision card own answer: keyboard", () => {
   const card = (id: string) => within(document.querySelector<HTMLElement>(`[data-decision-id="${id}"]`)!);
-  const input = (id: string) => card(id).getByRole("textbox", { name: "Your own answer" }) as HTMLInputElement;
+  const input = (id: string) => card(id).getByRole("textbox", { name: "Your own answer" }) as HTMLTextAreaElement;
 
-  it("Enter sends once, with the same payload as Send to assistant", async () => {
+  it("the own-answer field is a wrapping growing textarea", async () => {
     await renderApp();
-    fireEvent.change(input("s1"), { target: { value: "  Ask Sage  " } });
+    const field = input("s1");
+    expect(field.tagName).toBe("TEXTAREA");
+    expect(field.wrap).not.toBe("off");
+    expect(field.className.split(/\s+/)).toEqual(expect.arrayContaining(["growing-input", "custom-input"]));
+  });
+
+  it("Cmd+Enter sends once, with the same payload as Send to assistant, newlines kept", async () => {
+    await renderApp();
+    fireEvent.change(input("s1"), { target: { value: "  Ask Sage\nthen wait  " } });
     await act(async () => fireEvent.click(card("s1").getByRole("button", { name: "Send to assistant" })));
-    fireEvent.change(input("s2"), { target: { value: "  Ask Sage  " } });
+    fireEvent.change(input("s2"), { target: { value: "  Ask Sage\nthen wait  " } });
     const field = input("s2");
-    expect(key(field)).toBe(false);
-    // The card is gone after the first Enter; a repeat on the detached field sends nothing more.
-    key(field);
+    expect(key(field, { metaKey: true })).toBe(false);
+    // The card is gone after the first send; a repeat on the detached field sends nothing more.
+    key(field, { ctrlKey: true });
     await flush();
 
     expect(posted).toHaveLength(2);
     const [viaButton, viaEnter] = posted;
     expect(Object.keys(viaEnter)).toEqual(Object.keys(viaButton));
-    expect(viaEnter).toMatchObject({ decision_id: "s2", answer: "custom", answer_label: "Ask Sage", custom_text: "Ask Sage" });
+    expect(viaEnter).toMatchObject({ decision_id: "s2", answer: "custom", answer_label: "Ask Sage\nthen wait", custom_text: "Ask Sage\nthen wait" });
     expect(shape(viaEnter, "decision_id", "answered_at")).toEqual(shape(viaButton, "decision_id", "answered_at"));
   });
 
-  it("on a multi-select card, Enter sends the custom text exactly as Send to assistant does, ignoring picked options", async () => {
+  it("on a multi-select card, Cmd+Enter sends the custom text exactly as Send to assistant does, ignoring picked options", async () => {
     await renderApp();
     for (const id of ["m1", "m2"]) {
       fireEvent.click(card(id).getByRole("button", { name: "Yes" }));
-      fireEvent.change(input(id), { target: { value: "Both later" } });
+      fireEvent.change(input(id), { target: { value: "Both later\nnot now" } });
     }
     await act(async () => fireEvent.click(within(input("m1").closest("form") as HTMLElement).getByRole("button", { name: "Send to assistant" })));
-    key(input("m2"));
+    key(input("m2"), { ctrlKey: true });
     await flush();
 
     expect(posted).toHaveLength(2);
     const [viaButton, viaEnter] = posted;
-    expect(viaEnter).toMatchObject({ decision_id: "m2", answer: "custom", custom_text: "Both later" });
+    expect(viaEnter).toMatchObject({ decision_id: "m2", answer: "custom", custom_text: "Both later\nnot now" });
     expect(shape(viaEnter, "decision_id", "answered_at")).toEqual(shape(viaButton, "decision_id", "answered_at"));
   });
 
-  it("Enter with Shift, Cmd, Ctrl or Alt does nothing in the single-line field", async () => {
+  it("plain Enter, Shift+Enter or Alt+Enter do not send", async () => {
     await renderApp();
     const field = input("s1");
     fireEvent.change(field, { target: { value: "Ask Sage" } });
-    for (const mod of ["shiftKey", "metaKey", "ctrlKey", "altKey"]) expect(key(field, { [mod]: true })).toBe(false);
+    expect(key(field)).toBe(true);
+    for (const mod of ["shiftKey", "altKey"]) expect(key(field, { [mod]: true })).toBe(true);
     await flush();
     expect(posted).toHaveLength(0);
     expect(field.value).toBe("Ask Sage");
@@ -239,17 +237,18 @@ describe("Decision card own answer: keyboard", () => {
     fireEvent.change(field, { target: { value: "にほん" } });
     key(field, { isComposing: true });
     key(field, { keyCode: 229 });
+    key(field, { isComposing: true, metaKey: true });
     await flush();
     expect(posted).toHaveLength(0);
     expect(document.querySelector('[data-decision-id="s1"]')).not.toBeNull();
   });
 
-  it("Enter on empty or whitespace-only text does nothing", async () => {
+  it("Cmd+Enter on empty or whitespace-only text does nothing", async () => {
     await renderApp();
     const field = input("s1");
-    key(field);
+    key(field, { metaKey: true });
     fireEvent.change(field, { target: { value: "   \t " } });
-    key(field);
+    key(field, { ctrlKey: true });
     await flush();
     expect(posted).toHaveLength(0);
     expect(window.localStorage.getItem(STORAGE_KEY)).toBeNull();

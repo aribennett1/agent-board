@@ -29,6 +29,14 @@ export function clip(text: unknown, max: number): string {
   return s.length <= max ? s : `${s.slice(0, Math.max(1, max - 1)).trimEnd()}…`;
 }
 
+/** Clip length without flattening newlines, for words Eric typed. */
+export function clipKeepLines(text: unknown, max: number): string {
+  const s = String(text ?? '').replace(/\r\n?/g, '\n').replace(/[^\S\n]+/g, ' ').replace(/ *\n */g, '\n').trim();
+  return s.length <= max ? s : `${s.slice(0, Math.max(1, max - 1)).replace(/\s+$/, '')}…`;
+}
+
+const indentLines = (s: string, pad = '    ') => s.replace(/\n/g, `\n${pad}`);
+
 /** "3:02 PM" for today, "Nov 25 3:02 PM" otherwise, in the board's zone. */
 export function stamp(iso: unknown, now: Date, timeZone = 'America/New_York'): string {
   const t = new Date(String(iso ?? ''));
@@ -60,7 +68,7 @@ function threadLines(board: Json, key: string, opts: { clip: number; full: boole
     if (parts.length) lines.push({ at: String(t.at ?? ''), who: 'bot', text: opts.full ? parts.join(' ') : clip(parts.join(' '), opts.clip) });
   }
   for (const a of board.asks ?? []) {
-    if (a.item_key === key) lines.push({ at: String(a.at ?? ''), who: 'Eric', text: opts.full ? String(a.text ?? '') : clip(a.text, opts.clip), fresh: !!opts.isRead && !opts.isRead(a) });
+    if (a.item_key === key) lines.push({ at: String(a.at ?? ''), who: 'Eric', text: opts.full ? String(a.text ?? '') : clipKeepLines(a.text, opts.clip), fresh: !!opts.isRead && !opts.isRead(a) });
   }
   return lines.sort((x, y) => (x.at < y.at ? -1 : x.at > y.at ? 1 : 0));
 }
@@ -68,7 +76,7 @@ function threadLines(board: Json, key: string, opts: { clip: number; full: boole
 function renderThread(lines: Line[], o: ContextOptions, last: number): string[] {
   if (!lines.length) return [];
   const shown = o.full ? lines : lines.slice(-last);
-  const out = shown.map((l) => `    ${stamp(l.at, o.now, o.timeZone)} ${l.fresh ? 'NEW ' : ''}${l.who}: ${l.text}`);
+  const out = shown.map((l) => `    ${stamp(l.at, o.now, o.timeZone)} ${l.fresh ? 'NEW ' : ''}${l.who}: ${indentLines(l.text)}`);
   if (shown.length < lines.length) out.unshift(`    (+${lines.length - shown.length} earlier, see --full)`);
   return out;
 }
@@ -85,6 +93,7 @@ export function buildContext(board: Json, o: ContextOptions): BotContext {
   const open = mine.filter((d) => o.isOpen(d));
   const shown = o.full ? mine : open;
   const text = (s: unknown, n = clipN) => (o.full ? String(s ?? '') : clip(s, n));
+  const words = (s: unknown, n = clipN) => indentLines(o.full ? String(s ?? '') : clipKeepLines(s, n));
   const out: string[] = [`ab context for ${o.bot} (${stamp(o.now.toISOString(), o.now, o.timeZone)} ET${o.full ? ', full' : ''}). This is your only record of conversations with Eric.`];
 
   out.push('', `OPEN CARDS (${open.length})${o.full ? ` + ${mine.length - open.length} closed` : ''}`);
@@ -96,7 +105,7 @@ export function buildContext(board: Json, o: ContextOptions): BotContext {
     if (o.full && d.context) out.push(`    Context: ${d.context}`);
     out.push(`    Q: ${text(d.question)}`);
     if (Array.isArray(d.options) && d.options.length) out.push(`    Options: ${d.options.map((x: Json) => `${x.id}=${x.label}`).join(' | ')}`);
-    if (d.answer) out.push(`    Answer: ${text(d.answer.custom_text ?? (Array.isArray(d.answer.answer_label) ? d.answer.answer_label.join(', ') : d.answer.answer_label))} (${stamp(d.answer.answered_at, o.now, o.timeZone)})`);
+    if (d.answer) out.push(`    Answer: ${words(d.answer.custom_text ?? (Array.isArray(d.answer.answer_label) ? d.answer.answer_label.join(', ') : d.answer.answer_label))} (${stamp(d.answer.answered_at, o.now, o.timeZone)})`);
     out.push(...renderThread(threadLines(board, keyOfCard(d.id), { clip: clipN, full: !!o.full, isRead: o.isRead }), o, last));
   }
 
@@ -112,7 +121,7 @@ export function buildContext(board: Json, o: ContextOptions): BotContext {
   if (!picked.length) out.push('  none');
   for (const a of picked) {
     const isNew = unread.includes(a);
-    out.push(`• ${isNew ? 'NEW ' : ''}${stamp(a.at, o.now, o.timeZone)} on ${a.item_key}${a.label && a.label !== a.item_key ? ` "${clip(a.label, 60)}"` : ''} [${a.kind}]: ${text(a.text, 400)}`);
+    out.push(`• ${isNew ? 'NEW ' : ''}${stamp(a.at, o.now, o.timeZone)} on ${a.item_key}${a.label && a.label !== a.item_key ? ` "${clip(a.label, 60)}"` : ''} [${a.kind}]: ${words(a.text, 400)}`);
     const th = threadLines(board, String(a.item_key), { clip: clipN, full: !!o.full, isRead: o.isRead }).filter((l) => !(l.who === 'Eric' && l.at === a.at));
     if (isNew || o.full) out.push(...renderThread(th, o, 2));
   }
@@ -137,7 +146,7 @@ export function slimPayload(p: Json, bot: BoardBot | null): Json {
   const out: Json = {};
   for (const k of keep) {
     if (p[k] === undefined) continue;
-    out[k] = typeof p[k] === 'string' && k !== 'text' && k !== 'custom_text' && k !== 'body' ? clip(p[k], PAYLOAD_CLIP) : p[k];
+    out[k] = typeof p[k] === 'string' && k !== 'text' && k !== 'custom_text' && k !== 'body' && k !== 'answer_label' ? clip(p[k], PAYLOAD_CLIP) : p[k];
   }
   // The drafted body is all that gets posted: a leading context story for Eric is cut off here too.
   if (p.event === 'review.answer' && typeof out.body === 'string') out.body = quietSwapText(postableBody(out.body));

@@ -1,4 +1,5 @@
 import { useRef, useState, type ReactNode } from "react";
+import { GrowingTextarea } from "./GrowingTextarea";
 import { MicButton } from "./MicButton";
 import type { AlreadyDecided, Decision, DetailSection, Priority } from "./data/types";
 import { AlreadyDecidedBanner, PostApprovalBlock } from "./PostApprovalBlock";
@@ -172,7 +173,7 @@ export function DecisionCard({
 }: Props) {
   const [picked, setPicked] = useState<string[]>([]);
   const [text, setText] = useState("");
-  const customField = useRef<HTMLInputElement>(null);
+  const customField = useRef<HTMLTextAreaElement>(null);
   const multi = Boolean(decision.multiSelect);
   const custom = text.trim();
   const qid = `q-${decision.id}`;
@@ -420,25 +421,12 @@ export function DecisionCard({
           }}
         >
           <span className="mic-wrap inline">
-            <input
+            <GrowingTextarea
               ref={customField}
               className="custom-input"
-              type="text"
               value={text}
-              onChange={(e) => setText(e.target.value)}
-              onKeyDown={(e) => {
-                // Single-line field: only a plain Enter answers, through the form like Send to assistant. Enter with a
-                // modifier does nothing (browsers would otherwise submit on Shift/Ctrl+Enter), nor does IME Enter.
-                if (
-                  e.key !== "Enter" ||
-                  e.nativeEvent.isComposing ||
-                  e.keyCode === 229
-                )
-                  return;
-                e.preventDefault();
-                if (!(e.shiftKey || e.metaKey || e.ctrlKey || e.altKey))
-                  e.currentTarget.form?.requestSubmit();
-              }}
+              onChange={setText}
+              onSubmit={() => customField.current?.form?.requestSubmit()}
               aria-label="Your own answer"
               placeholder="None of these? Write your own answer"
             />

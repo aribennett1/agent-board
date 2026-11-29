@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { GrowingTextarea } from "./GrowingTextarea";
 import { MicButton } from "./MicButton";
 import { rememberMyNote, Thread } from "./Thread";
 import type { Ask, ItemDetail, PlanQuestion } from "./data/types";
@@ -32,7 +33,7 @@ function saveNoteDraft(key: string | undefined, value: string) {
   }
 }
 
-// A free-text box that sends its text, keeps typed text on failure, and retries cleanly. Cmd/Ctrl+Enter sends.
+// A free-text box that sends its text, keeps typed text on failure, and retries cleanly. Enter adds a new line; Cmd/Ctrl+Enter sends.
 export function NoteBox({
   label,
   button = "Send to assistant",
@@ -113,25 +114,19 @@ export function NoteBox({
   return (
     <div className="note-box">
       <div className="mic-wrap">
-        <textarea
+        <GrowingTextarea
           ref={field}
           className="composer-input note-input"
           aria-label={label}
           placeholder={label}
           value={text}
           rows={2}
-          onChange={(e) => {
-            const v = e.target.value;
+          onChange={(v) => {
             setText(v);
             saveNoteDraft(draftKey, v);
             if (state !== "sending") setState("idle");
           }}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-              e.preventDefault();
-              void send();
-            }
-          }}
+          onSubmit={() => void send()}
         />
         <MicButton
           field={field}

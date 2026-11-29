@@ -115,7 +115,7 @@ describe("Message your assistant", () => {
     await renderApp();
     const waiting = root(PR, "waiting");
     fireEvent.click(within(waiting).getByRole("button", { name: /^Message your assistant/ }));
-    expect(document.querySelectorAll("textarea")).toHaveLength(1);
+    expect(within(waiting).getAllByRole("textbox")).toHaveLength(1);
     // Same item_id in Open tickets, but its composer stays closed.
     expect(within(root(PR, "tickets")).queryByRole("textbox")).toBeNull();
 
@@ -130,7 +130,7 @@ describe("Message your assistant", () => {
     expect(posted).toHaveLength(0);
 
     fireEvent.click(within(waiting).getByRole("button", { name: "Cancel" }));
-    expect(document.querySelectorAll("textarea")).toHaveLength(0);
+    expect(within(waiting).queryByRole("textbox")).toBeNull();
   });
 
   it("sends the exact payload, closes on 200, shows Sent to your assistant, leaves the item as it was, and keeps it across a reload", async () => {

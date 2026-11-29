@@ -138,3 +138,11 @@ test('heal-answers closes cards that have his answer ask but no stored answer, f
   assert.equal(by['planner-later'], undefined);
   assert.deepEqual(ab(db, 'heal-answers').out.healed, []);
 });
+
+test('a custom answer keeps internal newlines and only trims the ends', () => {
+  const at = '2026-11-26T10:00:00.000Z';
+  const words = 'line one\nline two';
+  assert.deepEqual(answerOfPayload({ answer: 'custom', answer_label: words, custom_text: ' ' + words + ' ', answered_at: at }), {
+    answer: 'custom', answer_label: words, answered_by: 'app', answered_at: at, custom_text: words,
+  });
+});

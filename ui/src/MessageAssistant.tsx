@@ -1,4 +1,5 @@
-import { useId, useLayoutEffect, useRef } from "react";
+import { useId, useRef } from "react";
+import { GrowingTextarea } from "./GrowingTextarea";
 import { MicButton } from "./MicButton";
 import { ASSISTANT_NAME } from "./config";
 import type { MessageRecord } from "./delivery";
@@ -58,15 +59,7 @@ export function MessageAssistant({
   const send = () => {
     if (canSend) onSend(item, text);
   };
-  // Caret to restore after a Cmd/Ctrl+Enter newline, once the new text has rendered.
-  const caret = useRef<number | null>(null);
   const field = useRef<HTMLTextAreaElement>(null);
-  useLayoutEffect(() => {
-    const el = document.getElementById(fieldId) as HTMLTextAreaElement | null;
-    if (el && caret.current !== null)
-      el.setSelectionRange(caret.current, caret.current);
-    caret.current = null;
-  }, [text, fieldId]);
 
   return (
     <>
@@ -96,7 +89,7 @@ export function MessageAssistant({
           }}
         >
           <div className="mic-wrap">
-            <textarea
+            <GrowingTextarea
               ref={field}
               id={fieldId}
               className="composer-input"
@@ -107,34 +100,8 @@ export function MessageAssistant({
               aria-label={`Message to ${ASSISTANT_NAME} about ${item.item_title}`}
               aria-describedby={`${fieldId}-hint`}
               placeholder={`What should ${ASSISTANT_NAME} know or do about this?`}
-              onChange={(e) => onText(item, e.target.value)}
-              onKeyDown={(e) => {
-                // Enter sends through the form, like Send to assistant. Shift+Enter, Cmd+Enter and Ctrl+Enter add a new line;
-                // Alt+Enter and Enter while an IME is composing never send.
-                if (
-                  e.key !== "Enter" ||
-                  e.nativeEvent.isComposing ||
-                  e.keyCode === 229
-                )
-                  return;
-                if (e.metaKey || e.ctrlKey) {
-                  // Browsers do not insert a newline for Cmd/Ctrl+Enter, so insert it at the caret.
-                  e.preventDefault();
-                  if (locked) return;
-                  const el = e.currentTarget;
-                  caret.current = el.selectionStart + 1;
-                  onText(
-                    item,
-                    text.slice(0, el.selectionStart) +
-                      "\n" +
-                      text.slice(el.selectionEnd),
-                  );
-                  return;
-                }
-                if (e.shiftKey || e.altKey) return;
-                e.preventDefault();
-                e.currentTarget.form?.requestSubmit();
-              }}
+              onChange={(v) => onText(item, v)}
+              onSubmit={() => field.current?.form?.requestSubmit()}
             />
             <MicButton
               field={field}
@@ -155,7 +122,7 @@ export function MessageAssistant({
               {locked ? "Close" : "Cancel"}
             </button>
             <span className="hint" id={`${fieldId}-hint`}>
-              Enter to send, Shift+Enter for a new line
+              Enter for a new line, Cmd+Enter or Ctrl+Enter to send
             </span>
           </div>
         </form>

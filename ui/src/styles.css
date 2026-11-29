@@ -618,6 +618,11 @@
   margin: 0 0 16px 44px;
 }
 
+/* The send button and bot picker sit at the bottom as the answer box grows. */
+.custom {
+  align-items: flex-end;
+}
+
 .btn {
   appearance: none;
   font-family: inherit;
@@ -772,6 +777,7 @@
   min-height: 44px;
   font-family: inherit;
   font-size: 15px;
+  line-height: 1.5;
   color: var(--text);
   background: var(--surface-2);
   border: 1px solid var(--border);
@@ -1105,7 +1111,7 @@ a.item:hover {
 .composer-input {
   width: 100%;
   min-height: 76px;
-  resize: vertical;
+  resize: none;
   font-family: inherit;
   font-size: 15px;
   line-height: 1.5;
@@ -1114,6 +1120,15 @@ a.item:hover {
   border: 1px solid var(--border);
   border-radius: 10px;
   padding: 10px 14px;
+}
+
+/* Wraps and grows with the text up to 12 lines, then scrolls. */
+.growing-input {
+  resize: none;
+  overflow-x: hidden;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
 }
 
 .composer-input::placeholder {
@@ -2515,11 +2530,6 @@ a.item:hover {
   background: transparent;
   color: var(--quiet);
   cursor: pointer;
-}
-.mic-wrap.inline .mic-btn {
-  top: 50%;
-  bottom: auto;
-  transform: translateY(-50%);
 }
 .mic-btn:hover:not(:disabled) {
   background: var(--accent-soft);

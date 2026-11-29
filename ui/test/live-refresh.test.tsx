@@ -97,6 +97,14 @@ describe("live refresh", () => {
     expect(userBusy()).toBe(true);
     ta.value = "";
     expect(userBusy()).toBe(false);
+    ta.className = "custom-input";
+    ta.value = "card draft";
+    expect(userBusy()).toBe(false);
+    ta.focus();
+    expect(userBusy()).toBe(true);
+    ta.blur();
+    ta.value = "";
+    ta.className = "";
     const mic = document.createElement("button");
     mic.className = "mic-btn listening";
     document.body.append(mic);

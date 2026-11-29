@@ -18,11 +18,12 @@ export async function versionInfo(fetchImpl: typeof fetch = fetch, path = VERSIO
   return info;
 }
 
-/** A person is busy: a text field is focused or holds a draft, or the mic is recording. */
+/** A person is busy: a text field is focused, a message or note composer holds a draft, or the mic is recording.
+ *  A card's own-answer box (.custom-input) keeps its text across a board swap, so it only holds the refresh while focused. */
 export function userBusy(doc: Document = document): boolean {
   const el = doc.activeElement as HTMLElement | null;
   if (el && (el.tagName === "TEXTAREA" || (el.tagName === "INPUT" && (el as HTMLInputElement).type === "text"))) return true;
-  if ([...doc.querySelectorAll("textarea")].some((t) => t.value.trim())) return true;
+  if ([...doc.querySelectorAll<HTMLTextAreaElement>("textarea:not(.custom-input)")].some((t) => t.value.trim())) return true;
   return !!doc.querySelector(".mic-btn.listening");
 }
 
