@@ -8,3 +8,7 @@ node_modules/
 replies/
 ui/dist/
 ui/node_modules
+
+# Box restore state (never commit)
+box-restore/
+tailscale-state/

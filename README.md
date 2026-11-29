@@ -160,6 +160,8 @@ npm start                # node --env-file-if-exists=.env src/server.ts  —  lo
 
 On the box, `/workspace/agent-board-ops/start.sh` (the live copy of `ops/start.sh` in the private `aribennett1/eric-skills` repo) starts Tailscale if needed, serves port 8787 on the tailnet, and runs the board under `supervise-board.sh` in tmux session `agent-board`. This repo keeps versioned copies in `scripts/`. The supervisor restarts `npm start` if the process exits. Stop the board with `tmux kill-session -t agent-board`.
 
+After a box reset, `scripts/restore-box.sh` reinstalls Tailscale, Docker and node deps, restores the Tailscale login from a backup kept outside the repo, and brings the board back. It runs on its own from the start hooks. See [scripts/README.md](scripts/README.md#restoring-the-box).
+
 ```sh
 npm test                 # server and CLI, node:test
 npm test --prefix ui     # UI, vitest

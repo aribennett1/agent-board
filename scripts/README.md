@@ -14,16 +14,18 @@ See `/workspace/agent-board-ops/README.md` for paths and box-replacement notes.
 `tailscale serve --bg 8787` (never funnel), and runs the board in tmux session
 `agent-board` under a crash-restart loop. It is idempotent.
 
-## Box restore (GB-66)
+## Restoring the box
 
-"Update Bot's computer" keeps `/workspace` and `/home/box` but removes installed packages, `/usr/local`, and most of `/etc` and `/var`.
-`/workspace/box-restore/restore.sh` puts back everything the board and the bots need: Docker (docker-ce from Docker's repo, data-root
-`/workspace/docker-data`), the shared Sail stack (`/workspace/sail-shared`), tailscale (state backup, userspace tailscaled, serve 443 -> 8787,
-never funnel), node, gh, ffmpeg/git/jq/curl/tmux, and Claude Code if missing. Then it runs `start.sh` and checks that the board returns 200.
+"Update Bot's computer" can remove installed packages and most of `/etc` and `/var`, and `/workspace` may come back from an older snapshot.
+`restore-box.sh` puts back what the board needs, each step idempotent:
 
-- **Auto-run:** `start.sh` / `start-box.sh` (from the xfce4-panel boot hook) and the `~/.bashrc` block both run `restore.sh --auto` first. That is a
-  read-only check (<2s). If anything is missing, it starts a full restore in the background (flock, 10 min backoff).
-- **Hourly:** `backup-board-loop.sh` runs `restore.sh --backup`: package lists and versions, the Tailscale state backup (only when it changed),
-  and daily Sail Postgres dumps in `/workspace/box-restore/pgdump/` (dir 700, files 600).
-- **By hand:** `restore.sh --check` (lists present/missing, changes nothing), `restore.sh` (restore), `restore.sh --backup [--force-pg]`.
-- **Log:** `/workspace/box-restore/restore.log`.
+1. Tailscale from its official apt repo, and Docker (`docker.io`, compose, buildx) with data-root `/workspace/docker-data`; dockerd is started by hand (no systemd).
+2. Tailscale state: copied back from `/workspace/box-restore/tailscale-state` (root, 700, outside the repo, never committed), then userspace `tailscaled`,
+   `tailscale up` without `--reset`, and `tailscale serve --bg --https=443 http://127.0.0.1:8787` (tailnet only, never funnel). If a sign-in is needed, the login URL goes to the log.
+3. `npm ci` (root and `ui/`) when deps are missing or stale, and `npm run build` when `ui/dist` is missing or older than `ui/src`.
+4. Private extras: every executable `*.sh` in `/workspace/agent-board-ops/restore.d/` (for example a Sail stack for another project).
+5. The board under its tmux supervisor, then a health check that `/__ab/board` returns 200.
+
+- **Auto-run:** `start-box.sh` and the `~/.bashrc` block run `restore-box.sh --auto` first: a local check (<2s, no network) that starts the full restore in the background only when something is missing.
+- **By hand:** `scripts/restore-box.sh`.
+- **Log:** `/workspace/agent-board-data/restore.log` (ends with `restore: OK` or `restore: FAILED steps=...`).
