@@ -407,14 +407,17 @@ function TopicCard({ t, a, onOpen, sent, sentTo, markSent, brief, detail, chrome
       data-topic={t.key}
       headerClassName="topic-head"
       label={t.label}
+      title={
+        <div className="topic-head-left">
+          {t.raisedBy && <span className={botPillClass(t.raisedBy)}>{t.raisedBy}</span>}
+          <button type="button" className="topic-title" onClick={() => onOpen(t.keys.find((k) => k === t.key) ?? t.keys[0])} title="Open this item">
+            {t.label}
+          </button>
+        </div>
+      }
+      titleText={t.label}
       header={
         <>
-          <div className="topic-head-left">
-            {t.raisedBy && <span className={botPillClass(t.raisedBy)}>{t.raisedBy}</span>}
-            <button type="button" className="topic-title" onClick={() => onOpen(t.keys.find((k) => k === t.key) ?? t.keys[0])} title="Open this item">
-              {t.label}
-            </button>
-          </div>
           {tabOf(t.key)[0] !== "home" && (
             <a className="topic-tab-link" href={`#${tabOf(t.key)[0]}`}>
               {tabOf(t.key)[1]}

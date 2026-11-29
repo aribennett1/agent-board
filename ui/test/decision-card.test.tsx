@@ -192,7 +192,7 @@ describe("DecisionCard: context", () => {
     expect(el.textContent).toBe(context);
     expect(container.querySelector(".card > .card-shell-head")!.nextElementSibling).toBe(el);
     expect(el.nextElementSibling?.className).toBe("card-top");
-    expect(el.compareDocumentPosition(document.getElementById("q-merge-42")!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(el.compareDocumentPosition(screen.getByText(base.question)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it("renders no context element when context is absent or blank", () => {

@@ -3235,6 +3235,8 @@ a.live-title:hover { text-decoration: underline; }
 .card-head-question { font-weight: 650; color: var(--muted); overflow-wrap: anywhere; }
 .card-shell.is-collapsed { padding-top: 8px; padding-bottom: 8px; }
 .card-shell.is-collapsed > .card-shell-head { margin-bottom: 0; }
+/* The banner under the header row stays when collapsed; a little air between the two then. */
+.card-shell.is-collapsed > .card-shell-head + .superseded-banner { margin: 6px 0 0; }
 .card.is-collapsed .card-title { font-size: 15px; }
 .finding-collapsed-where { font-size: 0.92rem; }
 .post-comment-draft.is-collapsed .post-approval-head { margin-bottom: 0; }

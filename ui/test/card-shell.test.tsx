@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CardShell } from "../src/CardShell";
 import { COLLAPSE_STORAGE_KEY } from "../src/collapse";
@@ -79,6 +80,71 @@ describe("CardShell", () => {
   });
 });
 
+describe("nested CardShell", () => {
+  const nestedShell = (innerTitle: string, extra?: ReactNode) =>
+    render(
+      <CardShell id="outer" data-topic="t1" label="Ship it" title={<span className="t">Ship it</span>} titleText="Ship it">
+        <CardShell
+          id="inner"
+          data-decision-id="inner"
+          label={`card ${innerTitle}`}
+          title={<h3 className="card-title" id="t-inner"><span className="bot-pill">QA</span> {innerTitle}</h3>}
+          titleText={innerTitle}
+          header={extra}
+          articleProps={({ titleShown }) => ({ "aria-labelledby": titleShown ? "t-inner q-inner" : "q-inner" })}
+        >
+          <p id="q-inner">INNER-BODY</p>
+        </CardShell>
+      </CardShell>,
+    );
+
+  it("has one chevron in total and shows the title once; the outer chevron folds the whole thing", () => {
+    nestedShell(" ship  IT! ", <span className="chip">CHIP</span>);
+    expect(document.querySelectorAll(".collapse-chevron")).toHaveLength(1);
+    expect(screen.getAllByText(/ship\s+it/i)).toHaveLength(1);
+    expect(document.querySelector(".bot-pill")).toBeNull();
+    const inner = document.querySelector<HTMLElement>('[data-decision-id="inner"]')!;
+    expect(inner.tagName).toBe("ARTICLE");
+    expect(inner.classList.contains("is-nested")).toBe(true);
+    // Other header extras stay; aria-labelledby points only at what is on the page.
+    expect(inner.querySelector(".card-shell-head")!.textContent).toBe("CHIP");
+    expect(inner.getAttribute("aria-labelledby")).toBe("q-inner");
+    expect(document.getElementById("q-inner")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Collapse Ship it" }));
+    expect(screen.queryByText("INNER-BODY")).toBeNull();
+  });
+
+  it("ignores a stored collapsed state and keeps a title that differs from the outer one", () => {
+    window.localStorage.setItem(COLLAPSE_STORAGE_KEY, JSON.stringify({ "card:inner": true }));
+    nestedShell("Rerun CI");
+    expect(screen.getByText("INNER-BODY")).toBeTruthy();
+    expect(document.querySelectorAll(".collapse-chevron")).toHaveLength(1);
+    expect(screen.getByRole("heading", { name: "QA Rerun CI" })).toBeTruthy();
+    expect(document.querySelector('[data-decision-id="inner"]')!.getAttribute("aria-labelledby")).toBe("t-inner q-inner");
+  });
+
+  it("Home: a topic card around its DecisionCard shows one chevron and the title once", () => {
+    const board = {
+      decisions: [{ ...decision, id: "qa-7", title: "CI rerun", question: "Rerun CI?" }],
+    } as unknown as Pick<Board, "decisions" | "details" | "asks" | "ticket_summaries">;
+    const topics = buildTopics(board, { "decision:qa-7": { label: "CI rerun" } }, () => true);
+    expect(topics[0].label).toBe("CI rerun");
+    const noop = async () => true;
+    render(<Conversation topics={topics} onOpen={() => {}} onAnswerThread={noop} onAnswerPlan={noop} onAnswerDecision={() => {}} chrome={{}} />);
+    const topic = document.querySelector<HTMLElement>('[data-topic="decision:qa-7"]')!;
+    const card = topic.querySelector<HTMLElement>('[data-decision-id="qa-7"]')!;
+    expect(card).toBeTruthy();
+    expect(topic.querySelectorAll(".collapse-chevron")).toHaveLength(1);
+    // The title is in the topic header only, not again in the decision card inside it.
+    expect(topic.querySelector(":scope > .card-shell-head")!.textContent).toContain("CI rerun");
+    expect(card.textContent).not.toContain("CI rerun");
+    expect(card.querySelector(".bot-pill")).toBeNull();
+    expect(card.querySelector(".card-title")).toBeNull();
+    expect(card.getAttribute("aria-labelledby")).toBe("q-qa-7");
+    expect(document.getElementById("q-qa-7")?.textContent).toBe("Rerun CI?");
+  });
+});
+
 describe("every card kind renders its chevron through CardShell", () => {
   it("DecisionCard: header is bot pill + title; collapsed hides the body and stays labelled", () => {
     render(<DecisionCard decision={decision} index={1} onAnswer={vi.fn()} />);
@@ -96,13 +162,32 @@ describe("every card kind renders its chevron through CardShell", () => {
     expect(screen.queryByRole("button", { name: "Merge now" })).toBeNull();
   });
 
-  it("DecisionCard with no title uses the question, cut short, as the header title", () => {
+  it("DecisionCard with no title shows the question cut short only while collapsed, and the question once expanded", () => {
     const question = `Should we ${"really ".repeat(30)}merge?`;
     render(<DecisionCard decision={{ ...decision, title: undefined, question }} index={1} onAnswer={vi.fn()} />);
-    const head = document.querySelector('[data-decision-id="merge-42"] .card-shell-head .card-head-question')!;
+    const card = document.querySelector<HTMLElement>('[data-decision-id="merge-42"]')!;
+    // Expanded: the header keeps the bot pill, the question is on the card exactly once (the body's full question).
+    expect(card.querySelector(".card-shell-head")!.textContent).toBe("QA");
+    expect(screen.getAllByText(question)).toHaveLength(1);
+    expect(card.textContent!.split("Should we").length - 1).toBe(1);
+    expect(card.getAttribute("aria-labelledby")).toBe("q-merge-42");
+    fireEvent.click(screen.getByRole("button", { name: /^Collapse card Should we really/ }));
+    const head = card.querySelector(".card-shell-head .card-head-question")!;
     expect(head.textContent).toMatch(/^QA Should we really/);
     expect(head.textContent).toMatch(/…$/);
     expect(head.textContent!.length).toBeLessThan(question.length);
+    expect(screen.queryByText(question)).toBeNull();
+    expect(document.getElementById(card.getAttribute("aria-labelledby")!)).toBe(head);
+  });
+
+  it("the Superseded banner sits under the header row and stays visible when collapsed", () => {
+    render(<DecisionCard decision={{ ...decision, superseded_by: "merge-43" }} index={1} onAnswer={vi.fn()} />);
+    const card = document.querySelector<HTMLElement>('[data-decision-id="merge-42"]')!;
+    const banner = () => card.querySelector(":scope > .card-shell-head + .superseded-banner[role=status]");
+    expect(banner()).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Collapse card Merge PR 42" }));
+    expect(screen.queryByRole("button", { name: "Merge now" })).toBeNull();
+    expect(banner()?.textContent).toMatch(/^Superseded/);
   });
 
   it("the Slack draft card collapses through the same shell", () => {

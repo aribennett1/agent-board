@@ -202,7 +202,19 @@ export function DecisionCard({
   // The header line always has a title: the card's own, or its question cut short.
   const headTitle = title ?? truncate(decision.question, HEAD_TITLE_MAX);
   // Only a real title is a heading; the question stand-in is a plain line (the question itself follows when expanded).
-  const HeadTitle = title ? "h3" : "span";
+  const headLine = (Tag: "h3" | "span", className: string, text?: string) => (
+    <Tag className={className} id={tid}>
+      {author && <span className={botPillClass(author)}>{author}</span>}
+      {author && text ? " " : ""}
+      {text && onFocus ? (
+        <button type="button" className="title-link" onClick={onFocus}>
+          {text}
+        </button>
+      ) : (
+        text
+      )}
+    </Tag>
+  );
   const blocks = detailBlocks(decision.details);
   // "Today" follows the shared clock, so a stamp gains its date after midnight Eastern with no new board data.
   const stamp = stampOf(decision, now ?? new Date());
@@ -229,28 +241,24 @@ export function DecisionCard({
       data-tier={tier}
       data-section={decision.section ?? "home"}
       data-stale={stale.stale ? "true" : undefined}
-      // Collapsed, only the header title is on the page, so the card is named by it alone.
-      articleProps={(collapsed) => ({ "aria-labelledby": collapsed ? tid : title ? `${tid} ${qid}` : qid })}
+      // Name the card by what is on the page: the header title when shown, then the question while expanded.
+      articleProps={({ collapsed, titleShown }) => ({
+        "aria-labelledby": collapsed ? tid : titleShown && title ? `${tid} ${qid}` : qid,
+      })}
       label={`card ${headTitle}`}
-      header={
-        <HeadTitle className={title ? "card-title" : "card-head-question"} id={tid}>
-          {author && <span className={botPillClass(author)}>{author}</span>}
-          {author ? " " : ""}
-          {onFocus ? (
-            <button type="button" className="title-link" onClick={onFocus}>
-              {headTitle}
-            </button>
-          ) : (
-            headTitle
-          )}
-        </HeadTitle>
+      // Untitled and expanded, the header keeps only the bot pill.
+      title={title ? headLine("h3", "card-title", title) : author ? headLine("span", "card-head-question") : undefined}
+      titleText={title ?? undefined}
+      // Untitled: the question cut short stands in for a title only while collapsed; expanded, the body has the question.
+      collapsedTitle={title ? undefined : headLine("span", "card-head-question", headTitle)}
+      banner={
+        stale.stale && (
+          <p className="superseded-banner" role="status">
+            Superseded{stale.reason ? `: ${stale.reason}` : "."} This is not an open ask.
+          </p>
+        )
       }
     >
-      {stale.stale && (
-        <p className="superseded-banner" role="status">
-          Superseded{stale.reason ? `: ${stale.reason}` : "."} This is not an open ask.
-        </p>
-      )}
       {(decision.tier || decision.estimate || decision.sha) && (
         <div className="card-chips">
           {(decision.tier || decision.estimate) && (
