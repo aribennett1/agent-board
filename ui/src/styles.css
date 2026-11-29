@@ -1126,7 +1126,7 @@ a.item:hover {
 .growing-input {
   resize: none;
   overflow-x: hidden;
-  overflow-y: auto;
+  overflow-y: hidden;
   white-space: pre-wrap;
   overflow-wrap: break-word;
 }

@@ -42,8 +42,12 @@ export function fitTextareaHeight(
 ) {
   const max = textareaMaxHeight(metrics ?? metricsOf(el), maxLines);
   el.style.maxHeight = `${max}px`;
+  // Hide the scrollbar while measuring so it doesn't steal a few pixels and then stick around.
+  el.style.overflowY = "hidden";
   el.style.height = "auto";
-  el.style.height = `${Math.min(el.scrollHeight, max)}px`;
+  const next = Math.min(el.scrollHeight, max);
+  el.style.height = `${next}px`;
+  el.style.overflowY = next >= max - 0.5 ? "auto" : "hidden";
 }
 
 export function isComposerSendKey(e: KeyboardEvent<HTMLTextAreaElement>): boolean {
@@ -68,7 +72,18 @@ export const GrowingTextarea = forwardRef<HTMLTextAreaElement, Props>(function G
     else if (ref) ref.current = el;
   };
   useLayoutEffect(() => {
-    if (inner.current) fitTextareaHeight(inner.current);
+    const el = inner.current;
+    if (!el) return;
+    fitTextareaHeight(el);
+    const fonts = document.fonts;
+    if (!fonts?.ready) return;
+    let gone = false;
+    void fonts.ready.then(() => {
+      if (!gone && inner.current) fitTextareaHeight(inner.current);
+    });
+    return () => {
+      gone = true;
+    };
   }, [value]);
 
   return (

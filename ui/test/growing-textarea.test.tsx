@@ -24,10 +24,12 @@ describe("fitTextareaHeight", () => {
     fitTextareaHeight(el, 12, metrics);
     expect(el.style.height).toBe("80px");
     expect(el.style.maxHeight).toBe("262px");
+    expect(el.style.overflowY).toBe("hidden");
 
     Object.defineProperty(el, "scrollHeight", { configurable: true, get: () => 800 });
     fitTextareaHeight(el, 12, metrics);
     expect(el.style.height).toBe("262px");
+    expect(el.style.overflowY).toBe("auto");
     el.remove();
   });
 });
