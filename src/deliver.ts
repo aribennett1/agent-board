@@ -25,6 +25,7 @@ export function deliveryLogEntry(body: unknown): Json | null {
     if (!isId(b.item_key)) return null;
     return { event: 'ask.rewake', item_key: b.item_key, http, via, attempt, status, at };
   }
+  if (b.event === 'pr.watch') return { event: 'pr.watch', http, via, attempt, status, at };
   if (b.event === 'item.message') {
     if (!isId(b.message_id) || !isId(b.item_id) || !isId(b.item_section)) return null;
     return { event: 'item.message', message_id: b.message_id, item_id: b.item_id, item_section: b.item_section, http, via, attempt, status, at };

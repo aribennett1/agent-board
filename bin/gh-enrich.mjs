@@ -6,7 +6,7 @@
 //  - approval: for a teammate PR, "approved", or "ready" when every check on the latest commit passed and there are
 //    no unresolved review threads and no standing change requests. "ready" is a fact; itemStatus decides whether
 //    that means Needs you (a review request still waiting on a draft is parked as Review running).
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 
 const OWNER = process.env.AB_GH_OWNER || "example-org";
 const GH = process.env.AB_GH || "gh";
@@ -24,9 +24,20 @@ reviewThreads(first:100){nodes{isResolved isOutdated path line originalLine comm
 commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){nodes{__typename ... on CheckRun{name conclusion status detailsUrl} ... on StatusContext{context state targetUrl}}}}}}}
 }}}`;
 
-export function prData(repo, number) {
-  const out = gh(["api", "graphql", "-f", `query=${PR_QUERY}`, "-F", `o=${OWNER}`, "-F", `r=${repo}`, "-F", `n=${number}`]);
+export function prData(repo, number, owner = OWNER) {
+  const out = gh(["api", "graphql", "-f", `query=${PR_QUERY}`, "-F", `o=${owner}`, "-F", `r=${repo}`, "-F", `n=${number}`]);
   return JSON.parse(out).data.repository.pullRequest;
+}
+
+// Same read as prData without blocking the caller: the board server uses this one (src/pr-watch.ts).
+export function prDataAsync(repo, number, owner = OWNER) {
+  const args = ["api", "graphql", "-f", `query=${PR_QUERY}`, "-F", `o=${owner}`, "-F", `r=${repo}`, "-F", `n=${number}`];
+  return new Promise((resolve, reject) => {
+    execFile(GH, args, { encoding: "utf8", env: ENV, maxBuffer: 64 * 1024 * 1024, timeout: 120000 }, (err, stdout, stderr) => {
+      if (err) return reject(new Error(String(stderr || err.message).split("\n")[0].slice(0, 200)));
+      try { resolve(JSON.parse(stdout).data.repository.pullRequest); } catch { reject(new Error("gh returned unreadable output")); }
+    });
+  });
 }
 
 // ---------- pure helpers (tested) ----------

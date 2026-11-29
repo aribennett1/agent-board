@@ -75,6 +75,10 @@ Node 22.18+, Hono, `node:sqlite`, React and Vite.
 
 The SQLite file is `AGENT_BOARD_DB` (default `./agent-board.db`). On the box it is `/workspace/agent-board-data/board.db`. The server serves the built UI from `ui/dist` on `localhost:8787`.
 
+## PR watch
+
+`src/pr-watch.ts` wakes Engineer when something new lands on one of the dev's open PRs. Every five minutes it lists the open PRs (`gh search prs`, read only), reads each with `prData` from `bin/gh-enrich.mjs`, and stores every review comment, review and failed check once in `pr_watch_seen`. The first pass marks what is already there as sent, so the backlog stays quiet. New events go to Engineer's own webhook in one wake, grouped per PR. A wake sent in the last 15 minutes absorbs newer events, which ride in the next wake. Nothing runs from Friday 1 PM to Saturday 9 PM ET. The dev's own account is ignored; `AB_PRWATCH_IGNORE` (comma list of logins) adds more. It never writes to GitHub.
+
 ## Feed
 
 `src/feed.ts` fills the My PRs and Others' PRs tabs itself. Every two minutes it runs a read-only `gh` GraphQL search, `org:ROWSHR` only, and stores the result in the `ui_feed` table. The UI reads it from `GET /__ab/board`. `POST /__ab/feed/refresh` runs a fetch now (rate-limited to once per 15 seconds). Linear is off (`LINEAR_FEED_ENABLED` in `src/feed.ts`); the My tickets tab is hidden.

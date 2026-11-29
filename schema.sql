@@ -238,3 +238,27 @@ CREATE TABLE IF NOT EXISTS ask_rewake_meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+-- What the PR watcher (src/pr-watch.ts) has seen on Eric's open PRs: one row per review comment, review or failed check.
+-- sent_at is NULL while the event waits for the next Engineer wake; the first run stamps the backlog as already sent.
+CREATE TABLE IF NOT EXISTS pr_watch_seen (
+  pr TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('review_comment','review','failed_check')),
+  ext_id TEXT NOT NULL,
+  author TEXT NOT NULL,
+  url TEXT,
+  snippet TEXT NOT NULL DEFAULT '',
+  first_seen TEXT NOT NULL,
+  sent_at TEXT,
+  PRIMARY KEY (pr, kind, ext_id)
+);
+CREATE INDEX IF NOT EXISTS pr_watch_pending ON pr_watch_seen(pr) WHERE sent_at IS NULL;
+-- PRs the watcher has read once (their backlog is seeded), and seeded: set once every PR of the first pass was read.
+CREATE TABLE IF NOT EXISTS pr_watch_prs (
+  pr TEXT PRIMARY KEY,
+  seeded_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pr_watch_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);

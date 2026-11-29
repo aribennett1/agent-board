@@ -12,6 +12,7 @@ import { boardVersion } from './version.ts';
 import { startFeedTimer } from './feed.ts';
 import { makeEngineerAttentionWake } from './attention.ts';
 import { makeRewakeSend, startRewakeTimer } from './rewake.ts';
+import { makePrWatchSend, startPrWatchTimer } from './pr-watch.ts';
 import { mountUi, uiBuild, type UiOptions } from './ui-routes.ts';
 
 // shortcut: no auth here; run the board behind an auth proxy (e.g. Cloudflare Access) and never expose it directly. Linear signatures are not verified yet; add before exposing.
@@ -172,6 +173,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   startFeedTimer(db, feed);
   // Answers with no bot reply after 30 minutes: one re-wake of that bot, and a notification for Eric (src/rewake.ts).
   startRewakeTimer(db, makeRewakeSend(db, { envFile }));
+  // New comments, reviews and failed checks on Eric's open PRs: one batched Engineer wake every 5 minutes (src/pr-watch.ts). Reads GitHub only.
+  startPrWatchTimer(db, makePrWatchSend(db, { envFile }));
   // the save script: settle batches every 10s (shadow mode sender: logs only)
   setInterval(() => runWake(db, { ...clock, send: printSender }), 10_000);
 }
