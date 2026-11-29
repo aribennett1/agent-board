@@ -175,4 +175,20 @@ describe("Slack draft card: tell the bot what to change", () => {
     expect(t2.group).toBe("you");
     expect(t2.open).toHaveLength(1);
   });
+
+  it("the Slack message and the revise note are the shared growing field with a mic", () => {
+    const w = window as unknown as { webkitSpeechRecognition?: unknown };
+    w.webkitSpeechRecognition = class {};
+    try {
+      render(<DecisionCard decision={decision} index={1} onAnswer={vi.fn()} />);
+      for (const name of ["Slack message", "Tell QA what to change"]) {
+        const box = screen.getByRole("textbox", { name }) as HTMLTextAreaElement;
+        expect(box.className.split(/\s+/)).toContain("growing-input");
+        const wrap = box.closest(".mic-wrap") as HTMLElement;
+        expect(wrap?.querySelector("button.mic-btn")).toBeTruthy();
+      }
+    } finally {
+      delete w.webkitSpeechRecognition;
+    }
+  });
 });

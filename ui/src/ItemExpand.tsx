@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { GrowingTextarea } from "./GrowingTextarea";
-import { MicButton } from "./MicButton";
 import { rememberMyNote, Thread } from "./Thread";
 import type { Ask, ItemDetail, PlanQuestion } from "./data/types";
 import { Markdown } from "./markdown";
@@ -113,31 +112,20 @@ export function NoteBox({
   });
   return (
     <div className="note-box">
-      <div className="mic-wrap">
-        <GrowingTextarea
-          ref={field}
-          className="composer-input note-input"
-          aria-label={label}
-          placeholder={label}
-          value={text}
-          rows={2}
-          onChange={(v) => {
-            setText(v);
-            saveNoteDraft(draftKey, v);
-            if (state !== "sending") setState("idle");
-          }}
-          onSubmit={() => void send()}
-        />
-        <MicButton
-          field={field}
-          value={text}
-          onChange={(v) => {
-            setText(v);
-            saveNoteDraft(draftKey, v);
-            if (state !== "sending") setState("idle");
-          }}
-        />
-      </div>
+      <GrowingTextarea
+        ref={field}
+        className="composer-input note-input"
+        aria-label={label}
+        placeholder={label}
+        value={text}
+        rows={2}
+        onChange={(v) => {
+          setText(v);
+          saveNoteDraft(draftKey, v);
+          if (state !== "sending") setState("idle");
+        }}
+        onSubmit={() => void send()}
+      />
       <div className="note-actions">
         <button
           type="button"

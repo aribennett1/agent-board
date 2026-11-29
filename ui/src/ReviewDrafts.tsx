@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { MicButton } from "./MicButton";
+import { GrowingTextarea } from "./GrowingTextarea";
 import { decodeEntities, postText } from "./entities";
 import type { ReviewComment, ReviewDraft } from "./data/types";
 import type { ReviewAction } from "./delivery";
@@ -147,17 +147,14 @@ function CommentCard({
         <h4 className="review-comment-title">{decodeEntities(comment.title)}</h4>
       )}
       {editing ? (
-        <div className="mic-wrap">
-          <textarea
-            ref={editField}
-            className="composer-input edit-input"
-            aria-label="Edit comment"
-            value={text}
-            rows={10}
-            onChange={(e) => setText(e.target.value)}
-          />
-          <MicButton field={editField} value={text} onChange={setText} />
-        </div>
+        <GrowingTextarea
+          ref={editField}
+          className="composer-input edit-input"
+          aria-label="Edit comment"
+          value={text}
+          rows={10}
+          onChange={setText}
+        />
       ) : (
         <>
           {comment.context?.trim() ? (

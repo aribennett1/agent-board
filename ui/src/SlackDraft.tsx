@@ -40,7 +40,6 @@ export function SlackDraftBlock({
   }
   if (!slack) return null;
   const channel = slack.channel;
-  const rows = Math.min(16, Math.max(6, text.split("\n").length + 1));
   const waiting = isRevisePending(decision) || sentFor === draft;
   const sendNote = () => {
     if (!note.trim()) return;
@@ -63,12 +62,12 @@ export function SlackDraftBlock({
         <label className="slack-text-label" htmlFor={`slack-text-${decision.id}`}>
           Message
         </label>
-        <textarea
+        <GrowingTextarea
           id={`slack-text-${decision.id}`}
           className="slack-text"
           value={text}
-          rows={rows}
-          onChange={(e) => setText(e.target.value)}
+          rows={6}
+          onChange={setText}
           aria-label="Slack message"
         />
       </div>
@@ -95,6 +94,7 @@ export function SlackDraftBlock({
       >
         <GrowingTextarea
           ref={noteField}
+          wrapClassName="inline"
           className="custom-input"
           value={note}
           onChange={setNote}

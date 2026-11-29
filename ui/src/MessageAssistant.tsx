@@ -1,6 +1,5 @@
 import { useId, useRef } from "react";
 import { GrowingTextarea } from "./GrowingTextarea";
-import { MicButton } from "./MicButton";
 import { ASSISTANT_NAME } from "./config";
 import type { MessageRecord } from "./delivery";
 import type { BoardItem } from "./messages";
@@ -88,28 +87,21 @@ export function MessageAssistant({
             send();
           }}
         >
-          <div className="mic-wrap">
-            <GrowingTextarea
-              ref={field}
-              id={fieldId}
-              className="composer-input"
-              value={text}
-              readOnly={locked}
-              autoFocus
-              rows={3}
-              aria-label={`Message to ${ASSISTANT_NAME} about ${item.item_title}`}
-              aria-describedby={`${fieldId}-hint`}
-              placeholder={`What should ${ASSISTANT_NAME} know or do about this?`}
-              onChange={(v) => onText(item, v)}
-              onSubmit={() => field.current?.form?.requestSubmit()}
-            />
-            <MicButton
-              field={field}
-              value={text}
-              onChange={(v) => onText(item, v)}
-              disabled={locked}
-            />
-          </div>
+          <GrowingTextarea
+            ref={field}
+            id={fieldId}
+            className="composer-input"
+            value={text}
+            readOnly={locked}
+            autoFocus
+            rows={3}
+            aria-label={`Message to ${ASSISTANT_NAME} about ${item.item_title}`}
+            aria-describedby={`${fieldId}-hint`}
+            placeholder={`What should ${ASSISTANT_NAME} know or do about this?`}
+            onChange={(v) => onText(item, v)}
+            onSubmit={() => field.current?.form?.requestSubmit()}
+            micDisabled={locked}
+          />
           <div className="composer-actions">
             <button type="submit" className="btn" disabled={!canSend}>
               Send to assistant

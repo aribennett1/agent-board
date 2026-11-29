@@ -1,6 +1,5 @@
 import { useRef, useState, type ReactNode } from "react";
 import { GrowingTextarea } from "./GrowingTextarea";
-import { MicButton } from "./MicButton";
 import type { AlreadyDecided, Decision, DetailSection, Priority } from "./data/types";
 import { AlreadyDecidedBanner, PostApprovalBlock } from "./PostApprovalBlock";
 import { isCommentEdit } from "./commentDiff";
@@ -435,18 +434,16 @@ export function DecisionCard({
             if (custom) callAnswer({ custom });
           }}
         >
-          <span className="mic-wrap inline">
-            <GrowingTextarea
-              ref={customField}
-              className="custom-input"
-              value={text}
-              onChange={setText}
-              onSubmit={() => customField.current?.form?.requestSubmit()}
-              aria-label="Your own answer"
-              placeholder="None of these? Write your own answer"
-            />
-            <MicButton field={customField} value={text} onChange={setText} />
-          </span>
+          <GrowingTextarea
+            ref={customField}
+            wrapClassName="inline"
+            className="custom-input"
+            value={text}
+            onChange={setText}
+            onSubmit={() => customField.current?.form?.requestSubmit()}
+            aria-label="Your own answer"
+            placeholder="None of these? Write your own answer"
+          />
           <button type="submit" className="btn" disabled={!custom}>
             {sendLabel}
           </button>

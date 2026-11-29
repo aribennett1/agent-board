@@ -5,9 +5,13 @@ import {
   type KeyboardEvent,
   type TextareaHTMLAttributes,
 } from "react";
+import { MicButton } from "./MicButton";
 
-// A wrapping textarea that grows with its text up to 12 lines, then scrolls.
-// Enter inserts a newline. Cmd+Enter or Ctrl+Enter calls onSubmit (IME composing never submits).
+// The board's one text field: every text box on the board renders through this (ui/test/one-text-field.test.ts fails on
+// a raw <textarea> or text <input> anywhere else). A wrapping textarea that grows with its text up to 12 lines, then
+// scrolls, with the voice-typing mic in its corner (MicButton; no button when the browser has no speech recognition).
+// Enter inserts a newline. Cmd+Enter or Ctrl+Enter calls onSubmit when given (IME composing never submits). Dictated
+// text lands in the box and is never sent.
 
 export const COMPOSER_MAX_LINES = 12;
 
@@ -59,10 +63,15 @@ type Props = Omit<TextareaHTMLAttributes<HTMLTextAreaElement>, "onChange" | "val
   value: string;
   onChange: (value: string) => void;
   onSubmit?: () => void;
+  // Voice typing button in the field's corner (default on); micDisabled greys it out, e.g. while the field is locked.
+  mic?: boolean;
+  micDisabled?: boolean;
+  // Extra classes for the wrapper around the field and its mic (e.g. "inline" in a row of buttons).
+  wrapClassName?: string;
 };
 
 export const GrowingTextarea = forwardRef<HTMLTextAreaElement, Props>(function GrowingTextarea(
-  { value, onChange, onSubmit, className, onKeyDown, rows = 1, ...rest },
+  { value, onChange, onSubmit, className, onKeyDown, rows = 1, mic = true, micDisabled, wrapClassName, ...rest },
   ref,
 ) {
   const inner = useRef<HTMLTextAreaElement | null>(null);
@@ -86,7 +95,7 @@ export const GrowingTextarea = forwardRef<HTMLTextAreaElement, Props>(function G
     };
   }, [value]);
 
-  return (
+  const field = (
     <textarea
       {...rest}
       ref={setRef}
@@ -96,11 +105,18 @@ export const GrowingTextarea = forwardRef<HTMLTextAreaElement, Props>(function G
       onChange={(e) => onChange(e.target.value)}
       onKeyDown={(e) => {
         onKeyDown?.(e);
-        if (e.defaultPrevented) return;
+        if (e.defaultPrevented || !onSubmit) return;
         if (!isComposerSendKey(e)) return;
         e.preventDefault();
-        onSubmit?.();
+        onSubmit();
       }}
     />
+  );
+  if (!mic) return field;
+  return (
+    <span className={["mic-wrap", wrapClassName].filter(Boolean).join(" ")}>
+      {field}
+      <MicButton field={inner} value={value} onChange={onChange} disabled={micDisabled} />
+    </span>
   );
 });
