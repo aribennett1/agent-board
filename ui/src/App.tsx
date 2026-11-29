@@ -460,7 +460,6 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
       .filter((d) => !isPerFindingReview(d) || !allFindingsAnswered(d, board.asks, answersForCard(d.id, findingLocals))),
   );
   const queue = openDecisions.filter((d) => d.section !== "assistant");
-  const assistantQueue = openDecisions.filter((d) => d.section === "assistant");
   // Without a webhook, pending messages also explain the "not set up" marker.
   const marker = deliveryMarker(webhookConfigured ? answers : { ...answers, ...messages }, webhookConfigured);
 
@@ -967,13 +966,12 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
     addPr(d.glance?.pr?.link);
     if (d.glance?.pr?.number) addPr(`${d.glance.pr.repo ?? ""}#${d.glance.pr.number}`);
   }
-  const needsHuman = openQs > 0 || queue.length > 0 || assistantQueue.length > 0;
-  useNeedsYouBadge(needsHuman);
   // Eric's turn items: every open question on a topic plus every open card. A new one plays its bot's sound.
   const turnItems = [
     ...topics.flatMap((t) => t.open.map((q) => ({ key: q.uid, bot: q.raisedBy ?? t.raisedBy }))),
     ...openDecisions.map((d) => ({ key: `decision:${d.id}`, bot: raisedByOf(d, details) })),
   ];
+  useNeedsYouBadge(turnItems.map((t) => t.bot));
   useTurnSounds(turnItems, useLiveReady());
   const openItem = (key: string) => {
     const i = key.indexOf(":");

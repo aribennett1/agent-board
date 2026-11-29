@@ -53,7 +53,7 @@ The screenshots below use example data, not live work.
 - The send button reads "Send to <bot>" for the bot that raised the card, with a picker beside it to send to a different bot.
 - After the dev sends an answer, the board scrolls back to the top.
 - Home groups cards into collapsible sections, one per raising bot.
-- A red dot on the favicon and tab title appears when something needs the dev's attention.
+- A pie on the favicon, one slice per bot that needs the dev, and a dot in the tab title, appears when something needs their attention.
 - Priority is High, Medium, or Low; tapping another level changes it on the card.
 - Every card has Explain this better, which asks the bot to reword it without answering, and Not relevant anymore, which clears the card.
 - The latest bot note on a topic shows as a callout; the rest of the back-and-forth is under Show the thread.

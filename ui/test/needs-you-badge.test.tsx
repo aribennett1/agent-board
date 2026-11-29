@@ -1,14 +1,25 @@
 // @vitest-environment jsdom
 import { cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { useNeedsYouBadge, badgeTitle } from "../src/needsYouBadge";
+import {
+  BOT_DOT_COLORS,
+  BOT_DOT_ORDER,
+  badgeTitle,
+  faviconSvg,
+  useNeedsYouBadge,
+  waitingFaviconBots,
+} from "../src/needsYouBadge";
 import { isClarifying } from "../src/topics";
 
 afterEach(() => cleanup());
 
-function Badge({ needsYou }: { needsYou: boolean }) {
-  useNeedsYouBadge(needsYou);
+function Badge({ bots }: { bots: Array<string | undefined> }) {
+  useNeedsYouBadge(bots);
   return <span>ok</span>;
+}
+
+function fills(svg: string): string[] {
+  return [...svg.matchAll(/<(?:path|circle)[^>]*fill="(#[0-9A-Fa-f]+)"/g)].map((m) => m[1]);
 }
 
 describe("isClarifying", () => {
@@ -19,14 +30,54 @@ describe("isClarifying", () => {
   });
 });
 
+describe("waiting favicon bots", () => {
+  it("keeps the fixed order, drops bots with nothing waiting, and treats an unknown author as Grok Bot", () => {
+    expect(BOT_DOT_ORDER).toEqual(["Grok Bot", "Engineer", "Planner", "QA", "dr eggbot"]);
+    expect(BOT_DOT_COLORS).toEqual({
+      "Grok Bot": "#FFFFFF",
+      Engineer: "#3B82F6",
+      Planner: "#4DB6A0",
+      QA: "#F0A040",
+      "dr eggbot": "#E8484A",
+    });
+    expect(waitingFaviconBots([])).toEqual([]);
+    expect(waitingFaviconBots(["QA", "Grok Bot", "QA", "Engineer"])).toEqual(["Grok Bot", "Engineer", "QA"]);
+    expect(waitingFaviconBots(["dr eggbot", "Planner"])).toEqual(["Planner", "dr eggbot"]);
+    expect(waitingFaviconBots([undefined, "mystery"])).toEqual(["Grok Bot"]);
+  });
+});
+
+describe("favicon pie", () => {
+  it("draws a solid black-bordered dot for one bot and equal clockwise slices from the top for several", () => {
+    const one = faviconSvg(["QA"]);
+    expect(fills(one)).toEqual(["#F0A040"]);
+    expect(one).toContain('<circle cx="25" cy="7" r="5.2" fill="#F0A040" stroke="#000"');
+    expect(one).not.toContain("A5.2");
+
+    const two = faviconSvg(["Engineer", "Grok Bot"]);
+    expect(fills(two)).toEqual(["#FFFFFF", "#3B82F6"]);
+    // First slice starts at 12 o'clock (25, 1.8) and sweeps through the right half to (25, 12.2).
+    expect(two).toContain(`M25 7L25 1.8A5.2 5.2 0 0 1 25 12.2Z" fill="#FFFFFF"`);
+    expect(two).toContain(`M25 7L25 12.2A5.2 5.2 0 0 1 25 1.8Z" fill="#3B82F6"`);
+    expect(two).toContain('stroke="#000"');
+
+    const five = faviconSvg(["dr eggbot", "QA", "Planner", "Engineer", "Grok Bot"]);
+    expect(fills(five)).toEqual(["#FFFFFF", "#3B82F6", "#4DB6A0", "#F0A040", "#E8484A"]);
+    expect(five).toContain('stroke="#000"');
+  });
+});
+
 describe("needs-you tab badge", () => {
-  it("puts a red-dot favicon and a dot in the title when something needs the owner, and restores them when nothing does", () => {
+  it("puts a pie favicon and a dot in the title when something needs the owner, and restores them when nothing does", () => {
     document.head.innerHTML = '<link rel="icon" href="/favicon.svg">';
     document.title = "Action Board";
-    const { rerender } = render(<Badge needsYou={true} />);
+    const { rerender } = render(<Badge bots={["Engineer", "Grok Bot"]} />);
     expect(document.title).toBe(badgeTitle.needs);
-    expect((document.querySelector("link[rel='icon']") as HTMLLinkElement).getAttribute("href")).toBe(badgeTitle.needsIcon);
-    rerender(<Badge needsYou={false} />);
+    const href = (document.querySelector("link[rel='icon']") as HTMLLinkElement).getAttribute("href") ?? "";
+    expect(href.startsWith("data:image/svg+xml")).toBe(true);
+    const svg = decodeURIComponent(href.replace(/^data:image\/svg\+xml,/, ""));
+    expect(fills(svg)).toEqual(["#FFFFFF", "#3B82F6"]);
+    rerender(<Badge bots={[]} />);
     expect(document.title).toBe(badgeTitle.base);
     expect((document.querySelector("link[rel='icon']") as HTMLLinkElement).getAttribute("href")).toBe(badgeTitle.baseIcon);
   });
