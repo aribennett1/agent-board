@@ -202,12 +202,22 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
 
   // The live board: only what Eric sees without opening Show done (src/board-view.ts), and with ?since=<rev> only what
   // changed since that one. ?view=all is the whole board, unchanged, for bin/ab.mjs and anything else that reads it.
+  // Server-Timing says how long the feed, the slim view and the delta took, so a slow request is visible in DevTools.
   const deltas = boardDeltas();
   const fullFeed = () => ({ ...boardFeed(db), webhook_configured: Boolean(o.webhook) });
+  const boardHeaders = (parts: string[]) => ({
+    'Cache-Control': 'no-store',
+    'Server-Timing': parts.join(', '),
+  });
   app.get('/__ab/board', (c) => {
+    const t0 = performance.now();
     const full = fullFeed();
-    if (c.req.query('view') === 'all') return c.json(full, 200, { 'Cache-Control': 'no-store' });
-    return c.json(deltas(liveView(full), c.req.query('since') ?? null), 200, { 'Cache-Control': 'no-store' });
+    const t1 = performance.now();
+    const feed = `feed;dur=${(t1 - t0).toFixed(1)}`;
+    if (c.req.query('view') === 'all') return c.json(full, 200, boardHeaders([feed, `total;dur=${(t1 - t0).toFixed(1)}`]));
+    const body = deltas(liveView(full), c.req.query('since') ?? null);
+    const t2 = performance.now();
+    return c.json(body, 200, boardHeaders([feed, `slim;dur=${(t2 - t1).toFixed(1)}`, `total;dur=${(t2 - t0).toFixed(1)}`]));
   });
   // Done topics the live board leaves out, a page at a time, for one bot section's Show done.
   app.get('/__ab/board/done', (c) => {

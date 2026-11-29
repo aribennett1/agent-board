@@ -2,9 +2,12 @@ import { createHash } from 'node:crypto';
 import { buildTopics, choiceText, diffBoard, fingerprint, flattenBoard, needsYou, prPath, sameSha, slug, staleContext } from './ui-modules.ts';
 
 // What GET /__ab/board sends by default: only what Eric can see without opening "Show done". Done topics (the same
-// test the Home tab uses, by running its own topics.ts), cards that no topic shows, details nothing points at and
-// drafted reviews for PRs that left the PR tabs stay in the database. GET /__ab/board/done pages through the done
-// topics when he opens "Show done". ?view=all is the whole board, unchanged (bin/ab.mjs reads that one).
+// test the Home tab uses, by running its own topics.ts), cards that no topic shows, details nothing points at,
+// asks for done or already-gone cards, and drafted reviews for PRs that left the PR tabs stay in the database. The
+// live list of asks is only the ones on your-turn and in-progress cards (and a still-open PR thread). GET
+// /__ab/board/done pages through the done topics when he opens "Show done". A PR row's description, comments, asks
+// and thread come from /__ab/pr-detail when the row opens. ?view=all is the whole board, unchanged (bin/ab.mjs reads
+// that one).
 
 type Json = Record<string, any>;
 type Topic = { key: string; keys: string[]; group: 'you' | 'progress' | 'done'; at: string; startedAt: string; raisedBy?: string };
@@ -30,16 +33,23 @@ function labelsOf(b: Json, glance: Set<string>): Record<string, { label: string 
   return out;
 }
 
-type Split = { topics: Topic[]; hidden: Topic[]; hiddenKeys: Set<string>; openIds: Set<string> };
+type Split = { topics: Topic[]; hidden: Topic[]; hiddenKeys: Set<string>; onScreenKeys: Set<string>; openIds: Set<string> };
 
-/** Which topics are done and safe to leave out: not on a PR or ticket row, no open card, no live card grouped under them. */
+/** A topic still has a card or a PR/ticket item; leftover asks for a card that left the board do not count. */
+function topicHasItem(t: Topic, knownIds: Set<string>): boolean {
+  return t.keys.some((k) => (k.startsWith('decision:') ? knownIds.has(k.slice('decision:'.length)) : true));
+}
+
+/** Which topics are done and safe to leave out: no open card, no live card grouped under them. A PR or ticket row on
+ * the tabs stays in glance; its done conversation is paged from /__ab/board/done (and /__ab/pr-detail when the row opens). */
 export function splitBoard(b: Json): Split {
   const decisions = arr(b.decisions);
+  const knownIds = new Set(decisions.map((d) => String(d.id)));
   const openIds = new Set((needsYou(decisions, {}, staleContext(b)) as Json[]).map((d) => String(d.id)));
   const glance = glanceKeys(b);
   const topics = buildTopics({ ...b, decisions, asks: arr(b.asks), details: b.details ?? {} }, labelsOf(b, glance), (d: Json) => openIds.has(String(d.id))) as Topic[];
   const isOpenKey = (k: string) => k.startsWith('decision:') && openIds.has(k.slice('decision:'.length));
-  let hidden = topics.filter((t) => t.group === 'done' && !t.keys.some((k) => glance.has(k) || isOpenKey(k)));
+  let hidden = topics.filter((t) => t.group === 'done' && !t.keys.some((k) => isOpenKey(k)));
   // A card that stays can name a hidden item as its group (raisedBy reads that item's details): keep that topic too.
   for (;;) {
     const keys = new Set(hidden.flatMap((t) => t.keys));
@@ -48,7 +58,10 @@ export function splitBoard(b: Json): Split {
     if (next.length === hidden.length) break;
     hidden = next;
   }
-  return { topics, hidden, hiddenKeys: new Set(hidden.flatMap((t) => [t.key, ...t.keys])), openIds };
+  const hiddenKeys = new Set(hidden.flatMap((t) => [t.key, ...t.keys]));
+  // Your-turn and in-progress topics that still have a card or a PR/ticket item: these are what Home shows without Show done.
+  const onScreenKeys = new Set(topics.filter((t) => t.group !== 'done' && topicHasItem(t, knownIds)).flatMap((t) => [t.key, ...t.keys]));
+  return { topics, hidden, hiddenKeys, onScreenKeys, openIds };
 }
 
 const norm = (s: unknown) => String(s ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
@@ -66,8 +79,7 @@ function withAlreadyDecided(d: Json, all: Json[], kept: Set<string>): Json {
 
 /** The default board: open and in-progress topics, PR and ticket rows, uncleared notifications. */
 export function liveView(b: Json): Json {
-  const { topics, hidden, hiddenKeys, openIds } = splitBoard(b);
-  const glance = glanceKeys(b);
+  const { topics, hidden, hiddenKeys, onScreenKeys, openIds } = splitBoard(b);
   // A topic's own key can be an item it merged into (ticket:PROJ-n); the card shows that item's details.
   const shown = new Set(topics.flatMap((t) => [t.key, ...t.keys]).filter((k) => !hiddenKeys.has(k)));
   const all = arr(b.decisions);
@@ -77,8 +89,7 @@ export function liveView(b: Json): Json {
   const groups = new Set(decisions.flatMap((d) => [d.group, d.card_ref].filter(Boolean).map(String)));
   const details: Json = {};
   for (const [k, v] of Object.entries((b.details ?? {}) as Json)) {
-    if (hiddenKeys.has(k)) continue;
-    if (shown.has(k) || glance.has(k) || groups.has(k) || (k.startsWith('decision:') && kept.has(k.slice('decision:'.length)))) details[k] = v;
+    if (onScreenKeys.has(k) || groups.has(k) || (k.startsWith('decision:') && kept.has(k.slice('decision:'.length)))) details[k] = v;
   }
   const g = b.glance ?? {};
   const prs = new Set([...arr(g.others).map((o) => prPath(o.link)), ...arr(g.mine).map((m) => `${m.repo}/${m.number}`)].filter(Boolean));
@@ -87,11 +98,14 @@ export function liveView(b: Json): Json {
   for (const t of hidden) byBot[t.raisedBy ?? UNKNOWN_BOT] = (byBot[t.raisedBy ?? UNKNOWN_BOT] ?? 0) + 1;
   // A PR row's description and open review comments show only when the row is opened: /__ab/pr-detail sends them then.
   const slim = (rows: unknown) => (Array.isArray(rows) ? rows.map(({ body, unresolved, ...row }: Json) => (body || (Array.isArray(unresolved) && unresolved.length) ? { ...row, detail_deferred: true } : row)) : rows);
+  // Asks for on-screen cards (your-turn, in-progress, or any card the live board still shows) stay; done, gone, and
+  // finished PR threads wait for Show done or /__ab/pr-detail.
+  const askKeys = new Set([...onScreenKeys, ...[...kept].map((id) => `decision:${id}`)]);
   return {
     ...b,
     glance: { ...g, ...(Array.isArray(g.others) ? { others: slim(g.others) } : {}), ...(Array.isArray(g.mine) ? { mine: slim(g.mine) } : {}) },
     decisions: decisions.map((d) => (openIds.has(String(d.id)) ? withAlreadyDecided(d, all, kept) : d)),
-    ...(Array.isArray(b.asks) ? { asks: b.asks.filter((a: Json) => !hiddenKeys.has(String(a.item_key))) } : {}),
+    ...(Array.isArray(b.asks) ? { asks: b.asks.filter((a: Json) => askKeys.has(String(a.item_key))) } : {}),
     ...(b.details ? { details } : {}),
     ...(Array.isArray(b.reviews) ? { reviews: feedKnown ? b.reviews.filter((r: Json) => prs.has(`${r.repo}/${r.pr}`)) : b.reviews } : {}),
     done_summary: { total: hidden.length, by_bot: byBot },
@@ -135,9 +149,19 @@ export function boardDeltas(keep = 32) {
   };
 }
 
-/** The description and open review comments of one PR row, by its link. */
+/** The description, open review comments, asks and thread of one PR row, by its link. */
 export function prDetail(b: Json, link: string): Json | null {
   const g = b.glance ?? {};
   const row = [...arr(g.others), ...arr(g.mine)].find((p) => p.link === link);
-  return row ? { link, body: row.body ?? '', unresolved: Array.isArray(row.unresolved) ? row.unresolved : [] } : null;
+  if (!row) return null;
+  const path = prPath(row.link) ?? (row.repo && row.number ? `${row.repo}/${row.number}` : '');
+  const keys = path ? [`pr:${path}`, `mypr:${path}`] : [];
+  const details = Object.fromEntries(keys.flatMap((k) => (b.details?.[k] ? [[k, b.details[k]]] : [])));
+  return {
+    link,
+    body: row.body ?? '',
+    unresolved: Array.isArray(row.unresolved) ? row.unresolved : [],
+    asks: arr(b.asks).filter((a) => keys.includes(String(a.item_key))),
+    details,
+  };
 }

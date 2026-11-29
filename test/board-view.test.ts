@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createApp } from '../src/server.ts';
-import { liveView, doneView } from '../src/board-view.ts';
+import { liveView, doneView, prDetail } from '../src/board-view.ts';
 import { env } from './helpers.ts';
 
 // The live board sends only what Eric can see without opening Show done; done topics, PR descriptions and old
@@ -57,11 +57,59 @@ test('an answered card still being handled stays on the live board (In progress)
   assert.equal(v.asks.length, 1);
 });
 
-test('a PR row on the tabs is never hidden, even when its topic is done', () => {
+test('a PR row on the tabs stays; its done conversation leaves the live board and comes back from pr-detail and Show done', () => {
   const b = { ...BOARD, asks: [{ id: 'n1', at: '2026-11-26T09:00:00Z', item_key: 'pr:rows-backend/7', label: 'PR 7', kind: 'note', text: 'ok' }], details: { 'pr:rows-backend/7': { thread: [{ at: '2026-11-26T09:01:00Z', text: 'Noted.' }] } } };
   const v = liveView(b);
-  assert.equal(v.asks.length, 1);
-  assert.ok(v.details['pr:rows-backend/7']);
+  assert.equal(v.asks.length, 0);
+  assert.equal(v.details['pr:rows-backend/7'], undefined);
+  assert.equal(v.glance.others[0].link, 'https://github.com/ROWSHR/rows-backend/pull/7');
+  assert.ok(v.done_summary.total >= 3);
+  const done = doneView(b);
+  assert.ok(done.asks.some((a: any) => a.id === 'n1'));
+  assert.ok(done.details['pr:rows-backend/7']);
+  const d = prDetail(b, 'https://github.com/ROWSHR/rows-backend/pull/7');
+  assert.equal(d?.asks.length, 1);
+  assert.ok(d?.details['pr:rows-backend/7']);
+});
+
+test('the live board keeps asks only for your-turn and in-progress cards, and drops asks for gone cards', () => {
+  const b = {
+    ...BOARD,
+    asks: [
+      { id: 'qa-open:note', at: '2026-11-26T09:04:00Z', item_key: 'decision:qa-open', label: 'qa-open', kind: 'custom', text: 'a note' },
+      { id: 'qa-finished:answer', at: '2026-11-26T09:05:00Z', item_key: 'decision:qa-finished', label: 'qa-finished', kind: 'answer', text: 'A' },
+      { id: 'gone:answer', at: '2026-11-26T09:06:00Z', item_key: 'decision:already-gone', label: 'already-gone', kind: 'answer', text: 'Yes' },
+      { id: 'pr-done:note', at: '2026-11-26T09:00:00Z', item_key: 'pr:rows-backend/7', label: 'PR 7', kind: 'note', text: 'ok' },
+    ],
+    details: {
+      ...BOARD.details,
+      'pr:rows-backend/7': { thread: [{ at: '2026-11-26T09:01:00Z', text: 'Noted.' }] },
+    },
+  };
+  const v = liveView(b);
+  assert.deepEqual(v.asks.map((a: any) => a.id), ['qa-open:note']);
+  assert.equal(v.details['pr:rows-backend/7'], undefined);
+  const done = doneView(b);
+  assert.ok(done.asks.some((a: any) => a.id === 'qa-finished:answer'));
+  assert.ok(done.asks.some((a: any) => a.id === 'pr-done:note'));
+  assert.ok(!done.asks.some((a: any) => a.id === 'gone:answer'), 'a card that left the board is not in Show done');
+});
+
+test('an open review card keeps its finding asks even after the bot replies', () => {
+  const review = card('qa-review', {
+    title: 'Review comments for #9',
+    question: 'Which comments should ops post?',
+    post_comments: [{ n: 1, label: 'c1', path: 'a.php', line: 10, body: 'fix this', post_text: 'fix this' }],
+  });
+  const b = {
+    ...BOARD,
+    decisions: [review, ...BOARD.decisions],
+    asks: [{ id: 'qa-review:1:post', at: '2026-11-26T09:04:00Z', item_key: 'decision:qa-review', label: 'Review comments for #9', kind: 'review', text: 'Finding #1 (a.php:10): Post' }],
+    details: { ...BOARD.details, 'decision:qa-review': { thread: [{ at: '2026-11-26T09:06:00Z', text: 'Posted c1.' }] } },
+  };
+  const v = liveView(b);
+  assert.ok(v.decisions.some((d: any) => d.id === 'qa-review'));
+  assert.ok(v.asks.some((a: any) => a.id === 'qa-review:1:post'));
 });
 
 test('an open card keeps the answer of an earlier card with the same question when that card is left out', () => {
@@ -99,15 +147,23 @@ test('GET /__ab/board is the live board; ?view=all is the whole one; /__ab/board
 
 test('PR rows come without description and comments; /__ab/pr-detail sends them when a row opens', async () => {
   const e = setup();
-  e.put(BOARD);
-  const row = (await e.get('/__ab/board')).glance.others[0];
+  e.put({
+    ...BOARD,
+    asks: [{ id: 'n1', at: '2026-11-26T09:00:00Z', item_key: 'pr:rows-backend/7', label: 'PR 7', kind: 'note', text: 'ok' }],
+    details: { 'pr:rows-backend/7': { thread: [{ at: '2026-11-26T09:01:00Z', text: 'Noted.' }] } },
+  });
+  const live = await e.get('/__ab/board');
+  const row = live.glance.others[0];
   assert.equal(row.body, undefined);
   assert.equal(row.unresolved, undefined);
   assert.equal(row.unresolved_count, 1);
   assert.equal(row.detail_deferred, true);
+  assert.ok(!live.asks.some((a: any) => a.item_key === 'pr:rows-backend/7'));
   const d = await e.get(`/__ab/pr-detail?link=${encodeURIComponent(row.link)}`);
   assert.equal(d.body, 'Long description 7');
   assert.equal(d.unresolved[0].body, 'fix');
+  assert.equal(d.asks[0].id, 'n1');
+  assert.equal(d.details['pr:rows-backend/7'].thread[0].text, 'Noted.');
   assert.equal((await e.app.request('/__ab/pr-detail?link=nope')).status, 404);
 });
 
@@ -129,4 +185,34 @@ test('?since=<rev> sends only what changed, an empty change when nothing did, an
   const unknown = await e.get('/__ab/board?since=deadbeef');
   assert.equal(unknown.delta, undefined);
   assert.equal(unknown.decisions.length, 2);
+});
+
+test('a delta when nothing changed is small, and Server-Timing is present', async () => {
+  const e = setup();
+  e.put(BOARD);
+  const firstRes = await e.app.request('/__ab/board');
+  assert.match(firstRes.headers.get('server-timing') ?? '', /feed;dur=\d/);
+  assert.match(firstRes.headers.get('server-timing') ?? '', /total;dur=\d/);
+  const first = await firstRes.json() as any;
+  const sameRes = await e.app.request(`/__ab/board?since=${first.rev}`);
+  const same = await sameRes.json() as any;
+  assert.equal(same.delta, true);
+  assert.deepEqual(same.set, {});
+  assert.deepEqual(same.drop, []);
+  assert.ok(JSON.stringify(same).length < 500, `delta should be small, got ${JSON.stringify(same).length} bytes`);
+  assert.match(sameRes.headers.get('server-timing') ?? '', /slim;dur=\d/);
+});
+
+test('gzip is offered for the board JSON when the browser asks', async () => {
+  const e = setup();
+  e.put(BOARD);
+  const raw = await e.app.request('/__ab/board');
+  const gz = await e.app.request('/__ab/board', { headers: { 'Accept-Encoding': 'gzip' } });
+  assert.equal(raw.headers.get('content-encoding'), null);
+  assert.equal(gz.headers.get('content-encoding'), 'gzip');
+  const rawBytes = Buffer.from(await raw.arrayBuffer());
+  const gzBytes = Buffer.from(await gz.arrayBuffer());
+  assert.ok(gzBytes.length < rawBytes.length, `gzip ${gzBytes.length} should be smaller than raw ${rawBytes.length}`);
+  const { gunzipSync } = await import('node:zlib');
+  assert.equal(gunzipSync(gzBytes).length, rawBytes.length);
 });

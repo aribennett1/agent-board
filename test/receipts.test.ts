@@ -46,7 +46,17 @@ test('a webhook failure leaves the message at sent', async () => {
 test('answers and clarify clicks get delivered receipts under the ids ab ask gives them', async () => {
   const e = setup();
   const ans = { id: 'd1:answer', at: ASK.at, item_key: 'decision:d1', label: 'D1', kind: 'answer', text: 'A' };
-  e.asks([ans]);
+  // The card stays on the live board (in progress until the bot replies), so the receipt is visible there.
+  e.db.prepare('INSERT OR REPLACE INTO ui_doc (key, json, updated_at) VALUES (?, ?, ?)').run(
+    'board',
+    JSON.stringify({
+      updated_at: 'x',
+      decisions: [{ id: 'd1', title: 'D1', context: 'ctx', question: 'Q?', what_happens_after: 'then', options: [{ id: 'a', label: 'A' }], created_at: ASK.at }],
+      glance: { waiting: [], tickets: [] },
+      asks: [ans],
+    }),
+    'now',
+  );
   await e.send({ event: 'decision.answered', decision_id: 'd1', answer: 'a', answer_label: 'A', answered_at: ASK.at });
   assert.equal((await e.feed()).asks[0].status, 'delivered');
 });

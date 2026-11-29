@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { Hono } from 'hono';
+import { compress } from 'hono/compress';
 import { serve } from '@hono/node-server';
 import { open } from './db.ts';
 import { loadServerConfig, ConfigError } from './config.ts';
@@ -41,6 +42,9 @@ export type AppOptions = { notify?: Notify; githubWebhookSecret?: string | null;
 
 export function createApp(db: DatabaseSync, clock: Clock, opts: AppOptions = {}): Hono {
   const app = new Hono();
+  // Gzip (or deflate) JSON and other compressible responses when the browser asks; the board payload is large enough
+  // that this is most of the download time if it goes out raw.
+  app.use(compress());
   const notify = opts.notify ?? (async () => 'disabled' as const);
 
   // The board has no login of its own. Reject cross-site browser writes; real access control is the auth proxy in front.
