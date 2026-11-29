@@ -31,6 +31,7 @@ import { isReviewRequest, prRef, prPath, sortOthers } from "./others";
 import { ExpandableRow, FocusView, ItemDetails } from "./ItemExpand";
 import { hasUnread, loadMyNotes, loadSeen, rememberMyNote, saveSeen } from "./Thread";
 import { Conversation } from "./Conversation";
+import { Badge } from "./Badge";
 import { Notifications } from "./Notifications";
 import { MyPrs, MyTickets, OthersPrs } from "./LiveLists";
 import { counts as feedCounts, prIdentity, type FeedPr, type FeedTicket } from "./liveLists";
@@ -1140,7 +1141,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
                 onClick={() => go(n.id)}
               >
                 <span className="nav-label">{n.label}</span>
-                {n.count ? <span className={n.urgent ? "nav-count urgent" : "nav-count"}>{n.count}</span> : null}
+                <Badge count={n.count ?? 0} urgent={!!n.urgent} className="nav-count" />
               </button>
             </li>
           ))}

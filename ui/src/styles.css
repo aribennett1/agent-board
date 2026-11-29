@@ -1624,7 +1624,7 @@ a.item:hover {
   text-overflow: ellipsis;
 }
 
-.nav-count {
+.badge {
   flex-shrink: 0;
   font-size: 12px;
   font-weight: 600;
@@ -1635,7 +1635,7 @@ a.item:hover {
   font-variant-numeric: tabular-nums;
 }
 
-.nav-count.urgent {
+.badge.urgent {
   color: var(--high-text);
   background: var(--high-bg);
 }
@@ -3123,8 +3123,10 @@ mark { background: #fff1a8; padding: 0 2px; border-radius: 3px; }
 /* Notifications feed: chat bubbles in the bottom of the sidebar. An X clears one; that never wakes a bot. */
 .feed { flex: 1; min-height: 0; display: flex; flex-direction: column; border-top: 1px solid var(--border); padding-top: 10px; margin: 0 -4px; }
 .feed-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 6px 8px; }
+.feed-title { display: inline-flex; min-width: 0; align-items: center; gap: 6px; }
+.feed-count { font-size: 11px; padding: 0 7px; line-height: 16px; }
 .feed-head h2 { margin: 0; font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--muted, #667085); }
-.feed-dismiss { appearance: none; border: 0; background: none; font: inherit; font-size: 12px; color: var(--cobalt, #1a56db); cursor: pointer; padding: 2px 4px; border-radius: 5px; }
+.feed-dismiss { appearance: none; border: 0; background: none; font: inherit; font-size: 12px; color: var(--cobalt, #1a56db); cursor: pointer; padding: 2px 4px; white-space: nowrap; flex-shrink: 0; border-radius: 5px; }
 .feed-dismiss:hover, .feed-dismiss:focus-visible { background: #e8edf4; }
 .feed-empty { margin: 0; padding: 0 6px; font-size: 13px; color: var(--quiet, #98a2b3); }
 .feed-list { flex: 1; min-height: 0; overflow-y: auto; list-style: none; margin: 0; padding: 0 4px 4px; display: flex; flex-direction: column; gap: 8px; scroll-behavior: smooth; }

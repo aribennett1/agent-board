@@ -101,6 +101,26 @@ describe("Notifications feed", () => {
     expect(screen.getByText("No notifications yet.")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Dismiss all" })).toBeNull();
   });
+
+  it("shows a count badge next to the heading that follows new, cleared and dismissed notes, and hides at 0", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 })));
+    const count = () => document.querySelector(".feed-head .badge")?.textContent ?? null;
+    const { rerender } = render(<Notifications items={[]} now={now} />);
+    expect(count()).toBeNull();
+    rerender(<Notifications items={[note(1), note(2), note(3, { cleared_at: "2026-11-26T17:05:00.000Z" })]} now={now} />);
+    expect(count()).toBe("2");
+    expect(screen.getByLabelText("2 notifications").closest(".feed-title")?.querySelector("h2")?.textContent).toBe("Notifications");
+    rerender(<Notifications items={[note(1), note(2), note(4)]} now={now} />);
+    expect(count()).toBe("3");
+    await act(async () => {
+      fireEvent.click(within(document.querySelector<HTMLElement>("[data-notice-id='1']")!).getByRole("button", { name: "Clear notification" }));
+    });
+    expect(count()).toBe("2");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Dismiss all" }));
+    });
+    expect(count()).toBeNull();
+  });
 });
 
 describe("Notifications stay off Conversation and the red dot", () => {

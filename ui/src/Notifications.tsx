@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import type { BoardNotification } from "./data/types";
 import { TIME_ZONE } from "./config";
 import { Markdown } from "./markdown";
+import { Badge } from "./Badge";
 import { isBoardBot, botPillClass } from "./raisedBy";
 
 // The notifications feed in the bottom of the sidebar: status notes the bots posted with `ab notify`, as chat bubbles,
@@ -84,7 +85,10 @@ export function Notifications({ items, now = new Date() }: { items: BoardNotific
   return (
     <section className="feed" aria-label="Notifications">
       <header className="feed-head">
-        <h2>Notifications</h2>
+        <span className="feed-title">
+          <h2>Notifications</h2>
+          <Badge count={visible.length} className="feed-count" label={`${visible.length} notifications`} />
+        </span>
         {visible.length > 0 && (
           <button type="button" className="feed-dismiss" onClick={dismissAll}>
             Dismiss all
