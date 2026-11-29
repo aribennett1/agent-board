@@ -165,6 +165,8 @@ export type Decision = {
   fixes?: { id: string; seen: string; proposed: string }[];
   // Optional small SVG diagram on the card (ab raise / ab assistant). Stored and rendered sanitized.
   svg?: string;
+  // Optional video on the card (ab raise --video). A /replies/<name>.mp4 URL, never the file bytes.
+  video?: string;
   // How much it matters; sorts the Needs you queue. Missing means medium. Set by ab raise or ab priority.
   priority?: Priority;
   // Pinned cards sort above every other card, whatever their priority. Set by ab raise.
@@ -278,7 +280,7 @@ export type ReplyQuestion = {
 };
 // status (ab reply --status): what happens next. working | done | passed:assistant | passed:ops | waiting:<who>.
 // A reply with no question is never something the owner must act on; a status never closes unanswered questions.
-export type ThreadEntry = { at: string; from: "bot"; text: string; image?: string; image_alt?: string; question?: ReplyQuestion; status?: string };
+export type ThreadEntry = { at: string; from: "bot"; text: string; image?: string; image_alt?: string; video?: string; question?: ReplyQuestion; status?: string };
 
 // What the owner'sent from the board (ab ask, recorded by the /__ab/webhook forwarder): a note, an answer, a click, his
 // own words, or a review action. reply_to is the thread question it answers; ref the review comment it acts on.

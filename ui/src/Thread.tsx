@@ -5,6 +5,7 @@ import { clockTime, NoteBox } from "./ItemExpand";
 import { Markdown } from "./markdown";
 import { AlreadyDecidedBanner, PostApprovalBlock } from "./PostApprovalBlock";
 import { Checks, type CheckStatus } from "./Checks";
+import { isCardVideo } from "./DecisionCard";
 
 // The reply thread on one item: the owner's notes from this browser and Assistant's replies (ab reply), oldest first.
 // A reply can carry a question with one-click answers; an answer goes to Assistant like any note on the item.
@@ -134,6 +135,7 @@ export function Thread({
                   <img className="thread-image" src={x.t.image} alt={x.t.image_alt ?? "Attached image"} />
                 </a>
               )}
+              {isCardVideo(x.t.video) && <video className="thread-video" src={x.t.video} controls preload="metadata" playsInline />}
               {x.t.question && (
                 <div className="thread-question">
                   <p>

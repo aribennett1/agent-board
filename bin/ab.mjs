@@ -24,6 +24,8 @@
 //     optional "details": short structure shown under the question. Each entry is a bullet string, or a
 //     labeled list {"label":"...","items":["...",...],"ordered":true|false}. Keep "question" a short headline.
 //     optional "svg": a small SVG diagram (sanitized the same way as ab reply --svg).
+//     optional --video <path to .mp4>: copies the file into the replies dir and stores /replies/<name>.mp4 on the card
+//       (200 MB or smaller). A re-raise without --video keeps the stored video. Don't put a video path in the JSON.
 //     "details":["Reads CRM contacts nightly",{"label":"Defaults","items":["Sync every 24h","Read-only"]},{"label":"Tradeoffs","ordered":true,"items":["Cheaper","Slower to show changes"]}]
 //     optional "priority": "high", "medium" or "low" (anything else: exit 2, board untouched). Left out: a new card is stored
 //     without it (medium); a re-raise keeps the stored one. The printed card carries the effective priority ("medium" if none).
@@ -42,9 +44,11 @@
 //                                                      https://linear.app/rows/issue/<same key>/... or GitHub URL
 //                                                      https://github.com/ROWSHR/<repo>/pull/<same number>); at least two
 //                                                      options with unique ids and none preselected, unless this is a free-text
-//                                                      card (allowCustom: true and no options). svg is optional. Unknown fields
+//                                                      card (allowCustom: true and no options). svg is optional. --video <path>
+//                                                      attaches an .mp4 (copied into replies, 200 MB or smaller). Unknown fields
 //                                                      are rejected. A re-raise must pass the same checks; --bot may be omitted
-//                                                      only when the card already has a stored author.
+//                                                      only when the card already has a stored author. A re-raise without --video
+//                                                      keeps the stored video.
 //   ab assistant '<json>' | ab assistant < finding.json
 //                                                      posts an assistant finding or proposed bot change on the Dr. Assistant tab
 //                                                      (#assistant). Same title/context/question rules as raise, plus required
@@ -698,6 +702,19 @@ function loadProject() {
 }
 const COUNTS = ["done", "in_progress", "left", "total"];
 const nonBlank = (v) => typeof v === "string" && !!v.trim();
+const VIDEO_MAX_BYTES = 200 * 1024 * 1024;
+// Copies an .mp4 into the replies dir and returns the /replies/<name>.mp4 URL the board stores and serves.
+function copyReplyVideo(src, key, cmd) {
+  if (!nonBlank(src) || !fs.existsSync(src)) die(2, cmd + ": video not found: " + src);
+  if (!/\.mp4$/i.test(src)) die(2, cmd + ": video must be an .mp4 file");
+  let size = 0;
+  try { size = fs.statSync(src).size; } catch { die(2, cmd + ": video not found: " + src); }
+  if (size > VIDEO_MAX_BYTES) die(2, cmd + ": video is too large (200 MB or smaller)");
+  fs.mkdirSync(REPLIES_DIR, { recursive: true });
+  const name = `${String(key).replace(/[^\w.-]+/g, "-")}-${Date.now()}.mp4`;
+  fs.copyFileSync(src, path.join(REPLIES_DIR, name));
+  return "/replies/" + name;
+}
 const isHttp = (v) => /^https?:\/\//.test(v);
 // project-refresh input -> the new title, parent and milestones, or an error naming the field. old: project.ts as it is.
 function projectData(input, old) {
@@ -1129,7 +1146,9 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const asSlack = cmd === "slack-draft";
   const cmdName = asAssistant ? "assistant" : asSlack ? "slack-draft" : "raise";
   const raisedByFlag = flag(args, "--bot");
+  const videoFlag = flag(args, "--video");
   if (raisedByFlag !== undefined && !BOARD_BOTS.has(raisedByFlag)) die(2, cmdName + ": --bot must be Planner, QA, Engineer, dr eggbot or Grok Bot");
+  if (videoFlag !== undefined && !nonBlank(videoFlag)) die(2, cmdName + ": --video needs a path to an .mp4 file");
   const jsonInput = args[0] && String(args[0]).trim().startsWith("{");
   const d = asSlack && !jsonInput ? slackDraftFromFlags(args, raisedByFlag) : parseInput(input());
   if (!d || typeof d !== "object" || Array.isArray(d)) die(2, cmdName + ": input must be a JSON object");
@@ -1141,7 +1160,10 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   } else if (d.section !== undefined || d.rule !== undefined || d.seen !== undefined || d.proposed_fix !== undefined || d.bot !== undefined || d.fixes !== undefined) {
     die(2, cmdName + ": Dr. Assistant findings use ab assistant '<json>', not raise");
   }
-  for (const k of Object.keys(d)) if (!ALLOWED.has(k)) die(2, "unknown field " + k + " (allowed: " + [...ALLOWED].join(", ") + ", link)");
+  for (const k of Object.keys(d)) {
+    if (k === "video") die(2, cmdName + ": use --video <path to .mp4> to attach a video (don't put it in the JSON)");
+    if (!ALLOWED.has(k)) die(2, "unknown field " + k + " (allowed: " + [...ALLOWED].join(", ") + ", link)");
+  }
   if (isSlackDraft(d) || asSlack) {
     d.kind = "slack_draft";
     if (d.slack && typeof d.slack === "object" && !Array.isArray(d.slack)) d.slack = normalizeSlack(d.slack);
@@ -1197,6 +1219,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (!("raised_by" in d) && k >= 0 && f.b.decisions[k].raised_by) d.raised_by = f.b.decisions[k].raised_by;
   const shape = raiseShapeError(d, cmdName);
   if (shape) die(2, shape);
+  if (videoFlag !== undefined) d.video = copyReplyVideo(videoFlag, d.id, cmdName);
+  else if (k >= 0 && typeof f.b.decisions[k].video === "string") d.video = f.b.decisions[k].video;
   // created_at and updated_at go last, side by side. New: updated_at = created_at. Re-raise: updated_at = now,
   // and the stored created_at wins over a passed one (a passed one only fills a card that has none).
   const created = (k >= 0 && f.b.decisions[k].created_at) || d.created_at || (k >= 0 ? undefined : new Date().toISOString());
@@ -1223,6 +1247,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     title, context: d.context, question: d.question, ...(d.details ? { details: detailsText(d.details) } : {}), what_happens_after: d.what_happens_after,
     options: d.options.map((o) => o.label), multiSelect: !!d.multiSelect, allowCustom: d.allowCustom !== false,
     link: d.card_ref, decision_id: d.id, priority: priorityOf(d),
+    ...(d.video ? { video: d.video } : {}),
     ...(isSlackDraft(d) ? { kind: "slack_draft", slack: d.slack } : {}),
     ...(asAssistant ? { section: "assistant", bot: d.bot, rule: d.rule, ...(d.seen ? { seen: d.seen } : {}), ...(d.proposed_fix ? { proposed_fix: d.proposed_fix } : {}), ...(d.fixes ? { fixes: d.fixes } : {}) } : {}),
     footer: "Also on your Action Board: http://" + HOST + ":" + PORT + (asAssistant ? "/#assistant" : "") + " (" + d.id + ")" } }, null, 2));
@@ -1596,7 +1621,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   // The item moves to Needs you with an unread dot until the owner opens it. <item> is a detail key (pr:app/203,
   // mypr:app/209, ticket:PROJ-2512, decision:<id>), a bare ticket key, or repo#N / #N for a PR.
   // ab reply <item> --at <iso> "text": replaces the text of the existing reply with that timestamp (other fields stay).
-  const image = flag(args, "--image"); const alt = flag(args, "--alt"); const question = flag(args, "--question"); const status = flag(args, "--status");
+  const image = flag(args, "--image"); const video = flag(args, "--video"); const alt = flag(args, "--alt"); const question = flag(args, "--question"); const status = flag(args, "--status");
   const qContext = flag(args, "--context"); const svg = flag(args, "--svg"); const suggestion = flag(args, "--suggestion");
   const answersCommentFlag = flag(args, "--answers-comment"); const postTextFlag = flag(args, "--post-text");
   const noPostTextFlag = args.includes("--no-post-text");
@@ -1607,7 +1632,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const options = []; for (let o; (o = flag(args, "--option")) !== undefined; ) options.push(o);
   const [target, text] = args;
   if (text !== undefined && (!nonBlank(text) || text.trimStart().startsWith("--"))) die(2, 'reply: the text must not be empty or start with "--" (a mistyped flag such as --text would be posted as the reply). Pass the reply as the second argument: ab reply <item> "text"');
-  if (!nonBlank(target) || (!nonBlank(text) && status === undefined && atFlag === undefined)) die(2, 'reply: usage: ab reply <item> "text" [--image path] [--alt "text"] [--svg file.svg] [--question "q" --context "short paragraph" --option "Label" ...] [--supersedes id,...] [--status working|done|passed:assistant|passed:ops|waiting:<who>] (text is optional with --status); or ab reply <item> --at <iso> "text" to replace an existing reply\'s text');
+  if (!nonBlank(target) || (!nonBlank(text) && status === undefined && atFlag === undefined)) die(2, 'reply: usage: ab reply <item> "text" [--image path] [--video path.mp4] [--alt "text"] [--svg file.svg] [--question "q" --context "short paragraph" --option "Label" ...] [--supersedes id,...] [--status working|done|passed:assistant|passed:ops|waiting:<who>] (text is optional with --status); or ab reply <item> --at <iso> "text" to replace an existing reply\'s text');
   if (question !== undefined && (!nonBlank(question) || options.length < 2 || !options.every(nonBlank))) die(2, "reply: --question needs text and at least two --option values");
   if (question === undefined && options.length) die(2, "reply: --option needs --question");
   if (question !== undefined) { const e = contextParaError(qContext); if (e) die(2, "reply: --question " + e); }
@@ -1621,6 +1646,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const parsedPostText = noPostTextFlag ? null : postTextFlag;
   if (question === undefined && suggestion !== undefined) die(2, "reply: --suggestion goes with --question");
   if (svg !== undefined && image !== undefined) die(2, "reply: use --image or --svg, not both");
+  if (video !== undefined && (image !== undefined || svg !== undefined)) die(2, "reply: use --video or --image/--svg, not both");
+  if (video !== undefined && !nonBlank(video)) die(2, "reply: --video needs a path to an .mp4 file");
   if (svg !== undefined && (!fs.existsSync(svg) || !/\.svg$/i.test(svg))) die(2, "reply: --svg needs an .svg file: " + svg);
   const cleanSvg = svg !== undefined ? sanitizeSvg(fs.readFileSync(svg, "utf8")) : undefined;
   if (svg !== undefined && !cleanSvg) die(2, "reply: not an SVG: " + svg);
@@ -1644,7 +1671,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (!key) die(2, "reply: bad item " + target);
   if (atFlag !== undefined) {
     if (!nonBlank(atFlag) || Number.isNaN(Date.parse(atFlag))) die(2, "reply: --at must be an ISO timestamp of an existing reply");
-    if (question !== undefined || image !== undefined || svg !== undefined || suggestion !== undefined || qContext !== undefined || supersedes !== undefined || status !== undefined || options.length) die(2, "reply: --at only updates the reply text");
+    if (question !== undefined || image !== undefined || video !== undefined || svg !== undefined || suggestion !== undefined || qContext !== undefined || supersedes !== undefined || status !== undefined || options.length) die(2, "reply: --at only updates the reply text");
     if (!nonBlank(text)) die(2, 'reply: usage: ab reply <item> --at <iso> "text"');
     const all = f.b.details && typeof f.b.details === "object" ? f.b.details : {};
     const prior = all[key]?.thread ?? [];
@@ -1677,6 +1704,9 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     fs.writeFileSync(path.join(dir, name), cleanSvg);
     entry.image = "/replies/" + name;
     if (nonBlank(alt)) entry.image_alt = alt;
+  }
+  if (video !== undefined) {
+    entry.video = copyReplyVideo(video, key, "reply");
   }
   if (question !== undefined) {
     const qslug = question.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40);
@@ -1715,8 +1745,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   all[key] = { ...(all[key] ?? {}), thread: [...prior, entry], updated_at: at };
   f.b.details = all;
   const u = save(f, f.b); const live = await waitServed((b) => b.updated_at === u);
-  log({ op: "reply", key, image: entry.image, question: entry.question?.id });
-  console.log(JSON.stringify({ ok: true, live, key, at, replies: all[key].thread.length, image: entry.image, question: entry.question?.id }));
+  log({ op: "reply", key, image: entry.image, video: entry.video, question: entry.question?.id });
+  console.log(JSON.stringify({ ok: true, live, key, at, replies: all[key].thread.length, image: entry.image, video: entry.video, question: entry.question?.id }));
   }
 } else if (cmd === "notify") {
   // ab notify --bot <name> --text "..." [--next "1:15 PM ET"] [--link url]: a status note on the Notifications tab.

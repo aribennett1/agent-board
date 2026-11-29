@@ -13,7 +13,7 @@ import { env } from './helpers.ts';
 
 const HOOK = { url: 'https://hooks.example.test/s3cr3t-path', auth: 'Bearer s3cr3t-token' };
 
-function setup(opts: { webhook?: boolean; status?: number } = {}) {
+function setup(opts: { webhook?: boolean; status?: number; repliesDir?: string } = {}) {
   const e = env();
   const up: { url: string; headers: Record<string, string>; body: any }[] = [];
   const ab: string[][] = [];
@@ -24,7 +24,7 @@ function setup(opts: { webhook?: boolean; status?: number } = {}) {
   writeFileSync(join(dist, 'favicon-needs.svg'), '<svg xmlns="http://www.w3.org/2000/svg"><circle fill="#e11d48"/></svg>');
   const app = createApp(e.db, e.clock, {
     ui: {
-      webhook: opts.webhook === false ? null : HOOK, distDir: dist, assistantName: 'Helper', timeZone: 'UTC',
+      webhook: opts.webhook === false ? null : HOOK, distDir: dist, assistantName: 'Helper', timeZone: 'UTC', repliesDir: opts.repliesDir,
       fetchImpl: async (url, init) => (up.push({ url, headers: init.headers, body: JSON.parse(init.body) }), { ok: (opts.status ?? 200) < 400, status: opts.status ?? 200 }),
       runAb: async (args) => (ab.push(args), { code: 0 }),
     },
@@ -207,4 +207,58 @@ test('ab CLI: raise writes a decision card with options and a diagram into SQLit
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM ui_tombstones').get()?.n, 1);
   run('restore', 'planner-card-one');
   assert.equal((await (await app.request('/__ab/board')).json()).decisions.length, 1);
+});
+
+test('GET /replies serves an mp4 as video/mp4 and honors a Range request with 206', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ab-replies-'));
+  const body = Buffer.from('0123456789'.repeat(20)); // 200 bytes
+  writeFileSync(join(dir, 'clip-1.mp4'), body);
+  writeFileSync(join(dir, 'pic.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  const e = setup({ repliesDir: dir });
+  const full = await e.app.request('/replies/clip-1.mp4');
+  assert.equal(full.status, 200);
+  assert.equal(full.headers.get('content-type'), 'video/mp4');
+  assert.equal(full.headers.get('accept-ranges'), 'bytes');
+  assert.equal(Buffer.from(await full.arrayBuffer()).length, 200);
+
+  const part = await e.app.request('/replies/clip-1.mp4', { headers: { Range: 'bytes=0-99' } });
+  assert.equal(part.status, 206);
+  assert.equal(part.headers.get('content-type'), 'video/mp4');
+  assert.equal(part.headers.get('accept-ranges'), 'bytes');
+  assert.equal(part.headers.get('content-range'), 'bytes 0-99/200');
+  const slice = Buffer.from(await part.arrayBuffer());
+  assert.equal(slice.length, 100);
+  assert.deepEqual(slice, body.subarray(0, 100));
+
+  const open = await e.app.request('/replies/clip-1.mp4', { headers: { Range: 'bytes=150-' } });
+  assert.equal(open.status, 206);
+  assert.equal(open.headers.get('content-range'), 'bytes 150-199/200');
+  assert.equal(Buffer.from(await open.arrayBuffer()).length, 50);
+
+  const bad = await e.app.request('/replies/clip-1.mp4', { headers: { Range: 'bytes=500-600' } });
+  assert.equal(bad.status, 416);
+  assert.equal(bad.headers.get('content-range'), 'bytes */200');
+
+  const png = await e.app.request('/replies/pic.png');
+  assert.equal(png.status, 200);
+  assert.equal(png.headers.get('content-type'), 'image/png');
+  assert.equal((await e.app.request('/replies/missing.mp4')).status, 404);
+  assert.equal((await e.app.request('/replies/../clip-1.mp4')).status, 404);
+});
+
+test('the slim board keeps a card video as a /replies URL, not file bytes', async () => {
+  const e = setup();
+  e.put('board', {
+    updated_at: 'x',
+    decisions: [card('planner-video-card', {
+      video: '/replies/planner-video-card-1.mp4',
+      raised_by: 'Planner',
+      group: 'ROWS-5207',
+    })],
+    glance: { waiting: [], tickets: [], others: [], mine: [] },
+  });
+  const feed = await (await e.app.request('/__ab/board')).json();
+  const d = feed.decisions.find((x: any) => x.id === 'planner-video-card');
+  assert.equal(d.video, '/replies/planner-video-card-1.mp4');
+  assert.equal(JSON.stringify(feed).includes('ftyp'), false);
 });

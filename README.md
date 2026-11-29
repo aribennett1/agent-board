@@ -106,7 +106,7 @@ node --env-file=.env bin/ab.mjs raise --bot <Planner|QA|Engineer|dr eggbot|Grok 
 - `card_ref` or `link`: a Linear URL whose key matches the ticket group, or a `https://github.com/ROWSHR/<repo>/pull/<number>` URL that matches the PR group
 - at least two options with unique ids and none preselected, unless this is a free-text card (`allowCustom: true` and no options)
 
-`svg` is optional. Unknown fields are rejected. A failed raise exits 2 and leaves the board untouched.
+`svg` is optional. `--video <path to .mp4>` is optional: the file is copied into the replies directory (200 MB or smaller) and the card stores only the `/replies/<name>.mp4` URL. A re-raise without `--video` keeps the stored video. Unknown fields are rejected. A failed raise exits 2 and leaves the board untouched.
 
 Ticket and PR mentions in user-visible fields must be markdown links, not bare ids. Write `[ROWS-1234](https://linear.app/rows/issue/ROWS-1234)` and `[#2019](https://github.com/ROWSHR/<repo>/pull/2019)` (or `[PR 2019](…)`). The card's own ticket or PR (its `group` / `card_ref`) may be named without a second link in the title or body. Mentions of any other ticket or PR, the Slack message text, and `ab notify --text` must be links. Existing stored cards are not rewritten; only new writes are checked.
 

@@ -5,7 +5,7 @@ import { isSlackChoice, type AppChoice } from "./delivery";
 import type { AnsweredQuestion, Topic, TopicQuestion } from "./topics";
 import { summaryLine } from "./topics";
 import { clockTime, NoteBox } from "./ItemExpand";
-import { CardSvg, AssistantFacts, AssistantTable, DecisionCard, type ClarifyState, type NotRelevantState } from "./DecisionCard";
+import { CardSvg, CardVideo, AssistantFacts, AssistantTable, DecisionCard, type ClarifyState, type NotRelevantState } from "./DecisionCard";
 import { optionColorClass } from "./optionColor";
 import { AlreadyDecidedBanner, PostApprovalBlock } from "./PostApprovalBlock";
 import { FindingDraft, FindingStatusLine, type OnAnswerFinding } from "./ReviewFindingsBlock";
@@ -171,6 +171,7 @@ function OpenQuestionBox({ q, a, onDone }: { q: TopicQuestion; a: Answerers; onD
       <p className="tq-text">{q.raisedBy && <span className={botPillClass(q.raisedBy)}>{q.raisedBy}</span>}{q.raisedBy ? " " : ""}{title}</p>
       {q.context && q.context.trim() && q.context.trim() !== q.text.trim() && <Context text={q.context} />}
       <CardSvg src={q.svg ?? q.decision?.svg} />
+      <CardVideo src={q.video ?? q.decision?.video} />
       <AssistantFacts bot={q.bot} rule={q.rule} seen={q.seen} proposed_fix={q.proposed_fix} />
       <AssistantTable fixes={q.fixes} />
       {q.image && <img className="thread-image" src={q.image} alt={q.image_alt ?? "Diagram"} />}

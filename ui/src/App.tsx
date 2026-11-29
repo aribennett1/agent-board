@@ -3,7 +3,7 @@ import { board as bundledBoard } from "./data/board";
 import { useStaleBundle } from "./staleBundle";
 import type { Board, Decision, ItemDetail, MyPR, Priority, ReviewDraft } from "./data/types";
 import { DecisionCard, type ClarifyState, type NotRelevantState } from "./DecisionCard";
-import { CardSvg } from "./DecisionCard";
+import { CardSvg, CardVideo } from "./DecisionCard";
 import { ContextBody } from "./contextBody";
 import {
   buildClarifyPayload,
@@ -1041,6 +1041,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
               <>
                 <ContextBody text={d.context} />
                 <CardSvg src={d.svg} />
+                <CardVideo src={d.video} />
                 <p className="panel-empty">Answered: {String(d.answer.answer_label ?? d.answer.answer)}</p>
                 <ItemDetails detail={details[detailKey("decision", d.id)]} actions={[]} onSend={(t) => sendNote(decisionItem(d), t)} />
               </>

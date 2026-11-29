@@ -125,6 +125,20 @@ export function CardSvg({ src }: { src?: string }) {
   );
 }
 
+/** Only board-copied mp4s under /replies, never an outside URL. */
+export function isCardVideo(src?: string): src is string {
+  return typeof src === "string" && /^\/replies\/[\w.-]+\.mp4$/i.test(src);
+}
+
+export function CardVideo({ src }: { src?: string }) {
+  if (!isCardVideo(src)) return null;
+  return (
+    <figure className="card-video-wrap">
+      <video className="card-video" src={src} controls preload="metadata" playsInline />
+    </figure>
+  );
+}
+
 // Groups details into lists: consecutive bare strings share one unlabeled list, each object is its own
 // labeled list. Malformed entries (a bad hand edit of board.ts) are skipped so they cannot crash the card.
 function detailBlocks(details: unknown): Block[] {
@@ -244,6 +258,7 @@ export function DecisionCard({
       <ContextBody text={decision.context} />
       {decision.joke?.trim() && <p className="joke">{decision.joke}</p>}
       <CardSvg src={decision.svg} />
+      <CardVideo src={decision.video} />
       <GlanceHeader glance={decision.glance} />
       <Recommendation decision={decision} />
       <DraftToggle draft={decision.draft} />

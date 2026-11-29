@@ -21,6 +21,7 @@ export type TopicQuestion = {
   context?: string; // shown inline, short
   image?: string;
   image_alt?: string;
+  video?: string;
   suggestion?: string; // "Assistant suggests: ..." hint, never preselected
   options: import("./data/types").Option[];
   itemKey: string; // where the answer goes
@@ -169,7 +170,7 @@ export function buildTopics(
       if (reply) answered.push({ uid: `${e.key}#${q.id}`, label, text: q.text, answer: reply });
       else
         open.push({
-          uid: `${e.key}#${q.id}`, label, text: q.text, context: q.context ?? e.text, image: e.image, image_alt: e.image_alt, suggestion: q.suggestion, itemKey: e.key, kind: "thread", thread: q, raisedBy: raisedByFromId(e.key),
+          uid: `${e.key}#${q.id}`, label, text: q.text, context: q.context ?? e.text, image: e.image, image_alt: e.image_alt, video: e.video, suggestion: q.suggestion, itemKey: e.key, kind: "thread", thread: q, raisedBy: raisedByFromId(e.key),
           ...(q.answers_comment ? { answers_comment: q.answers_comment } : {}),
           ...(q.post_text !== undefined ? { post_text: q.post_text } : {}),
           ...(q.current_text !== undefined ? { current_text: q.current_text } : {}),
@@ -226,7 +227,7 @@ export function buildTopics(
       const already_decided = d.already_decided ?? (prior?.answer ? { answer: choiceText(prior.answer), source: prior.title ?? "earlier card", at: prior.answer.answered_at } : undefined);
       open.push({
         uid: `decision:${d.id}`, text: d.question, context: d.context, itemKey: `decision:${d.id}`, kind: "decision", decision: d, raisedBy: raisedByOf(d, details),
-        ...(d.section === "assistant" ? { bot: d.bot, rule: d.rule, seen: d.seen, proposed_fix: d.proposed_fix, fixes: d.fixes, svg: d.svg } : {}),
+        ...(d.section === "assistant" ? { bot: d.bot, rule: d.rule, seen: d.seen, proposed_fix: d.proposed_fix, fixes: d.fixes, svg: d.svg, video: d.video } : {}),
         ...(d.answers_comment ? { answers_comment: d.answers_comment } : {}),
         ...(d.post_text !== undefined ? { post_text: d.post_text } : {}),
         ...(d.current_text !== undefined ? { current_text: d.current_text } : {}),

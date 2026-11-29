@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
+import { Readable } from 'node:stream';
 import { extname, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
@@ -48,6 +49,33 @@ export type UiOptions = {
 };
 
 const EMPTY_BOARD = () => ({ updated_at: new Date(0).toISOString(), decisions: [] as Json[], glance: { waiting: [], tickets: [], others: [], mine: [] } });
+const REPLY_TYPES: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml', '.mp4': 'video/mp4' };
+
+/** Parse a single-range `bytes=` header. Invalid syntax is ignored (full body). An unsatisfiable range is 416. */
+export function parseByteRange(header: string | undefined, size: number): { start: number; end: number } | 'all' | 'unsatisfiable' {
+  if (!header) return 'all';
+  const raw = header.trim();
+  if (!raw.toLowerCase().startsWith('bytes=')) return 'all';
+  const spec = raw.slice('bytes='.length).trim();
+  if (!spec || spec.includes(',')) return 'all';
+  const m = /^(\d*)-(\d*)$/.exec(spec);
+  if (!m || (m[1] === '' && m[2] === '')) return 'all';
+  if (m[1] === '') {
+    const n = Number(m[2]);
+    if (!Number.isFinite(n) || n <= 0) return 'unsatisfiable';
+    if (size === 0) return 'unsatisfiable';
+    return { start: Math.max(0, size - n), end: size - 1 };
+  }
+  const start = Number(m[1]);
+  const end = m[2] === '' ? size - 1 : Math.min(Number(m[2]), size - 1);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start >= size || start > end) return 'unsatisfiable';
+  return { start, end };
+}
+
+function replyFileBody(file: string, start: number, end: number): ReadableStream<Uint8Array> {
+  return Readable.toWeb(createReadStream(file, { start, end })) as ReadableStream<Uint8Array>;
+}
+
 const EMPTY_PROJECT = () => ({ title: '', updated_at: new Date(0).toISOString(), parent: { id: '', url: '' }, milestones: [] });
 
 function doc(db: DatabaseSync, key: 'board' | 'project'): Json | null {
@@ -400,14 +428,28 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     },
   ));
 
-  // Images attached to bot replies (ab reply --image / --svg).
+  // Images and videos attached to cards and bot replies (ab raise --video / ab reply --image / --svg / --video).
   app.get('/replies/:name', (c) => {
     const name = c.req.param('name');
     if (!repliesDir || !/^[\w.-]+$/.test(name)) return c.notFound();
     const file = normalize(join(repliesDir, name));
     if (!file.startsWith(normalize(repliesDir) + sep) || !existsSync(file)) return c.notFound();
-    const type: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml' };
-    return c.body(readFileSync(file), 200, { 'Content-Type': type[extname(file).toLowerCase()] ?? 'application/octet-stream', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'" });
+    const type = REPLY_TYPES[extname(file).toLowerCase()] ?? 'application/octet-stream';
+    const size = statSync(file).size;
+    const headers: Record<string, string> = { 'Content-Type': type, 'Accept-Ranges': 'bytes', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'" };
+    const range = parseByteRange(c.req.header('Range'), size);
+    if (range === 'unsatisfiable') {
+      return c.body(null, 416, { ...headers, 'Content-Range': `bytes */${size}` });
+    }
+    if (range === 'all') {
+      return c.body(replyFileBody(file, 0, Math.max(0, size - 1)), 200, { ...headers, 'Content-Length': String(size) });
+    }
+    const len = range.end - range.start + 1;
+    return c.body(replyFileBody(file, range.start, range.end), 206, {
+      ...headers,
+      'Content-Length': String(len),
+      'Content-Range': `bytes ${range.start}-${range.end}/${size}`,
+    });
   });
 
   // The built UI (npm run build). index.html gets the display settings injected; never the webhook URL or auth.
