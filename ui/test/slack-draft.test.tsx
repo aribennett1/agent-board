@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Decision } from "../src/data/types";
 import { DecisionCard } from "../src/DecisionCard";
-import { buildPayload } from "../src/delivery";
+import { buildPayload, createDelivery, loadAnswers, toChoice, type KeyValueStorage } from "../src/delivery";
+import { buildTopics } from "../src/topics";
 
 const TEXT = "This is Eric's bot posting on his behalf.\n\nThe review is done.";
 
@@ -71,5 +72,107 @@ describe("Slack draft card", () => {
     expect(decline.answer).toBe("decline");
     expect(decline.text).toBeUndefined();
     expect(decline.to_bot).toBe("QA");
+  });
+});
+
+const NOTE = "Shorter please.\nAnd drop the second paragraph.";
+const noteBox = () => screen.getByRole("textbox", { name: "Tell QA what to change" }) as HTMLTextAreaElement;
+const enter = (el: HTMLElement, init: KeyboardEventInit = {}) => act(() => void fireEvent.keyDown(el, { key: "Enter", code: "Enter", ...init }));
+
+describe("Slack draft card: tell the bot what to change", () => {
+  it("shows a growing note box with the bot's name and a Send to <bot> button, under Send / Don't send", () => {
+    render(<DecisionCard decision={decision} index={1} onAnswer={vi.fn()} />);
+    const box = noteBox();
+    expect(box.placeholder).toBe("Tell QA what to change");
+    expect(box.classList.contains("growing-input")).toBe(true);
+    const send = screen.getByRole("button", { name: "Send to QA" });
+    const dont = screen.getByRole("button", { name: "Don't send" });
+    // Under the Send / Don't send buttons in document order.
+    expect(dont.compareDocumentPosition(box) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(box.compareDocumentPosition(send) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect((send as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("uses the picked bot's name on Home (enableSendTo)", () => {
+    render(<DecisionCard decision={{ ...decision, raised_by: "Engineer" }} index={1} onAnswer={vi.fn()} enableSendTo />);
+    expect(screen.getByRole("textbox", { name: "Tell Engineer what to change" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Send to Engineer" })).toBeTruthy();
+  });
+
+  it("the button sends a revise with his exact words, newlines kept, and never the send path", () => {
+    const onAnswer = vi.fn();
+    render(<DecisionCard decision={decision} index={1} onAnswer={onAnswer} />);
+    fireEvent.change(noteBox(), { target: { value: NOTE } });
+    fireEvent.click(screen.getByRole("button", { name: "Send to QA" }));
+    expect(onAnswer).toHaveBeenCalledTimes(1);
+    expect(onAnswer).toHaveBeenCalledWith(decision, { action: "revise", text: NOTE });
+    expect(onAnswer.mock.calls.some(([, pick]) => pick?.action === "send" || pick?.action === "decline")).toBe(false);
+    expect(noteBox().value).toBe("");
+    expect(screen.getByRole("status").textContent).toMatch(/Waiting for QA to redraft/);
+  });
+
+  it("Cmd+Enter and Ctrl+Enter send; Enter alone, IME composing and blank notes do not", () => {
+    const onAnswer = vi.fn();
+    render(<DecisionCard decision={decision} index={1} onAnswer={onAnswer} />);
+    fireEvent.change(noteBox(), { target: { value: "   \n  " } });
+    enter(noteBox(), { metaKey: true });
+    fireEvent.click(screen.getByRole("button", { name: "Send to QA" }));
+    expect(onAnswer).not.toHaveBeenCalled();
+    fireEvent.change(noteBox(), { target: { value: NOTE } });
+    enter(noteBox());
+    enter(noteBox(), { metaKey: true, isComposing: true } as KeyboardEventInit);
+    expect(onAnswer).not.toHaveBeenCalled();
+    enter(noteBox(), { metaKey: true });
+    expect(onAnswer).toHaveBeenLastCalledWith(decision, { action: "revise", text: NOTE });
+    fireEvent.change(noteBox(), { target: { value: "One more thing" } });
+    enter(noteBox(), { ctrlKey: true });
+    expect(onAnswer).toHaveBeenLastCalledWith(decision, { action: "revise", text: "One more thing" });
+    expect(onAnswer).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows the parked note as waiting; a re-raised draft replaces the message and clears it", () => {
+    const parked: Decision = { ...decision, revise_pending: { at: "2026-11-26T20:10:00.000Z", note: NOTE } };
+    const { rerender } = render(<DecisionCard decision={parked} index={1} onAnswer={vi.fn()} />);
+    expect(screen.getByRole("status").textContent).toMatch(/Waiting for QA to redraft this message\. Nothing was posted to Slack\./);
+    const next = "This is Eric's bot posting on his behalf.\n\nShorter.";
+    rerender(<DecisionCard decision={{ ...decision, slack: { ...decision.slack!, text: next }, updated_at: "2026-11-26T20:20:00.000Z" } as Decision} index={1} onAnswer={vi.fn()} />);
+    expect(screen.queryByRole("status")).toBeNull();
+    expect((screen.getByRole("textbox", { name: "Slack message" }) as HTMLTextAreaElement).value).toBe(next);
+    expect(screen.getByRole("button", { name: "Send to Slack" })).toBeTruthy();
+  });
+
+  it("buildPayload marks a revise with action revise and his note; blank notes throw", () => {
+    const now = new Date("2026-11-26T20:05:00.000Z");
+    const p = buildPayload(decision, { action: "revise", text: NOTE }, now, "QA");
+    expect(p).toMatchObject({ event: "decision.answered", decision_id: decision.id, action: "revise", text: NOTE, answer: "revise", to_bot: "QA" });
+    expect(p.answer).not.toBe("send");
+    expect(() => toChoice(decision, { action: "revise", text: "  \n " })).toThrow(/blank/);
+  });
+
+  it("delivery never stores a revise as an answer (that would close the card in this browser)", async () => {
+    const data = new Map<string, string>();
+    const storage: KeyValueStorage = { getItem: (k) => data.get(k) ?? null, setItem: (k, v) => void data.set(k, v) };
+    const bodies: string[] = [];
+    const fetchFn = (async (_u: unknown, init?: RequestInit) => {
+      bodies.push(String(init?.body));
+      return new Response(JSON.stringify({ status: 200 }), { status: 200 });
+    }) as typeof fetch;
+    const delivery = createDelivery({ fetch: fetchFn, sleep: async () => undefined, storage, fallbackUrl: "/x", report: () => undefined });
+    const p = buildPayload(decision, { action: "revise", text: NOTE }, new Date(), "QA");
+    expect((await delivery.revise(p)).ok).toBe(true);
+    await delivery.answer(p);
+    expect(loadAnswers(storage)).toEqual({});
+    expect(bodies.map((b) => JSON.parse(b).action)).toEqual(["revise", "revise"]);
+  });
+
+  it("a parked revise keeps the card off his turn (in progress); a redraft makes it his turn again", () => {
+    const ask = { id: `${decision.id}:revise:2026-11-26T20:10:00.000Z`, at: "2026-11-26T20:10:00.000Z", item_key: `decision:${decision.id}`, label: "Slack", kind: "revise" as const, text: NOTE };
+    const parked = { ...decision, revise_pending: { at: ask.at, note: NOTE } };
+    const [t] = buildTopics({ decisions: [parked], asks: [ask], details: {} }, {}, () => true);
+    expect(t.open).toHaveLength(0);
+    expect(t.group).toBe("progress");
+    const [t2] = buildTopics({ decisions: [{ ...decision, slack: { ...decision.slack!, text: "new" } }], asks: [ask], details: {} }, {}, () => true);
+    expect(t2.group).toBe("you");
+    expect(t2.open).toHaveLength(1);
   });
 });

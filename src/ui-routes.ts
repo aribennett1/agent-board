@@ -144,7 +144,7 @@ export function derivedDecisions(db: DatabaseSync): Json[] {
 export function askIdOf(p: Json): string | null {
   if (p.event === 'item.message') return isId(p.message_id) ? p.message_id : null;
   if (!isId(p.decision_id)) return null;
-  if (p.event === 'decision.answered') return `${p.decision_id}:answer`;
+  if (p.event === 'decision.answered') return p.action === 'revise' ? `${p.decision_id}:revise:${p.answered_at}` : `${p.decision_id}:answer`;
   if (p.event === 'decision.clarify') return `${p.decision_id}:clarify:${p.clicked_at}`;
   if (p.event === 'decision.not_relevant') return `${p.decision_id}:not-relevant`;
   return null;
@@ -173,7 +173,7 @@ export { deliveryLogEntry };
 /** The text a person typed or picked, from any board payload. */
 export function payloadText(p: Json): string {
   if (p.event === 'decision.answered') {
-    if (p.action === 'send' && isStr(p.text)) return p.text;
+    if ((p.action === 'send' || p.action === 'revise') && isStr(p.text)) return p.text;
     return isStr(p.custom_text) ? p.custom_text : Array.isArray(p.answer_label) ? p.answer_label.join(', ') : String(p.answer_label ?? '');
   }
   if (p.event === 'decision.clarify') return 'Please explain this better.';
@@ -327,8 +327,9 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     if (target && (p.event === 'decision.answered' || p.event === 'decision.clarify' || p.event === 'decision.not_relevant')) {
       const text = payloadText(p);
       if (text.trim()) addNote(db, { task: target.task, author: 'human', kind: p.event === 'decision.answered' ? 'answer' : 'info', body: text }, clock);
-      if (p.event === 'decision.answered') markDerived(db, p.decision_id, 'answered_at', clock.now().toISOString());
-      if (target.card && p.event !== 'decision.clarify') db.prepare('UPDATE cards SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL').run(clock.now().toISOString(), target.card);
+      const final = p.event === 'decision.answered' && p.action !== 'revise';
+      if (final) markDerived(db, p.decision_id, 'answered_at', clock.now().toISOString());
+      if (target.card && p.event !== 'decision.clarify' && (p.event !== 'decision.answered' || final)) db.prepare('UPDATE cards SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL').run(clock.now().toISOString(), target.card);
       local = true;
     }
 

@@ -21,6 +21,7 @@ import {
   type AppAnswers,
   type AppChoice,
   type AppMessages,
+  isReviseChoice,
   type MessageRecord,
   type ReviewPayload,
 } from "./delivery";
@@ -62,6 +63,7 @@ import { headerDate } from "./stamp";
 import { useLiveBoard, useLiveReady } from "./useLiveBoard";
 import { useTurnSounds } from "./useTurnSounds";
 import { raisedByOf } from "./raisedBy";
+import { isRevisePending } from "./SlackDraft";
 import { SoundControl } from "./SoundControl";
 import { useNow } from "./useNow";
 import { needsYou } from "./visibility";
@@ -248,6 +250,12 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
         payload = buildPayload(decision, pick, new Date(), toBot);
       } catch {
         return; // The card only offers valid picks; ignore anything else rather than record it.
+      }
+      // A revise note on a draft card goes to the bot unstored: the card stays open until the bot redrafts it.
+      if (isReviseChoice(pick)) {
+        toast(`Sent to ${toBot ?? raisedByOf(decision) ?? "the bot"}: revise the draft (nothing posted)`);
+        void delivery.revise(payload);
+        return;
       }
       toast(`Answered: ${choiceText(payload)}`);
       void delivery.answer(payload);
@@ -463,7 +471,9 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
       .map((d) => (priorityOverride[d.id] ? { ...d, priority: priorityOverride[d.id] } : d))
       .filter((d) => !isPerFindingReview(d) || !allFindingsAnswered(d, board.asks, answersForCard(d.id, findingLocals))),
   );
-  const queue = openDecisions.filter((d) => d.section !== "assistant");
+  // A draft card with his revise note parked stays open (in progress) but is not his turn until the bot redrafts it.
+  const turnDecisions = openDecisions.filter((d) => !isRevisePending(d));
+  const queue = turnDecisions.filter((d) => d.section !== "assistant");
   // Without a webhook, pending messages also explain the "not set up" marker.
   const marker = deliveryMarker(webhookConfigured ? answers : { ...answers, ...messages }, webhookConfigured);
 
@@ -973,7 +983,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
   // Eric's turn items: every open question on a topic plus every open card. A new one plays its bot's sound.
   const turnItems = [
     ...topics.flatMap((t) => t.open.map((q) => ({ key: q.uid, bot: q.raisedBy ?? t.raisedBy }))),
-    ...openDecisions.map((d) => ({ key: `decision:${d.id}`, bot: raisedByOf(d, details) })),
+    ...turnDecisions.map((d) => ({ key: `decision:${d.id}`, bot: raisedByOf(d, details) })),
   ];
   useNeedsYouBadge(turnItems.map((t) => t.bot));
   useTurnSounds(turnItems, useLiveReady());

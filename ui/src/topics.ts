@@ -217,6 +217,9 @@ export function buildTopics(
         continue;
       }
       if (d.answer || !isOpenDecision(d)) continue;
+      // His revise note on a draft card is with the bot: the card stays in progress, off his turn, until the bot
+      // re-raises a changed draft (the board then drops revise_pending).
+      if (d.revise_pending?.note) continue;
       const norm = (s: string) => s.trim().toLowerCase().replace(/\s+/g, " ");
       const prior = board.decisions.find((p) =>
         p.id !== d.id && p.answer &&

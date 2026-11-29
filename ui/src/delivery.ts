@@ -36,8 +36,9 @@ export type WebhookPayload = {
   answered_at: string;
   // The bot the answer is sent to (the card's author, or the one picked beside the send button).
   to_bot?: string;
-  // Slack draft cards: "send" posts this exact text once; "decline" means do not post.
-  action?: "send" | "decline";
+  // Draft cards (Slack today): "send" posts this exact text once; "decline" means do not post; "revise" means do not post,
+  // rewrite the draft from his note (text, verbatim) and re-raise the same card. A revise is never a final answer.
+  action?: DraftAction;
   text?: string;
 };
 
@@ -87,13 +88,22 @@ export type ReviewPayload = {
 };
 
 // What the user picked in the app: one option id, several option ids (multiSelect), their own text,
-// or Send / Don't send on a Slack draft (the text is whatever they left in the preview).
-export type SlackChoice = { action: "send"; text: string } | { action: "decline" };
+// or Send / Don't send / revise on a draft card. Send: the text is whatever they left in the preview. Revise: the text is
+// their note telling the bot what to change; nothing is posted and the card stays open until the bot redrafts.
+export type DraftAction = "send" | "decline" | "revise";
+export type SlackChoice = { action: "send"; text: string } | { action: "decline" } | { action: "revise"; text: string };
 export type AppChoice = string | string[] | { custom: string } | SlackChoice;
 
 export function isSlackChoice(pick: AppChoice): pick is SlackChoice {
   return typeof pick === "object" && !Array.isArray(pick) && "action" in pick;
 }
+
+/** A revise note on a draft card: delivered to the bot but never stored as an answer (the card stays open). */
+export function isReviseChoice(pick: AppChoice): pick is { action: "revise"; text: string } {
+  return isSlackChoice(pick) && pick.action === "revise";
+}
+
+export const REVISE_LABEL = "Revise the draft (don't send)";
 
 // Every card takes a free-form answer now (the owner, Nov 24); allowCustom is kept in the type only for old files.
 const customAllowed = (_d: Decision) => true;
@@ -102,6 +112,10 @@ const customAllowed = (_d: Decision) => true;
 export function toChoice(decision: Decision, pick: AppChoice): Choice {
   if (isSlackChoice(pick)) {
     if (pick.action === "decline") return { answer: "decline", answer_label: "Don't send" };
+    if (pick.action === "revise") {
+      if (!pick.text.trim()) throw new Error("Revise note is blank");
+      return { answer: "revise", answer_label: REVISE_LABEL };
+    }
     const text = pick.text.trim();
     if (!text) throw new Error("Slack message is blank");
     return { answer: "send", answer_label: "Send to Slack" };
@@ -230,7 +244,7 @@ export function buildPayload(decision: Decision, pick: AppChoice, now: Date, toB
     answered_by: "app",
     answered_at: now.toISOString(),
     ...("custom_text" in choice ? { custom_text: choice.custom_text } : {}),
-    ...(isSlackChoice(pick) ? { action: pick.action, ...(pick.action === "send" ? { text: pick.text.trim() } : {}) } : {}),
+    ...(isSlackChoice(pick) ? { action: pick.action, ...(pick.action !== "decline" ? { text: pick.text.trim() } : {}) } : {}),
     ...(toBot ? { to_bot: toBot } : {}),
   } as WebhookPayload;
 }
@@ -423,6 +437,8 @@ export function createDelivery(deps: DeliveryDeps) {
 
   // Stores a new app answer as pending, then delivers it.
   function answer(payload: WebhookPayload): Promise<void> {
+    // A revise note is not an answer: storing it would close the card here. Deliver it unstored instead.
+    if (payload.action === "revise") return sendOnce(payload).then(() => undefined);
     const recs = loadAnswers(deps.storage);
     answers.write({
       ...recs,
@@ -459,7 +475,7 @@ export function createDelivery(deps: DeliveryDeps) {
 
   // Sends one unstored request with the shared retry cycle and resolves with how it ended.
   // Each attempt is reported with the event and decision id only, never the question or context text.
-  async function sendOnce(payload: ClarifyPayload | NotRelevantPayload | ReviewPayload): Promise<ClarifyResult> {
+  async function sendOnce(payload: ClarifyPayload | NotRelevantPayload | ReviewPayload | WebhookPayload): Promise<ClarifyResult> {
     const body = JSON.stringify(payload);
     let result: ClarifyResult = { ok: false, http: null, via: "direct" };
     for (let i = 0; i < delays.length; i++) {
@@ -468,7 +484,8 @@ export function createDelivery(deps: DeliveryDeps) {
       const ok = http !== null && http >= 200 && http < 300;
       const last = i === delays.length - 1;
       result = { ok, http, via };
-      report({ event: payload.event, decision_id: payload.decision_id, http, via, attempt: i + 1, status: ok ? "delivered" : last ? "failed" : "retrying", at: now().toISOString() });
+      const head = payload.event === "decision.answered" ? { answer: payload.answer, answer_label: payload.answer_label } : {};
+      report({ event: payload.event, decision_id: payload.decision_id, ...head, http, via, attempt: i + 1, status: ok ? "delivered" : last ? "failed" : "retrying", at: now().toISOString() } as DeliveryReport);
       if (ok) break;
     }
     return result;
@@ -482,5 +499,12 @@ export function createDelivery(deps: DeliveryDeps) {
   // A review comment answer (post, skip or note). Nothing is stored; the caller marks the comment once this is ok.
   const review = (payload: ReviewPayload): Promise<ClarifyResult> => sendOnce(payload);
 
-  return { answer, clarify, notRelevant, review, deliver: answers.deliver, deliverPending, message, deliverMessage: messages.deliver, deliverPendingMessages };
+  // A revise note on a draft card. Never stored with the answers: a stored answer would close the card in this browser,
+  // and a revise keeps it open until the bot redrafts. The board parks the note on the card (revise_pending).
+  const revise = (payload: WebhookPayload): Promise<ClarifyResult> => {
+    if (payload.action !== "revise") throw new Error("revise() takes only a revise payload");
+    return sendOnce(payload);
+  };
+
+  return { answer, clarify, notRelevant, review, revise, deliver: answers.deliver, deliverPending, message, deliverMessage: messages.deliver, deliverPendingMessages };
 }

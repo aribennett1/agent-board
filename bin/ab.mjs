@@ -71,6 +71,9 @@
 //                                                      taps Send to Slack or Don't send. The answer payload is
 //                                                      {event:"decision.answered", action:"send"|"decline", text?, ...} and goes
 //                                                      to the raising bot, which posts that exact text once, and only after Send.
+//                                                      action:"revise" (text = Eric's note, verbatim) means REVISE THE DRAFT,
+//                                                      DON'T SEND: post nothing, then re-raise the same id with a new slack.text.
+//                                                      The card stays open (revise_pending) until that re-raise.
 //                                                      slack.text must start with "This is Eric's bot posting on his behalf."
 //                                                      A bot must never post to Slack without this card's Send answer.
 //                                                      Same group/card_ref/id-prefix rules as raise. -> {"ok","board":"live","card":{...}}
@@ -211,7 +214,7 @@ import { isSlackDraft, normalizeSlack, slackDraftError } from "../src/slack-draf
 import { applyQuietSwap, quietSwapText } from "../src/quiet-swap.ts";
 import { contextInBodyError, missingContext, missingContextError, recoverBoardContext, splitBoardContext } from "../src/comment-context.ts";
 import { carryDeclined, declinedForPr, declinedOf } from "../src/declined.ts";
-import { healAnswers, settleDecision } from "../src/answered.ts";
+import { carryRevisePending, healAnswers, markRevisePending, settleDecision } from "../src/answered.ts";
 import { carryPendingBot, findingNumber, healNotes, markNotePending } from "../src/finding-notes.ts";
 import { backfillAnswers, hydrateRows, markAnswered, storeRows } from "../src/review-rows.ts";
 
@@ -812,10 +815,15 @@ function askOfBase(p, b) {
     const base = { item_key: "decision:" + p.decision_id, label: short(d?.title ?? d?.question ?? p.question ?? p.decision_id) };
     if (p.event === "decision.clarify") return { id: `${p.decision_id}:clarify:${p.clicked_at}`, at: p.clicked_at, ...base, kind: "click", text: "Explain this better" };
     if (p.event === "decision.not_relevant") return { id: `${p.decision_id}:not-relevant`, at: p.cleared_at, ...base, kind: "click", text: "Not relevant anymore" };
+    // A revise note on a draft card: his words verbatim, its own ask id (never ":answer"), so nothing reads it as a Send.
+    if (p.action === "revise") {
+      if (!nonBlank(p.text) || !nonBlank(p.answered_at)) return null;
+      return { id: `${p.decision_id}:revise:${p.answered_at}`, at: p.answered_at, ...base, kind: "revise", action: "revise", text: short(p.text) };
+    }
     const custom = p.answer === "custom";
     const label = Array.isArray(p.answer_label) ? p.answer_label.join(", ") : short(p.answer_label);
     const text = p.action === "send" ? short(p.text ?? p.custom_text ?? label) : p.action === "decline" ? (label || "Don't send") : custom ? short(p.custom_text ?? label) : label;
-    return { id: `${p.decision_id}:answer`, at: p.answered_at, ...base, kind: custom ? "custom" : "answer", text };
+    return { id: `${p.decision_id}:answer`, at: p.answered_at, ...base, kind: custom ? "custom" : "answer", text, ...(p.action === "send" || p.action === "decline" ? { action: p.action } : {}) };
   }
   if (p.event === "review.answer") {
     if (!nonBlank(p.repo) || !Number.isInteger(p.pr) || !nonBlank(p.comment_id)) return null;
@@ -844,7 +852,7 @@ function askOfBase(p, b) {
     return { id: `${p.decision_id}:${p.action}:${p.answered_at}`, at: p.answered_at, item_key: `pr:${p.repo}/${p.pr}`, label: `${p.repo} #${p.pr}`, link: p.pr_link, kind: "review", text, ref: `${p.repo}#${p.pr}:${p.comment_id}` };
   }
   if (nonBlank(p.id) && nonBlank(p.item_key) && nonBlank(p.text) && nonBlank(p.at)) {
-    const a = { id: p.id, at: p.at, item_key: p.item_key, label: short(p.label) || p.item_key, kind: ["note", "answer", "custom", "click", "review"].includes(p.kind) ? p.kind : "note", text: short(p.text) };
+    const a = { id: p.id, at: p.at, item_key: p.item_key, label: short(p.label) || p.item_key, kind: ["note", "answer", "custom", "click", "review", "revise"].includes(p.kind) ? p.kind : "note", text: short(p.text) };
     for (const k of ["link", "reply_to", "ref"]) if (nonBlank(p[k])) a[k] = p[k];
     return a;
   }
@@ -1206,6 +1214,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const k = f.b.decisions.findIndex((x) => x.id === d.id);
   if (k < 0 && SQL && sql().prepare("SELECT 1 FROM archive_cards WHERE card_id = ?").get(d.id)) die(4, "refusing: " + d.id + " was answered and archived; use a new id only for a genuinely new decision");
   if (k >= 0 && f.b.decisions[k].answer) die(4, "refusing: " + d.id + " is already answered; never restore an answered decision");
+  // His revise note stays parked until the bot re-raises with a changed draft; then it is his turn again.
+  carryRevisePending(k >= 0 ? f.b.decisions[k] : undefined, d);
   if (Array.isArray(d.post_comments)) carryPendingBot(k >= 0 ? f.b.decisions[k].post_comments : undefined, d.post_comments, findingNumber, new Date(), true);
   // A re-raise updates the finding's existing row: keep each finding's row reference by number (same file).
   if (k >= 0 && Array.isArray(d.post_comments)) d.post_comments.forEach((c, i) => {
@@ -1557,7 +1567,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const asks = Array.isArray(f.b.asks) ? f.b.asks : [];
   // A card answer is stored on the card here, in the same write that records the ask, so the answer survives a refresh,
   // another browser and a bot re-raise. A browser re-sending an answer the board already has heals a card that missed it.
-  const noted = markNotePending(f.b, p) || markAnswered(f.b, p);
+  // A revise note on a draft card parks on the card (revise_pending) and never settles it.
+  const noted = markNotePending(f.b, p) || markAnswered(f.b, p) || markRevisePending(f.b, p);
   const settled = settleDecision(f.b.decisions?.find((x) => x.id === p.decision_id), p) || noted;
   if (asks.some((x) => x.id === a.id)) {
     if (settled) { save(f, f.b); log({ op: noted ? "note-pending" : "answer", id: p.decision_id, by: "app", healed: true }); }

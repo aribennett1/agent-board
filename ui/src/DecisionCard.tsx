@@ -374,7 +374,7 @@ export function DecisionCard({
           onAnswer={onAnswerFinding ?? (async () => false)}
         />
       ) : isSlackDraft(decision) ? (
-        <SlackDraftBlock decision={decision} onAnswer={callAnswer} />
+        <SlackDraftBlock decision={decision} onAnswer={callAnswer} bot={to} />
       ) : (
         <>
       {!isCommentEdit(decision) && (

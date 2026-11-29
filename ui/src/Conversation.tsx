@@ -1,7 +1,7 @@
 import { useRef, useState, type ReactNode } from "react";
 import type { Decision, ItemDetail, Priority, ReplyQuestion, TicketBrief as Brief } from "./data/types";
 import { TicketBrief } from "./TicketBrief";
-import { isSlackChoice, type AppChoice } from "./delivery";
+import { isReviseChoice, isSlackChoice, type AppChoice } from "./delivery";
 import type { AnsweredQuestion, Topic, TopicQuestion } from "./topics";
 import { summaryLine } from "./topics";
 import { clockTime, NoteBox } from "./ItemExpand";
@@ -343,7 +343,7 @@ function HomeDecision({ d, a, chrome, onDone, index }: { d: Decision; a: Answere
   const said = (pick: AppChoice) => {
     if (typeof pick === "string") return d.options.find((o) => o.id === pick)?.label ?? pick;
     if (Array.isArray(pick)) return pick.map((id) => d.options.find((o) => o.id === id)?.label ?? id).join(", ");
-    if (isSlackChoice(pick)) return pick.action === "send" ? pick.text : "Don't send";
+    if (isSlackChoice(pick)) return pick.action === "decline" ? "Don't send" : pick.text;
     return pick.custom;
   };
   const extras = chrome.extras?.(d) ?? {};
@@ -354,6 +354,9 @@ function HomeDecision({ d, a, chrome, onDone, index }: { d: Decision; a: Answere
       enableSendTo
       onAnswer={(card, pick, toBot) => {
         a.onAnswerDecision(card, pick, toBot);
+        // A revise note keeps the draft card on screen (waiting on the bot): it is not a final answer, and hiding it here
+        // would keep a re-raised draft hidden too. The board moves it to In progress once it records the note.
+        if (isReviseChoice(pick)) return;
         onDone(said(pick), toBot);
       }}
       onClarify={chrome.onClarify}

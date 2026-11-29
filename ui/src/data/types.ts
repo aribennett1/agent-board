@@ -136,6 +136,9 @@ export type Decision = {
   // slack_draft: a Slack message preview with Send to Slack / Don't send. Missing means an ordinary decision.
   kind?: "slack_draft";
   slack?: SlackDraft;
+  // His "tell the bot what to change" note on a draft card, parked until the bot re-raises with a changed draft. The card
+  // stays open but off his turn meanwhile. Never an answer and never a Send.
+  revise_pending?: { at: string; note: string };
   // Short bold topic shown at the top of the card. ab raise requires it; answered and older cards lack it.
   title?: string;
   card_ref: string | null;
@@ -293,7 +296,7 @@ export type Ask = {
   item_key: string;
   label: string;
   link?: string;
-  kind: "note" | "answer" | "custom" | "click" | "review";
+  kind: "note" | "answer" | "custom" | "click" | "review" | "revise";
   text: string;
   // The check state the server derives: sent (saved), delivered (the wake webhook took it), read (the assistant ran ab on the item).
   status?: "sent" | "delivered" | "read";
