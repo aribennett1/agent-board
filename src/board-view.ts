@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { buildTopics, choiceText, diffBoard, fingerprint, flattenBoard, needsYou, prPath, sameSha, slug, staleContext } from './ui-modules.ts';
+import { allFindingsAnswered, buildTopics, choiceText, diffBoard, fingerprint, flattenBoard, isPerFindingReview, needsYou, prPath, sameSha, slug, staleContext } from './ui-modules.ts';
 
 // What GET /__ab/board sends by default: only what Eric can see without opening "Show done". Done topics (the same
 // test the Home tab uses, by running its own topics.ts), cards that no topic shows, details nothing points at,
@@ -33,7 +33,23 @@ function labelsOf(b: Json, glance: Set<string>): Record<string, { label: string 
   return out;
 }
 
-type Split = { topics: Topic[]; hidden: Topic[]; hiddenKeys: Set<string>; onScreenKeys: Set<string>; openIds: Set<string> };
+type Split = { decisions: Json[]; topics: Topic[]; hidden: Topic[]; hiddenKeys: Set<string>; onScreenKeys: Set<string>; openIds: Set<string> };
+
+/**
+ * The cards with `settled: true` on every per-finding review card whose findings are all settled in the stored board:
+ * posted or skipped, answered on its row (either view), parked with the bot, or a Post / Don't post he sent on the card.
+ * Such a card never gets d.answer, so without this the page had to work it out from whatever asks and hydrated rows
+ * the payload happened to carry, and an answered card came back when they were missing. Decided here from the whole
+ * board (every ask, rows hydrated on read); recomputed on every read, never stored. A rewrite that reopens a finding
+ * (the bot answers his note) clears it.
+ */
+export function withSettled(b: Json): Json[] {
+  const asks = arr(b.asks);
+  return arr(b.decisions).map((d) => {
+    const { settled: _stale, ...rest } = d;
+    return !d.answer && isPerFindingReview(rest) && allFindingsAnswered(rest, asks) ? { ...rest, settled: true } : rest;
+  });
+}
 
 /** A topic still has a card or a PR/ticket item; leftover asks for a card that left the board do not count. */
 function topicHasItem(t: Topic, knownIds: Set<string>): boolean {
@@ -43,7 +59,7 @@ function topicHasItem(t: Topic, knownIds: Set<string>): boolean {
 /** Which topics are done and safe to leave out: no open card, no live card grouped under them. A PR or ticket row on
  * the tabs stays in glance; its done conversation is paged from /__ab/board/done (and /__ab/pr-detail when the row opens). */
 export function splitBoard(b: Json): Split {
-  const decisions = arr(b.decisions);
+  const decisions = withSettled(b);
   const knownIds = new Set(decisions.map((d) => String(d.id)));
   const openIds = new Set((needsYou(decisions, {}, staleContext(b)) as Json[]).map((d) => String(d.id)));
   const glance = glanceKeys(b);
@@ -61,7 +77,7 @@ export function splitBoard(b: Json): Split {
   const hiddenKeys = new Set(hidden.flatMap((t) => [t.key, ...t.keys]));
   // Your-turn and in-progress topics that still have a card or a PR/ticket item: these are what Home shows without Show done.
   const onScreenKeys = new Set(topics.filter((t) => t.group !== 'done' && topicHasItem(t, knownIds)).flatMap((t) => [t.key, ...t.keys]));
-  return { topics, hidden, hiddenKeys, onScreenKeys, openIds };
+  return { decisions, topics, hidden, hiddenKeys, onScreenKeys, openIds };
 }
 
 const norm = (s: unknown) => String(s ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
@@ -79,10 +95,9 @@ function withAlreadyDecided(d: Json, all: Json[], kept: Set<string>): Json {
 
 /** The default board: open and in-progress topics, PR and ticket rows, uncleared notifications. */
 export function liveView(b: Json): Json {
-  const { topics, hidden, hiddenKeys, onScreenKeys, openIds } = splitBoard(b);
+  const { decisions: all, topics, hidden, hiddenKeys, onScreenKeys, openIds } = splitBoard(b);
   // A topic's own key can be an item it merged into (ticket:PROJ-n); the card shows that item's details.
   const shown = new Set(topics.flatMap((t) => [t.key, ...t.keys]).filter((k) => !hiddenKeys.has(k)));
-  const all = arr(b.decisions);
   // A card stays when a topic shows it or it is open; cards no topic shows (superseded, stale) are not rendered anywhere.
   const decisions = all.filter((d) => shown.has(`decision:${d.id}`) || openIds.has(String(d.id)));
   const kept = new Set(decisions.map((d) => String(d.id)));
@@ -114,7 +129,7 @@ export function liveView(b: Json): Json {
 
 /** One page of the done topics left out of the default board, newest activity first, with everything they need to render. */
 export function doneView(b: Json, o: { bot?: string; offset?: number; limit?: number } = {}): Json {
-  const { hidden } = splitBoard(b);
+  const { decisions: all, hidden } = splitBoard(b);
   const list = hidden.filter((t) => !o.bot || (t.raisedBy ?? UNKNOWN_BOT) === o.bot).sort((x, y) => (x.at < y.at ? 1 : x.at > y.at ? -1 : x.key < y.key ? -1 : 1));
   const offset = Math.max(0, o.offset ?? 0);
   const limit = Math.min(200, Math.max(1, o.limit ?? 20));
@@ -123,7 +138,7 @@ export function doneView(b: Json, o: { bot?: string; offset?: number; limit?: nu
   return {
     total: list.length, offset, limit, has_more: offset + page.length < list.length,
     topics: page.map((t) => t.key),
-    decisions: arr(b.decisions).filter((d) => keys.has(`decision:${d.id}`)),
+    decisions: all.filter((d) => keys.has(`decision:${d.id}`)),
     asks: arr(b.asks).filter((a) => keys.has(String(a.item_key))),
     details: Object.fromEntries(Object.entries((b.details ?? {}) as Json).filter(([k]) => keys.has(k))),
   };

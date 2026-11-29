@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createApp } from '../src/server.ts';
 import { liveView, doneView, prDetail } from '../src/board-view.ts';
+import { allFindingsAnswered, applyDelta, flattenBoard, isPerFindingReview, needsYou, staleContext, unflattenBoard } from '../src/ui-modules.ts';
 import { env } from './helpers.ts';
 
 // The live board sends only what Eric can see without opening Show done; done topics, PR descriptions and old
@@ -99,7 +100,10 @@ test('an open review card keeps its finding asks even after the bot replies', ()
   const review = card('qa-review', {
     title: 'Review comments for #9',
     question: 'Which comments should ops post?',
-    post_comments: [{ n: 1, label: 'c1', path: 'a.php', line: 10, body: 'fix this', post_text: 'fix this' }],
+    post_comments: [
+      { n: 1, label: 'c1', path: 'a.php', line: 10, body: 'fix this', post_text: 'fix this' },
+      { n: 2, label: 'c2', path: 'b.php', line: 4, body: 'and this', post_text: 'and this' },
+    ],
   });
   const b = {
     ...BOARD,
@@ -108,8 +112,75 @@ test('an open review card keeps its finding asks even after the bot replies', ()
     details: { ...BOARD.details, 'decision:qa-review': { thread: [{ at: '2026-11-26T09:06:00Z', text: 'Posted c1.' }] } },
   };
   const v = liveView(b);
-  assert.ok(v.decisions.some((d: any) => d.id === 'qa-review'));
+  const shown = v.decisions.find((d: any) => d.id === 'qa-review');
+  assert.ok(shown, 'finding #2 is still his to answer');
+  assert.equal(shown.settled, undefined);
   assert.ok(v.asks.some((a: any) => a.id === 'qa-review:1:post'));
+});
+
+// The page's your-turn test (App.tsx openDecisions): needsYou, then a review card leaves the queue when every finding is settled.
+function yourTurnIds(b: any): string[] {
+  return (needsYou(b.decisions, {}, staleContext(b)) as any[])
+    .filter((d) => !isPerFindingReview(d) || !allFindingsAnswered(d, b.asks))
+    .map((d) => d.id).sort();
+}
+
+test('an answered review card stays answered on first load and after a ?since refresh, even when the payload lacks the asks and rows that settled it', async () => {
+  const e = setup();
+  // c1 posted, c2 answered on its row (Reviews tab), c3 settled only by his Don't post on the card. PR 9 is not on the
+  // tabs, so its drafted review (the rows) is not in the live payload.
+  const reviewCard = card('qa-settled', {
+    title: 'Review comments for #9', question: 'Which comments should ops post?', group: 'pr:rows-backend/9',
+    post_comments: [{ n: 1, label: 'c1', review: 'c1' }, { n: 2, label: 'c2', review: 'c2' }, { n: 3, label: 'c3', review: 'c3' }],
+  });
+  const openReview = card('qa-open-review', {
+    title: 'Review comments for #10', question: 'Which comments should ops post?', group: 'pr:rows-backend/10',
+    post_comments: [{ n: 1, label: 'c1', path: 'x.php', line: 2, body: 'still open', context: 'why', status: 'pending' }],
+  });
+  const row = (id: string, extra: object = {}) => ({ id, severity: 'low', path: `${id}.php`, line: 3, context: 'why', body: `fix ${id}`, status: 'pending', ...extra });
+  const doc = {
+    ...BOARD,
+    decisions: [reviewCard, openReview, card('planner-open')],
+    asks: [{ id: 'qa-settled:3:skip:2026-11-29T00:40:00.000Z', at: '2026-11-29T00:40:00.000Z', item_key: 'decision:qa-settled', label: 'Review comments for #9', kind: 'review', text: "Finding #3 (c3.php:3): Don't post", ref: 'qa-settled:3' }],
+    details: {},
+    reviews: [{ repo: 'rows-backend', pr: 9, comments: [row('c1', { status: 'posted', url: 'https://github.com/ROWSHR/rows-backend/pull/9#r1' }), row('c2', { answered: { at: '2026-11-29T00:38:00.000Z', action: 'post' } }), row('c3')] }],
+  };
+  e.put(doc);
+
+  const first = await e.get('/__ab/board');
+  assert.deepEqual(yourTurnIds(first), ['planner-open', 'qa-open-review'], 'first load: only the genuinely open asks are his turn');
+  assert.ok(!first.reviews.some((r: any) => r.pr === 9), 'the rows for PR 9 stay out of the live payload');
+  // His last word is newest, so the card is still shown (In progress), and the server says it is answered.
+  const settled = first.decisions.find((d: any) => d.id === 'qa-settled');
+  assert.equal(settled?.settled, true);
+  // Whatever the payload carries, the card stays answered: no asks, and findings that are bare row references.
+  const bare = { ...first, asks: [], decisions: first.decisions.map((d: any) => (d.id === 'qa-settled' ? { ...d, post_comments: d.post_comments.map(({ n, label, review }: any) => ({ n, label, review })) } : d)) };
+  assert.deepEqual(yourTurnIds(bare), ['planner-open', 'qa-open-review']);
+
+  // A bot raises a new card; the page refreshes with ?since and merges the change into what it has.
+  e.put({ ...doc, decisions: [...doc.decisions, card('engineer-new')] });
+  const { rev, ...firstBoard } = first;
+  const delta = await e.get(`/__ab/board?since=${rev}`);
+  assert.equal(delta.delta, true);
+  const merged = applyDelta(flattenBoard(firstBoard, rev), delta);
+  assert.ok(merged, 'the delta fits');
+  assert.deepEqual(yourTurnIds(unflattenBoard(merged)), ['engineer-new', 'planner-open', 'qa-open-review'], 'after the refresh the answered card is still not his turn');
+
+  // ?view=all is the stored board, unchanged: no settled stamp.
+  const all = await e.get('/__ab/board?view=all');
+  assert.equal(all.decisions.find((d: any) => d.id === 'qa-settled').settled, undefined);
+});
+
+test('a review card reopened by a rewrite after his note is his turn again (a genuinely new ask is never hidden)', () => {
+  const review = card('qa-rewritten', {
+    title: 'Review comments for #9', question: 'Which comments should ops post?', group: 'pr:rows-backend/9',
+    // He left a note, QA rewrote the comment (revision_at after the note, pending_bot cleared): Post / Don't post again.
+    post_comments: [{ n: 1, label: 'c1', path: 'a.php', line: 1, context: 'why', body: 'rewritten', status: 'pending', revision_at: '2026-11-29T00:50:00.000Z' }],
+  });
+  const b = { ...BOARD, decisions: [review], details: {}, asks: [{ id: 'qa-rewritten:1:note:x', at: '2026-11-29T00:45:00.000Z', item_key: 'decision:qa-rewritten', label: 'r', kind: 'review', text: 'Finding #1 (a.php:1): say it shorter', ref: 'qa-rewritten:1' }] };
+  const v = liveView(b);
+  assert.equal(v.decisions.find((d: any) => d.id === 'qa-rewritten')?.settled, undefined);
+  assert.deepEqual(yourTurnIds(v), ['qa-rewritten']);
 });
 
 test('an open card keeps the answer of an earlier card with the same question when that card is left out', () => {

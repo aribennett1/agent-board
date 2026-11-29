@@ -208,9 +208,13 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
 
   // On load, after every live update of board.ts, and when the window comes back:
   // drop app answers the file has taken over, then retry any answer or message not yet delivered.
+  // Not before the first live board lands: the bundled seed has no cards, so every delivered answer would look like
+  // "its card left the board" and be dropped on each refresh, before the once-per-load resend below could heal a card
+  // the server missed.
+  const liveReady = useLiveReady();
   useEffect(() => {
     const retry = () => {
-      void delivery.deliverPending(board);
+      if (liveReady) void delivery.deliverPending(board);
       void delivery.deliverPendingMessages();
     };
     const onVisible = () => {
@@ -229,7 +233,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
       document.removeEventListener("visibilitychange", onVisible);
       window.removeEventListener("storage", onStorage);
     };
-  }, [delivery, board]);
+  }, [delivery, board, liveReady]);
 
   const toast = useCallback((text: string) => {
     const id = Date.now() + Math.random();

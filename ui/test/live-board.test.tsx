@@ -144,6 +144,22 @@ describe("live board (useLiveBoard in App)", () => {
     expect(shownIds()).toEqual(["two"]);
   });
 
+  it("a page load keeps a delivered answer until the live board arrives, so a card the server has not closed stays answered", async () => {
+    // He answered "three" before the refresh; the server has the card but not (yet) its answer. The bundled board the
+    // page starts from does not have "three", which must not count as "its card left the board".
+    const payload = { event: "decision.answered", decision_id: "three", answer: "yes", answer_label: "Yes", answered_at: "2026-11-10T10:00:00.000Z" };
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ three: { payload, status: "delivered", attempts: 1, last_http: 200, last_at: "2026-11-10T10:00:01.000Z" } }));
+    served = { ...initial, decisions: [d("one"), d("two"), d("three")] };
+    version++;
+    await renderApp();
+    expect(shownIds()).toEqual(["one", "two"]);
+    expect(Object.keys(JSON.parse(window.localStorage.getItem(STORAGE_KEY)!))).toEqual(["three"]);
+    // Once the board stores the answer, the local copy goes.
+    await update({ ...initial, decisions: [d("one"), d("two"), d("three", { answer: ans("app") })] });
+    expect(JSON.parse(window.localStorage.getItem(STORAGE_KEY)!)).toEqual({});
+    expect(shownIds()).toEqual(["one", "two"]);
+  });
+
   it("changes a card's added/updated stamp when a newer board arrives, without a reload", async () => {
     vi.setSystemTime(new Date("2026-11-10T20:00:00.000Z"));
     await renderApp();

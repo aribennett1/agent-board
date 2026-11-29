@@ -5,7 +5,7 @@ import { registerHooks } from 'node:module';
 // resolve hook adds ".ts" for relative imports made from inside ui/src, and nothing else.
 //
 // WARNING: Node runs these UI files directly with type stripping, so the server breaks at startup if any of them
-// (topics, visibility, triage, delivery, messages, others, boardDelta, and everything they import) gains:
+// (topics, visibility, triage, delivery, messages, others, boardDelta, reviewFindings, and everything they import) gains:
 //   - a runtime import of a .tsx file or a React/DOM module (`import type` is fine, it is erased),
 //   - TypeScript-only syntax that cannot just be erased: enum, namespace, constructor parameter properties,
 //     `import x = require()`, or JSX,
@@ -25,8 +25,8 @@ registerHooks({
 type Fn = (...args: any[]) => any;
 const ui = async (name: string): Promise<Record<string, Fn>> => import(new URL(`../ui/src/${name}.ts`, import.meta.url).href);
 
-const [topics, visibility, triage, delivery, messages, others, delta] = await Promise.all(
-  ['topics', 'visibility', 'triage', 'delivery', 'messages', 'others', 'boardDelta'].map(ui),
+const [topics, visibility, triage, delivery, messages, others, delta, findings] = await Promise.all(
+  ['topics', 'visibility', 'triage', 'delivery', 'messages', 'others', 'boardDelta', 'reviewFindings'].map(ui),
 );
 
 export const buildTopics = topics.buildTopics;
@@ -39,3 +39,7 @@ export const prPath = others.prPath;
 export const flattenBoard = delta.flattenBoard;
 export const fingerprint = delta.fingerprint;
 export const diffBoard = delta.diffBoard;
+export const applyDelta = delta.applyDelta;
+export const unflattenBoard = delta.unflattenBoard;
+export const allFindingsAnswered = findings.allFindingsAnswered;
+export const isPerFindingReview = findings.isPerFindingReview;

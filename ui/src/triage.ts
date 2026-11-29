@@ -48,7 +48,8 @@ export function cardStale(d: Decision, ctx: StaleContext = {}): { stale: boolean
 }
 
 export function isActionable(d: Decision, ctx: StaleContext = {}, appAnswered: Record<string, unknown> = {}): boolean {
-  if (d.answer) return false;
+  // settled: the server found every finding of a review card settled in the stored board (src/board-view.ts).
+  if (d.answer || d.settled) return false;
   if (Object.prototype.hasOwnProperty.call(appAnswered, d.id)) return false;
   if (cardStale(d, ctx).stale) return false;
   return true;

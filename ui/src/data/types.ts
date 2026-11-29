@@ -207,6 +207,9 @@ export type Decision = {
   // Shown as "You already decided X" when a card repeats an earlier answer.
   already_decided?: AlreadyDecided;
   answer?: Answer;
+  // Set by the server on the live board (never stored): a review card whose findings are all settled in the stored
+  // board. Answered, whether or not the payload carries the asks or row state that settled them.
+  settled?: boolean;
 };
 
 export type WaitingItem = { title: string; who: string; link?: string };
