@@ -190,15 +190,15 @@ describe("DecisionCard: context", () => {
     const { container } = render(<DecisionCard decision={{ ...base, context }} index={1} onAnswer={vi.fn()} />);
     const el = container.querySelector(".context")!;
     expect(el.textContent).toBe(context);
-    expect(container.querySelector(".card")!.firstElementChild).toBe(el);
+    expect(container.querySelector(".card > .card-shell-head")!.nextElementSibling).toBe(el);
     expect(el.nextElementSibling?.className).toBe("card-top");
-    expect(el.compareDocumentPosition(screen.getByText(base.question)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(el.compareDocumentPosition(document.getElementById("q-merge-42")!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it("renders no context element when context is absent or blank", () => {
     const { container } = render(<DecisionCard decision={base} index={1} onAnswer={vi.fn()} />);
     expect(container.querySelector(".context")).toBeNull();
-    expect(container.querySelector(".card")!.firstElementChild?.className).toBe("card-top");
+    expect(container.querySelector(".card > .card-shell-head")!.nextElementSibling?.className).toBe("card-top");
     cleanup();
     const r = render(<DecisionCard decision={{ ...base, context: "  " }} index={1} onAnswer={vi.fn()} />);
     expect(r.container.querySelector(".context")).toBeNull();
@@ -215,8 +215,10 @@ describe("DecisionCard: title", () => {
     expect(el.tagName).toBe("H3");
     expect(el.textContent).toBe(title);
     expect(el.id).toBe("t-merge-42");
-    expect(container.querySelector(".card")!.firstElementChild).toBe(el);
-    expect(el.nextElementSibling?.className).toBe("context");
+    // The header row (chevron, then the title) comes first, then the context.
+    expect(container.querySelector(".card")!.firstElementChild).toBe(el.parentElement);
+    expect(el.parentElement!.className).toBe("card-shell-head");
+    expect(el.parentElement!.nextElementSibling?.className).toBe("context");
     expect(screen.getByRole("heading", { level: 3, name: title })).toBe(el);
   });
 
@@ -237,7 +239,7 @@ describe("DecisionCard: title", () => {
     expect(container.querySelector(".card-title")).toBeNull();
     expect(container.querySelector("h3")).toBeNull();
     expect(container.querySelector(".card")!.getAttribute("aria-labelledby")).toBe("q-merge-42");
-    expect(container.querySelector(".card")!.firstElementChild?.className).toBe("card-top");
+    expect(container.querySelector(".card > .card-shell-head")!.nextElementSibling?.className).toBe("card-top");
     cleanup();
     const r = render(<DecisionCard decision={{ ...base, title: "   " }} index={1} onAnswer={vi.fn()} />);
     expect(r.container.querySelector(".card-title")).toBeNull();

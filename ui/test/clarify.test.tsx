@@ -105,7 +105,9 @@ describe("Explain this better", () => {
       expect(b.previousElementSibling!.previousElementSibling!.className).toBe("stamp");
       expect(card(id!)!.querySelector(".options")!.contains(b)).toBe(false);
       const order = [...card(id!)!.querySelectorAll("button, input, textarea")].map((e) => e.textContent || e.getAttribute("aria-label"));
-      expect(order.slice(0, 4)).toEqual(["High", "Medium", "Low", "Explain this better"]);
+      // The CardShell chevron leads the header row; then the meta column.
+      expect(order[0]).toMatch(/^Collapse card /);
+      expect(order.slice(1, 5)).toEqual(["High", "Medium", "Low", "Explain this better"]);
       expect(order.slice(1)).toContain("No");
       // The answer controls, then "Not relevant anymore" alone in the card footer.
       expect(order.slice(-3)).toEqual(["Your own answer", "Send to assistant", "Not relevant anymore"]);

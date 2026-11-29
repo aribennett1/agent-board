@@ -20,6 +20,7 @@ import { optionColorClass } from "./optionColor";
 import { cardStale, effectiveTier, TIER_LABEL, type StaleContext } from "./triage";
 import { botPillClass, raisedByOf, type BoardBot } from "./raisedBy";
 import { DEFAULT_BOT, RecipientPicker } from "./sendTo";
+import { CardShell } from "./CardShell";
 
 // "Explain this better" for one card: sending, sent and waiting for the assistant to reword it, or the last send failed.
 export type ClarifyState =
@@ -161,6 +162,12 @@ function detailBlocks(details: unknown): Block[] {
   return blocks;
 }
 
+const HEAD_TITLE_MAX = 90;
+function truncate(text: string, max: number): string {
+  const t = text.replace(/\s+/g, " ").trim();
+  return t.length <= max ? t : `${t.slice(0, max - 1).trimEnd()}…`;
+}
+
 // Single-select: one click answers. Multi-select: options toggle and "Send to assistant" confirms.
 // Every card has a free-text field (with a mic) so the user can answer in their own words.
 export function DecisionCard({
@@ -192,6 +199,10 @@ export function DecisionCard({
   const qid = `q-${decision.id}`;
   const tid = `t-${decision.id}`;
   const title = decision.title?.trim() ? decision.title : null;
+  // The header line always has a title: the card's own, or its question cut short.
+  const headTitle = title ?? truncate(decision.question, HEAD_TITLE_MAX);
+  // Only a real title is a heading; the question stand-in is a plain line (the question itself follows when expanded).
+  const HeadTitle = title ? "h3" : "span";
   const blocks = detailBlocks(decision.details);
   // "Today" follows the shared clock, so a stamp gains its date after midnight Eastern with no new board data.
   const stamp = stampOf(decision, now ?? new Date());
@@ -210,32 +221,35 @@ export function DecisionCard({
   const callAnswer = (pick: AppChoice) => (enableSendTo ? onAnswer(decision, pick, toBot) : onAnswer(decision, pick));
 
   return (
-    <article
+    <CardShell
+      id={decision.id}
       className={decision.section === "assistant" ? "card assistant-card" : "card"}
       data-decision-id={decision.id}
       data-priority={priority}
       data-tier={tier}
       data-section={decision.section ?? "home"}
       data-stale={stale.stale ? "true" : undefined}
-      aria-labelledby={title ? `${tid} ${qid}` : qid}
+      // Collapsed, only the header title is on the page, so the card is named by it alone.
+      articleProps={(collapsed) => ({ "aria-labelledby": collapsed ? tid : title ? `${tid} ${qid}` : qid })}
+      label={`card ${headTitle}`}
+      header={
+        <HeadTitle className={title ? "card-title" : "card-head-question"} id={tid}>
+          {author && <span className={botPillClass(author)}>{author}</span>}
+          {author ? " " : ""}
+          {onFocus ? (
+            <button type="button" className="title-link" onClick={onFocus}>
+              {headTitle}
+            </button>
+          ) : (
+            headTitle
+          )}
+        </HeadTitle>
+      }
     >
       {stale.stale && (
         <p className="superseded-banner" role="status">
           Superseded{stale.reason ? `: ${stale.reason}` : "."} This is not an open ask.
         </p>
-      )}
-      {title && (
-        <h3 className="card-title" id={tid}>
-          {author && <span className={botPillClass(author)}>{author}</span>}
-          {author ? " " : ""}
-          {onFocus ? (
-            <button type="button" className="title-link" onClick={onFocus}>
-              {title}
-            </button>
-          ) : (
-            title
-          )}
-        </h3>
       )}
       {(decision.tier || decision.estimate || decision.sha) && (
         <div className="card-chips">
@@ -498,7 +512,7 @@ export function DecisionCard({
           </button>
         </div>
       </div>
-    </article>
+    </CardShell>
   );
 }
 

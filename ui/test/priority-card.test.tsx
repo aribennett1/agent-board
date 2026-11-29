@@ -43,7 +43,8 @@ describe("DecisionCard: priority control", () => {
     expect(group.previousElementSibling!.className).toBe("stamp");
     expect(group.nextElementSibling!.textContent).toBe("Explain this better");
     expect(card.querySelector(".priority-row")).toBeNull();
-    expect(card.firstElementChild!.className).toBe("context");
+    expect(card.firstElementChild!.className).toBe("card-shell-head");
+    expect(card.firstElementChild!.nextElementSibling!.className).toBe("context");
   });
 
   it("puts the control first in the meta column when there is no stamp", () => {

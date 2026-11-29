@@ -2134,16 +2134,11 @@ a.item:hover {
   opacity: 0.75;
 }
 
-.review-comment-head {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 10px;
-}
-
 .review-comment-title {
   font-size: 15px;
   font-weight: 650;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .review-where {
@@ -2942,7 +2937,7 @@ a.item:hover {
 .topic-group { display: flex; flex-direction: column; gap: 12px; margin-bottom: 16px; }
 .topic { background: var(--card, #fff); border: 1px solid var(--line, #e4e7ec); border-radius: 10px; padding: 14px 16px; }
 .topic-you { border-left: 3px solid var(--accent, #3b6fd8); }
-.topic-head { display: flex; align-items: center; gap: 10px; justify-content: space-between; }
+.topic-head-left { flex: 1; }
 .topic-title { all: unset; cursor: pointer; font-weight: 600; font-size: 15px; }
 .topic-title:hover { text-decoration: underline; }
 .ball { font-size: 12px; padding: 2px 8px; border-radius: 999px; white-space: nowrap; background: #eef1f6; color: #475467; }
@@ -3214,7 +3209,7 @@ a.live-title:hover { text-decoration: underline; }
 .topic-explain .msg-who { margin: 0 0 4px; font-size: 12px; font-weight: 700; color: var(--muted); }
 .card-title .bot-pill { margin-right: 6px; vertical-align: middle; }
 
-/* Collapse chevron on every PR review comment */
+/* Collapse chevron: every board card (CardShell) and review finding */
 .collapse-chevron {
   display: inline-flex;
   align-items: center;
@@ -3232,10 +3227,16 @@ a.live-title:hover { text-decoration: underline; }
 .collapse-chevron:hover { background: #f3f4f6; color: inherit; }
 .collapse-chevron svg { transition: transform 0.12s ease; }
 .collapse-chevron.collapsed svg { transform: rotate(-90deg); }
-.review-comment.is-collapsed { padding-top: 8px; padding-bottom: 8px; }
-.review-collapsed-title,
+/* CardShell: one header row (chevron, bot pill, title, group/label, chips); collapsed, the card is just that row. */
+.card-shell-head { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; min-width: 0; }
+.card > .card-shell-head { margin: 0 0 10px; }
+.card-shell-head > .card-title,
+.card-shell-head > .card-head-question { flex: 1; min-width: 0; margin: 0; }
+.card-head-question { font-weight: 650; color: var(--muted); overflow-wrap: anywhere; }
+.card-shell.is-collapsed { padding-top: 8px; padding-bottom: 8px; }
+.card-shell.is-collapsed > .card-shell-head { margin-bottom: 0; }
+.card.is-collapsed .card-title { font-size: 15px; }
 .finding-collapsed-where { font-size: 0.92rem; }
-.review-collapsed-title { font-weight: 650; min-width: 0; overflow-wrap: anywhere; }
 .post-comment-draft.is-collapsed .post-approval-head { margin-bottom: 0; }
 .post-comment-draft.is-collapsed .finding-post-status.inline { margin: 0; }
 

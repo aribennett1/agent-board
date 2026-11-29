@@ -1,4 +1,5 @@
 import { useRef, useState, type ReactNode } from "react";
+import { CardShell } from "./CardShell";
 import type { Decision, ItemDetail, Priority, ReplyQuestion, TicketBrief as Brief } from "./data/types";
 import { TicketBrief } from "./TicketBrief";
 import { isSlackChoice, type AppChoice } from "./delivery";
@@ -400,23 +401,31 @@ function TopicCard({ t, a, onOpen, sent, sentTo, markSent, brief, detail, chrome
   ].filter((s): s is string => Boolean(s?.trim()));
   const showSummary = Boolean(t.summary) && !summaryCoveredByBody(t.summary!, shownBodies);
   return (
-    <article className={`topic topic-${t.group}`} data-topic={t.key}>
-      <header className="topic-head">
-        <div className="topic-head-left">
-          {t.raisedBy && <span className={botPillClass(t.raisedBy)}>{t.raisedBy}</span>}
-          <button type="button" className="topic-title" onClick={() => onOpen(t.keys.find((k) => k === t.key) ?? t.keys[0])} title="Open this item">
-            {t.label}
-          </button>
-        </div>
-        {tabOf(t.key)[0] !== "home" && (
-          <a className="topic-tab-link" href={`#${tabOf(t.key)[0]}`}>
-            {tabOf(t.key)[1]}
-          </a>
-        )}
-        <span className={`ball ball-${BALL_CLASS(open.length ? "You" : t.ball === "You" ? "Assistant" : t.ball)}`}>
-          {open.length ? "Your turn" : t.ball === "Done" ? "Done" : t.ball === "You" ? "Assistant" : t.ball}
-        </span>
-      </header>
+    <CardShell
+      id={`topic:${t.key}`}
+      className={`topic topic-${t.group}`}
+      data-topic={t.key}
+      headerClassName="topic-head"
+      label={t.label}
+      header={
+        <>
+          <div className="topic-head-left">
+            {t.raisedBy && <span className={botPillClass(t.raisedBy)}>{t.raisedBy}</span>}
+            <button type="button" className="topic-title" onClick={() => onOpen(t.keys.find((k) => k === t.key) ?? t.keys[0])} title="Open this item">
+              {t.label}
+            </button>
+          </div>
+          {tabOf(t.key)[0] !== "home" && (
+            <a className="topic-tab-link" href={`#${tabOf(t.key)[0]}`}>
+              {tabOf(t.key)[1]}
+            </a>
+          )}
+          <span className={`ball ball-${BALL_CLASS(open.length ? "You" : t.ball === "You" ? "Assistant" : t.ball)}`}>
+            {open.length ? "Your turn" : t.ball === "Done" ? "Done" : t.ball === "You" ? "Assistant" : t.ball}
+          </span>
+        </>
+      }
+    >
       {showSummary && <p className="topic-summary">{t.summary}</p>}
       {brief ? (
         <TicketBrief brief={brief} defaultOpen={true} />
@@ -482,7 +491,7 @@ function TopicCard({ t, a, onOpen, sent, sentTo, markSent, brief, detail, chrome
           )}
         </>
       )}
-    </article>
+    </CardShell>
   );
 }
 
