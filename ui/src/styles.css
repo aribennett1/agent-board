@@ -937,7 +937,7 @@ a.evidence:hover {
   overflow: hidden;
 }
 
-.panel h3 {
+.panel > h3 {
   font-family: var(--mono);
   font-size: 12.5px;
   font-weight: 600;
@@ -952,7 +952,7 @@ a.evidence:hover {
   gap: 10px;
 }
 
-.panel h3 .n {
+.panel > h3 .n {
   letter-spacing: 0;
   color: var(--text);
   background: var(--ink);
@@ -1402,7 +1402,7 @@ a.item:hover {
 }
 /* Section headers: light gray band, dark text, gray count pill. */
 .kicker,
-.panel h3 {
+.panel > h3 {
   color: var(--text);
   background: var(--side);
   letter-spacing: 0.06em;
@@ -1413,11 +1413,11 @@ a.item:hover {
   border-radius: 8px;
   padding: 8px 14px;
 }
-.panel h3 {
+.panel > h3 {
   border-bottom: 1px solid var(--border);
 }
 .kicker .n,
-.panel h3 .n,
+.panel > h3 .n,
 .priority-heading .n {
   color: var(--muted);
   background: #e5e7eb;
