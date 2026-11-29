@@ -5,12 +5,12 @@ const BASE_TITLE = "Action Board";
 const NEEDS_TITLE = "● Action Board";
 const BASE_ICON = "/favicon.svg";
 
-// Same circle the old red-dot favicon used, on the 32×32 icon.
-const CX = 25;
-const CY = 7;
-const R = 5.2;
-const RING = 1.6;
-const DIVIDER = 1.3;
+// One pie in the top-right, about 55-60% of the 32×32 icon; it may overlap the edges.
+const CX = 22.5;
+const CY = 9.5;
+const R = 9;
+const RING = 2;
+const DIVIDER = 1.5;
 
 // Clockwise from 12 o'clock. Only bots with a card waiting appear, up to these five.
 export const BOT_DOT_ORDER: BoardBot[] = ["Grok Bot", "Engineer", "Planner", "QA", "dr eggbot"];

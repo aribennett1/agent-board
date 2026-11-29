@@ -51,14 +51,14 @@ describe("favicon pie", () => {
   it("draws a solid black-bordered dot for one bot and equal clockwise slices from the top for several", () => {
     const one = faviconSvg(["QA"]);
     expect(fills(one)).toEqual(["#F0A040"]);
-    expect(one).toContain('<circle cx="25" cy="7" r="5.2" fill="#F0A040" stroke="#000"');
-    expect(one).not.toContain("A5.2");
+    expect(one).toContain('<circle cx="22.5" cy="9.5" r="9" fill="#F0A040" stroke="#000"');
+    expect(one).not.toContain("A9 ");
 
     const two = faviconSvg(["Engineer", "Grok Bot"]);
     expect(fills(two)).toEqual(["#FFFFFF", "#3B82F6"]);
-    // First slice starts at 12 o'clock (25, 1.8) and sweeps through the right half to (25, 12.2).
-    expect(two).toContain(`M25 7L25 1.8A5.2 5.2 0 0 1 25 12.2Z" fill="#FFFFFF"`);
-    expect(two).toContain(`M25 7L25 12.2A5.2 5.2 0 0 1 25 1.8Z" fill="#3B82F6"`);
+    // First slice starts at 12 o'clock (22.5, 0.5) and sweeps through the right half to (22.5, 18.5).
+    expect(two).toContain(`M22.5 9.5L22.5 0.5A9 9 0 0 1 22.5 18.5Z" fill="#FFFFFF"`);
+    expect(two).toContain(`M22.5 9.5L22.5 18.5A9 9 0 0 1 22.5 0.5Z" fill="#3B82F6"`);
     expect(two).toContain('stroke="#000"');
 
     const five = faviconSvg(["dr eggbot", "QA", "Planner", "Engineer", "Grok Bot"]);
