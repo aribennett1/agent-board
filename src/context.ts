@@ -1,6 +1,7 @@
 import { postableBody } from './comment-context.ts';
 import { quietSwapText } from './quiet-swap.ts';
 import { isBoardBot, raisedByOf, type BoardBot } from '../ui/src/raisedBy.ts';
+import { isRevise, isReviseAsk, noteOf } from './card-lifecycle.ts';
 
 // The compact, bot-facing view of the board: `ab context --bot <name>`. Pure functions over the board document, so
 // they are tested without a server. The UI never uses this; it still gets the whole board.
@@ -52,7 +53,7 @@ const keyOfCard = (id: string) => `decision:${id}`;
 export const REVISE_INSTRUCTION = "REVISE THE DRAFT, DON'T SEND. Post nothing. Rewrite the draft from Eric's note and re-raise the same card id with the new text; he will then Send, Don't send, or leave another note.";
 
 /** What Eric said in an ask, as a bot reads it. A revise note is labeled so it can never be taken as a Send. */
-const askWords = (a: Json, words: string) => (a.kind === 'revise' ? `Revise the draft, don't send. His note: ${words}` : words);
+const askWords = (a: Json, words: string) => (isReviseAsk(a) ? `Revise the draft, don't send. His note: ${words}` : words);
 
 /** Who an ask from the person was meant for: the bot they picked, else the card's author, else QA for review answers. */
 export function askTarget(a: Json, cards: Json[], details: Json | undefined): BoardBot | undefined {
@@ -111,9 +112,11 @@ export function buildContext(board: Json, o: ContextOptions): BotContext {
     if (o.full && d.context) out.push(`    Context: ${d.context}`);
     out.push(`    Q: ${text(d.question)}`);
     if (Array.isArray(d.options) && d.options.length) out.push(`    Options: ${d.options.map((x: Json) => `${x.id}=${x.label}`).join(' | ')}`);
-    if (!d.answer && d.revise_pending?.note) {
-      out.push(`    REVISE REQUESTED (${stamp(d.revise_pending.at, o.now, o.timeZone)}): ${REVISE_INSTRUCTION}`);
-      out.push(`    His note (verbatim): ${indentLines(String(d.revise_pending.note))}`);
+    // A card-level note parked with the bot comes only from a revise note (src/card-lifecycle.ts): it is the bot's move.
+    const parked = d.answer ? undefined : noteOf(d);
+    if (parked) {
+      out.push(`    REVISE REQUESTED (${stamp(parked.at, o.now, o.timeZone)}): ${REVISE_INSTRUCTION}`);
+      out.push(`    His note (verbatim): ${indentLines(String(parked.note))}`);
       if (typeof d.slack?.text === 'string') out.push(`    Current draft: ${words(d.slack.text, 600)}`);
     }
     if (d.answer) out.push(`    Answer: ${words(d.answer.custom_text ?? (Array.isArray(d.answer.answer_label) ? d.answer.answer_label.join(', ') : d.answer.answer_label))} (${stamp(d.answer.answered_at, o.now, o.timeZone)})`);
@@ -162,7 +165,7 @@ export function slimPayload(p: Json, bot: BoardBot | null): Json {
   // The drafted body is all that gets posted: a leading context story for Eric is cut off here too.
   if (p.event === 'review.answer' && typeof out.body === 'string') out.body = quietSwapText(postableBody(out.body));
   // A revise note: his words stay verbatim in text; the instruction says plainly this is not a Send.
-  if (p.event === 'decision.answered' && p.action === 'revise') out.instruction = REVISE_INSTRUCTION;
+  if (isRevise(p)) out.instruction = REVISE_INSTRUCTION;
   if (bot) out.read_more = `ab context --bot ${bot}`;
   return out;
 }

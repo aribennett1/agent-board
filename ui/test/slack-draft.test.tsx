@@ -5,6 +5,7 @@ import type { Decision } from "../src/data/types";
 import { DecisionCard } from "../src/DecisionCard";
 import { buildPayload, createDelivery, loadAnswers, toChoice, type KeyValueStorage } from "../src/delivery";
 import { buildTopics } from "../src/topics";
+import { needsYou } from "../src/visibility";
 
 const TEXT = "This is Eric's bot posting on his behalf.\n\nThe review is done.";
 
@@ -108,7 +109,8 @@ describe("Slack draft card: tell the bot what to change", () => {
     expect(onAnswer).toHaveBeenCalledWith(decision, { action: "revise", text: NOTE });
     expect(onAnswer.mock.calls.some(([, pick]) => pick?.action === "send" || pick?.action === "decline")).toBe(false);
     expect(noteBox().value).toBe("");
-    expect(screen.getByRole("status").textContent).toMatch(/Waiting for QA to redraft/);
+    // gb67: no "Waiting for QA to redraft" line any more; the card is cleared by its parent (shared lifecycle).
+    expect(screen.queryByRole("status")).toBeNull();
   });
 
   it("Cmd+Enter and Ctrl+Enter send; Enter alone, IME composing and blank notes do not", () => {
@@ -130,13 +132,14 @@ describe("Slack draft card: tell the bot what to change", () => {
     expect(onAnswer).toHaveBeenCalledTimes(2);
   });
 
-  it("shows the parked note as waiting; a re-raised draft replaces the message and clears it", () => {
-    const parked: Decision = { ...decision, revise_pending: { at: "2026-11-26T20:10:00.000Z", note: NOTE } };
-    const { rerender } = render(<DecisionCard decision={parked} index={1} onAnswer={vi.fn()} />);
-    expect(screen.getByRole("status").textContent).toMatch(/Waiting for QA to redraft this message\. Nothing was posted to Slack\./);
+  it("a re-raised draft replaces the message, with an empty note box and no waiting state", () => {
+    // gb67: was "shows the parked note as waiting"; a parked note now clears the card instead (see the lifecycle tests).
+    const { rerender } = render(<DecisionCard decision={decision} index={1} onAnswer={vi.fn()} />);
+    fireEvent.change(noteBox(), { target: { value: "half-typed" } });
     const next = "This is Eric's bot posting on his behalf.\n\nShorter.";
     rerender(<DecisionCard decision={{ ...decision, slack: { ...decision.slack!, text: next }, updated_at: "2026-11-26T20:20:00.000Z" } as Decision} index={1} onAnswer={vi.fn()} />);
     expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByText(/Waiting for/)).toBeNull();
     expect((screen.getByRole("textbox", { name: "Slack message" }) as HTMLTextAreaElement).value).toBe(next);
     expect(screen.getByRole("button", { name: "Send to Slack" })).toBeTruthy();
   });
@@ -165,13 +168,17 @@ describe("Slack draft card: tell the bot what to change", () => {
     expect(bodies.map((b) => JSON.parse(b).action)).toEqual(["revise", "revise"]);
   });
 
-  it("a parked revise keeps the card off his turn (in progress); a redraft makes it his turn again", () => {
+  it("a parked revise clears the card (off his turn, done, not in progress); a redraft makes it his turn again", () => {
+    // gb67: was "keeps the card off his turn (in progress)". The shared lifecycle decides, the same for every kind.
     const ask = { id: `${decision.id}:revise:2026-11-26T20:10:00.000Z`, at: "2026-11-26T20:10:00.000Z", item_key: `decision:${decision.id}`, label: "Slack", kind: "revise" as const, text: NOTE };
-    const parked = { ...decision, revise_pending: { at: ask.at, note: NOTE } };
-    const [t] = buildTopics({ decisions: [parked], asks: [ask], details: {} }, {}, () => true);
+    const parked = { ...decision, pending_bot: { at: ask.at, note: NOTE } };
+    const open = (d: Decision) => needsYou([d], {}).length > 0;
+    const [t] = buildTopics({ decisions: [parked], asks: [ask], details: {} }, {}, open);
     expect(t.open).toHaveLength(0);
-    expect(t.group).toBe("progress");
-    const [t2] = buildTopics({ decisions: [{ ...decision, slack: { ...decision.slack!, text: "new" } }], asks: [ask], details: {} }, {}, () => true);
+    expect(t.group).toBe("done");
+    // The older revise_pending name reads the same way.
+    expect(open({ ...decision, revise_pending: { at: ask.at, note: NOTE } })).toBe(false);
+    const [t2] = buildTopics({ decisions: [{ ...decision, slack: { ...decision.slack!, text: "new" } }], asks: [ask], details: {} }, {}, open);
     expect(t2.group).toBe("you");
     expect(t2.open).toHaveLength(1);
   });

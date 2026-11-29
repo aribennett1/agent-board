@@ -1,0 +1,267 @@
+// One card lifecycle for every card kind on the board. The board server, bin/ab.mjs, the answer/heal/settle code
+// (src/answered.ts, src/finding-notes.ts), ab context (src/context.ts) and the UI (ui/src/cardLifecycle.ts re-exports
+// this file) all decide here, never per kind:
+//
+// - what Eric said: a final answer (an option, Send, Don't send, Post, Don't post, not relevant) or a note (his own
+//   words to the bot: a written answer on a card, a revise note on a draft, a note on a review finding, a reply to a
+//   thread or plan question). A revise note is a note that must never be read as Send;
+// - when a card (or one finding, or one question) is cleared: his answer or note takes it off his turn and off the
+//   board right away. There is no "waiting for the bot" state with an empty note box;
+// - that a re-raise with the same id and a changed ask brings a card that his note cleared back fresh: his turn again,
+//   an empty note box, his old note kept only as history (the asks). A final answer is never reopened: the bot raises a
+//   new id for a genuinely new decision.
+//
+// A parked note is stored as pending_bot {at, note} on the card or the finding it is about (revise_pending is the older
+// name on a draft card and is read the same way). A written answer on an ordinary card stays the card's answer
+// (answer: "custom"), because bots take it as the answer; it is still a note here, so a changed re-raise reopens it.
+//
+// Pure and dependency-free: Node runs it with type stripping (server, ab) and Vite bundles it (UI), so it must stay
+// erasable TypeScript with no imports.
+
+type Json = Record<string, any>;
+
+/** Every card kind the board has. Adding a kind here makes the lifecycle tests require a fixture for it. */
+export const CARD_KINDS = [
+  'decision',
+  'slack_draft',
+  'review_findings',
+  'github_post',
+  'comment_edit',
+  'push',
+  'assistant',
+  'thread_question',
+  'plan_question',
+] as const;
+export type CardKind = (typeof CARD_KINDS)[number];
+
+const str = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
+const ms = (v: unknown) => {
+  const t = Date.parse(str(v));
+  return Number.isFinite(t) ? t : NaN;
+};
+
+/**
+ * Which kind a decision card is (thread and plan questions live in an item's details, not in decisions). For naming
+ * and tests only: no lifecycle rule below branches on it.
+ */
+export function cardKindOf(d: Json): CardKind {
+  if (d.section === 'assistant') return 'assistant';
+  if (d.kind === 'slack_draft' || d.slack) return 'slack_draft';
+  if (Array.isArray(d.post_comments) && d.post_comments.length > 0) return 'review_findings';
+  if (str(d.current_text) && str(d.post_text)) return 'comment_edit';
+  if (d.answers_comment || typeof d.post_text === 'string' || (Array.isArray(d.options) && d.options.some((o: Json) => typeof o?.post_text === 'string'))) return 'github_post';
+  if (/\bpush(?:ed)?\b/i.test(`${d.title ?? ''} ${d.question ?? ''}`)) return 'push';
+  return 'decision';
+}
+
+// ---- What Eric said -------------------------------------------------------------------------------------------
+
+/** A revise note on a draft card: his words telling the bot what to change. Never an answer and never a Send. */
+export const isRevise = (p: Json | null | undefined): boolean => p?.event === 'decision.answered' && p.action === 'revise';
+
+/** An ask (board.asks entry) recorded from a revise note, under any id shape it was ever stored with. */
+export const isReviseAsk = (a: Json | null | undefined): boolean =>
+  !!a && (a.kind === 'revise' || a.action === 'revise' || /:revise:/.test(String(a.id ?? '')));
+
+/** The ask id of a revise note: its own id per note (never "<id>:answer"), so nothing reads it as the card's answer. */
+export const reviseAskId = (p: Json): string => `${p.decision_id}:revise:${p.answered_at}`;
+
+/** "Q3: ..." or "PROJ-12 Q3b. ...": words that answer a labelled plan or thread question. */
+const QUESTION_LABEL = /^(?:[A-Z]+-\d+\s+)?Q\d+[a-z]?\s*[:.]/i;
+
+export type Said = { said: 'answer' | 'note'; at: string; text: string; revise: boolean };
+
+/**
+ * What a board payload says, in lifecycle terms: a final answer, a note (his own words to the bot), or null (nothing
+ * that clears anything, e.g. "Explain this better" or a plain message).
+ */
+export function saidOf(p: Json | null | undefined): Said | null {
+  if (!p || typeof p !== 'object') return null;
+  if (p.event === 'decision.answered') {
+    const at = str(p.answered_at);
+    if (isRevise(p)) return str(p.text) ? { said: 'note', at, text: str(p.text), revise: true } : null;
+    if (p.action === 'send' || p.action === 'decline') return { said: 'answer', at, text: str(p.text), revise: false };
+    if (p.answer === 'custom' || str(p.custom_text)) return { said: 'note', at, text: str(p.custom_text) || str(p.answer_label), revise: false };
+    return { said: 'answer', at, text: Array.isArray(p.answer_label) ? p.answer_label.join(', ') : str(p.answer_label), revise: false };
+  }
+  if (p.event === 'decision.not_relevant') return { said: 'answer', at: str(p.cleared_at), text: 'Not relevant anymore', revise: false };
+  if (p.event === 'review.answer') {
+    if (p.action === 'note') return str(p.text) ? { said: 'note', at: str(p.answered_at), text: str(p.text), revise: false } : null;
+    if (p.action === 'post' || p.action === 'skip') return { said: 'answer', at: str(p.answered_at), text: p.action, revise: false };
+    return null;
+  }
+  // A message is a note on a question when it answers one: a reply to a thread question ('Answer to "<q>": ...') or a
+  // plan question by its label ("Q3: ..."). Other messages are conversation and clear nothing.
+  if (p.event === 'item.message' && (str(p.reply_to) || /^Answer to "/.test(str(p.text)) || QUESTION_LABEL.test(str(p.text)))) {
+    return { said: 'note', at: str(p.sent_at ?? p.at), text: str(p.text), revise: false };
+  }
+  return null;
+}
+
+/** True when the payload gives the card a stored answer (an option, Send, Don't send, or a written answer). A revise never does. */
+export const storesAnswer = (p: Json | null | undefined): boolean => p?.event === 'decision.answered' && !isRevise(p);
+
+/**
+ * An ask that is his note on a card (a written answer, a revise note, or a note on a review finding). Such a note clears
+ * the card for good until the bot re-raises it, so the topic is done rather than "in progress".
+ */
+export function isCardNoteAsk(a: Json | null | undefined): boolean {
+  if (!a || !String(a.item_key ?? '').startsWith('decision:')) return false;
+  if (a.kind === 'custom' || isReviseAsk(a)) return true;
+  return a.kind === 'review' && /:note:/.test(String(a.id ?? ''));
+}
+
+// ---- Card, finding and question state -------------------------------------------------------------------------
+
+/** His note parked with the bot on a card or a finding, if any (revise_pending is the older name on draft cards). */
+export function noteOf(x: Json | null | undefined): { at: string; note: string } | undefined {
+  if (x?.pending_bot && str(x.pending_bot.note)) return x.pending_bot;
+  if (x?.revise_pending && str(x.revise_pending.note)) return x.revise_pending;
+  return undefined;
+}
+
+/** When the thing was last (re)asked: a card's updated_at (else created_at), a finding's revision_at, a question's asked_at. */
+export function revisionOf(x: Json | null | undefined): string {
+  if (!x) return '';
+  const stamps = [str(x.updated_at) || str(x.created_at), str(x.revision_at), str(x.asked_at)].filter((s) => Number.isFinite(ms(s)));
+  return stamps.sort((a, b) => ms(a) - ms(b)).pop() ?? '';
+}
+
+/** Words given at `at` count for the thing as it is now: not older than its latest re-ask. Unknown times count. */
+export function countsFor(at: unknown, x: Json | null | undefined): boolean {
+  const t = ms(at);
+  const rev = ms(revisionOf(x));
+  return !Number.isFinite(t) || !Number.isFinite(rev) || t >= rev;
+}
+
+/** The time a browser-local record was made: a stored answer ({payload}), a local note, or a bare {at}. */
+function localAt(rec: unknown): string | undefined {
+  if (!rec || typeof rec !== 'object') return undefined;
+  const r = rec as Json;
+  return str(r.payload?.answered_at) || str(r.answered_at) || str(r.at) || undefined;
+}
+
+/**
+ * Cleared: off his turn and off the board. The board has his answer, the card is settled (a review card with every
+ * finding settled), his note is parked with the bot, or this browser has an answer or note for the card as it is now
+ * (`local`, when given). A re-raise after a note makes `local` stale, so the fresh card shows.
+ */
+export function isCleared(d: Json, local?: unknown): boolean {
+  if (d.answer || d.settled || noteOf(d)) return true;
+  if (local === undefined) return false;
+  return countsFor(localAt(local), d);
+}
+
+/** His turn on a card: not cleared, given this browser's local record for it. Staleness (SHA moved, superseded) is the caller's. */
+export const isYourTurn = (d: Json, local?: unknown): boolean => !isCleared(d, local);
+
+/** The key a browser remembers "I just answered this" under: a re-asked card, finding or question gets a new key. */
+export const turnKey = (uid: string, rev?: string): string => (rev ? `${uid}@${rev}` : uid);
+
+/** A finding is done for good (posted or skipped on GitHub): notes no longer park on it. */
+const doneItem = (x: Json) => x.status === 'posted' || x.status === 'skipped';
+
+/**
+ * Parks his note on a card or a finding: pending_bot {at, note}. Skips answered or finished things, blank notes, notes
+ * older than the thing's latest re-ask, and notes older than one already parked. True when it changed the thing.
+ */
+export function parkNote(x: Json | undefined, at: unknown, note: unknown): boolean {
+  if (!x || x.answer || doneItem(x)) return false;
+  const words = str(note);
+  const t = ms(at);
+  if (!words || !Number.isFinite(t)) return false;
+  // A finding's rewrite stamp is exclusive (a note at the same instant was about the old draft); a card's raise time is not.
+  if (x.revision_at && t <= ms(x.revision_at)) return false;
+  if (!countsFor(at, { updated_at: x.updated_at, created_at: x.created_at })) return false;
+  const kept = noteOf(x);
+  if (kept && (ms(kept.at) > t || (ms(kept.at) === t && kept.note === words))) return false;
+  x.pending_bot = { at: new Date(t).toISOString(), note: words };
+  delete x.revise_pending;
+  return true;
+}
+
+/** Drops any parked note (a final answer or the bot's rewrite answered it). */
+export function clearNote(x: Json | undefined): void {
+  if (!x) return;
+  delete x.pending_bot;
+  delete x.revise_pending;
+}
+
+/**
+ * Carries the lifecycle state of one card, finding or question across the bot's update of it (`next` is the bot's copy
+ * and never brings lifecycle fields of its own). Unchanged: his parked note and the re-ask stamp stay. Changed: the note
+ * is dropped (the bot answered it) and, when `stamp.now` is given, that field marks the re-ask so older words stop counting.
+ */
+export function carryItem(prev: Json | undefined, next: Json, changed: boolean, stamp?: { field: 'revision_at' | 'asked_at'; now?: Date }): void {
+  clearNote(next);
+  if (!prev) return;
+  if (!changed) {
+    const n = noteOf(prev);
+    if (n && !doneItem(next) && !next.answer) next.pending_bot = n;
+    // The bot's copy may drop the stamp; keep it so a later heal still knows the note was handled.
+    if (stamp && prev[stamp.field] && !next[stamp.field]) next[stamp.field] = prev[stamp.field];
+  } else if (stamp?.now) next[stamp.field] = stamp.now.toISOString(); // always now: a stamp the bot copied back would be stale
+}
+
+/** The bot re-asked this finding or question in place (a rewrite): his parked note is answered and older words stop counting. */
+export function reaskItem(x: Json, now: Date, field: 'revision_at' | 'asked_at' = 'revision_at'): void {
+  clearNote(x);
+  x[field] = now.toISOString();
+}
+
+/** The fields that make up what a card asks him. A re-raise that changes any of them is a new ask. */
+export const ASK_FIELDS = [
+  'title', 'question', 'context', 'details', 'options', 'multiSelect', 'slack', 'post_text', 'current_text', 'answers_comment',
+  'what_happens_after', 'glance', 'rule', 'seen', 'proposed_fix', 'fixes', 'svg', 'video', 'sha',
+] as const;
+
+/** True when the re-raised card asks something different from the stored one. */
+export function askChanged(prev: Json, next: Json): boolean {
+  const pick = (d: Json) => JSON.stringify(ASK_FIELDS.map((k) => (d[k] === undefined ? null : d[k])));
+  return pick(prev) !== pick(next);
+}
+
+/** A card his note cleared (a written answer or a parked note), as opposed to one he gave a final answer on. */
+export const clearedByNote = (d: Json): boolean => Boolean(noteOf(d)) || (Boolean(d.answer) && d.answer.answer === 'custom');
+
+export type Reraise = { ok: true; reopened: boolean } | { ok: false; reason: string };
+
+/**
+ * A bot raising a card id that may already be on the board. `next` is the bot's copy; its lifecycle fields are reset
+ * here. A final answer refuses (never restore an answered decision). A card his note cleared comes back fresh when the
+ * ask changed (reopened: the caller retires the old answer asks with retireAnswerAsks), and is refused (answered) or
+ * keeps the note parked (unanswered) when nothing he would read changed.
+ */
+export function reraise(prev: Json | undefined, next: Json): Reraise {
+  delete next.answer;
+  delete next.settled;
+  clearNote(next);
+  if (!prev) return { ok: true, reopened: false };
+  const changed = askChanged(prev, next);
+  if (prev.answer) {
+    if (!clearedByNote(prev)) return { ok: false, reason: 'is already answered; never restore an answered decision' };
+    if (!changed) return { ok: false, reason: 'is already answered with his note; re-raise it only with a changed ask (question, context, options or draft), or use a new id' };
+    return { ok: true, reopened: true };
+  }
+  const n = noteOf(prev);
+  if (n && !changed) {
+    next.pending_bot = n;
+    return { ok: true, reopened: false };
+  }
+  return { ok: true, reopened: Boolean(n) };
+}
+
+/**
+ * After a reopen: his old answer asks for the card keep their words and time (history) under a retired id, so the
+ * answer heal and the "same ask twice" check never read them as an answer to the fresh card. Returns the new ids.
+ */
+export function retireAnswerAsks(board: Json, id: string): string[] {
+  const out: string[] = [];
+  for (const a of Array.isArray(board.asks) ? board.asks : []) {
+    if (a?.item_key === `decision:${id}` && a.id === `${id}:answer`) {
+      a.id = `${id}:answer:${a.at}`;
+      out.push(a.id);
+    }
+  }
+  return out;
+}

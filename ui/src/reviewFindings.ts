@@ -1,5 +1,6 @@
 import type { Ask, Decision, PostCommentDraft } from "./data/types";
 import type { ReviewPayload } from "./delivery";
+import { noteOf } from "./cardLifecycle";
 
 // ops review cards answer one finding at a time: Post, Don't post, or a free-text note.
 // Card-level multi-select and a "Post none" option are not used.
@@ -113,8 +114,8 @@ export function isFindingSettled(finding: Pick<ReviewFinding, "status" | "pendin
   if (finding.status === "posted" || finding.status === "skipped") return true;
   // Answered on the Reviews tab or this card: one shared row, so it is settled on both.
   if (finding.answered) return true;
-  // His note is with the bot: off his turn until the bot rewrites the draft (the board clears pending_bot then).
-  if (finding.pending_bot) return true;
+  // His note is parked with the bot (shared card lifecycle): off his turn until the bot rewrites the draft.
+  if (noteOf(finding)) return true;
   const a = (answer ?? "").trim();
   if (!a) return false;
   if (/^don't post(?: any)?$/i.test(a)) return true;

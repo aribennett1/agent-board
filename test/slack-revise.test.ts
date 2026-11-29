@@ -6,13 +6,16 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { open } from '../src/db.ts';
 import { SLACK_PREFIX } from '../src/slack-draft.ts';
-import { answerOfPayload, carryRevisePending, healAnswers, markRevisePending, payloadOfAsk, settleDecision } from '../src/answered.ts';
+import { answerOfPayload, healAnswers, markRevisePending, payloadOfAsk, settleDecision } from '../src/answered.ts';
+import { isCleared, reraise } from '../src/card-lifecycle.ts';
 import { buildContext, REVISE_INSTRUCTION, slimPayload } from '../src/context.ts';
 import { askIdOf, payloadText } from '../src/ui-routes.ts';
 import { splitBoard } from '../src/board-view.ts';
 
-// A revise note on a Slack draft card: Eric tells the bot what to change. Nothing is posted, the card is never answered,
-// and it waits on the bot (revise_pending) until a re-raise with a changed draft makes it his turn again.
+// A revise note on a Slack draft card: Eric tells the bot what to change. Nothing is posted and the card is never
+// answered. Through the shared card lifecycle (src/card-lifecycle.ts) his note parks on the card (pending_bot), which
+// clears it from his turn and the board right away; a re-raise with a changed draft brings it back fresh.
+// (Updated for gb67: 4487139 kept the card on the board "in progress" with revise_pending and a waiting line.)
 
 const TEXT = SLACK_PREFIX + '\n\nThe review is done.';
 const NOTE = 'Shorter please.\nAnd drop the second paragraph.';
@@ -51,7 +54,8 @@ test('ab ask with a revise note parks it on the card and never answers it', () =
   assert.equal(r.out.id, `${ID}:revise:${p.answered_at}`);
   const d = card(db);
   assert.equal(d.answer, undefined, 'a revise must not settle the card');
-  assert.deepEqual(d.revise_pending, { at: p.answered_at, note: NOTE });
+  assert.deepEqual(d.pending_bot, { at: p.answered_at, note: NOTE });
+  assert.equal(isCleared(d), true, 'cleared from his turn and the board');
   const ask = board(db).asks.find((a: any) => a.item_key === `decision:${ID}`);
   assert.equal(ask.text, NOTE, 'his words verbatim, newlines kept');
   assert.equal(ask.action, 'revise');
@@ -70,18 +74,19 @@ test('a re-raise with a new draft replaces it and clears the note; the same draf
   assert.equal(draft(db).code, 0);
   assert.equal(ab(db, 'ask', JSON.stringify(revise())).code, 0);
   assert.equal(draft(db).code, 0, 'unchanged draft');
-  assert.equal(card(db).revise_pending?.note, NOTE);
+  assert.equal(card(db).pending_bot?.note, NOTE);
   const next = SLACK_PREFIX + '\n\nShipped.';
   const r = draft(db, next);
   assert.equal(r.code, 0, r.stderr);
   const d = card(db);
   assert.equal(d.slack.text, next);
-  assert.equal(d.revise_pending, undefined);
+  assert.equal(d.pending_bot, undefined);
   assert.equal(d.answer, undefined);
+  assert.equal(isCleared(d), false, 'his turn again');
   assert.equal(board(db).decisions.filter((x: any) => x.id === ID).length, 1, 'same card, same id');
   // A note older than the rewrite does not park the new draft.
   assert.equal(ab(db, 'ask', JSON.stringify(revise({ answered_at: '2020-01-01T00:00:00.000Z' }))).code, 0);
-  assert.equal(card(db).revise_pending, undefined);
+  assert.equal(card(db).pending_bot, undefined);
   // He can still Send the new draft.
   const sent = ab(db, 'answer', ID, '--action', 'send', '--text', next, '--by', 'app');
   assert.equal(sent.code, 0, sent.stderr);
@@ -113,22 +118,25 @@ test('answerOfPayload, settleDecision, payloadOfAsk and healAnswers never read a
   assert.equal(d.answer, undefined);
 });
 
-test('markRevisePending and carryRevisePending', () => {
+test('markRevisePending parks through the lifecycle, and reraise keeps or drops it', () => {
   const d: any = { id: ID, slack: { text: TEXT }, updated_at: '2026-11-28T10:00:00.000Z' };
   const b = { decisions: [d] };
   assert.equal(markRevisePending(b, revise({ text: '   ' })), false, 'blank note');
   assert.equal(markRevisePending(b, revise({ answered_at: '2026-11-28T09:00:00.000Z' })), false, 'older than the draft');
   assert.equal(markRevisePending(b, revise({ answered_at: '2026-11-28T11:00:00.000Z' })), true);
-  assert.equal(d.revise_pending.note, NOTE);
-  const same: any = { id: ID, slack: { text: TEXT }, revise_pending: { at: 'forged', note: 'x' } };
-  carryRevisePending(d, same);
-  assert.deepEqual(same.revise_pending, d.revise_pending);
+  assert.equal(d.pending_bot.note, NOTE);
+  const same: any = { id: ID, slack: { text: TEXT }, pending_bot: { at: 'forged', note: 'x' } };
+  assert.deepEqual(reraise(d, same), { ok: true, reopened: false });
+  assert.deepEqual(same.pending_bot, d.pending_bot);
   const changed: any = { id: ID, slack: { text: TEXT + ' v2' } };
-  carryRevisePending(d, changed);
-  assert.equal(changed.revise_pending, undefined);
+  assert.deepEqual(reraise(d, changed), { ok: true, reopened: true });
+  assert.equal(changed.pending_bot, undefined);
+  // A card still carrying the older revise_pending name is read the same way.
+  const legacy: any = { id: ID, slack: { text: TEXT }, revise_pending: { at: '2026-11-28T11:00:00.000Z', note: NOTE } };
+  assert.equal(isCleared(legacy), true);
   // A Send later settles the card and drops the parked note.
   assert.equal(settleDecision(d, { event: 'decision.answered', action: 'send', text: TEXT, answered_at: '2026-11-28T12:00:00.000Z' }), true);
-  assert.equal(d.revise_pending, undefined);
+  assert.equal(d.pending_bot, undefined);
 });
 
 test('the webhook payload and ab context say plainly: revise the draft, do not send, with his note verbatim', () => {
@@ -143,7 +151,7 @@ test('the webhook payload and ab context say plainly: revise the draft, do not s
   assert.equal(askIdOf(p), `${ID}:revise:${p.answered_at}`);
 
   const now = new Date('2026-11-28T16:00:00.000Z');
-  const d = { id: ID, title: 'Slack message to #rowsone-product', question: 'Send this message to #rowsone-product?', kind: 'slack_draft', raised_by: 'Engineer', slack: { channel_id: 'C01234567', channel: '#rowsone-product', text: TEXT }, options: [], created_at: '2026-11-28T15:00:00.000Z', revise_pending: { at: '2026-11-28T15:30:00.000Z', note: NOTE } };
+  const d = { id: ID, title: 'Slack message to #rowsone-product', question: 'Send this message to #rowsone-product?', kind: 'slack_draft', raised_by: 'Engineer', slack: { channel_id: 'C01234567', channel: '#rowsone-product', text: TEXT }, options: [], created_at: '2026-11-28T15:00:00.000Z', pending_bot: { at: '2026-11-28T15:30:00.000Z', note: NOTE } };
   const asks = [{ id: `${ID}:revise:2026-11-28T15:30:00.000Z`, at: '2026-11-28T15:30:00.000Z', item_key: `decision:${ID}`, label: d.title, kind: 'revise', action: 'revise', text: NOTE }];
   const { text } = buildContext({ decisions: [d], asks }, { bot: 'Engineer', now, isOpen: (x) => !x.answer });
   assert.match(text, /OPEN CARDS \(1\)/);
@@ -153,15 +161,17 @@ test('the webhook payload and ab context say plainly: revise the draft, do not s
   assert.match(text, /Current draft: /);
 });
 
-test('a card with a parked revise stays on the live board in progress, off his turn; a redraft makes it his turn', () => {
+test('a parked revise clears the card from his turn and the live board; a redraft brings it back as his turn', () => {
+  // gb67: was "stays on the live board in progress, off his turn" (4487139). Now cleared and hidden, like every kind.
   const d: any = { id: ID, title: 'Slack message', question: 'Send this message to #rowsone-product?', context: 'c', what_happens_after: 'w', card_ref: null, kind: 'slack_draft', raised_by: 'Engineer', slack: { channel_id: 'C01234567', channel: '#rowsone-product', text: TEXT }, options: [], created_at: '2026-11-28T15:00:00.000Z', updated_at: '2026-11-28T15:00:00.000Z' };
   const ask = { id: `${ID}:revise:2026-11-28T15:30:00.000Z`, at: '2026-11-28T15:30:00.000Z', item_key: `decision:${ID}`, label: 'Slack message', kind: 'revise', action: 'revise', text: NOTE };
-  const pending = splitBoard({ decisions: [{ ...d, revise_pending: { at: ask.at, note: NOTE } }], asks: [ask], details: {} });
+  const pending = splitBoard({ decisions: [{ ...d, pending_bot: { at: ask.at, note: NOTE } }], asks: [ask], details: {} });
   const t: any = pending.topics.find((x: any) => x.keys.includes(`decision:${ID}`));
   assert.ok(t);
-  assert.equal(t.group, 'progress');
-  assert.equal(t.open.length, 0);
-  assert.ok(!pending.hiddenKeys.has(`decision:${ID}`), 'not hidden from the board');
+  assert.equal(t.open.length, 0, 'off his turn');
+  assert.notEqual(t.group, 'progress', 'no in-progress state');
+  assert.ok(!pending.openIds.has(ID));
+  assert.ok(pending.hiddenKeys.has(`decision:${ID}`), 'hidden from the live board');
   const redrafted = splitBoard({ decisions: [{ ...d, slack: { ...d.slack, text: TEXT + ' v2' }, updated_at: '2026-11-28T15:40:00.000Z' }], asks: [ask], details: {} });
   const t2: any = redrafted.topics.find((x: any) => x.keys.includes(`decision:${ID}`));
   assert.equal(t2.group, 'you');

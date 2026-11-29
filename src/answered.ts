@@ -1,46 +1,36 @@
 // What a decision card's answer looks like once the board has recorded it. The board server stores this on the card
 // the moment it records the answer, so "answered" never depends on a browser's local storage or on a bot following up.
+// What counts as an answer, a note or a revise, and when a card is cleared or reopened, is src/card-lifecycle.ts.
+
+import { clearNote, countsFor, isRevise, isReviseAsk, parkNote, storesAnswer } from './card-lifecycle.ts';
+import { markNotePending } from './finding-notes.ts';
+import { markAnswered } from './review-rows.ts';
 
 type Json = Record<string, any>;
 
 const text = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
 
 /**
- * A revise request on a draft card (today a Slack draft): Eric's own words telling the bot what to change. It is never a
- * final answer and never a Send: nothing is posted, the card stays open, and the bot re-raises the same card id with a
- * new draft. The board parks his note on the card as revise_pending {at, note} until that rewrite comes back.
- */
-export const isReviseAnswer = (p: Json) => p?.event === 'decision.answered' && p.action === 'revise';
-
-/** The draft text a revise is about (slack.text on a Slack draft). Generic so a future send-draft kind can share it. */
-export const draftTextOf = (d: Json | undefined): string | undefined => (d?.slack && typeof d.slack.text === 'string' ? d.slack.text : undefined);
-
-/**
- * Parks a revise request on its card: revise_pending {at, note}, his note word for word (ends trimmed). Skips answered
- * cards, blank notes, and notes older than the card's latest revision or an already parked newer note. True when it changed the card.
+ * A revise note on a draft card (today a Slack draft) parks on the card through the shared lifecycle (pending_bot): the
+ * card is cleared from his turn and the board right away, nothing is posted, and it is never an answer or a Send. The
+ * bot re-raises the same card id with a new draft, which brings the card back fresh (src/card-lifecycle.ts reraise).
+ * True when it changed the card.
  */
 export function markRevisePending(board: Json, p: Json): boolean {
-  if (!isReviseAnswer(p)) return false;
-  const note = text(p.text);
-  if (!note) return false;
+  if (!isRevise(p)) return false;
   const d = (Array.isArray(board.decisions) ? board.decisions : []).find((x: Json) => x.id === p.decision_id);
-  if (!d || d.answer) return false;
-  const at = Date.parse(p.answered_at);
-  if (!Number.isFinite(at)) return false;
-  const revised = Date.parse(text(d.updated_at) || text(d.created_at));
-  if (Number.isFinite(revised) && at < revised) return false;
-  if (d.revise_pending && Date.parse(d.revise_pending.at) >= at) return false;
-  d.revise_pending = { at: new Date(at).toISOString(), note };
-  return true;
+  return parkNote(d, p.answered_at, p.text);
 }
 
 /**
- * A bot re-raise of a card (`next` is the bot's copy and never carries revise_pending itself). A changed draft drops the
- * parked note, so it is Eric's turn again; an unchanged draft keeps it (the bot touched something else).
+ * Everything one payload from him does to the stored board, in the same write that records the ask: a finding note
+ * parks the finding, a Post / Don't post closes its row, a revise note parks the card, and an answer settles the card.
+ * noted: a note or row answer changed something; settled: the board changed at all.
  */
-export function carryRevisePending(prev: Json | undefined, next: Json): void {
-  delete next.revise_pending;
-  if (prev?.revise_pending && !prev.answer && draftTextOf(prev) === draftTextOf(next)) next.revise_pending = prev.revise_pending;
+export function recordResponse(board: Json, p: Json): { noted: boolean; settled: boolean } {
+  const noted = markNotePending(board, p) || markAnswered(board, p) || markRevisePending(board, p);
+  const settled = settleDecision((Array.isArray(board.decisions) ? board.decisions : []).find((x: Json) => x.id === p.decision_id), p) || noted;
+  return { noted, settled };
 }
 
 /** The stored answer for a decision.answered payload, or null when the payload carries no answer. */
@@ -48,7 +38,7 @@ export function answerOfPayload(p: Json, now: Date = new Date()): Json | null {
   const at = text(p.answered_at) && Number.isFinite(Date.parse(p.answered_at)) ? new Date(p.answered_at).toISOString() : now.toISOString();
   const by = 'app';
   // A revise note is never an answer: it must not close the card, and above all must never read as a Send.
-  if (p.action === 'revise') return null;
+  if (isRevise(p)) return null;
   if (p.action === 'send') {
     const t = text(p.text ?? p.custom_text);
     return t ? { answer: 'send', answer_label: 'Send to Slack', answered_by: by, answered_at: at, action: 'send', text: t } : null;
@@ -69,13 +59,12 @@ export function answerOfPayload(p: Json, now: Date = new Date()): Json | null {
  * after the answer is a new question, so an older answer must not close it). Returns true when it changed the card.
  */
 export function settleDecision(d: Json | undefined, p: Json, now: Date = new Date()): boolean {
-  if (!d || d.answer || p.event !== 'decision.answered') return false;
+  if (!d || d.answer || !storesAnswer(p)) return false;
   const answer = answerOfPayload(p, now);
   if (!answer) return false;
-  const revised = text(d.updated_at) || text(d.created_at);
-  if (revised && Date.parse(answer.answered_at) < Date.parse(revised)) return false;
+  if (!countsFor(answer.answered_at, { updated_at: d.updated_at, created_at: d.created_at })) return false;
   d.answer = answer;
-  delete d.revise_pending;
+  clearNote(d);
   return true;
 }
 
@@ -88,7 +77,7 @@ const isDecisionAnswer = (a: Json, id: string) => a.item_key === `decision:${id}
 export function payloadOfAsk(d: Json, a: Json): Json | null {
   const base = { event: 'decision.answered', decision_id: d.id, answered_at: a.at };
   const said = text(a.text);
-  if (a.kind === 'revise' || a.action === 'revise' || /:revise:/.test(String(a.id ?? ''))) return null;
+  if (isReviseAsk(a)) return null;
   if (d.kind === 'slack_draft' || d.slack) {
     if (a.action === 'decline' || said === "Don't send") return { ...base, action: 'decline' };
     // Only an ask recorded from a Send (or an older one with no action, which only Send / Don't send could make) is a Send.

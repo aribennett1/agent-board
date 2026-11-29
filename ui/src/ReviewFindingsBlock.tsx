@@ -40,6 +40,7 @@ export function FindingStatusLine({
   );
 }
 
+import { revisionOf } from "./cardLifecycle";
 import { Markdown } from "./markdown";
 import { CollapseChevron, useCollapsed } from "./collapse";
 import { NoteBox } from "./ItemExpand";
@@ -83,6 +84,10 @@ export function FindingDraft({
   const [busy, setBusy] = useState<"post" | "skip" | null>(null);
   const [error, setError] = useState(false);
   const [localSaid, setLocalSaid] = useState<string | undefined>();
+  // A note sent from here clears the finding right away (shared card lifecycle), for this draft revision only: the bot's
+  // rewrite (a new revision_at) brings it back fresh even while this stays mounted.
+  const [notedRev, setNotedRev] = useState<string | null>(null);
+  const rev = revisionOf({ revision_at: finding.revision_at });
   const loc = locOf(finding);
   const send = async (action: FindingAction, text?: string) => {
     if (busy) return false;
@@ -95,16 +100,18 @@ export function FindingDraft({
       if (action !== "note") setBusy(null);
     }
     if (ok) setLocalSaid(findingAnswerLabel(action, text));
+    if (ok && action === "note") setNotedRev(rev);
     if (!ok) setError(true);
     return ok;
   };
-  const rawSaid = localSaid ?? answered;
+  const fresh = notedRev !== null && notedRev !== rev;
+  const rawSaid = fresh ? answered : (localSaid ?? answered);
   const youSaid = rawSaid
     ? rawSaid.startsWith('"')
       ? rawSaid
       : `"${rawSaid}"`
     : null;
-  const closed = Boolean(settled) || isFindingSettled(finding, rawSaid);
+  const closed = Boolean(settled) || isFindingSettled(finding, rawSaid) || (notedRev !== null && notedRev === rev);
   // Settled findings start collapsed, open ones expanded; his own toggle wins.
   const [collapsed, toggle] = useCollapsed(`finding:${cardId}:${finding.n}`, closed);
   return (
@@ -150,7 +157,6 @@ export function FindingDraft({
             You said {youSaid}
           </p>
           <FindingStatusLine status={finding.status} postedUrl={finding.posted_url} note={finding.note} />
-          {finding.pending_bot && <p className="finding-waiting" role="status">Waiting for the assistant to rewrite this</p>}
         </div>
       ) : (
         <FindingStatusLine status={finding.status} postedUrl={finding.posted_url} note={finding.note} />

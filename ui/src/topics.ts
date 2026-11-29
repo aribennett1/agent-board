@@ -5,15 +5,18 @@ import { sameSha } from "./triage";
 import { latestStatus } from "./convoModel";
 import type { CheckStatus } from "./Checks";
 import { raisedByOf, raisedByFromId, type BoardBot } from "./raisedBy";
+import { isCardNoteAsk, revisionOf, turnKey } from "./cardLifecycle";
 
 // The Conversation tab's model (t102u): ONE topic per ticket / PR / plan. Each topic says who has the ball, lists only
 // the questions still open (a newer "Qn" or an explicit superseded_by replaces an older one), collapses answered ones
 // to one line, and keeps the whole back-and-forth as history, oldest first. Pure, so the view and the tests agree.
 
-export type Who = "You" | "Assistant" | "ops";
+// whoOf also yields "assistant" (a lowercase reply prefix); tests and older threads use a bot name.
+export type Who = "You" | "Assistant" | "assistant" | "ops" | BoardBot;
 // A message in a topic's thread. `status` marks one of the human's own messages (it gets checks); `card` marks an
 // answered decision card, shown as one line (title + answer) that expands to its question.
-export type HistoryMsg = { at: string; who: Who; text: string; key: string; to?: string; status?: CheckStatus; card?: { title: string; answer: string; body: string; raisedBy?: BoardBot; to?: string }; raisedBy?: BoardBot };
+// `cleared`: his note on a card (a written answer, a revise or a finding note), which clears the card until a re-raise.
+export type HistoryMsg = { at: string; who: Who; text: string; key: string; to?: string; status?: CheckStatus; card?: { title: string; answer: string; body: string; raisedBy?: BoardBot; to?: string }; raisedBy?: BoardBot; cleared?: boolean };
 export type TopicQuestion = {
   uid: string; // unique on the page: one question renders once
   label?: string; // "Q4", "Q3b"
@@ -43,7 +46,13 @@ export type TopicQuestion = {
   already_decided?: AlreadyDecided;
   // Words already sent on a finding that is still open (a note, or Post not yet on GitHub).
   prior_answer?: string;
+  // When the bot last (re)asked it (src/card-lifecycle.ts revisionOf). "Just sent" in a browser is remembered per uid and
+  // rev, so a card his note cleared comes back fresh when the bot re-raises it.
+  rev?: string;
 };
+
+/** The key a browser keeps "I just answered this" under (shared lifecycle turnKey). */
+export const sentKey = (q: Pick<TopicQuestion, "uid" | "rev">) => turnKey(q.uid, q.rev);
 export type AnsweredQuestion = {
   uid: string;
   to?: string; // the bot the answer was sent to
@@ -170,7 +179,7 @@ export function buildTopics(
       if (reply) answered.push({ uid: `${e.key}#${q.id}`, label, text: q.text, answer: reply });
       else
         open.push({
-          uid: `${e.key}#${q.id}`, label, text: q.text, context: q.context ?? e.text, image: e.image, image_alt: e.image_alt, video: e.video, suggestion: q.suggestion, itemKey: e.key, kind: "thread", thread: q, raisedBy: raisedByFromId(e.key),
+          uid: `${e.key}#${q.id}`, rev: e.at, label, text: q.text, context: q.context ?? e.text, image: e.image, image_alt: e.image_alt, video: e.video, suggestion: q.suggestion, itemKey: e.key, kind: "thread", thread: q, raisedBy: raisedByFromId(e.key),
           ...(q.answers_comment ? { answers_comment: q.answers_comment } : {}),
           ...(q.post_text !== undefined ? { post_text: q.post_text } : {}),
           ...(q.current_text !== undefined ? { current_text: q.current_text } : {}),
@@ -189,10 +198,11 @@ export function buildTopics(
       if (seenLabels.has(label)) continue;
       seenLabels.add(label);
       if (q.superseded_by) continue;
-      const a = q.answered ? `"${q.answered.text}" (${q.answered.source})` : answerFor(label, "");
+      // Only words after the question was last asked count (a re-ask under the same id is fresh; ab detail stamps asked_at).
+      const a = q.answered ? `"${q.answered.text}" (${q.answered.source})` : answerFor(label, q.asked_at ?? "");
       if (a) answered.push({ uid: `${key}#plan-${q.id}`, label, text: q.question, answer: a });
       else if (!planClosed)
-        open.push({ uid: `${key}#plan-${q.id}`, label, text: q.question, context: q.context ?? explained(label) ?? planContext(q), suggestion: q.recommendation, itemKey: key, kind: "plan", options: [] });
+        open.push({ uid: `${key}#plan-${q.id}`, rev: q.asked_at, label, text: q.question, context: q.context ?? explained(label) ?? planContext(q), suggestion: q.recommendation, itemKey: key, kind: "plan", options: [] });
     }
     // 3. Open decision cards (not plan containers whose questions are above).
     // ops review cards expand into one question per finding, each answered on its own.
@@ -208,7 +218,7 @@ export function buildTopics(
           if (settled && (reply || f.status || f.pending_bot || f.answered)) answered.push({ uid, label: `#${f.n}`, text, answer: reply ?? (f.pending_bot ? f.pending_bot.note : f.status === "skipped" || (f.status !== "posted" && f.answered?.action === "skip") ? "Don't post" : f.note || "Post"), ...(f.status ? { status: f.status } : {}), ...(f.posted_url ? { posted_url: f.posted_url } : {}), ...(f.note ? { note: f.note } : {}) });
           else if (!d.answer && isOpenDecision(d))
             open.push({
-              uid, label: `#${f.n}`, text, context: d.context, itemKey: `decision:${d.id}`, kind: "finding", decision: d, finding: f,
+              uid, rev: revisionOf({ revision_at: f.revision_at }) || undefined, label: `#${f.n}`, text, context: d.context, itemKey: `decision:${d.id}`, kind: "finding", decision: d, finding: f,
               options: [],
               ...(reply ? { prior_answer: reply } : {}),
               ...(d.already_decided ? { already_decided: d.already_decided } : {}),
@@ -217,9 +227,6 @@ export function buildTopics(
         continue;
       }
       if (d.answer || !isOpenDecision(d)) continue;
-      // His revise note on a draft card is with the bot: the card stays in progress, off his turn, until the bot
-      // re-raises a changed draft (the board then drops revise_pending).
-      if (d.revise_pending?.note) continue;
       const norm = (s: string) => s.trim().toLowerCase().replace(/\s+/g, " ");
       const prior = board.decisions.find((p) =>
         p.id !== d.id && p.answer &&
@@ -229,7 +236,7 @@ export function buildTopics(
       );
       const already_decided = d.already_decided ?? (prior?.answer ? { answer: choiceText(prior.answer), source: prior.title ?? "earlier card", at: prior.answer.answered_at } : undefined);
       open.push({
-        uid: `decision:${d.id}`, text: d.question, context: d.context, itemKey: `decision:${d.id}`, kind: "decision", decision: d, raisedBy: raisedByOf(d, details),
+        uid: `decision:${d.id}`, rev: revisionOf(d) || undefined, text: d.question, context: d.context, itemKey: `decision:${d.id}`, kind: "decision", decision: d, raisedBy: raisedByOf(d, details),
         ...(d.section === "assistant" ? { bot: d.bot, rule: d.rule, seen: d.seen, proposed_fix: d.proposed_fix, fixes: d.fixes, svg: d.svg, video: d.video } : {}),
         ...(d.answers_comment ? { answers_comment: d.answers_comment } : {}),
         ...(d.post_text !== undefined ? { post_text: d.post_text } : {}),
@@ -254,7 +261,7 @@ export function buildTopics(
     const history: HistoryMsg[] = [
       ...tAsks.map((a) => {
         const d = decisions.get(a.item_key);
-        return { at: a.at, who: "You" as Who, text: a.text, key: a.item_key, ...(a.to_bot ? { to: a.to_bot } : {}), status: (a.status ?? "sent") as CheckStatus, ...(isCardAsk(a) ? { card: { title: a.label, answer: a.text, body: cardBody(d), raisedBy: d ? raisedByOf(d, details) : raisedByFromId(a.item_key), ...(a.to_bot ? { to: a.to_bot } : {}) } } : {}) };
+        return { at: a.at, who: "You" as Who, text: a.text, key: a.item_key, ...(isCardNoteAsk(a) ? { cleared: true } : {}), ...(a.to_bot ? { to: a.to_bot } : {}), status: (a.status ?? "sent") as CheckStatus, ...(isCardAsk(a) ? { card: { title: a.label, answer: a.text, body: cardBody(d), raisedBy: d ? raisedByOf(d, details) : raisedByFromId(a.item_key), ...(a.to_bot ? { to: a.to_bot } : {}) } } : {}) };
       }),
       ...tThread.filter((e) => e.text.trim() || e.question).map((e) => ({ at: e.at, who: whoOf(e), text: [e.text.trim(), e.question ? `**${e.question.text}**` : ""].filter(Boolean).join("\n\n"), key: e.key })),
       ...tDecisions.filter((d) => !collapsed.has(`decision:${d.id}`)).flatMap((d) => (d.created_at ? [{ at: d.created_at, who: "Assistant" as Who, text: `**${d.title ?? d.question}**\n\n${d.context}`, key: `decision:${d.id}` }] : [])),
@@ -270,7 +277,8 @@ export function buildTopics(
     let ball: string;
     if (open.length) ball = "You";
     else if (status && (!last || status.at >= last.at || last.who !== "You")) ball = status.s === "done" ? "Done" : status.s === "working" ? "Assistant" : status.s!.replace(/^(passed|waiting):/, "");
-    else if (last?.who === "You" && !last.text.startsWith("You chose: ")) ball = "Assistant";
+    // His note on a card cleared it (src/card-lifecycle.ts): nothing is in progress; a re-raise brings the card back.
+    else if (last?.who === "You" && !last.text.startsWith("You chose: ") && !last.cleared) ball = "Assistant";
     else ball = "Done";
     if (ball === "the owner") ball = "You";
     const lastBot = [...history].reverse().find((h) => h.who !== "You");

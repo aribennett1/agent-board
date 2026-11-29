@@ -2,6 +2,8 @@
 // on the finding as pending_bot {at, note}. It stays off his turn until the bot rewrites the draft (a changed body, or
 // ab review-status --body / --answer-to-question) or posts or skips it; then pending_bot is gone and he is asked again.
 
+import { carryItem, parkNote, saidOf } from './card-lifecycle.ts';
+
 type Json = Record<string, any>;
 
 const text = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
@@ -13,17 +15,10 @@ export function findingNumber(c: Json, index: number): number | null {
   return m ? Number(m[1]) : index + 1;
 }
 
-const isNote = (p: Json) => p.event === 'review.answer' && p.action === 'note' && Boolean(text(p.text));
+const isNote = (p: Json) => p.event === 'review.answer' && saidOf(p)?.said === 'note';
 
-function park(c: Json | undefined, p: Json): boolean {
-  if (!c || c.status === 'posted' || c.status === 'skipped') return false;
-  const at = Date.parse(p.answered_at);
-  if (!Number.isFinite(at) || (c.revision_at && at <= Date.parse(c.revision_at))) return false;
-  const kept = c.pending_bot ? Date.parse(c.pending_bot.at) : -Infinity;
-  if (at < kept) return false;
-  c.pending_bot = { at: new Date(at).toISOString(), note: text(p.text) };
-  return true;
-}
+// One finding's note parks through the shared card lifecycle (pending_bot), like a revise note on a card.
+const park = (c: Json | undefined, p: Json): boolean => parkNote(c, p.answered_at, p.text);
 
 /** Parks the finding a review.answer note is about. Handles per-comment cards (card_id) and drafted reviews (repo, pr, comment id). */
 export function markNotePending(board: Json, p: Json): boolean {
@@ -46,14 +41,8 @@ export function markNotePending(board: Json, p: Json): boolean {
  */
 export function carryPendingBot(prev: Json[] | undefined, next: Json[], keyOf: (c: Json, i: number) => unknown, now: Date = new Date(), stampRewrite = false): void {
   next.forEach((c, i) => {
-    delete c.pending_bot;
     const was = (prev ?? []).find((q, j) => keyOf(q, j) === keyOf(c, i));
-    if (!was) return;
-    if (was.body === c.body) {
-      if (was.pending_bot && c.status !== 'posted' && c.status !== 'skipped') c.pending_bot = was.pending_bot;
-      // The bot's copy may drop the stamp; keep it so a later heal still knows the note was handled.
-      if (was.revision_at && !c.revision_at) c.revision_at = was.revision_at;
-    } else if (stampRewrite) c.revision_at = now.toISOString(); // always now: a stamp the bot copied back would be stale
+    carryItem(was, c, was !== undefined && was.body !== c.body, { field: 'revision_at', ...(stampRewrite ? { now } : {}) });
   });
 }
 

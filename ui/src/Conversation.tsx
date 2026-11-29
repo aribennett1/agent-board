@@ -1,9 +1,9 @@
 import { useRef, useState, type ReactNode } from "react";
 import type { Decision, ItemDetail, Priority, ReplyQuestion, TicketBrief as Brief } from "./data/types";
 import { TicketBrief } from "./TicketBrief";
-import { isReviseChoice, isSlackChoice, type AppChoice } from "./delivery";
+import { isSlackChoice, type AppChoice } from "./delivery";
 import type { AnsweredQuestion, Topic, TopicQuestion } from "./topics";
-import { summaryLine } from "./topics";
+import { sentKey, summaryLine } from "./topics";
 import { clockTime, NoteBox } from "./ItemExpand";
 import { CardSvg, CardVideo, AssistantFacts, AssistantTable, DecisionCard, type ClarifyState, type NotRelevantState } from "./DecisionCard";
 import { optionColorClass } from "./optionColor";
@@ -158,8 +158,9 @@ function OpenQuestionBox({ q, a, onDone }: { q: TopicQuestion; a: Answerers; onD
           onAnswer={async (action, text) => {
             if (!a.onAnswerFinding) return false;
             const ok = await a.onAnswerFinding(d, f.n, action, text);
-            // Only a Don't post closes the finding here. A note, or Post not yet on GitHub, stays open.
-            if (ok && action === "skip") onDone("Don't post");
+            // Don't post and his note clear the finding right away (shared card lifecycle; the bot's rewrite brings a noted
+            // one back fresh). Post stays until it is on GitHub.
+            if (ok && (action === "skip" || action === "note")) onDone(action === "note" ? (text ?? "") : "Don't post");
             return ok;
           }}
         />
@@ -238,7 +239,7 @@ function OpenQuestionBox({ q, a, onDone }: { q: TopicQuestion; a: Answerers; onD
       )}
       {pickError && <p className="review-flag bad" role="alert">Could not send, try again</p>}
       <NoteBox
-        draftKey={q.uid}
+        draftKey={sentKey(q)}
         label={q.options.length ? "Or answer in your own words" : "Your answer"}
         button={`Send to ${to}`}
         sendingLabel={`Sending to ${to}...`}
@@ -282,7 +283,7 @@ function DontPostAny({
             setBusy(true);
             setError(false);
             const ok = await a.onAnswerFinding!(d, "all", "skip");
-            if (ok) for (const q of findings.filter((q) => q.decision?.id === d.id)) onDone(q.uid, "Don't post any");
+            if (ok) for (const q of findings.filter((q) => q.decision?.id === d.id)) onDone(sentKey(q), "Don't post any");
             else setError(true);
             setBusy(false);
           })();
@@ -354,9 +355,8 @@ function HomeDecision({ d, a, chrome, onDone, index }: { d: Decision; a: Answere
       enableSendTo
       onAnswer={(card, pick, toBot) => {
         a.onAnswerDecision(card, pick, toBot);
-        // A revise note keeps the draft card on screen (waiting on the bot): it is not a final answer, and hiding it here
-        // would keep a re-raised draft hidden too. The board moves it to In progress once it records the note.
-        if (isReviseChoice(pick)) return;
+        // Any answer or note, a revise note included, clears the card right away (src/card-lifecycle.ts). "Just sent" is
+        // kept per card revision, so a re-raise of the same id comes back fresh.
         onDone(said(pick), toBot);
       }}
       onClarify={chrome.onClarify}
@@ -377,13 +377,13 @@ function HomeDecision({ d, a, chrome, onDone, index }: { d: Decision; a: Answere
 
 function TopicCard({ t, a, onOpen, sent, sentTo, markSent, brief, detail, chrome }: { t: Topic; a: Answerers; onOpen: (key: string) => void; sent: Record<string, string>; sentTo: Record<string, string>; markSent: (uid: string, text: string, to?: string) => void; brief?: Brief; detail?: ItemDetail; chrome?: DecisionChrome }) {
   const [history, setHistory] = useState(t.group !== "done");
-  const open = t.open.filter((q) => !(q.uid in sent));
-  const justSent: AnsweredQuestion[] = t.open.filter((q) => q.uid in sent).map((q) => ({
+  const open = t.open.filter((q) => !(sentKey(q) in sent));
+  const justSent: AnsweredQuestion[] = t.open.filter((q) => sentKey(q) in sent).map((q) => ({
     uid: q.uid,
     label: q.label,
     text: q.text,
-    answer: sent[q.uid],
-    ...(sentTo[q.uid] ? { to: sentTo[q.uid] } : {}),
+    answer: sent[sentKey(q)],
+    ...(sentTo[sentKey(q)] ? { to: sentTo[sentKey(q)] } : {}),
     ...(q.finding?.status ? { status: q.finding.status } : {}),
     ...(q.finding?.posted_url ? { posted_url: q.finding.posted_url } : {}),
     ...(q.finding?.note ? { note: q.finding.note } : {}),
@@ -447,10 +447,10 @@ function TopicCard({ t, a, onOpen, sent, sentTo, markSent, brief, detail, chrome
             {open.map((q) =>
               chrome && q.kind === "decision" && q.decision ? (
                 <li key={q.uid} className="tq tq-decision" data-question-uid={q.uid}>
-                  <HomeDecision d={q.decision} a={a} chrome={chrome} onDone={(text, to) => markSent(q.uid, text, to)} index={Math.max(1, t.open.indexOf(q) + 1)} />
+                  <HomeDecision d={q.decision} a={a} chrome={chrome} onDone={(text, to) => markSent(sentKey(q), text, to)} index={Math.max(1, t.open.indexOf(q) + 1)} />
                 </li>
               ) : (
-                <OpenQuestionBox key={q.uid} q={q} a={a} onDone={(text, to) => markSent(q.uid, text, to)} />
+                <OpenQuestionBox key={q.uid} q={q} a={a} onDone={(text, to) => markSent(sentKey(q), text, to)} />
               ),
             )}
           </ol>
@@ -582,7 +582,7 @@ export function Conversation({ topics, onOpen, briefs, details, chrome, ...a }: 
       }
       return next;
     });
-  const live = topics.map((t) => ({ ...t, open: t.open.filter((q) => !(q.uid in sent)) }));
+  const live = topics.map((t) => ({ ...t, open: t.open.filter((q) => !(sentKey(q) in sent)) }));
   const card = (t: Topic) => <TopicCard key={t.key} t={t} a={a} onOpen={onOpen} sent={sent} sentTo={sentTo} markSent={markSent} brief={briefs?.[t.key]} detail={details?.[t.key] ?? t.keys.map((k) => details?.[k]).find(Boolean)} chrome={chrome} />;
   const nameOf = (t: Topic) => t.raisedBy ?? UNKNOWN;
   const doneInfo = useDoneInfo();

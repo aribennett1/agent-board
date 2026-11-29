@@ -63,7 +63,6 @@ import { headerDate } from "./stamp";
 import { useLiveBoard, useLiveReady } from "./useLiveBoard";
 import { useTurnSounds } from "./useTurnSounds";
 import { raisedByOf } from "./raisedBy";
-import { isRevisePending } from "./SlackDraft";
 import { SoundControl } from "./SoundControl";
 import { useNow } from "./useNow";
 import { needsYou } from "./visibility";
@@ -173,6 +172,11 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
   // One clock for every card's stamp and the header date, ticking each minute.
   const now = useNow();
   const [answers, setAnswers] = useState<AppAnswers>(() => loadAnswers(window.localStorage));
+  // Revise notes sent from this browser (never stored with the answers, so never re-sent as one). With the answers they
+  // are this browser's local record per card: the shared lifecycle clears the card right away, and a re-raise of the
+  // same id (a newer card revision) brings it back fresh.
+  const [reviseNotes, setReviseNotes] = useState<Record<string, { at: string }>>({});
+  const localRecords = useMemo(() => ({ ...answers, ...reviseNotes }), [answers, reviseNotes]);
   const [messages, setMessages] = useState<AppMessages>(() => loadMessages(window.localStorage));
   // Open composers by itemKey, so typed text survives live board updates and reorders.
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
@@ -251,9 +255,11 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
       } catch {
         return; // The card only offers valid picks; ignore anything else rather than record it.
       }
-      // A revise note on a draft card goes to the bot unstored: the card stays open until the bot redrafts it.
+      // A revise note on a draft card goes to the bot unstored (never an answer, never a Send). It clears the card here
+      // right away; the bot's re-raise brings it back fresh.
       if (isReviseChoice(pick)) {
         toast(`Sent to ${toBot ?? raisedByOf(decision) ?? "the bot"}: revise the draft (nothing posted)`);
+        setReviseNotes((n) => ({ ...n, [decision.id]: { at: payload.answered_at } }));
         void delivery.revise(payload);
         return;
       }
@@ -467,13 +473,11 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
     return mergeFindingMaps(fromAsks, locals);
   };
   const openDecisions = sortByPriority(
-    needsYou(board.decisions, answers, staleContext(board))
+    needsYou(board.decisions, localRecords, staleContext(board))
       .map((d) => (priorityOverride[d.id] ? { ...d, priority: priorityOverride[d.id] } : d))
       .filter((d) => !isPerFindingReview(d) || !allFindingsAnswered(d, board.asks, answersForCard(d.id, findingLocals))),
   );
-  // A draft card with his revise note parked stays open (in progress) but is not his turn until the bot redrafts it.
-  const turnDecisions = openDecisions.filter((d) => !isRevisePending(d));
-  const queue = turnDecisions.filter((d) => d.section !== "assistant");
+  const queue = openDecisions.filter((d) => d.section !== "assistant");
   // Without a webhook, pending messages also explain the "not set up" marker.
   const marker = deliveryMarker(webhookConfigured ? answers : { ...answers, ...messages }, webhookConfigured);
 
@@ -669,7 +673,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
           </h2>
           <div className="queue">
             {rich ? (
-              <TriageQueue cards={queue} board={board} answers={answers} renderCard={(d, index) => renderCard(d, index, true)} />
+              <TriageQueue cards={queue} board={board} answers={localRecords} renderCard={(d, index) => renderCard(d, index, true)} />
             ) : (
               groupByPriority(queue).map(({ level, items }) => (
                 <section key={level} className="priority-section" data-level={level} aria-labelledby={`level-${level}`}>
@@ -983,7 +987,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
   // Eric's turn items: every open question on a topic plus every open card. A new one plays its bot's sound.
   const turnItems = [
     ...topics.flatMap((t) => t.open.map((q) => ({ key: q.uid, bot: q.raisedBy ?? t.raisedBy }))),
-    ...turnDecisions.map((d) => ({ key: `decision:${d.id}`, bot: raisedByOf(d, details) })),
+    ...openDecisions.map((d) => ({ key: `decision:${d.id}`, bot: raisedByOf(d, details) })),
   ];
   useNeedsYouBadge(turnItems.map((t) => t.bot));
   useTurnSounds(turnItems, useLiveReady());

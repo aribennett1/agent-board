@@ -73,7 +73,8 @@
 //                                                      to the raising bot, which posts that exact text once, and only after Send.
 //                                                      action:"revise" (text = Eric's note, verbatim) means REVISE THE DRAFT,
 //                                                      DON'T SEND: post nothing, then re-raise the same id with a new slack.text.
-//                                                      The card stays open (revise_pending) until that re-raise.
+//                                                      His note clears the card from his turn and the board (pending_bot) until
+//                                                      that re-raise brings it back fresh (src/card-lifecycle.ts).
 //                                                      slack.text must start with "This is Eric's bot posting on his behalf."
 //                                                      A bot must never post to Slack without this card's Send answer.
 //                                                      Same group/card_ref/id-prefix rules as raise. -> {"ok","board":"live","card":{...}}
@@ -214,9 +215,10 @@ import { isSlackDraft, normalizeSlack, slackDraftError } from "../src/slack-draf
 import { applyQuietSwap, quietSwapText } from "../src/quiet-swap.ts";
 import { contextInBodyError, missingContext, missingContextError, recoverBoardContext, splitBoardContext } from "../src/comment-context.ts";
 import { carryDeclined, declinedForPr, declinedOf } from "../src/declined.ts";
-import { carryRevisePending, healAnswers, markRevisePending, settleDecision } from "../src/answered.ts";
-import { carryPendingBot, findingNumber, healNotes, markNotePending } from "../src/finding-notes.ts";
-import { backfillAnswers, hydrateRows, markAnswered, storeRows } from "../src/review-rows.ts";
+import { healAnswers, recordResponse } from "../src/answered.ts";
+import { clearNote, isRevise, reaskItem, reraise, retireAnswerAsks, reviseAskId, carryItem } from "../src/card-lifecycle.ts";
+import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
+import { backfillAnswers, hydrateRows, storeRows } from "../src/review-rows.ts";
 
 // Storage: the agent-board SQLite file (AGENT_BOARD_DB, default ./agent-board.db) unless AB_FILE names a board.ts
 // file (the file mode is kept for the UI's own tests and for importing an old board.ts).
@@ -816,9 +818,9 @@ function askOfBase(p, b) {
     if (p.event === "decision.clarify") return { id: `${p.decision_id}:clarify:${p.clicked_at}`, at: p.clicked_at, ...base, kind: "click", text: "Explain this better" };
     if (p.event === "decision.not_relevant") return { id: `${p.decision_id}:not-relevant`, at: p.cleared_at, ...base, kind: "click", text: "Not relevant anymore" };
     // A revise note on a draft card: his words verbatim, its own ask id (never ":answer"), so nothing reads it as a Send.
-    if (p.action === "revise") {
+    if (isRevise(p)) {
       if (!nonBlank(p.text) || !nonBlank(p.answered_at)) return null;
-      return { id: `${p.decision_id}:revise:${p.answered_at}`, at: p.answered_at, ...base, kind: "revise", action: "revise", text: short(p.text) };
+      return { id: reviseAskId(p), at: p.answered_at, ...base, kind: "revise", action: "revise", text: short(p.text) };
     }
     const custom = p.answer === "custom";
     const label = Array.isArray(p.answer_label) ? p.answer_label.join(", ") : short(p.answer_label);
@@ -1213,9 +1215,11 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (prGroup && Array.isArray(d.post_comments)) d.post_comments = carryDeclined(declinedForPr(f.b, prGroup[1], Number(prGroup[2])), d.post_comments).comments;
   const k = f.b.decisions.findIndex((x) => x.id === d.id);
   if (k < 0 && SQL && sql().prepare("SELECT 1 FROM archive_cards WHERE card_id = ?").get(d.id)) die(4, "refusing: " + d.id + " was answered and archived; use a new id only for a genuinely new decision");
-  if (k >= 0 && f.b.decisions[k].answer) die(4, "refusing: " + d.id + " is already answered; never restore an answered decision");
-  // His revise note stays parked until the bot re-raises with a changed draft; then it is his turn again.
-  carryRevisePending(k >= 0 ? f.b.decisions[k] : undefined, d);
+  // The shared card lifecycle decides: a final answer is never restored; a card his note cleared comes back fresh when
+  // the ask changed (his old answer asks stay as history under a retired id); an unchanged re-raise keeps his note parked.
+  const again = reraise(k >= 0 ? f.b.decisions[k] : undefined, d);
+  if (!again.ok) die(4, "refusing: " + d.id + " " + again.reason);
+  if (again.reopened) retireAnswerAsks(f.b, d.id);
   if (Array.isArray(d.post_comments)) carryPendingBot(k >= 0 ? f.b.decisions[k].post_comments : undefined, d.post_comments, findingNumber, new Date(), true);
   // A re-raise updates the finding's existing row: keep each finding's row reference by number (same file).
   if (k >= 0 && Array.isArray(d.post_comments)) d.post_comments.forEach((c, i) => {
@@ -1288,7 +1292,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     const p = d.options.filter((o) => pick.includes(o.id));
     a = d.multiSelect ? { answer: p.map((o) => o.id), answer_label: p.map((o) => o.label), answered_by: by, answered_at: at } : { answer: p[0].id, answer_label: p[0].label, answered_by: by, answered_at: at };
   }
-  d.updated_at = new Date().toISOString(); d.answer = a; save(f, f.b);
+  d.updated_at = new Date().toISOString(); d.answer = a; clearNote(d); save(f, f.b);
   const live = await waitServed((b) => b.decisions.some((x) => x.id === id && x.answer));
   log({ op: "answer", id, by, live });
   console.log(JSON.stringify({ ok: true, status: "answered", live, answer: a }));
@@ -1475,12 +1479,12 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     if (drafted) {
       const c = drafted.comments.find((x) => x.id === id);
       if (c) {
-        if (status !== undefined) { c.status = status; delete c.pending_bot; }
+        if (status !== undefined) { c.status = status; clearNote(c); }
         // A rewrite answers his note: --body replaces the draft, and either flag takes it off QA's plate.
         if (bodyFlag !== undefined) c.body = quietSwapText(bodyFlag.trim());
         if (contextFlag !== undefined) { if (contextFlag.trim()) c.context = contextFlag.trim(); else delete c.context; }
         if (answerQFlag !== undefined) c.answer_to_question = answerQFlag.trim();
-        if (hasRewrite) { delete c.pending_bot; c.revision_at = new Date().toISOString(); }
+        if (hasRewrite) reaskItem(c, new Date());
         if (urlFlag !== undefined) c.url = urlFlag;
         if (noteFlag !== undefined) { if (noteFlag.trim()) c.note = noteFlag.trim(); else delete c.note; }
         hit = true;
@@ -1496,14 +1500,14 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     if (status === "posted" && !hit && findings.length && urlFlag === undefined) die(2, "review-status: posted needs --url <github comment or review link>");
     const out = [];
     for (const { card, c } of findings) {
-      if (status !== undefined || hasRewrite) delete c.pending_bot;
+      if (status !== undefined || hasRewrite) clearNote(c);
       if (status !== undefined) c.status = status;
       if (urlFlag !== undefined) c.posted_url = urlFlag;
       if (noteFlag !== undefined) { if (noteFlag.trim()) c.note = noteFlag.trim(); else delete c.note; }
       if (answerQFlag !== undefined) c.answer_to_question = answerQFlag.trim();
       if (bodyFlag !== undefined) c.body = quietSwapText(bodyFlag.trim());
       if (contextFlag !== undefined) { if (contextFlag.trim()) c.context = contextFlag.trim(); else delete c.context; }
-      if (hasRewrite) c.revision_at = new Date().toISOString();
+      if (hasRewrite) reaskItem(c, new Date());
       hit = true;
       out.push({ card: card.id, n: c.n ?? id, ...(c.status ? { status: c.status } : {}), ...(c.posted_url ? { posted_url: c.posted_url } : {}), ...(c.note ? { note: c.note } : {}), ...(c.answer_to_question ? { answer_to_question: c.answer_to_question } : {}) });
     }
@@ -1531,6 +1535,11 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     const raw = args[1] === undefined || args[1] === "-" ? fs.readFileSync(0, "utf8") : args[1];
     const d = parseInput(raw);
     const err = detailError(d); if (err) die(2, "detail: " + err);
+    // A plan question re-asked under the same id with changed words is a fresh ask (asked_at); his older answer is history.
+    if (Array.isArray(d.questions)) for (const q of d.questions) {
+      const was = (all[key]?.questions ?? []).find((x) => x?.id === q?.id);
+      if (q && typeof q === "object") carryItem(was, q, Boolean(was) && (was.question !== q.question || (was.context ?? "") !== (q.context ?? "")), { field: "asked_at", now: new Date() });
+    }
     all[key] = { ...(all[key] ?? {}), ...d, updated_at: new Date().toISOString() };
   }
   f.b.details = all;
@@ -1567,9 +1576,9 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const asks = Array.isArray(f.b.asks) ? f.b.asks : [];
   // A card answer is stored on the card here, in the same write that records the ask, so the answer survives a refresh,
   // another browser and a bot re-raise. A browser re-sending an answer the board already has heals a card that missed it.
-  // A revise note on a draft card parks on the card (revise_pending) and never settles it.
-  const noted = markNotePending(f.b, p) || markAnswered(f.b, p) || markRevisePending(f.b, p);
-  const settled = settleDecision(f.b.decisions?.find((x) => x.id === p.decision_id), p) || noted;
+  // One shared lifecycle: a note (finding note, revise note) parks and clears the card, an answer settles it. A revise
+  // note is never an answer and never a Send.
+  const { noted, settled } = recordResponse(f.b, p);
   if (asks.some((x) => x.id === a.id)) {
     if (settled) { save(f, f.b); log({ op: noted ? "note-pending" : "answer", id: p.decision_id, by: "app", healed: true }); }
     console.log(JSON.stringify({ ok: true, live: false, id: a.id, duplicate: true, settled })); process.exit(0);

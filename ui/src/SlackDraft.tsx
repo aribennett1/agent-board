@@ -8,12 +8,6 @@ export function isSlackDraft(d: Pick<Decision, "kind" | "slack">): boolean {
   return d.kind === "slack_draft" || Boolean(d.slack);
 }
 
-// A draft card waits on the bot after he leaves a revise note: the board parked it (revise_pending), or this browser just
-// sent one for the draft on screen. A re-raised draft (new text) clears both, so it is his turn again.
-export function isRevisePending(d: Pick<Decision, "revise_pending" | "answer">): boolean {
-  return !d.answer && Boolean(d.revise_pending?.note);
-}
-
 export function SlackDraftBlock({
   decision,
   onAnswer,
@@ -28,23 +22,19 @@ export function SlackDraftBlock({
   const draft = slack?.text ?? "";
   const [text, setText] = useState(draft);
   const [note, setNote] = useState("");
-  // The draft a note was sent for from this browser; a re-raised draft (different text) is a new turn.
-  const [sentFor, setSentFor] = useState<string | null>(null);
   const [seenDraft, setSeenDraft] = useState(draft);
   const noteField = useRef<HTMLTextAreaElement>(null);
   if (draft !== seenDraft) {
-    // The bot re-raised with a new draft: show it and drop this browser's waiting state.
+    // The bot re-raised with a new draft: show it.
     setSeenDraft(draft);
     setText(draft);
-    setSentFor(null);
   }
   if (!slack) return null;
   const channel = slack.channel;
-  const waiting = isRevisePending(decision) || sentFor === draft;
+  // His note clears the card like any answer (src/card-lifecycle.ts); the bot's re-raise brings it back fresh.
   const sendNote = () => {
     if (!note.trim()) return;
     onAnswer({ action: "revise", text: note });
-    setSentFor(draft);
     setNote("");
   };
   return (
@@ -79,11 +69,6 @@ export function SlackDraftBlock({
           Don't send
         </button>
       </div>
-      {waiting && (
-        <p className="slack-revise-waiting" role="status">
-          Waiting for {bot} to redraft this message. Nothing was posted to Slack.
-        </p>
-      )}
       {/* Tell the bot what to change: delivered as a revise request, never posted to Slack. */}
       <form
         className="custom slack-revise"

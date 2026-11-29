@@ -136,8 +136,10 @@ export type Decision = {
   // slack_draft: a Slack message preview with Send to Slack / Don't send. Missing means an ordinary decision.
   kind?: "slack_draft";
   slack?: SlackDraft;
-  // His "tell the bot what to change" note on a draft card, parked until the bot re-raises with a changed draft. The card
-  // stays open but off his turn meanwhile. Never an answer and never a Send.
+  // His note parked with the bot (a revise note on a draft card): the card is cleared from his turn and the board until
+  // the bot re-raises it with a changed ask, which brings it back fresh (src/card-lifecycle.ts). Never an answer or a Send.
+  pending_bot?: { at: string; note: string };
+  // The older name of pending_bot on draft cards; read the same way.
   revise_pending?: { at: string; note: string };
   // Short bold topic shown at the top of the card. ab raise requires it; answered and older cards lack it.
   title?: string;
@@ -266,7 +268,8 @@ export type ReviewDraft = {
 // waiting:<slug of title>, decision:<decision id>. Set by ab detail and ab plan.
 // answered (ab already-answered): the owner's own earlier words and where they came from; superseded_by: what replaced it.
 // Either one means the question is never asked again.
-export type PlanQuestion = { id: string; question: string; body?: string; recommendation?: string; context?: string; answered?: { text: string; source: string; at?: string }; superseded_by?: string };
+// asked_at: when ab detail last re-asked it under this id with changed words; only his words after it count.
+export type PlanQuestion = { id: string; question: string; body?: string; recommendation?: string; context?: string; answered?: { text: string; source: string; at?: string }; superseded_by?: string; asked_at?: string };
 export type DiscussionEntry = { author: string; at?: string; body: string; link?: string };
 // A Assistant reply on an item (ab reply), optionally with an image under app/public and a one-click question.
 // superseded_by (ab supersede / ab reply --supersedes): a newer question replaced this one; it is never shown as open.

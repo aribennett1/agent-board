@@ -24,6 +24,7 @@ const decision: Decision = {
   ],
   created_at: t(10),
   raised_by: "Engineer",
+  card_ref: null,
 };
 
 const answers = {
@@ -37,7 +38,7 @@ describe("copy helpers", () => {
     const bot = `**${decision.title}**\n\n${context}`;
     const open = [{ text: decision.question, context, decision }];
     expect(botTextCoveredByOpen(bot, open)).toBe(true);
-    expect(normCopy(openQuestionBody(open[0]))).toContain(normCopy(decision.title));
+    expect(normCopy(openQuestionBody(open[0]))).toContain(normCopy(decision.title!));
     expect(summaryCoveredByBody("A manager requests a day of time off and leaves the start and end times blank.", [openQuestionBody(open[0]), context])).toBe(true);
     expect(botTextCoveredByOpen("A later note about something else entirely.", open)).toBe(false);
     expect(summaryCoveredByBody("A completely different line.", [context])).toBe(false);
@@ -57,7 +58,7 @@ describe("TopicCard dedupes bot text and the summary line", () => {
   it("does not repeat the decision body in topic-explain or the first sentence as topic-summary", () => {
     const topic = topics.find((x) => x.key === "decision:engineer-pr-1838-default-range-2")!;
     expect(topic.summary).toMatch(/A manager requests a day of time off/);
-    expect(topic.history.some((h) => h.who !== "You" && h.text.includes(decision.title))).toBe(true);
+    expect(topic.history.some((h) => h.who !== "You" && h.text.includes(decision.title!))).toBe(true);
 
     render(<Conversation topics={topics} onOpen={vi.fn()} chrome={{ now: new Date() }} {...answers} />);
     const card = document.querySelector<HTMLElement>('[data-topic="decision:engineer-pr-1838-default-range-2"]')!;

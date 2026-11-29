@@ -1,4 +1,5 @@
 import type { Board, Decision, Tier } from "./data/types";
+import { isYourTurn } from "./cardLifecycle";
 
 export const TIERS: Tier[] = ["blocking", "quick", "decision", "fyi"];
 
@@ -48,9 +49,10 @@ export function cardStale(d: Decision, ctx: StaleContext = {}): { stale: boolean
 }
 
 export function isActionable(d: Decision, ctx: StaleContext = {}, appAnswered: Record<string, unknown> = {}): boolean {
-  // settled: the server found every finding of a review card settled in the stored board (src/board-view.ts).
-  if (d.answer || d.settled) return false;
-  if (Object.prototype.hasOwnProperty.call(appAnswered, d.id)) return false;
+  // The shared card lifecycle: answered, settled (every finding of a review card settled, src/board-view.ts), his note
+  // parked with the bot, or answered / noted in this browser on the card as it is now (a re-raise after a note shows it).
+  const local = Object.prototype.hasOwnProperty.call(appAnswered, d.id) ? (appAnswered[d.id] ?? true) : undefined;
+  if (!isYourTurn(d, local)) return false;
   if (cardStale(d, ctx).stale) return false;
   return true;
 }
