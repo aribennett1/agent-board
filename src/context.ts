@@ -149,7 +149,7 @@ const KEEP: Record<string, string[]> = {
   'item.message': ['event', 'message_id', 'item_id', 'item_section', 'item_title', 'item_link', 'text', 'sent_at', 'to_bot'],
   'decision.clarify': ['event', 'decision_id', 'question', 'clicked_at', 'to_bot'],
   'decision.not_relevant': ['event', 'decision_id', 'question', 'cleared_at', 'to_bot'],
-  'review.answer': ['event', 'decision_id', 'card_id', 'finding', 'repo', 'pr', 'pr_link', 'comment_id', 'action', 'text', 'edited', 'severity', 'path', 'line', 'body', 'answered_at', 'to_bot'],
+  'review.answer': ['event', 'decision_id', 'card_id', 'finding', 'repo', 'pr', 'pr_link', 'comment_id', 'action', 'text', 'edited', 'severity', 'path', 'line', 'body', 'answered_at', 'auto_post_failed', 'to_bot'],
   'pr.attention': ['event', 'pr', 'link', 'agent_id', 'repo', 'title', 'ticket', 'head_sha', 'review_state', 'changes_requested_by', 'failing_checks', 'threads', 'reasons', 'instruction', 'read_more', 'to_bot'],
 };
 const PAYLOAD_CLIP = 600;

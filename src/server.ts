@@ -17,6 +17,7 @@ import { makeReviewPushSend, startReviewPushTimer } from './review-push-watch.ts
 import { mountUi, uiBuild, type UiOptions } from './ui-routes.ts';
 import { httpTelemetry } from './telemetry-board.ts';
 import { telemetryHealthJson } from './telemetry-reports.ts';
+import { startPoller } from './gh.ts';
 
 // shortcut: no auth here; run the board behind an auth proxy (e.g. Cloudflare Access) and never expose it directly. Linear signatures are not verified yet; add before exposing.
 
@@ -44,7 +45,7 @@ function normalizeGithub(event: string, b: Json): { pr: unknown; type: string; p
 
 export type AppOptions = { notify?: Notify; githubWebhookSecret?: string | null; assistantName?: string; ui?: UiOptions };
 
-export function createApp(db: DatabaseSync, clock: Clock, opts: AppOptions = {}): Hono {
+export function createApp(db: DatabaseSync, clock: Clock, opts: AppOptions = {}) {
   const app = new Hono();
   // Telemetry: one event per non-GET request (observational; src/telemetry-board.ts).
   app.use(httpTelemetry());
@@ -154,8 +155,8 @@ export function createApp(db: DatabaseSync, clock: Clock, opts: AppOptions = {})
     return c.json({ ok: webhook === 'sent', webhook }, webhook === 'sent' ? 200 : webhook === 'disabled' ? 503 : 502);
   });
 
-  mountUi(app, db, clock, { assistantName: opts.assistantName, ...opts.ui });
-  return app;
+  const { autoPost } = mountUi(app, db, clock, { assistantName: opts.assistantName, ...opts.ui });
+  return Object.assign(app, { autoPost });
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
@@ -184,6 +185,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   startPrWatchTimer(db, makePrWatchSend(db, { envFile }));
   // New commits on teammate PRs Eric is asked to review: one batched QA wake per tick, once per head SHA (src/review-push-watch.ts). AB_REVIEW_PUSH_WATCH=0 turns it off.
   startReviewPushTimer(db, makeReviewPushSend(db, { envFile }));
+  // Post answers the board could not finish (restart mid-post, a board write that failed): adopt or post, QA only on failure (src/review-auto-post.ts).
+  startPoller('review-auto-post', () => app.autoPost.sweep(), 60_000);
   // the save script: settle batches every 10s (shadow mode sender: logs only)
   setInterval(() => runWake(db, { ...clock, send: printSender }), 10_000);
 }

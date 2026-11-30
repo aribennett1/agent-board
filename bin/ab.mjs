@@ -121,6 +121,7 @@
 //                                                      (ab glance keeps My PRs)
 //   ab reviews [--replace] [-] < drafts.json        upserts drafted reviews by repo+pr: [{"repo","pr","verdict","notes"?,"done"?,
 //                                                      "comments":[{"id","severity":"high|medium|low","title"?,"path","line":<int>|null,
+//                                                      "start_line"?:<int below line, multi-line comment>,"head"?:<sha drafted at>,
 //                                                      "context"?,"body","status":"pending|posted|skipped"}]}] -> {"ok","live","set","total"}
 //                                                      body is the ONLY text posted on GitHub: it starts at the ask ("What do you
 //                                                      think about ...") plus its suggestion or code. The story for Eric (what the PR
@@ -131,6 +132,9 @@
 //   ab review-status <repo>#<pr> <comment-id> <pending|posted|skipped> [--url <posted comment>] [--note "why"]
 //                                                      [--answer-to-question "text"] [--body "revised will-post text"] [--context "text"]
 //                                                      --body follows the reviews rule above; --context replaces the board-only story.
+//                                                      Board-only (the server's own Post, src/review-auto-post.ts): --auto-post <posting|posted|failed>
+//                                                      [--auto-reason <code>] [--auto-attempt <n>] stores the auto-post state on the row, and
+//                                                      --comment-id <id> the GitHub comment id it posted.
 //                                                      Marks a drafted-review comment, or a finding on a per-comment ops
 //                                                      review card (pr201-ops-review and the like), as posted or not.
 //                                                      <comment-id> is the draft id (c1) or the finding number (1, #1, f1).
@@ -525,6 +529,7 @@ function postCommentsError(v) {
     if (isBlank(c.label) || isBlank(c.path) || isBlank(c.body)) return `post_comments[${i}] needs label, path, and body`;
     if (c.line !== undefined && (!Number.isInteger(c.line) || c.line <= 0)) return `post_comments[${i}].line must be a positive integer`;
     if (c.n !== undefined && (!Number.isInteger(c.n) || c.n <= 0)) return `post_comments[${i}].n must be a positive integer`;
+    if (c.start_line !== undefined && (!Number.isInteger(c.start_line) || c.start_line <= 0 || (Number.isInteger(c.line) && c.start_line > c.line))) return `post_comments[${i}].start_line must be a positive integer no greater than line`;
     if (c.status !== undefined && !["pending", "posted", "skipped"].includes(c.status)) return `post_comments[${i}].status must be pending, posted or skipped`;
     if (c.posted_url !== undefined && (typeof c.posted_url !== "string" || !/^https?:\/\//.test(c.posted_url))) return `post_comments[${i}].posted_url must be an http(s) URL`;
     if (c.note !== undefined && typeof c.note !== "string") return `post_comments[${i}].note must be a string`;
@@ -1477,13 +1482,15 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     d.comments.forEach((c, m) => {
       const ct = at + ".comments[" + m + "]";
       if (!c || typeof c !== "object" || Array.isArray(c)) die(2, ct + " must be an object");
-      for (const k of Object.keys(c)) if (!["id", "severity", "title", "path", "line", "context", "body", "status", "url", "note"].includes(k)) die(2, ct + " has unknown key " + k);
+      for (const k of Object.keys(c)) if (!["id", "severity", "title", "path", "line", "start_line", "head", "context", "body", "status", "url", "note"].includes(k)) die(2, ct + " has unknown key " + k);
       if (typeof c.id !== "string" || !/^[\w.-]{1,40}$/.test(c.id) || c.id === "pr") die(2, ct + ".id must be a short id like c1 (not \"pr\")");
       if (ids.has(c.id)) die(2, ct + ".id " + c.id + " is a duplicate"); ids.add(c.id);
       if (!REVIEW_SEVERITIES.includes(c.severity)) die(2, ct + ".severity must be one of " + REVIEW_SEVERITIES.join(", "));
       if (!nonBlank(c.path) || !nonBlank(c.body)) die(2, ct + ".path and .body must be non-blank strings");
       if (!(c.line === null || (Number.isInteger(c.line) && c.line > 0))) die(2, ct + ".line must be a positive integer or null");
       if ("title" in c && typeof c.title !== "string") die(2, ct + ".title must be a string");
+      if ("start_line" in c && !(Number.isInteger(c.start_line) && c.start_line > 0 && (c.line === null || c.start_line <= c.line))) die(2, ct + ".start_line must be a positive integer no greater than line (the first line of a multi-line comment)");
+      if ("head" in c && !(typeof c.head === "string" && /^[0-9a-f]{7,40}$/i.test(c.head))) die(2, ct + ".head must be the 7-40 hex SHA the comment was drafted at");
       if ("url" in c && !isHttp(c.url)) die(2, ct + ".url must start with http:// or https://");
       if ("note" in c && typeof c.note !== "string") die(2, ct + ".note must be a string");
       if (!REVIEW_STATUSES.includes(c.status)) die(2, ct + ".status must be one of " + REVIEW_STATUSES.join(", "));
@@ -1506,8 +1513,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     // Row-only state (answered on either view, the head it was drafted at, the reply to his question) survives a re-send.
     for (const c of d.comments) {
       const was = (prev?.comments ?? []).find((q) => q.id === c.id); if (!was) continue;
-      if (was.answered && was.body === c.body && c.status === "pending") c.answered = was.answered;
-      for (const k of ["head", "answer_to_question"]) if (was[k] !== undefined && c[k] === undefined && was.body === c.body) c[k] = was[k];
+      if (was.answered && was.body === c.body && c.status === "pending") { c.answered = was.answered; if (was.auto_post) c.auto_post = was.auto_post; }
+      for (const k of ["head", "answer_to_question", "start_line"]) if (was[k] !== undefined && c[k] === undefined && was.body === c.body) c[k] = was[k];
     }
     const all = declinedOf({ declined: known, comments: d.comments });
     if (all.length) d.declined = all;
@@ -1535,6 +1542,13 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   // comment-id is a drafted-review id (c1) or a per-comment ops card finding number (1, #1, f1).
   const urlFlag = flag(args, "--url"), noteFlag = flag(args, "--note");
   const answerQFlag = flag(args, "--answer-to-question"), bodyFlag = flag(args, "--body"), contextFlag = flag(args, "--context");
+  const autoFlag = flag(args, "--auto-post"), autoReason = flag(args, "--auto-reason"), autoAttempt = flag(args, "--auto-attempt"), commentIdFlag = flag(args, "--comment-id");
+  if (autoFlag !== undefined && !["posting", "posted", "failed"].includes(autoFlag)) die(2, "review-status: --auto-post must be posting, posted or failed");
+  if (autoAttempt !== undefined && !/^\d+$/.test(autoAttempt)) die(2, "review-status: --auto-attempt must be a whole number");
+  const stampAuto = (c) => {
+    if (autoFlag !== undefined) c.auto_post = { state: autoFlag, at: new Date().toISOString(), attempt: Number(autoAttempt ?? 1), ...(c.answered?.at ? { for: c.answered.at } : {}), ...(autoReason ? { reason: autoReason.slice(0, 40) } : {}) };
+    if (commentIdFlag !== undefined) c.posted_comment_id = commentIdFlag.slice(0, 40);
+  };
   if (urlFlag !== undefined && !isHttp(urlFlag)) die(2, "review-status: --url must start with http:// or https://");
   if (bodyFlag !== undefined && !nonBlank(bodyFlag)) die(2, "review-status: --body must be the revised Will post text");
   if (bodyFlag !== undefined) { const e = contextInBodyError(bodyFlag, "review-status: --body"); if (e) die(2, e); }
@@ -1543,7 +1557,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const m = /^([\w.-]+)#(\d+)$/.exec(rest[0] ?? "");
   const hasRewrite = answerQFlag !== undefined || bodyFlag !== undefined || contextFlag !== undefined;
   const hasStatus = rest.length === 3 && REVIEW_STATUSES.includes(rest[2]);
-  const rewriteOnly = rest.length === 2 && hasRewrite;
+  const rewriteOnly = rest.length === 2 && (hasRewrite || autoFlag !== undefined);
   if (!m || (!done && !undone && !hasStatus && !rewriteOnly)) die(2, "review-status: usage: ab review-status <repo>#<pr> <comment-id> <pending|posted|skipped> [--url <github link>] [--note \"why\"] [--answer-to-question \"text\"] [--body \"revised will-post text\"] | ab review-status <repo>#<pr> <comment-id> --answer-to-question \"text\" [--body \"text\"] | ab review-status <repo>#<pr> --done|--undone");
   lock(); const f = load();
   const drafted = (f.b.reviews ?? []).find((r) => r.repo === m[1] && r.pr === Number(m[2]));
@@ -1566,6 +1580,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
         if (hasRewrite) reaskItem(c, new Date());
         if (urlFlag !== undefined) c.url = urlFlag;
         if (noteFlag !== undefined) { if (noteFlag.trim()) c.note = noteFlag.trim(); else delete c.note; }
+        stampAuto(c);
         hit = true;
       }
     }
@@ -1583,6 +1598,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
       if (status !== undefined) c.status = status;
       if (urlFlag !== undefined) c.posted_url = urlFlag;
       if (noteFlag !== undefined) { if (noteFlag.trim()) c.note = noteFlag.trim(); else delete c.note; }
+      stampAuto(c);
       if (answerQFlag !== undefined) c.answer_to_question = answerQFlag.trim();
       if (bodyFlag !== undefined) c.body = quietSwapText(bodyFlag.trim());
       if (contextFlag !== undefined) { if (contextFlag.trim()) c.context = contextFlag.trim(); else delete c.context; }

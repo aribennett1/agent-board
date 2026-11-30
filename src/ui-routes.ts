@@ -17,6 +17,7 @@ import { isRevise, reviseAskId, storesAnswer } from './card-lifecycle.ts';
 import { randomUUID } from 'node:crypto';
 import { subprocessEvent, webhookDelivery } from './telemetry-board.ts';
 import { ENV_CORRELATION, ENV_PARENT } from './telemetry.ts';
+import { makeAutoPost, type GhRunner } from './review-auto-post.ts';
 
 // The action board UI's server side, ported from the original local board's dev-server routes (/__ab/*):
 // the live board feed, the webhook forwarder, the conversation record, delivery log, priority and "Not relevant".
@@ -50,7 +51,29 @@ export type UiOptions = {
   envFile?: string;
   /** Override the GitHub / Linear fetchers behind the feed (tests). */
   feed?: FeedDeps;
+  /** The board's own Post of approved review drafts (src/review-auto-post.ts): the gh runner (tests mock it) and the environment read for AUTO_POST_REVIEWS. */
+  autoPost?: { gh?: GhRunner; env?: Record<string, string | undefined> };
 };
+
+type RunAb = (args: string[], stdin?: string) => Promise<{ code: number | null }>;
+
+/** Runs bin/ab.mjs against dbPath for the server (actor human); the ab event nests under this subprocess event. Code null when there is no dbPath, a timeout or a crash. */
+export function makeRunAb(dbPath?: string): RunAb {
+  return (args, stdin) => new Promise<{ code: number | null }>((done) => {
+    if (!dbPath) return done({ code: null });
+    const uid = randomUUID();
+    const startedAt = Date.now();
+    const env: NodeJS.ProcessEnv = { ...process.env, AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_TELEMETRY_ACTOR: 'human', [ENV_CORRELATION]: uid, [ENV_PARENT]: uid };
+    delete env.AB_FILE;
+    delete env.AB_URL;
+    const child = execFile(process.execPath, [AB_BIN, ...args], { env, timeout: 15000 }, (err, stdout) => {
+      const code = !err ? 0 : typeof err.code === 'number' && !err.killed ? err.code : null;
+      subprocessEvent({ category: `ab.${args[0] ?? ''}`, startedAt, code, uid, outBytes: typeof stdout === 'string' ? Buffer.byteLength(stdout) : null, meta: { actor: 'human', timed_out: !!err?.killed } });
+      done({ code });
+    });
+    if (stdin !== undefined) child.stdin?.end(stdin);
+  });
+}
 
 const EMPTY_BOARD = () => ({ updated_at: new Date(0).toISOString(), decisions: [] as Json[], glance: { waiting: [], tickets: [], others: [], mine: [] } });
 const REPLY_TYPES: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml', '.mp4': 'video/mp4' };
@@ -213,22 +236,42 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
   const fetchImpl = o.fetchImpl ?? (fetch as unknown as NonNullable<UiOptions['fetchImpl']>);
   const distDir = o.distDir ?? join(ROOT, 'ui', 'dist');
   const repliesDir = o.repliesDir ?? (o.dbPath ? join(resolve(o.dbPath, '..'), 'replies') : null);
-  const runAb = o.runAb ?? ((args: string[], stdin?: string) => new Promise<{ code: number | null }>((done) => {
-    if (!o.dbPath) return done({ code: null });
-    // Telemetry: the UI runs ab for a person (actor human); the ab event nests under this subprocess event.
-    const uid = randomUUID();
-    const startedAt = Date.now();
-    const env: NodeJS.ProcessEnv = { ...process.env, AGENT_BOARD_DB: o.dbPath, AB_NO_SERVER: '1', AB_TELEMETRY_ACTOR: 'human', [ENV_CORRELATION]: uid, [ENV_PARENT]: uid };
-    delete env.AB_FILE;
-    delete env.AB_URL;
-    const child = execFile(process.execPath, [AB_BIN, ...args], { env, timeout: 15000 }, (err, stdout) => {
-      const code = !err ? 0 : typeof err.code === 'number' && !err.killed ? err.code : null;
-      subprocessEvent({ category: `ab.${args[0] ?? ''}`, startedAt, code, uid, outBytes: typeof stdout === 'string' ? Buffer.byteLength(stdout) : null, meta: { actor: 'human', timed_out: !!err?.killed } });
-      done({ code });
-    });
-    if (stdin !== undefined) child.stdin?.end(stdin);
-  }));
+  const runAb = o.runAb ?? makeRunAb(o.dbPath);
   const recordAsk = (body: string) => runAb(['ask', '-'], body).then((r) => r.code === 0);
+
+  // Sends a board payload to the bot it is for (or the default hook) with the server-side URL and auth. The bot gets the
+  // answer and the card it is about, not the browser's whole payload; the full payload is already recorded (recordAsk) and
+  // the bot reads the rest with `ab context`. Records the delivery; status is null when nothing reached the receiver.
+  const forward = async (p: Json, how: { msgId?: string | null; local?: boolean } = {}): Promise<{ status: number | null; hook: boolean }> => {
+    const route = routeWebhook(db, p, () => derivedDecisions(db), o.webhook ?? null, o.envFile);
+    const hook = route.webhook;
+    const fwdStarted = Date.now();
+    const fwd = (http: number | null, ok: boolean | null, outcome?: string) => webhookDelivery({
+      kind: `forward.${String(p.event)}`, event: p.event, recipient: route.bot ?? (route.via === 'default' ? 'Grok Bot' : null), via: route.via, http, ok, startedAt: fwdStarted, outcome,
+      refs: [p.item_key, p.link, p.card_ref], meta: { actor: 'human', decision_id: isStr(p.decision_id) ? p.decision_id : null, local: !!how.local },
+    });
+    if (!hook) { fwd(null, null, how.local ? 'stored_local' : 'no_route'); return { status: null, hook: false }; }
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (hook.auth) headers.Authorization = hook.auth;
+    let status: number | null = null;
+    const sent = JSON.stringify(slimPayload(p, route.bot));
+    try {
+      const up = await fetchImpl(hook.url, { method: 'POST', headers, body: sent, signal: AbortSignal.timeout(15000) });
+      status = up.status;
+      if (up.ok) {
+        const askId = askIdOf(p);
+        if (askId) db.prepare('INSERT OR IGNORE INTO ui_ask_delivered (ask_id, delivered_at) VALUES (?, ?)').run(askId, clock.now().toISOString());
+        if (how.msgId) db.prepare('INSERT OR IGNORE INTO ui_delivered (message_id) VALUES (?)').run(how.msgId);
+      }
+    } catch {
+      status = null;
+    }
+    fwd(status, status !== null && status < 300);
+    return { status, hook: true };
+  };
+
+  // Post on a QA review draft: the board posts the stored comment itself and wakes QA only when that fails.
+  const autoPost = makeAutoPost({ db, runAb, gh: o.autoPost?.gh, env: o.autoPost?.env, now: () => clock.now(), wake: (p) => forward(p) });
 
   const jsonOnly = (ct: string | undefined) => String(ct ?? '').startsWith('application/json');
   async function body(req: Request, limit: number): Promise<string | null> {
@@ -347,34 +390,14 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     // For a card answer this also stores the answer on the card (ab ask). Same id twice is a no-op.
     await recordAsk(raw);
 
-    const route = routeWebhook(db, p, () => derivedDecisions(db), o.webhook ?? null, o.envFile);
-    const hook = route.webhook;
-    const fwdStarted = Date.now();
-    const fwd = (http: number | null, ok: boolean | null, outcome?: string) => webhookDelivery({
-      kind: `forward.${String(p.event)}`, event: p.event, recipient: route.bot ?? (route.via === 'default' ? 'Grok Bot' : null), via: route.via, http, ok, startedAt: fwdStarted, outcome,
-      refs: [p.item_key, p.link, p.card_ref], meta: { actor: 'human', decision_id: isStr(p.decision_id) ? p.decision_id : null, local },
-    });
-    if (!hook) { fwd(null, null, local ? 'stored_local' : 'no_route'); return local ? reply(200, 200) : reply(503, null); }
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (hook.auth) headers.Authorization = hook.auth;
-    let status: number | null = null;
-    // The bot gets the answer and the card it is about, not the browser's whole payload. The full payload is still
-    // recorded on the board below (recordAsk), and the bot reads the rest with `ab context`.
-    const sent = JSON.stringify(slimPayload(p, route.bot));
-    try {
-      const up = await fetchImpl(hook.url, { method: 'POST', headers, body: sent, signal: AbortSignal.timeout(15000) });
-      status = up.status;
-      if (up.ok) {
-        const askId = askIdOf(p);
-        if (askId) db.prepare('INSERT OR IGNORE INTO ui_ask_delivered (ask_id, delivered_at) VALUES (?, ?)').run(askId, clock.now().toISOString());
-        if (msgId) db.prepare('INSERT OR IGNORE INTO ui_delivered (message_id) VALUES (?)').run(msgId);
-      }
-    } catch {
-      status = null;
+    if (autoPost.handle(p).engaged) {
+      webhookDelivery({ kind: 'forward.review.answer', event: p.event, recipient: null, via: null, http: null, ok: null, startedAt: Date.now(), outcome: 'auto_post', refs: [p.link], meta: { actor: 'human', decision_id: isStr(p.decision_id) ? p.decision_id : null, local } });
+      return reply(200, 200);
     }
-    fwd(status, status !== null && status < 300);
-    if (local && (status === null || status >= 400)) return reply(200, 200); // the board already took it; the assistant copy failed
-    return status === null ? reply(502, null) : reply(200, status);
+    const r = await forward(p, { msgId, local });
+    if (!r.hook) return local ? reply(200, 200) : reply(503, null);
+    if (local && (r.status === null || r.status >= 400)) return reply(200, 200); // the board already took it; the assistant copy failed
+    return r.status === null ? reply(502, null) : reply(200, r.status);
   });
 
   app.post('/__ab/ask', async (c) => {
@@ -488,4 +511,5 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     const immutable = rel.startsWith('/assets/');
     return c.body(readFileSync(file), 200, { 'Content-Type': types[extname(file)] ?? 'application/octet-stream', 'Cache-Control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache' });
   });
+  return { autoPost };
 }

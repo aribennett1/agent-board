@@ -15,7 +15,7 @@
 type Json = Record<string, any>;
 
 /** Fields that live on the row. A card finding names the posted comment posted_url; the row names it url. */
-export const ROW_FIELDS = ['severity', 'title', 'path', 'line', 'context', 'body', 'status', 'url', 'note', 'pending_bot', 'answer_to_question', 'revision_at', 'answered', 'head'] as const;
+export const ROW_FIELDS = ['severity', 'title', 'path', 'line', 'context', 'body', 'status', 'url', 'note', 'pending_bot', 'answer_to_question', 'revision_at', 'answered', 'head', 'start_line', 'auto_post', 'posted_comment_id'] as const;
 const onCard = (k: string) => (k === 'url' ? 'posted_url' : k);
 const NEAR_LINES = 3;
 
@@ -107,7 +107,7 @@ function mergeInto(row: Json, f: Json, d: Json) {
     const v = f[onCard(k)];
     if (k === 'status') { row.status = settled(v) ? v : keepSettled ? row.status : 'pending'; continue; }
     // A card may leave these out (it has no title, say): an absent one keeps the row's.
-    if (['answered', 'note', 'url', 'title', 'severity', 'line', 'answer_to_question'].includes(k)) { if (v !== undefined) row[k] = v; continue; }
+    if (['answered', 'note', 'url', 'title', 'severity', 'line', 'answer_to_question', 'start_line', 'auto_post', 'posted_comment_id'].includes(k)) { if (v !== undefined) row[k] = v; continue; }
     set(row, k, v);
   }
   if (settled(row.status)) delete row.pending_bot;
@@ -257,4 +257,48 @@ export function backfillAnswers(b: Json): string[] {
     consider(key, c, asks.filter((a) => a.ref === key).map((a) => ({ at: a.at, action: /:post:/.test(a.id) ? 'post' as const : /:skip:/.test(a.id) ? 'skip' as const : 'note' as const })));
   }
   return out;
+}
+
+/** A comment Eric answered, as the board's own Post needs it: where it lives (repo, PR), how `ab review-status` names it (ref), and its fields. */
+export type AnswerTarget = { repo: string; pr: number; ref: string; rowId: string; cardId: string | null; n: number | null; c: Json };
+
+const findingN = (c: Json, i: number) => (Number.isInteger(c.n) ? c.n : Number(/#(\d+)\b/.exec(String(c.label ?? ''))?.[1] ?? i + 1));
+
+/** Every comment on a hydrated board that Eric answered Post and that is not posted or skipped yet; a row linked from a card is listed once, from the card. */
+export function postedAnswers(b: Json): AnswerTarget[] {
+  const out: AnswerTarget[] = [];
+  const seen = new Set<string>();
+  const open = (c: Json | undefined) => !!c && c.answered?.action === 'post' && !settled(c.status);
+  for (const d of cards(b)) {
+    const p = cardPr(d);
+    if (!p || d.superseded_by) continue;
+    d.post_comments.forEach((f: Json, i: number) => {
+      const ref = typeof f?.review === 'string' ? f.review : String(findingN(f, i));
+      if (typeof f?.review === 'string') seen.add(`${p.repo}#${p.pr}:${f.review}`);
+      if (open(f)) out.push({ ...p, ref, rowId: ref, cardId: d.id, n: findingN(f, i), c: f });
+    });
+  }
+  for (const r of Array.isArray(b.reviews) ? b.reviews : []) for (const c of r.comments ?? []) {
+    if (!seen.has(`${r.repo}#${r.pr}:${c.id}`) && open(c)) out.push({ repo: r.repo, pr: r.pr, ref: c.id, rowId: c.id, cardId: null, n: null, c });
+  }
+  return out;
+}
+
+/** The comments a review.answer payload is about (card finding, one row, or all of a card's), whatever their state. */
+export function answerTargets(b: Json, p: Json): AnswerTarget[] {
+  if (p?.event !== 'review.answer') return [];
+  if (typeof p.card_id === 'string' && p.card_id) {
+    const d = cards(b).find((x) => x.id === p.card_id);
+    const pr = d && cardPr(d);
+    if (!d || !pr) return [];
+    const n = Number(p.finding ?? p.comment_id);
+    return d.post_comments.flatMap((f: Json, i: number): AnswerTarget[] => {
+      if (p.comment_id !== 'all' && findingN(f, i) !== n) return [];
+      const ref = typeof f?.review === 'string' ? f.review : String(findingN(f, i));
+      return [{ ...pr, ref, rowId: ref, cardId: d.id, n: findingN(f, i), c: f }];
+    });
+  }
+  if (typeof p.repo !== 'string' || p.comment_id === 'pr') return [];
+  const c = draftOf(b, { repo: p.repo, pr: Number(p.pr) })?.comments?.find((x: Json) => x.id === String(p.comment_id));
+  return c ? [{ repo: p.repo, pr: Number(p.pr), ref: c.id, rowId: c.id, cardId: null, n: null, c }] : [];
 }
