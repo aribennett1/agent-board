@@ -44,9 +44,10 @@ afterEach(() => {
 const nums = (root: Element, rowSel: string, rowRe: RegExp) =>
   [...root.querySelectorAll(rowSel)].map((el) => el.textContent?.match(rowRe)?.[1]).filter((x): x is string => Boolean(x));
 const qaSection = () => document.querySelector('[data-bot-section="QA"]')!;
-const qaCards = () => nums(qaSection(), "[data-topic]", /QA question (\d+)/);
+const qaCards = () => nums(qaSection(), ".qa-item", /QA question (\d+)/);
+const rowCells = (n: number) => [...[...qaSection().querySelectorAll(".qa-row")].find((r) => r.textContent?.includes(`QA question ${n}`))!.children].map((c) => c.textContent);
 const table = () => nums(screen.getByRole("heading", { name: /Reviews waiting for your yes/ }).closest("section")!, "li", /Add feature (\d+)/);
-const sortBtn = (key: "Developer" | "PR") => within(qaSection().querySelector(".bot-section-bar")!).getByRole("button", { name: key === "PR" ? /Sort by PR number/ : /Sort by developer/ });
+const sortBtn = (key: "Developer" | "PR") => within(qaSection().querySelector(".qa-head")!).getByRole("button", { name: key === "PR" ? /Sort by PR number/ : /Sort by developer/ });
 const stored = () => JSON.parse(window.localStorage.getItem(REVIEW_SORT_KEY)!);
 const others = () => {
   const root = document.querySelector(".view.live")!;
@@ -76,17 +77,33 @@ describe("sortReviews", () => {
 });
 
 describe("review sort labels", () => {
-  it("defaults to PR ascending with the arrow on PR only, and the top line shows number and developer", async () => {
+  it("is one panel: header cells QA, Developer, PR, N open, and rows with title, developer, #PR, status in the same columns", async () => {
     await home();
     expect(qaCards()).toEqual(["12", "21", "30", "99"]);
     expect(table()).toEqual(["12", "21", "30"]);
-    expect(sortBtn("PR").textContent).toBe("PR▲");
+    const head = qaSection().querySelector(".qa-head")!;
+    expect([...head.children].map((c) => c.textContent)).toEqual(["QA", "Developer", "PR▲", "4 open"]);
     expect(sortBtn("PR").getAttribute("aria-pressed")).toBe("true");
     expect(sortBtn("Developer").textContent).toBe("Developer");
-    const tops = [...qaSection().querySelectorAll(".topic-title")].map((e) => e.textContent ?? "");
-    expect(tops[0]).toContain("#12 · dev-a");
-    expect(tops[1]).toContain("#21 · Dev-A");
-    expect(tops[3]).toContain("#99 · Unknown");
+    expect(qaSection().querySelectorAll(".qa-panel").length).toBe(1);
+    expect(qaSection().querySelectorAll(".qa-item .card-shell").length).toBe(0);
+    expect(rowCells(12)).toEqual(["QA question 12", "dev-a", "#12", "1 · Your turn"]);
+    expect(rowCells(21)[1]).toBe("Dev-A");
+    expect(rowCells(99)).toEqual(["QA question 99", "Unknown", "#99", "1 · Your turn"]);
+    expect(qaSection().querySelector(".topic-title")!.textContent).toBe("QA question 12");
+  });
+
+  it("expands a row's chevron to show the card body inline, and collapses it again", async () => {
+    await home();
+    const item = () => qaSection().querySelector('.qa-item[data-topic]')!;
+    const chev = () => within(item().querySelector(".qa-row")!).getByRole("button", { name: /(Expand|Collapse) QA question 12/ });
+    expect(chev().getAttribute("aria-expanded")).toBe("false");
+    expect(item().querySelector(".your-turn")).toBeNull();
+    fireEvent.click(chev());
+    expect(chev().getAttribute("aria-expanded")).toBe("true");
+    expect(item().querySelector(".your-turn")).not.toBeNull();
+    fireEvent.click(chev());
+    expect(item().querySelector(".your-turn")).toBeNull();
   });
 
   it("sorts Home QA cards and the Reviews table by developer and PR, asc then desc", async () => {
@@ -114,7 +131,8 @@ describe("review sort labels", () => {
     fireEvent.click(sortBtn("Developer"));
     expect(qaSection().querySelector(".bot-section-head")!.getAttribute("aria-expanded")).toBe("true");
     expect(qaCards().length).toBe(4);
-    expect(qaSection().querySelector(".bot-section-head button")).toBeNull();
+    fireEvent.click(qaSection().querySelector(".bot-section-head")!);
+    expect(qaCards().length).toBe(0);
   });
 
   it("remembers the choice across a remount", async () => {

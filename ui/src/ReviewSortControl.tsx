@@ -27,26 +27,28 @@ const LABELS: { key: SortKey; label: string; long: string }[] = [
   { key: "pr", label: "PR", long: "PR number" },
 ];
 
-// Column-heading style sort labels. Siblings of whatever they sit beside, never nested in another button.
+// One column-heading style sort label. A sibling of whatever it sits beside, never nested in another button.
+export function SortLabel({ k, sort, onPick }: { k: SortKey; sort: ReviewSort; onPick: (key: SortKey) => void }) {
+  const o = LABELS.find((l) => l.key === k)!;
+  const active = sort.key === k;
+  return (
+    <button
+      type="button"
+      className="sort-label"
+      aria-pressed={active}
+      aria-label={`Sort by ${o.long}${active ? `, ${sort.dir === "asc" ? "ascending" : "descending"}` : ""}`}
+      onClick={() => onPick(k)}
+    >
+      {o.label}
+      {active && <span className="sort-arrow" aria-hidden="true">{sort.dir === "asc" ? "▲" : "▼"}</span>}
+    </button>
+  );
+}
+
 export function ReviewSortLabels({ sort, onPick }: { sort: ReviewSort; onPick: (key: SortKey) => void }) {
   return (
     <span className="review-sort" role="group" aria-label="Sort review questions">
-      {LABELS.map((o) => {
-        const active = sort.key === o.key;
-        return (
-          <button
-            key={o.key}
-            type="button"
-            className="sort-label"
-            aria-pressed={active}
-            aria-label={`Sort by ${o.long}${active ? `, ${sort.dir === "asc" ? "ascending" : "descending"}` : ""}`}
-            onClick={() => onPick(o.key)}
-          >
-            {o.label}
-            {active && <span className="sort-arrow" aria-hidden="true">{sort.dir === "asc" ? "▲" : "▼"}</span>}
-          </button>
-        );
-      })}
+      {LABELS.map((o) => <SortLabel key={o.key} k={o.key} sort={sort} onPick={onPick} />)}
     </span>
   );
 }

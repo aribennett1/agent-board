@@ -29,6 +29,8 @@ type Props = Omit<HTMLAttributes<HTMLElement>, "id" | "title" | "children"> & {
   /** What the chevron's aria-label names: "Collapse <label>" / "Expand <label>". */
   label: string;
   defaultCollapsed?: boolean;
+  /** Only the body, as nested content: the caller draws the box and header (a row in a list that expands in place). */
+  bare?: boolean;
   /** Called with what is rendered, so a card can point attributes (e.g. aria-labelledby) only at elements on the page. */
   articleProps?: (state: { collapsed: boolean; titleShown: boolean }) => HTMLAttributes<HTMLElement>;
   children?: ReactNode;
@@ -57,6 +59,7 @@ export function CardShell({
   banner,
   label,
   defaultCollapsed = false,
+  bare,
   articleProps,
   className,
   children,
@@ -69,6 +72,7 @@ export function CardShell({
   const shownTitle = collapsed && collapsedTitle !== undefined ? collapsedTitle : title;
   const titleShown = Boolean(shownTitle) && !(nested && repeats(titleText, outer.titleText));
   const head = titleShown || header || !nested;
+  if (bare) return <OuterCard.Provider value={{ titleText: titleText ?? label }}>{children}</OuterCard.Provider>;
   return (
     <article
       {...rest}

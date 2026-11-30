@@ -1,5 +1,6 @@
 import { useRef, useState, type ReactNode } from "react";
 import { CardShell } from "./CardShell";
+import { CollapseChevron } from "./collapse";
 import type { Decision, ItemDetail, Priority, ReplyQuestion, TicketBrief as Brief } from "./data/types";
 import { TicketBrief } from "./TicketBrief";
 import { isSlackChoice, type AppChoice } from "./delivery";
@@ -17,7 +18,7 @@ import { botPillClass, type BoardBot } from "./raisedBy";
 import { DEFAULT_BOT, RecipientPicker } from "./sendTo";
 import type { HistoryMsg } from "./topics";
 import { authorOf, sortReviews, type ReviewKey } from "./reviewSort";
-import { ReviewSortLabels, useReviewSort } from "./ReviewSortControl";
+import { SortLabel, useReviewSort } from "./ReviewSortControl";
 import { loadMoreDone, useDoneInfo } from "./useLiveBoard";
 
 // The landing view (t102u): one card per topic (ticket, PR or plan). Each card says what it is, what's happening and
@@ -378,8 +379,9 @@ function HomeDecision({ d, a, chrome, onDone, index }: { d: Decision; a: Answere
   );
 }
 
-function TopicCard({ t, a, onOpen, sent, sentTo, markSent, brief, detail, chrome, prefix }: { prefix?: string; t: Topic; a: Answerers; onOpen: (key: string) => void; sent: Record<string, string>; sentTo: Record<string, string>; markSent: (uid: string, text: string, to?: string) => void; brief?: Brief; detail?: ItemDetail; chrome?: DecisionChrome }) {
+function TopicCard({ t, a, onOpen, sent, sentTo, markSent, brief, detail, chrome, qa }: { qa?: { dev: string; pr: string }; t: Topic; a: Answerers; onOpen: (key: string) => void; sent: Record<string, string>; sentTo: Record<string, string>; markSent: (uid: string, text: string, to?: string) => void; brief?: Brief; detail?: ItemDetail; chrome?: DecisionChrome }) {
   const [history, setHistory] = useState(t.group !== "done");
+  const [expanded, setExpanded] = useState(false);
   const open = t.open.filter((q) => !(sentKey(q) in sent));
   const justSent: AnsweredQuestion[] = t.open.filter((q) => sentKey(q) in sent).map((q) => ({
     uid: q.uid,
@@ -402,35 +404,10 @@ function TopicCard({ t, a, onOpen, sent, sentTo, markSent, brief, detail, chrome
     ...open.flatMap((q) => [q.decision?.context, q.context, openQuestionBody(q)]),
   ].filter((s): s is string => Boolean(s?.trim()));
   const showSummary = Boolean(t.summary) && !summaryCoveredByBody(t.summary!, shownBodies);
-  return (
-    <CardShell
-      id={`topic:${t.key}`}
-      className={`topic topic-${t.group}`}
-      data-topic={t.key}
-      headerClassName="topic-head"
-      label={t.label}
-      title={
-        <div className="topic-head-left">
-          {t.raisedBy && <span className={botPillClass(t.raisedBy)}>{t.raisedBy}</span>}
-          <button type="button" className="topic-title" onClick={() => onOpen(t.keys.find((k) => k === t.key) ?? t.keys[0])} title="Open this item">
-            {prefix ? `${prefix} · ${t.label}` : t.label}
-          </button>
-        </div>
-      }
-      titleText={t.label}
-      header={
-        <>
-          {tabOf(t.key)[0] !== "home" && (
-            <a className="topic-tab-link" href={`#${tabOf(t.key)[0]}`}>
-              {tabOf(t.key)[1]}
-            </a>
-          )}
-          <span className={`ball ball-${BALL_CLASS(open.length ? "You" : t.ball === "You" ? "Assistant" : t.ball)}`}>
-            {open.length ? "Your turn" : t.ball === "Done" ? "Done" : t.ball === "You" ? "Assistant" : t.ball}
-          </span>
-        </>
-      }
-    >
+  const ballText = open.length ? "Your turn" : t.ball === "Done" ? "Done" : t.ball === "You" ? "Assistant" : t.ball;
+  const openTopic = () => onOpen(t.keys.find((k) => k === t.key) ?? t.keys[0]);
+  const bodyJsx = (
+    <>
       {showSummary && <p className="topic-summary">{t.summary}</p>}
       {brief ? (
         <TicketBrief brief={brief} defaultOpen={true} />
@@ -496,6 +473,51 @@ function TopicCard({ t, a, onOpen, sent, sentTo, markSent, brief, detail, chrome
           )}
         </>
       )}
+    </>
+  );
+  if (qa)
+    return (
+      <div className="qa-item" data-topic={t.key}>
+        <div className="qa-row qa-grid">
+          <div className="qa-title-cell">
+            <CollapseChevron collapsed={!expanded} onToggle={() => setExpanded((x) => !x)} label={t.label} />
+            <button type="button" className="topic-title" onClick={openTopic} title="Open this item">{t.label}</button>
+          </div>
+          <span className="qa-cell">{qa.dev}</span>
+          <span className="qa-cell">{qa.pr}</span>
+          <span className="qa-cell">{open.length ? `${open.length} · ${ballText}` : ballText}</span>
+        </div>
+        {expanded && <CardShell id={`topic:${t.key}`} label={t.label} bare>{bodyJsx}</CardShell>}
+      </div>
+    );
+  return (
+    <CardShell
+      id={`topic:${t.key}`}
+      className={`topic topic-${t.group}`}
+      data-topic={t.key}
+      headerClassName="topic-head"
+      label={t.label}
+      title={
+        <div className="topic-head-left">
+          {t.raisedBy && <span className={botPillClass(t.raisedBy)}>{t.raisedBy}</span>}
+          <button type="button" className="topic-title" onClick={openTopic} title="Open this item">{t.label}</button>
+        </div>
+      }
+      titleText={t.label}
+      header={
+        <>
+          {tabOf(t.key)[0] !== "home" && (
+            <a className="topic-tab-link" href={`#${tabOf(t.key)[0]}`}>
+              {tabOf(t.key)[1]}
+            </a>
+          )}
+          <span className={`ball ball-${BALL_CLASS(open.length ? "You" : t.ball === "You" ? "Assistant" : t.ball)}`}>
+            {ballText}
+          </span>
+        </>
+      }
+    >
+      {bodyJsx}
     </CardShell>
   );
 }
@@ -524,7 +546,7 @@ export function scrollToTop() {
   }
 }
 
-function BotSection({ name, open, collapsed, onToggle, topics, card, reviewKey }: { name: string; open: number; collapsed: boolean; onToggle: () => void; topics: Topic[]; card: (t: Topic) => ReactNode; reviewKey?: (t: Topic) => ReviewKey | undefined }) {
+function BotSection({ name, open, collapsed, onToggle, topics, card, reviewKey }: { name: string; open: number; collapsed: boolean; onToggle: () => void; topics: Topic[]; card: (t: Topic, row?: boolean) => ReactNode; reviewKey?: (t: Topic) => ReviewKey | undefined }) {
   const [sort, pickSort] = useReviewSort();
   const [showProgress, setShowProgress] = useState(false);
   const [showDone, setShowDone] = useState(false);
@@ -542,45 +564,65 @@ function BotSection({ name, open, collapsed, onToggle, topics, card, reviewKey }
     if (!showDone && more && !page.started) void loadMoreDone(name);
     setShowDone((x) => !x);
   };
+  const qa = Boolean(reviewKey);
+  const toggleBtn = (
+    <button type="button" className="bot-section-head" aria-expanded={!collapsed} onClick={onToggle}>
+      <span className="chev" aria-hidden="true" />
+      <span className="bot-section-name">{name}</span>
+      {!qa && <span className={open ? "bot-section-count open" : "bot-section-count"}>{open} open</span>}
+    </button>
+  );
+  const rows = mine.length === 0 ? <p className="panel-empty">Nothing needs you here.</p> : (
+    <>
+      {mine.filter((t) => !prCards.includes(t)).map((t) => card(t, qa))}
+      {sortReviews(prCards, sort, (t) => reviewKey!(t)!).map((t) => card(t, qa))}
+    </>
+  );
+  const groups = (
+    <>
+      {progress.length > 0 && (
+        <div className="topic-group">
+          <button type="button" className="group-toggle" aria-expanded={showProgress} onClick={() => setShowProgress((x) => !x)}>
+            In progress ({progress.length})
+          </button>
+          {showProgress && progress.map((t) => card(t))}
+        </div>
+      )}
+      {doneCount > 0 && (
+        <div className="topic-group">
+          <button type="button" className="group-toggle" aria-expanded={showDone} onClick={toggleDone}>
+            {showDone ? "Hide done" : `Show done (${doneCount})`}
+          </button>
+          {showDone && done.map((t) => card(t))}
+          {showDone && more && (
+            <button type="button" className="link-btn done-more" disabled={page.loading} onClick={() => void loadMoreDone(name)}>
+              {page.loading ? "Loading…" : page.started ? "Show older done" : "Load done"}
+            </button>
+          )}
+        </div>
+      )}
+    </>
+  );
+  // QA is one panel: a header row and the review rows share the columns of .qa-grid.
   return (
     <section className="bot-section" aria-label={name} data-bot-section={name}>
-      <div className="bot-section-bar">
-        <button type="button" className="bot-section-head" aria-expanded={!collapsed} onClick={onToggle}>
-          <span className="chev" aria-hidden="true" />
-          <span className="bot-section-name">{name}</span>
-          <span className={open ? "bot-section-count open" : "bot-section-count"}>{open} open</span>
-        </button>
-        {prCards.length > 0 && <ReviewSortLabels sort={sort} onPick={pickSort} />}
-      </div>
+      {qa ? (
+        <div className="qa-panel">
+          <div className="qa-head qa-grid">
+            {toggleBtn}
+            <SortLabel k="dev" sort={sort} onPick={pickSort} />
+            <SortLabel k="pr" sort={sort} onPick={pickSort} />
+            <span className={open ? "bot-section-count open" : "bot-section-count"}>{open} open</span>
+          </div>
+          {!collapsed && rows}
+        </div>
+      ) : (
+        toggleBtn
+      )}
       {!collapsed && (
         <div className="bot-section-body">
-          {mine.length === 0 ? <p className="panel-empty">Nothing needs you here.</p> : (
-            <>
-              {mine.filter((t) => !prCards.includes(t)).map(card)}
-              {sortReviews(prCards, sort, (t) => reviewKey!(t)!).map(card)}
-            </>
-          )}
-          {progress.length > 0 && (
-            <div className="topic-group">
-              <button type="button" className="group-toggle" aria-expanded={showProgress} onClick={() => setShowProgress((x) => !x)}>
-                In progress ({progress.length})
-              </button>
-              {showProgress && progress.map(card)}
-            </div>
-          )}
-          {doneCount > 0 && (
-            <div className="topic-group">
-              <button type="button" className="group-toggle" aria-expanded={showDone} onClick={toggleDone}>
-                {showDone ? "Hide done" : `Show done (${doneCount})`}
-              </button>
-              {showDone && done.map(card)}
-              {showDone && more && (
-                <button type="button" className="link-btn done-more" disabled={page.loading} onClick={() => void loadMoreDone(name)}>
-                  {page.loading ? "Loading…" : page.started ? "Show older done" : "Load done"}
-                </button>
-              )}
-            </div>
-          )}
+          {!qa && rows}
+          {groups}
         </div>
       )}
     </section>
@@ -607,11 +649,11 @@ export function Conversation({ topics, onOpen, briefs, details, chrome, reviewKe
       return next;
     });
   const live = topics.map((t) => ({ ...t, open: t.open.filter((q) => !(sentKey(q) in sent)) }));
-  const prefixOf = (t: Topic) => {
-    const k = nameOf(t) === "QA" ? reviewKey?.(t) : undefined;
-    return k ? `#${k.number} · ${authorOf(k)}` : undefined;
+  const card = (t: Topic, row?: boolean) => {
+    const k = row ? reviewKey?.(t) : undefined;
+    const qa = row ? { dev: k ? authorOf(k) : "–", pr: k?.number !== undefined ? `#${k.number}` : "–" } : undefined;
+    return <TopicCard key={t.key} qa={qa} t={t} a={a} onOpen={onOpen} sent={sent} sentTo={sentTo} markSent={markSent} brief={briefs?.[t.key]} detail={details?.[t.key] ?? t.keys.map((k) => details?.[k]).find(Boolean)} chrome={chrome} />;
   };
-  const card = (t: Topic) => <TopicCard key={t.key} prefix={prefixOf(t)} t={t} a={a} onOpen={onOpen} sent={sent} sentTo={sentTo} markSent={markSent} brief={briefs?.[t.key]} detail={details?.[t.key] ?? t.keys.map((k) => details?.[k]).find(Boolean)} chrome={chrome} />;
   const nameOf = (t: Topic) => t.raisedBy ?? UNKNOWN;
   const doneInfo = useDoneInfo();
   const names = SECTION_ORDER.filter((n) => topics.some((t) => nameOf(t) === n) || (doneInfo.summary?.by_bot?.[n] ?? 0) > 0);
