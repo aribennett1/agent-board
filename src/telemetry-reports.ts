@@ -27,7 +27,7 @@ export function runReport(db: DatabaseSync, name: string, since: string): Record
 }
 
 /** The capture-only summaries (last 7 days) the health JSON carries next to the collector state; one report each, null when it cannot run. */
-const HEALTH_REPORTS: Record<string, string> = { repeat_cards_7d: 'repeat-cards', bot_turns_7d: 'bot-turns', qa_criteria_7d: 'qa-criteria', qa_escapes_7d: 'qa-escapes', attention_wakes_7d: 'attention-wakes', auto_post_7d: 'auto-posts' };
+const HEALTH_REPORTS: Record<string, string> = { repeat_cards_7d: 'repeat-cards', bot_turns_7d: 'bot-turns', qa_criteria_7d: 'qa-criteria', qa_escapes_7d: 'qa-escapes', attention_wakes_7d: 'attention-wakes', auto_post_7d: 'auto-posts', review_decisions_7d: 'review-decisions' };
 function summaries(db: DatabaseSync): Record<string, unknown> {
   const since = new Date(Date.now() - 7 * 86400_000).toISOString();
   const out: Record<string, unknown> = {};
@@ -42,6 +42,13 @@ function summaries(db: DatabaseSync): Record<string, unknown> {
   out.auto_posts_7d = n('auto_posts');
   out.auto_post_failures_7d = n('auto_post_failures');
   out.wakes_avoided_7d = n('wakes_avoided');
+  const d = (metric: string) => {
+    const rows = out.review_decisions_7d;
+    return Array.isArray(rows) ? Number((rows as { metric: string; n: number }[]).find((r) => r.metric === metric)?.n ?? 0) : null;
+  };
+  out.declines_7d = d('declines');
+  out.decline_wakes_avoided_7d = d('decline_wakes_avoided');
+  out.reraises_suppressed_7d = d('reraises_suppressed');
   return out;
 }
 

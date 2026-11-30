@@ -129,6 +129,10 @@
 //                                                      the board and never posted. A pending body with a context section ("What this
 //                                                      PR adds", "Where this ... comes in", "The gap", ...) or with no context is refused (exit 2).
 //                                                      post_comments on raise follow the same rule ("context"? per finding).
+//   ab reviews --pr N [--repo R]                     one line per row of that PR: id, status, path:line. A row Eric declined (Don't post)
+//                                                      shows "declined by Eric <time>" and his note. Declined rows are never re-raised:
+//                                                      ab reviews / ab raise leave them as they are and print "skipped: declined by Eric (<repo>#<pr> <id>)" on stderr.
+//                                                      (same file as the row, and the same id, or the same body, or a line within 10 of it)
 //   ab review-status <repo>#<pr> <comment-id> <pending|posted|skipped> [--url <posted comment>] [--note "why"]
 //                                                      [--answer-to-question "text"] [--body "revised will-post text"] [--context "text"]
 //                                                      --body follows the reviews rule above; --context replaces the board-only story.
@@ -262,7 +266,8 @@ import { carryDeclined, declinedForPr, declinedOf } from "../src/declined.ts";
 import { healAnswers, recordResponse } from "../src/answered.ts";
 import { clearNote, isRevise, reaskItem, reraise, retireAnswerAsks, reviseAskId, carryItem } from "../src/card-lifecycle.ts";
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
-import { backfillAnswers, hydrateRows, migrateCards, storeRows } from "../src/review-rows.ts";
+import { backfillAnswers, declinedHit, hydrateRows, isDeclinedRow, migrateCards, storeRows } from "../src/review-rows.ts";
+import { writeDecision } from "../src/review-decline.ts";
 import { adoptBot, boardOp, instrumentCli, openTelemetryDb, setRefusalRule, telemetryDbPath, telemetryDisabled } from "../src/telemetry.ts";
 import { parseSpikeVerdict, saveSpikeVerdict, SPIKE_VERDICT_USAGE } from "../src/spike-verdict.ts";
 import { parseQaEscape, parseQaRecord, QA_ESCAPE_USAGE, QA_RECORD_USAGE, saveQaEscape, saveQaRecord } from "../src/qa-record.ts";
@@ -754,10 +759,16 @@ function writeAtomic(file, text) {
     fs.renameSync(tmp, file);
   } catch (e) { fs.rmSync(tmp, { force: true }); throw e; }
 }
+// A re-raise of a draft Eric declined is dropped: say so on stderr (stdout stays the command's JSON), log it, count it.
+function declinedNotice(repo, pr, rowId, cardId = null) {
+  console.error("skipped: declined by Eric (" + repo + "#" + pr + " " + rowId + ")");
+  log({ op: "reraise_suppressed", pr: repo + "#" + pr, comment: rowId });
+  writeDecision({ repo, pr, row_id: rowId, card_id: cardId, decision: "reraise_suppressed", has_note: 0, bot_wake_avoided: 0 });
+}
 function save({ s, i, j }, b) {
   b.updated_at = new Date().toISOString();
   // One record per drafted review: its Home card is folded into it and card findings are references to its rows (src/review-rows.ts).
-  storeRows(b);
+  storeRows(b, (x) => declinedNotice(x.repo, x.pr, x.row.id, x.cardId));
   try {
     if (SQL) { docPut("board", JSON.stringify(b)); return b.updated_at; }
     writeAtomic(FILE, s.slice(0, i) + "\n" + JSON.stringify(b, null, 2) + "\n" + s.slice(j));
@@ -1465,6 +1476,20 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const u = save(f, f.b); const live = await waitServed((b) => b.updated_at === u);
   log({ op: "mypr", count: list.length, live, gh: !!gh });
   console.log(JSON.stringify({ ok: true, live, count: list.length, ...(gh ? { gh } : {}) }));
+} else if (cmd === "reviews" && args.includes("--pr")) {
+  // ab reviews --pr N [--repo R]: that PR's drafted-review rows with their status; a declined row shows when Eric declined it and his note.
+  const n = Number(flag(args, "--pr")); const repoF = flag(args, "--repo");
+  if (!Number.isInteger(n) || n < 1) die(2, "reviews: --pr must be a positive integer (ab reviews --pr N [--repo R])");
+  const hits = (load().b.reviews ?? []).filter((r) => r.pr === n && (repoF === undefined || r.repo === repoF));
+  if (!hits.length) die(5, "reviews: no drafted review for PR " + n);
+  const clipText = (t, k) => { const x = String(t ?? "").replace(/\s+/g, " ").trim(); return x.length > k ? x.slice(0, k - 1) + "…" : x; };
+  for (const r of hits) {
+    console.log(r.repo + "#" + r.pr + " " + clipText(r.verdict, 100) + (r.done ? " (done)" : ""));
+    for (const c of r.comments ?? []) {
+      const dec = isDeclinedRow(c) ? " by " + (c.declined.by ?? "Eric") + " " + c.declined.at + (c.declined.note ? ' note: "' + clipText(c.declined.note, 300) + '"' : "") : "";
+      console.log("  " + c.id + " " + (isDeclinedRow(c) ? "declined" : c.status) + dec + " " + c.path + ":" + (c.line ?? "-") + " " + clipText(c.title || c.body, 80));
+    }
+  }
 } else if (cmd === "reviews") {
   // Drafted reviews: upserts each draft by repo + pr (--replace replaces the whole list).
   const replace = args.includes("--replace"); const rest = args.filter((a) => a !== "--replace");
@@ -1510,6 +1535,27 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   // A finding Eric already skipped on this PR comes back skipped, never open (see src/declined.ts).
   for (const d of list) {
     const prev = (Array.isArray(f.b.reviews) ? f.b.reviews : []).find((r) => r.repo === d.repo && r.pr === d.pr);
+    // A pending comment that matches a row Eric declined (src/review-rows.ts declinedHit) is not re-raised: the row stays declined.
+    const rows = prev?.comments ?? [];
+    const back = new Set();
+    const mapped = d.comments.map((c) => {
+      const hit = c.status !== "posted" ? declinedHit(rows, c) : undefined;
+      if (!hit) return c;
+      declinedNotice(d.repo, d.pr, hit.id);
+      back.add(hit.id);
+      return { ...hit };
+    });
+    // Declined rows the new pass left out stay on the record, so a later pass cannot bring them back.
+    for (const r of rows) if (isDeclinedRow(r)) back.add(r.id);
+    const out = []; const seen = new Set();
+    for (const c of mapped) {
+      if (isDeclinedRow(c) && back.has(c.id)) { if (!seen.has(c.id)) { seen.add(c.id); out.push(c); } continue; }
+      let id = c.id;
+      for (let n = 1; back.has(id) || seen.has(id); n++) id = "c" + (mapped.length + rows.length + n); // a new comment never takes a declined row's id
+      seen.add(id); out.push(id === c.id ? c : { ...c, id });
+    }
+    for (const r of rows) if (isDeclinedRow(r) && !seen.has(r.id)) { seen.add(r.id); out.push({ ...r }); }
+    d.comments = out;
     const known = declinedOf(prev);
     d.comments = carryDeclined(known, d.comments).comments;
     carryPendingBot(prev?.comments, d.comments, (c) => c.id, new Date(), true);

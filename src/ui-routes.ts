@@ -17,6 +17,7 @@ import { isRevise, reviseAskId, storesAnswer } from './card-lifecycle.ts';
 import { randomUUID } from 'node:crypto';
 import { subprocessEvent, webhookDelivery } from './telemetry-board.ts';
 import { ENV_CORRELATION, ENV_PARENT } from './telemetry.ts';
+import { handleDecline } from './review-decline.ts';
 import { makeAutoPost, type GhRunner } from './review-auto-post.ts';
 
 // The action board UI's server side, ported from the original local board's dev-server routes (/__ab/*):
@@ -390,6 +391,11 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     // For a card answer this also stores the answer on the card (ab ask). Same id twice is a no-op.
     await recordAsk(raw);
 
+    // Don't post is saved on the row and wakes nobody; a note sent with it is forwarded below.
+    if (handleDecline(db, p).engaged) {
+      webhookDelivery({ kind: 'forward.review.answer', event: p.event, recipient: null, via: null, http: null, ok: null, startedAt: Date.now(), outcome: 'declined', refs: [p.link], meta: { actor: 'human', decision_id: isStr(p.decision_id) ? p.decision_id : null, local } });
+      return reply(200, 200);
+    }
     if (autoPost.handle(p).engaged) {
       webhookDelivery({ kind: 'forward.review.answer', event: p.event, recipient: null, via: null, http: null, ok: null, startedAt: Date.now(), outcome: 'auto_post', refs: [p.link], meta: { actor: 'human', decision_id: isStr(p.decision_id) ? p.decision_id : null, local } });
       return reply(200, 200);

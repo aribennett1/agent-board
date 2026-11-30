@@ -31,4 +31,11 @@ After you fix the row, Eric taps Post again and the board retries. If he asks yo
 
 You are also woken with a Post (no `auto_post_failed`) when Eric edited the text before tapping Post (`edited: true`, the new text in `text`), or when the board has `AUTO_POST_REVIEWS=0`. Then post it as you did before.
 
-Don't post (`skip`) and notes still reach you exactly as before.
+## Don't post
+
+Don't post (`skip`) no longer wakes you. The board settles the row itself: `status: skipped` and `declined: {at, by: "Eric", note?}`. Nothing is sent to you.
+
+- Read the decisions with `ab reviews --pr N [--repo R]`: one line per row; a declined row shows `declined by Eric <time>` and his note.
+- Do not re-raise a declined draft. If your next `ab reviews` or `ab raise` carries a comment that matches a declined row (same file, and the same id, the same body, or a line within 10 of the row's line), the board keeps the row declined and prints `skipped: declined by Eric (<repo>#<pr> <id>)` on stderr. Only a genuinely new finding raises.
+- A note sent with Don't post is a real answer: it still wakes you, exactly as a note does today. The row is declined with that note.
+- Notes alone reach you exactly as before.

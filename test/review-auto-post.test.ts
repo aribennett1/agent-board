@@ -271,12 +271,12 @@ test('the sweep leaves every answer with no state alone (it went to QA)', async 
   assert.equal(e.gh.calls.length, 0);
 });
 
-test("Don't post and a note keep today's behavior: delivered to QA, nothing posted", async () => {
+test("Don't post wakes nobody and a note still goes to QA; nothing is posted", async () => {
   const e = setup(rowBoard([row('c1')]));
   await e.tap(e.rowTap('c1', 'skip'));
   await e.tap({ ...e.rowTap('c1', 'note'), text: 'soften this' });
   assert.equal(e.gh.calls.length, 0);
-  assert.deepEqual(e.qa.map((q) => q.action), ['skip', 'note']);
+  assert.deepEqual(e.qa.map((q) => q.action), ['note']);
   assert.equal(e.qa.some((q) => 'auto_post_failed' in q), false);
 });
 

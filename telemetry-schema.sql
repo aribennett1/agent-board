@@ -336,8 +336,26 @@ CREATE TABLE IF NOT EXISTS review_auto_posts (
 CREATE INDEX IF NOT EXISTS review_auto_posts_ts ON review_auto_posts(ts);
 CREATE INDEX IF NOT EXISTS review_auto_posts_pr ON review_auto_posts(repo, pr, row_id);
 
+-- Don't post on a QA review draft (src/review-decline.ts). decision 'declined': the row was settled by Eric's tap;
+-- has_note 1 when a note came with it, bot_wake_avoided 1 for a bare Don't post (nobody woken), 0 when the note woke QA.
+-- 'reraise_suppressed': a later pass tried to raise a declined draft again and the board kept it declined. Ids and flags only.
+CREATE TABLE IF NOT EXISTS review_decisions (
+  id INTEGER PRIMARY KEY,
+  ts TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  pr INTEGER NOT NULL,
+  row_id TEXT NOT NULL,
+  card_id TEXT,
+  decision TEXT NOT NULL CHECK (decision IN ('declined','reraise_suppressed')),
+  has_note INTEGER NOT NULL DEFAULT 0 CHECK (has_note IN (0, 1)),
+  bot_wake_avoided INTEGER NOT NULL DEFAULT 0 CHECK (bot_wake_avoided IN (0, 1))
+);
+CREATE INDEX IF NOT EXISTS review_decisions_ts ON review_decisions(ts);
+CREATE INDEX IF NOT EXISTS review_decisions_pr ON review_decisions(repo, pr, row_id);
+
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (1, 'events, provider datasets, collector state, health');
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (2, 'provider tables from verified schemas: natural keys + revisions; collector run metrics');
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (3, 'bot turns (state changed per turn), QA review criteria and escapes');
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (4, 'board auto-posts of approved QA review drafts');
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (5, 'box resource-alert verdicts (spike_verdicts)');
+INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (6, 'review decisions: Don''t post declines and suppressed re-raises (review_decisions)');

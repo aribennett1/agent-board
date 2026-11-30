@@ -86,6 +86,7 @@ function isClosed(db: DatabaseSync, b: Json, a: Json, it: Item): boolean {
     if (t && !JSON.parse(t.json).restored) return true;
     const ref = typeof a.ref === 'string' ? a.ref : '';
     const n = ref.startsWith(`${id}:`) ? ref.slice(id.length + 1) : '';
+    if (n === 'all' && Array.isArray(it.card.post_comments)) return it.card.post_comments.every((c: Json) => c?.status === 'posted' || c?.status === 'skipped');
     if (n && Array.isArray(it.card.post_comments)) {
       const f = it.card.post_comments.find((c: Json, i: number) => String(c?.n ?? i + 1) === n);
       if (f && (f.status === 'posted' || f.status === 'skipped')) return true;

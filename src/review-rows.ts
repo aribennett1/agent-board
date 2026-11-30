@@ -15,7 +15,7 @@
 type Json = Record<string, any>;
 
 /** Fields that live on the row. A card finding names the posted comment posted_url; the row names it url. */
-export const ROW_FIELDS = ['severity', 'title', 'path', 'line', 'context', 'body', 'status', 'url', 'note', 'pending_bot', 'answer_to_question', 'revision_at', 'answered', 'head', 'start_line', 'auto_post', 'posted_comment_id'] as const;
+export const ROW_FIELDS = ['severity', 'title', 'path', 'line', 'context', 'body', 'status', 'url', 'note', 'pending_bot', 'answer_to_question', 'revision_at', 'answered', 'head', 'start_line', 'auto_post', 'posted_comment_id', 'declined'] as const;
 const onCard = (k: string) => (k === 'url' ? 'posted_url' : k);
 const NEAR_LINES = 3;
 
@@ -46,6 +46,30 @@ const samePath = (a: unknown, b: unknown) => {
   return !!x && !!y && (x === y || x.endsWith('/' + y) || y.endsWith('/' + x));
 };
 const labelId = (f: Json) => /\b(c\d+)\b/.exec(String(f.label ?? ''))?.[1];
+
+/** Lines either side of a declined comment's line within which a comment on the same file is the same finding. */
+export const DECLINE_NEAR_LINES = 10;
+/** A row Eric turned down with Don't post (status skipped plus declined info). */
+export const isDeclinedRow = (r: Json | undefined) => !!r && r.status === 'skipped' && !!r.declined;
+/**
+ * Decline rule: comment `f` on the same PR is the declined row `r` again when it is on the same file (path) and any of:
+ * the same id (the row id, or the cN in a card label), the same body (whitespace-insensitive), or a line within
+ * DECLINE_NEAR_LINES of the row's line. Same id or same body counts even when the line moved.
+ */
+export function declinedMatch(r: Json, f: Json): boolean {
+  if (!isDeclinedRow(r) || !samePath(r.path, f.path)) return false;
+  const id = f.id ?? f.review ?? labelId(f);
+  if (typeof id === 'string' && id === r.id) return true;
+  if (norm(f.body) && norm(f.body) === norm(r.body)) return true;
+  return Number.isInteger(f.line) && Number.isInteger(r.line) && Math.abs(f.line - r.line) <= DECLINE_NEAR_LINES;
+}
+/** The declined row a comment would re-raise, or undefined. A comment that names an open row of its own is an update to that row, never suppressed. */
+export function declinedHit(rows: Json[], f: Json): Json | undefined {
+  const id = f.id ?? f.review ?? labelId(f);
+  const own = typeof id === 'string' ? rows.find((r) => r.id === id) : undefined;
+  if (own && !isDeclinedRow(own)) return undefined;
+  return rows.find((r) => declinedMatch(r, f));
+}
 
 /** The drafted-review row a card finding is (the same comment), or undefined. */
 export function matchRow(rows: Json[], f: Json, taken: Set<string> = new Set()): Json | undefined {
@@ -107,7 +131,7 @@ function mergeInto(row: Json, f: Json, d: Json) {
     const v = f[onCard(k)];
     if (k === 'status') { row.status = settled(v) ? v : keepSettled ? row.status : 'pending'; continue; }
     // A card may leave these out (it has no title, say): an absent one keeps the row's.
-    if (['answered', 'note', 'url', 'title', 'severity', 'line', 'answer_to_question', 'start_line', 'auto_post', 'posted_comment_id'].includes(k)) { if (v !== undefined) row[k] = v; continue; }
+    if (['answered', 'note', 'url', 'title', 'severity', 'line', 'answer_to_question', 'start_line', 'auto_post', 'posted_comment_id', 'declined'].includes(k)) { if (v !== undefined) row[k] = v; continue; }
     set(row, k, v);
   }
   if (settled(row.status)) delete row.pending_bot;
@@ -115,7 +139,7 @@ function mergeInto(row: Json, f: Json, d: Json) {
 }
 
 /** Before a write: link inline findings to their row, write back what changed, strip copies off the cards, and fold each card of a drafted review into the review. Returns ids linked. */
-export function storeRows(b: Json): string[] {
+export function storeRows(b: Json, onSuppressed?: (s: { repo: string; pr: number; row: Json; cardId: string | null }) => void): string[] {
   const linked: string[] = [];
   const kept = new Set<Json>();
   const decisions: Json[] = Array.isArray(b.decisions) ? b.decisions : [];
@@ -154,10 +178,17 @@ export function storeRows(b: Json): string[] {
           rows.push(row); mergeInto(row, f, d);
         } else {
           if (!f.path || !f.body) continue; // a bare reference to a row that is gone: nothing to store
-          row = row ?? matchRow(rows, f, taken);
-          if (!row) { row = newRow(rows, f, d); rows.push(row); }
-          mergeInto(row, f, d);
-          linked.push(`${p?.repo ?? draft.repo}#${p?.pr ?? draft.pr}:${row.id}`);
+          const declined = declinedHit(rows, f);
+          if (declined) {
+            // A re-raise of a declined comment: the row stays as Eric left it.
+            row = declined;
+            onSuppressed?.({ repo: p?.repo ?? draft.repo, pr: p?.pr ?? draft.pr, row, cardId: d.id ?? null });
+          } else {
+            row = row ?? matchRow(rows, f, taken);
+            if (!row) { row = newRow(rows, f, d); rows.push(row); }
+            mergeInto(row, f, d);
+            linked.push(`${p?.repo ?? draft.repo}#${p?.pr ?? draft.pr}:${row.id}`);
+          }
         }
       }
       taken.add(row.id);
@@ -193,16 +224,21 @@ export function migrateCards(b: Json): { migrated: number; skipped: number; done
 
 /**
  * Eric's Post or Don't post on either view, stored on the row the moment the answer is recorded, so the other view
- * closes too (the bot still posts and then sets status). Notes are parked separately (finding-notes.ts).
+ * closes too. Post: the bot (or the board's auto-post) still posts and then sets status. Don't post: the row is settled
+ * here (status skipped, declined {at, by, note?}) and nobody is woken for it. Notes are parked separately (finding-notes.ts).
  */
 export function markAnswered(b: Json, p: Json): boolean {
   if (p?.event !== 'review.answer' || (p.action !== 'post' && p.action !== 'skip')) return false;
   const at = Date.parse(p.answered_at);
   if (!Number.isFinite(at)) return false;
   const answered = { at: new Date(at).toISOString(), action: p.action as 'post' | 'skip', ...(p.action === 'post' && p.edited ? { edited: true } : {}) };
+  const note = typeof p.text === 'string' ? p.text.trim() : '';
   const mark = (c: Json | undefined) => {
     if (!c || settled(c.status) || (c.answered && c.answered.at >= answered.at)) return false;
-    c.answered = answered; delete c.pending_bot; return true;
+    c.answered = answered; delete c.pending_bot;
+    // Don't post settles the row as declined right here; nobody has to run review-status for it.
+    if (p.action === 'skip') { c.status = 'skipped'; c.declined = { at: answered.at, by: 'Eric', ...(note ? { note } : {}) }; }
+    return true;
   };
   if (typeof p.card_id === 'string' && p.card_id) {
     const d = cards(b).find((x) => x.id === p.card_id);
