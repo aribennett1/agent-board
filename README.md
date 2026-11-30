@@ -97,6 +97,8 @@ Run it with `node --env-file=.env bin/ab.mjs …`. Never `source .env`.
 node --env-file=.env bin/ab.mjs raise --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> '<json>'
 ```
 
+A drafted PR review is one stored record (`board.reviews[]`): the Reviews tab shows its comments as rows, and Home shows the same record as the card `qa-<pr>-drafts`, derived on read. QA keeps calling `ab raise` (id `qa-<pr>-drafts`, with `post_comments`) and `ab reviews` as before; a raise on a PR that has a drafted review is folded into that record (a re-raise updates it), and answering on either view settles the same comment. A card with `post_comments` on a PR with no drafted review stays its own decision. `ab review-rows` moves older two-record cards onto their review once and prints the counts; it is safe to rerun.
+
 `--bot` or `raised_by` in the JSON is required. A re-raise may omit it only when the card already has a stored author. The `id` must start with that bot's prefix (`planner-`, `qa-`, `engineer-`, `eggbot-`, `grok-`). Also required:
 
 - `title`, `context`, `question`

@@ -137,9 +137,10 @@
 //                                                      text. Status can be omitted when only those flags are set. Never
 //                                                      leave the card showing only "You said" plus the old comment text.
 //   ab review-status <repo>#<pr> --done|--undone      marks a drafted review done (not used on per-comment cards)
-//   ab review-rows [--dry-run]                       one row per review comment: card findings become references to their
-//                                                      Reviews-tab row (save() does this on every write), and closes rows
-//                                                      he already answered Post / Don't post on -> {"ok","linked","closed"}
+//   ab review-rows [--dry-run]                       one-time move to one record per drafted review: each card with findings
+//                                                      (qa-<pr>-drafts) on a PR that has a drafted review becomes that review's
+//                                                      `card` and leaves decisions (save() does this on every write); closes rows
+//                                                      he already answered -> {"ok","migrated","skipped","done","dropped","closed"}
 //   ab detail <key> [json|-] | ab detail <key> --clear
 //                                                      merges {"summary"?,"plan"?,"discussion"?:[{"author","body","at"?,"link"?}],"actions"?:[...],
 //                                                      "questions"?:[{"id","question","body"?,"recommendation"?}]} into the item's chevron.
@@ -218,7 +219,7 @@ import { carryDeclined, declinedForPr, declinedOf } from "../src/declined.ts";
 import { healAnswers, recordResponse } from "../src/answered.ts";
 import { clearNote, isRevise, reaskItem, reraise, retireAnswerAsks, reviseAskId, carryItem } from "../src/card-lifecycle.ts";
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
-import { backfillAnswers, hydrateRows, storeRows } from "../src/review-rows.ts";
+import { backfillAnswers, hydrateRows, migrateCards, storeRows } from "../src/review-rows.ts";
 import { boardOp, instrumentCli } from "../src/telemetry.ts";
 
 // Telemetry (observational only: never changes output or exit codes; src/telemetry.ts, docs/telemetry.md).
@@ -688,7 +689,7 @@ function writeAtomic(file, text) {
 }
 function save({ s, i, j }, b) {
   b.updated_at = new Date().toISOString();
-  // One row per review comment: card findings are stored as references to their Reviews-tab row (src/review-rows.ts).
+  // One record per drafted review: its Home card is folded into it and card findings are references to its rows (src/review-rows.ts).
   storeRows(b);
   try {
     if (SQL) { docPut("board", JSON.stringify(b)); return b.updated_at; }
@@ -1617,17 +1618,20 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   log({ op: "split-context", count: moved.length, recovered: recovered.length, missing: missing.length, dry });
   console.log(JSON.stringify({ ok: true, moved, recovered, missing, dry_run: dry }));
 } else if (cmd === "review-rows") {
-  // ab review-rows [--dry-run]: stores every per-comment review card finding as a reference to its Reviews-tab row
-  // (one row per comment; both views render it). save() does this on every write; this runs it once. Safe to rerun.
-  // -> {"ok","linked":["repo#pr:cN"],"dry_run"}
+  // ab review-rows [--dry-run]: the one-time move to one record per drafted review. Every card with findings (QA's
+  // qa-<pr>-drafts) on a PR that has a drafted review becomes that review's `card` and leaves board.decisions; his answers,
+  // notes and the drafted text stay on the rows. save() does this on every write; this runs it once and counts.
+  // Safe to rerun. -> {"ok","migrated","skipped","done","dropped","linked":["repo#pr:cN"],"closed":[...],"dry_run"}
+  //   migrated: cards moved now. done: reviews that already had their card. skipped: cards left on Home (no drafted review
+  //   for the PR). dropped: superseded cards the record already has.
   const dry = args.includes("--dry-run");
   lock(); const f = load();
-  const linked = storeRows(f.b); hydrateRows(f.b);
+  const { migrated, skipped, done, dropped, linked } = migrateCards(f.b);
   // Answers he gave before rows kept them: his latest Post / Don't post on either view closes the row on both.
   const closed = backfillAnswers(f.b);
-  if ((linked.length || closed.length) && !dry) save(f, f.b);
-  log({ op: "review-rows", count: linked.length, closed: closed.length, dry });
-  console.log(JSON.stringify({ ok: true, linked, closed, dry_run: dry }));
+  if ((migrated || dropped || linked.length || closed.length) && !dry) save(f, f.b);
+  log({ op: "review-rows", migrated, skipped, done, dropped, closed: closed.length, dry });
+  console.log(JSON.stringify({ ok: true, migrated, skipped, done, dropped, linked, closed, dry_run: dry }));
 } else if (cmd === "heal-answers") {
   // ab heal-answers: closes every card he answered that the board never marked answered (an answer ask exists, the card
   // has no answer, and the answer came after the card's latest revision) and parks findings whose last word from him is a

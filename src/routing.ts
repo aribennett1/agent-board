@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import type { WebhookConfig } from './config.ts';
+import { hydrateRows } from './review-rows.ts';
 import { raisedByOf, isBoardBot, type BoardBot } from '../ui/src/raisedBy.ts';
 
 // Answers go straight to the bot that raised the card, or to the bot the person picked, never through Grok Bot.
@@ -55,7 +56,7 @@ export function authorOfPayload(db: DatabaseSync, p: Json, derived: Json[]): Boa
   const row = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
   let doc: Json = {};
   try {
-    doc = row ? JSON.parse(row.json) : {};
+    doc = row ? hydrateRows(JSON.parse(row.json)) : {};
   } catch { /* an unreadable document just means no extra data */ }
   const card = (Array.isArray(doc.decisions) ? doc.decisions : []).find((d: Json) => d?.id === id) ?? derived.find((d) => d.id === id);
   return raisedByOf(card ?? { id }, doc.details);

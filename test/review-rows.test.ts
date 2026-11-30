@@ -34,12 +34,14 @@ function board() {
   } as Record<string, any>;
 }
 const row = (b: any, id: string) => b.reviews[0].comments.find((c: any) => c.id === id);
-const card = (b: any) => b.decisions[0];
+const card = (b: any) => b.decisions.find((d: any) => d.id === 'qa-1994-quiet-update');
+const stored = (b: any) => b.reviews[0].card;
 
-test('migration: the card finding and the Reviews-tab draft become one row; the card keeps only a reference', () => {
+test('migration: the card finding and the Reviews-tab draft become one row, and the card moves onto the review record', () => {
   const b = board();
   assert.deepEqual(storeRows(b), ['rows-backend#1994:c3', 'rows-backend#1994:c4']);
-  assert.deepEqual(card(b).post_comments, [{ label: '#1 c3', n: 1, review: 'c3' }, { label: '#2 c4', n: 2, review: 'c4' }]);
+  assert.deepEqual(stored(b).post_comments, [{ label: '#1 c3', n: 1, review: 'c3' }, { label: '#2 c4', n: 2, review: 'c4' }]);
+  assert.equal(b.decisions.length, 0, 'the card lives on the review, not in decisions');
   assert.equal(b.reviews[0].comments.length, 3, 'c4 is added once, nothing duplicated');
   assert.deepEqual({ ...row(b, 'c3') }, { id: 'c3', severity: 'low', title: 'Use `updateQuietly()`', path: PATH, line: 849, context: 'New story.', body: BODY, status: 'posted', url: URL, head: '125a6ad13' });
   assert.equal(row(b, 'c4').pending_bot.note, 'still relevant?');
@@ -92,7 +94,8 @@ test('a re-raise on a new head updates the existing row (line, head, context, bo
     post_comments: [{ label: '#1', n: 1, path: PATH, line: 910, severity: 'low', context: 'Re-checked at 853481ca5.', body: BODY2 + '\n' }] });
   storeRows(b);
   assert.equal(b.reviews[0].comments.length, 3);
-  assert.deepEqual(b.decisions[1].post_comments, [{ label: '#1', n: 1, review: 'c4' }]);
+  assert.deepEqual(stored(b).post_comments, [{ label: '#1', n: 1, review: 'c4' }]);
+  assert.equal(b.decisions.length, 0);
   assert.equal(row(b, 'c4').line, 910);
   assert.equal(row(b, 'c4').head, '853481ca5');
   assert.equal(row(b, 'c4').context, 'Re-checked at 853481ca5.');
@@ -141,7 +144,7 @@ test('ab: answering Post on the card closes the Reviews-tab comment, and review-
   const stored = () => { const db = open(dbPath); const j = JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string }).json); db.close(); return j; };
   ab(['ask', '-'], { event: 'review.answer', decision_id: 'qa-1994-quiet-update', card_id: 'qa-1994-quiet-update', finding: 1, repo: 'rows-backend', pr: 1994, comment_id: '1', action: 'post', path: PATH, line: 849, answered_at: '2026-11-27T18:11:02.552Z' });
   let s = stored();
-  assert.deepEqual(s.decisions[0].post_comments[0], { label: '#1 c3', n: 1, review: 'c3' });
+  assert.deepEqual(s.reviews[0].card.post_comments[0], { label: '#1 c3', n: 1, review: 'c3' });
   assert.equal(s.reviews[0].comments.filter((c: any) => c.id === 'c3').length, 1);
   assert.equal(row(s, 'c3').answered.action, 'post');
   ab(['review-status', 'rows-backend#1994', '1', 'posted', '--url', URL]);

@@ -86,7 +86,7 @@ function doc(db: DatabaseSync, key: 'board' | 'project'): Json | null {
   const row = db.prepare('SELECT json FROM ui_doc WHERE key = ?').get(key) as { json: string } | undefined;
   if (!row) return null;
   try {
-    // A card finding and its Reviews-tab draft are one row; both views render it (src/review-rows.ts).
+    // A drafted review is one record: its Home card is derived from it on read (src/review-rows.ts).
     return key === 'board' ? hydrateRows(JSON.parse(row.json)) : JSON.parse(row.json);
   } catch {
     return null;
@@ -169,7 +169,7 @@ export function boardFeed(db: DatabaseSync): Json {
   const f = readFeed(db);
   const glance = { ...(b.glance ?? {}), tickets: f?.tickets ?? [], mine: f?.mine ?? [], others: f?.others ?? [] };
   const feed = f ? { fetched_at: f.fetched_at, github: f.github, linear: f.linear } : null;
-  return { ...b, glance, feed, ...(Array.isArray(b.asks) ? { asks: asksWithStatus(db, b.asks) } : {}), decisions: [...(Array.isArray(b.decisions) ? b.decisions : []), ...derivedDecisions(db)], project: doc(db, 'project') ?? EMPTY_PROJECT(), notifications };
+  return { ...b, ...(Array.isArray(b.reviews) ? { reviews: b.reviews.map(({ card: _card, ...r }: Json) => r) } : {}), glance, feed, ...(Array.isArray(b.asks) ? { asks: asksWithStatus(db, b.asks) } : {}), decisions: [...(Array.isArray(b.decisions) ? b.decisions : []), ...derivedDecisions(db)], project: doc(db, 'project') ?? EMPTY_PROJECT(), notifications };
 }
 
 export { deliveryLogEntry };

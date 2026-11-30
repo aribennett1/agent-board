@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { deliverToBot, type DeliverOpts } from './deliver.ts';
+import { hydrateRows } from './review-rows.ts';
 
 // The feed shows Eric's PRs, but nothing used to turn "a PR needs work" into a prompt: that depended on a bot remembering.
 // After each feed refresh, any of his open PRs that has changes requested, failing checks or open reviewer threads, and that no
@@ -75,7 +76,7 @@ function coveredBy(db: DatabaseSync): (n: number) => boolean {
   const row = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
   let decisions: Json[] = [];
   try {
-    decisions = row ? JSON.parse(row.json).decisions ?? [] : [];
+    decisions = row ? hydrateRows(JSON.parse(row.json)).decisions ?? [] : [];
   } catch { /* an unreadable board document covers nothing */ }
   const cleared = new Set((db.prepare('SELECT decision_id FROM ui_derived_state WHERE cleared_at IS NOT NULL').all() as Json[]).map((r) => r.decision_id));
   const open = decisions.filter((d) => !d.answer && !cleared.has(d.id));

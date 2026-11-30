@@ -1,15 +1,16 @@
-// One stored row per drafted review comment. A per-comment review card (QA's "Which ... should be posted on #N?") and
-// the Reviews tab ("Reviews waiting for your yes") render the SAME row: board.reviews[].comments[] is the source of
-// truth, and a card finding stores only its card-side fields (n, label) plus `review`, the id of that row.
+// One stored record per drafted review. The Home card ("Which ... should be posted on #N?") and the Reviews tab
+// ("Reviews waiting for your yes") are both read from board.reviews[]: the comments are the rows, and `review.card`
+// holds the card-only fields (title, question, priority, ..., and post_comments as {label, n, review} references).
 //
-// - hydrateRows(board): on every read (ab, the board server, the backstop), copies each row's fields onto the card
-//   findings that point at it, so every reader sees one state.
-// - storeRows(board): on every write (ab save), links card findings that are inline copies to their row (same PR and
-//   path, and the cN in the label, the same or a near line, or the same body or suggestion), writes what a writer
-//   changed on a hydrated finding back to the row, and strips the copied fields off the card. A re-raise therefore
-//   updates the row (line, head, context, body) instead of adding a second copy, and answering, posting or skipping
-//   on either view writes that one row.
-// A card on a PR with no drafted review keeps its findings inline: it is the only copy.
+// - hydrateRows(board): on every read (ab, the board server, the backstop), derives the Home card from each review that
+//   has a `card` (same id, same shape as any decision card) and copies each row's fields onto its findings.
+// - storeRows(board): on every write (ab save), folds a card with findings on a PR that has a drafted review into that
+//   review's `card` (an inline copy is linked to its row: same PR and path, and the cN in the label, the same or a near
+//   line, or the same body or suggestion), writes what a writer changed on a hydrated finding back to the row, and
+//   strips the copied fields off the card. A re-raise therefore updates the record instead of adding a second one, and
+//   answering, posting or skipping on either view writes that one row. A derived card that is no longer in
+//   board.decisions (cleared, pruned) is dropped from the record.
+// A card on a PR with no drafted review stays in board.decisions: it is the only copy.
 
 type Json = Record<string, any>;
 
@@ -19,6 +20,8 @@ const onCard = (k: string) => (k === 'url' ? 'posted_url' : k);
 const NEAR_LINES = 3;
 
 const snapshots = new WeakMap<object, string>();
+const derived = new WeakSet<object>();
+const derivedFrom = new WeakSet<object>();
 const shared = (f: Json) => JSON.stringify(ROW_FIELDS.map((k) => f[onCard(k)] ?? null));
 
 /** repo and PR number a card is about: its PR link (glance.pr.link or card_ref), else a pr:<repo>/<n> group. */
@@ -32,6 +35,8 @@ export function cardPr(d: Json): { repo: string; pr: number } | null {
 
 const draftOf = (b: Json, p: { repo: string; pr: number } | null) =>
   p ? (Array.isArray(b.reviews) ? b.reviews : []).find((r: Json) => r && r.repo === p.repo && r.pr === p.pr) : undefined;
+const draftFor = (b: Json, d: Json) =>
+  draftOf(b, cardPr(d)) ?? (Array.isArray(b.reviews) ? b.reviews : []).find((r: Json) => r?.card && r.card.id === d.id);
 const cards = (b: Json): Json[] => (Array.isArray(b.decisions) ? b.decisions : []).filter((d: Json) => d && Array.isArray(d.post_comments));
 const settled = (s: unknown) => s === 'posted' || s === 'skipped';
 const norm = (s: unknown) => String(s ?? '').replace(/\s+/g, ' ').trim();
@@ -59,10 +64,17 @@ function set(o: Json, k: string, v: unknown) {
   else o[k] = v;
 }
 
-/** Copies the row onto the findings that point at it. Idempotent; returns the board. */
+/** The Home card of every drafted review that has one, added to board.decisions; each row copied onto the findings that point at it. Idempotent; returns the board. */
 export function hydrateRows(b: Json): Json {
+  const all: Json[] = (Array.isArray(b.decisions) ? b.decisions : []).filter((d: Json) => !derived.has(d));
+  for (const r of Array.isArray(b.reviews) ? b.reviews : []) {
+    if (!r?.card?.id || all.some((d) => d?.id === r.card.id)) continue;
+    const d = { ...r.card, post_comments: (r.card.post_comments ?? []).map((f: Json) => ({ ...f })) };
+    derived.add(d); derivedFrom.add(r); all.push(d);
+  }
+  if (Array.isArray(b.decisions) || all.length) b.decisions = all;
   for (const d of cards(b)) {
-    const draft = draftOf(b, cardPr(d));
+    const draft = draftFor(b, d);
     if (!draft) continue;
     for (const f of d.post_comments) {
       if (!f || typeof f.review !== 'string') continue;
@@ -102,16 +114,19 @@ function mergeInto(row: Json, f: Json, d: Json) {
   if (d.sha) row.head = d.sha;
 }
 
-/** Before a write: link inline findings to their row, write back what changed, strip copies off the cards. Returns ids linked. */
+/** Before a write: link inline findings to their row, write back what changed, strip copies off the cards, and fold each card of a drafted review into the review. Returns ids linked. */
 export function storeRows(b: Json): string[] {
   const linked: string[] = [];
-  for (const d of cards(b)) {
+  const kept = new Set<Json>();
+  const decisions: Json[] = Array.isArray(b.decisions) ? b.decisions : [];
+  b.decisions = decisions.filter((d: Json) => {
+    if (!d || !Array.isArray(d.post_comments)) return true;
     const p = cardPr(d);
-    // A superseded card is history nobody renders: its copy is left as it was.
-    const draft = d.superseded_by && !d.post_comments.some((f: Json) => typeof f?.review === 'string') ? undefined : draftOf(b, p);
+    // A superseded card is history nobody renders: its copy is left as it was, and dropped once the record has all of it.
+    const draft = d.superseded_by && !d.post_comments.some((f: Json) => typeof f?.review === 'string') ? undefined : draftFor(b, d);
     if (!draft) {
       for (const f of d.post_comments) if (f && snapshots.has(f)) { snapshots.delete(f); delete f.review; } // its draft went away: the card keeps the copy
-      continue;
+      return true;
     }
     const rows: Json[] = Array.isArray(draft.comments) ? draft.comments : (draft.comments = []);
     const taken = new Set<string>(d.post_comments.map((f: Json) => f?.review).filter((x: unknown) => typeof x === 'string'));
@@ -132,7 +147,7 @@ export function storeRows(b: Json): string[] {
           row = row ?? matchRow(rows, f, taken);
           if (!row) { row = newRow(rows, f, d); rows.push(row); }
           mergeInto(row, f, d);
-          linked.push(`${p!.repo}#${p!.pr}:${row.id}`);
+          linked.push(`${p?.repo ?? draft.repo}#${p?.pr ?? draft.pr}:${row.id}`);
         }
       }
       taken.add(row.id);
@@ -140,8 +155,29 @@ export function storeRows(b: Json): string[] {
       for (const k of ROW_FIELDS) delete f[onCard(k)];
       snapshots.delete(f);
     }
-  }
+    if (d.superseded_by) return !d.post_comments.every((f: Json) => typeof f?.review === 'string');
+    draft.card = d;
+    kept.add(draft);
+    return false;
+  });
+  for (const r of Array.isArray(b.reviews) ? b.reviews : []) if (r?.card && derivedFrom.has(r) && !kept.has(r)) delete r.card;
   return linked;
+}
+
+/**
+ * One-time move of two-record cards onto their review record: every card with findings on a PR that has a drafted review
+ * becomes that review's `card`, its answers and notes already live on the rows. Safe to rerun.
+ * migrated: cards moved now; done: reviews whose card was already on the record; skipped: cards left in board.decisions
+ * (no drafted review for the PR, or superseded history that is not on the record); dropped: superseded cards the record already has. Call on a hydrated board.
+ */
+export function migrateCards(b: Json): { migrated: number; skipped: number; done: number; dropped: number; linked: string[] } {
+  const withCard = () => (Array.isArray(b.reviews) ? b.reviews : []).filter((r: Json) => r?.card).length;
+  const open = () => cards(b).filter((d) => !derived.has(d)).length;
+  const done = withCard(), before = open();
+  const linked = storeRows(b);
+  const migrated = withCard() - done, skipped = open();
+  hydrateRows(b);
+  return { migrated, skipped, done, dropped: before - migrated - skipped, linked };
 }
 
 /**
