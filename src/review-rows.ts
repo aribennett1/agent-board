@@ -47,21 +47,22 @@ const samePath = (a: unknown, b: unknown) => {
 };
 const labelId = (f: Json) => /\b(c\d+)\b/.exec(String(f.label ?? ''))?.[1];
 
-/** Lines either side of a declined comment's line within which a comment on the same file is the same finding. */
+/** How far a declined comment with the same id may have moved and still be the same finding. */
 export const DECLINE_NEAR_LINES = 10;
 /** A row Eric turned down with Don't post (status skipped plus declined info). */
 export const isDeclinedRow = (r: Json | undefined) => !!r && r.status === 'skipped' && !!r.declined;
 /**
  * Decline rule: comment `f` on the same PR is the declined row `r` again when it is on the same file (path) and any of:
- * the same id (the row id, or the cN in a card label), the same body (whitespace-insensitive), or a line within
- * DECLINE_NEAR_LINES of the row's line. Same id or same body counts even when the line moved.
+ * the same body (whitespace-insensitive), the same line, or the same id (row id, or the cN in a card label) with a line
+ * within DECLINE_NEAR_LINES of the row's. A new finding near a declined one (other id, body and line) still raises.
  */
 export function declinedMatch(r: Json, f: Json): boolean {
   if (!isDeclinedRow(r) || !samePath(r.path, f.path)) return false;
-  const id = f.id ?? f.review ?? labelId(f);
-  if (typeof id === 'string' && id === r.id) return true;
   if (norm(f.body) && norm(f.body) === norm(r.body)) return true;
-  return Number.isInteger(f.line) && Number.isInteger(r.line) && Math.abs(f.line - r.line) <= DECLINE_NEAR_LINES;
+  const lines = Number.isInteger(f.line) && Number.isInteger(r.line);
+  if (lines && f.line === r.line) return true;
+  const id = f.id ?? f.review ?? labelId(f);
+  return typeof id === 'string' && id === r.id && (!lines || Math.abs(f.line - r.line) <= DECLINE_NEAR_LINES);
 }
 /** The declined row a comment would re-raise, or undefined. A comment that names an open row of its own is an update to that row, never suppressed. */
 export function declinedHit(rows: Json[], f: Json): Json | undefined {

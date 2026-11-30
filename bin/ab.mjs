@@ -132,7 +132,7 @@
 //   ab reviews --pr N [--repo R]                     one line per row of that PR: id, status, path:line. A row Eric declined (Don't post)
 //                                                      shows "declined by Eric <time>" and his note. Declined rows are never re-raised:
 //                                                      ab reviews / ab raise leave them as they are and print "skipped: declined by Eric (<repo>#<pr> <id>)" on stderr.
-//                                                      (same file as the row, and the same id, or the same body, or a line within 10 of it)
+//                                                      (same file as the row, and the same body, the same line, or the same id within 10 lines)
 //   ab review-status <repo>#<pr> <comment-id> <pending|posted|skipped> [--url <posted comment>] [--note "why"]
 //                                                      [--answer-to-question "text"] [--body "revised will-post text"] [--context "text"]
 //                                                      --body follows the reviews rule above; --context replaces the board-only story.

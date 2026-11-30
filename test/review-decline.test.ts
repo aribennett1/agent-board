@@ -157,8 +157,8 @@ test('ab reviews: re-sending a declined comment (same id, or moved line with the
   let comments = e.stored().reviews[0].comments;
   assert.deepEqual(comments.map((c: Json) => [c.id, c.status]), [['c1', 'skipped'], ['c2', 'pending']]);
   assert.equal(comments[0].declined.by, 'Eric');
-  // Different body, line within 10.
-  r = ab(['reviews', '-'], draft([pend('c8', { line: 28, body: BODY3 }), pend('c2', { body: BODY2, line: 90 })]));
+  // Different body and id, same line.
+  r = ab(['reviews', '-'], draft([pend('c8', { line: before.line, body: BODY3 }), pend('c2', { body: BODY2, line: 90 })]));
   assert.match(r.err, /declined by Eric/);
   // The pass leaves the declined row out entirely: it is kept.
   r = ab(['reviews', '-'], draft([pend('c2', { body: BODY2, line: 90 })]));
@@ -226,10 +226,11 @@ test('ab context --bot QA still works with declined rows on the board', async ()
 test('declinedHit: the rule in one place', () => {
   const rows = [{ id: 'c1', path: PATH, line: 20, body: BODY, status: 'skipped', declined: { at: 'x', by: 'Eric' } }, { id: 'c2', path: PATH, line: 100, body: BODY2, status: 'pending' }];
   const hit = (f: Json) => declinedHit(rows, f)?.id;
-  assert.equal(hit({ id: 'c1', path: PATH, line: 500, body: 'other' }), 'c1', 'same id');
+  assert.equal(hit({ id: 'c1', path: PATH, line: 30, body: 'other' }), 'c1', 'same id, moved 10 lines');
+  assert.equal(hit({ id: 'c1', path: PATH, line: 500, body: 'other' }), undefined, 'same id far away is a new finding');
   assert.equal(hit({ id: 'c5', path: PATH, line: 500, body: BODY }), 'c1', 'same body, line moved');
-  assert.equal(hit({ id: 'c5', path: PATH, line: 30, body: 'other' }), 'c1', 'within 10 lines');
-  assert.equal(hit({ id: 'c5', path: PATH, line: 31, body: 'other' }), undefined, '11 lines away');
+  assert.equal(hit({ id: 'c5', path: PATH, line: 20, body: 'other' }), 'c1', 'same line');
+  assert.equal(hit({ id: 'c5', path: PATH, line: 25, body: 'other' }), undefined, 'a new finding nearby still raises');
   assert.equal(hit({ id: 'c5', path: 'app/Other.php', line: 20, body: BODY }), undefined, 'other file');
   assert.equal(hit({ id: 'c2', path: PATH, line: 22, body: 'x' }), undefined, 'an open row of its own is an update');
 });

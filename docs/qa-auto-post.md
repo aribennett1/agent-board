@@ -36,6 +36,6 @@ You are also woken with a Post (no `auto_post_failed`) when Eric edited the text
 Don't post (`skip`) no longer wakes you. The board settles the row itself: `status: skipped` and `declined: {at, by: "Eric", note?}`. Nothing is sent to you.
 
 - Read the decisions with `ab reviews --pr N [--repo R]`: one line per row; a declined row shows `declined by Eric <time>` and his note.
-- Do not re-raise a declined draft. If your next `ab reviews` or `ab raise` carries a comment that matches a declined row (same file, and the same id, the same body, or a line within 10 of the row's line), the board keeps the row declined and prints `skipped: declined by Eric (<repo>#<pr> <id>)` on stderr. Only a genuinely new finding raises.
+- Do not re-raise a declined draft. If your next `ab reviews` or `ab raise` carries a comment that matches a declined row (same file, and the same body, the same line, or the same id with the line moved 10 or fewer), the board keeps the row declined and prints `skipped: declined by Eric (<repo>#<pr> <id>)` on stderr. Only a genuinely new finding raises.
 - A note sent with Don't post is a real answer: it still wakes you, exactly as a note does today. The row is declined with that note.
 - Notes alone reach you exactly as before.
