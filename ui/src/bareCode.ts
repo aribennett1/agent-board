@@ -56,9 +56,53 @@ function stripLangPrefix(s: string): { lang?: string; body: string } {
   return { lang: m[1].toLowerCase(), body: m[2] };
 }
 
+const CODE_WORDS = new Set([
+  "new", "return", "function", "if", "else", "elseif", "throw", "const", "let", "var", "public", "private",
+  "protected", "static", "echo", "namespace", "class", "foreach", "fn", "select",
+]);
+
+/** A plain English word: letters/apostrophes/hyphens, optional edge punctuation, not a code keyword. */
+function isPlainWord(tok: string, first: boolean): boolean {
+  const w = tok.replace(/^[("“@]+/, "").replace(/[,.:!?)"”]+$/, "");
+  if (!/^[A-Za-z][A-Za-z'’-]*$/.test(w)) return false;
+  if (CODE_WORDS.has(w)) return false;
+  // Lowercase words, or a capitalised first word; ALL-CAPS/CamelCase tokens read as identifiers.
+  return /^[a-z]/.test(w) || (first && /^[A-Z][a-z'’-]*$/.test(w)) /* sentence start */;
+}
+
+/**
+ * Deterministic "this is a sentence that mentions code" test. Prose when the
+ * line has a run of >= 4 consecutive plain words, or >= 60% of >= 5 whitespace
+ * tokens are plain words (>= 40% of >= 6 when it opens with a capitalised word and has no `=`/`??`); and it is not a statement: it must not end in
+ * `;` `{` `}` `(` (a trailing period is fine), start with a code keyword,
+ * start with a `$x =` assignment that does not end in a period, or carry a
+ * `; // comment` tail. A leading `path/file.ext:12:` location is an annotation,
+ * so the rest is prose. Capitalised words count as plain at a sentence start.
+ */
+function isNaturalLanguage(s: string): boolean {
+  const t = s.trim().replace(/\[([^\]]*)\]\([^)\s]*\)/g, "$1"); // [text](url) reads as its text
+  if (/[;{}(]$/.test(t.replace(/\.$/, ""))) return false;
+  if (/^(?:new|return|function|if|else|throw|const|let|var|public|private|protected|static|echo|use|namespace|class)\b/.test(t)) return false;
+  if (/^[\w./-]+\.\w+:\d+:\s/.test(t)) return true;
+  if ((/^\$\w+\s*[-+.*?]{0,2}=(?!=)/.test(t) && !/\.$/.test(t)) || /;\s*(\/\/|#|\/\*)/.test(t)) return false;
+  const toks = t.split(/\s+/);
+  let run = 0;
+  let best = 0;
+  let plain = 0;
+  toks.forEach((tok, i) => {
+    if (isPlainWord(tok, i === 0 || /[.!?]["”]?$/.test(toks[i - 1]))) {
+      plain++;
+      best = Math.max(best, ++run);
+    } else run = 0;
+  });
+  const opener = isPlainWord(toks[0], true) && /^[A-Z]/.test(toks[0]) && !/=|\?\?/.test(t);
+  return best >= 4 || (toks.length >= 5 && plain / toks.length >= 0.6) || (opener && toks.length >= 6 && plain / toks.length >= 0.4);
+}
+
 function looksLikeProse(s: string): boolean {
   const t = s.trim();
   const words = t.split(/\s+/);
+  if (isNaturalLanguage(t)) return true;
   // "See Foo::bar() for the check." or a sentence with a ticket link / time.
   if (
     words.length >= 4 &&
