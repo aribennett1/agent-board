@@ -202,6 +202,9 @@
 //                                                      Concise plain words and an optional diagram; never a raw ticket dump.
 //   ab stamp <group> <sha>                          records the stamped SHA for a group (push-OK cards go stale when they differ).
 //   ab heads <group> <sha>                          records the current PR head SHA for a group.
+//   ab show <card> [--json] | ab thread <card>      prints the card's id, bot, title/status line, then each reply in order as
+//                                                      "[at <iso>] <who>: <text>" (the exact stored at, the one ab reply --at matches).
+//                                                      --json prints {id, bot, title, status, replies:[{at, from, text, ...}]}. Read-only.
 //   ab context --bot <name> [--full] [--last N] [--clip N] [--asks N] [--no-mark]
 //                                                      the bot's compact, read-only view of its conversations with Eric, as plain text:
 //                                                      its open cards, each thread cut to the last 5 messages ("(+K earlier, see --full)"),
@@ -1937,6 +1940,20 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const u = save(f, f.b); const live = await waitServed((b) => b.updated_at === u);
   log({ op: "reply", key, image: entry.image, video: entry.video, question: entry.question?.id });
   console.log(JSON.stringify({ ok: true, live, key, at, replies: all[key].thread.length, image: entry.image, video: entry.video, question: entry.question?.id }));
+  }
+} else if (cmd === "show" || cmd === "thread") {
+  const id = args.find((a) => !a.startsWith("--"));
+  if (!nonBlank(id)) die(2, cmd + ": usage: ab show <card> [--json]  (ab thread <card> is the same)");
+  const b = load().b;
+  const key = detailKeyOf(id);
+  const d = (b.decisions ?? []).find((x) => x.id === id);
+  const replies = b.details?.[key]?.thread ?? [];
+  if (!d && !replies.length) die(2, cmd + ": no card " + id + " on the board");
+  const status = d ? (isOpen(d, b) ? "open" : "closed") : "n/a";
+  if (args.includes("--json")) console.log(JSON.stringify({ id, bot: d?.raised_by ?? d?.bot ?? null, title: d?.title ?? null, status, replies }));
+  else {
+    console.log(`${id} bot: ${d?.raised_by ?? d?.bot ?? "?"} | ${d?.title ?? "(no title)"} [${status}]`);
+    for (const t of replies) console.log(`[at ${t.at}] ${t.from}: ${t.text ?? ""}`);
   }
 } else if (cmd === "notify") {
   // ab notify --bot <name> --text "..." [--next "1:15 PM ET"] [--link url]: a status note on the Notifications tab.
