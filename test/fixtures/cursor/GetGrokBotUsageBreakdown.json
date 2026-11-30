@@ -1,0 +1,70 @@
+{
+  "weeklyLimitPpm": {
+    "periodStartMs": "1795706681958",
+    "periodEndMs": "1796311481958",
+    "bySource": [
+      {
+        "dayMs": "1795651200000",
+        "ppm": 225327,
+        "source": "GROK_BOT_USAGE_SOURCE_AGENT"
+      },
+      {
+        "dayMs": "1795651200000",
+        "ppm": 46924,
+        "source": "GROK_BOT_USAGE_SOURCE_AUTOMATION"
+      },
+      {
+        "dayMs": "1795651200000",
+        "ppm": 169079,
+        "source": "GROK_BOT_USAGE_SOURCE_USER"
+      }
+    ],
+    "byBot": [
+      {
+        "botId": "<bot-1>",
+        "dayMs": "1795651200000",
+        "ppm": 152452
+      },
+      {
+        "botId": "<bot-2>",
+        "dayMs": "1795651200000",
+        "ppm": 79351
+      },
+      {
+        "botId": "<bot-3>",
+        "dayMs": "1795651200000",
+        "ppm": 8026
+      },
+      {
+        "botId": "<bot-4>",
+        "dayMs": "1795651200000",
+        "ppm": 104528
+      },
+      {
+        "botId": "<bot-5>",
+        "dayMs": "1795651200000",
+        "ppm": 96973
+      },
+      {
+        "botId": "<bot-1>",
+        "dayMs": "1795737600000",
+        "ppm": 46569
+      },
+      {
+        "botId": "<bot-2>",
+        "dayMs": "1795737600000",
+        "ppm": 218735
+      },
+      {
+        "botId": "<bot-3>",
+        "dayMs": "1795737600000",
+        "ppm": 237
+      },
+      {
+        "botId": "<bot-4>",
+        "dayMs": "1795737600000",
+        "ppm": 1405
+      }
+    ]
+  }
+}

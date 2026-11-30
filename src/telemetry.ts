@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { TICKET_RE } from './ticket-links.ts';
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 export const DEFAULT_TELEMETRY_DB = '/workspace/agent-board-data/telemetry.db';
 export const ENV_CORRELATION = 'AB_TELEMETRY_CORRELATION_ID';
 export const ENV_PARENT = 'AB_TELEMETRY_PARENT';
@@ -63,7 +63,8 @@ const COLS = ['event_uid', 'occurred_at', 'ended_at', 'duration_ms', 'source', '
   'value_kind', 'metrics', 'meta'] as const;
 
 // ── connection ──────────────────────────────────────────────────────────
-type Conn = { path: string; db: DatabaseSync; insert: StatementSync; health: StatementSync };
+type Conn = { path: string; db: DatabaseSync; insert: StatementSync; health: StatementSync; ino: number; checkedAt: number };
+const INODE_CHECK_MS = 30_000;
 let conn: Conn | null = null;
 let openFailedAt = 0;
 let openFailedPath = '';
@@ -95,11 +96,22 @@ export function openTelemetryDb(path = telemetryDbPath()): DatabaseSync {
   const db = new DatabaseSync(path, { timeout: BUSY_MS });
   try {
     db.exec(`PRAGMA busy_timeout = ${BUSY_MS}`);
-    const v = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
-    if (v < SCHEMA_VERSION) {
+    const version = () => (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
+    if (version() < SCHEMA_VERSION) {
       db.exec('PRAGMA journal_mode = WAL');
-      db.exec(readFileSync(schemaFile(), 'utf8'));
-      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const v = version(); // re-read under the write lock: another process may have migrated already
+        if (v < SCHEMA_VERSION) {
+          if (v === 1) migrateV1toV2(db);
+          db.exec(readFileSync(schemaFile(), 'utf8'));
+          db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+        }
+        db.exec('COMMIT');
+      } catch (e) {
+        try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+        throw e;
+      }
     }
   } catch (e) {
     try { db.close(); } catch { /* ignore */ }
@@ -108,9 +120,39 @@ export function openTelemetryDb(path = telemetryDbPath()): DatabaseSync {
   return db;
 }
 
+/**
+ * v1 -> v2: the provider tables were placeholders (created before any endpoint was verified) and the collector
+ * never wrote them. Empty ones are recreated with the verified columns; a non-empty one (not expected) is kept
+ * as <name>_v1 instead of being dropped. collector_runs / collector_state gain columns in place.
+ */
+function migrateV1toV2(db: DatabaseSync): void {
+  for (const t of ['provider_quota_snapshots', 'provider_usage_breakdown', 'provider_usage_events', 'provider_aggregated_usage', 'provider_period_usage']) {
+    const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(t);
+    if (!exists) continue;
+    const n = (db.prepare(`SELECT count(*) AS n FROM ${t}`).get() as { n: number }).n;
+    if (n === 0) db.exec(`DROP TABLE ${t}`);
+    else db.exec(`ALTER TABLE ${t} RENAME TO ${t}_v1`);
+  }
+  db.exec('DROP INDEX IF EXISTS provider_usage_events_at');
+  const addCols = (t: string, cols: string[]) => {
+    const have = new Set((db.prepare(`PRAGMA table_info(${t})`).all() as { name: string }[]).map((c) => c.name));
+    if (!have.size) return;
+    for (const c of cols) if (!have.has(c.split(' ')[0])) db.exec(`ALTER TABLE ${t} ADD COLUMN ${c}`);
+  };
+  addCols('collector_runs', ['duration_ms INTEGER', 'http_calls INTEGER', 'bytes INTEGER', 'rows_revised INTEGER']);
+  addCols('collector_state', ['extra TEXT']);
+}
+
 function getConn(): Conn | null {
   const path = telemetryDbPath();
-  if (conn && conn.path === path) return conn;
+  if (conn && conn.path === path) {
+    // A restore (ops/telemetry-backup.js) swaps the file: long-lived processes reopen instead of writing to the old inode.
+    if (Date.now() - conn.checkedAt < INODE_CHECK_MS) return conn;
+    conn.checkedAt = Date.now();
+    let ino = -1;
+    try { ino = statSync(path).ino; } catch { /* missing: reopen creates it */ }
+    if (ino === conn.ino) return conn;
+  }
   if (conn) closeTelemetry();
   if (openFailedPath === path && Date.now() - openFailedAt < RETRY_OPEN_MS) {
     drop('open_backoff', null);
@@ -121,6 +163,8 @@ function getConn(): Conn | null {
     conn = {
       path,
       db,
+      ino: statSync(path).ino,
+      checkedAt: Date.now(),
       insert: db.prepare(`INSERT OR IGNORE INTO events (${COLS.join(', ')}) VALUES (${COLS.map(() => '?').join(', ')})`),
       health: db.prepare(`INSERT INTO telemetry_health (key, value, updated_at) VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
         ON CONFLICT(key) DO UPDATE SET value = value + excluded.value, updated_at = excluded.updated_at`),

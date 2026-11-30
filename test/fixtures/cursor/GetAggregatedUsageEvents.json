@@ -1,0 +1,17 @@
+{
+  "aggregations": [
+    {
+      "cacheReadTokens": "171776",
+      "inputTokens": "124142",
+      "modelIntent": "composer-2.5",
+      "outputTokens": "3901",
+      "tier": 2,
+      "totalCents": 10.61787
+    }
+  ],
+  "totalInputTokens": "124142",
+  "totalOutputTokens": "3901",
+  "totalCacheReadTokens": "171776",
+  "totalCostCents": 10.61787,
+  "startDate": "1796083200000"
+}

@@ -182,6 +182,59 @@ export function feedTransitions(prev: Json, next: Json, at: string, durationMs: 
       for (const [link, o] of before) if (!after.has(link)) lifecycle(list, link, o, at, 'left_feed', {}, {});
     }
   });
+  safe(() => { if (ok) for (const e of prLifecycleEvents(prev, next, at)) emit(e); });
+}
+
+/**
+ * Discrete PR lifecycle events derived deterministically from two feed snapshots (the data the feed already fetches;
+ * no extra GitHub calls). Stable event_uids keyed on the PR and the observed value, so a repeated refresh or a
+ * restart dedups instead of double counting. `opened` comes from createdAt (provider_reported) for every listed PR,
+ * which also backfills open PRs. Pushes are inferred from changed additions/deletions/files (the feed has no head
+ * SHA); merged vs closed is not distinguishable (closed PRs leave the feed).
+ */
+export function prLifecycleEvents(prev: Json, next: Json, at: string): TelemetryEvent[] {
+  const out: TelemetryEvent[] = [];
+  for (const list of ['mine', 'others'] as const) {
+    const before = new Map<string, Json>((Array.isArray(prev?.[list]) ? prev[list] : []).map((p: Json) => [p.link, p]));
+    const hasBaseline = Array.isArray(prev?.[list]);
+    const after = new Map<string, Json>((next?.[list] ?? []).map((p: Json) => [p.link, p]));
+    for (const [link, p] of after) {
+      const pr = prOf(link);
+      if (!pr) continue;
+      const base: TelemetryEvent = {
+        source: 'github', kind: 'pr', occurred_at: at, pr, repo: pr.split('#')[0], attribution: 'exact', value_kind: 'inferred',
+        ticket: typeof p.branch === 'string' ? (/ROWS-\d+/i.exec(p.branch)?.[0]?.toUpperCase() ?? null) : null,
+        work_category: pr.startsWith('rows-backend#') ? (ownPr(p.author) ? 'product_dev' : 'teammate_review') : pr.startsWith('agent-board#') ? 'board_dev' : 'unknown',
+      };
+      const ev = (kind: string, key: string, f: Partial<TelemetryEvent> = {}) =>
+        out.push({ ...base, ...f, kind: `pr.${kind}`, event_uid: `prlc:${pr}:${kind}:${key}`, meta: { list, own: ownPr(p.author), ...(f.meta ?? {}) } });
+      if (p.created_at) ev('opened', String(p.created_at), { occurred_at: p.created_at, value_kind: 'provider_reported', outcome: 'opened' });
+      const o = before.get(link);
+      if (!hasBaseline) continue;
+      if (!o) {
+        if (p.who === 'Your review requested') ev('review_requested', String(p.updated_at ?? at), { outcome: 'requested' });
+        continue;
+      }
+      if (p.who === 'Your review requested' && o.who !== 'Your review requested') ev('review_requested', String(p.updated_at ?? at), { outcome: 'requested' });
+      const dr = Number(p.reviews ?? 0) - Number(o.reviews ?? 0);
+      if (dr > 0) ev('review_submitted', String(p.reviews), { outcome: String(p.review_decision ?? 'unknown').toLowerCase(), metrics: { reviews: Number(p.reviews), delta: dr }, meta: { review_decision: p.review_decision ?? null } });
+      const dc = Number(p.comments ?? 0) - Number(o.comments ?? 0);
+      if (dc > 0) ev('comments', String(p.comments), { outcome: 'added', metrics: { comments: Number(p.comments), delta: dc, unresolved: Number(p.unresolved_count ?? 0) } });
+      if ((o.ci ?? null) !== (p.ci ?? null)) ev('ci', `${p.ci}:${p.updated_at ?? at}`, { outcome: String(p.ci ?? 'none'), meta: { from: o.ci ?? null, to: p.ci ?? null } });
+      if ((o.review_decision ?? null) !== (p.review_decision ?? null)) {
+        const to = String(p.review_decision ?? 'none').toLowerCase();
+        ev(to === 'approved' ? 'approved' : to === 'changes_requested' ? 'changes_requested' : 'review_decision', `${to}:${p.updated_at ?? at}`, { outcome: to, meta: { from: o.review_decision ?? null, to: p.review_decision ?? null } });
+      }
+      if (['additions', 'deletions', 'files'].some((k) => Number(p[k] ?? 0) !== Number(o[k] ?? 0))) {
+        ev('push_inferred', `${p.additions}:${p.deletions}:${p.files}`, { outcome: 'pushed', metrics: { additions: Number(p.additions ?? 0), deletions: Number(p.deletions ?? 0), files: Number(p.files ?? 0) } });
+      }
+    }
+    if (hasBaseline) for (const [link, o] of before) {
+      const pr = prOf(link);
+      if (pr && !after.has(link)) out.push({ source: 'github', kind: 'pr.closed_or_merged', event_uid: `prlc:${pr}:left:${at}`, occurred_at: at, pr, repo: pr.split('#')[0], attribution: 'exact', value_kind: 'inferred', outcome: 'left_feed', meta: { list, own: ownPr(o.author) } });
+    }
+  }
+  return out;
 }
 
 function lifecycle(list: string, link: string, p: Json, at: string, outcome: string, changed: Json, deltas: Record<string, number>) {

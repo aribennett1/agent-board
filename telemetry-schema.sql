@@ -54,113 +54,144 @@ SELECT * FROM events WHERE parent_event_uid IS NULL;
 CREATE VIEW IF NOT EXISTS events_leaf AS
 SELECT * FROM events e WHERE NOT EXISTS (SELECT 1 FROM events c WHERE c.parent_event_uid = e.event_uid);
 
--- Provider datasets (phase 2 collector). raw_json is authoritative; typed columns keep original units
--- (ppm allowance vs cents money are never conflated) and may be refined after schema validation.
+-- Provider datasets (src/usage-collector.ts). raw_json is authoritative (unknown fields are kept there); typed
+-- columns keep the provider's original units: *_ppm = parts per million of an allowance, *_cents = US cents.
+-- Allowance ppm is never converted into money. Rows keyed by a natural key are upserted: first_seen_at,
+-- last_seen_at and revisions track history, and every changed value keeps its previous raw_json in
+-- provider_revisions (delayed accounting is recorded, never silently overwritten). account = sha256(JWT sub)[:16].
+
+-- GetSandUsageStatus: one row per poll; a new period_start starts a new series (weekly reset).
 CREATE TABLE IF NOT EXISTS provider_quota_snapshots (
   id INTEGER PRIMARY KEY,
   provider TEXT NOT NULL DEFAULT 'cursor',
-  account_sub TEXT NOT NULL DEFAULT '',
-  captured_at TEXT NOT NULL,                   -- when we asked
-  provider_ts TEXT,                            -- provider's own timestamp, if any
-  usage_percent REAL,
+  account TEXT NOT NULL DEFAULT '',
+  captured_at TEXT NOT NULL,
+  period_start TEXT,                           -- currentPeriodStart
+  next_reset_at TEXT,                          -- nextResetTimestampUtc
+  usage_percent REAL,                          -- weekly allowance used, 0..100
+  delta_percent REAL,                          -- vs previous snapshot in the same period; never negative, NULL at a new period
   has_available_usage INTEGER,
-  weekly_limit_ppm INTEGER,
-  weekly_used_ppm INTEGER,
-  next_reset_at TEXT,
+  on_demand_enabled INTEGER,
   plan_label TEXT,
   raw_json TEXT NOT NULL,
   raw_sha TEXT NOT NULL,
   ingested_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-  UNIQUE (provider, account_sub, captured_at)
+  UNIQUE (provider, account, captured_at)
+);
+CREATE INDEX IF NOT EXISTS provider_quota_period ON provider_quota_snapshots(account, period_start, captured_at);
+
+-- GetCurrentPeriodUsage: one row per poll (billing cycle, spend). Money in cents.
+CREATE TABLE IF NOT EXISTS provider_period_usage (
+  id INTEGER PRIMARY KEY,
+  provider TEXT NOT NULL DEFAULT 'cursor',
+  account TEXT NOT NULL DEFAULT '',
+  captured_at TEXT NOT NULL,
+  billing_cycle_start TEXT,
+  billing_cycle_end TEXT,
+  plan_limit_cents REAL,                       -- planUsage.limit
+  plan_remaining_cents REAL,                   -- planUsage.remaining
+  plan_total_percent_used REAL,
+  on_demand_used_cents REAL,                   -- spendLimitUsage.individualUsed
+  on_demand_limit_cents REAL,                  -- spendLimitUsage.individualLimit
+  pooled_used_cents REAL,                      -- spendLimitUsage.pooledUsed (team)
+  total_spend_cents REAL,                      -- spendLimitUsage.totalSpend
+  delta_on_demand_cents REAL,                  -- vs previous row in the same cycle; never negative
+  limit_type TEXT,
+  raw_json TEXT NOT NULL,
+  raw_sha TEXT NOT NULL,
+  ingested_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  UNIQUE (provider, account, captured_at)
 );
 
+-- GetGrokBotUsageBreakdown: per day x (source | bot) for the current week only (no history in the API).
 CREATE TABLE IF NOT EXISTS provider_usage_breakdown (
   id INTEGER PRIMARY KEY,
   provider TEXT NOT NULL DEFAULT 'cursor',
-  account_sub TEXT NOT NULL DEFAULT '',
-  day TEXT NOT NULL,
-  bot TEXT NOT NULL DEFAULT '',
-  usage_source TEXT NOT NULL DEFAULT '',
-  model TEXT NOT NULL DEFAULT '',
-  requests INTEGER,
-  input_tokens INTEGER,
-  output_tokens INTEGER,
-  cache_read_tokens INTEGER,
-  cache_write_tokens INTEGER,
-  usage_ppm INTEGER,
-  billed_cents REAL,
+  account TEXT NOT NULL DEFAULT '',
+  unit TEXT NOT NULL,                          -- weekly_limit_ppm | billing_cycle_ppm | billed_cents (response key)
+  period_start TEXT NOT NULL,
+  period_end TEXT,
+  day TEXT NOT NULL,                           -- dayMs as UTC date
+  dimension TEXT NOT NULL,                     -- source | bot
+  dim_key TEXT NOT NULL,                       -- GROK_BOT_USAGE_SOURCE_* or botId
+  bot_name TEXT,                               -- botId mapped to /home/box/agent-data/agents/<id>/profile.json name (exact)
+  value REAL,                                  -- in `unit`
   raw_json TEXT NOT NULL,
   raw_sha TEXT NOT NULL,
-  collected_at TEXT NOT NULL,
-  ingested_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-  UNIQUE (provider, account_sub, day, bot, usage_source, model, raw_sha)
+  first_seen_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  revisions INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (provider, account, unit, period_start, day, dimension, dim_key)
 );
 
+-- GetFilteredUsageEvents (and dashboard CSV export): one row per provider usage event.
 CREATE TABLE IF NOT EXISTS provider_usage_events (
   id INTEGER PRIMARY KEY,
   provider TEXT NOT NULL DEFAULT 'cursor',
-  account_sub TEXT NOT NULL DEFAULT '',
-  dedup_key TEXT NOT NULL,                     -- provider event id, else sha of (timestamp, model, tokens, kind)
+  account TEXT NOT NULL DEFAULT '',
+  dedup_key TEXT NOT NULL,                     -- usageEventId, else csv:<match_key>
+  match_key TEXT NOT NULL,                     -- sha(second, model, input, cache read, output): API <-> CSV dedup
+  origin TEXT NOT NULL DEFAULT 'api',          -- api | csv
   occurred_at TEXT,
   model TEXT,
-  usage_kind TEXT,
-  bot TEXT,
-  usage_source TEXT,
+  usage_kind TEXT,                             -- USAGE_EVENT_KIND_*
+  usage_type TEXT,                             -- on-demand | included | ...
   conversation_id TEXT,
-  request_id TEXT,
   input_tokens INTEGER,
   output_tokens INTEGER,
   cache_read_tokens INTEGER,
   cache_write_tokens INTEGER,
-  total_tokens INTEGER,
-  usage_ppm INTEGER,
-  billed_cents REAL,
+  token_total_cents REAL,                      -- tokenUsage.totalCents
+  charged_cents REAL,
+  cursor_token_fee REAL,
+  requests_costs REAL,                         -- request units
+  usage_based_costs TEXT,                      -- display string as given ("$0.04")
   is_token_based INTEGER,
+  is_chargeable INTEGER,
+  is_headless INTEGER,
   raw_json TEXT NOT NULL,
   raw_sha TEXT NOT NULL,
-  collected_at TEXT NOT NULL,
-  ingested_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-  UNIQUE (provider, account_sub, dedup_key)
+  first_seen_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  revisions INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (provider, account, dedup_key)
 );
 CREATE INDEX IF NOT EXISTS provider_usage_events_at ON provider_usage_events(occurred_at);
+CREATE INDEX IF NOT EXISTS provider_usage_events_match ON provider_usage_events(match_key);
 
+-- GetAggregatedUsageEvents: per UTC day x model intent.
 CREATE TABLE IF NOT EXISTS provider_aggregated_usage (
   id INTEGER PRIMARY KEY,
   provider TEXT NOT NULL DEFAULT 'cursor',
-  account_sub TEXT NOT NULL DEFAULT '',
+  account TEXT NOT NULL DEFAULT '',
   period_start TEXT NOT NULL,
   period_end TEXT NOT NULL,
-  model TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',              -- modelIntent
+  tier INTEGER,
   input_tokens INTEGER,
   output_tokens INTEGER,
   cache_read_tokens INTEGER,
   cache_write_tokens INTEGER,
   total_cents REAL,
-  usage_ppm INTEGER,
-  raw_json TEXT NOT NULL,
-  raw_sha TEXT NOT NULL,                       -- same content collected twice = one row; revised accounting = new row
-  collected_at TEXT NOT NULL,
-  ingested_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-  UNIQUE (provider, account_sub, period_start, period_end, model, raw_sha)
-);
-
-CREATE TABLE IF NOT EXISTS provider_period_usage (
-  id INTEGER PRIMARY KEY,
-  provider TEXT NOT NULL DEFAULT 'cursor',
-  account_sub TEXT NOT NULL DEFAULT '',
-  billing_cycle_start TEXT,
-  billing_cycle_end TEXT,
-  billing_cycle_ppm INTEGER,
-  included_spend_cents REAL,
-  included_limit_cents REAL,
-  on_demand_used_cents REAL,
-  on_demand_limit_cents REAL,
   raw_json TEXT NOT NULL,
   raw_sha TEXT NOT NULL,
-  collected_at TEXT NOT NULL,
-  ingested_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-  UNIQUE (provider, account_sub, billing_cycle_start, raw_sha)
+  first_seen_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  revisions INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (provider, account, period_start, period_end, model)
 );
+
+-- Previous versions of provider rows whose values changed after first collection (delayed accounting).
+CREATE TABLE IF NOT EXISTS provider_revisions (
+  id INTEGER PRIMARY KEY,
+  table_name TEXT NOT NULL,
+  row_id INTEGER NOT NULL,
+  prev_raw_sha TEXT NOT NULL,
+  prev_raw_json TEXT NOT NULL,
+  new_raw_sha TEXT NOT NULL,
+  revised_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX IF NOT EXISTS provider_revisions_row ON provider_revisions(table_name, row_id);
 
 -- Collector health and incremental state.
 CREATE TABLE IF NOT EXISTS collector_runs (
@@ -169,10 +200,14 @@ CREATE TABLE IF NOT EXISTS collector_runs (
   endpoint TEXT NOT NULL,
   started_at TEXT NOT NULL,
   finished_at TEXT,
-  outcome TEXT,                                -- ok|auth_expired|http_error|rate_limited|schema_changed|error
+  duration_ms INTEGER,
+  outcome TEXT,                                -- ok|auth_expired|unauthorized|http_error|rate_limited|schema_changed|error|skipped
   http_status INTEGER,
+  http_calls INTEGER,
+  bytes INTEGER,
   rows_seen INTEGER,
   rows_inserted INTEGER,
+  rows_revised INTEGER,
   window_start TEXT,
   window_end TEXT,
   error TEXT
@@ -189,6 +224,7 @@ CREATE TABLE IF NOT EXISTS collector_state (
   consecutive_failures INTEGER NOT NULL DEFAULT 0,
   coverage_start TEXT,
   coverage_end TEXT,
+  extra TEXT,                                  -- JSON: schema signature, auth card dedupe, sweep times
   PRIMARY KEY (collector, endpoint)
 );
 
@@ -200,3 +236,4 @@ CREATE TABLE IF NOT EXISTS telemetry_health (
 );
 
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (1, 'events, provider datasets, collector state, health');
+INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (2, 'provider tables from verified schemas: natural keys + revisions; collector run metrics');

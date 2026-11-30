@@ -310,7 +310,7 @@ test('schema is idempotent and versioned', () => {
   const m = db.prepare('SELECT version FROM schema_migrations').all();
   const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((t) => t.name);
   db.close();
-  assert.equal(v, 1);
-  assert.equal(m.length, 1);
-  for (const t of ['events', 'provider_quota_snapshots', 'provider_usage_breakdown', 'provider_usage_events', 'provider_aggregated_usage', 'provider_period_usage', 'collector_runs', 'collector_state', 'telemetry_health']) assert.ok(tables.includes(t), t);
+  assert.equal(v, 2);
+  assert.equal(m.length, 2);
+  for (const t of ['events', 'provider_revisions', 'provider_quota_snapshots', 'provider_usage_breakdown', 'provider_usage_events', 'provider_aggregated_usage', 'provider_period_usage', 'collector_runs', 'collector_state', 'telemetry_health']) assert.ok(tables.includes(t), t);
 });

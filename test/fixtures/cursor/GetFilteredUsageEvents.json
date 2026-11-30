@@ -1,0 +1,80 @@
+{
+  "totalUsageEventsCount": 3,
+  "usageEventsDisplay": [
+    {
+      "chargedCents": 4.1281,
+      "conversationId": "<conversation-1>",
+      "cursorTokenFee": 0,
+      "isChargeable": true,
+      "isHeadless": false,
+      "isTokenBasedCall": true,
+      "kind": "USAGE_EVENT_KIND_USAGE_BASED",
+      "model": "grok-bot-default",
+      "owningTeam": "<team-1>",
+      "owningUser": "<user-1>",
+      "requestsCosts": 1,
+      "serviceAccountId": "<service-account-1>",
+      "timestamp": "1796001717486",
+      "tokenUsage": {
+        "cacheReadTokens": 80022,
+        "cacheWriteTokens": 108,
+        "inputTokens": 2,
+        "outputTokens": 175,
+        "totalCents": 4.1281
+      },
+      "usageBasedCosts": "$0.04",
+      "usageEventId": "<usage-event-1>",
+      "usageType": "on-demand"
+    },
+    {
+      "chargedCents": 4.1128,
+      "conversationId": "<conversation-1>",
+      "cursorTokenFee": 0,
+      "isChargeable": true,
+      "isHeadless": false,
+      "isTokenBasedCall": true,
+      "kind": "USAGE_EVENT_KIND_USAGE_BASED",
+      "model": "grok-bot-default",
+      "owningTeam": "<team-1>",
+      "owningUser": "<user-1>",
+      "requestsCosts": 1,
+      "serviceAccountId": "<service-account-1>",
+      "timestamp": "1796001116092",
+      "tokenUsage": {
+        "cacheReadTokens": 79504,
+        "cacheWriteTokens": 518,
+        "inputTokens": 2,
+        "outputTokens": 56,
+        "totalCents": 4.1128
+      },
+      "usageBasedCosts": "$0.04",
+      "usageEventId": "<usage-event-2>",
+      "usageType": "on-demand"
+    },
+    {
+      "chargedCents": 4.2351,
+      "conversationId": "<conversation-1>",
+      "cursorTokenFee": 0,
+      "isChargeable": true,
+      "isHeadless": false,
+      "isTokenBasedCall": true,
+      "kind": "USAGE_EVENT_KIND_USAGE_BASED",
+      "model": "grok-bot-default",
+      "owningTeam": "<team-1>",
+      "owningUser": "<user-1>",
+      "requestsCosts": 1.1,
+      "serviceAccountId": "<service-account-1>",
+      "timestamp": "1796001112565",
+      "tokenUsage": {
+        "cacheReadTokens": 78282,
+        "cacheWriteTokens": 1222,
+        "inputTokens": 2,
+        "outputTokens": 127,
+        "totalCents": 4.2351
+      },
+      "usageBasedCosts": "$0.04",
+      "usageEventId": "<usage-event-3>",
+      "usageType": "on-demand"
+    }
+  ]
+}

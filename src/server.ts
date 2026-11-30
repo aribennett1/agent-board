@@ -15,6 +15,7 @@ import { makeRewakeSend, startRewakeTimer } from './rewake.ts';
 import { makePrWatchSend, startPrWatchTimer } from './pr-watch.ts';
 import { mountUi, uiBuild, type UiOptions } from './ui-routes.ts';
 import { httpTelemetry } from './telemetry-board.ts';
+import { telemetryHealthJson } from './telemetry-reports.ts';
 
 // shortcut: no auth here; run the board behind an auth proxy (e.g. Cloudflare Access) and never expose it directly. Linear signatures are not verified yet; add before exposing.
 
@@ -68,6 +69,8 @@ export function createApp(db: DatabaseSync, clock: Clock, opts: AppOptions = {})
 
   app.get('/api/config', (c) => c.json({ assistantName: opts.assistantName ?? 'your assistant' }));
   app.get('/api/version', (c) => c.json({ version: boardVersion(db, Boolean(opts.ui?.webhook)), ui: uiBuild(opts.ui?.distDir) }, 200, { 'Cache-Control': 'no-store' }));
+  // Telemetry collector + storage health (read-only JSON from telemetry.db; docs/telemetry.md). Not shown in the UI.
+  app.get('/api/telemetry/health', (c) => c.json(telemetryHealthJson(), 200, { 'Cache-Control': 'no-store' }));
 
 
   function readBody(raw: string): Json | null {

@@ -1,0 +1,31 @@
+{
+  "autoBucketModels": [
+    "default",
+    "composer-1.5",
+    "composer-2"
+  ],
+  "autoModelSelectedDisplayMessage": "<text-1>",
+  "billingCycleEnd": "1798571376000",
+  "billingCycleStart": "1795979376000",
+  "displayMessage": "You've used 12% of your included usage",
+  "displayThreshold": 200,
+  "enabled": true,
+  "namedModelSelectedDisplayMessage": "<text-2>",
+  "planUsage": {
+    "apiPercentUsed": 0,
+    "autoPercentUsed": 0,
+    "bonusTooltip": "<text-3>",
+    "limit": 2000,
+    "remaining": 2000,
+    "remainingBonus": false,
+    "totalPercentUsed": 0
+  },
+  "spendLimitUsage": {
+    "individualLimit": 150000,
+    "individualRemaining": 131012,
+    "individualUsed": 18988,
+    "limitType": "team",
+    "pooledUsed": 55555,
+    "totalSpend": 55555
+  }
+}
