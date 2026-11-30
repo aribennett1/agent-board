@@ -333,11 +333,13 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     return c.json({ ok: true, github: f.github.ok, linear: f.linear.ok });
   });
 
-  // Clear a notification. Never forwards to the wake webhook: this is only for the human's feed.
+  // Clear a notification. Takes {id}, {ids: [...]} (at most MAX_CLEAR_IDS) or {all: true}. Never forwards to the wake webhook: this is only for the human's feed.
+  const MAX_CLEAR_IDS = 500;
+  const MAX_CLEAR_BODY = 16 * 1024; // 500 ids need more than the 1 KB the other ab routes allow
   app.post('/__ab/notifications/clear', async (c) => {
     const fail = (code: number) => c.json({ ok: false }, code as 200);
     if (!jsonOnly(c.req.header('Content-Type'))) return fail(415);
-    const raw = await body(c.req.raw, MAX_AB_BODY);
+    const raw = await body(c.req.raw, MAX_CLEAR_BODY);
     if (raw === null) return fail(400);
     let b: Json;
     try {
@@ -349,6 +351,14 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     const now = clock.now().toISOString();
     if (b.all === true) {
       db.prepare('UPDATE ui_notifications SET cleared_at = ? WHERE cleared_at IS NULL').run(now);
+      return c.json({ ok: true }, 200);
+    }
+    // A list of ids clears exactly those. An id that is unknown or already cleared is fine and keeps its first cleared_at.
+    if (b.ids !== undefined) {
+      const ids = b.ids as unknown;
+      if (!Array.isArray(ids) || ids.length === 0 || ids.length > MAX_CLEAR_IDS || !ids.every((x) => Number.isInteger(x) && x > 0)) return fail(400);
+      const stmt = db.prepare('UPDATE ui_notifications SET cleared_at = ? WHERE id = ? AND cleared_at IS NULL');
+      for (const id of new Set(ids as number[])) stmt.run(now, id);
       return c.json({ ok: true }, 200);
     }
     if (!Number.isInteger(b.id) || b.id <= 0) return fail(400);

@@ -107,6 +107,39 @@ test('clearing a notification hides it from the feed, never calls the wake webho
   assert.deepEqual(e.up, []);
 });
 
+test('clearing by ids clears exactly those, is idempotent, keeps the first cleared_at, and validates the list', async () => {
+  const e = setup();
+  for (let i = 1; i <= 4; i++) e.insert('Planner', `note ${i}`, { created_at: `2026-11-26T17:0${i}:00.000Z` });
+  const ids = (await e.feed()).notifications.map((n: { id: number }) => n.id) as number[];
+  assert.equal(ids.length, 4);
+  assert.equal((await e.clear({ ids: [ids[0], ids[2]] })).status, 200);
+  assert.deepEqual((await e.feed()).notifications.map((n: { id: number }) => n.id).sort(), [ids[1], ids[3]].sort());
+  const first = (e.db.prepare('SELECT cleared_at FROM ui_notifications WHERE id = ?').get(ids[0]) as { cleared_at: string }).cleared_at;
+  e.advance(60_000);
+  // Again, with an unknown id and a repeat: still ok, and the first time stays.
+  const again = await e.clear({ ids: [ids[0], ids[0], 99999] });
+  assert.equal(again.status, 200);
+  assert.deepEqual(await again.json(), { ok: true });
+  assert.equal((e.db.prepare('SELECT cleared_at FROM ui_notifications WHERE id = ?').get(ids[0]) as { cleared_at: string }).cleared_at, first);
+  assert.equal((await e.feed()).notifications.length, 2);
+  // {id} and {all} still work.
+  assert.equal((await e.clear({ id: ids[1] })).status, 200);
+  assert.equal((await e.feed()).notifications.length, 1);
+  assert.equal((await e.clear({ all: true })).status, 200);
+  assert.equal((await e.feed()).notifications.length, 0);
+  assert.deepEqual(e.up, []);
+});
+
+test('clearing by ids refuses an empty, oversized or malformed list', async () => {
+  const e = setup();
+  e.insert('Planner', 'keep me');
+  for (const ids of [[], 'x', 5, null, [0], [-1], [1.5], ['1'], [1, null], Array.from({ length: 501 }, (_, i) => i + 1)]) {
+    assert.equal((await e.clear({ ids })).status, 400, JSON.stringify(ids).slice(0, 40));
+  }
+  assert.equal((await e.clear({ ids: Array.from({ length: 500 }, (_, i) => i + 1) })).status, 200);
+  assert.equal((await e.feed()).notifications.length, 0);
+});
+
 test('open() renames a leftover read_at column and adds cleared_at when the table has neither', () => {
   const dir = mkdtempSync(join(tmpdir(), 'ab-notify-mig-'));
   const dbPath = join(dir, 'board.db');

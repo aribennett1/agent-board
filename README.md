@@ -189,6 +189,17 @@ CI runs typecheck and the server/CLI tests on Node 22 for every push and pull re
 
 The board has no login. Do not expose it to the internet. Keep `.env` and the database out of git (both are git-ignored).
 
+## Reach the board from your browser
+
+The board is private. It has no login, so it is only reachable over your own Tailscale network (tailnet), never from the open internet.
+
+1. **Connect the bot's computer to Tailscale** with your own Tailscale account. Grok Bot has a built-in Tailscale setup; ask it to connect to Tailscale.
+2. **Serve the board on the tailnet** from that computer: `tailscale serve --bg 8787`.
+3. **Install Tailscale on your own computer** and sign in to the same tailnet.
+4. **Open** `https://<machine>.<tailnet>.ts.net` in your browser, where `<machine>` is the bot computer's name in Tailscale and `<tailnet>` is your tailnet's name.
+
+Do not use Cloudflare tunnels, `tailscale funnel`, or any other public tunnel. They make the board public, and anyone with the link could read it and answer cards.
+
 ## Offline mode
 
 When the server is unreachable (box or Tailscale down), the page keeps working from what the browser saved.

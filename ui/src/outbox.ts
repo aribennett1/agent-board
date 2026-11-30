@@ -1,11 +1,14 @@
 import { useSyncExternalStore } from "react";
 
-// One outbox for everything the owner sends: decision answers, notes/messages, and review Post / Don't post.
+// One outbox for everything the owner sends: decision answers, notes/messages, review Post / Don't post, and notification dismissals.
 // Each item gets a client id (crypto.randomUUID) and its click time the moment he clicks, is stored in IndexedDB so it
 // survives a reload, and is sent strictly in click order, one at a time. The server applies a client id once, so a repeat
 // after a lost reply is harmless. The state on each item is what the cards show: Queued, Sent, or Not delivered.
 
-export type OutboxKind = "answer" | "message" | "review" | "revise";
+// The board's route that clears notifications; dismiss items post here, not to the webhook.
+export const NOTIFICATIONS_CLEAR_PATH = "/__ab/notifications/clear";
+
+export type OutboxKind = "answer" | "message" | "review" | "revise" | "dismiss";
 // queued: waiting to go out (or being retried). sent: the server took it. closed: the server said the card is closed
 // (409 card_closed). failed: the server rejected it for another reason; it is never sent again.
 export type OutboxState = "queued" | "sent" | "closed" | "failed";
@@ -282,8 +285,19 @@ export function latestFor(items: readonly OutboxItem[], key: string, kinds?: Out
   return undefined;
 }
 
-/** Items the owner still needs to see: waiting to go out, or not delivered. */
-export const unsettled = (items: readonly OutboxItem[]) => items.filter((i) => i.state !== "sent");
+/** Items the owner still needs to see: waiting to go out, or not delivered. Dismissals are not cards; they only hide notifications. */
+export const unsettled = (items: readonly OutboxItem[]) => items.filter((i) => i.state !== "sent" && i.kind !== "dismiss");
+
+/** Notification ids the owner dismissed that the board may not show as cleared yet: dismiss items that are queued or sent. */
+export function dismissedIds(items: readonly OutboxItem[]): Set<number> {
+  const out = new Set<number>();
+  for (const i of items) {
+    if (i.kind !== "dismiss" || (i.state !== "queued" && i.state !== "sent")) continue;
+    const ids = (i.payload as { ids?: unknown }).ids;
+    if (Array.isArray(ids)) for (const n of ids) if (typeof n === "number") out.add(n);
+  }
+  return out;
+}
 
 /** What the card and strip say for an item. Queued after a counted attempt (offline tries do not count) means the board replied but the
  * receiver did not take it: that is not "waiting for the network", so it reads as a failed delivery that will retry. */

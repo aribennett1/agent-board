@@ -4,14 +4,17 @@ import { TIME_ZONE } from "./config";
 import { Markdown } from "./markdown";
 import { Badge } from "./Badge";
 import { isBoardBot, botPillClass } from "./raisedBy";
+import { dismissedIds, getSharedOutbox, NOTIFICATIONS_CLEAR_PATH, useOutboxItems } from "./outbox";
 
 // The notifications feed in the bottom of the sidebar: status notes the bots posted with `ab notify`, as chat bubbles,
 // oldest at the top and newest at the bottom, so a new note lands below what he is reading and nothing shifts. The list
 // starts at the top and never moves the scroll on its own.
-// An X on a bubble, or Dismiss all, clears it through /__ab/notifications/clear.
+// An X on a bubble, or Dismiss all, clears it through /__ab/notifications/clear. With the shared outbox the dismissal is
+// queued and the note hides at once, so it also works offline and stays hidden after a reload until the board shows it cleared.
+// Without an outbox (standalone) it posts directly.
 // That call never hits the wake webhook; the bots are not notified. Cleared notes leave the feed.
 
-export const CLEAR_PATH = "/__ab/notifications/clear";
+export const CLEAR_PATH = NOTIFICATIONS_CLEAR_PATH;
 
 const TIME = new Intl.DateTimeFormat("en-US", { timeZone: TIME_ZONE, hour: "numeric", minute: "2-digit" });
 const DAY = new Intl.DateTimeFormat("en-US", { timeZone: TIME_ZONE, month: "short", day: "numeric" });
@@ -37,7 +40,7 @@ export function noticeTime(iso: string, now: Date = new Date()): string {
   return `${when} ET`;
 }
 
-async function postClear(body: { id: number } | { all: true }): Promise<boolean> {
+async function postClear(body: { id: number } | { all: true } | { ids: number[] }): Promise<boolean> {
   try {
     const res = await fetch(CLEAR_PATH, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     return res.ok;
@@ -52,9 +55,10 @@ const avatarClass = (bot: string) => (isBoardBot(bot) ? botPillClass(bot).replac
 export function Notifications({ items, now = new Date() }: { items: BoardNotification[]; now?: Date }) {
   const [hidden, setHidden] = useState<Set<number>>(() => new Set());
   const pending = useRef(new Set<number>());
+  const queuedDismissals = dismissedIds(useOutboxItems());
 
   // Oldest first, so a new note is added at the bottom.
-  const visible = oldestFirst(items.filter((n) => !n.cleared_at && !hidden.has(n.id)));
+  const visible = oldestFirst(items.filter((n) => !n.cleared_at && !hidden.has(n.id) && !queuedDismissals.has(n.id)));
 
   const hide = (ids: number[]) =>
     setHidden((s) => {
@@ -63,8 +67,21 @@ export function Notifications({ items, now = new Date() }: { items: BoardNotific
       return next;
     });
 
+  // Queue one dismissal item with these ids and hide them now; false when there is no shared outbox.
+  const queue = (ids: number[]): boolean => {
+    const box = getSharedOutbox();
+    if (!box) return false;
+    hide(ids);
+    void box
+      .enqueue({ kind: "dismiss", key: `notifications:${ids.join(",")}`, label: "Dismiss notification", payload: { ids } })
+      .then(() => box.flush())
+      .catch(() => undefined);
+    return true;
+  };
+
   const clearOne = (id: number) => {
     if (pending.current.has(id) || hidden.has(id)) return;
+    if (queue([id])) return;
     pending.current.add(id);
     void postClear({ id }).then((ok) => {
       pending.current.delete(id);
@@ -75,6 +92,7 @@ export function Notifications({ items, now = new Date() }: { items: BoardNotific
   const dismissAll = () => {
     const ids = visible.map((n) => n.id);
     if (ids.length === 0) return;
+    if (queue(ids)) return;
     for (const id of ids) pending.current.add(id);
     void postClear({ all: true }).then((ok) => {
       for (const id of ids) pending.current.delete(id);

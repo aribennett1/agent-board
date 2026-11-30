@@ -1,6 +1,6 @@
 import type { Board, Choice, Decision } from "./data/types";
 import type { MessagePayload } from "./messages";
-import { createOutbox, idbStore, type Outbox, type OutboxItem, type OutboxKind, type OutboxStore, type SendOutcome } from "./outbox";
+import { createOutbox, NOTIFICATIONS_CLEAR_PATH, idbStore, type Outbox, type OutboxItem, type OutboxKind, type OutboxStore, type SendOutcome } from "./outbox";
 
 // App answers live in localStorage under this key until the board file records an answer for the decision.
 export const STORAGE_KEY = "action-board:app-answers";
@@ -417,9 +417,33 @@ export function createDelivery(deps: DeliveryDeps) {
         ? ({ event: "review.answer", decision_id: item.key } as ReviewReport)
         : ({ event: "decision.answered", decision_id: item.key, answer: (item.payload as WebhookPayload).answer, answer_label: (item.payload as WebhookPayload).answer_label } as AnswerReport);
 
+  // A notification dismissal goes to the board's own clear route, never the webhook, so it does not need the webhook enabled.
+  // It is not reported to the delivery log. offline (error, timeout, non-JSON 5xx): stays queued. 2xx: sent. 4xx: rejected.
+  async function sendDismiss(item: OutboxItem): Promise<SendOutcome> {
+    try {
+      const res = await deps.fetch(NOTIFICATIONS_CLEAR_PATH, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Client-Id": item.id },
+        body: JSON.stringify(item.payload),
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      });
+      const data = await res.json().catch(() => null);
+      const offline = data === null && res.status >= 500;
+      deps.onReach?.(!offline);
+      if (offline) return { kind: "offline" };
+      if (res.status >= 200 && res.status < 300) return { kind: "sent", http: res.status };
+      if (res.status >= 400 && res.status < 500) return { kind: "rejected", http: res.status };
+      return { kind: "retry", http: res.status };
+    } catch {
+      deps.onReach?.(false);
+      return { kind: "offline" };
+    }
+  }
+
   // One outbox item, sent with the shared retry cycle. offline: nothing reached the board. Anything that is not a 2xx,
   // a rejection or a closed card is tried again on the next flush (answers and notes) or ends as failed (review answers).
   async function sendItem(item: OutboxItem): Promise<SendOutcome> {
+    if (item.kind === "dismiss") return sendDismiss(item);
     const isRecord = item.kind === "answer" || item.kind === "message";
     const update = (fn: (rec: Rec<any>) => Rec<any>) => (item.kind === "answer" ? answers : item.kind === "message" ? messages : null)?.update(item.key, fn);
     if (isRecord && !enabled()) return { kind: "retry", http: null }; // no webhook yet: stays queued, nothing is sent

@@ -4,7 +4,7 @@ import { outboxLabel, unsettled, type OutboxItem } from "./outbox";
 // clicks, so this is where it stays visible: Queued while the server is unreachable, Not delivered if it was refused.
 // Once Sent an item leaves this strip and behaves as before.
 
-const KIND_TEXT: Record<OutboxItem["kind"], string> = { answer: "Answer", message: "Note", review: "Review", revise: "Revise note" };
+const KIND_TEXT: Record<OutboxItem["kind"], string> = { answer: "Answer", message: "Note", review: "Review", revise: "Revise note", dismiss: "Dismiss notification" };
 
 export function OutboxChip({ item }: { item: Pick<OutboxItem, "state" | "attempts"> }) {
   return (
