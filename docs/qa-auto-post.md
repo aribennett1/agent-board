@@ -5,7 +5,7 @@ Eric's Post on one of your drafted review comments is now carried out by the boa
 ## What you do
 
 - **Draft as before.** `ab reviews` / `ab raise` with the comment's `path`, `line` and `body`. The `body` is posted byte for byte, so it must be the final text: the ask ("What do you think about ...") plus its suggestion or code, with the story in `context`. A body that opens a context section is refused when it is posted.
-- **Multi-line comments.** Set `start_line` (a positive integer below `line`) on the row, in `ab reviews` or on the `post_comments` finding. A `start_line` mentioned only in `note` is ignored.
+- **Multi-line comments.** Set `start_line` (a positive integer below `line`) on the row, in `ab reviews` or on the `post_comments` finding. A range named only in `note` (`start_line=X` with X different from `line`) is not auto-posted: it comes back to you as `missing_anchor`, so set `start_line` on the row.
 - **Optional `head`.** The SHA you drafted at. The board posts at the PR's current head; `head` is only a fallback if GitHub cannot be asked for it.
 - **Do not post an approved draft.** When Eric taps Post you get no `review.answer`. The row turns to `posted` with its `url` on its own. Check with `ab review-status` or `ab context` if you need to know.
 
@@ -24,11 +24,11 @@ It means the board tried and the comment is not on GitHub. The row stays `pendin
 | `line_not_in_diff` | The line is not in the PR's current diff (the code moved). Re-anchor: send the row again with the right `path` / `line` / `start_line` and say so on the card. |
 | `unprocessable` | GitHub rejected the comment for another reason; read `detail`, fix the draft. |
 | `context_in_body` | The body opens a context section. Move the story into `context`, keep only the ask in `body`. |
-| `missing_anchor` | The row has no `path`, `line` or `body`. Fix the row. |
+| `missing_anchor` | The row has no `path`, `line` or `body`, or its range is only in `note`. Fix the row. |
 | `auth`, `not_found`, `rate_limited`, `network`, `unknown` | Not a draft problem. Tell Eric on the card; do not post around it with another tool unless he says to. |
 
 After you fix the row, Eric taps Post again and the board retries. If he asks you to post it yourself, do it as one inline comment (`pulls/<n>/comments`), then `ab review-status <repo>#<pr> <id> posted --url <comment link>`. Don't post it if the row is already `posted`.
 
-You are also woken with a Post (no `auto_post_failed`) when the board has `AUTO_POST_REVIEWS=0`. Then post it as you did before.
+You are also woken with a Post (no `auto_post_failed`) when Eric edited the text before tapping Post (`edited: true`, the new text in `text`), or when the board has `AUTO_POST_REVIEWS=0`. Then post it as you did before.
 
 Don't post (`skip`) and notes still reach you exactly as before.

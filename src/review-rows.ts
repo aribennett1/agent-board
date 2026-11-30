@@ -199,7 +199,7 @@ export function markAnswered(b: Json, p: Json): boolean {
   if (p?.event !== 'review.answer' || (p.action !== 'post' && p.action !== 'skip')) return false;
   const at = Date.parse(p.answered_at);
   if (!Number.isFinite(at)) return false;
-  const answered = { at: new Date(at).toISOString(), action: p.action as 'post' | 'skip' };
+  const answered = { at: new Date(at).toISOString(), action: p.action as 'post' | 'skip', ...(p.action === 'post' && p.edited ? { edited: true } : {}) };
   const mark = (c: Json | undefined) => {
     if (!c || settled(c.status) || (c.answered && c.answered.at >= answered.at)) return false;
     c.answered = answered; delete c.pending_bot; return true;
@@ -268,7 +268,8 @@ const findingN = (c: Json, i: number) => (Number.isInteger(c.n) ? c.n : Number(/
 export function postedAnswers(b: Json): AnswerTarget[] {
   const out: AnswerTarget[] = [];
   const seen = new Set<string>();
-  const open = (c: Json | undefined) => !!c && c.answered?.action === 'post' && !settled(c.status);
+  // An edited Post is QA's to post (the board only posts the stored text).
+  const open = (c: Json | undefined) => !!c && c.answered?.action === 'post' && !c.answered.edited && !settled(c.status);
   for (const d of cards(b)) {
     const p = cardPr(d);
     if (!p || d.superseded_by) continue;

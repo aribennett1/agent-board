@@ -281,6 +281,20 @@ test("Don't post and a note keep today's behavior: delivered to QA, nothing post
   assert.equal(e.qa.some((q) => 'auto_post_failed' in q), false);
 });
 
+test('an edited Post goes to QA as today, and the sweep never posts the stored text for it', async () => {
+  const e = setup(rowBoard([row('c1')]));
+  const at = new Date(Date.now() - 5 * 60_000).toISOString();
+  await e.tap({ ...e.rowTap('c1', 'post', at), text: 'What do you think about my edit?', edited: true });
+  assert.equal(e.gh.posts().length, 0);
+  assert.equal(e.qa.length, 1);
+  assert.equal(e.qa[0].edited, true);
+  assert.equal(e.rowOf('c1').answered?.edited, true);
+  await e.app.autoPost.sweep();
+  await e.app.autoPost.idle();
+  assert.equal(e.gh.posts().length, 0);
+  assert.equal(e.qa.length, 1);
+});
+
 test('AUTO_POST_REVIEWS=0 falls back to waking QA with the answer, as before', async () => {
   const e = setup(rowBoard([row('c1')]), { flag: '0' });
   await e.tap(e.rowTap('c1'));
@@ -396,4 +410,11 @@ test('under node --test with no TELEMETRY_DB nothing is written to a telemetry d
   } finally {
     if (saved !== undefined) process.env.TELEMETRY_DB = saved;
   }
+});
+
+test('anchorOf: a range only in the note is not posted as one line', () => {
+  const base = { path: 'a.php', line: 12, body: 'What do you think about x?' };
+  assert.equal(anchorOf({ ...base, note: 'Anchor lines 10-12 (post with start_line=10, line=12).' }), null);
+  assert.deepEqual(anchorOf({ ...base, note: 'post with start_line=12, line=12' }), { path: 'a.php', line: 12 });
+  assert.deepEqual(anchorOf({ ...base, start_line: 10, note: 'post with start_line=10, line=12' }), { path: 'a.php', line: 12, start_line: 10 });
 });

@@ -63,6 +63,9 @@ export function anchorOf(c: Json): { path: string; line: number; start_line?: nu
   const path = typeof c.path === 'string' ? c.path.trim() : '';
   if (!path || !Number.isInteger(c.line) || c.line < 1 || typeof c.body !== 'string' || !c.body.trim()) return null;
   const start = Number.isInteger(c.start_line) && c.start_line > 0 && c.start_line < c.line ? c.start_line : undefined;
+  // A range named only in the note (older rows) would post as one line and break a suggestion: hand it to QA.
+  const noted = /start_line=(\d+)/.exec(typeof c.note === 'string' ? c.note : '');
+  if (!start && noted && Number(noted[1]) !== c.line) return null;
   return { path, line: c.line, ...(start ? { start_line: start } : {}) };
 }
 
@@ -203,7 +206,8 @@ export function makeAutoPost(deps: AutoPostDeps) {
      * background and the payload is not sent. Taps on a comment already posted, posting or handed to QA are absorbed.
      */
     handle(p: Json): { engaged: boolean; started: number } {
-      if (!autoPostEnabled(deps.env) || p?.event !== 'review.answer' || p.action !== 'post') return { engaged: false, started: 0 };
+      // An edited Post is not the stored text: QA posts it as today.
+      if (!autoPostEnabled(deps.env) || p?.event !== 'review.answer' || p.action !== 'post' || p.edited) return { engaged: false, started: 0 };
       const all = answerTargets(board() ?? {}, p);
       const settled = (t: AnswerTarget) => t.c.status === 'posted' || t.c.status === 'skipped';
       if (!all.length || all.some((t) => !settled(t) && t.c.answered?.action !== 'post')) return { engaged: false, started: 0 };
