@@ -42,7 +42,13 @@
 //                                                      Also required: what_happens_after (plain words); priority (high|medium|low);
 //                                                      group (ROWS-1234, or #1234, or repo#1234); card_ref/link (Linear URL
 //                                                      https://linear.app/rows/issue/<same key>/... or GitHub URL
-//                                                      https://github.com/ROWSHR/<repo>/pull/<same number>); at least two
+//                                                      https://github.com/ROWSHR/<repo>/pull/<same number>), except a bot-setup card:
+//                                                      group "bots" or "setup" (or no group at all) and card_ref/link optional (an http(s)
+//                                                      URL when given; a ticket or PR link still needs its group). It shows on Home under
+//                                                      the raising bot with no group chip or link. Minimal setup card:
+//                                                      {"id":"qa-setup-gh-token","title":"GitHub token for QA","context":"...","question":"...",
+//                                                       "what_happens_after":"...","priority":"medium","options":[{"id":"a","label":"..."},{"id":"b","label":"..."}]}
+//                                                      (a PR/ticket group without its matching link is still refused). Also: at least two
 //                                                      options with unique ids and none preselected, unless this is a free-text
 //                                                      card (allowCustom: true and no options). svg is optional. --video <path>
 //                                                      attaches an .mp4 (copied into replies, 200 MB or smaller). Unknown fields
@@ -1076,10 +1082,19 @@ function parseGroup(g) {
   if (m) return { kind: "pr", repo: m[1], number: m[2] };
   return null;
 }
+// Bot-setup cards (about the bots themselves, not a ticket or PR) may leave group out, or use one of these, and may have no link.
+const SETUP_GROUPS = new Set(["bots", "setup"]);
+const TICKET_OR_PR_URL = /^https:\/\/(?:linear\.app\/|github\.com\/[^/]+\/[^/]+\/pull\/)/i;
 function groupLinkError(d) {
-  const g = parseGroup(d.group);
-  if (!g) return "group is required and must be a ticket key (ROWS-1234) or a PR (#1234 or repo#1234)";
   const url = typeof d.card_ref === "string" ? d.card_ref.trim() : "";
+  if (d.group === undefined || SETUP_GROUPS.has(d.group)) {
+    // A ticket or PR link still needs its matching group; only a setup card goes without either.
+    if (url && TICKET_OR_PR_URL.test(url)) return "group is required and must be a ticket key (ROWS-1234) or a PR (#1234 or repo#1234) when card_ref is a ticket or PR link";
+    if (url && !/^https?:\/\/\S+$/i.test(url)) return "card_ref must be an http(s) URL when set";
+    return null;
+  }
+  const g = parseGroup(d.group);
+  if (!g) return "group is required and must be a ticket key (ROWS-1234) or a PR (#1234 or repo#1234), or bots/setup (or left out) for a bot-setup card";
   if (!url) return "card_ref (or link) is required: a Linear URL for a ticket group, or a GitHub URL for a PR group";
   if (g.kind === "ticket") {
     const m = /^https:\/\/linear\.app\/rows\/issue\/(ROWS-\d+)(?:\/|$|\?)/i.exec(url);

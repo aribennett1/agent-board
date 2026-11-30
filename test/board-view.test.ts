@@ -287,3 +287,18 @@ test('gzip is offered for the board JSON when the browser asks', async () => {
   const { gunzipSync } = await import('node:zlib');
   assert.equal(gunzipSync(gzBytes).length, rawBytes.length);
 });
+
+test('a bot-setup card with no group and no link is served on Home under the raising bot', async () => {
+  const e = setup();
+  const setupCard = card('qa-setup-token', { title: 'Token for the QA bot', raised_by: 'QA', card_ref: null });
+  assert.equal('group' in setupCard, false);
+  e.put({ ...BOARD, decisions: [...BOARD.decisions, setupCard] });
+  const live = await (await e.app.request('/__ab/board')).json();
+  const served = live.decisions.find((d: any) => d.id === 'qa-setup-token');
+  assert.ok(served, 'the open setup card is on the live board');
+  assert.equal(served.raised_by, 'QA');
+  assert.equal(served.card_ref, null);
+  assert.equal('group' in served, false);
+  assert.ok(!JSON.stringify(served).includes('undefined'));
+  assert.ok(needsYou(live.decisions, {}, staleContext(live)).some((d: any) => d.id === 'qa-setup-token'));
+});

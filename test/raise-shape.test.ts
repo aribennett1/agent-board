@@ -199,3 +199,49 @@ test('a re-raise without --bot keeps the stored author, but still has to pass th
   assert.match(noPrio.stderr, /priority is required/);
   assert.equal(JSON.parse((open(db).prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string }).json).decisions[0].question, 'Should we compress the images?');
 });
+
+const setupCard = (extra: Record<string, unknown> = {}) => {
+  const { group: _g, card_ref: _c, ...rest } = valid({
+    id: 'qa-setup-token',
+    title: 'Token for the QA bot',
+    context: 'The QA bot cannot read private repositories yet because it has no access token on the shared machine.',
+    question: 'Should the QA bot get a read-only token?',
+  });
+  return { ...rest, ...extra } as Record<string, unknown>;
+};
+
+test('a bot-setup card with no group and no link raises and is stored without either', () => {
+  const db = fresh();
+  const r = ab(db, 'raise', '--bot', 'QA', JSON.stringify(setupCard()));
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.out.card.link, null);
+  assert.deepEqual(boardIds(db), ['qa-setup-token']);
+  const stored = (JSON.parse((open(db).prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as any).json).decisions as any[])[0];
+  assert.equal('group' in stored, false);
+  assert.equal(stored.card_ref, null);
+  assert.equal(stored.raised_by, 'QA');
+});
+
+test('a setup card may use group bots or setup, with or without a plain http(s) link', () => {
+  const db = fresh();
+  assert.equal(ab(db, 'raise', '--bot', 'QA', JSON.stringify(setupCard({ id: 'qa-setup-one', group: 'setup' }))).code, 0);
+  assert.equal(ab(db, 'raise', '--bot', 'QA', JSON.stringify(setupCard({ id: 'qa-setup-two', group: 'bots', card_ref: 'https://docs.example.test/bots/tokens' }))).code, 0);
+  const bad = ab(db, 'raise', '--bot', 'QA', JSON.stringify(setupCard({ id: 'qa-setup-three', group: 'bots', card_ref: 'not a url' })));
+  assert.equal(bad.code, 2);
+  assert.match(bad.stderr, /card_ref must be an http\(s\) URL/);
+  assert.deepEqual(boardIds(db), ['qa-setup-one', 'qa-setup-two']);
+});
+
+test('PR and ticket cards still need their group and matching link', () => {
+  const db = fresh();
+  const noLink = ab(db, 'raise', '--bot', 'Engineer', JSON.stringify(setupCard({ id: 'engineer-pr-nolink', group: 'acme-app#123' })));
+  assert.equal(noLink.code, 2);
+  assert.match(noLink.stderr, /card_ref \(or link\) is required/);
+  const ticketNoLink = ab(db, 'raise', '--bot', 'Planner', JSON.stringify(setupCard({ id: 'planner-ticket-nolink', group: 'ROWS-123' })));
+  assert.equal(ticketNoLink.code, 2);
+  assert.match(ticketNoLink.stderr, /card_ref \(or link\) is required/);
+  const linkNoGroup = ab(db, 'raise', '--bot', 'Engineer', JSON.stringify(setupCard({ id: 'engineer-link-nogroup', card_ref: 'https://github.com/ROWSHR/app/pull/123' })));
+  assert.equal(linkNoGroup.code, 2);
+  assert.match(linkNoGroup.stderr, /group is required/);
+  assert.deepEqual(boardIds(db), []);
+});
