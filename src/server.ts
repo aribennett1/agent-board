@@ -13,6 +13,7 @@ import { startFeedTimer } from './feed.ts';
 import { makeEngineerAttentionWake } from './attention.ts';
 import { makeRewakeSend, startRewakeTimer } from './rewake.ts';
 import { makePrWatchSend, startPrWatchTimer } from './pr-watch.ts';
+import { makeReviewPushSend, startReviewPushTimer } from './review-push-watch.ts';
 import { mountUi, uiBuild, type UiOptions } from './ui-routes.ts';
 import { httpTelemetry } from './telemetry-board.ts';
 import { telemetryHealthJson } from './telemetry-reports.ts';
@@ -181,6 +182,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   startRewakeTimer(db, makeRewakeSend(db, { envFile }));
   // New comments, reviews and failed checks on Eric's open PRs: one batched Engineer wake every 5 minutes (src/pr-watch.ts). Reads GitHub only.
   startPrWatchTimer(db, makePrWatchSend(db, { envFile }));
+  // New commits on teammate PRs Eric is asked to review: one batched QA wake per tick, once per head SHA (src/review-push-watch.ts). AB_REVIEW_PUSH_WATCH=0 turns it off.
+  startReviewPushTimer(db, makeReviewPushSend(db, { envFile }));
   // the save script: settle batches every 10s (shadow mode sender: logs only)
   setInterval(() => runWake(db, { ...clock, send: printSender }), 10_000);
 }
