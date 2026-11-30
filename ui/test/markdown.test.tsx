@@ -124,3 +124,28 @@ if (($validated['amount'] ?? $code->amount) === null) {
     expect(container.querySelector("p")!.textContent).toBe("See Foo::bar() for the check after the earlier copy.");
   });
 });
+
+describe("inline code spans in prose", () => {
+  it("keeps prose with $var and :: only inside inline spans as a paragraph", () => {
+    const text = "This filters `orders` on `owner_id` and then reads `owner_id` back, so it can only return `$owner->id` or null.";
+    const { container } = render(<Markdown text={text} />);
+    expect(container.querySelector("pre")).toBeNull();
+    expect(container.querySelector("p")!.querySelectorAll("code").length).toBe(4);
+    const t2 = "Then it calls ``Foo::bar()`` and `{}` here.";
+    const r2 = render(<Markdown text={t2} />);
+    expect(r2.container.querySelector("pre")).toBeNull();
+    expect(r2.container.querySelectorAll("p code").length).toBe(2);
+  });
+
+  it("keeps a paragraph after a real php fence as prose", () => {
+    const text = "```php\n$a = 1;\n```\n\nThis then returns `$a->b` and calls `Foo::bar()` for the check.";
+    const { container } = render(<Markdown text={text} />);
+    expect(container.querySelectorAll("pre").length).toBe(1);
+    expect(container.querySelector("p")!.textContent).toMatch(/^This then returns/);
+  });
+
+  it("still promotes a bare code line", () => {
+    const { container } = render(<Markdown text={"$x = $repo->find(1);"} />);
+    expect(container.querySelector("pre")).not.toBeNull();
+  });
+});

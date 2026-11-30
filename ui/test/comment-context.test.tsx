@@ -34,6 +34,16 @@ describe("drafted comment context", () => {
   });
 });
 
+describe("context with inline code", () => {
+  it("renders prose with inline code spans without a code block", () => {
+    const c = { ...draft, comments: [{ ...draft.comments[0], context: "It can only return `$owner->id` or null." }] } as ReviewDraft;
+    render(<ReviewDrafts draft={c} locals={{}} onReview={vi.fn(async () => true)} />);
+    const block = document.querySelector(".comment-context-block")!;
+    expect(block.querySelector("pre")).toBeNull();
+    expect(block.querySelector("code")!.textContent).toBe("$owner->id");
+  });
+});
+
 describe("missing context", () => {
   it("says No context from the bot on an open comment or finding without one, and not on a posted one", () => {
     const bare = { ...draft, comments: [{ ...draft.comments[0], context: undefined }, { id: "c2", severity: "low", path: "a.php", line: 1, body: "POSTED", status: "posted" }] } as ReviewDraft;

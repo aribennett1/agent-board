@@ -74,8 +74,13 @@ function looksLikeProse(s: string): boolean {
   return false;
 }
 
+/** Replace inline code spans (`x`, ``x``) with a placeholder so their contents never count as code markers. */
+function stripInlineCode(s: string): string {
+  return s.replace(/(`+)(?!`)[\s\S]*?[^`]\1(?!`)/g, "x");
+}
+
 export function looksLikeCodeText(raw: string): boolean {
-  const t = raw.trim();
+  const t = stripInlineCode(raw.trim());
   if (!t || FENCE.test(t)) return false;
   const { lang, body } = stripLangPrefix(t);
   if (!hasStrongMarker(body)) return false;
@@ -101,7 +106,7 @@ function isFenceOpen(line: string): boolean {
 }
 
 function isCodeContinuation(line: string, run: string[]): boolean {
-  const t = line.trim();
+  const t = stripInlineCode(line.trim());
   if (!t || isFenceOpen(line)) return false;
   if (looksLikeCodeText(t)) return true;
   if (/^[{}\])];?$/.test(t) || /^[.)]|^\.?\s*(->|::|\.|&&|\|\|)/.test(t)) return true;
