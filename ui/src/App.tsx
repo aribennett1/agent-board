@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { board as bundledBoard } from "./data/board";
 import { useStaleBundle } from "./staleBundle";
 import type { Board, Decision, ItemDetail, MyPR, Priority, ReviewDraft } from "./data/types";
@@ -29,7 +29,7 @@ import { buildMessagePayload, decisionItem, glanceItem, itemKey, newMessageId, s
 import { MessageAssistant, type Draft } from "./MessageAssistant";
 import { isReviewRequest, prRef, prPath, sortOthers } from "./others";
 import { sortReviews, type ReviewKey } from "./reviewSort";
-import { AuthorHead, ReviewSortControl, useReviewSort } from "./ReviewSortControl";
+import { ReviewSortLabels, useReviewSort } from "./ReviewSortControl";
 import { ExpandableRow, FocusView, ItemDetails } from "./ItemExpand";
 import { hasUnread, loadMyNotes, loadSeen, rememberMyNote, saveSeen } from "./Thread";
 import { Conversation } from "./Conversation";
@@ -491,7 +491,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
   // New layout: open chevrons by item key, and review answers that went through from this browser.
   const [expanded, setExpanded] = useState<Record<string, true>>({});
   const [reviewLocals, setReviewLocals] = useState<ReviewLocals>(loadReviewLocals);
-  const [reviewSort, setReviewSort] = useReviewSort();
+  const [reviewSort, pickReviewSort] = useReviewSort();
 
   // When the owner last opened each item (detail key -> ISO time), so a new Assistant reply shows an unread dot.
   // Once per load: send this browser's delivered notes and answers to the board, so Home has
@@ -879,16 +879,9 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
     return itemStatus({ kind: e.kind, detail: details[dk], seenAt: seen[dk], answered, ...e.status });
   };
   // Every tab: "Needs you" first, then "In progress, not ready yet" collapsed, each row with a short reason.
-  // Review rows sorted or grouped by developer; other tables keep their order.
+  // Review rows follow the shared sort; other tables keep their order.
   const ordered = (list: { e: Entry; st: { needs: boolean; reason: string } }[], sort: boolean) =>
-    sort
-      ? sortReviews(list, reviewSort, (x) => ({ author: x.e.author, number: x.e.num })).map((g) => (
-          <Fragment key={g.heading ?? "all"}>
-            {g.heading && <AuthorHead as="li" name={g.heading} />}
-            {g.items.map((x) => row(x.e, x.st))}
-          </Fragment>
-        ))
-      : list.map((x) => row(x.e, x.st));
+    (sort ? sortReviews(list, reviewSort, (x) => ({ author: x.e.author, number: x.e.num })) : list).map((x) => row(x.e, x.st));
   const rows = (entries: Entry[], sort = false) => {
     const tagged = entries.map((e) => ({ e, st: statusOf(e) }));
     const needs = tagged.filter((x) => x.st.needs);
@@ -1225,7 +1218,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
                 extras: decisionExtras,
               }}
             />
-            <ReviewSortControl mode={reviewSort} onChange={setReviewSort} />
+            <div className="review-sort-row"><ReviewSortLabels sort={reviewSort} onPick={pickReviewSort} /></div>
             <PrTable title="Reviews waiting for your yes" count={needsCount(reviewEntries)} total={reviewEntries.length}>
               {rows(reviewEntries, true)}
             </PrTable>

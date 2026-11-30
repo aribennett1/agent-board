@@ -1,33 +1,52 @@
 import { useSyncExternalStore } from "react";
-import { loadReviewSort, saveReviewSort, type ReviewSortMode } from "./reviewSort";
+import { loadReviewSort, REVIEW_SORT_DEFAULT, saveReviewSort, type ReviewSort, type SortKey } from "./reviewSort";
 
 // The remembered choice, shared by every place review questions are listed (one localStorage key).
-// Both lists can be on screen at once, so they follow the one stored value and re-render together.
+// Several lists can be on screen at once, so they follow the one stored value and re-render together.
+let current = REVIEW_SORT_DEFAULT;
 const listeners = new Set<() => void>();
 const subscribe = (fn: () => void) => (listeners.add(fn), () => void listeners.delete(fn));
-export function useReviewSort(): [ReviewSortMode, (m: ReviewSortMode) => void] {
-  const mode = useSyncExternalStore(subscribe, loadReviewSort);
-  return [mode, (m) => { saveReviewSort(m); listeners.forEach((fn) => fn()); }];
+// Re-read storage so a remount (or a cleared store) never shows a stale choice; keep the object stable between reads.
+const snapshot = () => {
+  const s = loadReviewSort();
+  if (s.key !== current.key || s.dir !== current.dir) current = s;
+  return current;
+};
+export function useReviewSort(): [ReviewSort, (key: SortKey) => void] {
+  const sort = useSyncExternalStore(subscribe, snapshot);
+  // The active key flips direction; a new key starts ascending.
+  const pick = (key: SortKey) => {
+    saveReviewSort({ key, dir: sort.key === key && sort.dir === "asc" ? "desc" : "asc" });
+    listeners.forEach((fn) => fn());
+  };
+  return [sort, pick];
 }
 
-const OPTIONS: { value: ReviewSortMode; label: string }[] = [
-  { value: "pr", label: "By PR number" },
-  { value: "dev", label: "By developer" },
+const LABELS: { key: SortKey; label: string; long: string }[] = [
+  { key: "dev", label: "Developer", long: "developer" },
+  { key: "pr", label: "PR", long: "PR number" },
 ];
 
-export function ReviewSortControl({ mode, onChange }: { mode: ReviewSortMode; onChange: (m: ReviewSortMode) => void }) {
+// Column-heading style sort labels. Siblings of whatever they sit beside, never nested in another button.
+export function ReviewSortLabels({ sort, onPick }: { sort: ReviewSort; onPick: (key: SortKey) => void }) {
   return (
-    <div className="review-sort" role="group" aria-label="Sort review questions">
-      {OPTIONS.map((o) => (
-        <button key={o.value} type="button" className="btn ghost small" aria-pressed={mode === o.value} onClick={() => onChange(o.value)}>
-          {o.label}
-        </button>
-      ))}
-    </div>
+    <span className="review-sort" role="group" aria-label="Sort review questions">
+      {LABELS.map((o) => {
+        const active = sort.key === o.key;
+        return (
+          <button
+            key={o.key}
+            type="button"
+            className="sort-label"
+            aria-pressed={active}
+            aria-label={`Sort by ${o.long}${active ? `, ${sort.dir === "asc" ? "ascending" : "descending"}` : ""}`}
+            onClick={() => onPick(o.key)}
+          >
+            {o.label}
+            {active && <span className="sort-arrow" aria-hidden="true">{sort.dir === "asc" ? "▲" : "▼"}</span>}
+          </button>
+        );
+      })}
+    </span>
   );
 }
-
-// A developer heading between groups; list items use the li form, card lists the div form.
-export const AuthorHead = ({ name, as: Tag = "div" }: { name: string; as?: "li" | "div" }) => (
-  <Tag className={Tag === "li" ? "group-head author-head" : "author-head"}>{name}</Tag>
-);

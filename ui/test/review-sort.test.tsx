@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadReviewSort, REVIEW_SORT_KEY, saveReviewSort, sortReviews } from "../src/reviewSort";
+import { loadReviewSort, REVIEW_SORT_KEY, sortReviews } from "../src/reviewSort";
 
 const pr = (n: number) => `https://github.com/acme/app/pull/${n}`;
 const card = (n: number) => ({
@@ -41,71 +41,101 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-// Document order of the PR numbers and developer headings inside a container.
-const flow = (root: Element, rowSel: string, rowRe: RegExp) =>
-  [...root.querySelectorAll(`.author-head, ${rowSel}`)]
-    .map((el) => (el.classList.contains("author-head") ? `# ${el.textContent}` : el.textContent?.match(rowRe)?.[1]))
-    .filter((x): x is string => Boolean(x));
-const qaCards = () => flow(document.querySelector('[data-bot-section="QA"]')!, "[data-topic]", /QA question (\d+)/);
-const table = () => flow(screen.getByRole("heading", { name: /Reviews waiting for your yes/ }).closest("section")!, "li", /Add feature (\d+)/);
-const pick = (name: string) => fireEvent.click(screen.getAllByRole("button", { name })[0]);
+const nums = (root: Element, rowSel: string, rowRe: RegExp) =>
+  [...root.querySelectorAll(rowSel)].map((el) => el.textContent?.match(rowRe)?.[1]).filter((x): x is string => Boolean(x));
+const qaSection = () => document.querySelector('[data-bot-section="QA"]')!;
+const qaCards = () => nums(qaSection(), "[data-topic]", /QA question (\d+)/);
+const table = () => nums(screen.getByRole("heading", { name: /Reviews waiting for your yes/ }).closest("section")!, "li", /Add feature (\d+)/);
+const sortBtn = (key: "Developer" | "PR") => within(qaSection().querySelector(".bot-section-bar")!).getByRole("button", { name: key === "PR" ? /Sort by PR number/ : /Sort by developer/ });
+const stored = () => JSON.parse(window.localStorage.getItem(REVIEW_SORT_KEY)!);
+const others = () => {
+  const root = document.querySelector(".view.live")!;
+  return [...root.querySelectorAll("section.live-group")].map((g) => [g.getAttribute("aria-label"), ...[...g.querySelectorAll("li.live-row")].map((li) => li.querySelector("a")?.getAttribute("href")?.match(/pull\/(\d+)/)?.[1])]);
+};
+const home = async () => {
+  const { default: Tabs } = await import("../src/Tabs");
+  return render(<Tabs />);
+};
 
 describe("sortReviews", () => {
-  it("sorts by number, or groups by author A-Z ignoring case, missing author under Unknown", () => {
-    const items = [{ n: 3, a: "b" }, { n: 1, a: "B" }, { n: 2, a: "a" }, { n: 4 }];
-    const key = (x: { n: number; a?: string }) => ({ number: x.n, author: x.a });
-    expect(sortReviews(items, "pr", key)).toEqual([{ items: [items[1], items[2], items[0], items[3]] }]);
-    expect(sortReviews(items, "dev", key).map((g) => [g.heading, g.items.map((x) => x.n)])).toEqual([["a", [2]], ["B", [1, 3]], ["Unknown", [4]]]);
+  const items = [{ n: 3, a: "b" }, { n: 1, a: "B" }, { n: 2, a: "a" }, { n: 4 }];
+  const key = (x: { n: number; a?: string }) => ({ number: x.n, author: x.a });
+  const order = (key2: "dev" | "pr", dir: "asc" | "desc") => sortReviews(items, { key: key2, dir }, key).map((x) => x.n);
+  it("sorts by developer ignoring case, ties by PR ascending, missing author as Unknown; desc reverses the primary key", () => {
+    expect(order("dev", "asc")).toEqual([2, 1, 3, 4]);
+    expect(order("dev", "desc")).toEqual([4, 1, 3, 2]);
+    expect(order("pr", "asc")).toEqual([1, 2, 3, 4]);
+    expect(order("pr", "desc")).toEqual([4, 3, 2, 1]);
+  });
+  it("falls back to PR ascending on old or garbage stored values", () => {
+    for (const v of ["dev", "pr", "{", "null", '{"key":"x","dir":"asc"}', '{"key":"dev","dir":"up"}']) {
+      window.localStorage.setItem(REVIEW_SORT_KEY, v);
+      expect(loadReviewSort()).toEqual({ key: "pr", dir: "asc" });
+    }
   });
 });
 
-describe("review questions sort and group by developer or PR number", () => {
-  it("defaults to PR number in both places", async () => {
-    const { default: Tabs } = await import("../src/Tabs");
-    render(<Tabs />);
+describe("review sort labels", () => {
+  it("defaults to PR ascending with the arrow on PR only, and the top line shows number and developer", async () => {
+    await home();
     expect(qaCards()).toEqual(["12", "21", "30", "99"]);
     expect(table()).toEqual(["12", "21", "30"]);
-    expect(document.querySelector(".author-head")).toBeNull();
+    expect(sortBtn("PR").textContent).toBe("PR▲");
+    expect(sortBtn("PR").getAttribute("aria-pressed")).toBe("true");
+    expect(sortBtn("Developer").textContent).toBe("Developer");
+    const tops = [...qaSection().querySelectorAll(".topic-title")].map((e) => e.textContent ?? "");
+    expect(tops[0]).toContain("#12 · dev-a");
+    expect(tops[1]).toContain("#21 · Dev-A");
+    expect(tops[3]).toContain("#99 · Unknown");
   });
 
-  it("groups by developer on Home cards and the Reviews table, and remembers the choice", async () => {
-    const { default: Tabs } = await import("../src/Tabs");
-    const { unmount } = render(<Tabs />);
-    pick("By developer");
-    expect(window.localStorage.getItem(REVIEW_SORT_KEY)).toBe("dev");
-    expect(qaCards()).toEqual(["# dev-a", "12", "21", "# dev-b", "30", "# Unknown", "99"]);
-    expect(table()).toEqual(["# dev-a", "12", "21", "# dev-b", "30"]);
-    expect(within(document.querySelector(".review-sort")!).getByRole("button", { name: "By developer" }).getAttribute("aria-pressed")).toBe("true");
-    unmount();
-
-    render(<Tabs />);
-    expect(qaCards()).toEqual(["# dev-a", "12", "21", "# dev-b", "30", "# Unknown", "99"]);
-    pick("By PR number");
-    expect(window.localStorage.getItem(REVIEW_SORT_KEY)).toBe("pr");
+  it("sorts Home QA cards and the Reviews table by developer and PR, asc then desc", async () => {
+    await home();
+    fireEvent.click(sortBtn("Developer"));
+    expect(stored()).toEqual({ key: "dev", dir: "asc" });
     expect(qaCards()).toEqual(["12", "21", "30", "99"]);
+    expect(table()).toEqual(["12", "21", "30"]);
+    expect(sortBtn("Developer").textContent).toBe("Developer▲");
+    expect(sortBtn("PR").textContent).toBe("PR");
+    fireEvent.click(sortBtn("Developer"));
+    expect(stored()).toEqual({ key: "dev", dir: "desc" });
+    expect(qaCards()).toEqual(["99", "30", "12", "21"]);
+    expect(table()).toEqual(["30", "12", "21"]);
+    expect(sortBtn("Developer").textContent).toBe("Developer▼");
+    fireEvent.click(sortBtn("PR"));
+    fireEvent.click(sortBtn("PR"));
+    expect(stored()).toEqual({ key: "pr", dir: "desc" });
+    expect(qaCards()).toEqual(["99", "30", "21", "12"]);
+    expect(table()).toEqual(["30", "21", "12"]);
   });
 
-  it("falls back to PR number when localStorage throws", () => {
-    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new Error("blocked"); });
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("blocked"); });
-    expect(loadReviewSort()).toBe("pr");
-    expect(() => saveReviewSort("dev")).not.toThrow();
-    vi.restoreAllMocks();
+  it("does not collapse the section when a label is clicked", async () => {
+    await home();
+    fireEvent.click(sortBtn("Developer"));
+    expect(qaSection().querySelector(".bot-section-head")!.getAttribute("aria-expanded")).toBe("true");
+    expect(qaCards().length).toBe(4);
+    expect(qaSection().querySelector(".bot-section-head button")).toBeNull();
   });
 
-  it("sorts the Others' PRs tab inside its categories, or by developer, with the same shared choice", async () => {
+  it("remembers the choice across a remount", async () => {
+    const { unmount } = await home();
+    fireEvent.click(sortBtn("PR"));
+    unmount();
+    await home();
+    expect(qaCards()).toEqual(["99", "30", "21", "12"]);
+    expect(sortBtn("PR").textContent).toBe("PR▼");
+  });
+
+  it("sorts the Others' PRs tab inside its categories with the same shared choice", async () => {
     window.history.replaceState(null, "", "/#reviews");
-    const { default: Tabs } = await import("../src/Tabs");
-    render(<Tabs />);
-    const others = () => {
-      const root = document.querySelector(".view.live")!;
-      return [...root.querySelectorAll("section.live-group")].map((g) => [g.getAttribute("aria-label"), ...[...g.querySelectorAll("li.live-row")].map((li) => li.querySelector("a")?.getAttribute("href")?.match(/pull\/(\d+)/)?.[1])]);
-    };
+    await home();
     expect(others()).toEqual([["Your review requested", "12", "21", "30"], ["You're involved", "3", "5", "8"]]);
-    pick("By developer");
-    expect(window.localStorage.getItem(REVIEW_SORT_KEY)).toBe("dev");
-    expect(others()).toEqual([["dev-a", "12", "21"], ["dev-b", "8", "30"], ["dev-c", "5"], ["Unknown", "3"]]);
-    pick("By PR number");
-    expect(others()[0]).toEqual(["Your review requested", "12", "21", "30"]);
+    const label = (n: RegExp) => screen.getByRole("button", { name: n });
+    fireEvent.click(label(/Sort by PR number/));
+    expect(others()).toEqual([["Your review requested", "30", "21", "12"], ["You're involved", "8", "5", "3"]]);
+    fireEvent.click(label(/Sort by developer/));
+    expect(others()).toEqual([["Your review requested", "12", "21", "30"], ["You're involved", "8", "5", "3"]]);
+    fireEvent.click(label(/Sort by developer/));
+    expect(others()).toEqual([["Your review requested", "30", "12", "21"], ["You're involved", "3", "5", "8"]]);
   });
 });

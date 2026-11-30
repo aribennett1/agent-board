@@ -1,4 +1,4 @@
-import { Fragment, useRef, useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { CardShell } from "./CardShell";
 import type { Decision, ItemDetail, Priority, ReplyQuestion, TicketBrief as Brief } from "./data/types";
 import { TicketBrief } from "./TicketBrief";
@@ -16,8 +16,8 @@ import { Checks } from "./Checks";
 import { botPillClass, type BoardBot } from "./raisedBy";
 import { DEFAULT_BOT, RecipientPicker } from "./sendTo";
 import type { HistoryMsg } from "./topics";
-import { sortReviews, type ReviewKey } from "./reviewSort";
-import { AuthorHead, ReviewSortControl, useReviewSort } from "./ReviewSortControl";
+import { authorOf, sortReviews, type ReviewKey } from "./reviewSort";
+import { ReviewSortLabels, useReviewSort } from "./ReviewSortControl";
 import { loadMoreDone, useDoneInfo } from "./useLiveBoard";
 
 // The landing view (t102u): one card per topic (ticket, PR or plan). Each card says what it is, what's happening and
@@ -378,7 +378,7 @@ function HomeDecision({ d, a, chrome, onDone, index }: { d: Decision; a: Answere
   );
 }
 
-function TopicCard({ t, a, onOpen, sent, sentTo, markSent, brief, detail, chrome }: { t: Topic; a: Answerers; onOpen: (key: string) => void; sent: Record<string, string>; sentTo: Record<string, string>; markSent: (uid: string, text: string, to?: string) => void; brief?: Brief; detail?: ItemDetail; chrome?: DecisionChrome }) {
+function TopicCard({ t, a, onOpen, sent, sentTo, markSent, brief, detail, chrome, prefix }: { prefix?: string; t: Topic; a: Answerers; onOpen: (key: string) => void; sent: Record<string, string>; sentTo: Record<string, string>; markSent: (uid: string, text: string, to?: string) => void; brief?: Brief; detail?: ItemDetail; chrome?: DecisionChrome }) {
   const [history, setHistory] = useState(t.group !== "done");
   const open = t.open.filter((q) => !(sentKey(q) in sent));
   const justSent: AnsweredQuestion[] = t.open.filter((q) => sentKey(q) in sent).map((q) => ({
@@ -413,7 +413,7 @@ function TopicCard({ t, a, onOpen, sent, sentTo, markSent, brief, detail, chrome
         <div className="topic-head-left">
           {t.raisedBy && <span className={botPillClass(t.raisedBy)}>{t.raisedBy}</span>}
           <button type="button" className="topic-title" onClick={() => onOpen(t.keys.find((k) => k === t.key) ?? t.keys[0])} title="Open this item">
-            {t.label}
+            {prefix ? `${prefix} · ${t.label}` : t.label}
           </button>
         </div>
       }
@@ -525,7 +525,7 @@ export function scrollToTop() {
 }
 
 function BotSection({ name, open, collapsed, onToggle, topics, card, reviewKey }: { name: string; open: number; collapsed: boolean; onToggle: () => void; topics: Topic[]; card: (t: Topic) => ReactNode; reviewKey?: (t: Topic) => ReviewKey | undefined }) {
-  const [sort, setSort] = useReviewSort();
+  const [sort, pickSort] = useReviewSort();
   const [showProgress, setShowProgress] = useState(false);
   const [showDone, setShowDone] = useState(false);
   const info = useDoneInfo();
@@ -544,23 +544,20 @@ function BotSection({ name, open, collapsed, onToggle, topics, card, reviewKey }
   };
   return (
     <section className="bot-section" aria-label={name} data-bot-section={name}>
-      <button type="button" className="bot-section-head" aria-expanded={!collapsed} onClick={onToggle}>
-        <span className="chev" aria-hidden="true" />
-        <span className="bot-section-name">{name}</span>
-        <span className={open ? "bot-section-count open" : "bot-section-count"}>{open} open</span>
-      </button>
+      <div className="bot-section-bar">
+        <button type="button" className="bot-section-head" aria-expanded={!collapsed} onClick={onToggle}>
+          <span className="chev" aria-hidden="true" />
+          <span className="bot-section-name">{name}</span>
+          <span className={open ? "bot-section-count open" : "bot-section-count"}>{open} open</span>
+        </button>
+        {prCards.length > 0 && <ReviewSortLabels sort={sort} onPick={pickSort} />}
+      </div>
       {!collapsed && (
         <div className="bot-section-body">
-          {mine.length === 0 ? <p className="panel-empty">Nothing needs you here.</p> : prCards.length === 0 ? mine.map(card) : (
+          {mine.length === 0 ? <p className="panel-empty">Nothing needs you here.</p> : (
             <>
-              <ReviewSortControl mode={sort} onChange={setSort} />
-              {mine.filter((t) => !reviewKey!(t)).map(card)}
-              {sortReviews(prCards, sort, (t) => reviewKey!(t)!).map((g) => (
-                <Fragment key={g.heading ?? "all"}>
-                  {g.heading && <AuthorHead name={g.heading} />}
-                  {g.items.map(card)}
-                </Fragment>
-              ))}
+              {mine.filter((t) => !prCards.includes(t)).map(card)}
+              {sortReviews(prCards, sort, (t) => reviewKey!(t)!).map(card)}
             </>
           )}
           {progress.length > 0 && (
@@ -610,7 +607,11 @@ export function Conversation({ topics, onOpen, briefs, details, chrome, reviewKe
       return next;
     });
   const live = topics.map((t) => ({ ...t, open: t.open.filter((q) => !(sentKey(q) in sent)) }));
-  const card = (t: Topic) => <TopicCard key={t.key} t={t} a={a} onOpen={onOpen} sent={sent} sentTo={sentTo} markSent={markSent} brief={briefs?.[t.key]} detail={details?.[t.key] ?? t.keys.map((k) => details?.[k]).find(Boolean)} chrome={chrome} />;
+  const prefixOf = (t: Topic) => {
+    const k = nameOf(t) === "QA" ? reviewKey?.(t) : undefined;
+    return k ? `#${k.number} · ${authorOf(k)}` : undefined;
+  };
+  const card = (t: Topic) => <TopicCard key={t.key} prefix={prefixOf(t)} t={t} a={a} onOpen={onOpen} sent={sent} sentTo={sentTo} markSent={markSent} brief={briefs?.[t.key]} detail={details?.[t.key] ?? t.keys.map((k) => details?.[k]).find(Boolean)} chrome={chrome} />;
   const nameOf = (t: Topic) => t.raisedBy ?? UNKNOWN;
   const doneInfo = useDoneInfo();
   const names = SECTION_ORDER.filter((n) => topics.some((t) => nameOf(t) === n) || (doneInfo.summary?.by_bot?.[n] ?? 0) > 0);
