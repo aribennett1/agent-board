@@ -1,22 +1,47 @@
+import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { deliverToBot, type DeliverOpts } from './deliver.ts';
 import { hydrateRows } from './review-rows.ts';
+import { loadAttentionConfig } from './config.ts';
+import { inShabbos } from './rewake.ts';
+import { TICKET_RE } from './ticket-links.ts';
+import { emit } from './telemetry.ts';
 
 // The feed shows Eric's PRs, but nothing used to turn "a PR needs work" into a prompt: that depended on a bot remembering.
-// After each feed refresh, any of his open PRs that has changes requested, failing checks or open reviewer threads, and that no
-// open card names, gets one notification and one Engineer wake once it has stayed that way for GRACE_MS. Both repeat only when
-// the reasons change. The notification and the wake clear themselves when a card appears or the work is done.
+// After each feed refresh, any of his open PRs that has changes requested, failing checks or open human review threads, and
+// that no open card names, wakes Engineer once it has stayed that way for GRACE_MS. Eric is not notified: Engineer owns it,
+// and either does the work (then asks for a push OK on the board) or raises a question card when a comment needs his call.
+// - The wake carries what Engineer needs to act (ticket, head SHA, review state, failing checks, open threads).
+// - pr_attention_wakes is the ledger: one row per (PR, state_key), where state_key hashes head SHA + review state + failing
+//   check names + open human thread ids. A state is woken once, ever (restarts, the PR leaving and coming back); a new commit,
+//   new thread, resolved thread or review change is a new state and one new wake. The row is written only after delivery.
+// - First run after deploy: a pr_attention row already woken at the current coarse sig, with no ledger row for the PR, is
+//   adopted into the ledger without waking (Engineer was already told).
+// - Nothing is sent during Shabbos (bookkeeping continues, so the wake goes out after), or with AB_ATTENTION_WAKE=0.
+// - Notifications this watcher wrote before are cleared on its next run.
 
 type Json = Record<string, any>;
 
 export const GRACE_MS = 30 * 60_000;
-export const ENGINEER_INSTRUCTION = 'Raise a board card for this PR: a push-OK card if you have local fixes, or a question card if review comments need Eric\'s call. Never push without his OK.';
+export const ENGINEER_INSTRUCTION = 'Eric\'s PR needs work and no card covers it. Do the work yourself: make local fixes, then raise a push-OK card (you never push without Eric\'s OK). If a review comment needs Eric\'s call, raise a question card instead. Do not reply to Eric outside the board.';
 const BOT_AUTHOR = /^(cursor|claude|copilot|github-actions|linear-code|dev-server-coolify-notfications)$|\[bot\]$/i;
+const THREAD_BODY_CLIP = 300;
+const MAX_THREADS = 10;
 
+export type AttentionThread = { id: string; author: string; path: string; url: string; body: string };
 export type AttentionPayload = {
   event: 'pr.attention';
   pr: number;
   link: string | null;
+  agent_id: string;
+  repo: string;
+  title: string;
+  ticket: string | null;
+  head_sha: string | null;
+  review_state: string;
+  changes_requested_by: string[];
+  failing_checks: string[];
+  threads: AttentionThread[];
   reasons: string[];
   instruction: string;
   read_more: 'ab context --bot Engineer';
@@ -49,11 +74,37 @@ export function attentionOf(pr: Json): { sig: string; reasons: string[]; wakeRea
   return { sig: keys.join('|'), reasons, wakeReasons };
 }
 
-export function attentionPayload(pr: Json, wakeReasons: string[]): AttentionPayload {
+const humanThreads = (pr: Json): Json[] => (pr.unresolved ?? []).filter((t: Json) => !BOT_AUTHOR.test(String(t.author)));
+const threadId = (t: Json) => String(t.id ?? `${t.author}@${t.path}@${t.url}`);
+
+export function ticketOf(pr: Json): string | null {
+  for (const text of [pr.title, pr.branch, pr.body]) {
+    const m = String(text ?? '').match(TICKET_RE);
+    if (m) return m[0].toUpperCase();
+  }
+  return null;
+}
+
+/** Stable key of what is wrong right now: head SHA, review state, failing checks and open human threads. */
+export function stateKeyOf(pr: Json): string {
+  const parts = [pr.head_sha ?? '', pr.state ?? '', [...(pr.checks?.failing ?? [])].sort().join(','), humanThreads(pr).map(threadId).sort().join(',')];
+  return createHash('sha256').update(parts.join('\n')).digest('hex').slice(0, 24);
+}
+
+export function attentionPayload(pr: Json, wakeReasons: string[], agentId = loadAttentionConfig().engineerAgentId): AttentionPayload {
   return {
     event: 'pr.attention',
     pr: pr.number,
     link: pr.link ?? null,
+    agent_id: agentId,
+    repo: pr.repo_full ?? pr.repo ?? '',
+    title: String(pr.title ?? ''),
+    ticket: ticketOf(pr),
+    head_sha: pr.head_sha ?? null,
+    review_state: String(pr.state ?? ''),
+    changes_requested_by: pr.changes_requested_by ?? [],
+    failing_checks: pr.ci === 'failing' ? pr.checks?.failing ?? [] : [],
+    threads: humanThreads(pr).slice(0, MAX_THREADS).map((t) => ({ id: threadId(t), author: String(t.author), path: String(t.path ?? ''), url: String(t.url ?? ''), body: String(t.body ?? '').slice(0, THREAD_BODY_CLIP) })),
     reasons: wakeReasons,
     instruction: ENGINEER_INSTRUCTION,
     read_more: 'ab context --bot Engineer',
@@ -87,61 +138,88 @@ function coveredBy(db: DatabaseSync): (n: number) => boolean {
   };
 }
 
-const clearNote = (db: DatabaseSync, id: number | null | undefined, at: string) => {
-  if (id != null) db.prepare('UPDATE ui_notifications SET cleared_at = ? WHERE id = ? AND cleared_at IS NULL').run(at, id);
-};
-
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e)).slice(0, 200);
 
-/** Run after a good feed refresh with the open "mine" PRs. Writes and clears notifications and wakes Engineer; returns the PR numbers notified now. */
+type Seen = { once: Set<string>; covered: Set<string> };
+const seenByDb = new WeakMap<DatabaseSync, Seen>();
+
+/** Telemetry never throws into the watcher. */
+const note = (kind: string, outcome: string, pr: Json, meta: Json | null = null) => {
+  try {
+    emit({ source: 'script', kind: `attention.${kind}`, outcome, bot: 'engineer', repo: pr.repo_full ?? null, pr: pr.number ?? null, sha: pr.head_sha ?? null, ticket: ticketOf(pr), meta });
+  } catch { /* telemetry never blocks the watcher */ }
+};
+
+/** Run after a good feed refresh with the open "mine" PRs. Wakes Engineer once per distinct PR state; returns the PR numbers woken now. */
 export async function watchAttention(db: DatabaseSync, mine: Json[], now: Date, wake?: AttentionWake): Promise<number[]> {
   const at = now.toISOString();
+  const cfg = loadAttentionConfig();
+  const seenOnce = seenByDb.get(db) ?? seenByDb.set(db, { once: new Set(), covered: new Set() }).get(db)!;
+  // Engineer owns these now: close any notification an older version of this watcher left open.
+  db.prepare('UPDATE ui_notifications SET cleared_at = ? WHERE cleared_at IS NULL AND id IN (SELECT notification_id FROM pr_attention WHERE notification_id IS NOT NULL)').run(at);
+  db.prepare('UPDATE pr_attention SET notification_id = NULL WHERE notification_id IS NOT NULL').run();
   const covered = coveredBy(db);
-  const notified: number[] = [];
+  const woken: number[] = [];
   const seen = new Set<string>();
+  const once = (k: string, fn: () => void) => { if (!seenOnce.once.has(k)) { seenOnce.once.add(k); fn(); } };
   for (const pr of mine) {
     const key = `${pr.repo_full}#${pr.number}`;
-    const { sig, reasons, wakeReasons } = attentionOf(pr);
-    const row = db.prepare('SELECT sig, first_seen, notification_id, woken_at FROM pr_attention WHERE pr = ?').get(key) as Json | undefined;
-    if (!sig || covered(pr.number)) {
-      if (row) {
-        clearNote(db, row.notification_id as number | null, at);
-        db.prepare('DELETE FROM pr_attention WHERE pr = ?').run(key);
+    const { sig, wakeReasons } = attentionOf(pr);
+    const row = db.prepare('SELECT sig, first_seen, woken_at FROM pr_attention WHERE pr = ?').get(key) as Json | undefined;
+    const isCovered = !!sig && covered(pr.number);
+    if (!isCovered) seenOnce.covered.delete(key);
+    if (!sig || isCovered) {
+      if (isCovered && !seenOnce.covered.has(key)) {
+        seenOnce.covered.add(key);
+        note('skip', 'covered', pr);
       }
+      if (row) db.prepare('DELETE FROM pr_attention WHERE pr = ?').run(key);
       continue;
     }
     seen.add(key);
     let firstSeen = row?.first_seen as string | undefined;
-    let noteId = row?.notification_id as number | null | undefined;
     let wokenAt = row?.woken_at as string | null | undefined;
     if (!row || row.sig !== sig) {
-      clearNote(db, noteId, at);
       firstSeen = at;
-      noteId = null;
       wokenAt = null;
       db.prepare('INSERT INTO pr_attention (pr, sig, first_seen, notification_id, woken_at) VALUES (?, ?, ?, NULL, NULL) ON CONFLICT(pr) DO UPDATE SET sig = excluded.sig, first_seen = excluded.first_seen, notification_id = NULL, woken_at = NULL').run(key, sig, at);
     }
+    const stateKey = stateKeyOf(pr);
+    const meta = { state_key: stateKey, reasons: wakeReasons, thread_count: humanThreads(pr).length, review_state: pr.state, failing_checks: pr.ci === 'failing' ? pr.checks?.failing ?? [] : [] };
+    const inLedger = db.prepare('SELECT 1 FROM pr_attention_wakes WHERE pr = ? AND state_key = ?').get(key, stateKey);
+    if (!inLedger && wokenAt && !db.prepare('SELECT 1 FROM pr_attention_wakes WHERE pr = ?').get(key)) {
+      db.prepare("INSERT INTO pr_attention_wakes (pr, state_key, outcome, reasons, woken_at) VALUES (?, ?, 'adopted', ?, ?)").run(key, stateKey, wakeReasons.join('; '), at);
+      note('adopted', 'adopted', pr, meta);
+      continue;
+    }
     if (now.getTime() - Date.parse(firstSeen!) < GRACE_MS) continue;
-    if (noteId == null) {
-      const text = `PR #${pr.number} (${String(pr.title).slice(0, 80)}) needs work and no open card names it: ${reasons.join('; ')}. Nothing has been asked of you on the board for it.`;
-      const r = db.prepare('INSERT INTO ui_notifications (bot, text, link, created_at) VALUES (?, ?, ?, ?)').run('Grok Bot', text.slice(0, 800), pr.link ?? null, at);
-      noteId = Number(r.lastInsertRowid);
-      db.prepare('UPDATE pr_attention SET notification_id = ? WHERE pr = ?').run(noteId, key);
-      notified.push(pr.number);
+    if (inLedger) {
+      once(`${key}|${stateKey}|dedupe`, () => note('skip', 'dedupe', pr, meta));
+      continue;
     }
-    if (wake && !wokenAt) {
-      try {
-        await wake(attentionPayload(pr, wakeReasons));
-        db.prepare('UPDATE pr_attention SET woken_at = ? WHERE pr = ?').run(at, key);
-      } catch (e) {
-        console.error(`attention wake failed: ${errText(e)}`);
-      }
+    if (!wake) continue;
+    if (!cfg.wakeEnabled) {
+      once(`${key}|${stateKey}|disabled`, () => { console.error('attention wake skipped: AB_ATTENTION_WAKE=0'); note('skip', 'disabled', pr, meta); });
+      continue;
     }
+    if (inShabbos(now)) {
+      once(`${key}|${stateKey}|shabbos`, () => note('skip', 'shabbos', pr, meta));
+      continue;
+    }
+    try {
+      await wake(attentionPayload(pr, wakeReasons, cfg.engineerAgentId));
+    } catch (e) {
+      console.error(`attention wake failed: ${errText(e)}`);
+      note('wake', 'failed', pr, meta);
+      continue;
+    }
+    db.prepare("INSERT OR IGNORE INTO pr_attention_wakes (pr, state_key, outcome, reasons, woken_at) VALUES (?, ?, 'delivered', ?, ?)").run(key, stateKey, wakeReasons.join('; '), at);
+    db.prepare('UPDATE pr_attention SET woken_at = ? WHERE pr = ?').run(at, key);
+    note('wake', 'delivered', pr, meta);
+    woken.push(pr.number);
   }
-  for (const r of db.prepare('SELECT pr, notification_id FROM pr_attention').all() as Json[]) {
-    if (seen.has(r.pr)) continue;
-    clearNote(db, r.notification_id as number | null, at);
-    db.prepare('DELETE FROM pr_attention WHERE pr = ?').run(r.pr);
+  for (const r of db.prepare('SELECT pr FROM pr_attention').all() as Json[]) {
+    if (!seen.has(r.pr)) db.prepare('DELETE FROM pr_attention WHERE pr = ?').run(r.pr);
   }
-  return notified;
+  return woken;
 }

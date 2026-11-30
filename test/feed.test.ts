@@ -12,11 +12,11 @@ import { env } from './helpers.ts';
 
 const prNode = (n: number, extra: Record<string, any> = {}) => ({
   number: n, title: `PR ${n}`, url: `https://github.com/ROWSHR/rows-backend/pull/${n}`, isDraft: false, body: 'Adds a thing.', additions: 120, deletions: 30, changedFiles: 4,
-  reviewDecision: null, mergeable: 'MERGEABLE', createdAt: '2026-11-26T10:00:00Z', updatedAt: '2026-11-26T12:00:00Z', headRefName: 'feat', baseRefName: 'dev',
+  reviewDecision: null, mergeable: 'MERGEABLE', createdAt: '2026-11-26T10:00:00Z', updatedAt: '2026-11-26T12:00:00Z', headRefName: 'feat', baseRefName: 'dev', headRefOid: 'abc123',
   repository: { nameWithOwner: 'ROWSHR/rows-backend', name: 'rows-backend' }, author: { login: 'sam' },
   labels: { nodes: [{ name: 'Ready For Review!', color: '0e8a16' }] }, comments: { totalCount: 2 }, reviews: { totalCount: 1 },
   reviewThreads: { nodes: [
-    { isResolved: false, comments: { totalCount: 3, nodes: [{ author: { login: 'ann' }, path: 'a.php', body: 'Rename this', url: 'https://github.com/c/1' }] } },
+    { id: 'PRRT_1', isResolved: false, comments: { totalCount: 3, nodes: [{ author: { login: 'ann' }, path: 'a.php', body: 'Rename this', url: 'https://github.com/c/1' }] } },
     { isResolved: true, comments: { totalCount: 1, nodes: [{ author: { login: 'bo' }, path: 'b.php', body: 'ok', url: '' }] } },
   ] },
   reviewRequests: { nodes: [] }, latestReviews: { nodes: [] },
@@ -46,8 +46,10 @@ test('normalizePr keeps labels, comment count, lines, checks, review state, unre
   assert.deepEqual([p.additions, p.deletions, p.files], [120, 30, 4]);
   assert.deepEqual(p.labels, [{ name: 'Ready For Review!', color: '0e8a16' }]);
   assert.equal(p.unresolved_count, 1);
-  assert.deepEqual(p.unresolved, [{ author: 'ann', path: 'a.php', body: 'Rename this', url: 'https://github.com/c/1' }]);
+  assert.deepEqual(p.unresolved, [{ id: 'PRRT_1', author: 'ann', path: 'a.php', body: 'Rename this', url: 'https://github.com/c/1' }]);
   assert.equal(p.body, 'Adds a thing.');
+  assert.equal(p.head_sha, 'abc123');
+  assert.deepEqual(normalizePr(prNode(7, { latestReviews: { nodes: [{ state: 'CHANGES_REQUESTED', author: { login: 'ann' } }, { state: 'APPROVED', author: { login: 'bo' } }] } }), 'x').changes_requested_by, ['ann']);
   const bad = normalizePr(prNode(6, { isDraft: true, reviewDecision: 'CHANGES_REQUESTED', commits: { nodes: [{ commit: { statusCheckRollup: { state: 'FAILURE', contexts: { nodes: [{ __typename: 'CheckRun', name: 'lint', conclusion: 'FAILURE', status: 'COMPLETED' }] } } } }] } }), 'aribennett1');
   assert.deepEqual([bad.state, bad.ci, bad.checks.failing], ['draft', 'failing', ['lint']]);
   assert.equal(normalizePr(prNode(7, { reviewDecision: 'CHANGES_REQUESTED' }), 'x').state, 'changes requested');

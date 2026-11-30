@@ -44,13 +44,13 @@ const linearExec: LinearFetch = async (query, key) => {
 };
 
 const PR_FIELDS = `
-  number title url isDraft body additions deletions changedFiles reviewDecision mergeable createdAt updatedAt headRefName baseRefName
+  number title url isDraft body additions deletions changedFiles reviewDecision mergeable createdAt updatedAt headRefName baseRefName headRefOid
   repository { nameWithOwner name }
   author { login }
   labels(first: 12) { nodes { name color } }
   comments { totalCount }
   reviews { totalCount }
-  reviewThreads(first: 40) { nodes { isResolved isOutdated comments(first: 1) { totalCount nodes { author { login } path body url } } } }
+  reviewThreads(first: 40) { nodes { id isResolved isOutdated comments(first: 1) { totalCount nodes { author { login } path body url } } } }
   reviewRequests(first: 10) { nodes { requestedReviewer { __typename ... on User { login } ... on Team { name } } } }
   latestReviews(first: 20) { nodes { state author { login } } }
   commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 60) { nodes { __typename ... on CheckRun { name conclusion status } ... on StatusContext { context state } } } } } } }
@@ -88,7 +88,7 @@ function unresolvedOf(pr: Json) {
   const open = (pr.reviewThreads?.nodes ?? []).filter((t: Json) => !t.isResolved);
   const list = open.slice(0, 10).map((t: Json) => {
     const c = t.comments?.nodes?.[0] ?? {};
-    return { author: c.author?.login ?? 'unknown', path: c.path ?? '', body: String(c.body ?? '').slice(0, THREAD_BODY_MAX), url: c.url ?? '' };
+    return { id: t.id ?? '', author: c.author?.login ?? 'unknown', path: c.path ?? '', body: String(c.body ?? '').slice(0, THREAD_BODY_MAX), url: c.url ?? '' };
   });
   return { count: open.length, list };
 }
@@ -111,6 +111,8 @@ export function normalizePr(pr: Json, me: string): Json {
     comments: (pr.comments?.totalCount ?? 0) + threadComments,
     additions: pr.additions ?? 0, deletions: pr.deletions ?? 0, files: pr.changedFiles ?? 0,
     unresolved_count: unresolved.count, unresolved: unresolved.list,
+    head_sha: pr.headRefOid ?? null,
+    changes_requested_by: (pr.latestReviews?.nodes ?? []).filter((r: Json) => r.state === 'CHANGES_REQUESTED' && r.author?.login).map((r: Json) => r.author.login),
     branch: pr.headRefName ?? '', base: pr.baseRefName ?? '', mergeable: pr.mergeable ?? null,
     body: String(pr.body ?? '').slice(0, BODY_MAX),
     created_at: pr.createdAt, updated_at: pr.updatedAt,

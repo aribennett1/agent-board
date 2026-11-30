@@ -76,3 +76,13 @@ export function loadReviewPushConfig(env: Env = process.env): ReviewPushConfig {
     agentId: env.AB_REVIEW_PUSH_QA_AGENT_ID?.trim() || '9ef730c6-f2e1-46dc-9166-01b512119927',
   };
 }
+
+export type AttentionConfig = { wakeEnabled: boolean; engineerAgentId: string };
+
+/** PR-attention wake: AB_ATTENTION_WAKE=0 turns it off; the Engineer agent id is overridable. */
+export function loadAttentionConfig(env: Env = process.env): AttentionConfig {
+  return {
+    wakeEnabled: env.AB_ATTENTION_WAKE?.trim() !== '0',
+    engineerAgentId: env.AB_ATTENTION_ENGINEER_AGENT_ID?.trim() || '1814d0ca-75e4-437a-82ec-7ca392aa207c',
+  };
+}

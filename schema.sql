@@ -211,13 +211,24 @@ CREATE TABLE IF NOT EXISTS archive_ui_notifications (
 );
 
 -- My PRs that need work (changes requested, failing checks, open reviewer threads) while no open card names them.
--- src/attention.ts writes a notification and wakes Engineer once a PR has gone GRACE_MS like that, and clears both when a card appears or the work is done.
+-- src/attention.ts wakes Engineer once a PR has gone GRACE_MS like that (no notification to Eric; notification_id is legacy).
 CREATE TABLE IF NOT EXISTS pr_attention (
   pr TEXT PRIMARY KEY,
   sig TEXT NOT NULL,
   first_seen TEXT NOT NULL,
   notification_id INTEGER,
   woken_at TEXT
+);
+
+-- One row per (PR, state) Engineer was woken about (or that was adopted at deploy): a state is never woken twice.
+-- state_key hashes head SHA + review state + failing check names + open human thread ids. outcome: delivered | adopted.
+CREATE TABLE IF NOT EXISTS pr_attention_wakes (
+  pr TEXT NOT NULL,
+  state_key TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  reasons TEXT,
+  woken_at TEXT NOT NULL,
+  PRIMARY KEY (pr, state_key)
 );
 
 -- Answers Eric gave that waited on a bot (src/rewake.ts): one row per ask once its outcome is known. state is handled
