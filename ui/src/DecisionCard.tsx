@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import { GrowingTextarea } from "./GrowingTextarea";
 import type { AlreadyDecided, Decision, DetailSection, Priority } from "./data/types";
 import { AlreadyDecidedBanner, PostApprovalBlock } from "./PostApprovalBlock";
@@ -13,6 +13,8 @@ import { bareUrl, Link, linkify } from "./linkify";
 import { inline, RichText } from "./markdown";
 import { effectivePriority, PRIORITIES, PRIORITY_LABEL } from "./priority";
 import { sanitizeSvg } from "./sanitizeSvg";
+import { darkenSvg } from "./svgTheme";
+import { useTheme } from "./useTheme";
 import { formatPostedTime, stampOf } from "./stamp";
 import { ContextBody } from "./contextBody";
 import { GlanceHeader, Recommendation, DraftToggle } from "./GlanceHeader";
@@ -116,11 +118,13 @@ export function AssistantTable({ fixes }: { fixes?: { id: string; seen: string; 
 
 // A small sanitized SVG diagram on a card (and in Conversation). Scripts and outside links are stripped.
 export function CardSvg({ src }: { src?: string }) {
-  const clean = src ? sanitizeSvg(src) : null;
-  if (!clean) return null;
+  const theme = useTheme();
+  const clean = useMemo(() => (src ? sanitizeSvg(src) : null), [src]);
+  const html = useMemo(() => (clean && theme === "dark" ? darkenSvg(clean) : clean), [clean, theme]);
+  if (!html) return null;
   return (
     <figure className="card-diagram">
-      <div className="card-svg" role="img" dangerouslySetInnerHTML={{ __html: clean }} />
+      <div className="card-svg" role="img" dangerouslySetInnerHTML={{ __html: html }} />
     </figure>
   );
 }

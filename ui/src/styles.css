@@ -3606,3 +3606,8 @@ body.has-offline-banner { padding-top: 34px; }
   color: var(--text);
   background: var(--low-bg);
 }
+
+/* Dark mode: diagram text with no fill of its own would default to black; fills set on elements/styles are remapped in svgTheme.ts. */
+:root[data-theme="dark"] .card-svg text:not([fill]) {
+  fill: var(--text);
+}
