@@ -241,13 +241,42 @@ export function issueCommentIdOf(url) {
   return m ? m[1] ?? m[2] : null;
 }
 
-// true when the posted review comment still exists, false on a 404, null when it cannot tell.
-export function reviewCommentExists(repo, url) {
-  const id = commentIdOf(url); const issueId = id ? null : issueCommentIdOf(url);
-  if (!id && !issueId) return null;
-  try { gh(["api", id ? `repos/${OWNER}/${repo}/pulls/comments/${id}` : `repos/${OWNER}/${repo}/issues/comments/${issueId}`, "--silent"]); return true; }
-  catch (e) { return /404|Not Found/i.test(String(e.stderr ?? "") + String(e.message ?? "")) ? false : null; }
+// owner/repo from a comment URL (web or api form), or null. Never falls back to the OWNER default.
+export function commentRepoOf(url) {
+  const m = String(url ?? "").match(/github\.com\/([^/\s]+)\/([^/\s#?]+)\/(?:pull|issues)\/\d+|\brepos\/([^/\s]+)\/([^/\s#?]+)\/(?:pulls|issues)\/comments\/\d+/);
+  if (!m) return null;
+  const owner = m[1] ?? m[3], repo = m[2] ?? m[4];
+  return owner && repo ? { owner, repo } : null;
 }
+
+const repoChecks = new Map(); // "owner/repo" -> true when the token can read the repo (once per run)
+const ghStderr = (e) => String(e?.stderr ?? "");
+const ghReason = (e) => (ghStderr(e).split("\n").find((l) => l.trim()) ?? (e?.code === "ETIMEDOUT" ? "timed out" : "no error text")).trim().slice(0, 120);
+function repoReadable(owner, repo, cache) {
+  const k = `${owner}/${repo}`;
+  if (!cache.has(k)) {
+    try { gh(["api", `repos/${owner}/${repo}`, "--silent"]); cache.set(k, true); } catch { cache.set(k, false); }
+  }
+  return cache.get(k);
+}
+
+// Whether a posted comment still exists: {state: "exists" | "deleted" | "unknown", reason}.
+// "deleted" only on an HTTP 404 for this comment while the same repo reads fine; GitHub also answers 404 for a
+// private repo the token cannot see, so a lone 404 proves nothing. Owner and repo come from the URL.
+export function reviewCommentCheck(url, cache = repoChecks) {
+  const where = commentRepoOf(url);
+  if (!where) return { state: "unknown", reason: "no owner in the comment URL" };
+  const id = commentIdOf(url); const issueId = id ? null : issueCommentIdOf(url);
+  if (!id && !issueId) return { state: "unknown", reason: "no comment id in the URL" };
+  const { owner, repo } = where;
+  try { gh(["api", id ? `repos/${owner}/${repo}/pulls/comments/${id}` : `repos/${owner}/${repo}/issues/comments/${issueId}`, "--silent"]); return { state: "exists", reason: "" }; }
+  catch (e) {
+    if (!/\bHTTP 404\b/.test(ghStderr(e))) return { state: "unknown", reason: ghReason(e) };
+    if (!repoReadable(owner, repo, cache)) return { state: "unknown", reason: `404, and ${owner}/${repo} is not readable` };
+    return { state: "deleted", reason: "HTTP 404" };
+  }
+}
+export const reviewCommentExists = (url, cache) => reviewCommentCheck(url, cache).state;
 
 // The viewer's review comments on a PR, for finding the URL of a posted draft: [{path, line, url, body}].
 export function myReviewComments(repo, number) {

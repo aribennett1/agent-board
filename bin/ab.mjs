@@ -254,7 +254,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
-import { approvalState, changesFacts, ciReport, myReviewComments, prData, reviewCommentExists } from "./gh-enrich.mjs";
+import { approvalState, changesFacts, ciReport, myReviewComments, prData, reviewCommentCheck } from "./gh-enrich.mjs";
 import { buildContext } from "../src/context.ts";
 import { applyPrune, boardAfter, countsOf, planPrune } from "../src/prune.ts";
 import { cardTicketLinkError, ticketLinkError } from "../src/ticket-links.ts";
@@ -1079,7 +1079,12 @@ function ghCollect(b, { mine = true, others = true, posted = true } = {}) {
     const posts = d.comments.filter((c) => c.status === "posted"); if (!posts.length) continue;
     let mineList = null;
     for (const c of posts) {
-      if (c.url) { const ok = tryIt(d.repo + "#" + d.pr + " " + c.id, () => reviewCommentExists(d.repo, c.url)); if (ok === false) out.comments.push({ repo: d.repo, pr: d.pr, id: c.id, deleted: true }); continue; }
+      if (c.url) {
+        const r = tryIt(d.repo + "#" + d.pr + " " + c.id, () => reviewCommentCheck(c.url));
+        if (r?.state === "deleted") out.comments.push({ repo: d.repo, pr: d.pr, id: c.id, deleted: true });
+        else if (r?.state === "unknown") out.errors.push(`${d.repo}#${d.pr} ${c.id}: could not confirm comment exists (${r.reason})`);
+        continue;
+      }
       if (!/[./]/.test(c.path)) continue;
       mineList ??= tryIt(d.repo + "#" + d.pr + " comments", () => myReviewComments(d.repo, d.pr)) ?? [];
       // Same file and line, else the only unclaimed comment of mine on that file.
