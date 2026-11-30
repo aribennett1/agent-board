@@ -235,5 +235,67 @@ CREATE TABLE IF NOT EXISTS telemetry_health (
   updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 
+-- Bot turns (src/telemetry-turns.ts): one row per (bot, CURSOR_REQUEST_ID), derived from ab calls. start_* is the board state
+-- the bot cares about when its first ab call of the turn began, end_* after its latest call. Hashes and counts only.
+-- Dimensions: cards = the bot's cards (id, updated_at, answered/superseded, ask count), heads = PR head SHAs the board knows
+-- (heads, stamps, review_push_seen), ci = CI state of My PRs. changed_since_prev_turn compares start_* with the bot's
+-- previous turn's end_* (NULL for its first turn); *_prev are the same per dimension.
+CREATE TABLE IF NOT EXISTS bot_turns (
+  id INTEGER PRIMARY KEY,
+  bot TEXT NOT NULL,
+  session_id TEXT,
+  invocation_id TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  calls INTEGER NOT NULL DEFAULT 1,
+  start_hash TEXT NOT NULL,
+  end_hash TEXT NOT NULL,
+  start_cards_hash TEXT NOT NULL, start_heads_hash TEXT NOT NULL, start_ci_hash TEXT NOT NULL,
+  end_cards_hash TEXT NOT NULL, end_heads_hash TEXT NOT NULL, end_ci_hash TEXT NOT NULL,
+  changed_in_turn INTEGER NOT NULL DEFAULT 0,
+  cards_changed INTEGER NOT NULL DEFAULT 0, heads_changed INTEGER NOT NULL DEFAULT 0, ci_changed INTEGER NOT NULL DEFAULT 0,
+  prev_turn_id INTEGER,
+  changed_since_prev_turn INTEGER,
+  cards_changed_prev INTEGER, heads_changed_prev INTEGER, ci_changed_prev INTEGER,
+  UNIQUE (bot, invocation_id)
+);
+CREATE INDEX IF NOT EXISTS bot_turns_bot ON bot_turns(bot, id);
+CREATE INDEX IF NOT EXISTS bot_turns_started ON bot_turns(started_at);
+
+-- QA review record (ab qa-record): one row per criterion per review, upserted per (repo, pr, sha, criterion).
+-- verdict repeats on each row of the review. note is a short phrase (200 chars max), never a comment body.
+CREATE TABLE IF NOT EXISTS qa_reviews (
+  repo TEXT NOT NULL,
+  pr INTEGER NOT NULL,
+  sha TEXT NOT NULL,                           -- head SHA that was reviewed
+  criterion TEXT NOT NULL,
+  pass INTEGER NOT NULL CHECK (pass IN (0, 1)),
+  note TEXT,
+  verdict TEXT NOT NULL CHECK (verdict IN ('approve','request_changes','comment')),
+  bot TEXT,
+  recorded_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (repo, pr, sha, criterion)
+);
+CREATE INDEX IF NOT EXISTS qa_reviews_recorded ON qa_reviews(recorded_at);
+
+-- QA escapes (ab qa-escape): QA approved at approved_sha and someone else later found a problem. One row per (repo, pr, ref).
+CREATE TABLE IF NOT EXISTS qa_escapes (
+  repo TEXT NOT NULL,
+  pr INTEGER NOT NULL,
+  ref TEXT NOT NULL,                           -- comment url or id of the finding
+  approved_sha TEXT NOT NULL,
+  found_by TEXT NOT NULL CHECK (found_by IN ('bugbot','reviewer','ci','human')),
+  found_sha TEXT,
+  summary TEXT NOT NULL,
+  criterion TEXT,
+  bot TEXT,
+  recorded_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (repo, pr, ref)
+);
+CREATE INDEX IF NOT EXISTS qa_escapes_recorded ON qa_escapes(recorded_at);
+
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (1, 'events, provider datasets, collector state, health');
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (2, 'provider tables from verified schemas: natural keys + revisions; collector run metrics');
+INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (3, 'bot turns (state changed per turn), QA review criteria and escapes');
