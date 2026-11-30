@@ -260,8 +260,14 @@ test('feed transitions: state/CI/review changes and PRs leaving the feed become 
   assert.equal(rows("kind = 'feed.refresh'").length, 1);
 });
 
+// node 22 prints "(node:<pid>) ExperimentalWarning: SQLite ..." on stderr (node 24 does not); the pid differs per
+// process, so two otherwise identical runs would never compare equal. Silence only that warning class.
+function nodeQuiet(): Record<string, string> {
+  return { NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --disable-warning=ExperimentalWarning`.trim() };
+}
+
 function runAb(args: string[], extra: Record<string, string>) {
-  return spawnSync(process.execPath, [AB, ...args], { encoding: 'utf8', env: { ...process.env, AGENT_BOARD_DB: join(dir, 'board.db'), AB_NO_SERVER: '1', ...extra } });
+  return spawnSync(process.execPath, [AB, ...args], { encoding: 'utf8', env: { ...process.env, AGENT_BOARD_DB: join(dir, 'board.db'), AB_NO_SERVER: '1', ...nodeQuiet(), ...extra } });
 }
 
 test('ab CLI wrapper: stdout, stderr and exit code are identical with telemetry on and off', () => {

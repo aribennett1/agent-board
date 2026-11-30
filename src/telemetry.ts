@@ -90,8 +90,26 @@ function ensureDir(dir: string): void {
   for (const m of missing) mkdirSync(m);
 }
 
-/** Open (creating if needed) a telemetry DB with the schema applied. Throws; emit() wraps it. */
+/**
+ * Open (creating if needed) a telemetry DB with the schema applied. Throws; emit() wraps it.
+ * First-open races (several processes creating the DB at once) can make `PRAGMA journal_mode = WAL` or the
+ * migration fail with a generic SQLITE error that busy_timeout does not cover; retry those briefly (jittered) so
+ * one lost race does not trigger the 30 s open backoff and drop every later write.
+ */
 export function openTelemetryDb(path = telemetryDbPath()): DatabaseSync {
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return openTelemetryDbOnce(path);
+    } catch (e) {
+      const sqlite = typeof (e as any)?.code === 'string' && (e as any).code.startsWith('ERR_SQLITE');
+      if (!sqlite || attempt >= 8) throw e;
+      Atomics.wait(wait, 0, 0, 10 + Math.floor(Math.random() * 40) * (attempt + 1));
+    }
+  }
+}
+
+function openTelemetryDbOnce(path: string): DatabaseSync {
   ensureDir(dirname(path));
   const db = new DatabaseSync(path, { timeout: BUSY_MS });
   try {
