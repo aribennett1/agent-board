@@ -262,3 +262,13 @@ CREATE TABLE IF NOT EXISTS pr_watch_meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+-- Head SHAs of teammate PRs already handed to QA (src/review-push-watch.ts): last_sha is the last SHA recorded, skipped = 1 when it was a base-merge-only push that did not wake QA.
+CREATE TABLE IF NOT EXISTS review_push_seen (
+  repo TEXT NOT NULL,
+  pr INTEGER NOT NULL,
+  last_sha TEXT NOT NULL,
+  skipped INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (repo, pr)
+);

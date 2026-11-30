@@ -1,10 +1,10 @@
-import { execFile } from 'node:child_process';
 import type { DatabaseSync } from 'node:sqlite';
 import { deliverToBot, type DeliverOpts } from './deliver.ts';
 import { inShabbos } from './rewake.ts';
 import { tx } from './board.ts';
 import { prDataAsync } from '../bin/gh-enrich.mjs';
-import { prWatchFound, subprocessEvent, wakeEvent, wakesAboutToClose } from './telemetry-board.ts';
+import { prWatchFound, wakeEvent, wakesAboutToClose } from './telemetry-board.ts';
+import { errText, ghRun, startPoller } from './gh.ts';
 
 // Wakes Engineer when something new lands on one of Eric's open PRs, so a card gets raised without anyone asking.
 // - Reads only: one gh search lists his open PRs, then bin/gh-enrich.mjs makes one read-only GraphQL call per PR (prDataAsync: the same query as prData, without blocking the server).
@@ -55,7 +55,6 @@ const clip = (s: unknown, n = SNIPPET) => {
   const t = String(s ?? '').replace(/\s+/g, ' ').trim();
   return t.length <= n ? t : `${t.slice(0, n - 1).trimEnd()}…`;
 };
-const errText = (e: unknown) => (e instanceof Error ? e.message : String(e)).split('\n')[0].slice(0, 200);
 
 export const INSTRUCTION = `New feedback on Eric's open PRs. For each PR, raise a board card: a push-OK card if you have a fix ready, or a question card if the comment needs his call. Check Bugbot against the saved lesson before agreeing with it. Never write to GitHub without his OK. ${NOTICE_TAIL}`;
 
@@ -93,18 +92,14 @@ export function eventsOf(pr: Json): Found[] {
   return out;
 }
 
-const ghList = (): Promise<PrRef[]> => new Promise((resolve, reject) => {
-  const startedAt = Date.now();
-  execFile('gh', ['search', 'prs', '--owner', 'ROWSHR', '--author', AUTHOR, '--state', 'open', '--limit', String(MAX_PRS), '--json', 'number,repository'], { timeout: 60_000, maxBuffer: 8 << 20 }, (err, stdout, stderr) => {
-    subprocessEvent({ category: 'gh', startedAt, code: err ? (typeof err.code === 'number' ? err.code : null) : 0, outBytes: typeof stdout === 'string' ? Buffer.byteLength(stdout) : null, meta: { caller: 'pr-watch', subcommand: 'search prs' } });
-    if (err) return reject(new Error(String(stderr || err.message).split('\n')[0].slice(0, 200)));
-    try {
-      resolve((JSON.parse(stdout) as Json[]).map((p) => ({ repo: String(p.repository?.name), number: Number(p.number) })).filter((p) => p.repo && p.number > 0));
-    } catch {
-      reject(new Error('gh search returned unreadable output'));
-    }
-  });
-});
+const ghList = async (): Promise<PrRef[]> => {
+  const out = await ghRun(['search', 'prs', '--owner', 'ROWSHR', '--author', AUTHOR, '--state', 'open', '--limit', String(MAX_PRS), '--json', 'number,repository'], 'pr-watch', 'search prs');
+  try {
+    return (JSON.parse(out) as Json[]).map((p) => ({ repo: String(p.repository?.name), number: Number(p.number) })).filter((p) => p.repo && p.number > 0);
+  } catch {
+    throw new Error('gh search returned unreadable output');
+  }
+};
 
 const metaGet = (db: DatabaseSync, key: string) => (db.prepare('SELECT value FROM pr_watch_meta WHERE key = ?').get(key) as { value: string } | undefined)?.value;
 
@@ -195,21 +190,6 @@ export function makePrWatchSend(db: DatabaseSync, opts: DeliverOpts = {}): PrWat
 
 /** Runs every PR_WATCH_EVERY_MS inside the server; overlapping runs are skipped. Returns a stop function. */
 export function startPrWatchTimer(db: DatabaseSync, send: PrWatchSend, deps: PrWatchDeps = {}, now: () => Date = () => new Date(), everyMs = PR_WATCH_EVERY_MS): () => void {
-  let running = false;
-  const tick = async () => {
-    if (running) return;
-    running = true;
-    try {
-      await runPrWatch(db, now(), send, deps);
-    } catch (e) {
-      console.error(`pr-watch pass failed: ${errText(e)}`);
-    } finally {
-      running = false;
-    }
-  };
   console.log(`pr-watch timer on: every ${Math.round(everyMs / 60_000)} min, reads GitHub only, wakes Engineer on new comments, reviews and failed checks`);
-  const t = setInterval(tick, everyMs);
-  t.unref?.();
-  void tick();
-  return () => clearInterval(t);
+  return startPoller('pr-watch', () => runPrWatch(db, now(), send, deps), everyMs);
 }

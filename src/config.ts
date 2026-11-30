@@ -61,3 +61,18 @@ export function loadWebhookConfig(env: Env = process.env): WebhookConfig | null 
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') throw new ConfigError('AGENT_BOARD_WEBHOOK_URL must be http or https');
   return { url, auth };
 }
+
+export type ReviewPushConfig = { enabled: boolean; repo: string; login: string; everyMs: number; agentId: string };
+
+/** Teammate-PR push watcher: AB_REVIEW_PUSH_WATCH=0 turns it off; repo, reviewer login, interval (minutes) and QA agent id are overridable. */
+export function loadReviewPushConfig(env: Env = process.env): ReviewPushConfig {
+  const mins = Number(env.AB_REVIEW_PUSH_EVERY_MIN?.trim() || '3');
+  if (!(mins > 0)) throw new ConfigError(`AB_REVIEW_PUSH_EVERY_MIN must be a positive number, got "${env.AB_REVIEW_PUSH_EVERY_MIN}"`);
+  return {
+    enabled: env.AB_REVIEW_PUSH_WATCH?.trim() !== '0',
+    repo: env.AB_REVIEW_PUSH_REPO?.trim() || 'ROWSHR/rows-backend',
+    login: env.AB_REVIEW_PUSH_LOGIN?.trim() || 'aribennett1',
+    everyMs: Math.round(mins * 60_000),
+    agentId: env.AB_REVIEW_PUSH_QA_AGENT_ID?.trim() || '9ef730c6-f2e1-46dc-9166-01b512119927',
+  };
+}
