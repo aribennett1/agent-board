@@ -9,7 +9,7 @@ import { backoffMs } from '../src/cursor-api.ts';
 import { _resetTelemetryForTests, closeTelemetry } from '../src/telemetry.ts';
 import { AUTH_CARD_NOTICE, AUTH_CARD_TEXT, applyRetention, collectorHealth, importCsv, openCollectorDb, runPass, withLock, type CollectorDeps } from '../src/usage-collector.ts';
 
-// No network: a fake DashboardService keyed by method. Fixtures are the redacted real responses (test/fixtures/cursor).
+// No network: a fake DashboardService keyed by method. Fixtures (test/fixtures/cursor) are synthetic: real response shapes, fake values.
 const fx = (m: string) => JSON.parse(readFileSync(new URL(`./fixtures/cursor/${m}.json`, import.meta.url), 'utf8'));
 const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString('base64url');
 const jwt = (expInSec: number) => `${b64({ alg: 'none' })}.${b64({ sub: 'auth0|user-1', exp: Math.floor(Date.now() / 1000) + expInSec })}.sig-${Math.random().toString(36).slice(2)}`;
@@ -71,9 +71,9 @@ test('quota + detail from fixtures: typed columns, original units, bot names fro
     ['GetSandUsageStatus', 'ok'], ['GetCurrentPeriodUsage', 'ok'], ['GetGrokBotUsageBreakdown', 'ok'], ['GetFilteredUsageEvents', 'ok'], ['GetAggregatedUsageEvents', 'ok'],
   ]);
   const q = one('SELECT usage_percent, period_start, next_reset_at FROM provider_quota_snapshots');
-  assert.equal(q.usage_percent, 100);
-  assert.equal(q.period_start, '2026-11-26T15:24:41.958Z');
-  assert.equal(one('SELECT on_demand_limit_cents FROM provider_period_usage').on_demand_limit_cents, 150000);
+  assert.equal(q.usage_percent, 50);
+  assert.equal(q.period_start, '2023-11-14T22:13:20.000Z');
+  assert.equal(one('SELECT on_demand_limit_cents FROM provider_period_usage').on_demand_limit_cents, 100000);
   const b = one("SELECT unit, value, bot_name FROM provider_usage_breakdown WHERE dimension = 'bot' AND dim_key = '<bot-1>'");
   assert.equal(b.unit, 'weekly_limit_ppm');
   assert.equal(b.bot_name, 'Engineer');
@@ -113,13 +113,13 @@ test('delayed accounting: a changed value is a revision with the previous raw ke
 
 test('weekly reset: new period starts a new series (delta NULL + one reset event); a drop inside a period never goes negative', async () => {
   const sand = (start: string, pct: number) => () => ({ status: 200, body: { ...fx('GetSandUsageStatus'), currentPeriodStart: start, usagePercent: pct } });
-  handlers.GetSandUsageStatus = sand('2026-11-19T15:24:41.958Z', 80);
+  handlers.GetSandUsageStatus = sand('2023-11-07T22:13:20.000Z', 80);
   await runPass({ quota: true }, deps());
-  handlers.GetSandUsageStatus = sand('2026-11-19T15:24:41.958Z', 90);
+  handlers.GetSandUsageStatus = sand('2023-11-07T22:13:20.000Z', 90);
   await runPass({ quota: true }, deps());
-  handlers.GetSandUsageStatus = sand('2026-11-26T15:24:41.958Z', 5);
+  handlers.GetSandUsageStatus = sand('2023-11-14T22:13:20.000Z', 5);
   await runPass({ quota: true }, deps());
-  handlers.GetSandUsageStatus = sand('2026-11-26T15:24:41.958Z', 3);
+  handlers.GetSandUsageStatus = sand('2023-11-14T22:13:20.000Z', 3);
   await runPass({ quota: true }, deps());
   assert.deepEqual(rows('SELECT delta_percent d FROM provider_quota_snapshots ORDER BY id').map((x) => x.d), [null, 10, null, 0]);
   assert.equal(one("SELECT count(*) n FROM events WHERE kind = 'usage.period_reset' AND outcome = 'weekly'").n, 1);
@@ -128,9 +128,9 @@ test('weekly reset: new period starts a new series (delta NULL + one reset event
 
 test('billing cycle reset is detected the same way for GetCurrentPeriodUsage', async () => {
   const per = (start: string, used: number) => () => ({ status: 200, body: { ...fx('GetCurrentPeriodUsage'), billingCycleStart: start, spendLimitUsage: { individualUsed: used } } });
-  handlers.GetCurrentPeriodUsage = per('1793322887000', 900);
+  handlers.GetCurrentPeriodUsage = per('1697408000000', 900);
   await runPass({ quota: true }, deps());
-  handlers.GetCurrentPeriodUsage = per('1795979376000', 10);
+  handlers.GetCurrentPeriodUsage = per('1700000000000', 10);
   await runPass({ quota: true }, deps());
   assert.deepEqual(rows('SELECT delta_on_demand_cents d FROM provider_period_usage ORDER BY id').map((x) => x.d), [null, null]);
   assert.equal(one("SELECT count(*) n FROM events WHERE kind = 'usage.period_reset' AND outcome = 'billing_cycle'").n, 1);
@@ -245,8 +245,8 @@ test('CSV import: columns by header name, dedup against API rows and re-imports;
   const tu = api.tokenUsage;
   const csv = [
     'Date,Kind,Model,Max Mode,Input (w/ Cache Write),Input (w/o Cache Write),Cache Read,Output Tokens,Total Tokens,Cost',
-    `2026-11-29T10:00:00.000Z,Usage-based,grok-bot-default,No,${tu.inputTokens + tu.cacheWriteTokens},${tu.inputTokens},${tu.cacheReadTokens},${tu.outputTokens},1,$0.04`,
-    '"2026-11-29T11:00:00.000Z",Usage-based,grok-bot-default,No,12,2,1000,50,1062,"$0.10"',
+    `2026-11-29T10:00:00.000Z,Usage-based,model-x,No,${tu.inputTokens + tu.cacheWriteTokens},${tu.inputTokens},${tu.cacheReadTokens},${tu.outputTokens},1,$0.04`,
+    '"2026-11-29T11:00:00.000Z",Usage-based,model-x,No,12,2,1000,50,1062,"$0.10"',
     'not a date,x,y,,,,,,,',
   ].join('\n');
   const f = join(dir, 'usage.csv');
@@ -340,7 +340,7 @@ test('reports: every sql/reports file runs on a fresh DB; health JSON is read-on
   const h = telemetryHealthJson(process.env.TELEMETRY_DB!) as any;
   assert.equal(h.available, true);
   assert.equal(h.collector.auth_expired, false);
-  assert.equal(h.latest_quota.usage_percent, 100);
+  assert.equal(h.latest_quota.usage_percent, 50);
   assert.equal((telemetryHealthJson(join(dir, 'missing.db')) as any).available, false);
 });
 

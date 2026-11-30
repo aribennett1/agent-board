@@ -1,17 +1,17 @@
 {
   "aggregations": [
     {
-      "cacheReadTokens": "171776",
-      "inputTokens": "124142",
-      "modelIntent": "composer-2.5",
-      "outputTokens": "3901",
-      "tier": 2,
-      "totalCents": 10.61787
+      "cacheReadTokens": "100000",
+      "inputTokens": "50000",
+      "modelIntent": "model-a",
+      "outputTokens": "1000",
+      "tier": 1,
+      "totalCents": 10.5
     }
   ],
-  "totalInputTokens": "124142",
-  "totalOutputTokens": "3901",
-  "totalCacheReadTokens": "171776",
-  "totalCostCents": 10.61787,
-  "startDate": "1796083200000"
+  "totalInputTokens": "50000",
+  "totalOutputTokens": "1000",
+  "totalCacheReadTokens": "100000",
+  "totalCostCents": 10.5,
+  "startDate": "1700000000000"
 }

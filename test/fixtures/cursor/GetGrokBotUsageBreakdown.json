@@ -1,69 +1,69 @@
 {
   "weeklyLimitPpm": {
-    "periodStartMs": "1795706681958",
-    "periodEndMs": "1796311481958",
+    "periodStartMs": "1700000000000",
+    "periodEndMs": "1700604800000",
     "bySource": [
       {
-        "dayMs": "1795651200000",
-        "ppm": 225327,
+        "dayMs": "1699920000000",
+        "ppm": 100000,
         "source": "GROK_BOT_USAGE_SOURCE_AGENT"
       },
       {
-        "dayMs": "1795651200000",
-        "ppm": 46924,
+        "dayMs": "1699920000000",
+        "ppm": 50000,
         "source": "GROK_BOT_USAGE_SOURCE_AUTOMATION"
       },
       {
-        "dayMs": "1795651200000",
-        "ppm": 169079,
+        "dayMs": "1699920000000",
+        "ppm": 140000,
         "source": "GROK_BOT_USAGE_SOURCE_USER"
       }
     ],
     "byBot": [
       {
         "botId": "<bot-1>",
-        "dayMs": "1795651200000",
-        "ppm": 152452
+        "dayMs": "1699920000000",
+        "ppm": 100000
       },
       {
         "botId": "<bot-2>",
-        "dayMs": "1795651200000",
-        "ppm": 79351
+        "dayMs": "1699920000000",
+        "ppm": 50000
       },
       {
         "botId": "<bot-3>",
-        "dayMs": "1795651200000",
-        "ppm": 8026
+        "dayMs": "1699920000000",
+        "ppm": 10000
       },
       {
         "botId": "<bot-4>",
-        "dayMs": "1795651200000",
-        "ppm": 104528
+        "dayMs": "1699920000000",
+        "ppm": 90000
       },
       {
         "botId": "<bot-5>",
-        "dayMs": "1795651200000",
-        "ppm": 96973
+        "dayMs": "1699920000000",
+        "ppm": 50000
       },
       {
         "botId": "<bot-1>",
-        "dayMs": "1795737600000",
-        "ppm": 46569
+        "dayMs": "1700006400000",
+        "ppm": 40000
       },
       {
         "botId": "<bot-2>",
-        "dayMs": "1795737600000",
-        "ppm": 218735
+        "dayMs": "1700006400000",
+        "ppm": 30000
       },
       {
         "botId": "<bot-3>",
-        "dayMs": "1795737600000",
-        "ppm": 237
+        "dayMs": "1700006400000",
+        "ppm": 1000
       },
       {
         "botId": "<bot-4>",
-        "dayMs": "1795737600000",
-        "ppm": 1405
+        "dayMs": "1700006400000",
+        "ppm": 2000
       }
     ]
   }

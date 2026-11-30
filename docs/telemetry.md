@@ -3,10 +3,11 @@
 Telemetry records what already happens on the box, in a separate SQLite file, without changing any workflow.
 - **Phase 1** covered spec steps 1 (Cursor auth), 3 (persistence) and 4 (boundary instrumentation).
 - **Phase 2** covered steps 2 (provider usage collector), 5 (PR lifecycle and learning evidence), 6 (supervision, backup, restore, retention) and 7 (reports and health).
+- **Phase 3** removed account data from this public repo (the fixtures are synthetic, guarded by `test/fixtures-synthetic.test.ts`) and moved the off-box telemetry backup to an NDJSON export in the private eric-skills repo.
 
 ## Decisions
 
-- **Separate store.** Telemetry goes to `/workspace/agent-board-data/telemetry.db` (override with `TELEMETRY_DB`). It uses WAL with `busy_timeout` 250 ms, and the schema lives in `telemetry-schema.sql`. That file is idempotent, versioned by `PRAGMA user_version` and the `schema_migrations` table, and created on first write. The board's prune never touches it. It is excluded from git (`.gitignore`) and backed up hourly as a local snapshot (see Operations).
+- **Separate store.** Telemetry goes to `/workspace/agent-board-data/telemetry.db` (override with `TELEMETRY_DB`). It uses WAL with `busy_timeout` 250 ms, and the schema lives in `telemetry-schema.sql`. That file is idempotent, versioned by `PRAGMA user_version` and the `schema_migrations` table, and created on first write. The board's prune never touches it. It is excluded from git (`.gitignore`) and backed up hourly by eric-skills ops, as an NDJSON export to that private repo plus a local snapshot (see Operations). This public repo never holds telemetry data.
 - **One writer.** `src/telemetry.ts` provides `emit`, `span`, `hashOf`, `attribute`, `fromEnv`, `instrumentCli` and `boardOp`. Board-specific emitters live in `src/telemetry-board.ts`, built on that writer. Scripts reach the writer in one of three ways:
   - Bash scripts use `bin/telemetry-emit` (args, or `--stdin-jsonl`). It is silent and always exits 0.
   - The eric-skills helper `ops/lib/telemetry.sh` provides `tel_emit` and `tel_span`. Both run in the background, are no-ops when `telemetry-emit` is missing, and leave `$?` unchanged.
@@ -102,25 +103,24 @@ When summing durations, costs or counts, a report must pick **one** level: `even
 
 Expired wakes: the board stores `outcome = 'nothing'` when liveness gives up on a wake (`board.ts` `giveUp`) and when pr-watch closes an older open wake. That label claims nothing happened, which nobody observed. Telemetry records these as `wake.closed`, outcome `expired_no_ack` (or `expired_after_ack`), with `meta.work_result = 'unknown'` and `meta.board_outcome = 'nothing'`. The board's stored label and UI are unchanged, because changing the CHECK-constrained `wakes.outcome` would change board behaviour and reports (`report.ts`).
 
-## Verified sources (Cursor DashboardService, checked 2026-11-30 against the account)
+## Verified sources (Cursor DashboardService, checked against a live account)
 
-Every call is a POST of JSON to `https://api2.cursor.sh/aiserver.v1.DashboardService/<Method>`. Responses are proto3 JSON: zero values are left out, and 64-bit integers arrive as strings. Redacted fixtures are in `test/fixtures/cursor/`. Exploration used 19 calls in total, at least 1 s apart.
+Every call is a POST of JSON to `https://api2.cursor.sh/aiserver.v1.DashboardService/<Method>`. Responses are proto3 JSON: zero values are left out, and 64-bit integers arrive as strings. Fixtures in `test/fixtures/cursor/` keep the real response shapes and types with synthetic values (`test/fixtures-synthetic.test.ts` guards this). Exact figures from the verification run are kept in a private note in eric-skills (`ops/telemetry-verification.md`), not in this public repo. Exploration used 19 calls in total, at least 1 s apart.
 
 | Endpoint | Status | Body used | Fields (key paths) | Units | Pagination / range | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
 | GetSandUsageStatus | 200 | `{}` | `currentPeriodStart`, `nextResetTimestampUtc` (RFC 3339), `usagePercent`, `hasAvailableUsage`, `hasNonZeroIncludedLimit`, `onDemandSettings.{visible,eligible,enabled,dashboardUrl}`, `grokPlanLabel`, `cursorPlanName`, `billingBrand`, `isTeamSeat`, `upgradeOption.reason` | percent 0–100 of the weekly allowance | none; current week | `usagePercent` is omitted when it is 0. |
 | GetCurrentPeriodUsage | 200 | `{}` | `billingCycleStart/End` (epoch ms strings), `planUsage.{limit,remaining,autoPercentUsed,apiPercentUsed,totalPercentUsed,remainingBonus}`, `spendLimitUsage.{totalSpend,pooledUsed,individualLimit,individualUsed,individualRemaining,limitType}`, `displayMessage`, `autoBucketModels[]` | cents | none; monthly team billing cycle | `pooledUsed` is team-wide, `individual*` is this user. |
-| GetGrokBotUsageBreakdown | 200 | `{}` (`startDate/endDate` are ignored) | `weeklyLimitPpm.{periodStartMs,periodEndMs,bySource[{dayMs,source,ppm}],byBot[{dayMs,botId,ppm}]}` | ppm of the weekly limit (sums to 1,000,000 at 100%) | **current week only, no history** | `botId` = `/home/box/agent-data/agents/<id>` (all 5 match, so bot attribution is exact). Sources: `GROK_BOT_USAGE_SOURCE_{USER,AGENT,AUTOMATION}`. `billingCyclePpm` / `billedCents` did not appear; the collector stores whichever unit key appears. |
-| GetFilteredUsageEvents | 200 | `{startDate, endDate (epoch ms strings), page (1-based), pageSize}` with **no `teamId`** | `totalUsageEventsCount`, `usageEventsDisplay[{timestamp (ms), model, kind, usageType, requestsCosts, usageBasedCosts ("$0.04"), isTokenBasedCall, tokenUsage.{inputTokens,outputTokens,cacheWriteTokens,cacheReadTokens,totalCents}, chargedCents, cursorTokenFee, isChargeable, isHeadless, owningUser, owningTeam, serviceAccountId, conversationId, usageEventId, subscriptionProductId}]` | tokens; cents | page/pageSize, newest first; pageSize 1000 works; history back to 2025-12-22 (56k events, about 5.6k per day now) | `teamId: -1` gives **401 "Team ID is required"**. No request id is returned. Only this user's events come back (1 owningUser). |
+| GetGrokBotUsageBreakdown | 200 | `{}` (`startDate/endDate` are ignored) | `weeklyLimitPpm.{periodStartMs,periodEndMs,bySource[{dayMs,source,ppm}],byBot[{dayMs,botId,ppm}]}` | ppm of the weekly limit (sums to 1,000,000 at 100%) | **current week only, no history** | `botId` = `/home/box/agent-data/agents/<id>` (every bot id matched a local agent directory, so bot attribution is exact). Sources: `GROK_BOT_USAGE_SOURCE_{USER,AGENT,AUTOMATION}`. `billingCyclePpm` / `billedCents` did not appear; the collector stores whichever unit key appears. |
+| GetFilteredUsageEvents | 200 | `{startDate, endDate (epoch ms strings), page (1-based), pageSize}` with **no `teamId`** | `totalUsageEventsCount`, `usageEventsDisplay[{timestamp (ms), model, kind, usageType, requestsCosts, usageBasedCosts ("$0.04"), isTokenBasedCall, tokenUsage.{inputTokens,outputTokens,cacheWriteTokens,cacheReadTokens,totalCents}, chargedCents, cursorTokenFee, isChargeable, isHeadless, owningUser, owningTeam, serviceAccountId, conversationId, usageEventId, subscriptionProductId}]` | tokens; cents | page/pageSize, newest first; pageSize 1000 works; about a year of history | `teamId: -1` gives **401 "Team ID is required"**. No request id is returned. Only this user's events come back (1 owningUser). |
 | GetAggregatedUsageEvents | 200 | `{teamId: -1, startDate, endDate}` | `aggregations[{modelIntent, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalCents, tier}]`, `total*`, `startDate` | tokens (strings); cents | none; 90 days works, **365 days gives 500 internal**, so the collector asks one UTC day at a time | Shows the Cursor IDE models (composer, …), not the `grok-bot-*` events. |
 
 (`GetTeams` was called once, only to diagnose the teamId error. The collector does not use it.)
 
 **Allowance-consumption check.** I took a GetSandUsageStatus/GetCurrentPeriodUsage snapshot, then ran a full detail collection (breakdown, 15 event pages, 3 aggregated days), then took another snapshot:
-- **Before (01:25:45Z):** `usagePercent` 100, on-demand `individualUsed` 18988 cents, `pooledUsed` 55549.
-- **After (01:26:22Z):** `usagePercent` 100, `individualUsed` 18988, `pooledUsed` 55555. The pooled figure is team-wide, so other people's usage moved it.
+- **Before vs after:** `usagePercent` and this user's on-demand `individualUsed` did not change. The team-wide `pooledUsed` figure moved, because other people's usage counts in it.
 - **What the account's own records show:** every usage event is a `grok-bot-*`, `composer-*`, `gemini-*` or `cursor-grok-*` model call, and the breakdown sources are USER, AGENT and AUTOMATION. No dashboard read shows up as a usage row, and this user's on-demand spend did not move over the collection.
-- **Conclusion: collection does not consume allowance.** One caveat: the weekly allowance was already at 100%, so a percentage move could not have been seen. The bots keep using on-demand at the same time, so per-source/per-call records are the evidence, not the totals.
+- **Conclusion: collection does not consume allowance.** One caveat: the weekly allowance was already used up at the time, so a percentage move could not have been seen. The bots keep using on-demand at the same time, so per-source/per-call records are the evidence, not the totals.
 
 **Collector behaviour** (`src/usage-collector.ts`):
 - **Intervals.** Quota every `USAGE_QUOTA_INTERVAL_S` (900), detail every `USAGE_DETAIL_INTERVAL_S` (3600).
@@ -147,7 +147,7 @@ Every call is a POST of JSON to `https://api2.cursor.sh/aiserver.v1.DashboardSer
 ## Unavailable metrics and blockers
 
 - **Claude review usage/cost.** It is still not captured. Switching `run-claude-pass.sh` to `--output-format json` and writing `.result` would only be safe if text mode equals `.result` plus a newline in every case (errors, timeouts, empty results). That can't be proven from the closed CLI binary without a real review run, which is out of scope. The wrapper is unchanged and its artifacts stay byte-identical.
-- **Hook-level verification.** `hooks/pre-push` is back to its pre-telemetry bytes, so the hook version is `776cd1b915027c1d` again. Every installed tree (`rows-backend`, `qa-clones/rb`, `qa-clones/rb-2036`) still had that version, so no stamps went stale. Verification telemetry comes from php-check instead: enqueue with receipt reuse, job with queue wait and retries, per-step durations and failure fingerprints. Per-check hook timings are not recorded.
+- **Hook-level verification.** `hooks/pre-push` is back to its pre-telemetry bytes, so the hook version is the pre-telemetry one again. Every installed tree still had that version, so no stamps went stale. Verification telemetry comes from php-check instead: enqueue with receipt reuse, job with queue wait and retries, per-step durations and failure fingerprints. Per-check hook timings are not recorded.
 - **Learning.**
   - *Lesson retrieval:* there is no boundary, because bots read `lessons/` directly.
   - *Replay results:* `replay-fixtures` and `qa-rerun` print to stdout only and nothing is stored.
@@ -156,13 +156,12 @@ Every call is a POST of JSON to `https://api2.cursor.sh/aiserver.v1.DashboardSer
 - **Exact provider ↔ work join.**
   - `provider_usage_events.conversation_id` would join to `events.session_id` (CURSOR_CONVERSATION_ID), but no CLI event has carried that env yet, so the join currently matches 0 rows. Report 04 then shows only `correlated` (`ab` call within 5 minutes before) or `unknown`.
   - Per-bot attribution exists only in the breakdown (ppm per bot per day). Usage events have no bot id.
-- **Telemetry backup is local only.** It survives restarts and `/workspace`-preserving resets, but not the loss of `/workspace`. In that case provider events can be backfilled from the API (about 1 year). Quota snapshots and internal events would be lost. Pushing telemetry off-box would need a new push exception from Eric.
 
 ### Runtime metadata (`/home/box/agent-data/agents/*/store.db`, opened read-only)
 
-- **Five agents.** There is one directory per agent UUID. `profile.json` name → Grok Bot, Engineer, dr eggbot, Planner, QA (harness `temporal`). `active-agent.json` holds `activeAgentId`.
+- **Agents.** There is one directory per agent UUID. `profile.json` holds the display name and harness. `active-agent.json` holds `activeAgentId`.
 - **Tables in `store.db`.**
-  - `kv`: `metadata` (490 hex characters, opaque or encoded, not read further), `hiddenEntryRepairVersion`, and `unreadState` (lastActivityAt, lastViewedAt, unreadCount).
+  - `kv`: `metadata` (an opaque hex string, not read further), `hiddenEntryRepairVersion`, and `unreadState` (lastActivityAt, lastViewedAt, unreadCount).
   - `transcript_entries`, `automation_completion_inbox`, `blobs`: all **0 rows** on every agent.
 - **No usable records.** No invocation ids, timestamps or execution records are stored there, so no importer was written.
 - **Where the ids actually come from.** Invocation and session ids arrive through the environment (`CURSOR_REQUEST_ID`, `CURSOR_CONVERSATION_ID`) and are captured on every CLI event. Tokens are never estimated from transcripts.
@@ -188,8 +187,12 @@ Every call is a POST of JSON to `https://api2.cursor.sh/aiserver.v1.DashboardSer
   - The reports are plain SQL in `sql/reports/`: collector health, provider usage by bot/source/day, provider events by model/day, usage by work category (exact vs correlated), wake outcomes, verification, PR lifecycle, CLI repeated retrievals, storage growth, and quota series.
 - **Health.** `GET /api/telemetry/health` returns read-only JSON: collector state, auth flag, latest quota, storage sizes and row counts, and the last event per source. No UI and no cards, except the auth notice.
 - **Backup and restore.**
-  - Hourly `eric-skills/ops/telemetry-backup.js backup` (called from `backup-board.sh`): `VACUUM INTO`, secret scan, gzip into `/workspace/agent-board-data/telemetry-backups/`, keeping 24 hourly plus 14 daily.
-  - `restore` puts the newest snapshot in place only when the live DB is missing or a fresh post-reset file. A fresh file is moved aside and its events merged back.
+  - **Off-box copy:** every hour, `eric-skills/ops/telemetry-export.js export` (called from `backup-board.sh`) writes deterministic NDJSON to the private eric-skills repo under `backups/telemetry/`, and it is pushed along with the board dump.
+    - Layout: `<table>/<YYYY-MM>.ndjson`, split into `.partN` files at 50 MB, plus `manifest.json` (row count and sha256 for each shard).
+    - Each table has a column allow-list. Only shards that changed are rewritten.
+    - The export goes through the secret scan. If the scan finds anything, the telemetry part of that hour's push is skipped and logged.
+  - **Local copy:** every hour, `eric-skills/ops/telemetry-backup.js backup` runs `VACUUM INTO`, the secret scan, and gzip into `/workspace/agent-board-data/telemetry-backups/`, keeping 24 hourly plus 14 daily snapshots.
+  - **Restore:** `telemetry-export.js restore` (from `restore.d/telemetry.sh`) rebuilds the DB from `telemetry-schema.sql` plus the newest source: the NDJSON, verified against the manifest, or the local snapshot if that is newer. It does this only when the live DB is missing or is a fresh post-reset file. A fresh file is moved aside and its events are merged back. A newer live DB is never overwritten.
   - Long-lived writers reopen when the file's inode changes (they check every 30 s).
 - **Retention.** Daily, `resource`/`sample` events older than `TELEMETRY_RAW_RETENTION_DAYS` (90) are reduced to one per hour. Provider data, lifecycle and learning events are kept forever. Board prune never opens `telemetry.db`.
-- **Storage and overhead.** `storage.health` (hourly) records the DB and WAL bytes, row counts and collector durations. At about 5.6k provider events a day (about 1 KB each with raw JSON), expect around 5–8 MB a day.
+- **Storage and overhead.** `storage.health` (hourly) records the DB and WAL bytes, row counts and collector durations. Each provider event is about 1 KB with raw JSON, so growth follows the account's call volume.

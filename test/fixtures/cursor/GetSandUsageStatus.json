@@ -1,12 +1,12 @@
 {
   "billingBrand": "<brand-1>",
-  "currentPeriodStart": "2026-11-26T15:24:41.958Z",
+  "currentPeriodStart": "2023-11-14T22:13:20.000Z",
   "cursorPlanName": "<plan-1>",
-  "grokPlanLabel": "Grok Bot Plan",
+  "grokPlanLabel": "<plan-label-1>",
   "hasAvailableUsage": true,
   "hasNonZeroIncludedLimit": true,
   "isTeamSeat": true,
-  "nextResetTimestampUtc": "2026-12-03T15:24:41.958Z",
+  "nextResetTimestampUtc": "2023-11-21T22:13:20.000Z",
   "onDemandSettings": {
     "dashboardUrl": "<url-1>",
     "eligible": true,
@@ -16,5 +16,5 @@
   "upgradeOption": {
     "reason": "REASON_TEAM_MANAGED"
   },
-  "usagePercent": 100
+  "usagePercent": 50
 }
