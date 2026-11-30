@@ -15,6 +15,7 @@ export function open(path: string): DatabaseSync {
   db.exec(schema);
   migrateNotifications(db);
   migrateAttention(db);
+  migratePrWatch(db);
   return db;
 }
 
@@ -33,3 +34,20 @@ export function migrateAttention(db: DatabaseSync) {
   if (!cols.includes('woken_at')) db.exec('ALTER TABLE pr_attention ADD COLUMN woken_at TEXT');
 }
 
+
+/**
+ * Existing DBs may have pr_watch_seen without delivery / detail. Rows already sent are labelled: 'seeded' when they were marked sent by the
+ * first pass (sent_at is the stored 'seeded' time, or the time its PR was first read before that), otherwise 'sent'. Safe to run again.
+ */
+export function migratePrWatch(db: DatabaseSync) {
+  const cols = (db.prepare('PRAGMA table_info(pr_watch_seen)').all() as { name: string }[]).map((c) => c.name);
+  if (!cols.length) return;
+  if (!cols.includes('delivery')) db.exec('ALTER TABLE pr_watch_seen ADD COLUMN delivery TEXT');
+  if (!cols.includes('detail')) db.exec('ALTER TABLE pr_watch_seen ADD COLUMN detail TEXT');
+  const seeded = (db.prepare("SELECT value FROM pr_watch_meta WHERE key = 'seeded'").get() as { value: string } | undefined)?.value;
+  if (seeded) {
+    db.prepare(`UPDATE pr_watch_seen SET delivery = 'seeded' WHERE delivery IS NULL AND sent_at IS NOT NULL AND sent_at <= ?1
+      AND (sent_at = ?1 OR sent_at = (SELECT seeded_at FROM pr_watch_prs p WHERE p.pr = pr_watch_seen.pr))`).run(seeded);
+  }
+  db.exec("UPDATE pr_watch_seen SET delivery = 'sent' WHERE delivery IS NULL AND sent_at IS NOT NULL");
+}

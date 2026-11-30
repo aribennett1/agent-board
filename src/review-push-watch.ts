@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { deliverToBot, type DeliverOpts } from './deliver.ts';
-import { inShabbos } from './rewake.ts';
+import type { DeliverOpts } from './deliver.ts';
+import { makeBotSend, NOTICE_TAIL, sendWake, shabbosGate } from './bot-wake.ts';
 import { tx } from './board.ts';
 import { loadDbPath, loadReviewPushConfig, type ReviewPushConfig } from './config.ts';
 import { emit } from './telemetry.ts';
@@ -17,7 +17,7 @@ import { errText, ghRun, startPoller } from './gh.ts';
 type Json = Record<string, any>;
 
 export const TASK = 'review-push-watch';
-export const NOTICE_TAIL = '(This action was performed via scheduled script, not a bot.)';
+export { NOTICE_TAIL };
 export const INSTRUCTION = `New commits landed on PRs you are reviewing for Eric. For each PR, re-review the changes since prev_sha (the whole PR if prev_sha is null) and refresh your draft review. Never write to GitHub without his OK. ${NOTICE_TAIL}`;
 
 export type Gh = (args: string[]) => Promise<string>;
@@ -94,7 +94,8 @@ export async function runReviewPushWatch(db: DatabaseSync | null, deps: PushDeps
   const gh = deps.gh ?? defaultGh;
   const now = (deps.now ?? (() => new Date()))();
   const result: PushResult = { seen: 0, woke: [], merged: [], reviewed: [], failed: 0, delivered: false };
-  if (inShabbos(now)) return { ...result, skipped: 'shabbos' };
+  const skipped = shabbosGate(now);
+  if (skipped) return { ...result, skipped };
   const at = now.toISOString();
 
   let cands: Candidate[];
@@ -156,14 +157,8 @@ export async function runReviewPushWatch(db: DatabaseSync | null, deps: PushDeps
   if (!result.woke.length) return result;
 
   const payload: PushPayload = { event: 'pr.review_push', to_bot: 'QA', agent_id: cfg.agentId, repo: cfg.repo, text: messageText(result.woke), prs: result.woke, instruction: INSTRUCTION, read_more: 'ab context --bot QA' };
-  let ok = false;
-  try {
-    ok = await deps.send(payload);
-  } catch {
-    ok = false;
-  }
+  const ok = await sendWake({ db, send: deps.send, payload, task: TASK, bot: 'qa', at, refs: result.woke.map((p) => `#${p.number}@${p.new_sha.slice(0, 7)}`), okLine: `review-push-watch: woke QA for ${result.woke.length} PR(s)`, failLine: `review-push-watch: QA's webhook did not accept the wake; ${result.woke.length} PR(s) retry next tick` });
   if (!ok) {
-    console.error(`review-push-watch: QA's webhook did not accept the wake; ${result.woke.length} PR(s) retry next tick`);
     note('error', 'delivery_failed', { repo: cfg.repo, meta: { prs: result.woke.length } });
     return result;
   }
@@ -173,14 +168,13 @@ export async function runReviewPushWatch(db: DatabaseSync | null, deps: PushDeps
     console.error(`review-push-watch: delivered but could not record: ${errText(e)}`);
   }
   for (const p of result.woke) note('wake', 'delivered', { repo: cfg.repo, pr: p.number, sha: p.new_sha });
-  console.log(`review-push-watch: woke QA for ${result.woke.length} PR(s)`);
   result.delivered = true;
   return result;
 }
 
 /** Sends through QA's own webhook only; with no webhook nothing is sent. Never logs a URL or secret. */
 export function makeReviewPushSend(db: DatabaseSync, opts: DeliverOpts = {}): PushSend {
-  return async (p) => (await deliverToBot(db, p, opts)) === 'delivered';
+  return makeBotSend<PushPayload>(db, opts);
 }
 
 /** Runs every config.everyMs inside the server; overlapping runs are skipped. Returns a stop function. */

@@ -29,7 +29,7 @@ function gh(args) {
 }
 
 const PR_QUERY = `query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){
-reviewDecision headRefOid additions deletions url
+reviewDecision headRefOid additions deletions url isDraft title number
 files(first:100){nodes{path additions deletions}}
 reviews(last:50){nodes{author{login} state submittedAt url body}}
 reviewThreads(first:100){nodes{isResolved isOutdated path line originalLine comments(first:20){nodes{author{login} body url createdAt}}}}

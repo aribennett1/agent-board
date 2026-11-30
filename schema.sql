@@ -274,6 +274,10 @@ CREATE TABLE IF NOT EXISTS pr_watch_seen (
   snippet TEXT NOT NULL DEFAULT '',
   first_seen TEXT NOT NULL,
   sent_at TEXT,
+  -- 'seeded': marked sent on the first pass without a wake; 'sent': a wake carried it; NULL: not sent yet.
+  delivery TEXT,
+  -- JSON: path, line, outdated, check, sha, run (what the wake shows besides the link).
+  detail TEXT,
   PRIMARY KEY (pr, kind, ext_id)
 );
 CREATE INDEX IF NOT EXISTS pr_watch_pending ON pr_watch_seen(pr) WHERE sent_at IS NULL;
@@ -285,6 +289,16 @@ CREATE TABLE IF NOT EXISTS pr_watch_prs (
 CREATE TABLE IF NOT EXISTS pr_watch_meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
+);
+
+-- One row per wake attempt of the script watchers (QA push watcher, Engineer PR watcher): ok = 0 when the webhook refused it. refs are short ids, never URLs.
+CREATE TABLE IF NOT EXISTS bot_wake_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task TEXT NOT NULL,
+  bot TEXT NOT NULL,
+  at TEXT NOT NULL,
+  ok INTEGER NOT NULL,
+  refs TEXT NOT NULL
 );
 
 -- Head SHAs of teammate PRs already handed to QA (src/review-push-watch.ts): last_sha is the last SHA recorded, skipped = 1 when it was a base-merge-only push that did not wake QA.
