@@ -1,0 +1,399 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { open } from '../src/db.ts';
+import { createApp } from '../src/server.ts';
+import { GhApiError } from '../src/gh.ts';
+import { anchorOf, autoPostEnabled, classify, commentRequest, type GhRunner } from '../src/review-auto-post.ts';
+import { _resetTelemetryForTests, closeTelemetry } from '../src/telemetry.ts';
+import { runReport, telemetryHealthJson } from '../src/telemetry-reports.ts';
+import { env } from './helpers.ts';
+
+// Synthetic fixtures only; gh and the QA webhook are mocks. Nothing here reaches GitHub or the live databases.
+const HOOK = { url: 'https://hooks.example.test/qa', auth: 'Bearer test' };
+const URL1 = 'https://github.com/ROWSHR/rows-backend/pull/2001#discussion_r777';
+const BODY = 'What do you think about `saveQuietly()` here — naïve café 🚀?\n\n```suggestion\n        $order->saveQuietly();\n```\n';
+const BODY2 = 'What do you think about a guard clause here?';
+const PATH = 'app/Services/OrderService.php';
+let tick = Date.now();
+const nextAt = () => new Date((tick += 1000)).toISOString();
+
+type Call = { args: string[]; input?: string };
+function mockGh(o: { existing?: Json[]; head?: string; fail?: (c: Call) => Error | null } = {}) {
+  const calls: Call[] = [];
+  const state = { existing: o.existing ?? [], posts: 0 };
+  const gh: GhRunner = async (args, input) => {
+    const c = { args, input };
+    calls.push(c);
+    const err = o.fail?.(c);
+    if (err) throw err;
+    if (args[0] === 'api' && args[1] === 'user') return 'eric-gh\n';
+    if (args[0] === 'pr') return `${o.head ?? 'abc123def456'}\n`;
+    if (args.includes('--paginate')) return JSON.stringify([state.existing]);
+    if (args.includes('POST')) {
+      state.posts++;
+      const n = 776 + state.posts;
+      return JSON.stringify({ id: n, html_url: `https://github.com/ROWSHR/rows-backend/pull/2001#discussion_r${n}` });
+    }
+    throw new Error(`unexpected gh call ${args.join(' ')}`);
+  };
+  return { gh, calls, state, posts: () => calls.filter((c) => c.args.includes('POST')) };
+}
+type Json = Record<string, any>;
+
+const rowBoard = (comments: Json[]) => ({
+  updated_at: 'x', asks: [], decisions: [], glance: { waiting: [], tickets: [], others: [], mine: [] },
+  reviews: [{ repo: 'rows-backend', pr: 2001, verdict: 'x', comments }],
+});
+const row = (id: string, extra: Json = {}) => ({ id, severity: 'low', path: PATH, line: 20, context: 'Why this matters.', body: BODY, status: 'pending', ...extra });
+const cardBoard = (comments: Json[]) => ({
+  updated_at: 'x', asks: [], glance: { waiting: [], tickets: [], others: [], mine: [] },
+  reviews: [{ repo: 'rows-backend', pr: 2001, verdict: 'x', comments: comments.map((c, i) => row(`c${i + 1}`, c)) }],
+  decisions: [{
+    id: 'qa-2001-drafts', title: 'Drafts', group: '#2001', sha: 'abc123def456', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2001',
+    question: 'Which comments should be posted inline on #2001?', options: [],
+    post_comments: comments.map((c, i) => ({ label: `#${i + 1} c${i + 1}`, n: i + 1, path: c.path ?? PATH, line: c.line ?? 20, severity: 'low', context: 'Why.', body: c.body ?? BODY, status: 'pending' })),
+  }],
+});
+
+function setup(board: Json, o: { gh?: ReturnType<typeof mockGh>; flag?: string; wake?: boolean } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'auto-post-'));
+  const dbPath = join(dir, 'board.db');
+  const e = env();
+  const db = open(dbPath);
+  db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify(board));
+  const g = o.gh ?? mockGh();
+  const qa: Json[] = [];
+  const app = createApp(db, e.clock, {
+    ui: {
+      dbPath, webhook: HOOK, fetchImpl: async (_u, init) => (qa.push(JSON.parse(init.body)), { ok: true, status: 200 }),
+      autoPost: { gh: g.gh, env: { AUTO_POST_REVIEWS: o.flag } },
+    },
+  });
+  const stored = () => JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string }).json);
+  const send = (p: Json) => app.request('/__ab/webhook', { method: 'POST', body: JSON.stringify(p), headers: { 'Content-Type': 'application/json' } });
+  const rowTap = (id: string, action = 'post', at = nextAt()): Json => ({ event: 'review.answer', decision_id: `review:rows-backend#2001:${id}`, repo: 'rows-backend', pr: 2001, comment_id: id, action, answered_at: at });
+  const cardTap = (n: number | 'all', action = 'post', at = nextAt()): Json => ({
+    event: 'review.answer', decision_id: `qa-2001-drafts:${n}`, card_id: 'qa-2001-drafts', repo: 'rows-backend', pr: 2001, pr_link: 'https://github.com/ROWSHR/rows-backend/pull/2001',
+    comment_id: n === 'all' ? 'all' : String(n), ...(n === 'all' ? {} : { finding: n }), action, answered_at: at,
+  });
+  const tap = async (p: Json) => { const r = await send(p); await app.autoPost.idle(); return r; };
+  const rowOf = (id: string) => stored().reviews[0].comments.find((c: Json) => c.id === id);
+  return { ...e, db, dbPath, app, gh: g, qa, stored, send, tap, rowTap, cardTap, rowOf };
+}
+
+test('a Post on a Reviews row posts the stored body byte for byte as one inline comment and does not wake QA', async () => {
+  const e = setup(rowBoard([row('c1')]));
+  const r = await e.tap(e.rowTap('c1'));
+  assert.equal(r.status, 200);
+  const [post] = e.gh.posts();
+  assert.deepEqual(post.args, ['api', '--method', 'POST', 'repos/ROWSHR/rows-backend/pulls/2001/comments', '--input', '-']);
+  const sent = JSON.parse(post.input!);
+  assert.equal(sent.body, BODY);
+  assert.equal(Buffer.from(sent.body).equals(Buffer.from(BODY)), true);
+  const { body: _b, ...rest } = sent;
+  assert.deepEqual(rest, { commit_id: 'abc123def456', path: PATH, line: 20, side: 'RIGHT' });
+  assert.ok(!post.args.some((a) => a.includes('suggestion') || a.includes('Quietly')), 'the text is never on argv');
+  const c = e.rowOf('c1');
+  assert.equal(c.status, 'posted');
+  assert.equal(c.url, URL1.replace('r777', 'r777'));
+  assert.equal(c.posted_comment_id, '777');
+  assert.equal(c.auto_post.state, 'posted');
+  assert.equal(c.auto_post.attempt, 1);
+  assert.equal(e.qa.length, 0);
+});
+
+test('the comment call is the inline pulls endpoint only; no review, no issue comment', async () => {
+  const e = setup(rowBoard([row('c1')]));
+  await e.tap(e.rowTap('c1'));
+  const writes = e.gh.calls.filter((c) => c.input !== undefined);
+  assert.equal(writes.length, 1);
+  for (const c of e.gh.calls) assert.doesNotMatch(c.args.join(' '), /reviews|issues\//);
+});
+
+test('a multi-line anchor sends start_line and start_side; start_line equal to line is left out', async () => {
+  const e = setup(rowBoard([row('c1', { start_line: 15, line: 20 }), row('c2', { start_line: 30, line: 30, body: BODY2 })]));
+  await e.tap(e.rowTap('c1'));
+  await e.tap(e.rowTap('c2'));
+  const [a, b] = e.gh.posts().map((p) => JSON.parse(p.input!));
+  assert.deepEqual([a.start_line, a.start_side, a.line], [15, 'RIGHT', 20]);
+  assert.equal('start_line' in b, false);
+  assert.equal('start_side' in b, false);
+  // a start_line only in the note is not an anchor
+  assert.equal(anchorOf({ path: 'a', line: 5, body: 'x', note: 'post with start_line=3, line=5' })?.start_line, undefined);
+});
+
+test('the current head is used as commit_id, even when the row was drafted at an older head', async () => {
+  const e = setup(rowBoard([row('c1', { head: '0000000aaaa' })]), { gh: mockGh({ head: 'feedface1234' }) });
+  await e.tap(e.rowTap('c1'));
+  assert.equal(JSON.parse(e.gh.posts()[0].input!).commit_id, 'feedface1234');
+});
+
+test('a Post on a card finding settles the card and the row alike, and QA is not woken', async () => {
+  const e = setup(cardBoard([{}, { body: BODY2, line: 40 }]));
+  await e.tap(e.cardTap(1));
+  assert.equal(e.rowOf('c1').status, 'posted');
+  assert.equal(e.rowOf('c2').status, 'pending');
+  const feed = await (await e.app.request('/__ab/board')).json();
+  const f = feed.decisions.find((d: Json) => d.id === 'qa-2001-drafts').post_comments;
+  assert.equal(f[0].status, 'posted');
+  assert.match(f[0].posted_url, /discussion_r777$/);
+  assert.equal(f[0].auto_post.state, 'posted');
+  assert.equal(f[1].status, 'pending');
+  assert.equal(e.qa.length, 0);
+  assert.equal(e.gh.posts().length, 1);
+});
+
+test("'all' posts every pending comment, one call each", async () => {
+  const e = setup(cardBoard([{}, { body: BODY2, line: 40 }]));
+  await e.tap(e.cardTap('all'));
+  assert.deepEqual(e.gh.posts().map((p) => JSON.parse(p.input!).line), [20, 40]);
+  assert.deepEqual([e.rowOf('c1').status, e.rowOf('c2').status], ['posted', 'posted']);
+  assert.equal(e.qa.length, 0);
+});
+
+test("one failing comment of 'all' wakes QA for that comment only", async () => {
+  const gh = mockGh({ fail: (c) => (c.input && JSON.parse(c.input).line === 40 ? new GhApiError('gh: Unprocessable Entity (HTTP 422) {"message":"Validation Failed","errors":[{"field":"line","message":"could not be resolved"}]}', 422) : null) });
+  const e = setup(cardBoard([{}, { body: BODY2, line: 40 }]), { gh });
+  await e.tap(e.cardTap('all'));
+  assert.equal(e.rowOf('c1').status, 'posted');
+  assert.equal(e.rowOf('c2').status, 'pending');
+  assert.equal(e.qa.length, 1);
+  assert.equal(e.qa[0].comment_id, '2');
+  assert.equal(e.qa[0].finding, 2);
+  assert.equal(e.qa[0].body, BODY2);
+  assert.equal(e.qa[0].auto_post_failed.reason, 'line_not_in_diff');
+});
+
+test('a 422 for a line outside the diff leaves the row unposted and wakes QA with auto_post_failed', async () => {
+  const gh = mockGh({ fail: (c) => (c.args.includes('POST') ? new GhApiError('gh: Unprocessable Entity (HTTP 422) {"message":"Validation Failed","errors":[{"field":"pull_request_review_thread.line","message":"could not be resolved"}]}', 422) : null) });
+  const e = setup(rowBoard([row('c1')]), { gh });
+  const r = await e.tap(e.rowTap('c1'));
+  assert.equal(r.status, 200);
+  const c = e.rowOf('c1');
+  assert.equal(c.status, 'pending');
+  assert.equal(c.url, undefined);
+  assert.equal(c.auto_post.state, 'failed');
+  assert.equal(c.auto_post.reason, 'line_not_in_diff');
+  assert.equal(e.qa.length, 1);
+  const w = e.qa[0];
+  assert.equal(w.event, 'review.answer');
+  assert.equal(w.action, 'post');
+  assert.equal(w.comment_id, 'c1');
+  assert.match(w.body, /saveQuietly/); // QA's copy goes through the usual slimming
+  assert.equal(w.auto_post_failed.reason, 'line_not_in_diff');
+  assert.ok(w.auto_post_failed.detail.length > 0 && w.auto_post_failed.detail.length <= 200);
+});
+
+test('an auth failure is reason auth and wakes QA', async () => {
+  const gh = mockGh({ fail: (c) => (c.args[1] === 'user' ? new GhApiError('To get started with GitHub CLI, please run: gh auth login', null) : null) });
+  const e = setup(rowBoard([row('c1')]), { gh });
+  await e.tap(e.rowTap('c1'));
+  assert.equal(e.rowOf('c1').auto_post.reason, 'auth');
+  assert.equal(e.qa[0].auto_post_failed.reason, 'auth');
+  assert.equal(e.gh.posts().length, 0);
+});
+
+test('a body that opens a context section is refused: nothing posted, QA woken with context_in_body', async () => {
+  const e = setup(rowBoard([row('c1', { body: '**What this PR adds.** A queue.\n\nWhat do you think about x?' })]));
+  await e.tap(e.rowTap('c1'));
+  assert.equal(e.gh.calls.length, 0);
+  assert.equal(e.rowOf('c1').auto_post.reason, 'context_in_body');
+  assert.equal(e.qa[0].auto_post_failed.reason, 'context_in_body');
+});
+
+test('a row with no line is refused as missing_anchor', async () => {
+  const e = setup(rowBoard([row('c1', { line: null })]));
+  await e.tap(e.rowTap('c1'));
+  assert.equal(e.gh.calls.length, 0);
+  assert.equal(e.qa[0].auto_post_failed.reason, 'missing_anchor');
+});
+
+test('a double tap posts once and never wakes QA', async () => {
+  const e = setup(rowBoard([row('c1')]));
+  const p = e.rowTap('c1');
+  await Promise.all([e.send(p), e.send(p)]);
+  await e.app.autoPost.idle();
+  await e.tap(p); // a browser re-send after it finished
+  assert.equal(e.gh.posts().length, 1);
+  assert.equal(e.qa.length, 0);
+  assert.equal(e.rowOf('c1').status, 'posted');
+});
+
+test('after a failure a second Post of the same answer does not wake QA again; a newer Post tries again', async () => {
+  let down = true;
+  const gh = mockGh({ fail: (c) => (down && c.args.includes('POST') ? new GhApiError('gh: Unprocessable Entity (HTTP 422) line is not part of the diff', 422) : null) });
+  const e = setup(rowBoard([row('c1')]), { gh });
+  const p = e.rowTap('c1');
+  await e.tap(p);
+  await e.tap(p);
+  assert.equal(e.qa.length, 1);
+  down = false;
+  await e.tap(e.rowTap('c1'));
+  assert.equal(e.rowOf('c1').status, 'posted');
+  assert.equal(e.rowOf('c1').auto_post.attempt, 2);
+  assert.equal(e.qa.length, 1);
+});
+
+test("a crash that left 'posting': the sweep adopts the comment already on GitHub and posts nothing", async () => {
+  const at = new Date(Date.parse('2026-11-26T10:00:00.000Z') - 5 * 60_000).toISOString();
+  const b = rowBoard([row('c1', { answered: { at, action: 'post' }, auto_post: { state: 'posting', at, attempt: 1 } })]);
+  const gh = mockGh({ existing: [{ id: 555, html_url: 'https://github.com/ROWSHR/rows-backend/pull/2001#discussion_r555', user: { login: 'eric-gh' }, body: BODY, path: PATH }] });
+  const e = setup(b, { gh });
+  assert.equal(await e.app.autoPost.sweep(), 1);
+  assert.equal(e.gh.posts().length, 0);
+  const c = e.rowOf('c1');
+  assert.deepEqual([c.status, c.posted_comment_id, c.url, c.auto_post.state], ['posted', '555', 'https://github.com/ROWSHR/rows-backend/pull/2001#discussion_r555', 'posted']);
+  assert.equal(e.qa.length, 0);
+  assert.equal(await e.app.autoPost.sweep(), 0);
+});
+
+test('a same-looking comment by someone else, or on another path, is not adopted', async () => {
+  const at = new Date(Date.parse('2026-11-26T10:00:00.000Z') - 5 * 60_000).toISOString();
+  const b = rowBoard([row('c1', { answered: { at, action: 'post' }, auto_post: { state: 'posting', at, attempt: 1 } })]);
+  const gh = mockGh({ existing: [
+    { id: 1, html_url: 'u1', user: { login: 'someone-else' }, body: BODY, path: PATH },
+    { id: 2, html_url: 'u2', user: { login: 'eric-gh' }, body: BODY, path: 'other.php' },
+  ] });
+  const e = setup(b, { gh });
+  await e.app.autoPost.sweep();
+  assert.equal(e.gh.posts().length, 1);
+});
+
+test('the sweep leaves old rows with no state and fresh answers alone', async () => {
+  const t0 = Date.parse('2026-11-26T10:00:00.000Z');
+  const old = new Date(t0 - 3 * 3600_000).toISOString();
+  const fresh = new Date(t0 - 10_000).toISOString();
+  const e = setup(rowBoard([row('c1', { answered: { at: old, action: 'post' } }), row('c2', { answered: { at: fresh, action: 'post' } })]));
+  assert.equal(await e.app.autoPost.sweep(), 0);
+  assert.equal(e.gh.calls.length, 0);
+});
+
+test("Don't post and a note keep today's behavior: delivered to QA, nothing posted", async () => {
+  const e = setup(rowBoard([row('c1')]));
+  await e.tap(e.rowTap('c1', 'skip'));
+  await e.tap({ ...e.rowTap('c1', 'note'), text: 'soften this' });
+  assert.equal(e.gh.calls.length, 0);
+  assert.deepEqual(e.qa.map((q) => q.action), ['skip', 'note']);
+  assert.equal(e.qa.some((q) => 'auto_post_failed' in q), false);
+});
+
+test('AUTO_POST_REVIEWS=0 falls back to waking QA with the answer, as before', async () => {
+  const e = setup(rowBoard([row('c1')]), { flag: '0' });
+  await e.tap(e.rowTap('c1'));
+  assert.equal(e.gh.calls.length, 0);
+  assert.equal(e.qa.length, 1);
+  assert.equal(e.qa[0].action, 'post');
+  assert.equal('auto_post_failed' in e.qa[0], false);
+  assert.equal(e.rowOf('c1').auto_post, undefined);
+  assert.equal(autoPostEnabled({}), true);
+  assert.equal(autoPostEnabled({ AUTO_POST_REVIEWS: '0' }), false);
+  assert.equal(autoPostEnabled({ AUTO_POST_REVIEWS: '1' }), true);
+});
+
+test('a Post the board did not manage to record is still sent to QA', async () => {
+  const e = setup(rowBoard([row('c1')]));
+  const r = await e.send({ ...e.rowTap('c1'), comment_id: 'c-unknown' });
+  await e.app.autoPost.idle();
+  assert.equal(r.status, 200);
+  assert.equal(e.gh.calls.length, 0);
+  assert.equal(e.qa.length, 1);
+});
+
+test('failure reasons map to the stable codes', () => {
+  const c = (message: string, status: number | null, timedOut = false) => classify(new GhApiError(message, status, timedOut)).reason;
+  assert.equal(c('HTTP 422 line must be part of the diff', 422), 'line_not_in_diff');
+  assert.equal(c('HTTP 422 position is invalid', 422), 'line_not_in_diff');
+  assert.equal(c('HTTP 422 Validation Failed commit_id is not part of the pull request', 422), 'unprocessable');
+  assert.equal(c('HTTP 401 Bad credentials', 401), 'auth');
+  assert.equal(c('HTTP 403 Resource protected by organization SAML enforcement', 403), 'auth');
+  assert.equal(c('gh auth login required', null), 'auth');
+  assert.equal(c('HTTP 404 Not Found', 404), 'not_found');
+  assert.equal(c('HTTP 403 API rate limit exceeded', 403), 'rate_limited');
+  assert.equal(c('HTTP 429', 429), 'rate_limited');
+  assert.equal(c('error connecting to api.github.com', null, true), 'network');
+  assert.equal(c('dial tcp: lookup api.github.com: no such host', null), 'network');
+  assert.equal(c('something odd', 500), 'unknown');
+  assert.equal(classify(new Error('boom')).reason, 'unknown');
+});
+
+test('the request carries only the stored text and anchor', () => {
+  assert.deepEqual(commentRequest({ body: BODY, path: PATH, line: 9, severity: 'high', context: 'x', title: 'y', note: 'z' }, 'abc1234'), { body: BODY, commit_id: 'abc1234', path: PATH, line: 9, side: 'RIGHT' });
+});
+
+test('telemetry: attempted and finished rows go to a temp db with no bodies, and the report and health count them', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'auto-post-tel-'));
+  const telPath = join(dir, 'telemetry.db');
+  const saved = process.env.TELEMETRY_DB;
+  process.env.TELEMETRY_DB = telPath;
+  _resetTelemetryForTests();
+  try {
+    const gh = mockGh({ fail: (c) => (c.input && JSON.parse(c.input).line === 40 ? new GhApiError('HTTP 422 line could not be resolved', 422) : null) });
+    const e = setup(cardBoard([{}, { body: BODY2, line: 40 }]), { gh });
+    await e.tap(e.cardTap('all'));
+    closeTelemetry();
+    const db = new DatabaseSync(telPath);
+    const rows = db.prepare('SELECT * FROM review_auto_posts ORDER BY id').all() as Json[];
+    db.close();
+    assert.deepEqual(rows.map((r) => [r.row_id, r.outcome, r.reason_code, r.http_status, r.bot_wake_avoided, r.card_id]), [
+      ['c1', 'attempted', null, null, 0, 'qa-2001-drafts'],
+      ['c1', 'succeeded', null, null, 1, 'qa-2001-drafts'],
+      ['c2', 'attempted', null, null, 0, 'qa-2001-drafts'],
+      ['c2', 'failed', 'line_not_in_diff', 422, 0, 'qa-2001-drafts'],
+    ]);
+    assert.match(rows[1].url, /discussion_r777$/);
+    assert.ok(rows.every((r) => Number.isInteger(r.latency_ms)));
+    assert.doesNotMatch(JSON.stringify(rows), /saveQuietly|guard clause/);
+    const ro = new DatabaseSync(telPath, { readOnly: true });
+    const rep = runReport(ro, 'auto-posts', '2000-01-01T00:00:00Z');
+    ro.close();
+    const n = (metric: string) => rep.find((r) => r.metric === metric && r.key === 'all')?.n;
+    assert.deepEqual([n('auto_posts'), n('auto_post_failures'), n('wakes_avoided')], [2, 1, 1]);
+    assert.deepEqual(JSON.parse(JSON.stringify(rep.filter((r) => r.metric === 'failures_by_reason'))), [{ metric: 'failures_by_reason', key: 'line_not_in_diff', n: 1 }]);
+    const health = telemetryHealthJson(telPath) as Json;
+    assert.deepEqual([health.auto_posts_7d, health.auto_post_failures_7d, health.wakes_avoided_7d], [2, 1, 1]);
+  } finally {
+    closeTelemetry();
+    if (saved === undefined) delete process.env.TELEMETRY_DB; else process.env.TELEMETRY_DB = saved;
+    _resetTelemetryForTests();
+  }
+});
+
+test('an adopted comment is counted as adopted_existing and avoids a wake', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'auto-post-tel-'));
+  const telPath = join(dir, 'telemetry.db');
+  const saved = process.env.TELEMETRY_DB;
+  process.env.TELEMETRY_DB = telPath;
+  _resetTelemetryForTests();
+  try {
+    const gh = mockGh({ existing: [{ id: 9, html_url: 'https://github.com/ROWSHR/rows-backend/pull/2001#discussion_r9', user: { login: 'eric-gh' }, body: BODY, path: PATH }] });
+    const e = setup(rowBoard([row('c1')]), { gh });
+    await e.tap(e.rowTap('c1'));
+    closeTelemetry();
+    const db = new DatabaseSync(telPath);
+    const rows = db.prepare('SELECT outcome, bot_wake_avoided, comment_id FROM review_auto_posts ORDER BY id').all() as Json[];
+    db.close();
+    assert.deepEqual(rows.map((r) => ({ ...r })), [{ outcome: 'attempted', bot_wake_avoided: 0, comment_id: null }, { outcome: 'adopted_existing', bot_wake_avoided: 1, comment_id: '9' }]);
+    assert.equal(e.gh.posts().length, 0);
+  } finally {
+    closeTelemetry();
+    if (saved === undefined) delete process.env.TELEMETRY_DB; else process.env.TELEMETRY_DB = saved;
+    _resetTelemetryForTests();
+  }
+});
+
+test('under node --test with no TELEMETRY_DB nothing is written to a telemetry db', async () => {
+  const saved = process.env.TELEMETRY_DB;
+  delete process.env.TELEMETRY_DB;
+  _resetTelemetryForTests();
+  try {
+    const e = setup(rowBoard([row('c1')]));
+    await e.tap(e.rowTap('c1'));
+    assert.equal(e.rowOf('c1').status, 'posted');
+  } finally {
+    if (saved !== undefined) process.env.TELEMETRY_DB = saved;
+  }
+});

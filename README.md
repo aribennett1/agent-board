@@ -79,6 +79,20 @@ The SQLite file is `AGENT_BOARD_DB` (default `./agent-board.db`). On the box it 
 
 `src/pr-watch.ts` wakes Engineer when something new lands on one of the dev's open PRs. Every five minutes it lists the open PRs (`gh search prs`, read only), reads each with `prData` from `bin/gh-enrich.mjs`, and stores every review comment, review and failed check once in `pr_watch_seen`. The first pass marks what is already there as sent, so the backlog stays quiet. New events go to Engineer's own webhook in one wake, grouped per PR. A wake sent in the last 15 minutes absorbs newer events, which ride in the next wake. Nothing runs from Friday 1 PM to Saturday 9 PM ET. The dev's own account is ignored; `AB_PRWATCH_IGNORE` (comma list of logins) adds more. It never writes to GitHub.
 
+## Auto-post of approved review drafts
+
+When Eric taps Post on a QA review draft (a Home card finding or a Reviews-tab row; they are one record in `board.reviews[]`), the board server posts the comment itself. `src/review-auto-post.ts` runs after the answer is saved and the HTTP reply has gone out:
+
+- **One inline comment per draft.** `gh api repos/ROWSHR/<repo>/pulls/<pr>/comments` with the stored body, `path`, `line`, `side: RIGHT` and the PR's current head as `commit_id`; a row with a structured `start_line` below its `line` also sends `start_line` and `start_side`. Never a top-level comment and never a submitted review. The JSON goes in on stdin, so the text is exactly what is stored (suggestion fences and unicode included). Only the stored body is posted, never the board-only context, title or notes; a body that opens a context section is refused.
+- **No second post.** Before it posts, the board lists the PR's review comments and adopts an identical one by the same user (same path and body) instead of posting again. One post per comment runs at a time, and a posted or skipped row is never posted. `Post all` on a card posts each pending comment.
+- **State on the row.** `auto_post {state: posting|posted|failed, at, attempt, for, reason?}`. On success the row gets `status: posted`, `url` and `posted_comment_id`, so the card and the row settle together, as they do when QA posts.
+- **QA is not woken on success.** If the post fails, the board sends QA the usual `review.answer` payload plus `auto_post_failed: {reason, detail}`. QA fixes the draft (or tells Eric) and he taps Post again. Reasons: `line_not_in_diff`, `unprocessable`, `auth`, `not_found`, `rate_limited`, `network`, `context_in_body`, `missing_anchor`, `unknown`.
+- **Skip and notes are unchanged.** Don't post and a note still go to QA as before.
+- **Restarts.** A sweep every minute resumes a comment left in `posting` (or answered Post in the last 30 minutes with no state), adopting the comment if it already reached GitHub.
+- **Flag.** `AUTO_POST_REVIEWS=0` turns it off: Post wakes QA with the answer, as before. Anything else (or unset) leaves it on. There is no Shabbos gating: it is Eric's own tap.
+
+The board uses the box's existing `gh` login. Telemetry for it is the `review_auto_posts` table (see [docs/telemetry.md](docs/telemetry.md)). What QA does is in [docs/qa-auto-post.md](docs/qa-auto-post.md).
+
 ## Feed
 
 `src/feed.ts` fills the My PRs and Others' PRs tabs itself. Every two minutes it runs a read-only `gh` GraphQL search, `org:ROWSHR` only, and stores the result in the `ui_feed` table. The UI reads it from `GET /__ab/board`. `POST /__ab/feed/refresh` runs a fetch now (rate-limited to once per 15 seconds). Linear is off (`LINEAR_FEED_ENABLED` in `src/feed.ts`); the My tickets tab is hidden.
