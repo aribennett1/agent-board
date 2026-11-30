@@ -23,13 +23,37 @@ export function isStale(loaded: string | null, served: unknown): boolean {
   return Boolean(loaded) && typeof served === "string" && BUILD_RE.test(served) && served !== loaded;
 }
 
-export type StaleDeps = { doc?: Document; fetchImpl?: typeof fetch; reload?: () => void; intervalMs?: number };
+const RELOADED_KEY = "agent-board:reloaded-for";
+
+/** Tells the service worker to forget the cached app shell (so the reload fetches the new build). Resolves when it did, or after 1s. */
+export function dropShellCache(nav: Pick<Navigator, "serviceWorker"> | undefined = typeof navigator === "undefined" ? undefined : navigator): Promise<void> {
+  const sw = nav?.serviceWorker;
+  if (!sw?.controller) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => (sw.removeEventListener("message", onMsg), clearTimeout(timer), resolve());
+    const onMsg = (e: MessageEvent) => e.data?.type === "shell-dropped" && done();
+    const timer = setTimeout(done, 1000);
+    sw.addEventListener("message", onMsg);
+    sw.controller!.postMessage({ type: "drop-shell" });
+  });
+}
+
+export type StaleDeps = { doc?: Document; fetchImpl?: typeof fetch; reload?: () => void; intervalMs?: number; dropShell?: () => Promise<void>; storage?: Pick<Storage, "getItem" | "setItem"> };
 
 /** Watches for a newer build. Returns a stop function. onStale fires once, the first time it is seen. */
 export function watchBuild(onStale: () => void, deps: StaleDeps = {}): () => void {
   const doc = deps.doc ?? document;
   const fetchImpl = deps.fetchImpl ?? ((...a: Parameters<typeof fetch>) => fetch(...a));
-  const reload = deps.reload ?? (() => doc.defaultView?.location.reload());
+  const doReload = deps.reload ?? (() => doc.defaultView?.location.reload());
+  const dropShell = deps.dropShell ?? (() => dropShellCache());
+  const storage = deps.storage ?? (() => { try { return doc.defaultView?.sessionStorage; } catch { return undefined; } })();
+  let served: string | null = null;
+  // Reload once per served build: if the page still comes back stale, it shows the Reload note instead of looping.
+  const reload = () => {
+    if (served && storage?.getItem(RELOADED_KEY) === served) return;
+    if (served) storage?.setItem(RELOADED_KEY, served);
+    void dropShell().then(doReload);
+  };
   const loaded = loadedBuild(doc);
   let stale = false;
   let stopped = false;
@@ -42,6 +66,8 @@ export function watchBuild(onStale: () => void, deps: StaleDeps = {}): () => voi
       const info = await res.json();
       if (stopped || !isStale(loaded, info?.ui)) return;
       stale = true;
+      served = info.ui;
+      void dropShell(); // the saved shell is old now: drop it at once so any reload, now or later, gets the new build
       if (doc.hidden) reload();
       else onStale();
     } catch {

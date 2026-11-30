@@ -141,7 +141,9 @@ describe("Message your assistant", () => {
 
     expect(posted).toHaveLength(1);
     expect(posted[0].url).toBe("/__ab/webhook");
-    expect(posted[0].init.headers).toEqual({ "Content-Type": "application/json" });
+    const { "X-Client-Id": clientId, ...headers } = posted[0].init.headers as Record<string, string>;
+    expect(headers).toEqual({ "Content-Type": "application/json" });
+    expect(clientId).toMatch(/^[\w-]{8,}$/); // the outbox's id for this click
     const body = JSON.parse(String(posted[0].init.body));
     expect(Object.keys(body)).toEqual(["event", "message_id", "item_id", "item_section", "item_title", "item_who", "item_link", "text", "sent_at"]);
     expect(body).toMatchObject({

@@ -1,3 +1,5 @@
+import { useOffline } from "./offline";
+import { latestFor, OUTBOX_LABEL, useOutboxItems, type OutboxItem } from "./outbox";
 import { useId, useRef } from "react";
 import { GrowingTextarea } from "./GrowingTextarea";
 import { ASSISTANT_NAME } from "./config";
@@ -30,10 +32,14 @@ function localTime(iso: string): string {
 export function messageStatusText(
   rec: MessageRecord,
   webhookConfigured: boolean,
+  offline = false,
+  outbox?: Pick<OutboxItem, "state">,
 ): string {
+  if (outbox?.state === "closed") return OUTBOX_LABEL.closed;
   if (rec.status === "delivered")
     return `Sent to ${ASSISTANT_NAME} · ${localTime(rec.last_at ?? rec.payload.sent_at)}`;
   if (rec.status === "failed") return "Not delivered, will retry";
+  if (offline && webhookConfigured) return OUTBOX_LABEL.queued;
   return rec.attempts === 0 && webhookConfigured
     ? "Sending..."
     : "Not sent yet, retrying";
@@ -52,6 +58,8 @@ export function MessageAssistant({
   onSend,
 }: Props) {
   const fieldId = useId();
+  const offline = useOffline().offline;
+  const outboxItems = useOutboxItems();
   const text = draft?.text ?? "";
   const locked = Boolean(draft?.message_id);
   const canSend = !locked && text.trim() !== "";
@@ -76,7 +84,7 @@ export function MessageAssistant({
       </button>
       {latest && (
         <p className={`msg-status ${latest.status}`} aria-live="polite">
-          {messageStatusText(latest, webhookConfigured)}
+          {messageStatusText(latest, webhookConfigured, offline, latestFor(outboxItems, latest.payload.message_id, ["message"]))}
         </p>
       )}
       {draft && (

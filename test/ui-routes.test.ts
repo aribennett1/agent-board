@@ -13,7 +13,7 @@ import { env } from './helpers.ts';
 
 const HOOK = { url: 'https://hooks.example.test/s3cr3t-path', auth: 'Bearer s3cr3t-token' };
 
-function setup(opts: { webhook?: boolean; status?: number; repliesDir?: string } = {}) {
+function setup(opts: { webhook?: boolean; status?: number; repliesDir?: string} = {}) {
   const e = env();
   const up: { url: string; headers: Record<string, string>; body: any }[] = [];
   const ab: string[][] = [];
@@ -174,6 +174,82 @@ test('config and the built page: assistant name and time zone are injected, the 
   assert.match(html, /__AB_CONFIG__=\{"assistantName":"Helper"/);
   assert.match(await (await e.app.request('/favicon-needs.svg')).text(), /#e11d48/);
   assert.equal((await e.app.request('/../etc/passwd')).status, 404);
+});
+
+const answerOf = (id: string, client_id?: string, extra: object = {}) => ({ event: 'decision.answered', decision_id: id, answer: 'a', answer_label: 'A', answered_by: 'app', answered_at: '2026-11-30T10:00:00Z', ...(client_id ? { client_id } : {}), ...extra });
+
+test('the same client_id twice applies once and returns the first reply, even when both arrive together', async () => {
+  const e = setup();
+  e.put('board', { updated_at: 'x', decisions: [card('d1')], glance: { waiting: [], tickets: [], others: [], mine: [] } });
+  const [r1, r2] = await Promise.all([e.post('/__ab/webhook', answerOf('d1', 'c-1')), e.post('/__ab/webhook', answerOf('d1', 'c-1'))]);
+  assert.deepEqual([r1.status, await r1.json()], [200, { status: 200 }]);
+  assert.deepEqual([r2.status, await r2.json()], [200, { status: 200 }]);
+  const r3 = await e.post('/__ab/webhook', answerOf('d1', 'c-1'));
+  assert.deepEqual([r3.status, await r3.json()], [200, { status: 200 }]);
+  assert.equal(e.up.length, 1);
+  assert.equal(e.ab.length, 1);
+  assert.equal((e.db.prepare('SELECT COUNT(*) AS n FROM client_writes').get() as any).n, 1);
+});
+
+test('the outbox sends its client id in the X-Client-Id header, and it dedupes the same way', async () => {
+  const e = setup();
+  e.put('board', { updated_at: 'x', decisions: [card('d1')], glance: { waiting: [], tickets: [], others: [], mine: [] } });
+  const send = () => e.app.request('/__ab/webhook', { method: 'POST', body: JSON.stringify(answerOf('d1')), headers: { 'Content-Type': 'application/json', Host: 'board.test', 'X-Client-Id': 'hdr-1' } });
+  assert.equal((await send()).status, 200);
+  assert.equal((await send()).status, 200);
+  assert.equal(e.up.length, 1);
+  assert.equal((e.db.prepare('SELECT client_id FROM client_writes').get() as any).client_id, 'hdr-1');
+});
+
+test('a task answer with a client_id adds one note, however often it is sent', async () => {
+  const e = setup();
+  addTask(e.db, { id: 't1', title: 'T', state: 'waiting_human' }, e.clock);
+  addNote(e.db, { task: 't1', author: 'planner', kind: 'question', body: 'Which?' }, e.clock);
+  const id = (await (await e.app.request('/__ab/board')).json()).decisions.find((x: any) => x.id.startsWith('task:t1:')).id;
+  for (let i = 0; i < 3; i++) assert.equal((await e.post('/__ab/webhook', answerOf(id, 'c-task', { answer: 'custom', answer_label: 'Blue', custom_text: 'Blue' }))).status, 200);
+  assert.equal((e.db.prepare("SELECT COUNT(*) AS n FROM notes WHERE task_id = 't1' AND author = 'human'").get() as any).n, 1);
+});
+
+test('a write for a closed card is refused with 409 card_closed and applied nowhere', async () => {
+  const e = setup();
+  e.put('board', {
+    updated_at: 'x', glance: { waiting: [], tickets: [], others: [], mine: [] },
+    decisions: [card('open'), card('done', { answer: 'a' }), card('old', { superseded_by: 'new' }), card('new')],
+  });
+  e.db.prepare('INSERT INTO archive_cards (card_id, json, archived_at) VALUES (?, ?, ?)').run('gone', '{}', 'x');
+  for (const id of ['done', 'old', 'gone']) {
+    const r = await e.post('/__ab/webhook', answerOf(id, `c-${id}`));
+    assert.deepEqual([r.status, await r.json()], [409, { error: 'card_closed' }], id);
+  }
+  // notes and review answers on those cards too, and the 409 is replayed for the same client_id
+  const note = await e.post('/__ab/webhook', { event: 'item.message', message_id: 'm1', item_id: 'old', item_section: 'decision', text: 'hi', sent_at: 'x', client_id: 'c-note' });
+  assert.equal(note.status, 409);
+  const rev = await e.post('/__ab/webhook', { event: 'review.answer', decision_id: 'old:1', card_id: 'old', finding: 1, repo: 'o/r', pr: 1, comment_id: 'x', action: 'post', answered_at: 'x', client_id: 'c-rev' });
+  assert.equal(rev.status, 409);
+  assert.equal((await e.post('/__ab/webhook', answerOf('done', 'c-done'))).status, 409);
+  // the replacement card is untouched and still open
+  assert.equal(e.up.length, 0);
+  assert.equal(e.ab.length, 0);
+  assert.equal((await e.post('/__ab/webhook', answerOf('new', 'c-new'))).status, 200);
+});
+
+test('a second client answering a card the first already answered is refused, the first stays applied', async () => {
+  const e = setup();
+  e.put('board', { updated_at: 'x', decisions: [card('d1')], glance: { waiting: [], tickets: [], others: [], mine: [] } });
+  assert.equal((await e.post('/__ab/webhook', answerOf('d1', 'c-first'))).status, 200);
+  const r = await e.post('/__ab/webhook', answerOf('d1', 'c-second', { answer: 'b', answer_label: 'B' }));
+  assert.deepEqual([r.status, await r.json()], [409, { error: 'card_closed' }]);
+  assert.equal(e.up.length, 1);
+  assert.equal((await e.post('/__ab/webhook', answerOf('d1', 'c-first'))).status, 200);
+});
+
+test('a closed derived task card is refused too', async () => {
+  const e = setup();
+  addTask(e.db, { id: 't2', title: 'T', state: 'waiting_human' }, e.clock);
+  addNote(e.db, { task: 't2', author: 'planner', kind: 'question', body: 'Which?' }, e.clock);
+  const id = (await (await e.app.request('/__ab/board')).json()).decisions.find((x: any) => x.id.startsWith('task:t2:')).id;
+  assert.equal((await e.post('/__ab/webhook', answerOf(id, 'c-a'))).status, 200);
+  assert.equal((await e.post('/__ab/webhook', answerOf(id, 'c-b'))).status, 409);
 });
 
 test('a cross-site write to the board routes is refused', async () => {

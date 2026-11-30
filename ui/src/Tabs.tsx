@@ -3,6 +3,7 @@ import App, { type View } from "./App";
 import { hasProject } from "./project";
 import { ProjectTab, ProjectTabLabel } from "./ProjectTab";
 import { useLiveProject } from "./useLiveBoard";
+import { OfflineBanner } from "./OfflineBanner";
 import type { Project } from "./data/types";
 
 const BOARD_VIEWS: View[] = ["home", "mine", "others"]; // "tickets" is hidden for now; add it back with LINEAR_FEED_ENABLED to restore My tickets.
@@ -63,6 +64,8 @@ export default function Tabs() {
   };
 
   return (
+    <>
+    <OfflineBanner />
     <App
       view={route.view}
       focus={route.focus}
@@ -71,5 +74,6 @@ export default function Tabs() {
       project={project && hasProject(project) ? <ProjectTab data={project} /> : undefined}
       projectLabel={project && hasProject(project) ? <ProjectTabLabel data={project} /> : undefined}
     />
+    </>
   );
 }

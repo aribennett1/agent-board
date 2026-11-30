@@ -357,7 +357,32 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
   });
 
 
+  // Why a write must not be applied: the card it is about is closed (answered, archived, cleared, superseded or gone from the
+  // task list). A card the board has never heard of is not refused: the write goes through as it always did.
+  const closedCard = (id: string, clientId: string | null): boolean => {
+    // Answered by someone else through this route, whose answer the board document may not show yet.
+    if (db.prepare('SELECT 1 FROM client_writes WHERE decision_id = ? AND final = 1 AND client_id != ?').get(id, clientId ?? '')) return true;
+    const d = ((doc(db, 'board')?.decisions ?? []) as Json[]).find((x) => x?.id === id);
+    if (d) return Boolean(d.superseded_by || d.answer);
+    if (derivedTarget(db, id)) return !derivedDecisions(db).some((x) => x.id === id);
+    return Boolean(db.prepare('SELECT 1 FROM archive_cards WHERE card_id = ?').get(id));
+  };
+  const cardOf = (p: Json): string | null => {
+    if (p.event === 'review.answer') return isId(p.card_id) ? p.card_id : null;
+    if (p.event === 'item.message') return p.item_section === 'decision' && isId(p.item_id) ? p.item_id : null;
+    return p.event === 'decision.answered' || p.event === 'decision.not_relevant' ? (isId(p.decision_id) ? p.decision_id : null) : null;
+  };
+  const isFinalWrite = (p: Json) => storesAnswer(p) || p.event === 'decision.not_relevant' || (p.event === 'review.answer' && (p.action === 'post' || p.action === 'skip'));
+  // The browser's outbox sends its id in X-Client-Id; a client_id field in the payload works too.
+  const clientIdOf = (p: Json, header?: string): string | null => {
+    const id = header || p.client_id;
+    return isId(id) && id.length <= 100 ? id : null;
+  };
+  const inFlight = new Map<string, Promise<Response>>();
+
   // Forwards a board payload to the wake webhook with the server-side URL and auth. Replies only {status}.
+  // A write with a client_id (the browser's outbox) is applied once: the same id again gets the first reply back, and a write
+  // for a closed card is refused with 409 {error:'card_closed'} and applied nowhere.
   app.post('/__ab/webhook', async (c) => {
     const reply = (code: number, status: number | null) => c.json({ status }, code as 200);
     if (!jsonOnly(c.req.header('Content-Type'))) return reply(415, null);
@@ -370,19 +395,52 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     } catch {
       return reply(400, null);
     }
+    const cid = clientIdOf(p, c.req.header('X-Client-Id'));
+    if (!cid) return handleWrite(c, p, raw, null);
+    const seen = db.prepare('SELECT code, reply FROM client_writes WHERE client_id = ?').get(cid) as { code: number | null; reply: string | null } | undefined;
+    if (seen?.code != null) return c.json(JSON.parse(seen.reply ?? 'null'), seen.code as 200);
+    const running = inFlight.get(cid);
+    if (running) return (await running).clone();
+    const job = handleWrite(c, p, raw, cid, Boolean(seen));
+    inFlight.set(cid, job);
+    try {
+      return (await job).clone();
+    } finally {
+      inFlight.delete(cid);
+    }
+  });
+
+  async function handleWrite(c: any, p: Json, raw: string, cid: string | null, retry = false): Promise<Response> {
+    const finish = (code: number, json: Json) => {
+      // 5xx means nothing reached the receiver: leave the write open so a retry forwards again (the local part is not redone).
+      if (cid && code < 500) db.prepare('UPDATE client_writes SET code = ?, reply = ? WHERE client_id = ?').run(code, JSON.stringify(json), cid);
+      return c.json(json, code as 200);
+    };
+    const reply = (code: number, status: number | null) => finish(code, { status });
     const msgId = p.event === 'item.message' && isId(p.message_id) ? p.message_id : null;
     if (msgId && db.prepare('SELECT 1 FROM ui_delivered WHERE message_id = ?').get(msgId)) return reply(200, 200);
+
+    if (cid && !retry) {
+      const card = cardOf(p);
+      const closed = card !== null && closedCard(card, cid);
+      // The claim is written before anything awaits, so two clients racing for one card cannot both get through.
+      db.prepare('INSERT INTO client_writes (client_id, decision_id, event, final, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run(cid, card ?? (isStr(p.decision_id) ? p.decision_id : null), String(p.event), !closed && isFinalWrite(p) ? 1 : 0, clock.now().toISOString());
+      if (closed) return finish(409, { error: 'card_closed' });
+    }
 
     // Task questions and cards are answered on the board itself: the answer becomes a note that wakes the owner.
     const target = derivedTarget(db, p.decision_id);
     let local = false;
     if (target && (p.event === 'decision.answered' || p.event === 'decision.clarify' || p.event === 'decision.not_relevant')) {
-      const text = payloadText(p);
-      if (text.trim()) addNote(db, { task: target.task, author: 'human', kind: p.event === 'decision.answered' ? 'answer' : 'info', body: text }, clock);
-      // A revise note never gives the card an answer (src/card-lifecycle.ts); everything else he answers does.
-      const final = storesAnswer(p);
-      if (final) markDerived(db, p.decision_id, 'answered_at', clock.now().toISOString());
-      if (target.card && p.event !== 'decision.clarify' && (p.event !== 'decision.answered' || final)) db.prepare('UPDATE cards SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL').run(clock.now().toISOString(), target.card);
+      if (!retry) {
+        const text = payloadText(p);
+        if (text.trim()) addNote(db, { task: target.task, author: 'human', kind: p.event === 'decision.answered' ? 'answer' : 'info', body: text }, clock);
+        // A revise note never gives the card an answer (src/card-lifecycle.ts); everything else he answers does.
+        const final = storesAnswer(p);
+        if (final) markDerived(db, p.decision_id, 'answered_at', clock.now().toISOString());
+        if (target.card && p.event !== 'decision.clarify' && (p.event !== 'decision.answered' || final)) db.prepare('UPDATE cards SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL').run(clock.now().toISOString(), target.card);
+      }
       local = true;
     }
 
@@ -404,7 +462,7 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     if (!r.hook) return local ? reply(200, 200) : reply(503, null);
     if (local && (r.status === null || r.status >= 400)) return reply(200, 200); // the board already took it; the assistant copy failed
     return r.status === null ? reply(502, null) : reply(200, r.status);
-  });
+  }
 
   app.post('/__ab/ask', async (c) => {
     if (!jsonOnly(c.req.header('Content-Type'))) return c.body(null, 415);
@@ -498,7 +556,7 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
   });
 
   // The built UI (npm run build). index.html gets the display settings injected; never the webhook URL or auth.
-  const types: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.woff': 'font/woff', '.png': 'image/png', '.json': 'application/json' };
+  const types: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.woff': 'font/woff', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json' };
   const indexHtml = () => {
     const file = join(distDir, 'index.html');
     if (!existsSync(file)) return null;

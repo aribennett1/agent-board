@@ -1,5 +1,6 @@
 import type { Board, Choice, Decision } from "./data/types";
 import type { MessagePayload } from "./messages";
+import { createOutbox, idbStore, type Outbox, type OutboxItem, type OutboxKind, type OutboxStore, type SendOutcome } from "./outbox";
 
 // App answers live in localStorage under this key until the board file records an answer for the decision.
 export const STORAGE_KEY = "action-board:app-answers";
@@ -16,6 +17,9 @@ export const RETRY_DELAYS_MS = [0, 500, 1500];
 export const MESSAGES_KEY = "action-board:messages";
 // Delivered notes beyond this many are dropped, oldest first; undelivered ones are always kept.
 export const MESSAGE_RETENTION = 200;
+// The old localStorage queue of review answers and revise notes. Read once to move what is in it into the outbox
+// (src/outbox.ts, IndexedDB), then removed.
+export const QUEUE_KEY = "action-board:offline-queue";
 const TIMEOUT_MS = 15000;
 
 // the owner's side of the conversation is stored in the board. The dev server's webhook fallback records it; a send
@@ -65,6 +69,8 @@ export type NotRelevantPayload = {
 export type ReviewAction = "post" | "skip" | "note";
 export type ReviewPayload = {
   event: "review.answer";
+  // Not sent in the body: the outbox's id for a click travels in the X-Client-Id header (src/outbox.ts).
+  client_id?: string;
   // review:<repo>#<pr>:<comment_id>, or <card_id>:<finding> for an ops review card finding.
   decision_id: string;
   // ops review card id, when this answer is one finding on that card.
@@ -204,7 +210,8 @@ export type NotRelevantReport = {
 export type DeliveryReport = AnswerReport | MessageReport | ClarifyReport | NotRelevantReport | ReviewReport;
 
 // How a clarify (or not relevant) request ended: ok means a 2xx from the receiver within one retry cycle.
-export type ClarifyResult = { ok: boolean; http: number | null; via: DeliveryVia };
+// offline: the board itself was unreachable (nothing was sent). queued: the request is in the outbox and goes out on reconnect.
+export type ClarifyResult = { ok: boolean; http: number | null; via: DeliveryVia; offline?: boolean; queued?: boolean; /** The server said the card is closed (409). */ closed?: boolean };
 export type NotRelevantResult = ClarifyResult;
 
 export type DeliveryReporter = (report: DeliveryReport) => unknown;
@@ -228,8 +235,13 @@ export type DeliveryDeps = {
   delaysMs?: number[];
   onChange?: (answers: AppAnswers) => void;
   onMessagesChange?: (messages: AppMessages) => void;
+  /** Where the outbox keeps its items. Default: IndexedDB (memory when the browser has none). */
+  outboxStore?: OutboxStore;
+  uuid?: () => string;
   // Called once after every POST attempt. Defaults to logReporter(fetch).
   report?: DeliveryReporter;
+  // Told whether the board answered each POST (false: network error, timeout or a proxy 5xx).
+  onReach?: (ok: boolean) => void;
 };
 
 export function buildPayload(decision: Decision, pick: AppChoice, now: Date, toBot?: string): WebhookPayload {
@@ -267,6 +279,9 @@ export function buildNotRelevantPayload(decision: Decision, now: Date): NotRelev
     cleared_at: now.toISOString(),
   };
 }
+
+// A 4xx is a rejection: retrying cannot help, so the record stays failed and is never sent again. 408 and 429 say try later.
+const isRejected = (http: number | null) => http !== null && http >= 400 && http < 500 && http !== 408 && http !== 429;
 
 function loadRecords<R>(storage: KeyValueStorage, key: string): Record<string, R> {
   try {
@@ -324,8 +339,10 @@ export function pruneMessages(messages: AppMessages, max = MESSAGE_RETENTION): A
 }
 
 // Header marker text, or null when there is nothing to report.
-export function deliveryMarker(answers: Record<string, { status: DeliveryStatus }>, webhookConfigured: boolean): string | null {
+export function deliveryMarker(answers: Record<string, { status: DeliveryStatus }>, webhookConfigured: boolean, offline = false): string | null {
   const recs = Object.values(answers);
+  const queued = recs.filter((r) => r.status === "pending").length;
+  if (offline && webhookConfigured && queued) return `${queued} ${queued === 1 ? "answer" : "answers"} queued, will send when back`;
   if (!webhookConfigured) {
     return recs.some((r) => r.status !== "delivered") ? "Webhook not set up (AGENT_BOARD_WEBHOOK_URL)" : null;
   }
@@ -338,6 +355,7 @@ export function createDelivery(deps: DeliveryDeps) {
   const now = deps.now ?? (() => new Date());
   const delays = deps.delaysMs ?? RETRY_DELAYS_MS;
   const reporter = deps.report ?? logReporter(deps.fetch);
+  const enabled = () => (typeof deps.enabled === "function" ? deps.enabled() : deps.enabled) !== false;
 
   // Observability only: errors are swallowed so reporting can never affect delivery.
   function report(entry: DeliveryReport) {
@@ -350,145 +368,222 @@ export function createDelivery(deps: DeliveryDeps) {
 
   // One POST, always through the server, which holds the webhook URL and auth and forwards it.
   // Returns the receiver's HTTP status (null if it never answered).
-  async function post(body: string): Promise<{ http: number | null; via: DeliveryVia }> {
+  // offline: the board never answered (error, timeout, or a proxy's non-JSON 5xx). A 4xx is a rejection, kept as http.
+  // closed: the board refused the write because its card is closed (409 card_closed).
+  async function post(body: string, clientId?: string): Promise<{ http: number | null; via: DeliveryVia; offline: boolean; closed: boolean }> {
     try {
       const res = await deps.fetch(deps.fallbackUrl, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        // The client id travels in a header, so the body the assistant is sent stays exactly what he wrote.
+        headers: { "Content-Type": "application/json", ...(clientId ? { "X-Client-Id": clientId } : {}) },
         body,
         signal: AbortSignal.timeout(TIMEOUT_MS),
       });
       const data = await res.json().catch(() => null);
-      return { http: typeof data?.status === "number" ? data.status : null, via: "fallback" };
+      const offline = data === null && res.status >= 500;
+      deps.onReach?.(!offline);
+      const http = typeof data?.status === "number" ? data.status : res.status >= 400 && res.status < 500 ? res.status : null;
+      return { http, via: "fallback", offline, closed: res.status === 409 && data?.error === "card_closed" };
     } catch {
-      return { http: null, via: "fallback" };
+      deps.onReach?.(false);
+      return { http: null, via: "fallback", offline: true, closed: false };
     }
   }
 
-  // A stored queue of payloads under one localStorage key, delivered with the shared retry cycle.
-  // At most one cycle per id runs at a time, and a delivered record is never posted again.
-  function queue<P>(
-    load: () => Record<string, DeliveryRecord<P>>,
-    save: (recs: Record<string, DeliveryRecord<P>>) => void,
-    onChange: ((recs: Record<string, DeliveryRecord<P>>) => void) | undefined,
-    describe: (id: string, payload: P) => Omit<AnswerReport, keyof Outcome> | Omit<MessageReport, keyof Outcome>,
-  ) {
-    const inFlight = new Set<string>();
-
-    function write(recs: Record<string, DeliveryRecord<P>>) {
+  // The answers and messages stored in localStorage are what the cards read (this browser's own record of what he said);
+  // the outbox is what sends them. Every outcome is copied onto the record.
+  type Rec<P> = DeliveryRecord<P>;
+  function recordStore<P>(load: () => Record<string, Rec<P>>, save: (r: Record<string, Rec<P>>) => void, onChange: ((r: Record<string, Rec<P>>) => void) | undefined) {
+    const write = (recs: Record<string, Rec<P>>) => {
       save(recs);
       onChange?.(recs);
-    }
+    };
+    return {
+      load,
+      write,
+      update(id: string, fn: (rec: Rec<P>) => Rec<P>) {
+        const recs = load();
+        if (recs[id]) write({ ...recs, [id]: fn(recs[id]) });
+      },
+    };
+  }
+  const answers = recordStore<WebhookPayload>(() => loadAnswers(deps.storage), (r) => saveAnswers(deps.storage, r), deps.onChange);
+  const messages = recordStore<MessagePayload>(() => loadMessages(deps.storage), (r) => saveMessages(deps.storage, r), deps.onMessagesChange);
 
-    function update(id: string, fn: (rec: DeliveryRecord<P>) => DeliveryRecord<P>) {
-      const recs = load();
-      if (!recs[id]) return;
-      write({ ...recs, [id]: fn(recs[id]) });
-    }
+  const describe = (item: OutboxItem): DeliveryReport =>
+    item.kind === "message"
+      ? ({ event: "item.message", message_id: item.key, item_id: String((item.payload as MessagePayload).item_id), item_section: String((item.payload as MessagePayload).item_section) } as MessageReport)
+      : item.kind === "review"
+        ? ({ event: "review.answer", decision_id: item.key } as ReviewReport)
+        : ({ event: "decision.answered", decision_id: item.key, answer: (item.payload as WebhookPayload).answer, answer_label: (item.payload as WebhookPayload).answer_label } as AnswerReport);
 
-    // Runs one delivery cycle for a stored record. Without a webhook URL it leaves the record pending.
-    async function deliver(id: string): Promise<void> {
-      if ((typeof deps.enabled === "function" ? deps.enabled() : deps.enabled) === false || inFlight.has(id)) return;
-      inFlight.add(id);
-      try {
-        for (let i = 0; i < delays.length; i++) {
-          if (delays[i] > 0) await deps.sleep(delays[i]);
-          const rec = load()[id];
-          if (!rec || rec.status === "delivered") return;
-          const { http, via } = await post(JSON.stringify(rec.payload));
-          const ok = http !== null && http >= 200 && http < 300;
-          const last = i === delays.length - 1;
-          const at = now().toISOString();
-          let attempt = rec.attempts + 1;
-          update(id, (r) => {
-            attempt = r.attempts + 1;
-            return {
-              ...r,
-              attempts: attempt,
-              last_http: http,
-              last_at: at,
-              status: ok ? "delivered" : last ? "failed" : r.status,
-            };
-          });
-          report({ ...describe(id, rec.payload), http, via, attempt, status: ok ? "delivered" : last ? "failed" : "retrying", at } as DeliveryReport);
-          if (ok) return;
-        }
-      } finally {
-        inFlight.delete(id);
-      }
+  // One outbox item, sent with the shared retry cycle. offline: nothing reached the board. Anything that is not a 2xx,
+  // a rejection or a closed card is tried again on the next flush (answers and notes) or ends as failed (review answers).
+  async function sendItem(item: OutboxItem): Promise<SendOutcome> {
+    const isRecord = item.kind === "answer" || item.kind === "message";
+    const update = (fn: (rec: Rec<any>) => Rec<any>) => (item.kind === "answer" ? answers : item.kind === "message" ? messages : null)?.update(item.key, fn);
+    if (isRecord && !enabled()) return { kind: "retry", http: null }; // no webhook yet: stays queued, nothing is sent
+    const body = JSON.stringify(item.payload);
+    let http: number | null = null;
+    for (let i = 0; i < delays.length; i++) {
+      if (delays[i] > 0) await deps.sleep(delays[i]);
+      const r = await post(body, item.id);
+      if (r.offline) return { kind: "offline" };
+      http = r.http;
+      const ok = http !== null && http >= 200 && http < 300;
+      const rejected = r.closed || isRejected(http);
+      const last = i === delays.length - 1 || rejected;
+      const at = now().toISOString();
+      let attempt = item.attempts + 1;
+      update((rec) => {
+        attempt = rec.attempts + 1;
+        return { ...rec, attempts: attempt, last_http: http, last_at: at, status: ok ? "delivered" : last ? "failed" : rec.status };
+      });
+      report({ ...describe(item), http, via: r.via, attempt, status: ok ? "delivered" : last ? "failed" : "retrying", at } as DeliveryReport);
+      if (ok) return { kind: "sent", http };
+      if (r.closed) return { kind: "closed", http: 409 };
+      if (rejected) return { kind: "rejected", http };
     }
-
-    return { write, deliver };
+    return isRecord ? { kind: "retry", http } : { kind: "rejected", http };
   }
 
-  const answers = queue<WebhookPayload>(
-    () => loadAnswers(deps.storage),
-    (recs) => saveAnswers(deps.storage, recs),
-    deps.onChange,
-    (id, p) => ({ event: "decision.answered", decision_id: id, answer: p.answer, answer_label: p.answer_label }),
-  );
+  const box: Outbox = createOutbox({ store: deps.outboxStore ?? idbStore(), send: sendItem, now: deps.now, uuid: deps.uuid });
 
-  const messages = queue<MessagePayload>(
-    () => loadMessages(deps.storage),
-    (recs) => saveMessages(deps.storage, recs),
-    deps.onMessagesChange,
-    (id, p) => ({ event: "item.message", message_id: id, item_id: p.item_id, item_section: p.item_section }),
-  );
+  const queuedItem = (kind: OutboxKind, key: string) => box.items().find((i) => i.kind === kind && i.key === key && i.state === "queued");
 
-  // Stores a new app answer as pending, then delivers it.
-  function answer(payload: WebhookPayload): Promise<void> {
-    // A revise note is not an answer: storing it would close the card here. Deliver it unstored instead.
-    if (payload.action === "revise") return sendOnce(payload).then(() => undefined);
-    const recs = loadAnswers(deps.storage);
+  // Puts a stored record in the outbox if it is not there (records from before the outbox, or from another page load).
+  // One at a time, so two callers asking for the same record cannot both find it missing.
+  let chain: Promise<unknown> = Promise.resolve();
+  const ensureQueued = (kind: "answer" | "message", key: string, payload: WebhookPayload | MessagePayload): Promise<void> => {
+    const run = chain.then(() => addIfMissing(kind, key, payload));
+    chain = run.catch(() => undefined);
+    return run;
+  };
+  async function addIfMissing(kind: "answer" | "message", key: string, payload: WebhookPayload | MessagePayload) {
+    await box.load();
+    if (kind === "message" ? box.items().some((i) => i.kind === kind && i.key === key) : queuedItem(kind, key)) return;
+    const p = payload as unknown as Record<string, string>;
+    await box.enqueue({ kind, key, label: kind === "message" ? p.text : p.question, payload: payload as unknown as Record<string, unknown>, clicked_at: p.answered_at ?? p.sent_at });
+  }
+
+  // Stores a new app answer as pending, puts it in the outbox, then sends what is queued.
+  async function answer(payload: WebhookPayload): Promise<void> {
+    // A revise note is not an answer: storing it would close the card here. It goes through the outbox unstored.
+    if (payload.action === "revise") return void (await sendQueued(payload, "revise"));
     answers.write({
-      ...recs,
+      ...loadAnswers(deps.storage),
       [payload.decision_id]: { payload, status: "pending", attempts: 0, last_http: null, last_at: null },
     });
-    return answers.deliver(payload.decision_id);
+    await box.enqueue({ kind: "answer", key: payload.decision_id, label: payload.question, payload: payload as unknown as Record<string, unknown>, clicked_at: payload.answered_at });
+    return box.flush();
   }
 
-  // Drops answers the file has taken over, then retries everything still pending or failed.
+  // Moves the old localStorage review queue into the outbox, once.
+  async function adoptOldQueue() {
+    let old: { payload: ReviewPayload | WebhookPayload }[] = [];
+    try {
+      const q = JSON.parse(deps.storage.getItem(QUEUE_KEY) ?? "[]");
+      old = Array.isArray(q) ? q : [];
+    } catch {
+      old = [];
+    }
+    if (!old.length) return;
+    deps.storage.setItem(QUEUE_KEY, "[]");
+    for (const { payload } of old) {
+      if (!payload || typeof payload !== "object") continue;
+      const kind: OutboxKind = payload.event === "review.answer" ? "review" : "revise";
+      await box.enqueue({ kind, key: payload.decision_id, label: describeLabel(payload), payload: payload as unknown as Record<string, unknown>, clicked_at: (payload as ReviewPayload).answered_at });
+    }
+  }
+  const describeLabel = (p: ReviewPayload | WebhookPayload) => (p.event === "review.answer" ? `${p.repo} #${p.pr}` : p.question);
+
+  // Drops answers the file has taken over (and their queued sends), then sends everything still pending or failed.
   async function deliverPending(board: Board): Promise<void> {
     const before = loadAnswers(deps.storage);
     const recs = reconcile(before, board);
-    if (Object.keys(recs).length !== Object.keys(before).length) answers.write(recs);
-    const due = Object.entries(recs).filter(([, r]) => r.status !== "delivered");
-    await Promise.all(due.map(([id]) => answers.deliver(id)));
+    if (Object.keys(recs).length !== Object.keys(before).length) {
+      answers.write(recs);
+      await box.load();
+      for (const id of Object.keys(before)) if (!recs[id]) for (const i of box.items()) if (i.kind === "answer" && i.key === id && i.state === "queued") await box.dismiss(i.id);
+    }
+    for (const [id, r] of Object.entries(recs)) if (r.status !== "delivered" && !isRejected(r.last_http)) await ensureQueued("answer", id, r.payload);
+    await adoptOldQueue();
+    await box.flush();
   }
 
-  // Stores a new message as pending (once per message_id), then delivers it.
-  function message(payload: MessagePayload): Promise<void> {
+  // Stores a new message as pending (once per message_id), puts it in the outbox, then sends what is queued.
+  async function message(payload: MessagePayload): Promise<void> {
     const recs = loadMessages(deps.storage);
     if (!recs[payload.message_id]) {
       messages.write(
         pruneMessages({ ...recs, [payload.message_id]: { payload, status: "pending", attempts: 0, last_http: null, last_at: null } }),
       );
     }
-    return messages.deliver(payload.message_id);
+    await ensureQueued("message", payload.message_id, payload);
+    return box.flush();
   }
 
-  // Retries every message still pending or failed. Messages are never dropped because of board contents.
+  // Sends every message still pending or failed. Messages are never dropped because of board contents.
   async function deliverPendingMessages(): Promise<void> {
-    const due = Object.entries(loadMessages(deps.storage)).filter(([, r]) => r && r.status !== "delivered" && r.payload);
-    await Promise.all(due.map(([id]) => messages.deliver(id)));
+    for (const [id, r] of Object.entries(loadMessages(deps.storage))) if (r && r.status !== "delivered" && r.payload && !isRejected(r.last_http)) await ensureQueued("message", id, r.payload);
+    await box.flush();
+  }
+
+  async function deliverMessage(id: string): Promise<void> {
+    const r = loadMessages(deps.storage)[id];
+    if (r && r.status !== "delivered" && r.payload && !isRejected(r.last_http)) await ensureQueued("message", id, r.payload);
+    await box.flush();
+  }
+
+  async function deliver(id: string): Promise<void> {
+    const r = loadAnswers(deps.storage)[id];
+    if (r && r.status !== "delivered" && !isRejected(r.last_http)) await ensureQueued("answer", id, r.payload);
+    await box.flush();
   }
 
   // Sends one unstored request with the shared retry cycle and resolves with how it ended.
   // Each attempt is reported with the event and decision id only, never the question or context text.
-  async function sendOnce(payload: ClarifyPayload | NotRelevantPayload | ReviewPayload | WebhookPayload): Promise<ClarifyResult> {
+  async function sendOnce(payload: ClarifyPayload | NotRelevantPayload): Promise<ClarifyResult> {
     const body = JSON.stringify(payload);
     let result: ClarifyResult = { ok: false, http: null, via: "direct" };
     for (let i = 0; i < delays.length; i++) {
       if (delays[i] > 0) await deps.sleep(delays[i]);
-      const { http, via } = await post(body);
+      const { http, via, offline } = await post(body);
+      if (offline) return { ok: false, http: null, via, offline: true };
       const ok = http !== null && http >= 200 && http < 300;
-      const last = i === delays.length - 1;
+      const last = i === delays.length - 1 || isRejected(http);
       result = { ok, http, via };
-      const head = payload.event === "decision.answered" ? { answer: payload.answer, answer_label: payload.answer_label } : {};
-      report({ event: payload.event, decision_id: payload.decision_id, ...head, http, via, attempt: i + 1, status: ok ? "delivered" : last ? "failed" : "retrying", at: now().toISOString() } as DeliveryReport);
-      if (ok) break;
+      report({ event: payload.event, decision_id: payload.decision_id, http, via, attempt: i + 1, status: ok ? "delivered" : last ? "failed" : "retrying", at: now().toISOString() } as DeliveryReport);
+      if (ok || last) break;
     }
     return result;
+  }
+
+  // Review answers and revise notes: in the outbox the moment he clicks. This resolves once the item has been tried: sent,
+  // queued (the board is unreachable; it goes out in order on reconnect), closed (409) or failed.
+  async function sendQueued(payload: ReviewPayload | WebhookPayload, kind: "review" | "revise"): Promise<ClarifyResult> {
+    const item = await box.enqueue({ kind, key: payload.decision_id, label: describeLabel(payload), payload: payload as unknown as Record<string, unknown>, clicked_at: payload.answered_at });
+    await box.flush();
+    if (box.get(item.id)?.last_at === null) await box.flush(); // the flush that was running had already finished its pass
+    const cur = box.get(item.id) ?? item;
+    if (cur.state === "sent") return { ok: true, http: cur.last_http, via: "fallback" };
+    if (cur.state === "closed") return { ok: false, http: 409, via: "fallback", closed: true };
+    if (cur.state === "failed") return { ok: false, http: cur.last_http, via: "fallback" };
+    return { ok: false, http: null, via: "fallback", offline: true, queued: true };
+  }
+
+  // Forget a not-delivered item and the local record that hid its card.
+  async function dismiss(id: string): Promise<void> {
+    const item = box.get(id);
+    if (!item) return;
+    await box.dismiss(id);
+    if (item.kind === "answer") {
+      const recs = loadAnswers(deps.storage);
+      if (recs[item.key] && recs[item.key].status !== "delivered") {
+        const { [item.key]: _gone, ...rest } = recs;
+        answers.write(rest);
+      }
+    }
   }
 
   // "Explain this better". Nothing is stored.
@@ -496,15 +591,21 @@ export function createDelivery(deps: DeliveryDeps) {
   // "Not relevant anymore". Nothing is stored; the caller clears the card only when this is ok.
   const notRelevant = (payload: NotRelevantPayload): Promise<NotRelevantResult> => sendOnce(payload);
 
-  // A review comment answer (post, skip or note). Nothing is stored; the caller marks the comment once this is ok.
-  const review = (payload: ReviewPayload): Promise<ClarifyResult> => sendOnce(payload);
+  // A review comment answer (post, skip or note), through the outbox. The caller marks the comment from the result.
+  const review = (payload: ReviewPayload): Promise<ClarifyResult> => sendQueued(payload, "review");
 
   // A revise note on a draft card. Never stored with the answers: a stored answer would close the card in this browser,
   // and a revise keeps it open until the bot redrafts. The board parks the note on the card (revise_pending).
   const revise = (payload: WebhookPayload): Promise<ClarifyResult> => {
     if (payload.action !== "revise") throw new Error("revise() takes only a revise payload");
-    return sendOnce(payload);
+    return sendQueued(payload, "revise");
   };
 
-  return { answer, clarify, notRelevant, review, revise, deliver: answers.deliver, deliverPending, message, deliverMessage: messages.deliver, deliverPendingMessages };
+  // Sends what the outbox holds (and first adopts the old localStorage queue).
+  const flushQueued = async (): Promise<void> => {
+    await adoptOldQueue();
+    await box.flush();
+  };
+
+  return { answer, clarify, notRelevant, review, revise, deliver, deliverPending, message, deliverMessage, deliverPendingMessages, flushQueued, dismiss, outbox: box };
 }

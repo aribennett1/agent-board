@@ -9,7 +9,7 @@ import { CardShell } from "./CardShell";
 
 // Per-comment state in the app: an answer in flight, the last answer that went through, or a failed send.
 export type ReviewLocal = {
-  status: "sending" | "posted" | "skipped" | "noted" | "failed";
+  status: "sending" | "queued" | "closed" | "posted" | "skipped" | "noted" | "failed";
   action?: ReviewAction;
   // When the answer went through (ISO).
   at?: string;
@@ -221,6 +221,8 @@ function CommentCard({
               </button>
             </>
           )}
+          {local?.status === "queued" && <span className="review-flag">Queued</span>}
+          {local?.status === "closed" && <span className="review-flag bad">Not delivered: card closed</span>}
           {local?.status === "failed" && (
             <span className="review-flag bad">Could not send, try again</span>
           )}

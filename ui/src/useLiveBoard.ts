@@ -3,6 +3,7 @@ import { afterLiveUpdate, beforeLiveUpdate, installInteractionTracker } from "./
 import { isBoard } from "./data/parse";
 import type { Ask, Board, Decision, ItemDetail, Project } from "./data/types";
 import { applyDelta, flattenBoard, isDelta, unflattenBoard, type Flat } from "./boardDelta";
+import { backoffMs, isOffline, loadSavedFeed, markReachable, saveFeed } from "./offline";
 import { createPoller as createLivePoller, type Poller as LivePoller } from "./useLiveRefresh";
 
 // Server routes: a small content hash (polled by useLiveRefresh), and the board (decisions, glance, details, project...).
@@ -24,6 +25,8 @@ export function createPoller(opts: {
   intervalMs?: number;
   wait?: (ms: number) => Promise<void>;
   doc?: Document;
+  onReach?: (ok: boolean) => void;
+  paused?: () => boolean;
 }): Poller {
   const fetchImpl = opts.fetchImpl ?? ((...a: Parameters<typeof fetch>) => fetch(...a));
   // The board as last loaded, in parts, so the next load can ask for just the change (boardDelta.ts).
@@ -134,28 +137,62 @@ let feed: Feed | null = null;
 let poller: Poller | null = null;
 const listeners = new Set<Listener>();
 let users = 0;
+let stopRetry = () => {};
 
 function subscribe(fn: Listener) {
   listeners.add(fn);
   return () => listeners.delete(fn);
 }
 
+const isFeed = (x: unknown): x is Feed => !!x && typeof x === "object" && isBoard((x as Feed).board);
+
 function startFeed() {
   users++;
   if (!poller) {
-    poller = createPoller({
+    const show = (next: Feed) => {
+      // Note what is on screen so the layout effect in useLiveBoard can hold it still once React commits.
+      if (typeof document !== "undefined") beforeLiveUpdate(document);
+      feed = next;
+      for (const fn of listeners) fn();
+    };
+    // While the server is down: show the saved copy if nothing is on screen yet, and retry with backoff.
+    let failures = 0;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const p: Poller = createPoller({
       apply: (next) => {
-        // Note what is on screen so the layout effect in useLiveBoard can hold it still once React commits.
-        if (typeof document !== "undefined") beforeLiveUpdate(document);
-        feed = next;
-        for (const fn of listeners) fn();
+        show(next);
+        saveFeed(next);
+      },
+      paused: isOffline,
+      onReach: (ok) => {
+        clearTimeout(retry);
+        markReachable(ok);
+        if (ok) return void (failures = 0);
+        const saved = feed ? null : loadSavedFeed(isFeed);
+        if (saved) show(saved);
+        retry = setTimeout(() => void p.checkVersion(), backoffMs(failures++));
       },
     });
-    void poller.start();
+    poller = p;
+    // Back on the network or on the tab: try now instead of waiting out the backoff.
+    const now = () => {
+      if (!isOffline()) return;
+      failures = 0;
+      void p.checkVersion();
+    };
+    window.addEventListener("online", now);
+    window.addEventListener("focus", now);
+    stopRetry = () => {
+      clearTimeout(retry);
+      window.removeEventListener("online", now);
+      window.removeEventListener("focus", now);
+    };
+    void p.start();
   }
   return () => {
     users--;
     if (users === 0) {
+      stopRetry();
       poller?.destroy();
       poller = null;
     }
@@ -164,6 +201,7 @@ function startFeed() {
 
 /** Test hook: forget the shared feed between renders. */
 export function resetLiveFeed() {
+  stopRetry();
   poller?.destroy();
   poller = null;
   feed = null;

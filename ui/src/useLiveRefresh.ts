@@ -44,6 +44,10 @@ export type PollerOptions<T> = {
   intervalMs?: number;
   wait?: (ms: number) => Promise<void>;
   doc?: Document;
+  /** Told after every check whether the server answered. */
+  onReach?: (ok: boolean) => void;
+  /** True skips the timed checks (the caller retries on its own schedule); focus still checks. */
+  paused?: () => boolean;
 };
 
 export function createPoller<T>(opts: PollerOptions<T>): Poller<T> {
@@ -64,6 +68,7 @@ export function createPoller<T>(opts: PollerOptions<T>): Poller<T> {
     try {
       state.checks++;
       const info = await versionInfo(fetchImpl, opts.versionPath);
+      opts.onReach?.(true);
       if (info.version === state.version) return;
       state.loads++;
       const data = await opts.load();
@@ -73,7 +78,10 @@ export function createPoller<T>(opts: PollerOptions<T>): Poller<T> {
       opts.apply(data);
       state.version = info.version;
     } catch (e) {
-      if (!state.dead) console.warn("Board update postponed", e);
+      if (!state.dead) {
+        console.warn("Board update postponed", e);
+        opts.onReach?.(false);
+      }
     } finally {
       state.busy = false;
     }
@@ -86,7 +94,9 @@ export function createPoller<T>(opts: PollerOptions<T>): Poller<T> {
   async function start() {
     await checkVersion();
     if (state.dead) return;
-    timer = setInterval(() => void checkVersion(), opts.intervalMs ?? POLL_MS);
+    timer = setInterval(() => {
+      if (!opts.paused?.()) void checkVersion();
+    }, opts.intervalMs ?? POLL_MS);
     doc.addEventListener("visibilitychange", onVisibility);
   }
 

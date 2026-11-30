@@ -1,5 +1,5 @@
 import { qaChipLabel } from "./prStatus";
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { board as bundledBoard } from "./data/board";
 import { useStaleBundle } from "./staleBundle";
 import type { Board, Decision, ItemDetail, MyPR, Priority, ReviewDraft } from "./data/types";
@@ -24,6 +24,7 @@ import {
   type AppMessages,
   isReviseChoice,
   type MessageRecord,
+  type ReviewAction,
   type ReviewPayload,
 } from "./delivery";
 import { buildMessagePayload, decisionItem, glanceItem, itemKey, newMessageId, slug, type BoardItem, type GlanceSection } from "./messages";
@@ -61,8 +62,11 @@ import {
 import { itemStatus, type StatusInput } from "./itemStatus";
 import { postText } from "./entities";
 import { recordAsk } from "./delivery";
+import { markReachable, onReconnect, useOffline } from "./offline";
+import { latestFor, setSharedOutbox, useOutboxItems } from "./outbox";
+import { OutboxChip, OutboxStrip } from "./OutboxStrip";
 import { setTicketSummaries } from "./ticketRefs";
-import { draftSummary, reviewKey, ReviewDrafts, type OnReview, type ReviewLocals } from "./ReviewDrafts";
+import { draftSummary, reviewKey, ReviewDrafts, type OnReview, type ReviewLocal, type ReviewLocals } from "./ReviewDrafts";
 import { effectivePriority, groupByPriority, PRIORITY_LABEL, PRIORITY_PATH, sortByPriority } from "./priority";
 import { headerDate } from "./stamp";
 import { useLiveBoard, useLiveReady } from "./useLiveBoard";
@@ -206,6 +210,8 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
   const notRelevantInFlight = useRef(new Set<string>());
   const notRelevantSent = useRef(new Set<string>());
 
+  const offline = useOffline().offline;
+
   const delivery = useMemo(
     () =>
       createDelivery({
@@ -216,9 +222,16 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
         fallbackUrl: FALLBACK_PATH,
         onChange: setAnswers,
         onMessagesChange: setMessages,
+        onReach: markReachable,
       }),
     [],
   );
+  // One outbox for the page: every answer, note and review answer is in it with its state (Queued / Sent / Not delivered).
+  useEffect(() => {
+    setSharedOutbox(delivery.outbox);
+    return () => setSharedOutbox(null);
+  }, [delivery]);
+  const outboxItems = useOutboxItems();
 
   // On load, after every live update of board.ts, and when the window comes back:
   // drop app answers the file has taken over, then retry any answer or message not yet delivered.
@@ -230,6 +243,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
     const retry = () => {
       if (liveReady) void delivery.deliverPending(board);
       void delivery.deliverPendingMessages();
+      void delivery.flushQueued();
     };
     const onVisible = () => {
       if (document.visibilityState === "visible") retry();
@@ -239,10 +253,17 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
       if (e.key === MESSAGES_KEY) setMessages(loadMessages(window.localStorage));
     };
     retry();
+    const stopReconnect = onReconnect(retry); // the server answered again: send what was queued
+    // Something is still queued while the server is reachable (the assistant's webhook was down): try again every 20 seconds.
+    const timer = setInterval(() => {
+      if (delivery.outbox.items().some((i) => i.state === "queued")) retry();
+    }, 20_000);
     window.addEventListener("focus", retry);
     document.addEventListener("visibilitychange", onVisible);
     window.addEventListener("storage", onStorage);
     return () => {
+      clearInterval(timer);
+      stopReconnect();
       window.removeEventListener("focus", retry);
       document.removeEventListener("visibilitychange", onVisible);
       window.removeEventListener("storage", onStorage);
@@ -487,7 +508,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
   );
   const queue = openDecisions.filter((d) => d.section !== "assistant");
   // Without a webhook, pending messages also explain the "not set up" marker.
-  const marker = deliveryMarker(webhookConfigured ? answers : { ...answers, ...messages }, webhookConfigured);
+  const marker = deliveryMarker(webhookConfigured ? answers : { ...answers, ...messages }, webhookConfigured, offline);
 
   // New layout: open chevrons by item key, and review answers that went through from this browser.
   const [expanded, setExpanded] = useState<Record<string, true>>({});
@@ -560,6 +581,31 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
     [delivery],
   );
 
+  // Records how a review answer ended (queued: waiting for the server) and keeps it across reloads.
+  const settleReview = useCallback((k: string, action: ReviewAction, how: "done" | "queued" | "failed" | "closed") => {
+    const local: ReviewLocal = how === "queued" ? { status: "queued", action } : how === "closed" ? { status: "closed", action } : how === "failed" ? { status: "failed", action } : { status: action === "post" ? "posted" : "skipped", action, at: new Date().toISOString() };
+    setReviewLocals((s) => {
+      const next: ReviewLocals = { ...s, [k]: local };
+      try {
+        window.localStorage.setItem(REVIEW_KEY, JSON.stringify(next));
+      } catch {
+        // Storage full or blocked: the board's own status still shows once the assistant records it.
+      }
+      return next;
+    });
+  }, []);
+  // A review answer that went out (or was refused) after a reconnect: the comment's state follows its outbox item.
+  useEffect(() => {
+    for (const i of outboxItems) {
+      if (i.kind !== "review" || i.state === "queued" || !i.key.startsWith("review:")) continue;
+      const action = i.payload.action as ReviewAction;
+      if (action === "note") continue;
+      const k = i.key.slice(7);
+      const want = i.state === "sent" ? (action === "post" ? "posted" : "skipped") : i.state;
+      if (reviewLocals[k]?.status !== want && (reviewLocals[k]?.status === "queued" || reviewLocals[k]?.status === "sending")) settleReview(k, action, i.state === "sent" ? "done" : i.state);
+    }
+  }, [outboxItems, reviewLocals, settleReview]);
+
   // Post, Skip, Edit then Post, or a note on a drafted review comment (comment null: the per-PR box).
   const onReview: OnReview = useCallback(
     async (d, c, action, text) => {
@@ -580,17 +626,10 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
         ...(c ? { severity: c.severity, path: c.path, line: c.line, body: postText(c.body) } : {}),
         answered_at: new Date().toISOString(),
       };
-      const { ok } = await delivery.review(payload);
-      if (action !== "note")
-        setReviewLocals((s) => {
-          const next: ReviewLocals = { ...s, [k]: ok ? { status: action === "post" ? "posted" : "skipped", action, at: new Date().toISOString() } : { status: "failed", action } };
-          try {
-            window.localStorage.setItem(REVIEW_KEY, JSON.stringify(next));
-          } catch {
-            // Storage full or blocked: the board's own status still shows once the assistant records it.
-          }
-          return next;
-        });
+      const { ok, queued, closed } = await delivery.review(payload);
+      if (action !== "note") settleReview(k, action, queued ? "queued" : ok ? "done" : closed ? "closed" : "failed");
+      if (queued) toast("Offline: queued, will send when back");
+      if (closed) toast("Not delivered: card closed");
       if (ok) toast(`${d.repo} #${d.pr}: ${action === "post" ? "sent to Assistant to post on GitHub" : action === "skip" ? "skipped" : "note sent to Assistant"}`);
       return ok;
     },
@@ -627,7 +666,10 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
       } catch {
         return false;
       }
-      const { ok } = await delivery.review(payload);
+      const { queued, ...res } = await delivery.review(payload);
+      const ok = res.ok || Boolean(queued); // queued counts: it goes out on reconnect
+      if (queued) toast("Offline: queued, will send when back");
+      if (res.closed) toast("Not delivered: card closed");
       if (ok) {
         findingGuards.current.add(guard);
         const label = finding === "all" ? "Don't post any" : findingAnswerLabel(action, text);
@@ -649,9 +691,12 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
     }
   };
 
-  const renderCard = (d: Decision, index: number, rich: boolean) => (
+  const renderCard = (d: Decision, index: number, rich: boolean) => {
+    const sent = latestFor(outboxItems, d.id, ["answer", "revise"]);
+    return (
+    <Fragment key={d.id}>
+    {sent && sent.state !== "sent" && <OutboxChip item={sent} />}
     <DecisionCard
-      key={d.id}
       decision={d}
       index={index}
       onAnswer={choose}
@@ -668,7 +713,9 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
       findingAnswered={findingAnswersOf(d)}
       {...(rich ? decisionExtras(d) : {})}
     />
-  );
+    </Fragment>
+    );
+  };
 
   let classicIdx = 0;
   const renderNeeds = (rich: boolean) => (
@@ -1145,6 +1192,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
           <button type="button" className="btn small" onClick={() => window.location.reload()}>Reload</button>
         </div>
       )}
+      <OutboxStrip items={outboxItems} onDismiss={(id) => void delivery.dismiss(id)} />
       <div className="sidenav-shell">
       <nav className="sidenav" aria-label="Views">
         <div className="sidenav-brand">

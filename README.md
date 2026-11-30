@@ -189,6 +189,16 @@ CI runs typecheck and the server/CLI tests on Node 22 for every push and pull re
 
 The board has no login. Do not expose it to the internet. Keep `.env` and the database out of git (both are git-ignored).
 
+## Offline mode
+
+When the server is unreachable (box or Tailscale down), the page keeps working from what the browser saved.
+
+- **Saved copy.** After every refresh the browser stores the last good board in `localStorage`. A service worker (`ui/public/sw.js`, registered in production builds only) keeps the app shell (`index.html` and the built assets it names) and the last good `GET /api/*` answers. It is network first: with a saved copy to fall back on, the network gets 6 seconds, then the request is aborted and the saved copy is served. `/api/version` is never cached, and neither are `/__ab`, `/replies`, `/webhooks` or anything that is not a GET. When the page sees a newer UI build in `/api/version`, it tells the worker to drop the shell cache and reloads once.
+- **Install it.** In Chrome use "Install app" (the page has a web manifest); in Safari use "Add to Dock". An installed app keeps its saved copy. A plain Safari tab may delete it after 7 days unused.
+- **Banner.** A fixed bar at the top reads "Board offline, last seen 4:12 PM ET, retrying" (time in America/New_York). The board retries every 20 seconds and right away on window focus or the browser's `online` event. When the server answers, the banner goes away, the board refreshes and the outbox sends.
+- **Outbox.** Every answer, note and review Post / Don't post goes into one IndexedDB outbox the moment you click, with a client id (`crypto.randomUUID`) and the click time. The outbox sends strictly in click order, one item at a time (a lock keeps two flushes from sending the same item). Each item shows its state: "Queued", "Sent" or "Not delivered: card closed". An answered card that would normally leave the queue stays in a small strip at the bottom left while it is queued or not delivered; once Sent it behaves as before. Dismiss clears a not-delivered item.
+- **Server side.** The client id goes in the `X-Client-Id` header of `POST /__ab/webhook`. The server stores it in `client_writes` (`schema.sql`) and applies each id once: the same id again returns the first reply. A write for a card that is closed, archived, already answered by a different client id, or superseded (`superseded_by`) is refused with `409 {"error":"card_closed"}` and is not applied to the replacement card.
+
 ## Backups
 
 An hourly dump of the live database is committed to the private `aribennett1/eric-skills` repo as `backups/board.sql`. `start.sh` keeps that loop running in tmux session `board-backup`. It never commits `.env`, tokens, or webhook secrets. Box restore notes are in that repo's `ops/RESTORE.md`.

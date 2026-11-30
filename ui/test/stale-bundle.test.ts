@@ -24,12 +24,21 @@ describe("stale bundle", () => {
   it("shows the note while he is looking and reloads only once the tab is hidden", async () => {
     page("/assets/index-OLD.js");
     const reload = vi.fn(); const onStale = vi.fn();
-    const stop = watchBuild(onStale, { fetchImpl: served("/assets/index-NEW.js"), reload });
+    const dropShell = vi.fn(async () => undefined);
+    const store = new Map<string, string>();
+    const storage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v) };
+    const stop = watchBuild(onStale, { fetchImpl: served("/assets/index-NEW.js"), reload, dropShell, storage });
     await flush(); await flush();
     expect(onStale).toHaveBeenCalledTimes(1);
     expect(reload).not.toHaveBeenCalled();
     hidden(true);
     document.dispatchEvent(new Event("visibilitychange"));
+    await flush();
+    expect(dropShell).toHaveBeenCalled(); // the service worker forgets the saved shell before the reload
+    expect(reload).toHaveBeenCalledTimes(1);
+    // reloads once per served build: a page that comes back stale is not reloaded again
+    document.dispatchEvent(new Event("visibilitychange"));
+    await flush();
     expect(reload).toHaveBeenCalledTimes(1);
     stop();
   });

@@ -135,6 +135,19 @@ CREATE TABLE IF NOT EXISTS ui_delivered (
   message_id TEXT PRIMARY KEY,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
+-- Writes from the browser's outbox, by the client id made at click time. The same id again gets the first reply back and is
+-- applied once. final: this write answered or closed its card, so a different client's write for it is refused (409).
+-- code/reply stay NULL until the write has an outcome; a retry of an unfinished write forwards again without redoing the local part.
+CREATE TABLE IF NOT EXISTS client_writes (
+  client_id TEXT PRIMARY KEY,
+  decision_id TEXT,
+  event TEXT NOT NULL,
+  final INTEGER NOT NULL DEFAULT 0,
+  code INTEGER,
+  reply TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS client_writes_decision ON client_writes(decision_id);
 -- Board-side state for decisions derived from tasks and cards (task:<id>:<note>, card:<id>).
 CREATE TABLE IF NOT EXISTS ui_derived_state (
   decision_id TEXT PRIMARY KEY,
