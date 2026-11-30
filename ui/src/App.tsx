@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { board as bundledBoard } from "./data/board";
 import { useStaleBundle } from "./staleBundle";
 import type { Board, Decision, ItemDetail, MyPR, Priority, ReviewDraft } from "./data/types";
@@ -28,6 +28,8 @@ import {
 import { buildMessagePayload, decisionItem, glanceItem, itemKey, newMessageId, slug, type BoardItem, type GlanceSection } from "./messages";
 import { MessageAssistant, type Draft } from "./MessageAssistant";
 import { isReviewRequest, prRef, prPath, sortOthers } from "./others";
+import { sortReviews, type ReviewKey } from "./reviewSort";
+import { AuthorHead, ReviewSortControl, useReviewSort } from "./ReviewSortControl";
 import { ExpandableRow, FocusView, ItemDetails } from "./ItemExpand";
 import { hasUnread, loadMyNotes, loadSeen, rememberMyNote, saveSeen } from "./Thread";
 import { Conversation } from "./Conversation";
@@ -35,7 +37,7 @@ import { Badge } from "./Badge";
 import { Notifications } from "./Notifications";
 import { MyPrs, MyTickets, OthersPrs } from "./LiveLists";
 import { counts as feedCounts, prIdentity, type FeedPr, type FeedTicket } from "./liveLists";
-import { buildTopics, openCount } from "./topics";
+import { buildTopics, openCount, type Topic } from "./topics";
 import type { Ask, ReplyQuestion } from "./data/types";
 import {
   allFindingsAnswered,
@@ -45,6 +47,7 @@ import {
   findingAnswerLabel,
   findingStoreKey,
   isPerFindingReview,
+  reviewPr,
   reviewFindings,
   loadFindingAnswers,
   localFindingAsks,
@@ -140,6 +143,9 @@ type Entry = {
   badge?: ReactNode;
   meta: { label: string; value: ReactNode }[];
   draft?: ReviewDraft;
+  // PR author and number, for sorting review rows.
+  author?: string;
+  num?: number;
   // Facts for the Needs you / In progress split.
   status?: Partial<StatusInput>;
 };
@@ -485,6 +491,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
   // New layout: open chevrons by item key, and review answers that went through from this browser.
   const [expanded, setExpanded] = useState<Record<string, true>>({});
   const [reviewLocals, setReviewLocals] = useState<ReviewLocals>(loadReviewLocals);
+  const [reviewSort, setReviewSort] = useReviewSort();
 
   // When the owner last opened each item (detail key -> ISO time), so a new Assistant reply shows an unread dot.
   // Once per load: send this browser's delivered notes and answers to the board, so Home has
@@ -764,12 +771,22 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
         { label: "Status", value: o.who },
       ],
       draft,
+      author: o.author,
+      num: Number(path?.split("/")[1]) || undefined,
       status: {
         reviewRequested: isReviewRequest(o),
         pendingDrafts: sum ? sum.pending : undefined,
         waitingDrafts: sum ? sum.waiting : undefined,
       },
     };
+  };
+  // PR author and number of a QA review card on Home, from the card's PR and the Others' PRs list.
+  const authors = new Map(others.map((o) => [prPath(o.link)?.toLowerCase(), o.author]));
+  const reviewKeyOf = (t: Topic): ReviewKey | undefined => {
+    const d = t.open.find((q) => q.decision && reviewPr(q.decision))?.decision;
+    const r = d && reviewPr(d);
+    const path = prPath(t.link) ?? /^pr:(.+\/\d+)$/.exec(t.key)?.[1] ?? (r ? `${r.repo.split("/").pop()}/${r.pr}` : undefined);
+    return path ? { author: authors.get(path.toLowerCase()), number: Number(path.split("/").pop()) } : undefined;
   };
   const ticketEntries: Entry[] = keyed("tickets", board.glance.tickets).map(({ item: t, ref }) => ({
     kind: "ticket",
@@ -862,7 +879,17 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
     return itemStatus({ kind: e.kind, detail: details[dk], seenAt: seen[dk], answered, ...e.status });
   };
   // Every tab: "Needs you" first, then "In progress, not ready yet" collapsed, each row with a short reason.
-  const rows = (entries: Entry[]) => {
+  // Review rows sorted or grouped by developer; other tables keep their order.
+  const ordered = (list: { e: Entry; st: { needs: boolean; reason: string } }[], sort: boolean) =>
+    sort
+      ? sortReviews(list, reviewSort, (x) => ({ author: x.e.author, number: x.e.num })).map((g) => (
+          <Fragment key={g.heading ?? "all"}>
+            {g.heading && <AuthorHead as="li" name={g.heading} />}
+            {g.items.map((x) => row(x.e, x.st))}
+          </Fragment>
+        ))
+      : list.map((x) => row(x.e, x.st));
+  const rows = (entries: Entry[], sort = false) => {
     const tagged = entries.map((e) => ({ e, st: statusOf(e) }));
     const needs = tagged.filter((x) => x.st.needs);
     const later = tagged.filter((x) => !x.st.needs);
@@ -876,7 +903,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
         ) : (
           <li className="group-head needs-empty">Nothing needs you here</li>
         )}
-        {needs.map((x) => row(x.e, x.st))}
+        {ordered(needs, sort)}
         {later.length > 0 && (
           <li className="group-head">
             <button type="button" aria-expanded={open} onClick={() => toggle(groupKey)}>
@@ -884,7 +911,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
             </button>
           </li>
         )}
-        {open && later.map((x) => row(x.e, x.st))}
+        {open && ordered(later, sort)}
       </>
     );
   };
@@ -1176,6 +1203,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
             </header>
             <Conversation
               topics={topics}
+              reviewKey={reviewKeyOf}
               briefs={board.briefs}
               details={details}
               onOpen={openItem}
@@ -1197,8 +1225,9 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
                 extras: decisionExtras,
               }}
             />
+            <ReviewSortControl mode={reviewSort} onChange={setReviewSort} />
             <PrTable title="Reviews waiting for your yes" count={needsCount(reviewEntries)} total={reviewEntries.length}>
-              {rows(reviewEntries)}
+              {rows(reviewEntries, true)}
             </PrTable>
           </div>
         )}

@@ -3,6 +3,8 @@ import { Markdown } from "./markdown";
 import { TIME_ZONE } from "./config";
 import { prRef } from "./others";
 import { PR_DETAIL_PATH } from "./useLiveBoard";
+import { sortReviews, type ReviewSortMode } from "./reviewSort";
+import { ReviewSortControl, useReviewSort } from "./ReviewSortControl";
 import { ago, groupMine, groupOthers, groupTickets, isQaDrafted, isReviewRequested, linesChanged, mineOpenReasons, priorityName, readyToApprove, type FeedLabel, type FeedMeta, type FeedPr, type FeedTicket, type Group } from "./liveLists";
 
 // My tickets, My PRs and Others' PRs: compact rows grouped under plain headings, filled by the server's own timer.
@@ -176,15 +178,24 @@ export function MyPrs({ items, meta, x = {} }: { items: FeedPr[]; meta?: FeedMet
   );
 }
 
+// "By PR number" keeps the category groups with PRs ascending inside each; "By developer" is one group per author.
+const prKey = (p: FeedPr) => ({ author: p.author, number: p.number });
+function sortOthers(items: FeedPr[], mode: ReviewSortMode): Group<FeedPr>[] {
+  if (mode === "dev") return sortReviews(items, mode, prKey).map((g) => ({ key: g.heading!, title: g.heading!, items: g.items }));
+  return groupOthers(items).map((g) => ({ ...g, items: sortReviews(g.items, mode, prKey)[0].items }));
+}
+
 export function OthersPrs({ items, meta, x = {} }: { items: FeedPr[]; meta?: FeedMeta; x?: PrExtras }) {
+  const [sort, setSort] = useReviewSort();
   return (
     <div className="view live">
       <header className="view-head">
         <h1>Others' PRs</h1>
         <p>Other people's open PRs waiting on your review, that QA drafted a review for, or that you are part of.</p>
         <Source meta={meta} which="github" />
+        <ReviewSortControl mode={sort} onChange={setSort} />
       </header>
-      <Groups groups={groupOthers(items)} empty="No open PRs from others involve you." row={(p) => <PrRow key={p.link} p={p} others x={x} />} />
+      <Groups groups={sortOthers(items, sort)} empty="No open PRs from others involve you." row={(p) => <PrRow key={p.link} p={p} others x={x} />} />
     </div>
   );
 }

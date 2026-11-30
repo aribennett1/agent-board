@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from "react";
+import { Fragment, useRef, useState, type ReactNode } from "react";
 import { CardShell } from "./CardShell";
 import type { Decision, ItemDetail, Priority, ReplyQuestion, TicketBrief as Brief } from "./data/types";
 import { TicketBrief } from "./TicketBrief";
@@ -16,6 +16,8 @@ import { Checks } from "./Checks";
 import { botPillClass, type BoardBot } from "./raisedBy";
 import { DEFAULT_BOT, RecipientPicker } from "./sendTo";
 import type { HistoryMsg } from "./topics";
+import { sortReviews, type ReviewKey } from "./reviewSort";
+import { AuthorHead, ReviewSortControl, useReviewSort } from "./ReviewSortControl";
 import { loadMoreDone, useDoneInfo } from "./useLiveBoard";
 
 // The landing view (t102u): one card per topic (ticket, PR or plan). Each card says what it is, what's happening and
@@ -522,11 +524,13 @@ export function scrollToTop() {
   }
 }
 
-function BotSection({ name, open, collapsed, onToggle, topics, card }: { name: string; open: number; collapsed: boolean; onToggle: () => void; topics: Topic[]; card: (t: Topic) => ReactNode }) {
+function BotSection({ name, open, collapsed, onToggle, topics, card, reviewKey }: { name: string; open: number; collapsed: boolean; onToggle: () => void; topics: Topic[]; card: (t: Topic) => ReactNode; reviewKey?: (t: Topic) => ReviewKey | undefined }) {
+  const [sort, setSort] = useReviewSort();
   const [showProgress, setShowProgress] = useState(false);
   const [showDone, setShowDone] = useState(false);
   const info = useDoneInfo();
   const mine = topics.filter((t) => t.group === "you");
+  const prCards = reviewKey ? mine.filter((t) => reviewKey(t)) : [];
   const progress = topics.filter((t) => t.group === "progress");
   const done = topics.filter((t) => t.group === "done");
   // The board leaves most done topics out until he opens Show done; count those the server kept back too.
@@ -547,7 +551,18 @@ function BotSection({ name, open, collapsed, onToggle, topics, card }: { name: s
       </button>
       {!collapsed && (
         <div className="bot-section-body">
-          {mine.length === 0 ? <p className="panel-empty">Nothing needs you here.</p> : mine.map(card)}
+          {mine.length === 0 ? <p className="panel-empty">Nothing needs you here.</p> : prCards.length === 0 ? mine.map(card) : (
+            <>
+              <ReviewSortControl mode={sort} onChange={setSort} />
+              {mine.filter((t) => !reviewKey!(t)).map(card)}
+              {sortReviews(prCards, sort, (t) => reviewKey!(t)!).map((g) => (
+                <Fragment key={g.heading ?? "all"}>
+                  {g.heading && <AuthorHead name={g.heading} />}
+                  {g.items.map(card)}
+                </Fragment>
+              ))}
+            </>
+          )}
           {progress.length > 0 && (
             <div className="topic-group">
               <button type="button" className="group-toggle" aria-expanded={showProgress} onClick={() => setShowProgress((x) => !x)}>
@@ -575,7 +590,7 @@ function BotSection({ name, open, collapsed, onToggle, topics, card }: { name: s
   );
 }
 
-export function Conversation({ topics, onOpen, briefs, details, chrome, ...a }: { topics: Topic[]; onOpen: (itemKey: string) => void; briefs?: Record<string, Brief>; details?: Record<string, ItemDetail>; chrome?: DecisionChrome } & Answerers) {
+export function Conversation({ topics, onOpen, briefs, details, chrome, reviewKey, ...a }: { reviewKey?: (t: Topic) => ReviewKey | undefined; topics: Topic[]; onOpen: (itemKey: string) => void; briefs?: Record<string, Brief>; details?: Record<string, ItemDetail>; chrome?: DecisionChrome } & Answerers) {
   const [sent, setSent] = useState<Record<string, string>>({});
   const [sentTo, setSentTo] = useState<Record<string, string>>({});
   const [collapsed, setCollapsed] = useState<string[]>(loadCollapsed);
@@ -614,6 +629,7 @@ export function Conversation({ topics, onOpen, briefs, details, chrome, ...a }: 
           onToggle={() => toggle(n)}
           topics={topics.filter((t) => nameOf(t) === n)}
           card={card}
+          reviewKey={n === "QA" ? reviewKey : undefined}
         />
       ))}
     </div>
