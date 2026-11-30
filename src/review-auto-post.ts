@@ -57,14 +57,15 @@ class Fail extends Error {
   }
 }
 
-/** Where a comment lands: the stored fields only. start_line is used only when it is a structured field and differs from line. */
+/** Where a comment lands: the stored fields, or QA's note for an older row's range. start_line is sent only when it is below line. */
 export function anchorOf(c: Json): { path: string; line: number; start_line?: number } | null {
   const path = typeof c.path === 'string' ? c.path.trim() : '';
   if (!path || !Number.isInteger(c.line) || c.line < 1 || typeof c.body !== 'string' || !c.body.trim()) return null;
-  const start = Number.isInteger(c.start_line) && c.start_line > 0 && c.start_line < c.line ? c.start_line : undefined;
-  // A range named only in the note (older rows) would post as one line and break a suggestion: hand it to QA.
-  const noted = /start_line=(\d+)/.exec(typeof c.note === 'string' ? c.note : '');
-  if (!start && noted && Number(noted[1]) !== c.line) return null;
+  // Older rows name the range only in QA's note ("post with start_line=11, line=54"); use it when it names this line.
+  const noted = /start_line=(\d+),\s*line=(\d+)/.exec(typeof c.note === 'string' ? c.note : '');
+  if (!Number.isInteger(c.start_line) && /start_line=/.test(String(c.note ?? '')) && (!noted || Number(noted[2]) !== c.line)) return null;
+  const raw = Number.isInteger(c.start_line) ? c.start_line : noted ? Number(noted[1]) : undefined;
+  const start = raw !== undefined && raw > 0 && raw < c.line ? raw : undefined;
   return { path, line: c.line, ...(start ? { start_line: start } : {}) };
 }
 

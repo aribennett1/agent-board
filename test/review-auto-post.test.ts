@@ -122,8 +122,6 @@ test('a multi-line anchor sends start_line and start_side; start_line equal to l
   assert.deepEqual([a.start_line, a.start_side, a.line], [15, 'RIGHT', 20]);
   assert.equal('start_line' in b, false);
   assert.equal('start_side' in b, false);
-  // a start_line only in the note is not an anchor
-  assert.equal(anchorOf({ path: 'a', line: 5, body: 'x', note: 'post with start_line=3, line=5' })?.start_line, undefined);
 });
 
 test('the current head is used as commit_id, even when the row was drafted at an older head', async () => {
@@ -413,9 +411,10 @@ test('under node --test with no TELEMETRY_DB nothing is written to a telemetry d
   }
 });
 
-test('anchorOf: a range only in the note is not posted as one line', () => {
+test('anchorOf: an older row takes its range from the note when the note names this line', () => {
   const base = { path: 'a.php', line: 12, body: 'What do you think about x?' };
-  assert.equal(anchorOf({ ...base, note: 'Anchor lines 10-12 (post with start_line=10, line=12).' }), null);
+  assert.deepEqual(anchorOf({ ...base, note: 'Anchor lines 10-12 (post with start_line=10, line=12).' }), { path: 'a.php', line: 12, start_line: 10 });
   assert.deepEqual(anchorOf({ ...base, note: 'post with start_line=12, line=12' }), { path: 'a.php', line: 12 });
-  assert.deepEqual(anchorOf({ ...base, start_line: 10, note: 'post with start_line=10, line=12' }), { path: 'a.php', line: 12, start_line: 10 });
+  assert.equal(anchorOf({ ...base, note: 'post with start_line=3, line=9' }), null);
+  assert.deepEqual(anchorOf({ ...base, start_line: 11, note: 'post with start_line=10, line=12' }), { path: 'a.php', line: 12, start_line: 11 });
 });
