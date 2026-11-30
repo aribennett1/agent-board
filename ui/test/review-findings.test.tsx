@@ -15,6 +15,7 @@ import {
   buildFindingPayload,
   isPerFindingReview,
   reviewFindings,
+  reviewPr,
 } from "../src/reviewFindings";
 import { buildTopics } from "../src/topics";
 import { FindingDraft, type OnAnswerFinding } from "../src/ReviewFindingsBlock";
@@ -472,5 +473,20 @@ describe("ab raise and lint require the per-finding review shape", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("reviewPr fallbacks", () => {
+  const bare = (over: Partial<Decision>) => reviewCard({ glance: undefined, card_ref: null as never, group: undefined, ...over });
+  it("takes the first GitHub PR URL in the question when nothing else names the PR", () => {
+    const d = bare({ question: "Post these on https://github.com/example/app/pull/301 and https://github.com/example/app/pull/302?" });
+    expect(reviewPr(d)).toEqual({ repo: "example/app", pr: 301, link: "https://github.com/example/app/pull/301" });
+  });
+  it("accepts #N and repo#N groups, repo from the link when present", () => {
+    expect(reviewPr(bare({ group: "#77", card_ref: "https://github.com/example/web/pull/77" }))).toMatchObject({ repo: "example/web", pr: 77 });
+    expect(reviewPr(bare({ group: "web#78" }))).toMatchObject({ repo: "web", pr: 78 });
+  });
+  it("is null with no PR anywhere", () => {
+    expect(reviewPr(bare({ question: "Nothing here" }))).toBeNull();
   });
 });

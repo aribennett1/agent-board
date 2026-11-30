@@ -1218,6 +1218,8 @@ function raiseShapeError(d, cmd) {
   if (opts) return fail("bad_options", cmd + ": " + opts);
   const gl = groupLinkError(d);
   if (gl) return fail(gl.rule, cmd + ": " + gl.msg);
+  if (Array.isArray(d.post_comments) && d.post_comments.length && (parseGroup(d.group)?.kind !== "pr" || !/^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/\d+/i.test(String(d.card_ref ?? ""))))
+    return fail("review_card_needs_pr", cmd + ": a review card (post_comments) needs a PR group (#1234 or repo#1234) and the matching GitHub PR link in card_ref; a re-raise that leaves them out keeps the stored ones");
   if (!isPriority(d.priority)) return fail("no_priority", cmd + ": priority is required and must be high, medium or low");
   return null;
 }
@@ -1338,6 +1340,11 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (d.repeat_of !== undefined) { d.repeat_of = d.repeat_of.trim(); if (!cardKnown(f.b, d.repeat_of)) die(2, "repeat_of: no open, answered or archived card " + d.repeat_of, "unknown_repeat_of"); }
   else if (k >= 0 && f.b.decisions[k].repeat_of) d.repeat_of = f.b.decisions[k].repeat_of;
   d.card_ref = d.card_ref ?? null;
+  // A re-raise that leaves out group / card_ref keeps the stored ones (like raised_by and priority); an explicit value wins.
+  if (k >= 0) {
+    if (d.group === undefined && f.b.decisions[k].group !== undefined) d.group = f.b.decisions[k].group;
+    if (d.card_ref === null && f.b.decisions[k].card_ref) d.card_ref = f.b.decisions[k].card_ref;
+  }
   if (typeof d.svg === "string") d.svg = sanitizeSvg(d.svg);
   if (!("raised_by" in d) && k >= 0 && f.b.decisions[k].raised_by) d.raised_by = f.b.decisions[k].raised_by;
   const shape = raiseShapeError(d, cmdName);

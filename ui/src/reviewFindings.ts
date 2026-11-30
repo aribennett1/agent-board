@@ -60,10 +60,19 @@ export function reviewPr(d: Decision): { repo: string; pr: number; link?: string
   if (fromLink) return { repo: fromLink[1], pr: Number(fromLink[2]), ...(link ? { link } : {}) };
   const fromGroup = /^pr:([^/]+)\/(\d+)$/.exec(d.group ?? "");
   if (fromGroup) return { repo: fromGroup[1], pr: Number(fromGroup[2]), ...(link ? { link } : {}) };
+  // The group forms the board stores: "#1234" and "repo#1234" (repo from the link when the group has none).
+  const bare = /^([A-Za-z0-9._-]*)#(\d+)$/.exec((d.group ?? "").trim());
+  if (bare) {
+    const repo = bare[1] || /github\.com\/[^/]+\/([^/]+)\//.exec(link ?? "")?.[1] || "app";
+    return { repo, pr: Number(bare[2]), ...(link ? { link } : {}) };
+  }
   if (d.glance?.pr?.number) {
     const repo = fromGroup?.[1] ?? "app";
     return { repo, pr: d.glance.pr.number, ...(d.glance.pr.link ? { link: d.glance.pr.link } : {}) };
   }
+  // Last resort: the first GitHub PR URL in the question.
+  const q = /https:\/\/github\.com\/([^/\s]+\/[^/\s]+)\/pull\/(\d+)/.exec(d.question ?? "");
+  if (q) return { repo: q[1], pr: Number(q[2]), link: q[0] };
   return null;
 }
 

@@ -220,3 +220,29 @@ test('carryPendingBot stamps every rewrite fresh and keeps the stamp on an uncha
   carryPendingBot(prev, same, (c) => c.n, new Date(), true);
   assert.equal(same[0].revision_at, '2026-01-01T00:00:00.000Z');
 });
+
+test('a re-raise without group / card_ref keeps the stored ones; an explicit value wins', () => {
+  const db = fresh();
+  const { group: _g, card_ref: _c, ...bare0 } = card() as any;
+  const bare = { ...bare0, title: 'Logging handler comments' };
+  const r = ab(db, 'raise', '--bot', 'QA', JSON.stringify(bare));
+  assert.equal(r.code, 0, r.stderr);
+  const d = boardOf(db).decisions[0];
+  assert.equal(d.group, 'rows-backend#1986');
+  assert.equal(d.card_ref, 'https://github.com/ROWSHR/rows-backend/pull/1986');
+  const r2 = ab(db, 'raise', '--bot', 'QA', JSON.stringify({ ...bare, group: 'rows-backend#1987', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/1987' }));
+  assert.equal(r2.code, 0, r2.stderr);
+  assert.equal(boardOf(db).decisions[0].group, 'rows-backend#1987');
+});
+
+test('a review card without a PR group and link is refused with review_card_needs_pr, board untouched', () => {
+  const dbPath = join(mkdtempSync(join(tmpdir(), 'ab-notes-')), 'board.db'); open(dbPath).close();
+  const { group: _g, card_ref: _c, ...bare0 } = card() as any;
+  const bare = { ...bare0, title: 'Logging handler comments' };
+  const r = ab(dbPath, 'raise', '--bot', 'QA', JSON.stringify(bare));
+  assert.equal(r.code, 2);
+  assert.match(r.stderr, /review card .*needs a PR group/);
+  assert.equal(open(dbPath).prepare("SELECT json FROM ui_doc WHERE key = 'board'").get(), undefined);
+  const r2 = ab(dbPath, 'raise', '--bot', 'QA', JSON.stringify({ ...bare, group: 'ROWS-1986', card_ref: 'https://linear.app/rows/issue/ROWS-1986/x' }));
+  assert.equal(r2.code, 2);
+});
