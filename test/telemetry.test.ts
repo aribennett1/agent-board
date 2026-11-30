@@ -392,3 +392,70 @@ test('a v2 telemetry DB migrates to v3 in place and keeps its events', () => {
   for (const t of ['bot_turns', 'qa_reviews', 'qa_escapes']) assert.ok(tables.includes(t), t);
   assert.equal(rows("event_uid = 'keep-1'").length, 1);
 });
+
+test('bot turns: derived from ab calls by (bot, CURSOR_REQUEST_ID); changes since the previous turn and within a turn, per dimension', async () => {
+  open(join(dir, 'board.db')).close();
+  const ids = (turn: string) => ({ TELEMETRY_DB: dbPath, AGENT_BOT: '', CURSOR_REQUEST_ID: turn, CURSOR_CONVERSATION_ID: 'conv-1' });
+  const turns = () => {
+    const db = new DatabaseSync(dbPath);
+    try { return db.prepare('SELECT * FROM bot_turns ORDER BY id').all() as Record<string, any>[]; } finally { db.close(); }
+  };
+  const card = JSON.stringify({ id: 'qa-turn-card', title: 'Turn snapshot check', context: 'A synthetic card used to check that a bot turn notices the bot own cards changing.', question: 'Approve the synthetic turn check?', what_happens_after: 'The assistant records the answer.', options: [{ id: 'a', label: 'Yes' }, { id: 'b', label: 'No' }], priority: 'low', group: 'setup' });
+
+  // turn 1: nothing changes; it is the bot's first turn, so there is nothing to compare with
+  assert.equal(runAb(['context', '--bot', 'QA'], ids('req-1')).status, 0);
+  // turn 2: the bot raises a card (its own write); nothing changed while it was away
+  assert.equal(runAb(['context', '--bot', 'QA'], ids('req-2')).status, 0);
+  assert.equal(runAb(['raise', '--bot', 'QA', card], ids('req-2')).status, 0);
+  // someone else moves a PR head and answers the bot's card while the bot is away
+  runAb(['heads', 'acme/app#1', 'abc1234'], { TELEMETRY_DB: dbPath });
+  assert.equal(runAb(['answer', 'qa-turn-card', 'a', '--by', 'app'], { TELEMETRY_DB: dbPath }).status, 0);
+  // turn 3: one call
+  assert.equal(runAb(['context', '--bot', 'QA'], ids('req-3')).status, 0);
+  // another bot's turn: its own previous-turn chain; a call without CURSOR_REQUEST_ID is not a turn
+  assert.equal(runAb(['context', '--bot', 'Planner'], ids('req-p1')).status, 0);
+  assert.equal(runAb(['context', '--bot', 'QA'], { TELEMETRY_DB: dbPath, AGENT_BOT: '', CURSOR_REQUEST_ID: '' }).status, 0);
+
+  const t = turns();
+  assert.deepEqual(t.map((r) => [r.bot, r.invocation_id, r.calls]), [['QA', 'req-1', 1], ['QA', 'req-2', 2], ['QA', 'req-3', 1], ['Planner', 'req-p1', 1]]);
+  assert.ok(t.every((r) => r.session_id === 'conv-1' && /^[0-9a-f]{16}$/.test(r.start_hash) && r.started_at && r.last_seen_at));
+  const [t1, t2, t3, p1] = t;
+  assert.equal(t1.changed_since_prev_turn, null);
+  assert.equal(t1.changed_in_turn, 0);
+  assert.equal(t2.changed_since_prev_turn, 0, 'nothing changed while the bot was away');
+  assert.deepEqual([t2.changed_in_turn, t2.cards_changed, t2.heads_changed, t2.ci_changed], [1, 1, 0, 0], 'its own raise moved its cards');
+  assert.equal(t3.changed_since_prev_turn, 1);
+  assert.deepEqual([t3.cards_changed_prev, t3.heads_changed_prev, t3.ci_changed_prev], [1, 1, 0], 'the head moved and its card was answered');
+  assert.equal(t3.changed_in_turn, 0);
+  assert.equal(t3.prev_turn_id, t2.id);
+  assert.equal(p1.changed_since_prev_turn, null);
+  assert.equal(p1.prev_turn_id, null);
+
+  // the report and the health JSON summarize it
+  const { openReadOnly, runReport, telemetryHealthJson } = await import('../src/telemetry-reports.ts');
+  const ro = openReadOnly(dbPath);
+  const rep = JSON.parse(JSON.stringify(runReport(ro, 'bot-turns', '2000-01-01T00:00:00Z')));
+  ro.close();
+  const all = rep.find((r: any) => r.bot === '(all)');
+  const qa = rep.find((r: any) => r.bot === 'QA');
+  assert.equal(all.turns, 4);
+  assert.deepEqual([qa.turns, qa.compared_to_prev, qa.no_change_since_prev, qa.pct_no_change_since_prev], [3, 2, 1, 50]);
+  assert.deepEqual([qa.cards_changed_since_prev, qa.heads_changed_since_prev, qa.ci_changed_since_prev], [1, 1, 0]);
+  assert.deepEqual(JSON.parse(JSON.stringify((telemetryHealthJson(dbPath) as any).bot_turns_7d)), rep);
+
+  // observational: same stdout and exit code with CURSOR ids as without telemetry
+  const off = runAb(['context', '--bot', 'QA'], { AB_TELEMETRY_DISABLE: '1', CURSOR_REQUEST_ID: 'req-x' });
+  const on = runAb(['context', '--bot', 'QA'], ids('req-x'));
+  assert.equal(on.stdout, off.stdout);
+  assert.equal(on.status, off.status);
+});
+
+test('bot turns: a missing, locked or unreadable telemetry or board DB never fails or changes an ab command', () => {
+  open(join(dir, 'board.db')).close();
+  const ref = runAb(['context', '--bot', 'QA'], { AB_TELEMETRY_DISABLE: '1' });
+  const cases: Record<string, string>[] = [{ TELEMETRY_DB: '/proc/1/forbidden/t.db' }, { TELEMETRY_DB: dir }, { TELEMETRY_DB: dbPath, AGENT_BOARD_DB: join(dir, 'nope', 'board.db') }];
+  for (const extra of cases) {
+    const r = runAb(['context', '--bot', 'QA'], { CURSOR_REQUEST_ID: 'req-z', AGENT_BOT: '', ...extra });
+    if (!extra.AGENT_BOARD_DB) { assert.equal(r.status, ref.status); assert.equal(r.stdout, ref.stdout); }
+  }
+});

@@ -27,7 +27,7 @@ export function runReport(db: DatabaseSync, name: string, since: string): Record
 }
 
 /** The capture-only summaries (last 7 days) the health JSON carries next to the collector state; one report each, null when it cannot run. */
-const HEALTH_REPORTS: Record<string, string> = { repeat_cards_7d: 'repeat-cards' };
+const HEALTH_REPORTS: Record<string, string> = { repeat_cards_7d: 'repeat-cards', bot_turns_7d: 'bot-turns' };
 function summaries(db: DatabaseSync): Record<string, unknown> {
   const since = new Date(Date.now() - 7 * 86400_000).toISOString();
   const out: Record<string, unknown> = {};

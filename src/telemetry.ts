@@ -213,6 +213,21 @@ function flushHealth(c: Conn): void {
   }
 }
 
+/**
+ * Run fn on the cached telemetry connection (same disabled switch, open backoff and error swallowing as emit()), for the
+ * telemetry-owned tables that are not `events` (bot_turns). Returns undefined when disabled, unavailable or failed. Never throws.
+ */
+export function withTelemetryDb<T>(fn: (db: DatabaseSync) => T): T | undefined {
+  try {
+    if (telemetryDisabled()) return undefined;
+    const c = getConn();
+    return c ? fn(c.db) : undefined;
+  } catch (err) {
+    try { drop('unexpected', err); } catch { /* ignore */ }
+    return undefined;
+  }
+}
+
 /** Close the cached connection (tests; long-lived processes never need it). */
 export function closeTelemetry(): void {
   try { conn?.db.close(); } catch { /* ignore */ }
@@ -538,6 +553,9 @@ let cliRule: string | null = null;
 export function setRefusalRule(rule: unknown): void {
   if (typeof rule === 'string' && /^[a-z0-9_]{2,40}$/.test(rule)) cliRule = rule;
 }
+/** Hooks bin/ab.mjs gives instrumentCli (bot turns, src/telemetry-turns.ts). Both must never throw. */
+export type CliHooks = { botKnown?: (bot: string) => void; exit?: () => void };
+let cliHooks: CliHooks | undefined;
 const BOARD_BOT_NAMES = new Set(['Planner', 'QA', 'Engineer', 'dr eggbot', 'Grok Bot']);
 
 /**
@@ -549,6 +567,7 @@ export function adoptBot(name: unknown): string | null {
   try {
     if (typeof name !== 'string' || !BOARD_BOT_NAMES.has(name) || process.env.AGENT_BOT?.trim()) return null;
     process.env.AGENT_BOT = name;
+    try { cliHooks?.botKnown?.(name); } catch { /* observational */ }
     return name;
   } catch {
     return null;
@@ -561,11 +580,12 @@ const isRefArg = (a: string) => a.length < 300 && !a.trimStart().startsWith('{')
  * pass through process.stdout/stderr.write (the bytes themselves are untouched) and writes one event from the exit
  * handler. Children inherit AB_TELEMETRY_PARENT so their events nest under this one. Never throws.
  */
-export function instrumentCli(tool: string, argv: string[]): { uid: string } | null {
+export function instrumentCli(tool: string, argv: string[], hooks?: CliHooks): { uid: string } | null {
   try {
     const botArg = argv.indexOf('--bot');
     if (botArg >= 0) adoptBot(argv[botArg + 1]); // before anything reads AGENT_BOT, even with telemetry off
     if (telemetryDisabled()) return null;
+    cliHooks = hooks;
     const started = Date.now();
     const uid = randomUUID();
     const env = fromEnv();
@@ -594,12 +614,14 @@ export function instrumentCli(tool: string, argv: string[]): { uid: string } | n
     const botAt = flags.indexOf('--bot');
     const bot = normalizeBot(botAt >= 0 ? flags[botAt + 1] : undefined) ?? env.bot ?? null;
     cliBot = bot;
+    if (bot) try { hooks?.botKnown?.(bot); } catch { /* observational */ }
     const actor = process.env.AB_TELEMETRY_ACTOR || null;
     const refs = argv.filter(isRefArg);
     const correlation = env.correlation_id ?? uid;
     process.env[ENV_CORRELATION] = correlation;
     process.env[ENV_PARENT] = uid;
     process.on('exit', (code) => {
+      try { hooks?.exit?.(); } catch { /* observational */ }
       try {
         const finalBot = bot ?? normalizeBot(process.env.AGENT_BOT); // a bot named only in the card JSON (adoptBot) counts too
         const a = attribute({ cwd: process.cwd(), bot: finalBot, refs, conventionRefs: refs });

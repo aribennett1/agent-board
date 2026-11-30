@@ -208,6 +208,10 @@
 // Bot identity: `--bot <Name>` (or raised_by in a raise JSON) sets process.env.AGENT_BOT when it is unset, before any telemetry is
 // written, so the shared box needs no per-bot env: CLI telemetry events and spawned children carry the bot. An AGENT_BOT already
 // set is never overridden. A refused raise stores a short stable rule id (no_context, missing_link, cleared, answered, ...) in the
+// Bot turns: an ab call with a bot identity and CURSOR_REQUEST_ID is part of that bot's turn (bot + request id). Its first call writes a
+// bot_turns row in telemetry.db with hashes of the board state the bot cares about (its cards, PR heads, My PRs' CI); later calls
+// move the end hash, so reports can say how often nothing changed since the bot's previous turn. Hashes only; never fails or slows
+// a command (src/telemetry-turns.ts, docs/telemetry.md).
 // ab.raise telemetry event's meta.rule (never the message text); the full list is in docs/telemetry.md.
 // Exit codes: 0 ok, 1 check/lint found problems, 2 bad input (including input that is not JSON) or a corrupt file, 3 written but the live server does not
 // serve it (raise only), 4 refused (answered, cleared, or already on the board), 5 unknown id or lock timeout.
@@ -238,9 +242,11 @@ import { clearNote, isRevise, reaskItem, reraise, retireAnswerAsks, reviseAskId,
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
 import { backfillAnswers, hydrateRows, migrateCards, storeRows } from "../src/review-rows.ts";
 import { adoptBot, boardOp, instrumentCli, setRefusalRule } from "../src/telemetry.ts";
+import { turnHooks } from "../src/telemetry-turns.ts";
 
 // Telemetry (observational only: never changes output or exit codes; src/telemetry.ts, docs/telemetry.md).
-instrumentCli("ab", process.argv.slice(2));
+// Bot turns (CURSOR_REQUEST_ID + a bot identity) record whether the board changed per turn: src/telemetry-turns.ts, board DB only.
+instrumentCli("ab", process.argv.slice(2), process.env.AB_FILE ? undefined : turnHooks(path.resolve(process.env.AGENT_BOARD_DB || "agent-board.db")));
 
 // Storage: the agent-board SQLite file (AGENT_BOARD_DB, default ./agent-board.db) unless AB_FILE names a board.ts
 // file (the file mode is kept for the UI's own tests and for importing an old board.ts).
