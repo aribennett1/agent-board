@@ -296,6 +296,25 @@ CREATE TABLE IF NOT EXISTS qa_escapes (
 );
 CREATE INDEX IF NOT EXISTS qa_escapes_recorded ON qa_escapes(recorded_at);
 
+-- Box resource-alert verdicts (ab spike-verdict): temporary spike vs real problem, one row per (resource, alert_at).
+-- top_procs_json holds short labels and percentages only, never command lines. The (resource, cause) index serves spikeHistory().
+CREATE TABLE IF NOT EXISTS spike_verdicts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  created_at TEXT NOT NULL,
+  bot TEXT,
+  resource TEXT NOT NULL CHECK (resource IN ('cpu','mem','disk_root','disk_workspace')),
+  alert_at TEXT NOT NULL,
+  value INTEGER NOT NULL,
+  verdict TEXT NOT NULL CHECK (verdict IN ('temporary','problem')),
+  cleared_after_s INTEGER,
+  cause TEXT NOT NULL,
+  action TEXT NOT NULL CHECK (action IN ('none','recommended','restarted','other')),
+  note TEXT NOT NULL,
+  top_procs_json TEXT NOT NULL,
+  UNIQUE (resource, alert_at)
+);
+CREATE INDEX IF NOT EXISTS spike_verdicts_resource_cause ON spike_verdicts(resource, cause);
+
 -- Board auto-posts of approved QA review drafts (src/review-auto-post.ts): one 'attempted' row when a post starts and one
 -- row for how it ended. Ids, counts and reason codes only, never a comment body. bot_wake_avoided is 1 when the board posted
 -- (succeeded) or found the identical comment already on the PR (adopted_existing), 0 when it failed and QA was woken.
@@ -321,3 +340,4 @@ INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (1, 'events, prov
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (2, 'provider tables from verified schemas: natural keys + revisions; collector run metrics');
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (3, 'bot turns (state changed per turn), QA review criteria and escapes');
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (4, 'board auto-posts of approved QA review drafts');
+INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (5, 'box resource-alert verdicts (spike_verdicts)');

@@ -177,6 +177,8 @@
 //                                                      idempotent per (repo, pr, sha, criterion): a re-run updates pass, note and the review's verdict.
 //                                                      Bad input: exit 2 with the expected shape; telemetry store unavailable or off: exit 1, nothing recorded.
 //                                                      -> {"ok","repo","pr","sha","verdict","criteria","inserted","updated"}
+//   ab spike-verdict --bot "Grok Bot" '<json>' | ab spike-verdict --bot "Grok Bot" < verdict.json
+//                                                      Grok Bot's verdict on a box resource alert (temporary spike or real problem), stored in telemetry.db (table spike_verdicts).
 //   ab qa-escape --bot QA '<json>' | ab qa-escape --bot QA < escape.json
 //                                                      an escape: QA approved at approved_sha and someone else found a problem later (table qa_escapes).
 //                                                      {"repo":"acme/app","pr":123,"approved_sha":"<sha QA approved>","found_by":"bugbot|reviewer|ci|human",
@@ -262,6 +264,7 @@ import { clearNote, isRevise, reaskItem, reraise, retireAnswerAsks, reviseAskId,
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
 import { backfillAnswers, hydrateRows, migrateCards, storeRows } from "../src/review-rows.ts";
 import { adoptBot, boardOp, instrumentCli, openTelemetryDb, setRefusalRule, telemetryDbPath, telemetryDisabled } from "../src/telemetry.ts";
+import { parseSpikeVerdict, saveSpikeVerdict, SPIKE_VERDICT_USAGE } from "../src/spike-verdict.ts";
 import { parseQaEscape, parseQaRecord, QA_ESCAPE_USAGE, QA_RECORD_USAGE, saveQaEscape, saveQaRecord } from "../src/qa-record.ts";
 import { turnHooks } from "../src/telemetry-turns.ts";
 
@@ -1917,6 +1920,21 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     if (record) { const r = saveQaRecord(db, v, bot); console.log(JSON.stringify({ ok: true, repo: v.repo, pr: v.pr, sha: v.sha, verdict: v.verdict, criteria: v.criteria.length, ...r })); }
     else console.log(JSON.stringify({ ok: true, repo: v.repo, pr: v.pr, ref: v.ref, created: saveQaEscape(db, v, bot) }));
   } catch (e) { die(1, cmd + ": could not write the telemetry store (" + String(e.message ?? e).split("\n")[0].slice(0, 120) + ")"); }
+  finally { try { db.close(); } catch { /* ignore */ } }
+} else if (cmd === "spike-verdict") {
+  // Grok Bot's verdict on a box resource alert, kept in telemetry.db. Strict input, idempotent upsert on (resource, alert_at).
+  const bot = flag(args, "--bot") ?? process.env.AGENT_BOT;
+  if (!BOARD_BOTS.has(bot)) die(2, "spike-verdict: usage: ab spike-verdict --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> '" + SPIKE_VERDICT_USAGE + "' (or the JSON on stdin)");
+  const text = args[0] && args[0].trim().startsWith("{") ? args[0] : fs.readFileSync(0, "utf8");
+  let json; try { json = JSON.parse(text); } catch (e) { die(2, "spike-verdict: input is not valid JSON (" + e.message + "); expected " + SPIKE_VERDICT_USAGE); }
+  const parsed = parseSpikeVerdict(json);
+  if (!parsed.ok) die(2, parsed.error + "; expected " + SPIKE_VERDICT_USAGE);
+  if (telemetryDisabled()) die(1, "spike-verdict: telemetry is off here (AB_TELEMETRY_DISABLE or a test run without TELEMETRY_DB); nothing was recorded");
+  let db; try { db = openTelemetryDb(telemetryDbPath()); } catch (e) { die(1, "spike-verdict: cannot open the telemetry store (" + String(e.message ?? e).split("\n")[0].slice(0, 120) + "); nothing was recorded"); }
+  try {
+    const v = parsed.value;
+    console.log(JSON.stringify({ ok: true, resource: v.resource, alert_at: v.alert_at, verdict: v.verdict, created: saveSpikeVerdict(db, v, bot) }));
+  } catch (e) { die(1, "spike-verdict: could not write the telemetry store (" + String(e.message ?? e).split("\n")[0].slice(0, 120) + ")"); }
   finally { try { db.close(); } catch { /* ignore */ } }
 } else if (cmd === "already-answered" && args.includes("--card")) {
   // ab already-answered --card <id> --repeat-of <earlier card id> [--bot <name>]: tags a card as a repeat of an earlier card he
