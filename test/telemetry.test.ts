@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import {
-  _resetTelemetryForTests, attribute, boardOp, emit, hashOf, openTelemetryDb, span, telemetryHealth,
+  DEFAULT_TELEMETRY_DB, telemetryDisabled, _resetTelemetryForTests, attribute, boardOp, emit, hashOf, openTelemetryDb, span, telemetryHealth,
 } from '../src/telemetry.ts';
 import { feedTransitions, wakesAboutToClose } from '../src/telemetry-board.ts';
 import { deliverToBot } from '../src/deliver.ts';
@@ -458,4 +458,21 @@ test('bot turns: a missing, locked or unreadable telemetry or board DB never fai
     const r = runAb(['context', '--bot', 'QA'], { CURSOR_REQUEST_ID: 'req-z', AGENT_BOT: '', ...extra });
     if (!extra.AGENT_BOARD_DB) { assert.equal(r.status, ref.status); assert.equal(r.stdout, ref.stdout); }
   }
+});
+
+test('under node --test the live telemetry file is never written: unset or live-path TELEMETRY_DB disables telemetry in CLI children', () => {
+  // Probe child (no writes): same env construction as the other tests' ab children ({ ...process.env, ... }).
+  const probe = (extra: Record<string, string | undefined>) => {
+    const env: Record<string, string | undefined> = { ...process.env, ...extra };
+    for (const k of Object.keys(extra)) if (extra[k] === undefined) delete env[k];
+    const code = `import { telemetryDisabled as d } from ${JSON.stringify(TEL)}; console.log(d())`;
+    return spawnSync(process.execPath, ['--input-type=module', '-e', code], { env: env as NodeJS.ProcessEnv, encoding: 'utf8' }).stdout.trim();
+  };
+  assert.ok(process.env.NODE_TEST_CONTEXT, 'NODE_TEST_CONTEXT reaches this process');
+  assert.equal(probe({ TELEMETRY_DB: undefined, AB_TELEMETRY_DISABLE: undefined }), 'true', 'child inherits NODE_TEST_CONTEXT; no TELEMETRY_DB => off');
+  assert.equal(probe({ TELEMETRY_DB: DEFAULT_TELEMETRY_DB, AB_TELEMETRY_DISABLE: undefined }), 'true', 'live path exported in the shell => still off');
+  assert.equal(probe({ TELEMETRY_DB: DEFAULT_TELEMETRY_DB + '/../telemetry.db', AB_TELEMETRY_DISABLE: undefined }), 'true', 'live path, unnormalised');
+  assert.equal(probe({ TELEMETRY_DB: dbPath, AB_TELEMETRY_DISABLE: undefined }), 'false', 'a test temp TELEMETRY_DB still works');
+  assert.equal(telemetryDisabled({ NODE_TEST_CONTEXT: 'x', TELEMETRY_DB: DEFAULT_TELEMETRY_DB }), true);
+  assert.equal(telemetryDisabled({ TELEMETRY_DB: DEFAULT_TELEMETRY_DB }), false, 'outside tests the live path is the normal one');
 });
