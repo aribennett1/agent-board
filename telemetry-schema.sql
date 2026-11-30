@@ -296,6 +296,28 @@ CREATE TABLE IF NOT EXISTS qa_escapes (
 );
 CREATE INDEX IF NOT EXISTS qa_escapes_recorded ON qa_escapes(recorded_at);
 
+-- Board auto-posts of approved QA review drafts (src/review-auto-post.ts): one 'attempted' row when a post starts and one
+-- row for how it ended. Ids, counts and reason codes only, never a comment body. bot_wake_avoided is 1 when the board posted
+-- (succeeded) or found the identical comment already on the PR (adopted_existing), 0 when it failed and QA was woken.
+CREATE TABLE IF NOT EXISTS review_auto_posts (
+  id INTEGER PRIMARY KEY,
+  ts TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  pr INTEGER NOT NULL,
+  row_id TEXT NOT NULL,                        -- the review row (c1) or the finding number on a card with no row
+  card_id TEXT,
+  outcome TEXT NOT NULL CHECK (outcome IN ('attempted','succeeded','failed','adopted_existing')),
+  reason_code TEXT CHECK (reason_code IS NULL OR reason_code IN ('line_not_in_diff','unprocessable','auth','not_found','rate_limited','network','context_in_body','missing_anchor','unknown')),
+  http_status INTEGER,
+  latency_ms INTEGER NOT NULL DEFAULT 0,
+  bot_wake_avoided INTEGER NOT NULL DEFAULT 0 CHECK (bot_wake_avoided IN (0, 1)),
+  comment_id TEXT,
+  url TEXT
+);
+CREATE INDEX IF NOT EXISTS review_auto_posts_ts ON review_auto_posts(ts);
+CREATE INDEX IF NOT EXISTS review_auto_posts_pr ON review_auto_posts(repo, pr, row_id);
+
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (1, 'events, provider datasets, collector state, health');
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (2, 'provider tables from verified schemas: natural keys + revisions; collector run metrics');
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (3, 'bot turns (state changed per turn), QA review criteria and escapes');
+INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (4, 'board auto-posts of approved QA review drafts');

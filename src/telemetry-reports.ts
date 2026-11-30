@@ -27,13 +27,21 @@ export function runReport(db: DatabaseSync, name: string, since: string): Record
 }
 
 /** The capture-only summaries (last 7 days) the health JSON carries next to the collector state; one report each, null when it cannot run. */
-const HEALTH_REPORTS: Record<string, string> = { repeat_cards_7d: 'repeat-cards', bot_turns_7d: 'bot-turns', qa_criteria_7d: 'qa-criteria', qa_escapes_7d: 'qa-escapes', attention_wakes_7d: 'attention-wakes' };
+const HEALTH_REPORTS: Record<string, string> = { repeat_cards_7d: 'repeat-cards', bot_turns_7d: 'bot-turns', qa_criteria_7d: 'qa-criteria', qa_escapes_7d: 'qa-escapes', attention_wakes_7d: 'attention-wakes', auto_post_7d: 'auto-posts' };
 function summaries(db: DatabaseSync): Record<string, unknown> {
   const since = new Date(Date.now() - 7 * 86400_000).toISOString();
   const out: Record<string, unknown> = {};
   for (const [key, report] of Object.entries(HEALTH_REPORTS)) {
     try { out[key] = runReport(db, report, since); } catch { out[key] = null; }
   }
+  // The three numbers worth a glance: finished auto-posts, the ones that failed (QA was woken), and QA wakes avoided.
+  const n = (metric: string) => {
+    const rows = out.auto_post_7d;
+    return Array.isArray(rows) ? Number((rows as { metric: string; key: string; n: number }[]).find((r) => r.metric === metric && r.key === 'all')?.n ?? 0) : null;
+  };
+  out.auto_posts_7d = n('auto_posts');
+  out.auto_post_failures_7d = n('auto_post_failures');
+  out.wakes_avoided_7d = n('wakes_avoided');
   return out;
 }
 
