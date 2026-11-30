@@ -533,6 +533,11 @@ export function attribute(ctx: AttributeCtx): Pick<TelemetryEvent, 'repo' | 'wor
 
 // ── CLI wrapper (bin/ab.mjs) ────────────────────────────────────────────
 let cliBot: string | null = null;
+let cliRule: string | null = null;
+/** The stable id of the rule that refused this ab command (`no_context`, `cleared`, ...): goes in the CLI event's meta.rule, never the message. */
+export function setRefusalRule(rule: unknown): void {
+  if (typeof rule === 'string' && /^[a-z0-9_]{2,40}$/.test(rule)) cliRule = rule;
+}
 const BOARD_BOT_NAMES = new Set(['Planner', 'QA', 'Engineer', 'dr eggbot', 'Grok Bot']);
 
 /**
@@ -608,7 +613,7 @@ export function instrumentCli(tool: string, argv: string[]): { uid: string } | n
           // repo/worktree of the caller's cwd says nothing about board CLI work; keep the PR/ticket refs only
           repo: a.pr ? a.repo : null, worktree: null, work_category: a.pr || a.ticket ? a.work_category : null,
           metrics: { ...m, exit_code: typeof code === 'number' ? code : null, argv_count: argv.length, argv_bytes: Buffer.byteLength(argv.join('\0')) },
-          meta: { command: cmd, args_sha256: hashOf(JSON.stringify(argv)), actor },
+          meta: { command: cmd, args_sha256: hashOf(JSON.stringify(argv)), actor, ...(cliRule ? { rule: cliRule } : {}) },
         });
       } catch { /* never affect the exit */ }
     });

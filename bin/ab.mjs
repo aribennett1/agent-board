@@ -200,7 +200,8 @@
 //                                                      done + left == total. -> {"ok","milestones","totals":{done,in_progress,left,total},"updated_at"}
 // Bot identity: `--bot <Name>` (or raised_by in a raise JSON) sets process.env.AGENT_BOT when it is unset, before any telemetry is
 // written, so the shared box needs no per-bot env: CLI telemetry events and spawned children carry the bot. An AGENT_BOT already
-// set is never overridden.
+// set is never overridden. A refused raise stores a short stable rule id (no_context, missing_link, cleared, answered, ...) in the
+// ab.raise telemetry event's meta.rule (never the message text); the full list is in docs/telemetry.md.
 // Exit codes: 0 ok, 1 check/lint found problems, 2 bad input (including input that is not JSON) or a corrupt file, 3 written but the live server does not
 // serve it (raise only), 4 refused (answered, cleared, or already on the board), 5 unknown id or lock timeout.
 // Stamps: a new raise sets created_at (given or now) and updated_at = created_at ("added" on the card). A re-raise replaces
@@ -229,7 +230,7 @@ import { healAnswers, recordResponse } from "../src/answered.ts";
 import { clearNote, isRevise, reaskItem, reraise, retireAnswerAsks, reviseAskId, carryItem } from "../src/card-lifecycle.ts";
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
 import { backfillAnswers, hydrateRows, migrateCards, storeRows } from "../src/review-rows.ts";
-import { adoptBot, boardOp, instrumentCli } from "../src/telemetry.ts";
+import { adoptBot, boardOp, instrumentCli, setRefusalRule } from "../src/telemetry.ts";
 
 // Telemetry (observational only: never changes output or exit codes; src/telemetry.ts, docs/telemetry.md).
 instrumentCli("ab", process.argv.slice(2));
@@ -637,7 +638,23 @@ function editCardError(d) {
   }
   return null;
 }
-const storedProblems = (d) => [contextError(d.context), questionError(d.question), titleError(d.title), svgError(d.svg), diagramError(d), rawTicketError(d.title, "title"), rawTicketError(d.context, "context"), rawTicketError(d.question, "question"), rawTicketError(d.what_happens_after, "what_happens_after"), rawTicketError(d.glance?.ticket?.summary, "glance.ticket.summary"), ...(Array.isArray(d.details) ? d.details.flatMap((x, i) => typeof x === "string" ? [rawTicketError(x, "details[" + i + "]")] : []) : []), ...textBlockProblems(d), ...bulkProblems(d.options), ...(d.section === "assistant" ? [assistantFieldError(d)] : [triageError(d)]), postApprovalError(d), editCardError(d)].filter(Boolean);
+// Each check is [rule id, error]. The ids are stable (raise telemetry meta.rule); messages can be reworded freely.
+const storedChecks = (d) => [
+  [/^context is required/.test(contextError(d.context) ?? "") ? "no_context" : "bad_context", contextError(d.context)],
+  [!isBlank(d.question) ? "vague_question" : "no_question", questionError(d.question)],
+  ["bad_title", titleError(d.title)],
+  ["bad_svg", svgError(d.svg)],
+  ["missing_diagram", diagramError(d)],
+  ["raw_ticket_text", rawTicketError(d.title, "title")], ["raw_ticket_text", rawTicketError(d.context, "context")], ["raw_ticket_text", rawTicketError(d.question, "question")],
+  ["raw_ticket_text", rawTicketError(d.what_happens_after, "what_happens_after")], ["raw_ticket_text", rawTicketError(d.glance?.ticket?.summary, "glance.ticket.summary")],
+  ...(Array.isArray(d.details) ? d.details.flatMap((x, i) => typeof x === "string" ? [["raw_ticket_text", rawTicketError(x, "details[" + i + "]")]] : []) : []),
+  ...textBlockProblems(d).map((e) => ["long_paragraph", e]),
+  ...bulkProblems(d.options).map((e) => ["bulk_options", e]),
+  ...(d.section === "assistant" ? [["assistant_fields", assistantFieldError(d)]] : [["bad_triage", triageError(d)]]),
+  ["post_approval_fields", postApprovalError(d)],
+  ["edit_card_fields", editCardError(d)],
+].filter(([, e]) => e);
+const storedProblems = (d) => storedChecks(d).map(([, e]) => e);
 // details: a non-empty array of non-blank strings or {label, items, ordered?} objects. Returns an error or null.
 function detailsError(v) {
   if (!Array.isArray(v) || !v.length) return "details must be a non-empty array (leave it out when there is nothing)";
@@ -656,7 +673,8 @@ function detailsError(v) {
 const detailsText = (v) => v.flatMap((e) => typeof e === "string" ? ["- " + e]
   : [e.label + ":", ...e.items.map((x, i) => (e.ordered ? i + 1 + ". " : "- ") + x)]).join("\n");
 
-const die = (code, msg) => { console.error("ab: " + msg); process.exit(code); };
+// rule: a short stable id for a refused raise (telemetry meta.rule on the ab.raise event; never the message text).
+const die = (code, msg, rule) => { if (rule) setRefusalRule(rule); console.error("ab: " + msg); process.exit(code); };
 // Writers take LOCK before load() and hold it until save() is done (released before waiting on the server, or at exit).
 const LOCK = (SQL ? DB_PATH + ".ab" : FILE) + ".lock";
 let held = null;
@@ -1089,23 +1107,23 @@ function groupLinkError(d) {
   const url = typeof d.card_ref === "string" ? d.card_ref.trim() : "";
   if (d.group === undefined || SETUP_GROUPS.has(d.group)) {
     // A ticket or PR link still needs its matching group; only a setup card goes without either.
-    if (url && TICKET_OR_PR_URL.test(url)) return "group is required and must be a ticket key (ROWS-1234) or a PR (#1234 or repo#1234) when card_ref is a ticket or PR link";
-    if (url && !/^https?:\/\/\S+$/i.test(url)) return "card_ref must be an http(s) URL when set";
+    if (url && TICKET_OR_PR_URL.test(url)) return { rule: "missing_group", msg: "group is required and must be a ticket key (ROWS-1234) or a PR (#1234 or repo#1234) when card_ref is a ticket or PR link" };
+    if (url && !/^https?:\/\/\S+$/i.test(url)) return { rule: "bad_link", msg: "card_ref must be an http(s) URL when set" };
     return null;
   }
   const g = parseGroup(d.group);
-  if (!g) return "group is required and must be a ticket key (ROWS-1234) or a PR (#1234 or repo#1234), or bots/setup (or left out) for a bot-setup card";
-  if (!url) return "card_ref (or link) is required: a Linear URL for a ticket group, or a GitHub URL for a PR group";
+  if (!g) return { rule: "missing_group", msg: "group is required and must be a ticket key (ROWS-1234) or a PR (#1234 or repo#1234), or bots/setup (or left out) for a bot-setup card" };
+  if (!url) return { rule: "missing_link", msg: "card_ref (or link) is required: a Linear URL for a ticket group, or a GitHub URL for a PR group" };
   if (g.kind === "ticket") {
     const m = /^https:\/\/linear\.app\/rows\/issue\/(ROWS-\d+)(?:\/|$|\?)/i.exec(url);
-    if (!m) return "card_ref must be a Linear URL starting with https://linear.app/rows/issue/" + g.key;
-    if (m[1].toUpperCase() !== g.key) return "card_ref ticket key must match group " + g.key;
+    if (!m) return { rule: "bad_link", msg: "card_ref must be a Linear URL starting with https://linear.app/rows/issue/" + g.key };
+    if (m[1].toUpperCase() !== g.key) return { rule: "link_mismatch", msg: "card_ref ticket key must match group " + g.key };
     return null;
   }
   const m = /^https:\/\/github\.com\/ROWSHR\/([^/]+)\/pull\/(\d+)(?:\/|$|\?)/i.exec(url);
-  if (!m) return "card_ref must be a GitHub URL of the form https://github.com/ROWSHR/<repo>/pull/<number>";
-  if (m[2] !== g.number) return "card_ref PR number must match group";
-  if (g.repo && g.repo.toLowerCase() !== m[1].toLowerCase()) return "card_ref repo must match group " + g.repo;
+  if (!m) return { rule: "bad_link", msg: "card_ref must be a GitHub URL of the form https://github.com/ROWSHR/<repo>/pull/<number>" };
+  if (m[2] !== g.number) return { rule: "link_mismatch", msg: "card_ref PR number must match group" };
+  if (g.repo && g.repo.toLowerCase() !== m[1].toLowerCase()) return { rule: "link_mismatch", msg: "card_ref repo must match group " + g.repo };
   return null;
 }
 function afterError(t) {
@@ -1122,20 +1140,21 @@ function optionsShapeError(d) {
   if (d.options.some((o) => o && (o.selected === true || o.preselected === true || o.default === true))) return "options must not be preselected";
   return null;
 }
+const fail = (rule, msg) => ({ rule, msg });
 /** New-write / re-raise checks. Does not infer the author from the id prefix. */
 function raiseShapeError(d, cmd) {
-  if (!BOARD_BOTS.has(d.raised_by)) return cmd + ": --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> is required (or set raised_by in the JSON). A re-raise may omit it only when the card already has a stored author.";
+  if (!BOARD_BOTS.has(d.raised_by)) return fail("no_bot", cmd + ": --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> is required (or set raised_by in the JSON). A re-raise may omit it only when the card already has a stored author.");
   const prefixes = prefixesFor(d.raised_by);
-  if (!prefixes.some((p) => String(d.id || "").startsWith(p))) return cmd + ": id must start with " + BOT_ID_PREFIX[d.raised_by] + " when the author is " + d.raised_by;
+  if (!prefixes.some((p) => String(d.id || "").startsWith(p))) return fail("bad_id_prefix", cmd + ": id must start with " + BOT_ID_PREFIX[d.raised_by] + " when the author is " + d.raised_by);
   const slack = slackDraftError(d);
-  if (slack) return cmd + ": " + slack;
+  if (slack) return fail("bad_slack_draft", cmd + ": " + slack);
   const after = afterError(d.what_happens_after);
-  if (after) return cmd + ": " + after;
+  if (after) return fail("no_after", cmd + ": " + after);
   const opts = optionsShapeError(d);
-  if (opts) return cmd + ": " + opts;
+  if (opts) return fail("bad_options", cmd + ": " + opts);
   const gl = groupLinkError(d);
-  if (gl) return cmd + ": " + gl;
-  if (!isPriority(d.priority)) return cmd + ": priority is required and must be high, medium or low";
+  if (gl) return fail(gl.rule, cmd + ": " + gl.msg);
+  if (!isPriority(d.priority)) return fail("no_priority", cmd + ": priority is required and must be high, medium or low");
   return null;
 }
 
@@ -1180,69 +1199,69 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const cmdName = asAssistant ? "assistant" : asSlack ? "slack-draft" : "raise";
   const raisedByFlag = flag(args, "--bot");
   const videoFlag = flag(args, "--video");
-  if (raisedByFlag !== undefined && !BOARD_BOTS.has(raisedByFlag)) die(2, cmdName + ": --bot must be Planner, QA, Engineer, dr eggbot or Grok Bot");
-  if (videoFlag !== undefined && !nonBlank(videoFlag)) die(2, cmdName + ": --video needs a path to an .mp4 file");
+  if (raisedByFlag !== undefined && !BOARD_BOTS.has(raisedByFlag)) die(2, cmdName + ": --bot must be Planner, QA, Engineer, dr eggbot or Grok Bot", "bad_bot");
+  if (videoFlag !== undefined && !nonBlank(videoFlag)) die(2, cmdName + ": --video needs a path to an .mp4 file", "bad_video");
   const jsonInput = args[0] && String(args[0]).trim().startsWith("{");
   const d = asSlack && !jsonInput ? slackDraftFromFlags(args, raisedByFlag) : parseInput(input());
-  if (!d || typeof d !== "object" || Array.isArray(d)) die(2, cmdName + ": input must be a JSON object");
+  if (!d || typeof d !== "object" || Array.isArray(d)) die(2, cmdName + ": input must be a JSON object", "not_object");
   const link = d.link; delete d.link;                 // card-only field, not board schema
   if (link && !d.card_ref) d.card_ref = link;
   if (asAssistant) {
-    if (d.section !== undefined && d.section !== "assistant") die(2, 'assistant: section must be "assistant"');
+    if (d.section !== undefined && d.section !== "assistant") die(2, 'assistant: section must be "assistant"', "assistant_misuse");
     d.section = "assistant";
   } else if (d.section !== undefined || d.rule !== undefined || d.seen !== undefined || d.proposed_fix !== undefined || d.bot !== undefined || d.fixes !== undefined) {
-    die(2, cmdName + ": Dr. Assistant findings use ab assistant '<json>', not raise");
+    die(2, cmdName + ": Dr. Assistant findings use ab assistant '<json>', not raise", "assistant_misuse");
   }
   for (const k of Object.keys(d)) {
-    if (k === "video") die(2, cmdName + ": use --video <path to .mp4> to attach a video (don't put it in the JSON)");
-    if (!ALLOWED.has(k)) die(2, "unknown field " + k + " (allowed: " + [...ALLOWED].join(", ") + ", link)");
+    if (k === "video") die(2, cmdName + ": use --video <path to .mp4> to attach a video (don't put it in the JSON)", "video_in_json");
+    if (!ALLOWED.has(k)) die(2, "unknown field " + k + " (allowed: " + [...ALLOWED].join(", ") + ", link)", "unknown_field");
   }
   if (isSlackDraft(d) || asSlack) {
     d.kind = "slack_draft";
     if (d.slack && typeof d.slack === "object" && !Array.isArray(d.slack)) d.slack = normalizeSlack(d.slack);
   }
   if (raisedByFlag) d.raised_by = raisedByFlag;
-  if (d.raised_by !== undefined && !BOARD_BOTS.has(d.raised_by)) die(2, cmdName + ": --bot / raised_by must be Planner, QA, Engineer, dr eggbot or Grok Bot");
+  if (d.raised_by !== undefined && !BOARD_BOTS.has(d.raised_by)) die(2, cmdName + ": --bot / raised_by must be Planner, QA, Engineer, dr eggbot or Grok Bot", "bad_bot");
   if (!asAssistant) adoptBot(d.raised_by);            // raised_by in the JSON names the bot too: telemetry and children carry it
-  if (!/^[a-z0-9][a-z0-9-]{2,80}$/.test(d.id || "")) die(2, "id must be lowercase-kebab, 3-81 chars");
-  if (d.options !== undefined && !Array.isArray(d.options)) die(2, "options must be an array when set");
+  if (!/^[a-z0-9][a-z0-9-]{2,80}$/.test(d.id || "")) die(2, "id must be lowercase-kebab, 3-81 chars", "bad_id");
+  if (d.options !== undefined && !Array.isArray(d.options)) die(2, "options must be an array when set", "bad_options");
   d.options = Array.isArray(d.options) ? d.options : [];
   const freeText = d.allowCustom === true && d.options.length === 0;
-  if (asAssistant && !freeText && !isPerFindingReviewCard(d) && d.options.length < 2) die(2, "assistant: need at least two options (usual set: Apply it, Don't apply, Change it)");
+  if (asAssistant && !freeText && !isPerFindingReviewCard(d) && d.options.length < 2) die(2, "assistant: need at least two options (usual set: Apply it, Don't apply, Change it)", "bad_options");
   const ids = d.options.map((o) => o.id);
-  if (d.options.length && (d.options.some((o) => !o.id || !o.label || ("post_text" in o && typeof o.post_text !== "string")) || new Set(ids).size !== ids.length || ids.includes("custom"))) die(2, "options need unique id+label (and string post_text when set); 'custom' is reserved");
-  for (const k of ["multiSelect", "allowCustom", "pinned"]) if (k in d && typeof d[k] !== "boolean") die(2, k + " must be true or false");
-  if ("details" in d) { const e = detailsError(d.details); if (e) die(2, e); }
-  if ("priority" in d && !isPriority(d.priority)) die(2, "priority must be high, medium or low");
+  if (d.options.length && (d.options.some((o) => !o.id || !o.label || ("post_text" in o && typeof o.post_text !== "string")) || new Set(ids).size !== ids.length || ids.includes("custom"))) die(2, "options need unique id+label (and string post_text when set); 'custom' is reserved", "bad_options");
+  for (const k of ["multiSelect", "allowCustom", "pinned"]) if (k in d && typeof d[k] !== "boolean") die(2, k + " must be true or false", "bad_flag");
+  if ("details" in d) { const e = detailsError(d.details); if (e) die(2, e, "bad_details"); }
+  if ("priority" in d && !isPriority(d.priority)) die(2, "priority must be high, medium or low", "bad_priority");
   if (asAssistant) {
     const e = assistantFieldError(d);
-    if (e) die(2, "assistant: " + e);
+    if (e) die(2, "assistant: " + e, "assistant_fields");
     for (const k of ["rule", "seen", "proposed_fix", "bot"]) if (typeof d[k] === "string") d[k] = d[k].trim();
     if (d.fixes) d.fixes = d.fixes.map((f) => ({ id: f.id.trim(), seen: f.seen.trim(), proposed: f.proposed.trim() }));
   }
-  const problems = storedProblems(d);
-  if (problems.length) die(2, problems.join("\nab: "));
+  const checks = storedChecks(d);
+  if (checks.length) die(2, checks.map(([, e]) => e).join("\nab: "), checks[0][0]);
   // New and re-raised findings must carry the story Eric reads before deciding (never posted).
-  for (const [i, c] of (Array.isArray(d.post_comments) ? d.post_comments : []).entries()) { const e = missingContextError(c, `post_comments[${i}]`); if (e) die(2, e); }
+  for (const [i, c] of (Array.isArray(d.post_comments) ? d.post_comments : []).entries()) { const e = missingContextError(c, `post_comments[${i}]`); if (e) die(2, e, "no_finding_context"); }
   for (const c of Array.isArray(d.post_comments) ? d.post_comments : []) applyQuietSwap(c);
   if (typeof d.post_text === "string") d.post_text = quietSwapText(d.post_text);
   for (const o of d.options) if (typeof o.post_text === "string") o.post_text = quietSwapText(o.post_text);
   applyCodeFences(d);
   const links = cardTicketLinkError(d);
-  if (links) die(2, links);
+  if (links) die(2, links, "ticket_link");
   d.context = d.context.trim();
   const title = d.title.trim();
   lock();
-  if (isCleared(d.id)) die(4, "refusing: " + d.id + " was cleared before; use a new id only for a genuinely new decision");
+  if (isCleared(d.id)) die(4, "refusing: " + d.id + " was cleared before; use a new id only for a genuinely new decision", "cleared");
   const f = load();
   const prGroup = /^pr:([^/]+)\/(\d+)$/.exec(d.group || "");
   if (prGroup && Array.isArray(d.post_comments)) d.post_comments = carryDeclined(declinedForPr(f.b, prGroup[1], Number(prGroup[2])), d.post_comments).comments;
   const k = f.b.decisions.findIndex((x) => x.id === d.id);
-  if (k < 0 && SQL && sql().prepare("SELECT 1 FROM archive_cards WHERE card_id = ?").get(d.id)) die(4, "refusing: " + d.id + " was answered and archived; use a new id only for a genuinely new decision");
+  if (k < 0 && SQL && sql().prepare("SELECT 1 FROM archive_cards WHERE card_id = ?").get(d.id)) die(4, "refusing: " + d.id + " was answered and archived; use a new id only for a genuinely new decision", "archived");
   // The shared card lifecycle decides: a final answer is never restored; a card his note cleared comes back fresh when
   // the ask changed (his old answer asks stay as history under a retired id); an unchanged re-raise keeps his note parked.
   const again = reraise(k >= 0 ? f.b.decisions[k] : undefined, d);
-  if (!again.ok) die(4, "refusing: " + d.id + " " + again.reason);
+  if (!again.ok) die(4, "refusing: " + d.id + " " + again.reason, again.rule);
   if (again.reopened) retireAnswerAsks(f.b, d.id);
   if (Array.isArray(d.post_comments)) carryPendingBot(k >= 0 ? f.b.decisions[k].post_comments : undefined, d.post_comments, findingNumber, new Date(), true);
   // A re-raise updates the finding's existing row: keep each finding's row reference by number (same file).
@@ -1250,13 +1269,13 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     const was = (f.b.decisions[k].post_comments ?? []).find((q, j) => findingNumber(q, j) === findingNumber(c, i));
     if (was && typeof was.review === "string" && !c.review && was.path === c.path) c.review = was.review;
   });
-  if (k >= 0 && !asAssistant && f.b.decisions[k].section === "assistant") die(2, "raise: " + d.id + " is a Dr. Assistant card; use ab assistant");
-  if (k >= 0 && asAssistant && f.b.decisions[k].section !== "assistant") die(2, "assistant: " + d.id + " is already a Home decision; use a new id");
+  if (k >= 0 && !asAssistant && f.b.decisions[k].section === "assistant") die(2, "raise: " + d.id + " is a Dr. Assistant card; use ab assistant", "assistant_misuse");
+  if (k >= 0 && asAssistant && f.b.decisions[k].section !== "assistant") die(2, "assistant: " + d.id + " is already a Home decision; use a new id", "assistant_misuse");
   d.card_ref = d.card_ref ?? null;
   if (typeof d.svg === "string") d.svg = sanitizeSvg(d.svg);
   if (!("raised_by" in d) && k >= 0 && f.b.decisions[k].raised_by) d.raised_by = f.b.decisions[k].raised_by;
   const shape = raiseShapeError(d, cmdName);
-  if (shape) die(2, shape);
+  if (shape) die(2, shape.msg, shape.rule);
   if (videoFlag !== undefined) d.video = copyReplyVideo(videoFlag, d.id, cmdName);
   else if (k >= 0 && typeof f.b.decisions[k].video === "string") d.video = f.b.decisions[k].video;
   // created_at and updated_at go last, side by side. New: updated_at = created_at. Re-raise: updated_at = now,

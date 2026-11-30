@@ -224,7 +224,7 @@ export function askChanged(prev: Json, next: Json): boolean {
 /** A card his note cleared (a written answer or a parked note), as opposed to one he gave a final answer on. */
 export const clearedByNote = (d: Json): boolean => Boolean(noteOf(d)) || (Boolean(d.answer) && d.answer.answer === 'custom');
 
-export type Reraise = { ok: true; reopened: boolean } | { ok: false; reason: string };
+export type Reraise = { ok: true; reopened: boolean } | { ok: false; rule: string; reason: string };
 
 /**
  * A bot raising a card id that may already be on the board. `next` is the bot's copy; its lifecycle fields are reset
@@ -239,8 +239,8 @@ export function reraise(prev: Json | undefined, next: Json): Reraise {
   if (!prev) return { ok: true, reopened: false };
   const changed = askChanged(prev, next);
   if (prev.answer) {
-    if (!clearedByNote(prev)) return { ok: false, reason: 'is already answered; never restore an answered decision' };
-    if (!changed) return { ok: false, reason: 'is already answered with his note; re-raise it only with a changed ask (question, context, options or draft), or use a new id' };
+    if (!clearedByNote(prev)) return { ok: false, rule: 'answered', reason: 'is already answered; never restore an answered decision' };
+    if (!changed) return { ok: false, rule: 'answered_note_unchanged', reason: 'is already answered with his note; re-raise it only with a changed ask (question, context, options or draft), or use a new id' };
     return { ok: true, reopened: true };
   }
   const n = noteOf(prev);

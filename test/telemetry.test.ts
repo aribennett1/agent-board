@@ -333,3 +333,32 @@ test('ab --bot sets AGENT_BOT before telemetry: CLI and board events carry the b
   assert.equal(rows("source = 'ab_cli' AND kind = 'ab.raise'").pop()!.bot, 'QA');
   assert.equal(rows("source = 'board_mutation' AND kind = 'card.raise'").pop()!.bot, 'QA');
 });
+
+test('a refused raise records the stable rule id in the ab.raise event meta, never the message', () => {
+  const env = { TELEMETRY_DB: dbPath, AGENT_BOT: '' };
+  const card = { id: 'planner-rule-ids', title: 'Rule id check', context: 'A synthetic card used to check which refusal rule id the telemetry event keeps.', question: 'Approve the synthetic rule check?', what_happens_after: 'The assistant records the answer.', options: [{ id: 'a', label: 'Yes' }, { id: 'b', label: 'No' }], priority: 'low', group: 'setup' };
+  const cases: [string, Record<string, unknown>, string][] = [
+    ['no_context', { context: '' }, 'planner-rule-ids'],
+    ['vague_question', { question: 'Should we ship it?' }, 'planner-rule-ids'],
+    ['missing_link', { group: 'acme-app#123' }, 'planner-rule-ids'],
+    ['link_mismatch', { group: 'ROWS-123', card_ref: 'https://linear.app/rows/issue/ROWS-999/other' }, 'planner-rule-ids'],
+    ['unknown_field', { bogus: 1 }, 'planner-rule-ids'],
+    ['bad_id', {}, 'X'],
+  ];
+  for (const [, extra, id] of cases) runAb(['raise', '--bot', 'Planner', JSON.stringify({ ...card, ...extra, id })], env);
+  const metas = rows("kind = 'ab.raise'").map((e) => JSON.parse(e.meta));
+  assert.deepEqual(metas.map((m) => m.rule), cases.map(([rule]) => rule));
+  assert.ok(rows("kind = 'ab.raise'").every((e) => e.outcome === 'exit_2'));
+  // a refusal of an existing card: answered / cleared / archived-style refusals come from the lifecycle and tombstones
+  assert.equal(runAb(['raise', '--bot', 'Planner', JSON.stringify(card)], env).status, 0);
+  runAb(['answer', card.id, 'a', '--by', 'app'], env);
+  runAb(['raise', '--bot', 'Planner', JSON.stringify(card)], env);
+  assert.equal(JSON.parse(rows("kind = 'ab.raise'").pop()!.meta).rule, 'answered');
+  runAb(['clear', 'planner-rule-ids', '--reason', 'test'], env);
+  runAb(['raise', '--bot', 'Planner', JSON.stringify(card)], env);
+  const last = rows("kind = 'ab.raise'").pop()!;
+  assert.equal(JSON.parse(last.meta).rule, 'cleared');
+  assert.ok(!last.meta.includes('lowercase-kebab'), 'no message text in meta');
+  // a successful raise carries no rule
+  assert.equal('rule' in JSON.parse(rows("kind = 'ab.raise' AND outcome = 'ok'")[0].meta), false);
+});
