@@ -94,8 +94,9 @@ test('a re-raise on a new head updates the existing row (line, head, context, bo
     post_comments: [{ label: '#1', n: 1, path: PATH, line: 910, severity: 'low', context: 'Re-checked at 853481ca5.', body: BODY2 + '\n' }] });
   storeRows(b);
   assert.equal(b.reviews[0].comments.length, 3);
-  assert.deepEqual(stored(b).post_comments, [{ label: '#1', n: 1, review: 'c4' }]);
-  assert.equal(b.decisions.length, 0);
+  // The review's one card slot stays with the existing card; the re-raise stays in decisions as a reference to the row.
+  assert.equal(stored(b).id, 'qa-1994-quiet-update');
+  assert.deepEqual(b.decisions.map((d: any) => [d.id, d.post_comments]), [['qa-1994-quiet-update-2', [{ label: '#1', n: 1, review: 'c4' }]]]);
   assert.equal(row(b, 'c4').line, 910);
   assert.equal(row(b, 'c4').head, '853481ca5');
   assert.equal(row(b, 'c4').context, 'Re-checked at 853481ca5.');
@@ -105,6 +106,7 @@ test('a re-raise on a new head updates the existing row (line, head, context, bo
   storeRows(b);
   assert.equal(row(b, 'c3').status, 'posted');
   assert.equal(row(b, 'c3').line, 850);
+  assert.equal(stored(b).id, 'qa-1994-quiet-update');
 });
 
 test('a card on a PR with no drafted review keeps its findings inline (it is the only copy)', () => {

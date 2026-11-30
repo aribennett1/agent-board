@@ -119,6 +119,16 @@ export function storeRows(b: Json): string[] {
   const linked: string[] = [];
   const kept = new Set<Json>();
   const decisions: Json[] = Array.isArray(b.decisions) ? b.decisions : [];
+  // A review has one card slot: the card already in it, else qa-<pr>-drafts, else the first card on the PR. Other cards stay in decisions.
+  const owners = new Map<Json, Json>();
+  for (const d of decisions) {
+    if (!d || !Array.isArray(d.post_comments) || d.superseded_by) continue;
+    const draft = draftFor(b, d);
+    if (draft && !owners.has(draft)) {
+      const mine = decisions.filter((x) => x && Array.isArray(x.post_comments) && !x.superseded_by && draftFor(b, x) === draft);
+      owners.set(draft, (draft.card?.id ? mine.find((x) => x.id === draft.card.id) : mine.find((x) => x.id === `qa-${draft.pr}-drafts`) ?? mine[0]) as Json);
+    }
+  }
   b.decisions = decisions.filter((d: Json) => {
     if (!d || !Array.isArray(d.post_comments)) return true;
     const p = cardPr(d);
@@ -156,6 +166,7 @@ export function storeRows(b: Json): string[] {
       snapshots.delete(f);
     }
     if (d.superseded_by) return !d.post_comments.every((f: Json) => typeof f?.review === 'string');
+    if (owners.get(draft) !== d) return true;
     draft.card = d;
     kept.add(draft);
     return false;
