@@ -73,6 +73,7 @@ import { useLiveBoard, useLiveReady } from "./useLiveBoard";
 import { useTurnSounds } from "./useTurnSounds";
 import { raisedByOf } from "./raisedBy";
 import { SoundControl } from "./SoundControl";
+import { ThemeToggle } from "./ThemeToggle";
 import { useNow } from "./useNow";
 import { needsYou } from "./visibility";
 import { useNeedsYouBadge } from "./needsYouBadge";
@@ -770,6 +771,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
       <div className="page">
         <header className="top">
           <h1 className="wordmark">
+            <ThemeToggle />
             <span className="dot" aria-hidden="true" />
             Action Board
           </h1>
@@ -1196,6 +1198,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
       <div className="sidenav-shell">
       <nav className="sidenav" aria-label="Views">
         <div className="sidenav-brand">
+          <ThemeToggle />
           <span className="dot" aria-hidden="true" />
           Action Board
         </div>
