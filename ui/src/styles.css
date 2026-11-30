@@ -3293,7 +3293,20 @@ a.live-title:hover { text-decoration: underline; }
 .sort-label { appearance: none; border: 0; background: none; padding: 2px 0; font: inherit; font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); cursor: pointer; }
 .sort-label:hover, .sort-label[aria-pressed="true"] { color: var(--text); }
 .sort-arrow { margin-left: 3px; font-size: 9px; }
-.bot-section-bar { display: flex; align-items: center; gap: 12px; background: #f3f4f6; border-radius: 8px; padding-right: 12px; }
-.bot-section-bar:hover { background: #eceef2; }
-.bot-section-bar .bot-section-head { flex: 1; width: auto; background: none; }
+/* QA on Home: one panel; the header and every row use the same columns (.qa-grid). */
+.qa-panel { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #fff; }
+.qa-grid { --qa-cols: minmax(0, 1fr) 150px 70px 150px; display: grid; grid-template-columns: var(--qa-cols); align-items: center; column-gap: 12px; padding: 0 12px; }
+.qa-head { background: #f3f4f6; }
+.qa-head .bot-section-head { background: none; padding: 8px 0; width: auto; }
+.qa-head .sort-label { justify-self: start; }
+.qa-head .bot-section-count { justify-self: start; }
+.qa-item { border-top: 1px solid var(--border); }
+.qa-row { padding-top: 6px; padding-bottom: 6px; font-size: 13px; }
+.qa-title-cell { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.qa-cell { min-width: 0; overflow-wrap: anywhere; }
+.qa-item > :not(.qa-row) { padding: 4px 12px 12px 44px; }
+@media (max-width: 640px) {
+  .qa-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); row-gap: 4px; }
+  .qa-title-cell, .qa-head .bot-section-head { grid-column: 1 / -1; }
+}
 .review-sort-row { margin: 0 0 8px; }
