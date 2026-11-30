@@ -2,6 +2,8 @@ import { execFile } from 'node:child_process';
 import type { DatabaseSync } from 'node:sqlite';
 import { watchAttention, type AttentionWake } from './attention.ts';
 import { feedTransitions, subprocessEvent } from './telemetry-board.ts';
+import { withTelemetryDb } from './telemetry.ts';
+import { classifyPr, type PrFacts, type PrStatus } from './pr-status.ts';
 
 // The data behind My tickets, My PRs and Others' PRs. The board server fetches it itself on a timer: GitHub through
 // the gh CLI (GraphQL) and Linear through its GraphQL API with LINEAR_API_KEY. No bot, no AI call and no `ab` command
@@ -11,7 +13,7 @@ type Json = Record<string, any>;
 
 export type Gh = (args: string[]) => Promise<string>;
 export type LinearFetch = (query: string, key: string) => Promise<Json>;
-export type FeedDeps = { gh?: Gh; linear?: LinearFetch; linearKey?: string | null; now?: () => Date; /** Test hook: override LINEAR_FEED_ENABLED. */ linearEnabled?: boolean; /** Wake Engineer when a PR is flagged (tests inject a fake). */ attentionWake?: AttentionWake };
+export type FeedDeps = { gh?: Gh; linear?: LinearFetch; linearKey?: string | null; now?: () => Date; /** Test hook: override LINEAR_FEED_ENABLED. */ linearEnabled?: boolean; /** QA's recorded reviews of one PR (default: telemetry.db qa_reviews). */ qaRecords?: (repoFull: string, pr: number) => { sha: string; at: string }[]; /** Wake Engineer when a PR is flagged (tests inject a fake). */ attentionWake?: AttentionWake };
 
 export const FEED_INTERVAL_MS = 120_000;
 /** How often the timer checks the stored QA drafts (a local read, no GitHub call) for a PR it has not fetched yet. */
@@ -162,18 +164,23 @@ const PR_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) { state ${PR_FIELDS} } }
 }`;
 
-/** "rows-backend/2004" for every ROWSHR draft with a finding still pending and the review not marked done. */
-export function draftedPrKeys(db: DatabaseSync): { repo: string; number: number }[] {
+const repoName = (r: unknown) => String(r ?? '').replace(/^ROWSHR\//i, '');
+const hasPending = (d: Json) => (Array.isArray(d.comments) ? d.comments : []).some((c: Json) => c?.status === 'pending');
+
+/** The stored QA drafts (board.reviews), [] when there are none. */
+function boardReviews(db: DatabaseSync): Json[] {
   const row = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
   let reviews: unknown = [];
   try { reviews = row ? JSON.parse(row.json)?.reviews : []; } catch { reviews = []; }
-  if (!Array.isArray(reviews)) return [];
+  return Array.isArray(reviews) ? (reviews as Json[]).filter((d) => d && typeof d === 'object') : [];
+}
+
+/** "rows-backend/2004" for every ROWSHR draft with a finding still pending and the review not marked done. */
+export function draftedPrKeys(db: DatabaseSync): { repo: string; number: number }[] {
   const out: { repo: string; number: number }[] = [];
-  for (const d of reviews as Json[]) {
-    if (!d || typeof d !== 'object' || d.done === true) continue;
-    const repo = String(d.repo ?? '').replace(/^ROWSHR\//i, '');
-    if (!/^[\w.-]+$/.test(repo) || !Number.isInteger(d.pr) || d.pr < 1) continue;
-    if (!(Array.isArray(d.comments) ? d.comments : []).some((c: Json) => c?.status === 'pending')) continue;
+  for (const d of boardReviews(db)) {
+    const repo = repoName(d.repo);
+    if (d.done === true || !/^[\w.-]+$/.test(repo) || !Number.isInteger(d.pr) || d.pr < 1 || !hasPending(d)) continue;
     if (!out.some((k) => k.repo === repo && k.number === d.pr)) out.push({ repo, number: d.pr });
   }
   return out;
@@ -189,7 +196,75 @@ async function fetchPr(gh: Gh, repo: string, number: number, me: string): Promis
   return row.who === 'Involves you' ? { ...row, who: QA_DRAFTED_WHO, qa_drafted: true } : row;
 }
 
-async function fetchGithub(gh: Gh, drafted: { repo: string; number: number }[] = []) {
+// What the status model needs beyond the search row: Eric's full review history, every comment and thread, the commit
+// timeline (with parent counts, to tell a base merge from real work) and the review requests. One query per Others' PR.
+const STATUS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) { state mergeStateStatus reviewDecision headRefOid
+    reviews(last: 60) { nodes { state submittedAt author { login } commit { oid } } }
+    comments(last: 40) { nodes { author { login } createdAt } }
+    reviewThreads(first: 60) { nodes { isResolved comments(last: 20) { nodes { author { login } createdAt } } } }
+    timelineItems(last: 80, itemTypes: [REVIEW_REQUESTED_EVENT, PULL_REQUEST_COMMIT]) { nodes { __typename
+      ... on ReviewRequestedEvent { createdAt requestedReviewer { ... on User { login } } }
+      ... on PullRequestCommit { commit { oid committedDate parents(first: 3) { totalCount } messageHeadline } } } }
+  } }
+}`;
+const STATUS_CONCURRENCY = 6;
+const QA_REPOS = new Set(['rows-backend']);
+
+const qaRecordsOf = (repoFull: string, pr: number) => withTelemetryDb((t) =>
+  t.prepare('SELECT sha, MAX(recorded_at) AS at FROM qa_reviews WHERE repo = ? AND pr = ? GROUP BY sha').all(repoFull, pr) as { sha: string; at: string }[]) ?? [];
+
+/** The inputs of classifyPr for one Others' PR: the row, GitHub's detail and what the board knows of QA. */
+export function statusFacts(row: Json, pr: Json, me: string, qa: { drafts: Json[]; ledger: { last_sha: string; skipped: number } | undefined; records: { sha: string; at: string }[] }): PrFacts {
+  const at = (n: Json) => ({ author: n.author?.login as string | undefined, createdAt: String(n.createdAt ?? '') });
+  const head = String(pr.headRefOid ?? row.head_sha ?? '');
+  const drafts = qa.drafts.filter((d) => repoName(d.repo) === row.repo && d.pr === row.number);
+  return {
+    me, author: row.author, qaCovers: QA_REPOS.has(row.repo),
+    state: pr.state ?? 'OPEN', isDraft: row.state === 'draft', mergeable: row.mergeable, mergeState: pr.mergeStateStatus ?? null,
+    reviewDecision: pr.reviewDecision ?? row.review_decision ?? null, ci: row.ci,
+    otherRequested: row.other_requested ?? [], changesRequestedBy: row.changes_requested_by ?? [], head,
+    reviews: (pr.reviews?.nodes ?? []).map((r: Json) => ({ state: r.state, submittedAt: String(r.submittedAt ?? ''), author: r.author?.login, commitOid: r.commit?.oid })),
+    comments: (pr.comments?.nodes ?? []).map(at),
+    threads: (pr.reviewThreads?.nodes ?? []).map((t: Json) => ({ isResolved: !!t.isResolved, comments: (t.comments?.nodes ?? []).map(at) })),
+    commits: (pr.timelineItems?.nodes ?? []).filter((n: Json) => n.__typename === 'PullRequestCommit').map((n: Json) => ({
+      oid: n.commit.oid, committedDate: String(n.commit.committedDate ?? ''), parents: n.commit.parents?.totalCount ?? 1, headline: String(n.commit.messageHeadline ?? ''),
+    })),
+    requests: (pr.timelineItems?.nodes ?? []).filter((n: Json) => n.__typename === 'ReviewRequestedEvent').map((n: Json) => ({ createdAt: String(n.createdAt ?? ''), reviewer: n.requestedReviewer?.login })),
+    qa: {
+      draftPending: drafts.some((d) => d.done !== true && hasPending(d)),
+      handed: !!qa.ledger && qa.ledger.last_sha === head && !qa.ledger.skipped,
+      records: qa.records,
+      draftVerdicts: drafts.map((d) => String(d.verdict ?? '')),
+    },
+  };
+}
+
+/** Add pr_status to each Others' row. A PR whose detail fails to load keeps the status from the last good feed. */
+async function withStatus(gh: Gh, db: DatabaseSync, deps: FeedDeps, rows: Json[], me: string, prev: Json[]): Promise<Json[]> {
+  const drafts = boardReviews(db);
+  const ledgerOf = db.prepare('SELECT last_sha, skipped FROM review_push_seen WHERE repo = ? AND pr = ?');
+  const out: Json[] = [];
+  for (let i = 0; i < rows.length; i += STATUS_CONCURRENCY) {
+    out.push(...await Promise.all(rows.slice(i, i + STATUS_CONCURRENCY).map(async (row): Promise<Json> => {
+      try {
+        const res = JSON.parse(await gh(['api', 'graphql', '-f', `query=${STATUS_QUERY}`, '-f', `owner=${String(row.repo_full).split('/')[0] || 'ROWSHR'}`, '-f', `name=${row.repo}`, '-F', `number=${row.number}`]));
+        const pr = res.data?.repository?.pullRequest;
+        if (!pr) throw new Error('no pull request in the answer');
+        const ledger = ledgerOf.get(row.repo_full, row.number) as { last_sha: string; skipped: number } | undefined;
+        const records = (deps.qaRecords ?? qaRecordsOf)(row.repo_full, row.number);
+        return { ...row, pr_status: classifyPr(statusFacts(row, pr, me, { drafts, ledger, records })) satisfies PrStatus };
+      } catch (e) {
+        console.error(`PR status ${row.repo}#${row.number}: ${errText(e)}`);
+        const old = prev.find((p) => p.repo === row.repo && p.number === row.number)?.pr_status;
+        return old ? { ...row, pr_status: old } : row;
+      }
+    })));
+  }
+  return out;
+}
+
+async function fetchGithub(gh: Gh, db: DatabaseSync, deps: FeedDeps, prev: Json[], drafted: { repo: string; number: number }[] = []) {
   const me = (await gh(['api', 'user', '--jq', '.login'])).trim();
   if (!me) throw new Error('gh is not signed in');
   const [mine, others] = await Promise.all([
@@ -200,7 +275,7 @@ async function fetchGithub(gh: Gh, drafted: { repo: string; number: number }[] =
   const missing = drafted.filter((k) => !have.has(`${k.repo}/${k.number}`));
   // One PR failing to load drops only that row; the rest of the feed stays good.
   const extra = await Promise.all(missing.map((k) => fetchPr(gh, k.repo, k.number, me).catch((e) => (console.error(`drafted PR ${k.repo}#${k.number}: ${errText(e)}`), null))));
-  return { login: me, mine, others: [...others, ...extra.filter((p): p is Json => p !== null)] };
+  return { login: me, mine, others: await withStatus(gh, db, deps, [...others, ...extra.filter((p): p is Json => p !== null)], me, prev) };
 }
 
 const LINEAR_QUERY = `{
@@ -248,7 +323,7 @@ export async function refreshFeed(db: DatabaseSync, deps: FeedDeps = {}): Promis
   };
   const iso = now.toISOString();
   try {
-    const g = await fetchGithub(deps.gh ?? ghExec, draftedPrKeys(db));
+    const g = await fetchGithub(deps.gh ?? ghExec, db, deps, prev.others ?? [], draftedPrKeys(db));
     feed.mine = g.mine; feed.others = g.others;
     feed.github = { ok: true, login: g.login, error: null, last_ok: iso };
   } catch (e) {

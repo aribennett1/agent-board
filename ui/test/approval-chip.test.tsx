@@ -43,36 +43,25 @@ async function renderApp(board: Board) {
   render(<App view="others" onSelect={() => {}} />);
 }
 
-describe("Ready to approve on Others' PRs", () => {
-  it("a clean review request shows Needs your approval as the only blocker, with no Ready chip", async () => {
-    await renderApp({
-      updated_at: "2026-11-24T12:00:00.000Z",
-      decisions: [],
-      glance: { waiting: [], tickets: [], others: [pr(1880, "W-4 amounts missing after hire", "Your review requested")] as never },
-    });
+describe("Others' PR rows show what we did and what they wait on", () => {
+  const board = (others: unknown[]): Board => ({ updated_at: "2026-11-24T12:00:00.000Z", decisions: [], glance: { waiting: [], tickets: [], others: others as never } });
+  const st = (did: string, waiting: string[]) => ({ pr_status: { did, rereq_at: null, waiting } });
+
+  it("a clean review request is Requested, not started, waiting on QA, with no Ready chip", async () => {
+    await renderApp(board([pr(1880, "W-4 amounts missing after hire", "Your review requested", st("not_started", ["QA (not woken)"]))]));
     const row = screen.getByText("W-4 amounts missing after hire").closest("li")!;
-    expect(within(row).getByText("Not reviewed yet")).toBeTruthy();
-    expect(row.querySelector(".blocked-by")?.textContent).toBe("Blocked by: Needs your approval");
+    expect(within(row).getByText("Requested, not started")).toBeTruthy();
+    expect(row.querySelector(".waiting-on")?.textContent).toBe("Waiting on: QA (not woken)");
     expect(screen.queryByText("Ready to approve")).toBeNull();
   });
 
-  it("failing checks, open comments and drafts show up as blockers", async () => {
-    await renderApp({
-      updated_at: "2026-11-24T12:00:00.000Z",
-      decisions: [],
-      glance: {
-        waiting: [],
-        tickets: [],
-        others: [
-          pr(1, "Failing checks", "Your review requested", { ci: "failing" }),
-          pr(2, "Open comments", "Your review requested", { unresolved_count: 2 }),
-          pr(3, "A draft", "Your review requested", { state: "draft" }),
-        ] as never,
-      },
-    });
-    const by = (t: string) => screen.getByText(t).closest("li")!.querySelector(".blocked-by")?.textContent;
-    expect(by("Failing checks")).toBe("Blocked by: 1 failing check \u00b7 Needs your approval");
-    expect(by("Open comments")).toBe("Blocked by: 2 unresolved comments \u00b7 Needs your approval");
-    expect(by("A draft")).toBe("Blocked by: Draft PR \u00b7 Needs your approval");
+  it("the main waiting-on item is first, the others follow in small print", async () => {
+    await renderApp(board([
+      pr(1, "Failing checks", "Your review requested", st("approved", ["Checks failing", "Other reviewers (ann)"])),
+      pr(2, "A draft", "Your review requested", st("changes", ["Author to reply or push", "Draft"])),
+    ]));
+    const by = (t: string) => screen.getByText(t).closest("li")!.querySelector(".waiting-on")?.textContent;
+    expect(by("Failing checks")).toBe("Waiting on: Checks failing \u00b7 Other reviewers (ann)");
+    expect(by("A draft")).toBe("Waiting on: Author to reply or push \u00b7 Draft");
   });
 });

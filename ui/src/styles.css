@@ -72,6 +72,9 @@
   --fill-alert: #7a3b00;
   --fill-bad: #b91c1c;
   --fill-none: #6b7280;
+  --fill-blue: #1d4ed8;
+  --fill-purple: #7e22ce;
+  --fill-yellow: #a16207;
   --qa-bg: #f3e8ff;
   /* Palette tokens: one per literal color the sheet used to hard-code (light values unchanged). */
   --c-067647: #067647;
@@ -3550,7 +3553,7 @@ a.live-title:hover { text-decoration: underline; }
 }
 .review-sort-row { margin: 0 0 8px; }
 
-/* Others' PRs: one review-status pill and a Blocked by line. */
+/* Others' PRs: a "what we did" pill and a "Waiting on" line. */
 .review-status {
   flex-shrink: 0;
   display: inline-flex;
@@ -3564,13 +3567,15 @@ a.live-title:hover { text-decoration: underline; }
   color: var(--on-color);
 }
 .review-status small { font-size: 11px; font-weight: 500; opacity: 0.9; }
-.review-status.review-approved { background: var(--fill-ok); }
-.review-status.review-changes { background: var(--fill-bad); }
-.review-status.review-commented { background: var(--fill-warn); }
-.review-status.review-none { background: var(--fill-none); }
-.blocked-by { font-size: 12.5px; color: var(--high-text); font-weight: 500; }
-.blocked-by .blocked-label { font-weight: 700; }
-.blocked-by.clear { color: var(--c-166534); }
+.review-status.review-green { background: var(--fill-ok); }
+.review-status.review-red { background: var(--fill-bad); }
+.review-status.review-blue { background: var(--fill-blue); }
+.review-status.review-purple { background: var(--fill-purple); }
+.review-status.review-yellow { background: var(--fill-yellow); }
+.review-status.review-gray { background: var(--fill-none); }
+.waiting-on { font-size: 12.5px; font-weight: 500; }
+.waiting-on .waiting-label { font-weight: 700; }
+.waiting-on .waiting-rest { font-size: 11px; font-weight: 400; opacity: 0.8; }
 .live-line2.muted { font-size: 11.5px; }
 .live-line2.muted .lbl { font-size: 11px; opacity: 0.85; }
 

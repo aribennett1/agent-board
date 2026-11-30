@@ -1,19 +1,21 @@
-import type { ReviewStatus } from "./prStatus";
+import { didBadge, waitingOn, type PrStatus } from "./prStatus";
 
-export function ReviewStatusBadge({ status }: { status: ReviewStatus }) {
+export function ReviewStatusBadge({ status }: { status: PrStatus }) {
+  const b = didBadge(status);
   return (
-    <span className={`review-status review-${status.tone}`} data-testid="review-status">
-      {status.label}
-      {status.note && <small>{status.note}</small>}
+    <span className={`review-status review-${b.tone}`} data-testid="review-status">
+      {b.label}
+      {b.tag && <small>{b.tag}</small>}
     </span>
   );
 }
 
-export function BlockedBy({ blockers }: { blockers: string[] }) {
-  if (!blockers.length) return <div className="blocked-by clear">Nothing blocking</div>;
+export function WaitingOn({ status }: { status: PrStatus }) {
+  const { main, rest } = waitingOn(status);
   return (
-    <div className="blocked-by">
-      <span className="blocked-label">Blocked by:</span> {blockers.join(" · ")}
+    <div className="waiting-on">
+      <span className="waiting-label">Waiting on:</span> <span className="waiting-main">{main}</span>
+      {rest.length > 0 && <small className="waiting-rest"> · {rest.join(" · ")}</small>}
     </div>
   );
 }

@@ -1,6 +1,8 @@
 // Pure model for My tickets, My PRs and Others' PRs. The rows come from the server's own GitHub / Linear fetch
 // (board.feed), never from a bot. Grouping and counts live here so the view and the tests agree.
 
+import type { PrStatus } from "../../src/pr-status";
+
 export type FeedLabel = { name: string; color?: string };
 export type FeedPr = {
   repo: string;
@@ -23,6 +25,8 @@ export type FeedPr = {
   mergeable?: string | null;
   /** The viewer's own latest review. stale: the branch moved after it. Absent on rows from an older server. */
   my_review?: { state: "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED" | null; submitted_at?: string | null; commit_oid?: string | null; stale?: boolean };
+  /** What we did and what it waits on, worked out by the server (src/pr-status.ts). Others' PRs only. */
+  pr_status?: PrStatus;
   /** Other pending requested reviewers (user logins and team names). */
   other_requested?: string[];
   unresolved?: { author: string; path: string; body: string; url: string }[];

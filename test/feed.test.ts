@@ -34,6 +34,8 @@ const fakeGh = (mine: any[], others: any[]): Gh & { calls: string[][] } => {
   f.calls = [];
   return f;
 };
+/** The per-PR status detail query (reviews, timeline), as opposed to the search and the by-number fetch. */
+const isStatusCall = (c: string[]) => c.some((a) => a.startsWith('query=') && a.includes('timelineItems'));
 const NOW = () => new Date('2026-11-26T17:41:00Z');
 
 test('normalizePr keeps labels, comment count, lines, checks, review state, unresolved comments and the description', () => {
@@ -72,7 +74,7 @@ test('refreshFeed fetches GitHub with gh, no bot involved, and does not call Lin
   assert.equal(f.linear.enabled, false);
   assert.equal(asked.length, 0);
   assert.ok(gh.calls.every((c) => c[0] === 'api'), 'only read-only gh api calls');
-  const qs = gh.calls.filter((c) => c.includes('graphql')).map((c) => c.find((a) => a.startsWith('q=')) ?? '');
+  const qs = gh.calls.filter((c) => c.includes('graphql') && !isStatusCall(c)).map((c) => c.find((a) => a.startsWith('q=')) ?? '');
   assert.equal(qs.length, 2);
   assert.ok(qs.every((q) => q.includes('org:ROWSHR')), 'only PRs in the ROWSHR org');
   assert.ok(qs.some((q) => q.includes('author:aribennett1') && !q.includes('-author')));
@@ -208,7 +210,7 @@ test('a PR with pending QA drafts gets a "Not requested, QA drafted" row even wh
   const f = await refreshFeed(e.db, { gh, now: NOW });
   assert.ok(f.github.ok);
   assert.deepEqual(f.others.map((p: any) => [p.number, p.who, p.qa_drafted ?? false]), [[3, 'Your review requested', false], [2004, 'Not requested, QA drafted', true]]);
-  const asked = gh.calls.filter((c) => c.some((a) => a.startsWith('number='))).map((c) => [c.find((a) => a.startsWith('owner=')), c.find((a) => a.startsWith('name=')), c.find((a) => a.startsWith('number='))]);
+  const asked = gh.calls.filter((c) => c.some((a) => a.startsWith('number=')) && !isStatusCall(c)).map((c) => [c.find((a) => a.startsWith('owner=')), c.find((a) => a.startsWith('name=')), c.find((a) => a.startsWith('number='))]);
   assert.deepEqual(asked, [['owner=ROWSHR', 'name=rows-backend', 'number=2004'], ['owner=ROWSHR', 'name=rows-backend', 'number=1737'], ['owner=ROWSHR', 'name=rows-backend', 'number=1902']]);
   assert.ok(gh.calls.every((c) => c[0] === 'api'), 'read-only gh api calls only');
   // The board the UI reads carries the row, with the same facts as a search row.
@@ -277,4 +279,34 @@ test('normalizePr emits my_review (with stale), and other requested reviewers', 
   assert.equal(normalizePr(prNode(8, { headRefOid: 'def456', latestReviews: { nodes: [rev('APPROVED', 'abc123')] } }), 'me').my_review.stale, true);
   assert.equal(normalizePr(prNode(8, { latestReviews: { nodes: [rev('DISMISSED', 'abc123')] } }), 'me').my_review.state, null);
   assert.equal(normalizePr(prNode(8, {}), 'me').my_review.state, null);
+});
+
+test('Others\' PRs get pr_status from the full review history, the commit timeline and QA\'s records; a failed detail fetch keeps the last status', async () => {
+  const e = env();
+  const detail = (over: Record<string, any> = {}) => ({ data: { repository: { pullRequest: {
+    state: 'OPEN', mergeStateStatus: 'BLOCKED', reviewDecision: 'REVIEW_REQUIRED', headRefOid: 'abc123',
+    reviews: { nodes: [
+      { state: 'COMMENTED', submittedAt: '2026-11-26T11:00:00Z', author: { login: 'aribennett1' }, commit: { oid: 'abc123' } },
+      { state: 'COMMENTED', submittedAt: '2026-11-26T11:30:00Z', author: { login: 'ann' }, commit: { oid: 'abc123' } },
+    ] },
+    comments: { nodes: [] }, reviewThreads: { nodes: [] },
+    timelineItems: { nodes: [
+      { __typename: 'PullRequestCommit', commit: { oid: 'abc123', committedDate: '2026-11-26T09:00:00Z', parents: { totalCount: 1 }, messageHeadline: 'work' } },
+      { __typename: 'ReviewRequestedEvent', createdAt: '2026-11-26T12:00:00Z', requestedReviewer: { login: 'aribennett1' } },
+    ] },
+    ...over,
+  } } } });
+  let fail = false;
+  const base = fakeGh([], [prNode(3)]);
+  const gh: Gh = async (args) => {
+    if (!isStatusCall(args)) return base(args);
+    if (fail) throw new Error('gh: HTTP 502');
+    return JSON.stringify(detail());
+  };
+  const qaRecords = (repo: string, pr: number) => (repo === 'ROWSHR/rows-backend' && pr === 3 ? [{ sha: 'abc123', at: '2026-11-26T12:30:00Z' }] : []);
+  const f = await refreshFeed(e.db, { gh, now: NOW, linearKey: '', qaRecords });
+  assert.deepEqual(f.others[0].pr_status, { did: 'commented', rereq_at: '2026-11-26T12:00:00Z', waiting: ['You (QA checked, nothing new; approve or not)'] });
+  fail = true;
+  const again = await refreshFeed(e.db, { gh, now: NOW, linearKey: '', qaRecords });
+  assert.deepEqual(again.others[0].pr_status, f.others[0].pr_status);
 });

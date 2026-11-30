@@ -54,7 +54,7 @@ describe("grouping", () => {
 
 describe("rows", () => {
   it("a PR row shows labels, comment count, +/-, files, checks and review state, with the description collapsed under a chevron", () => {
-    render(<OthersPrs items={[pr(9, { who: "Your review requested", unresolved_count: 2, unresolved: [{ author: "ann", path: "a.php", body: "Rename this", url: "https://github.com/x" }] })]} meta={ok} />);
+    render(<OthersPrs items={[pr(9, { who: "Your review requested", pr_status: { did: "commented", rereq_at: null, waiting: ["Author to reply or push (2 open threads)", "Merge conflicts"] }, unresolved_count: 2, unresolved: [{ author: "ann", path: "a.php", body: "Rename this", url: "https://github.com/x" }] })]} meta={ok} />);
     const row = document.querySelector<HTMLElement>('[data-pr="rows-backend/9"]')!;
     expect(within(row).getByText("PR 9")).toBeTruthy();
     expect(within(row).getByText("Ready For Review!")).toBeTruthy();
@@ -62,8 +62,8 @@ describe("rows", () => {
     expect(within(row).getByText("2 unresolved")).toBeTruthy();
     expect(row.querySelector(".diff")?.textContent).toBe("+120 \u221230");
     expect(within(row).getByText("4 files")).toBeTruthy();
-    expect(within(row).getByText("Not reviewed yet")).toBeTruthy();
-    expect(row.querySelector(".blocked-by")?.textContent).toBe("Blocked by: 2 unresolved comments \u00b7 Needs your approval");
+    expect(within(row).getByText("Commented")).toBeTruthy();
+    expect(row.querySelector(".waiting-on")?.textContent).toBe("Waiting on: Author to reply or push (2 open threads) \u00b7 Merge conflicts");
     expect(within(row).getByText("sam")).toBeTruthy();
     expect(within(row).getByText("rows-backend #9")).toBeTruthy();
     expect(row.querySelector(".live-body")).toBeNull();

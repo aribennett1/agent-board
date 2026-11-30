@@ -5,8 +5,7 @@ import { prRef } from "./others";
 import { PR_DETAIL_PATH } from "./useLiveBoard";
 import { sortReviews } from "./reviewSort";
 import { ReviewSortLabels, useReviewSort } from "./ReviewSortControl";
-import { BlockedBy, ReviewStatusBadge } from "./PrStatus";
-import { othersStatus } from "./prStatus";
+import { ReviewStatusBadge, WaitingOn } from "./PrStatus";
 import { ago, groupMine, groupOthers, groupTickets, isQaDrafted, isReviewRequested, linesChanged, mineOpenReasons, priorityName, type FeedLabel, type FeedMeta, type FeedPr, type FeedTicket, type Group } from "./liveLists";
 
 // My tickets, My PRs and Others' PRs: compact rows grouped under plain headings, filled by the server's own timer.
@@ -98,7 +97,7 @@ function PrRow({ p: raw, others, x }: { p: FeedPr; others: boolean; x: PrExtras 
   const waiting = !!raw.detail_deferred && !lazy.detail;
   const failing = p.checks?.failing ?? [];
   const unresolved = p.unresolved ?? [];
-  const status = others ? othersStatus(p) : null;
+  const status = others ? p.pr_status : undefined;
   return (
     <li className={open ? "live-row open" : "live-row"} data-pr={`${p.repo}/${p.number}`}>
       <button type="button" className="chev-btn row-chev" aria-expanded={open} aria-label={open ? "Collapse" : "Expand"} onClick={() => setOpen((o) => !o)}>
@@ -138,7 +137,7 @@ function PrRow({ p: raw, others, x }: { p: FeedPr; others: boolean; x: PrExtras 
           <span>{p.reviews ?? 0} reviews</span>
           <span className="when">{ago(p.updated_at)}</span>
         </div>
-        {status && <BlockedBy blockers={status.blockers} />}
+        {status && <WaitingOn status={status} />}
         {open && (
           <div className="live-body">
             {failing.length > 0 && <p className="live-fail">Failing checks: {failing.join(", ")}</p>}

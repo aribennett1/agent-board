@@ -3,43 +3,33 @@ import { cleanup, render, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { OthersPrs } from "../src/LiveLists";
 import type { FeedPr } from "../src/liveLists";
-import { othersStatus, qaChipLabel } from "../src/prStatus";
+import { didBadge, qaChipLabel, waitingOn, type PrStatus } from "../src/prStatus";
 
 afterEach(cleanup);
 
+const status = (extra: Partial<PrStatus> = {}): PrStatus => ({ did: "commented", rereq_at: null, waiting: ["Author to reply or push"], ...extra });
 const pr = (extra: Partial<FeedPr> = {}): FeedPr => ({
-  repo: "app", number: 101, title: "Synthetic change", link: "https://github.com/example/app/pull/101", author: "alice", who: "Involves you",
-  state: "ready", ci: "passing", unresolved_count: 0, mergeable: "MERGEABLE", my_review: { state: null }, other_requested: [], ...extra,
+  repo: "app", number: 101, title: "Synthetic change", link: "https://github.com/example/app/pull/101", author: "alice", who: "Your review requested",
+  state: "ready", ci: "passing", unresolved_count: 0, mergeable: "MERGEABLE", pr_status: status(), ...extra,
 });
-const asked = { who: "Your review requested" };
 
-describe("othersStatus labels", () => {
-  it("not reviewed, approved, changes requested, commented", () => {
-    expect(othersStatus(pr()).label).toBe("Not reviewed yet");
-    expect(othersStatus(pr()).tone).toBe("none");
-    expect(othersStatus(pr({ my_review: { state: "APPROVED" } }))).toMatchObject({ label: "Approved by you", tone: "approved", blockers: [] });
-    expect(othersStatus(pr({ my_review: { state: "CHANGES_REQUESTED" } }))).toMatchObject({ label: "You requested changes", tone: "changes" });
-    expect(othersStatus(pr({ my_review: { state: "COMMENTED" } }))).toMatchObject({ label: "Commented, not approved", tone: "commented" });
+describe("didBadge", () => {
+  it("maps each kind to its design label and color", () => {
+    expect(didBadge(status({ did: "approved" }))).toMatchObject({ label: "Approved", tone: "green" });
+    expect(didBadge(status({ did: "qa_draft" }))).toMatchObject({ label: "QA draft waiting for you", tone: "purple" });
+    expect(didBadge(status({ did: "approval_dismissed" }))).toMatchObject({ label: "Approval dismissed by author", tone: "red" });
+    expect(didBadge(status({ did: "not_started" }))).toMatchObject({ label: "Requested, not started", tone: "gray" });
   });
-  it("a stale approval keeps the label, adds a note and needs approval again", () => {
-    const s = othersStatus(pr({ my_review: { state: "APPROVED", stale: true } }));
-    expect(s).toMatchObject({ label: "Approved by you", note: "new commits since", blockers: ["Needs your approval"] });
+  it("adds a Re-requested tag in Eastern time only when the author re-requested", () => {
+    expect(didBadge(status()).tag).toBeUndefined();
+    expect(didBadge(status({ rereq_at: "2026-11-30T20:51:00Z" })).tag).toBe("Re-requested Nov 30, 3:51 PM");
   });
 });
 
-describe("othersStatus blockers", () => {
-  it("lists every real blocker in order; Author's turn replaces Needs your approval", () => {
-    const s = othersStatus(pr({ ...asked, state: "draft", mergeable: "CONFLICTING", ci: "failing", checks: { passed: 1, failed: 2, pending: 0, failing: ["a", "b"] }, unresolved_count: 3, my_review: { state: "CHANGES_REQUESTED" }, other_requested: ["bob", "core-team"] }));
-    expect(s.blockers).toEqual(["Draft PR", "Merge conflicts", "2 failing checks", "3 unresolved comments", "Author's turn", "Waiting on bob, core-team"]);
-  });
-  it("singular forms, running checks, and no Author's turn once commits landed", () => {
-    expect(othersStatus(pr({ ci: "failing", checks: { passed: 0, failed: 1, pending: 0, failing: ["a"] }, unresolved_count: 1 })).blockers).toEqual(["1 failing check", "1 unresolved comment"]);
-    expect(othersStatus(pr({ ci: "pending" })).blockers).toEqual(["Checks running"]);
-    expect(othersStatus(pr({ my_review: { state: "CHANGES_REQUESTED", stale: true } })).blockers).toEqual(["Needs your approval"]);
-  });
-  it("ready to approve: only Needs your approval; involved but not asked: nothing blocking", () => {
-    expect(othersStatus(pr(asked)).blockers).toEqual(["Needs your approval"]);
-    expect(othersStatus(pr()).blockers).toEqual([]);
+describe("waitingOn", () => {
+  it("the first item is the main one and the rest are small print", () => {
+    expect(waitingOn(status({ waiting: ["Merge conflicts", "Checks failing", "Draft"] }))).toEqual({ main: "Merge conflicts", rest: ["Checks failing", "Draft"] });
+    expect(waitingOn(status({ waiting: [] }))).toEqual({ main: "Nothing", rest: [] });
   });
 });
 
@@ -55,19 +45,21 @@ describe("qaChipLabel", () => {
 
 describe("Others' row", () => {
   const meta = { fetched_at: "2026-11-26T17:41:00.000Z", github: { ok: true }, linear: { ok: true, configured: true } };
-  it("shows the status badge and Blocked by, without the old chips", () => {
-    render(<OthersPrs items={[pr({ ...asked, ci: "failing", checks: { passed: 0, failed: 1, pending: 0, failing: ["a"] } })]} meta={meta as never} />);
+  it("shows what we did and what it waits on, without the old chips", () => {
+    render(<OthersPrs items={[pr({ pr_status: status({ did: "qa_draft", rereq_at: "2026-11-30T20:51:00Z", waiting: ["You (QA draft)", "Merge conflicts"] }) })]} meta={meta as never} />);
     const row = document.querySelector<HTMLElement>('[data-pr="app/101"]')!;
-    expect(within(row).getByText("Not reviewed yet")).toBeTruthy();
-    expect(row.querySelector(".blocked-by")?.textContent).toBe("Blocked by: 1 failing check · Needs your approval");
-    expect(within(row).queryByText("Ready to approve")).toBeNull();
+    expect(row.querySelector('[data-testid="review-status"]')?.textContent).toBe("QA draft waiting for youRe-requested Nov 30, 3:51 PM");
+    expect(row.querySelector(".waiting-on")?.textContent).toBe("Waiting on: You (QA draft) \u00b7 Merge conflicts");
+    expect(row.querySelector(".waiting-main")?.textContent).toBe("You (QA draft)");
+    expect(row.querySelector(".waiting-rest")?.textContent).toBe(" \u00b7 Merge conflicts");
+    expect(row.querySelector(".blocked-by")).toBeNull();
     expect(row.querySelector(".state-chip")).toBeNull();
     expect(row.querySelector(".ci-chip")).toBeNull();
-    expect(within(row).queryByText("Done")).toBeNull();
     expect(within(row).queryByText("Your review requested")).toBeNull();
   });
-  it("shows Nothing blocking when approved and clear", () => {
-    render(<OthersPrs items={[pr({ my_review: { state: "APPROVED" } })]} meta={meta as never} />);
-    expect(document.querySelector(".blocked-by")?.textContent).toBe("Nothing blocking");
+  it("shows no status line when the server sent none (detail fetch failed)", () => {
+    render(<OthersPrs items={[pr({ pr_status: undefined })]} meta={meta as never} />);
+    expect(document.querySelector(".waiting-on")).toBeNull();
+    expect(document.querySelector('[data-testid="review-status"]')).toBeNull();
   });
 });
