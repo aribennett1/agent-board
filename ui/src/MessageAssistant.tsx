@@ -1,5 +1,6 @@
 import { useOffline } from "./offline";
-import { latestFor, OUTBOX_LABEL, useOutboxItems, type OutboxItem } from "./outbox";
+import { latestFor, OUTBOX_LABEL, type OutboxItem } from "./outbox";
+import { useOutboxItems } from "./useOutboxItems";
 import { useId, useRef } from "react";
 import { GrowingTextarea } from "./GrowingTextarea";
 import { ASSISTANT_NAME } from "./config";

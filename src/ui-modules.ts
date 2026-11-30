@@ -5,7 +5,7 @@ import { registerHooks } from 'node:module';
 // resolve hook adds ".ts" for relative imports made from inside ui/src, and nothing else.
 //
 // WARNING: Node runs these UI files directly with type stripping, so the server breaks at startup if any of them
-// (topics, visibility, triage, delivery, messages, others, boardDelta, reviewFindings, and everything they import) gains:
+// (topics, visibility, triage, delivery, outbox, messages, others, boardDelta, reviewFindings, and everything they import) gains:
 //   - a runtime import of a .tsx file or a React/DOM module (`import type` is fine, it is erased),
 //   - TypeScript-only syntax that cannot just be erased: enum, namespace, constructor parameter properties,
 //     `import x = require()`, or JSX,

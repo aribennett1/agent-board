@@ -1,5 +1,3 @@
-import { useSyncExternalStore } from "react";
-
 // One outbox for everything the owner sends: decision answers, notes/messages, review Post / Don't post, and notification dismissals.
 // Each item gets a client id (crypto.randomUUID) and its click time the moment he clicks, is stored in IndexedDB so it
 // survives a reload, and is sent strictly in click order, one at a time. The server applies a client id once, so a repeat
@@ -270,14 +268,9 @@ export function setSharedOutbox(box: Outbox | null) {
 }
 export const getSharedOutbox = () => shared;
 
-/** All outbox items in click order, live. */
-export function useOutboxItems(): readonly OutboxItem[] {
-  return useSyncExternalStore(
-    (fn) => (sharedListeners.add(fn), () => void sharedListeners.delete(fn)),
-    () => sharedSnapshot,
-    () => sharedSnapshot,
-  );
-}
+/** For the useOutboxItems hook (ui/src/useOutboxItems.ts): subscribe to the shared outbox and read its items. No React here. */
+export const subscribeShared = (fn: () => void) => (sharedListeners.add(fn), () => void sharedListeners.delete(fn));
+export const getSharedSnapshot = (): readonly OutboxItem[] => sharedSnapshot;
 
 /** The newest outbox item for a key (decision id, message id, review key), if any. */
 export function latestFor(items: readonly OutboxItem[], key: string, kinds?: OutboxKind[]): OutboxItem | undefined {

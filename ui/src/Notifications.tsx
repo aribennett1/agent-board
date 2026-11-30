@@ -4,7 +4,8 @@ import { TIME_ZONE } from "./config";
 import { Markdown } from "./markdown";
 import { Badge } from "./Badge";
 import { isBoardBot, botPillClass } from "./raisedBy";
-import { dismissedIds, getSharedOutbox, NOTIFICATIONS_CLEAR_PATH, useOutboxItems } from "./outbox";
+import { dismissedIds, getSharedOutbox, NOTIFICATIONS_CLEAR_PATH } from "./outbox";
+import { useOutboxItems } from "./useOutboxItems";
 
 // The notifications feed in the bottom of the sidebar: status notes the bots posted with `ab notify`, as chat bubbles,
 // oldest at the top and newest at the bottom, so a new note lands below what he is reading and nothing shifts. The list
