@@ -192,6 +192,9 @@
 //                                                      Strict (exit 2, project.ts unchanged): milestones a non-empty array, ids
 //                                                      unique with no spaces, counts non-negative integers, in_progress <= left,
 //                                                      done + left == total. -> {"ok","milestones","totals":{done,in_progress,left,total},"updated_at"}
+// Bot identity: `--bot <Name>` (or raised_by in a raise JSON) sets process.env.AGENT_BOT when it is unset, before any telemetry is
+// written, so the shared box needs no per-bot env: CLI telemetry events and spawned children carry the bot. An AGENT_BOT already
+// set is never overridden.
 // Exit codes: 0 ok, 1 check/lint found problems, 2 bad input (including input that is not JSON) or a corrupt file, 3 written but the live server does not
 // serve it (raise only), 4 refused (answered, cleared, or already on the board), 5 unknown id or lock timeout.
 // Stamps: a new raise sets created_at (given or now) and updated_at = created_at ("added" on the card). A re-raise replaces
@@ -220,7 +223,7 @@ import { healAnswers, recordResponse } from "../src/answered.ts";
 import { clearNote, isRevise, reaskItem, reraise, retireAnswerAsks, reviseAskId, carryItem } from "../src/card-lifecycle.ts";
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
 import { backfillAnswers, hydrateRows, migrateCards, storeRows } from "../src/review-rows.ts";
-import { boardOp, instrumentCli } from "../src/telemetry.ts";
+import { adoptBot, boardOp, instrumentCli } from "../src/telemetry.ts";
 
 // Telemetry (observational only: never changes output or exit codes; src/telemetry.ts, docs/telemetry.md).
 instrumentCli("ab", process.argv.slice(2));
@@ -1185,6 +1188,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   }
   if (raisedByFlag) d.raised_by = raisedByFlag;
   if (d.raised_by !== undefined && !BOARD_BOTS.has(d.raised_by)) die(2, cmdName + ": --bot / raised_by must be Planner, QA, Engineer, dr eggbot or Grok Bot");
+  if (!asAssistant) adoptBot(d.raised_by);            // raised_by in the JSON names the bot too: telemetry and children carry it
   if (!/^[a-z0-9][a-z0-9-]{2,80}$/.test(d.id || "")) die(2, "id must be lowercase-kebab, 3-81 chars");
   if (d.options !== undefined && !Array.isArray(d.options)) die(2, "options must be an array when set");
   d.options = Array.isArray(d.options) ? d.options : [];

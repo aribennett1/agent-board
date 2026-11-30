@@ -320,3 +320,16 @@ test('schema is idempotent and versioned', () => {
   assert.equal(m.length, 2);
   for (const t of ['events', 'provider_revisions', 'provider_quota_snapshots', 'provider_usage_breakdown', 'provider_usage_events', 'provider_aggregated_usage', 'provider_period_usage', 'collector_runs', 'collector_state', 'telemetry_health']) assert.ok(tables.includes(t), t);
 });
+
+test('ab --bot sets AGENT_BOT before telemetry: CLI and board events carry the bot without per-bot env', () => {
+  const env = { TELEMETRY_DB: dbPath, AGENT_BOT: '' };
+  const r = runAb(['context', '--bot', 'Engineer'], env);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(rows("source = 'ab_cli' AND kind = 'ab.context'").pop()!.bot, 'Engineer');
+  // bot named only in the card JSON (no --bot): the raise events still carry it
+  const card = { id: 'qa-adopt-bot', title: 'Adopt bot check', context: 'A synthetic card used to check that the bot name is picked up from the card JSON itself.', question: 'Approve the synthetic adopt check?', what_happens_after: 'The assistant records the answer.', options: [{ id: 'a', label: 'Yes' }, { id: 'b', label: 'No' }], priority: 'low', raised_by: 'QA', group: 'ROWS-5207', card_ref: 'https://linear.app/rows/issue/ROWS-5207/adopt-check' };
+  const raised = runAb(['raise', JSON.stringify(card)], env);
+  assert.equal(raised.status, 0, raised.stderr);
+  assert.equal(rows("source = 'ab_cli' AND kind = 'ab.raise'").pop()!.bot, 'QA');
+  assert.equal(rows("source = 'board_mutation' AND kind = 'card.raise'").pop()!.bot, 'QA');
+});

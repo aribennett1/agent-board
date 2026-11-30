@@ -533,6 +533,22 @@ export function attribute(ctx: AttributeCtx): Pick<TelemetryEvent, 'repo' | 'wor
 
 // ── CLI wrapper (bin/ab.mjs) ────────────────────────────────────────────
 let cliBot: string | null = null;
+const BOARD_BOT_NAMES = new Set(['Planner', 'QA', 'Engineer', 'dr eggbot', 'Grok Bot']);
+
+/**
+ * The shared box cannot hold per-bot env, so bots pass `--bot <Name>` instead of AGENT_BOT. Adopt a valid board bot
+ * name into process.env.AGENT_BOT (when unset) so this process's telemetry (fromEnv) and its children carry the bot.
+ * An existing AGENT_BOT is never overridden. Returns the name when it was adopted.
+ */
+export function adoptBot(name: unknown): string | null {
+  try {
+    if (typeof name !== 'string' || !BOARD_BOT_NAMES.has(name) || process.env.AGENT_BOT?.trim()) return null;
+    process.env.AGENT_BOT = name;
+    return name;
+  } catch {
+    return null;
+  }
+}
 const isRefArg = (a: string) => a.length < 300 && !a.trimStart().startsWith('{') && !a.trimStart().startsWith('[');
 
 /**
@@ -542,6 +558,8 @@ const isRefArg = (a: string) => a.length < 300 && !a.trimStart().startsWith('{')
  */
 export function instrumentCli(tool: string, argv: string[]): { uid: string } | null {
   try {
+    const botArg = argv.indexOf('--bot');
+    if (botArg >= 0) adoptBot(argv[botArg + 1]); // before anything reads AGENT_BOT, even with telemetry off
     if (telemetryDisabled()) return null;
     const started = Date.now();
     const uid = randomUUID();
@@ -578,14 +596,15 @@ export function instrumentCli(tool: string, argv: string[]): { uid: string } | n
     process.env[ENV_PARENT] = uid;
     process.on('exit', (code) => {
       try {
-        const a = attribute({ cwd: process.cwd(), bot, refs, conventionRefs: refs });
+        const finalBot = bot ?? normalizeBot(process.env.AGENT_BOT); // a bot named only in the card JSON (adoptBot) counts too
+        const a = attribute({ cwd: process.cwd(), bot: finalBot, refs, conventionRefs: refs });
         const ended = Date.now();
         emit({
           ...env, ...a,
           event_uid: uid, correlation_id: correlation, parent_event_uid: env.parent_event_uid ?? null,
           source: 'ab_cli', kind: `${tool}.${cmd}`, outcome: code === 0 ? 'ok' : `exit_${code}`,
           occurred_at: new Date(started).toISOString(), ended_at: new Date(ended).toISOString(), duration_ms: ended - started,
-          bot, trigger: actor === 'human' ? 'ui' : env.invocation_id ? 'bot' : null,
+          bot: finalBot, trigger: actor === 'human' ? 'ui' : env.invocation_id ? 'bot' : null,
           // repo/worktree of the caller's cwd says nothing about board CLI work; keep the PR/ticket refs only
           repo: a.pr ? a.repo : null, worktree: null, work_category: a.pr || a.ticket ? a.work_category : null,
           metrics: { ...m, exit_code: typeof code === 'number' ? code : null, argv_count: argv.length, argv_bytes: Buffer.byteLength(argv.join('\0')) },
