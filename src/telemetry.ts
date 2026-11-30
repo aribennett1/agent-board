@@ -644,7 +644,7 @@ export function boardOp(o: Record<string, unknown>, bot: string | null = null): 
     const env = fromEnv();
     const a = attribute({ bot: bot ?? cliBot ?? env.bot, refs: [key, o.pr, o.group].filter(Boolean), conventionRefs: [id, key].filter(Boolean) });
     const meta: Record<string, unknown> = { op, card_id: id, item_key: key, to_state: OP_TO_STATE[op] ?? null, actor: actor ?? (a.bot ? 'bot' : 'script') };
-    for (const k of ['by', 'live', 'kind', 'settled', 'healed', 'status', 'priority', 'edited', 'replace', 'dry']) if (o[k] !== undefined && o[k] !== null) meta[k] = o[k];
+    for (const k of ['by', 'live', 'kind', 'settled', 'healed', 'status', 'priority', 'edited', 'replace', 'dry', 'repeat_of', 'card_bot']) if (o[k] !== undefined && o[k] !== null) meta[k] = o[k];
     const metrics: Record<string, number> = {};
     for (const k of ['count', 'questions', 'recovered', 'missing', 'parked', 'milestones']) if (typeof o[k] === 'number') metrics[k] = o[k] as number;
     return emit({

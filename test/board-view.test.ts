@@ -302,3 +302,14 @@ test('a bot-setup card with no group and no link is served on Home under the rai
   assert.ok(!JSON.stringify(served).includes('undefined'));
   assert.ok(needsYou(live.decisions, {}, staleContext(live)).some((d: any) => d.id === 'qa-setup-token'));
 });
+
+test('repeat_of is capture-only: the live and done views never send it, view=all keeps it', async () => {
+  const e = setup();
+  e.put({ ...BOARD, decisions: [...BOARD.decisions, card('qa-repeat', { repeat_of: 'qa-finished' }), answered('qa-repeat-done', { repeat_of: 'qa-finished' })] });
+  const live = await (await e.app.request('/__ab/board')).json();
+  assert.ok(live.decisions.some((d: any) => d.id === 'qa-repeat'));
+  assert.ok(live.decisions.every((d: any) => !('repeat_of' in d)));
+  const all = await (await e.app.request('/__ab/board?view=all')).json();
+  assert.equal(all.decisions.find((d: any) => d.id === 'qa-repeat').repeat_of, 'qa-finished');
+  assert.ok(doneView(JSON.parse(JSON.stringify({ ...BOARD, decisions: [answered('qa-repeat-done', { repeat_of: 'x' })] })), {}).decisions.every((d: any) => !('repeat_of' in d)));
+});

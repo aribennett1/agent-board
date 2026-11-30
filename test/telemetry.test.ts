@@ -362,3 +362,18 @@ test('a refused raise records the stable rule id in the ab.raise event meta, nev
   // a successful raise carries no rule
   assert.equal('rule' in JSON.parse(rows("kind = 'ab.raise' AND outcome = 'ok'")[0].meta), false);
 });
+
+test('repeat cards: counted once per card, total and per bot, in the repeat-cards report and the health JSON', async () => {
+  const env = { TELEMETRY_DB: dbPath, AGENT_BOT: '' };
+  const mk = (id: string, extra: Record<string, unknown> = {}) => JSON.stringify({ id, title: 'Repeat count check', context: 'A synthetic card used to count repeats of an earlier answered card in the report.', question: 'Approve the synthetic repeat check?', what_happens_after: 'The assistant records the answer.', options: [{ id: 'a', label: 'Yes' }, { id: 'b', label: 'No' }], priority: 'low', group: 'setup', ...extra });
+  for (const id of ['qa-orig', 'qa-again', 'engineer-again']) assert.equal(runAb(['raise', '--bot', id.startsWith('qa') ? 'QA' : 'Engineer', mk(id)], env).status, 0);
+  runAb(['already-answered', '--card', 'qa-again', '--repeat-of', 'qa-orig', '--bot', 'QA'], env);
+  runAb(['raise', '--bot', 'QA', mk('qa-again', { repeat_of: 'qa-orig' })], env); // same card twice: one repeat
+  runAb(['already-answered', '--card', 'engineer-again', '--repeat-of', 'qa-orig', '--bot', 'QA'], env); // counted for the card's raiser
+  const { openReadOnly, runReport, telemetryHealthJson } = await import('../src/telemetry-reports.ts');
+  const db = openReadOnly(dbPath);
+  const rep = JSON.parse(JSON.stringify(runReport(db, 'repeat-cards', '2000-01-01T00:00:00Z')));
+  db.close();
+  assert.deepEqual(rep, [{ bot: '(all)', repeat_cards: 2 }, { bot: 'Engineer', repeat_cards: 1 }, { bot: 'QA', repeat_cards: 1 }]);
+  assert.deepEqual(JSON.parse(JSON.stringify((telemetryHealthJson(dbPath) as any).repeat_cards_7d)), rep);
+});

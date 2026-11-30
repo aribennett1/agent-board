@@ -158,6 +158,13 @@
 //                                                      then questions and plan. Bare ABC-123 = ticket:ABC-123. Both are required.
 //   ab plan <key> <file.md> [--no-questions]        attaches a plan file in full (rendered Markdown) plus its section 6 open questions
 //                                                      as quick answers. Bare ABC-123 = ticket:ABC-123, other bare ids = decision:<id>
+//   ab already-answered --card <id> --repeat-of <earlier card id> [--bot <name>]
+//                                                      tags a card as a repeat of an earlier card he already answered (open, answered or
+//                                                      archived; not itself). Capture only: nothing is woken or re-asked, the card's
+//                                                      updated_at stays, and the board UI never receives the field. A raise may set the same
+//                                                      optional "repeat_of":"<earlier card id>" (kept on a re-raise that leaves it out; unknown
+//                                                      earlier id: exit 2). Counts (total and per bot, last 7 days) are in the telemetry
+//                                                      report repeat-cards and GET /api/telemetry/health. -> {"ok","status":"repeat-tagged","id","repeat_of"}
 //   ab supersede <id> --by <id>                     marks a Home decision as superseded (not an open ask). The existing
 //                                                      form ab supersede <item> <question-id> [--by <question-id>] still
 //                                                      marks a thread question as replaced.
@@ -278,7 +285,7 @@ const A = "/* BOARD-JSON-START */", Z = "/* BOARD-JSON-END */";
 const PROJECT_FILE = process.env.AB_PROJECT_FILE || path.join(path.dirname(FILE), "project.ts");
 const PA = "/* PROJECT-JSON-START */", PZ = "/* PROJECT-JSON-END */";
 const BOARD_BOTS = new Set(["Planner", "QA", "Engineer", "dr eggbot", "Grok Bot"]);
-const ALLOWED = new Set(["id", "title", "card_ref", "context", "question", "what_happens_after", "details", "options", "multiSelect", "allowCustom", "priority", "pinned", "created_at", "section", "rule", "seen", "proposed_fix", "bot", "fixes", "svg", "tier", "estimate", "unblocks", "sha", "group", "glance", "joke", "recommendation", "draft", "superseded_by", "stale_reason", "severity", "answers_comment", "post_text", "current_text", "post_comments", "already_decided", "raised_by", "kind", "slack"]);
+const ALLOWED = new Set(["id", "title", "card_ref", "context", "question", "what_happens_after", "details", "options", "multiSelect", "allowCustom", "priority", "pinned", "created_at", "section", "rule", "seen", "proposed_fix", "bot", "fixes", "svg", "tier", "estimate", "unblocks", "sha", "group", "glance", "joke", "recommendation", "draft", "superseded_by", "stale_reason", "severity", "answers_comment", "post_text", "current_text", "post_comments", "already_decided", "raised_by", "kind", "slack", "repeat_of"]);
 // Priority: missing (or anything else in a hand-edited file) means medium.
 const PRIORITIES = ["high", "medium", "low"];
 const isPriority = (v) => typeof v === "string" && PRIORITIES.includes(v);
@@ -440,6 +447,7 @@ function svgError(v) {
   return null;
 }
 
+const ID_RE = /^[a-z0-9][a-z0-9-]{2,80}$/;
 const TIERS = ["blocking", "quick", "decision", "fyi"];
 const isBlank = (v) => typeof v !== "string" || !v.trim();
 function glanceError(g, options) {
@@ -601,6 +609,7 @@ function triageError(d) {
   if (d.draft !== undefined && typeof d.draft !== "string") return "draft must be a string";
   if (d.superseded_by !== undefined && isBlank(d.superseded_by)) return "superseded_by must be a decision id";
   if (d.stale_reason !== undefined && isBlank(d.stale_reason)) return "stale_reason must be a non-blank string when set";
+  if (d.repeat_of !== undefined && (isBlank(d.repeat_of) || !ID_RE.test(d.repeat_of.trim()) || d.repeat_of.trim() === d.id)) return "repeat_of must be the id of a different, earlier card";
   return null;
 }
 function isPostedCommentEditCard(d) {
@@ -936,6 +945,8 @@ const tombstones = () => SQL ? sql().prepare("SELECT json FROM ui_tombstones ORD
 const lastTomb = (id) => tombstones().filter((t) => t.id === id).pop();
 // Cleared means the latest line for the id is a clear, not a restore marker.
 const isCleared = (id) => { const t = lastTomb(id); return !!t && !t.restored; };
+// A card id the board knows: on the board (open or answered) or archived. Used by repeat_of.
+const cardKnown = (b, id) => b.decisions.some((x) => x.id === id) || (SQL && Boolean(sql().prepare("SELECT 1 FROM archive_cards WHERE card_id = ?").get(id)));
 async function served() {
   if (process.env.AB_NO_SERVER) return null;
   try { const r = await fetch(URL_ + "/__ab/board?view=all", { cache: "no-store" }); return r.ok ? await r.json() : null; } catch { return null; }
@@ -1223,7 +1234,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (raisedByFlag) d.raised_by = raisedByFlag;
   if (d.raised_by !== undefined && !BOARD_BOTS.has(d.raised_by)) die(2, cmdName + ": --bot / raised_by must be Planner, QA, Engineer, dr eggbot or Grok Bot", "bad_bot");
   if (!asAssistant) adoptBot(d.raised_by);            // raised_by in the JSON names the bot too: telemetry and children carry it
-  if (!/^[a-z0-9][a-z0-9-]{2,80}$/.test(d.id || "")) die(2, "id must be lowercase-kebab, 3-81 chars", "bad_id");
+  if (!ID_RE.test(d.id || "")) die(2, "id must be lowercase-kebab, 3-81 chars", "bad_id");
   if (d.options !== undefined && !Array.isArray(d.options)) die(2, "options must be an array when set", "bad_options");
   d.options = Array.isArray(d.options) ? d.options : [];
   const freeText = d.allowCustom === true && d.options.length === 0;
@@ -1271,6 +1282,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   });
   if (k >= 0 && !asAssistant && f.b.decisions[k].section === "assistant") die(2, "raise: " + d.id + " is a Dr. Assistant card; use ab assistant", "assistant_misuse");
   if (k >= 0 && asAssistant && f.b.decisions[k].section !== "assistant") die(2, "assistant: " + d.id + " is already a Home decision; use a new id", "assistant_misuse");
+  if (d.repeat_of !== undefined) { d.repeat_of = d.repeat_of.trim(); if (!cardKnown(f.b, d.repeat_of)) die(2, "repeat_of: no open, answered or archived card " + d.repeat_of, "unknown_repeat_of"); }
+  else if (k >= 0 && f.b.decisions[k].repeat_of) d.repeat_of = f.b.decisions[k].repeat_of;
   d.card_ref = d.card_ref ?? null;
   if (typeof d.svg === "string") d.svg = sanitizeSvg(d.svg);
   if (!("raised_by" in d) && k >= 0 && f.b.decisions[k].raised_by) d.raised_by = f.b.decisions[k].raised_by;
@@ -1298,7 +1311,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   }
   save(f, f.b);
   const live = await waitServed((b) => b.decisions.some((x) => x.id === d.id && !x.answer && x.question === d.question));
-  log({ op: asSlack ? "slack-draft" : asAssistant ? "assistant" : "raise", id: d.id, live });
+  log({ op: asSlack ? "slack-draft" : asAssistant ? "assistant" : "raise", id: d.id, live, ...(d.repeat_of ? { repeat_of: d.repeat_of, card_bot: d.raised_by } : {}) });
   if (!live) die(3, "written to the board but the live board at " + URL_ + " does not serve it. Is the board server running (npm start)? Do NOT send the chat card until this passes.");
   console.log(JSON.stringify({ ok: true, board: "live", card: {
     title, context: d.context, question: d.question, ...(d.details ? { details: detailsText(d.details) } : {}), what_happens_after: d.what_happens_after,
@@ -1849,6 +1862,18 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const u = save(f, f.b); const live = await waitServed((b) => b.updated_at === u);
   log({ op: "wipe", at });
   console.log(JSON.stringify({ ok: true, live, reset_at: at }));
+} else if (cmd === "already-answered" && args.includes("--card")) {
+  // ab already-answered --card <id> --repeat-of <earlier card id> [--bot <name>]: tags a card as a repeat of an earlier card he
+  // already answered. Capture only: the card's text, stamps and answer flow are untouched (its updated_at stays, like ab priority).
+  const id = flag(args, "--card"), of = flag(args, "--repeat-of"); flag(args, "--bot");
+  if (!nonBlank(id) || !nonBlank(of) || args.length) die(2, "already-answered: usage: ab already-answered --card <id> --repeat-of <earlier card id> (or the plan-question form: ab already-answered <item> <Qid> ...)");
+  lock(); const f = load(); const d = f.b.decisions.find((x) => x.id === id.trim());
+  if (!d) die(5, "no decision " + id + " on the board");
+  if (of.trim() === d.id) die(2, "already-answered: a card cannot repeat itself");
+  if (!cardKnown(f.b, of.trim())) die(2, "already-answered: no open, answered or archived card " + of.trim());
+  d.repeat_of = of.trim(); save(f, f.b);
+  log({ op: "already-answered", id: d.id, repeat_of: d.repeat_of, card_bot: d.raised_by });
+  console.log(JSON.stringify({ ok: true, status: "repeat-tagged", id: d.id, repeat_of: d.repeat_of }));
 } else if (cmd === "already-answered") {
   // ab already-answered <item> <Qid> (--quote "his earlier words" --source "where" | --superseded-by "what replaces it")
   //   [--no-note]: marks a plan question as answered with the owner's own earlier words (or replaced by another question),

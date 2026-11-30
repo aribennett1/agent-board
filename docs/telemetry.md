@@ -185,6 +185,7 @@ Every call is a POST of JSON to `https://api2.cursor.sh/aiserver.v1.DashboardSer
 - **Reports.**
   - `node bin/telemetry-report.mjs [name ...] [--days N | --since ISO] [--json]`, `--list` for names, `--health` for the health JSON.
   - The reports are plain SQL in `sql/reports/`: collector health, provider usage by bot/source/day, provider events by model/day, usage by work category (exact vs correlated), wake outcomes, verification, PR lifecycle, CLI repeated retrievals, storage growth, and quota series.
+- **Repeat cards.** A card can carry the optional decision field `repeat_of` (an earlier card id: open, answered or archived), set on `ab raise` or with `ab already-answered --card <id> --repeat-of <earlier id>`. It is capture only: it wakes and asks nothing, and the board UI never receives it (`?view=all` keeps it). The op log and `board_mutation` events carry `meta.repeat_of` and `meta.card_bot`; the `repeat-cards` report counts distinct cards, total and per bot, and health shows the last 7 days as `repeat_cards_7d`.
 - **Health.** `GET /api/telemetry/health` returns read-only JSON: collector state, auth flag, latest quota, storage sizes and row counts, and the last event per source. No UI and no cards, except the auth notice.
 - **Backup and restore.**
   - **Off-box copy:** every hour, `eric-skills/ops/telemetry-export.js export` (called from `backup-board.sh`) writes deterministic NDJSON to the private eric-skills repo under `backups/telemetry/`, and it is pushed along with the board dump.

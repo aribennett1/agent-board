@@ -245,3 +245,46 @@ test('PR and ticket cards still need their group and matching link', () => {
   assert.match(linkNoGroup.stderr, /group is required/);
   assert.deepEqual(boardIds(db), []);
 });
+
+const storedCard = (db: string, id: string) =>
+  (JSON.parse((open(db).prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as any).json).decisions as any[]).find((d) => d.id === id);
+
+test('repeat_of: settable on raise, validated against open, answered and archived cards, kept on a re-raise', () => {
+  const db = fresh();
+  assert.equal(ab(db, 'raise', '--bot', 'Planner', JSON.stringify(valid({ id: 'planner-first' }))).code, 0);
+  assert.equal(ab(db, 'raise', '--bot', 'Planner', JSON.stringify(valid({ id: 'planner-second', repeat_of: 'planner-first' }))).code, 0);
+  assert.equal(storedCard(db, 'planner-second').repeat_of, 'planner-first');
+  // an answered earlier card still counts
+  assert.equal(ab(db, 'answer', 'planner-first', 'a', '--by', 'app').code, 0);
+  assert.equal(ab(db, 'raise', '--bot', 'Planner', JSON.stringify(valid({ id: 'planner-third', repeat_of: 'planner-first' }))).code, 0);
+  // an archived earlier card counts too
+  open(db).prepare("INSERT INTO archive_cards (card_id, json, archived_at) VALUES ('planner-old', '{}', '2026-01-01T00:00:00Z')").run();
+  assert.equal(ab(db, 'raise', '--bot', 'Planner', JSON.stringify(valid({ id: 'planner-fourth', repeat_of: 'planner-old' }))).code, 0);
+  // unknown, self and blank are refused and nothing is written
+  for (const [id, of] of [['planner-fifth', 'planner-nope'], ['planner-sixth', 'planner-sixth'], ['planner-seventh', ' ']]) {
+    const r = ab(db, 'raise', '--bot', 'Planner', JSON.stringify(valid({ id, repeat_of: of })));
+    assert.equal(r.code, 2, id);
+    assert.match(r.stderr, /repeat_of/);
+  }
+  assert.equal(storedCard(db, 'planner-fifth'), undefined);
+  // a re-raise that leaves repeat_of out keeps it
+  assert.equal(ab(db, 'raise', '--bot', 'Planner', JSON.stringify(valid({ id: 'planner-second', question: 'Should we compress all the images?' }))).code, 0);
+  assert.equal(storedCard(db, 'planner-second').repeat_of, 'planner-first');
+});
+
+test('ab already-answered --card tags a repeat without touching the card; the plan-question form is unchanged', () => {
+  const db = fresh();
+  ab(db, 'raise', '--bot', 'QA', JSON.stringify(valid({ id: 'qa-earlier' })));
+  ab(db, 'raise', '--bot', 'QA', JSON.stringify(valid({ id: 'qa-later' })));
+  const before = storedCard(db, 'qa-later');
+  const r = ab(db, 'already-answered', '--card', 'qa-later', '--repeat-of', 'qa-earlier', '--bot', 'QA');
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(r.out, { ok: true, status: 'repeat-tagged', id: 'qa-later', repeat_of: 'qa-earlier' });
+  assert.deepEqual(storedCard(db, 'qa-later'), { ...before, repeat_of: 'qa-earlier' });
+  assert.equal(ab(db, 'already-answered', '--card', 'qa-later', '--repeat-of', 'qa-missing').code, 2);
+  assert.equal(ab(db, 'already-answered', '--card', 'qa-later', '--repeat-of', 'qa-later').code, 2);
+  assert.equal(ab(db, 'already-answered', '--card', 'qa-missing', '--repeat-of', 'qa-earlier').code, 5);
+  assert.equal(ab(db, 'already-answered', '--card', 'qa-later').code, 2);
+  // plan-question form still validates as before
+  assert.match(ab(db, 'already-answered', 'ticket:ROWS-1', 'Q1').stderr, /usage: ab already-answered <item> <Qid>/);
+});

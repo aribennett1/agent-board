@@ -46,7 +46,7 @@ type Split = { decisions: Json[]; topics: Topic[]; hidden: Topic[]; hiddenKeys: 
 export function withSettled(b: Json): Json[] {
   const asks = arr(b.asks);
   return arr(b.decisions).map((d) => {
-    const { settled: _stale, ...rest } = d;
+    const { settled: _stale, repeat_of: _capture, ...rest } = d; // repeat_of is capture-only: the UI never renders it
     return !d.answer && isPerFindingReview(rest) && allFindingsAnswered(rest, asks) ? { ...rest, settled: true } : rest;
   });
 }
