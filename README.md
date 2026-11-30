@@ -89,7 +89,7 @@ When Eric taps Post on a QA review draft (a Home card finding or a Reviews-tab r
 - **Stored text only.** A Post Eric edited first (`edited: true`) goes to QA as before, and so does a row whose multi-line range is only in `note`.
 - **QA is not woken on success.** If the post fails, the board sends QA the usual `review.answer` payload plus `auto_post_failed: {reason, detail}`. QA fixes the draft (or tells Eric) and he taps Post again. Reasons: `line_not_in_diff`, `unprocessable`, `auth`, `not_found`, `rate_limited`, `network`, `context_in_body`, `missing_anchor`, `unknown`.
 - **Skip and notes are unchanged.** Don't post and a note still go to QA as before.
-- **Restarts.** A sweep every minute resumes a comment left in `posting` (or answered Post in the last 30 minutes with no state), adopting the comment if it already reached GitHub.
+- **Restarts.** A sweep every minute resumes only a comment this board left in `posting` or `posted` (never an answer with no state, which already went to QA), adopting the comment if it already reached GitHub.
 - **Flag.** `AUTO_POST_REVIEWS=0` turns it off: Post wakes QA with the answer, as before. Anything else (or unset) leaves it on. There is no Shabbos gating: it is Eric's own tap.
 
 The board uses the box's existing `gh` login. Telemetry for it is the `review_auto_posts` table (see [docs/telemetry.md](docs/telemetry.md)). What QA does is in [docs/qa-auto-post.md](docs/qa-auto-post.md).

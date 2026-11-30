@@ -263,11 +263,12 @@ test('a same-looking comment by someone else, or on another path, is not adopted
   assert.equal(e.gh.posts().length, 1);
 });
 
-test('the sweep leaves old rows with no state and fresh answers alone', async () => {
+test('the sweep leaves every answer with no state alone (it went to QA)', async () => {
   const t0 = Date.parse('2026-11-26T10:00:00.000Z');
   const old = new Date(t0 - 3 * 3600_000).toISOString();
   const fresh = new Date(t0 - 10_000).toISOString();
-  const e = setup(rowBoard([row('c1', { answered: { at: old, action: 'post' } }), row('c2', { answered: { at: fresh, action: 'post' } })]));
+  const recent = new Date(Date.now() - 5 * 60_000).toISOString(); // already sent to QA before deploy
+  const e = setup(rowBoard([row('c1', { answered: { at: old, action: 'post' } }), row('c2', { answered: { at: fresh, action: 'post' } }), row('c3', { answered: { at: recent, action: 'post' } })]));
   assert.equal(await e.app.autoPost.sweep(), 0);
   assert.equal(e.gh.calls.length, 0);
 });

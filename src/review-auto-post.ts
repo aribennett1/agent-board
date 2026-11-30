@@ -34,7 +34,6 @@ export type AutoPostTelemetry = {
 export const autoPostEnabled = (env: Record<string, string | undefined> = process.env) => env.AUTO_POST_REVIEWS?.trim() !== '0';
 
 const AGE_MIN_MS = 60_000; // a sweep leaves a fresh answer to its own job
-const AGE_MAX_MS = 30 * 60_000; // and an answer left this long without a state is not resumed behind QA's back
 
 /** The stable reason for a failed gh call. */
 export function classify(e: unknown): AutoPostFailure {
@@ -219,7 +218,7 @@ export function makeAutoPost(deps: AutoPostDeps) {
       if (todo.length) track(todo, p);
       return { engaged: true, started: todo.length };
     },
-    /** Resumes comments stuck in 'posting' (a restart mid-post) and recent Post answers that never got a state. */
+    /** Resumes comments this board left in 'posting' or 'posted' (a restart mid-post, or a board write that failed after the post). */
     async sweep(): Promise<number> {
       if (!autoPostEnabled(deps.env)) return 0;
       const b = board();
@@ -228,10 +227,9 @@ export function makeAutoPost(deps: AutoPostDeps) {
       const due = postedAnswers(b).filter((t) => {
         if (inflight.has(keyOf(t))) return false;
         const a = t.c.auto_post;
-        const answered = Date.parse(t.c.answered?.at);
         if (handedToQa(t)) return false;
-        if (a?.state === 'posting' || a?.state === 'posted') return t0 - Date.parse(a.at) >= AGE_MIN_MS;
-        return t0 - answered >= AGE_MIN_MS && t0 - answered <= AGE_MAX_MS;
+        // Only a post this board started is resumed: an answer with no state was sent to QA (before deploy or with the flag off).
+        return (a?.state === 'posting' || a?.state === 'posted') && t0 - Date.parse(a.at) >= AGE_MIN_MS;
       });
       await run(due, null);
       return due.length;
