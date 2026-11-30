@@ -180,7 +180,8 @@ test('no ledger row and his latest review is on the head: recorded, not woken', 
   e.reviews.set(1, [review('aribennett1', '2026-11-20T10:00:00Z', 'a2'), review('other', '2026-11-21T10:00:00Z', 'zz')]);
   const r = await e.run();
   assert.equal(e.sent.length, 0);
-  assert.equal(r.merged.length, 1);
+  assert.equal(r.reviewed.length, 1);
+  assert.equal(r.merged.length, 0);
   assert.deepEqual(e.ledger(), [{ pr: 1, last_sha: 'a2', skipped: 1 }]);
 });
 

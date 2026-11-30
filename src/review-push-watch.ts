@@ -34,7 +34,7 @@ export type PushPayload = {
 };
 export type PushSend = (payload: PushPayload) => Promise<boolean>;
 export type PushDeps = { gh?: Gh; send: PushSend; now?: () => Date; config?: ReviewPushConfig; dryRun?: boolean };
-export type PushResult = { skipped?: 'shabbos'; seen: number; woke: PushPr[]; merged: PushPr[]; failed: number; delivered: boolean };
+export type PushResult = { skipped?: 'shabbos'; seen: number; woke: PushPr[]; merged: PushPr[]; reviewed: PushPr[]; failed: number; delivered: boolean };
 
 const defaultGh: Gh = (args) => ghRun(args, 'review-push-watch', args[0] === 'api' ? 'api compare' : 'pr list');
 
@@ -93,7 +93,7 @@ export async function runReviewPushWatch(db: DatabaseSync | null, deps: PushDeps
   const cfg = deps.config ?? loadReviewPushConfig();
   const gh = deps.gh ?? defaultGh;
   const now = (deps.now ?? (() => new Date()))();
-  const result: PushResult = { seen: 0, woke: [], merged: [], failed: 0, delivered: false };
+  const result: PushResult = { seen: 0, woke: [], merged: [], reviewed: [], failed: 0, delivered: false };
   if (inShabbos(now)) return { ...result, skipped: 'shabbos' };
   const at = now.toISOString();
 
@@ -125,7 +125,7 @@ export async function runReviewPushWatch(db: DatabaseSync | null, deps: PushDeps
         console.error(`review-push-watch: reviews failed for #${c.number}, treating as a first look: ${errText(e)}`);
         note('error', 'reviews_failed', { repo: cfg.repo, pr: c.number, sha: c.sha });
       }
-      if (prev === c.sha) { result.merged.push({ number: c.number, url: c.url, title: c.title, prev_sha: prev, new_sha: c.sha }); continue; }
+      if (prev === c.sha) { result.reviewed.push({ number: c.number, url: c.url, title: c.title, prev_sha: prev, new_sha: c.sha }); continue; }
     }
     const entry: PushPr = { number: c.number, url: c.url, title: c.title, prev_sha: prev, new_sha: c.sha };
     if (prev) {
@@ -147,8 +147,9 @@ export async function runReviewPushWatch(db: DatabaseSync | null, deps: PushDeps
     for (const p of prs) up.run(cfg.repo, p.number, p.new_sha, skipped, at);
   };
   try {
-    tx(db, () => record(result.merged, 1));
+    tx(db, () => { record(result.merged, 1); record(result.reviewed, 1); });
     for (const p of result.merged) note('skip', 'base_merge_only', { repo: cfg.repo, pr: p.number, sha: p.new_sha });
+    for (const p of result.reviewed) note('skip', 'already_reviewed', { repo: cfg.repo, pr: p.number, sha: p.new_sha });
   } catch (e) {
     console.error(`review-push-watch: could not record skipped pushes: ${errText(e)}`);
   }
@@ -206,5 +207,6 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   console.log(`${r.seen} PR(s) in scope (asked to review or has reviewed) on ${cfg.repo} for ${cfg.login}`);
   for (const p of r.woke) console.log(`WAKE QA  #${p.number} ${p.title}\n         ${p.url}\n         prev=${p.prev_sha ?? 'null'} new=${p.new_sha}`);
   for (const p of r.merged) console.log(`SKIP     #${p.number} ${p.title} (base-merge only) prev=${p.prev_sha} new=${p.new_sha}`);
-  if (!r.woke.length && !r.merged.length) console.log('nothing would wake QA');
+  for (const p of r.reviewed) console.log(`SKIP     #${p.number} ${p.title} (Eric already reviewed this head) prev=${p.prev_sha} new=${p.new_sha}`);
+  if (!r.woke.length && !r.merged.length && !r.reviewed.length) console.log('nothing would wake QA');
 }
