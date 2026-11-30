@@ -418,3 +418,9 @@ test('anchorOf: an older row takes its range from the note when the note names t
   assert.equal(anchorOf({ ...base, note: 'post with start_line=3, line=9' }), null);
   assert.deepEqual(anchorOf({ ...base, start_line: 11, note: 'post with start_line=10, line=12' }), { path: 'a.php', line: 12, start_line: 11 });
 });
+
+test('anchorOf: a start_line set by review-status wins over an older note, and a moved line is not blocked by it', () => {
+  const base = { path: 'a.php', line: 14, body: 'What do you think about x?', note: 'post with start_line=3, line=9' };
+  assert.deepEqual(anchorOf({ ...base, start_line: 11 }), { path: 'a.php', line: 14, start_line: 11 });
+  assert.deepEqual(commentRequest({ ...base, start_line: 11 }, 'abc'), { body: base.body, commit_id: 'abc', path: 'a.php', line: 14, side: 'RIGHT', start_line: 11, start_side: 'RIGHT' });
+});

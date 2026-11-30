@@ -161,7 +161,7 @@ node --env-file=.env bin/ab.mjs answer <id> --action decline --by app
 | `project-refresh` | Fill the Project tab. |
 | `assistant` | Post a Dr. Assistant finding. |
 
-Also: `glance`, `mypr`, `reviews`, `review-status`, `gh-refresh`, `detail`, `ticket`, `ticket-summaries`, `plan`, `supersede`, `already-answered`, `wipe`, `drop-bulk-options`, `ask`, `open`, `check`, `lint`, `backfill-stamps`, `backfill-titles`. Run `ab` with no arguments for usage. The PR tabs are no longer filled by `ab glance`, `ab mypr`, or `ab gh-refresh`.
+Also: `glance`, `mypr`, `reviews`, `review-status`, `gh-refresh`, `detail`, `ticket`, `ticket-summaries`, `plan`, `supersede`, `already-answered`, `wipe`, `drop-bulk-options`, `ask`, `open`, `check`, `lint`, `backfill-stamps`, `backfill-titles`. QA sets a multi-line range on a drafted row with `ab review-status repo#N c1 --start-line 11 [--line 14]` (`--start-line none` clears it). Run `ab` with no arguments for usage. The PR tabs are no longer filled by `ab glance`, `ab mypr`, or `ab gh-refresh`.
 
 `bin/board.ts` still has the older task, note, wake, tick, report, and `dev-merge` commands.
 

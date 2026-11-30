@@ -27,6 +27,8 @@ It means the board tried and the comment is not on GitHub. The row stays `pendin
 | `missing_anchor` | The row has no `path`, `line` or `body`, or its note names a range that does not match `line`. Fix the row. |
 | `auth`, `not_found`, `rate_limited`, `network`, `unknown` | Not a draft problem. Tell Eric on the card; do not post around it with another tool unless he says to. |
 
+To set a multi-line range or move the line without sending the whole review again: `ab review-status <repo>#<pr> c1 --start-line 11 [--line 14]` (`--start-line none` clears it; a posted row is refused).
+
 After you fix the row, Eric taps Post again and the board retries. If he asks you to post it yourself, do it as one inline comment (`pulls/<n>/comments`), then `ab review-status <repo>#<pr> <id> posted --url <comment link>`. Don't post it if the row is already `posted`.
 
 You are also woken with a Post (no `auto_post_failed`) when Eric edited the text before tapping Post (`edited: true`, the new text in `text`), or when the board has `AUTO_POST_REVIEWS=0`. Then post it as you did before.

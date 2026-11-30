@@ -136,6 +136,9 @@
 //   ab review-status <repo>#<pr> <comment-id> <pending|posted|skipped> [--url <posted comment>] [--note "why"]
 //                                                      [--answer-to-question "text"] [--body "revised will-post text"] [--context "text"]
 //                                                      --body follows the reviews rule above; --context replaces the board-only story.
+//                                                      [--start-line N|none] [--line N] set a drafted row's anchor (QA's multi-line range:
+//                                                      ab review-status repo#N c1 --start-line 11 [--line 14]); none or 0 clears start_line.
+//                                                      start_line must be <= line; a posted row is refused. Status, body and note stay as they are.
 //                                                      Board-only (the server's own Post, src/review-auto-post.ts): --auto-post <posting|posted|failed>
 //                                                      [--auto-reason <code>] [--auto-attempt <n>] stores the auto-post state on the row, and
 //                                                      --comment-id <id> the GitHub comment id it posted.
@@ -1607,12 +1610,18 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (bodyFlag !== undefined && !nonBlank(bodyFlag)) die(2, "review-status: --body must be the revised Will post text");
   if (bodyFlag !== undefined) { const e = contextInBodyError(bodyFlag, "review-status: --body"); if (e) die(2, e); }
   if (answerQFlag !== undefined && !nonBlank(answerQFlag)) die(2, "review-status: --answer-to-question must be the reply to show on the card");
+  // --start-line 0|none clears the range; --line and --start-line otherwise take a positive whole number.
+  const startFlag = flag(args, "--start-line"), lineFlag = flag(args, "--line");
+  const clearStart = startFlag === "0" || startFlag === "none";
+  if (startFlag !== undefined && !clearStart && !/^[1-9]\d*$/.test(startFlag)) die(2, "review-status: --start-line must be a positive whole number (0 or none clears it)");
+  if (lineFlag !== undefined && !/^[1-9]\d*$/.test(lineFlag)) die(2, "review-status: --line must be a positive whole number");
   const done = args.includes("--done"), undone = args.includes("--undone"); const rest = args.filter((a) => a !== "--done" && a !== "--undone");
   const m = /^([\w.-]+)#(\d+)$/.exec(rest[0] ?? "");
   const hasRewrite = answerQFlag !== undefined || bodyFlag !== undefined || contextFlag !== undefined;
+  const hasAnchor = startFlag !== undefined || lineFlag !== undefined;
   const hasStatus = rest.length === 3 && REVIEW_STATUSES.includes(rest[2]);
-  const rewriteOnly = rest.length === 2 && (hasRewrite || autoFlag !== undefined);
-  if (!m || (!done && !undone && !hasStatus && !rewriteOnly)) die(2, "review-status: usage: ab review-status <repo>#<pr> <comment-id> <pending|posted|skipped> [--url <github link>] [--note \"why\"] [--answer-to-question \"text\"] [--body \"revised will-post text\"] | ab review-status <repo>#<pr> <comment-id> --answer-to-question \"text\" [--body \"text\"] | ab review-status <repo>#<pr> --done|--undone");
+  const rewriteOnly = rest.length === 2 && (hasRewrite || autoFlag !== undefined || hasAnchor);
+  if (!m || (!done && !undone && !hasStatus && !rewriteOnly)) die(2, "review-status: usage: ab review-status <repo>#<pr> <comment-id> <pending|posted|skipped> [--url <github link>] [--note \"why\"] [--answer-to-question \"text\"] [--body \"revised will-post text\"] | ab review-status <repo>#<pr> <comment-id> [--start-line N|none] [--line N] | ab review-status <repo>#<pr> <comment-id> --answer-to-question \"text\" [--body \"text\"] | ab review-status <repo>#<pr> --done|--undone");
   lock(); const f = load();
   const drafted = (f.b.reviews ?? []).find((r) => r.repo === m[1] && r.pr === Number(m[2]));
   const cards = perFindingCardsForPr(f.b, m[1], Number(m[2]));
@@ -1626,6 +1635,14 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     if (drafted) {
       const c = drafted.comments.find((x) => x.id === id);
       if (c) {
+        if (hasAnchor) {
+          if (c.status === "posted") die(2, "review-status: " + id + " is already posted; the anchor can't change");
+          const line = lineFlag !== undefined ? Number(lineFlag) : c.line;
+          const start = startFlag === undefined ? c.start_line : clearStart ? undefined : Number(startFlag);
+          if (Number.isInteger(start) && Number.isInteger(line) && start > line) die(2, "review-status: start_line (" + start + ") must be no greater than line (" + line + ")");
+          if (lineFlag !== undefined) c.line = line;
+          if (startFlag !== undefined) { if (start === undefined) delete c.start_line; else c.start_line = start; }
+        }
         if (status !== undefined) { c.status = status; clearNote(c); }
         // A rewrite answers his note: --body replaces the draft, and either flag takes it off QA's plate.
         if (bodyFlag !== undefined) c.body = quietSwapText(bodyFlag.trim());
@@ -1645,6 +1662,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
       findings.push({ card, c });
     }
     if (!hit && findings.length === 0) die(5, "review-status: " + rest[0] + " has no comment " + id);
+    if (hasAnchor && !hit) die(2, "review-status: --line/--start-line are only for drafted-review rows");
     if (status === "posted" && !hit && findings.length && urlFlag === undefined) die(2, "review-status: posted needs --url <github comment or review link>");
     const out = [];
     for (const { card, c } of findings) {
@@ -1664,7 +1682,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     log({ op: "review-status", pr: rest[0], comment: id, status });
     console.log(JSON.stringify({
       ok: true, live, pr: rest[0],
-      ...(drafted ? { done: drafted.done ?? false, comments: drafted.comments.map((c) => ({ id: c.id, status: c.status })) } : {}),
+      ...(drafted ? { done: drafted.done ?? false, comments: drafted.comments.map((c) => ({ id: c.id, status: c.status, ...(c.line !== undefined ? { line: c.line } : {}), ...(c.start_line !== undefined ? { start_line: c.start_line } : {}) })) } : {}),
       ...(out.length ? { findings: out } : {}),
     }));
   }
