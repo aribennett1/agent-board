@@ -52,8 +52,8 @@ const PR_FIELDS = `
   reviews { totalCount }
   reviewThreads(first: 40) { nodes { id isResolved isOutdated comments(first: 1) { totalCount nodes { author { login } path body url } } } }
   reviewRequests(first: 10) { nodes { requestedReviewer { __typename ... on User { login } ... on Team { name } } } }
-  latestReviews(first: 20) { nodes { state author { login } } }
-  commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 60) { nodes { __typename ... on CheckRun { name conclusion status } ... on StatusContext { context state } } } } } } }
+  latestReviews(first: 20) { nodes { state submittedAt commit { oid } author { login } } }
+  commits(last: 1) { nodes { commit { oid committedDate statusCheckRollup { state contexts(first: 60) { nodes { __typename ... on CheckRun { name conclusion status } ... on StatusContext { context state } } } } } } }
 `;
 
 // One search per request: a combined query for both lists is heavy enough for GitHub to answer 504.
@@ -102,9 +102,17 @@ export function normalizePr(pr: Json, me: string): Json {
   const requested = (pr.reviewRequests?.nodes ?? []).some((r: Json) => r.requestedReviewer?.login === me);
   const mineReview = (pr.latestReviews?.nodes ?? []).find((r: Json) => r.author?.login === me);
   const who = requested ? 'Your review requested' : mineReview ? `You ${String(mineReview.state).toLowerCase().replace(/_/g, ' ')}` : 'Involves you';
+  const mine = mineReview && mineReview.state !== 'DISMISSED' ? mineReview : null;
+  const headOid = pr.headRefOid ?? pr.commits?.nodes?.[0]?.commit?.oid ?? null;
+  const my_review = mine
+    ? { state: mine.state ?? null, submitted_at: mine.submittedAt ?? null, commit_oid: mine.commit?.oid ?? null, stale: !!(headOid && mine.commit?.oid && headOid !== mine.commit.oid) }
+    : { state: null, submitted_at: null, commit_oid: null, stale: false };
+  const other_requested = (pr.reviewRequests?.nodes ?? [])
+    .map((r: Json) => r.requestedReviewer?.login ?? r.requestedReviewer?.name)
+    .filter((n: unknown): n is string => !!n && n !== me);
   return {
     repo: pr.repository?.name ?? '', repo_full: pr.repository?.nameWithOwner ?? '', number: pr.number, title: pr.title, link: pr.url,
-    author: pr.author?.login ?? 'unknown', who, state, ci, checks,
+    author: pr.author?.login ?? 'unknown', who, state, ci, checks, my_review, other_requested,
     reviews: pr.reviews?.totalCount ?? 0,
     review_decision: pr.reviewDecision ?? null,
     labels: (pr.labels?.nodes ?? []).map((l: Json) => ({ name: l.name, color: l.color })),

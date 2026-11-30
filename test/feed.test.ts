@@ -267,3 +267,14 @@ test('a drafted PR the search missed keeps "Your review requested" when GitHub d
   const f = await refreshFeed(e.db, { gh, now: NOW });
   assert.deepEqual(f.others.map((p: any) => [p.number, p.who, p.qa_drafted ?? false]), [[1796, 'Your review requested', false]]);
 });
+
+test('normalizePr emits my_review (with stale), and other requested reviewers', () => {
+  const rev = (state: string, oid: string, login = 'me') => ({ state, submittedAt: '2026-11-20T10:00:00Z', commit: { oid }, author: { login } });
+  const reqs = { nodes: [{ requestedReviewer: { __typename: 'User', login: 'me' } }, { requestedReviewer: { __typename: 'User', login: 'bob' } }, { requestedReviewer: { __typename: 'Team', name: 'core' } }] };
+  const fresh = normalizePr(prNode(8, { headRefOid: 'abc123', latestReviews: { nodes: [rev('APPROVED', 'abc123'), rev('COMMENTED', 'zzz', 'bob')] }, reviewRequests: reqs }), 'me');
+  assert.deepEqual(fresh.my_review, { state: 'APPROVED', submitted_at: '2026-11-20T10:00:00Z', commit_oid: 'abc123', stale: false });
+  assert.deepEqual(fresh.other_requested, ['bob', 'core']);
+  assert.equal(normalizePr(prNode(8, { headRefOid: 'def456', latestReviews: { nodes: [rev('APPROVED', 'abc123')] } }), 'me').my_review.stale, true);
+  assert.equal(normalizePr(prNode(8, { latestReviews: { nodes: [rev('DISMISSED', 'abc123')] } }), 'me').my_review.state, null);
+  assert.equal(normalizePr(prNode(8, {}), 'me').my_review.state, null);
+});

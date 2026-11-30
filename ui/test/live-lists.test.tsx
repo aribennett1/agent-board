@@ -62,9 +62,9 @@ describe("rows", () => {
     expect(within(row).getByText("2 unresolved")).toBeTruthy();
     expect(row.querySelector(".diff")?.textContent).toBe("+120 \u221230");
     expect(within(row).getByText("4 files")).toBeTruthy();
-    expect(within(row).getByText("passing")).toBeTruthy();
+    expect(within(row).getByText("Not reviewed yet")).toBeTruthy();
+    expect(row.querySelector(".blocked-by")?.textContent).toBe("Blocked by: 2 unresolved comments \u00b7 Needs your approval");
     expect(within(row).getByText("sam")).toBeTruthy();
-    expect(within(row).getByText("Your review requested")).toBeTruthy();
     expect(within(row).getByText("rows-backend #9")).toBeTruthy();
     expect(row.querySelector(".live-body")).toBeNull();
     expect(screen.queryByText("thing")).toBeNull();

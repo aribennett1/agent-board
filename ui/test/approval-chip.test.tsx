@@ -44,18 +44,19 @@ async function renderApp(board: Board) {
 }
 
 describe("Ready to approve on Others' PRs", () => {
-  it("shows one Ready-to-approve chip on a review request whose checks pass with nothing open", async () => {
+  it("a clean review request shows Needs your approval as the only blocker, with no Ready chip", async () => {
     await renderApp({
       updated_at: "2026-11-24T12:00:00.000Z",
       decisions: [],
       glance: { waiting: [], tickets: [], others: [pr(1880, "W-4 amounts missing after hire", "Your review requested")] as never },
     });
     const row = screen.getByText("W-4 amounts missing after hire").closest("li")!;
-    expect(within(row).getByText("Ready to approve")).toBeTruthy();
-    expect(row.querySelectorAll(".approval-chip")).toHaveLength(1);
+    expect(within(row).getByText("Not reviewed yet")).toBeTruthy();
+    expect(row.querySelector(".blocked-by")?.textContent).toBe("Blocked by: Needs your approval");
+    expect(screen.queryByText("Ready to approve")).toBeNull();
   });
 
-  it("shows no chip when checks fail, comments are open, it is a draft, or it was not asked of you", async () => {
+  it("failing checks, open comments and drafts show up as blockers", async () => {
     await renderApp({
       updated_at: "2026-11-24T12:00:00.000Z",
       decisions: [],
@@ -66,10 +67,12 @@ describe("Ready to approve on Others' PRs", () => {
           pr(1, "Failing checks", "Your review requested", { ci: "failing" }),
           pr(2, "Open comments", "Your review requested", { unresolved_count: 2 }),
           pr(3, "A draft", "Your review requested", { state: "draft" }),
-          pr(4, "Not asked", "Involves you"),
         ] as never,
       },
     });
-    expect(screen.queryByText("Ready to approve")).toBeNull();
+    const by = (t: string) => screen.getByText(t).closest("li")!.querySelector(".blocked-by")?.textContent;
+    expect(by("Failing checks")).toBe("Blocked by: 1 failing check \u00b7 Needs your approval");
+    expect(by("Open comments")).toBe("Blocked by: 2 unresolved comments \u00b7 Needs your approval");
+    expect(by("A draft")).toBe("Blocked by: Draft PR \u00b7 Needs your approval");
   });
 });

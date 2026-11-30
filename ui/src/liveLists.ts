@@ -19,6 +19,12 @@ export type FeedPr = {
   deletions?: number;
   files?: number;
   unresolved_count?: number;
+  /** GitHub's merge state: "CONFLICTING" means merge conflicts. */
+  mergeable?: string | null;
+  /** The viewer's own latest review. stale: the branch moved after it. Absent on rows from an older server. */
+  my_review?: { state: "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED" | null; submitted_at?: string | null; commit_oid?: string | null; stale?: boolean };
+  /** Other pending requested reviewers (user logins and team names). */
+  other_requested?: string[];
   unresolved?: { author: string; path: string; body: string; url: string }[];
   branch?: string;
   base?: string;

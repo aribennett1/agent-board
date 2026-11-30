@@ -5,7 +5,9 @@ import { prRef } from "./others";
 import { PR_DETAIL_PATH } from "./useLiveBoard";
 import { sortReviews } from "./reviewSort";
 import { ReviewSortLabels, useReviewSort } from "./ReviewSortControl";
-import { ago, groupMine, groupOthers, groupTickets, isQaDrafted, isReviewRequested, linesChanged, mineOpenReasons, priorityName, readyToApprove, type FeedLabel, type FeedMeta, type FeedPr, type FeedTicket, type Group } from "./liveLists";
+import { BlockedBy, ReviewStatusBadge } from "./PrStatus";
+import { othersStatus } from "./prStatus";
+import { ago, groupMine, groupOthers, groupTickets, isQaDrafted, isReviewRequested, linesChanged, mineOpenReasons, priorityName, type FeedLabel, type FeedMeta, type FeedPr, type FeedTicket, type Group } from "./liveLists";
 
 // My tickets, My PRs and Others' PRs: compact rows grouped under plain headings, filled by the server's own timer.
 // A row shows the facts on two lines; the chevron opens the description and anything left to address.
@@ -96,7 +98,7 @@ function PrRow({ p: raw, others, x }: { p: FeedPr; others: boolean; x: PrExtras 
   const waiting = !!raw.detail_deferred && !lazy.detail;
   const failing = p.checks?.failing ?? [];
   const unresolved = p.unresolved ?? [];
-  const ready = others && isReviewRequested(p) && readyToApprove(p);
+  const status = others ? othersStatus(p) : null;
   return (
     <li className={open ? "live-row open" : "live-row"} data-pr={`${p.repo}/${p.number}`}>
       <button type="button" className="chev-btn row-chev" aria-expanded={open} aria-label={open ? "Collapse" : "Expand"} onClick={() => setOpen((o) => !o)}>
@@ -107,21 +109,25 @@ function PrRow({ p: raw, others, x }: { p: FeedPr; others: boolean; x: PrExtras 
           <span className="live-ref">{prRef(p.link) ?? `${p.repo} #${p.number}`}</span>
           <a className="live-title" href={p.link} target="_blank" rel="noopener noreferrer">{p.title}</a>
           <span className="live-chips">
-            {ready && <span className="approval-chip ready">Ready to approve</span>}
+            {status && <ReviewStatusBadge status={status} />}
             {!others && x.needsYou?.(p) && <span className="reason-chip needs-you">Needs you</span>}
             {!others && mineOpenReasons(p).map((r) => (
               <span key={r} className="reason-chip">{r}</span>
             ))}
             {x.badge?.(p)}
-            <span className={`state-chip state-${String(p.state ?? "ready").replace(/ /g, "-")}`}>{p.state}</span>
-            <span className={`ci-chip ci-${p.ci}`} title={failing.length ? `Failing: ${failing.join(", ")}` : undefined}>
-              {p.ci === "failing" && p.checks ? `${p.checks.failed} failing` : p.ci === "none" ? "no checks" : p.ci}
-            </span>
+            {!others && (
+              <>
+                <span className={`state-chip state-${String(p.state ?? "ready").replace(/ /g, "-")}`}>{p.state}</span>
+                <span className={`ci-chip ci-${p.ci}`} title={failing.length ? `Failing: ${failing.join(", ")}` : undefined}>
+                  {p.ci === "failing" && p.checks ? `${p.checks.failed} failing` : p.ci === "none" ? "no checks" : p.ci}
+                </span>
+              </>
+            )}
           </span>
         </div>
-        <div className="live-line2">
+        <div className={others ? "live-line2 muted" : "live-line2"}>
           {others && <span>{p.author}</span>}
-          {others && <span className={isReviewRequested(p) || isQaDrafted(p) ? "strong" : undefined}>{p.who}</span>}
+          {others && !isReviewRequested(p) && <span className={isReviewRequested(p) || isQaDrafted(p) ? "strong" : undefined}>{p.who}</span>}
           <Labels labels={p.labels} />
           <span title="Comments">{p.comments ?? 0} comments</span>
           {(p.unresolved_count ?? 0) > 0 && <span className="strong">{p.unresolved_count} unresolved</span>}
@@ -132,6 +138,7 @@ function PrRow({ p: raw, others, x }: { p: FeedPr; others: boolean; x: PrExtras 
           <span>{p.reviews ?? 0} reviews</span>
           <span className="when">{ago(p.updated_at)}</span>
         </div>
+        {status && <BlockedBy blockers={status.blockers} />}
         {open && (
           <div className="live-body">
             {failing.length > 0 && <p className="live-fail">Failing checks: {failing.join(", ")}</p>}

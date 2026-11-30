@@ -1,3 +1,4 @@
+import { qaChipLabel } from "./prStatus";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { board as bundledBoard } from "./data/board";
 import { useStaleBundle } from "./staleBundle";
@@ -1234,7 +1235,8 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
               badge: (p) => {
                 const d = reviewDrafts.get(`${p.repo}/${p.number}`);
                 const sum = d && draftSummary(d, reviewLocals);
-                return sum ? <span className={sum.done ? "draft-chip done" : "draft-chip"}>{sum.label}</span> : null;
+                const qa = qaChipLabel(sum || undefined);
+                return qa ? <span className="draft-chip">{qa}</span> : null;
               },
               extra: (p) => {
                 const d = reviewDrafts.get(`${p.repo}/${p.number}`);
