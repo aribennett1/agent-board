@@ -7,8 +7,9 @@ import { loadDbPath, loadReviewPushConfig, type ReviewPushConfig } from './confi
 import { emit } from './telemetry.ts';
 import { errText, ghRun, startPoller } from './gh.ts';
 
-// Wakes QA once per new head SHA on teammate PRs where Eric is a requested reviewer.
-// - Reads only: one gh search lists the PRs, one gh api compare per changed PR checks for a base-merge-only push.
+// Wakes QA once per new head SHA on teammate PRs where Eric is asked to review or has reviewed.
+// - Reads only: two gh searches (review-requested, reviewed-by) list the PRs; per changed PR, gh api compare plus the PR's commit list check for a base-merge-only push.
+// - GitHub drops a reviewer from requested reviewers once he submits, hence the reviewed-by search. A PR with no ledger row starts from the commit of his latest review, if any.
 // - review_push_seen holds the last SHA handed over per PR. It changes only after the wake was delivered (or the push was
 //   skipped as merge-only), so a failed delivery or gh error retries next tick and a SHA is never sent twice.
 // - Every PR changed in one tick rides in one wake to QA's own webhook.
@@ -45,10 +46,12 @@ const note = (kind: string, outcome: string, f: { repo: string; pr?: number; sha
 
 const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-/** True when every commit is a merge of the PR's base branch into the head. Any doubt (empty, truncated or odd compare) is false. */
-export function isBaseMergeOnly(compare: Json, base: string): boolean {
-  const commits = compare?.commits;
+/** True when every one of the PR's own commits is a merge of its base branch into the head. Commits that came in with the base are ignored when prShas is given. Any doubt (empty, truncated or odd compare) is false. */
+export function isBaseMergeOnly(compare: Json, base: string, prShas?: Set<string>): boolean {
+  let commits = compare?.commits;
   if (!Array.isArray(commits) || !commits.length || Number(compare.total_commits ?? commits.length) > commits.length) return false;
+  if (prShas) commits = commits.filter((c: Json) => prShas.has(String(c?.sha)));
+  if (!commits.length) return false;
   const b = esc(base);
   const re = new RegExp(`^Merge (?:remote-tracking )?branch '(?:origin/)?${b}'`);
   return commits.every((c: Json) => Array.isArray(c?.parents) && c.parents.length > 1 && re.test(String(c?.commit?.message ?? '')));
@@ -57,11 +60,30 @@ export function isBaseMergeOnly(compare: Json, base: string): boolean {
 type Candidate = { number: number; url: string; title: string; base: string; sha: string };
 
 async function listCandidates(gh: Gh, cfg: ReviewPushConfig): Promise<Candidate[]> {
-  const out = await gh(['pr', 'list', '--repo', cfg.repo, '--state', 'open', '--search', `review-requested:${cfg.login}`, '--limit', '100', '--json', 'number,url,headRefOid,baseRefName,author,title']);
+  const search = (q: string) => gh(['pr', 'list', '--repo', cfg.repo, '--state', 'open', '--search', `${q}:${cfg.login}`, '--limit', '100', '--json', 'number,url,headRefOid,baseRefName,author,title']);
+  const outs = await Promise.all([search('review-requested'), search('reviewed-by')]);
   const me = cfg.login.toLowerCase();
-  return (JSON.parse(out) as Json[])
+  const byNumber = new Map<number, Json>();
+  for (const o of outs) for (const p of JSON.parse(o) as Json[]) byNumber.set(Number(p.number), p);
+  return [...byNumber.values()]
     .filter((p) => String(p.author?.login ?? '').toLowerCase() !== me && p.headRefOid && Number(p.number) > 0)
     .map((p) => ({ number: Number(p.number), url: String(p.url), title: String(p.title ?? ''), base: String(p.baseRefName ?? ''), sha: String(p.headRefOid) }));
+}
+
+/** commit_id of the login's latest submitted review, or null when there is none. */
+async function lastReviewedSha(gh: Gh, cfg: ReviewPushConfig, n: number): Promise<string | null> {
+  const me = cfg.login.toLowerCase();
+  const out = await gh(['api', `repos/${cfg.repo}/pulls/${n}/reviews`, '--paginate', '--jq', '.[]']);
+  const mine = out.split('\n').filter(Boolean).map((l) => JSON.parse(l) as Json).filter((r) => String(r.user?.login ?? '').toLowerCase() === me && r.submitted_at && r.commit_id);
+  mine.sort((a, b) => String(a.submitted_at).localeCompare(String(b.submitted_at)));
+  return mine.length ? String(mine[mine.length - 1].commit_id) : null;
+}
+
+/** The PR's own commit SHAs. An empty set (truncated at GitHub's 250 cap) makes isBaseMergeOnly say false. */
+async function prCommitShas(gh: Gh, cfg: ReviewPushConfig, n: number): Promise<Set<string>> {
+  const out = await gh(['api', `repos/${cfg.repo}/pulls/${n}/commits`, '--paginate', '--jq', '.[].sha']);
+  const shas = out.split('\n').map((l) => l.trim()).filter(Boolean);
+  return new Set(shas.length >= 250 ? [] : shas);
 }
 
 const messageText = (prs: PushPr[]) => `New commits on ${prs.length} PR(s) you are reviewing:\n${prs.map((p) => `- #${p.number} ${p.title} ${p.url} (${p.prev_sha ? `${p.prev_sha.slice(0, 7)}..${p.new_sha.slice(0, 7)}` : `first look at ${p.new_sha.slice(0, 7)}`})`).join('\n')}`;
@@ -94,13 +116,22 @@ export async function runReviewPushWatch(db: DatabaseSync | null, deps: PushDeps
     }
   };
   for (const c of cands) {
-    const prev = ledger(c.number);
+    let prev = ledger(c.number);
     if (prev === c.sha) continue;
+    if (!prev) {
+      try {
+        prev = await lastReviewedSha(gh, cfg, c.number);
+      } catch (e) {
+        console.error(`review-push-watch: reviews failed for #${c.number}, treating as a first look: ${errText(e)}`);
+        note('error', 'reviews_failed', { repo: cfg.repo, pr: c.number, sha: c.sha });
+      }
+      if (prev === c.sha) { result.merged.push({ number: c.number, url: c.url, title: c.title, prev_sha: prev, new_sha: c.sha }); continue; }
+    }
     const entry: PushPr = { number: c.number, url: c.url, title: c.title, prev_sha: prev, new_sha: c.sha };
     if (prev) {
       try {
         const cmp = JSON.parse(await gh(['api', `repos/${cfg.repo}/compare/${prev}...${c.sha}`]));
-        if (isBaseMergeOnly(cmp, c.base)) { result.merged.push(entry); continue; }
+        if (isBaseMergeOnly(cmp, c.base, await prCommitShas(gh, cfg, c.number))) { result.merged.push(entry); continue; }
       } catch (e) {
         result.failed++;
         console.error(`review-push-watch: compare failed for #${c.number}, treating as a real push: ${errText(e)}`);
@@ -155,7 +186,7 @@ export function makeReviewPushSend(db: DatabaseSync, opts: DeliverOpts = {}): Pu
 export function startReviewPushTimer(db: DatabaseSync, send: PushSend, deps: Partial<PushDeps> = {}): () => void {
   const config = deps.config ?? loadReviewPushConfig();
   if (!config.enabled) return () => {};
-  console.log(`review-push-watch on: every ${(config.everyMs / 60_000).toFixed(1)} min, reads GitHub only, wakes QA on new commits to ${config.repo} PRs ${config.login} is asked to review`);
+  console.log(`review-push-watch on: every ${(config.everyMs / 60_000).toFixed(1)} min, reads GitHub only, wakes QA on new commits to ${config.repo} PRs ${config.login} is asked to review or has reviewed`);
   return startPoller('review-push-watch', () => runReviewPushWatch(db, { ...deps, send, config }), config.everyMs);
 }
 
@@ -172,7 +203,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const r = await runReviewPushWatch(db, { config: cfg, dryRun: true, send: async () => false });
   if (r.skipped) console.log(`quiet hours (${r.skipped}): nothing would run`);
   else if (r.failed && !r.seen) console.log('gh failed: see error above');
-  console.log(`${r.seen} PR(s) in scope on ${cfg.repo} for ${cfg.login}`);
+  console.log(`${r.seen} PR(s) in scope (asked to review or has reviewed) on ${cfg.repo} for ${cfg.login}`);
   for (const p of r.woke) console.log(`WAKE QA  #${p.number} ${p.title}\n         ${p.url}\n         prev=${p.prev_sha ?? 'null'} new=${p.new_sha}`);
   for (const p of r.merged) console.log(`SKIP     #${p.number} ${p.title} (base-merge only) prev=${p.prev_sha} new=${p.new_sha}`);
   if (!r.woke.length && !r.merged.length) console.log('nothing would wake QA');

@@ -9,21 +9,32 @@ const cfg = loadReviewPushConfig({});
 const NOW = new Date('2026-11-26T10:00:00.000Z'); // Thursday, outside quiet hours
 
 const pr = (number: number, sha: string, author = 'teammate'): Json => ({ number, url: `https://github.com/ROWSHR/rows-backend/pull/${number}`, title: `PR ${number}`, headRefOid: sha, baseRefName: 'main', author: { login: author } });
+const review = (user: string, at: string, sha: string) => ({ user: { login: user }, submitted_at: at, commit_id: sha });
 const merge = (msg = "Merge branch 'main' into feature") => ({ parents: [{}, {}], commit: { message: msg } });
-const plain = { parents: [{}], commit: { message: 'fix bug' } };
+const plain = { sha: 'p1', parents: [{}], commit: { message: 'fix bug' } };
+const fromBase = { sha: 'base1', parents: [{}], commit: { message: 'base work' } };
 
 function setup(list: Json[] = []) {
   const db = open(':memory:');
   const sent: PushPayload[] = [];
   let ok = true;
-  let listing: Json[] | Error = list;
+  const listing: Record<string, Json[] | Error> = { 'review-requested': list, 'reviewed-by': list };
+  const reviews = new Map<number, Json[] | Error>();
+  const prCommits = new Map<number, string[] | Error>();
   const compares = new Map<string, Json | Error>();
   const calls: string[][] = [];
   const gh = async (args: string[]) => {
     calls.push(args);
     if (args[0] === 'pr') {
-      if (listing instanceof Error) throw listing;
-      return JSON.stringify(listing);
+      const l = listing[String(args[args.indexOf('--search') + 1]).split(':')[0]];
+      if (l instanceof Error) throw l;
+      return JSON.stringify(l);
+    }
+    const m = /pulls\/(\d+)\/(reviews|commits)$/.exec(args[1]);
+    if (m) {
+      const hit = (m[2] === 'reviews' ? reviews : prCommits).get(Number(m[1]));
+      if (hit instanceof Error) throw hit;
+      return m[2] === 'reviews' ? (hit as Json[] ?? []).map((x) => JSON.stringify(x)).join('\n') : ((hit as string[]) ?? ['p1', 'm1', 'm2']).join('\n');
     }
     const hit = compares.get(args[1]);
     if (!hit || hit instanceof Error) throw hit ?? new Error('compare failed');
@@ -31,8 +42,8 @@ function setup(list: Json[] = []) {
   };
   const send = async (p: PushPayload) => (sent.push(p), ok);
   return {
-    db, sent, calls, compares,
-    list: (l: Json[] | Error) => void (listing = l),
+    db, sent, calls, compares, reviews, prCommits, listing,
+    list: (l: Json[] | Error) => void (listing['review-requested'] = listing['reviewed-by'] = l),
     deliverOk: (v: boolean) => void (ok = v),
     run: () => runReviewPushWatch(db, { gh, send, now: () => NOW, config: cfg }),
     ledger: () => db.prepare('SELECT pr, last_sha, skipped FROM review_push_seen ORDER BY pr').all().map((r) => ({ ...r })) as Json[],
@@ -77,7 +88,7 @@ test('a base-merge-only push is recorded without waking, and the next push diffs
   const e = setup([pr(1, 'a1')]);
   await e.run();
   e.list([pr(1, 'a2')]);
-  e.compares.set(cmp('a1', 'a2'), { total_commits: 2, commits: [merge(), merge("Merge remote-tracking branch 'origin/main' into feature")] });
+  e.compares.set(cmp('a1', 'a2'), { total_commits: 2, commits: [{ ...merge(), sha: 'm1' }, { ...merge("Merge remote-tracking branch 'origin/main' into feature"), sha: 'm2' }] });
   const r = await e.run();
   assert.equal(e.sent.length, 1);
   assert.equal(r.merged.length, 1);
@@ -93,6 +104,8 @@ test('a mixed push, a merge of another branch, or a failed compare counts as a r
   assert.equal(isBaseMergeOnly({ total_commits: 2, commits: [merge(), plain] }, 'main'), false);
   assert.equal(isBaseMergeOnly({ total_commits: 1, commits: [merge("Merge branch 'other' into feature")] }, 'main'), false);
   assert.equal(isBaseMergeOnly({ total_commits: 1, commits: [{ parents: [{}], commit: { message: "Merge branch 'main'" } }] }, 'main'), false);
+  assert.equal(isBaseMergeOnly({ total_commits: 2, commits: [{ ...merge(), sha: 'm1' }, plain] }, 'main', new Set(['m1'])), true);
+  assert.equal(isBaseMergeOnly({ total_commits: 1, commits: [{ ...merge(), sha: 'm1' }] }, 'main', new Set()), false);
   assert.equal(isBaseMergeOnly({ total_commits: 300, commits: [merge()] }, 'main'), false);
   const e = setup([pr(1, 'a1')]);
   await e.run();
@@ -148,4 +161,71 @@ test('dry run reports without sending or writing', async () => {
   const r = await runReviewPushWatch(e.db, { gh: async () => JSON.stringify([pr(1, 'a1')]), send: async () => assert.fail('sent'), now: () => NOW, config: cfg, dryRun: true });
   assert.equal(r.woke.length, 1);
   assert.deepEqual(e.ledger(), []);
+});
+
+test('a PR only in the reviewed-by search still wakes on a new head', async () => {
+  const e = setup();
+  e.listing['review-requested'] = [];
+  e.listing['reviewed-by'] = [pr(1, 'a1')];
+  await e.run();
+  e.listing['reviewed-by'] = [pr(1, 'a2')];
+  e.compares.set(cmp('a1', 'a2'), { total_commits: 1, commits: [plain] });
+  await e.run();
+  assert.equal(e.sent.length, 2);
+  assert.equal(e.sent[1].prs[0].prev_sha, 'a1');
+});
+
+test('no ledger row and his latest review is on the head: recorded, not woken', async () => {
+  const e = setup([pr(1, 'a2')]);
+  e.reviews.set(1, [review('aribennett1', '2026-11-20T10:00:00Z', 'a2'), review('other', '2026-11-21T10:00:00Z', 'zz')]);
+  const r = await e.run();
+  assert.equal(e.sent.length, 0);
+  assert.equal(r.merged.length, 1);
+  assert.deepEqual(e.ledger(), [{ pr: 1, last_sha: 'a2', skipped: 1 }]);
+});
+
+test('no ledger row and he reviewed an older sha: wakes from his latest review', async () => {
+  const e = setup([pr(1, 'a3')]);
+  e.reviews.set(1, [review('aribennett1', '2026-11-20T10:00:00Z', 'a0'), review('ARIBENNETT1', '2026-11-22T10:00:00Z', 'a1'), review('aribennett1', '2026-11-21T10:00:00Z', 'a2')]);
+  e.compares.set(cmp('a1', 'a3'), { total_commits: 1, commits: [plain] });
+  await e.run();
+  assert.equal(e.sent[0].prs[0].prev_sha, 'a1');
+  assert.deepEqual(e.ledger(), [{ pr: 1, last_sha: 'a3', skipped: 0 }]);
+});
+
+test('a failed reviews call falls back to a first look', async () => {
+  const e = setup([pr(1, 'a1')]);
+  e.reviews.set(1, new Error('gh: HTTP 502'));
+  await e.run();
+  assert.equal(e.sent[0].prs[0].prev_sha, null);
+});
+
+test('a base merge whose compare also lists base commits is skipped as merge-only', async () => {
+  const e = setup([pr(1, 'a1')]);
+  await e.run();
+  e.list([pr(1, 'a2')]);
+  e.prCommits.set(1, ['p1', 'm1']);
+  e.compares.set(cmp('a1', 'a2'), { total_commits: 3, commits: [fromBase, fromBase, { ...merge(), sha: 'm1' }] });
+  const r = await e.run();
+  assert.equal(e.sent.length, 1);
+  assert.equal(r.merged.length, 1);
+  assert.deepEqual(e.ledger(), [{ pr: 1, last_sha: 'a2', skipped: 1 }]);
+});
+
+test('a PR in both searches wakes once', async () => {
+  const e = setup([pr(1, 'a1')]);
+  const r = await e.run();
+  assert.equal(r.seen, 1);
+  assert.equal(e.sent[0].prs.length, 1);
+});
+
+test('one failing search is list_failed: nothing sent or recorded', async () => {
+  for (const which of ['review-requested', 'reviewed-by']) {
+    const e = setup([pr(1, 'a1')]);
+    e.listing[which] = new Error('gh: HTTP 502');
+    const r = await e.run();
+    assert.equal(r.failed, 1);
+    assert.equal(e.sent.length, 0);
+    assert.deepEqual(e.ledger(), []);
+  }
 });
