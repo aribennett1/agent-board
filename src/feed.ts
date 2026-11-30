@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import type { DatabaseSync } from 'node:sqlite';
 import { watchAttention, type AttentionWake } from './attention.ts';
+import { feedTransitions, subprocessEvent } from './telemetry-board.ts';
 
 // The data behind My tickets, My PRs and Others' PRs. The board server fetches it itself on a timer: GitHub through
 // the gh CLI (GraphQL) and Linear through its GraphQL API with LINEAR_API_KEY. No bot, no AI call and no `ab` command
@@ -21,7 +22,9 @@ const BODY_MAX = 6000;
 const THREAD_BODY_MAX = 400;
 
 const ghExec: Gh = (args) => new Promise((resolve, reject) => {
+  const startedAt = Date.now();
   execFile('gh', args, { timeout: 60_000, maxBuffer: 32 << 20 }, (err, stdout, stderr) => {
+    subprocessEvent({ category: 'gh', startedAt, code: err ? (typeof err.code === 'number' ? err.code : null) : 0, outBytes: typeof stdout === 'string' ? Buffer.byteLength(stdout) : null, meta: { caller: 'feed', subcommand: args.slice(0, 2).join(' ') } });
     if (err) return reject(new Error(String(stderr || err.message).split('\n')[0].slice(0, 200)));
     resolve(stdout);
   });
@@ -225,6 +228,7 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e)).sli
 
 /** Fetch both sources and store the result. A source that fails keeps its last good items and records the error. */
 export async function refreshFeed(db: DatabaseSync, deps: FeedDeps = {}): Promise<Json> {
+  const startedAt = Date.now();
   const now = (deps.now ?? (() => new Date()))();
   const prev = readFeed(db) ?? {};
   const feed: Json = {
@@ -262,6 +266,7 @@ export async function refreshFeed(db: DatabaseSync, deps: FeedDeps = {}): Promis
   }
   db.prepare('INSERT INTO ui_feed (key, json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at')
     .run('feed', JSON.stringify(feed), iso);
+  feedTransitions(prev, feed, iso, Date.now() - startedAt, feed.github.ok);
   if (feed.github.ok) {
     try {
       await watchAttention(db, feed.mine, now, deps.attentionWake);

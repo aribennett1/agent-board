@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { routeWebhook } from './routing.ts';
 import { slimPayload } from './context.ts';
 import type { Fetch } from './webhook.ts';
+import { webhookDelivery } from './telemetry-board.ts';
 
 type Json = Record<string, any>;
 
@@ -57,7 +58,13 @@ export async function deliverToBot(db: DatabaseSync, payload: Json, opts: Delive
   const route = routeWebhook(db, payload, () => [], null, opts.envFile);
   const ownDefault = route.via === 'default' && !!opts.allowDefaultFor && route.bot === opts.allowDefaultFor;
   const hook = (route.via === 'bot' || ownDefault) && route.webhook ? route.webhook : null;
+  const startedAt = Date.now();
   const write = (http: number | null, status: 'delivered' | 'failed') => {
+    webhookDelivery({
+      kind: `deliver.${typeof payload.event === 'string' ? payload.event : 'unknown'}`, event: payload.event, recipient: route.bot, via: route.via,
+      http, ok: status === 'delivered', startedAt, outcome: hook ? undefined : 'no_route', refs: [payload.item_key, payload.link],
+      meta: { item_key: typeof payload.item_key === 'string' ? payload.item_key : null, job_id: Number.isInteger(payload.job_id) ? payload.job_id : null, pr_number: Number.isInteger(payload.pr) ? payload.pr : null },
+    });
     const entry = deliveryLogEntry({ event: payload.event, pr: payload.pr, item_key: payload.item_key, http, via: hook ? 'direct' : null, attempt: 1, status, at });
     if (entry) db.prepare('INSERT INTO ui_delivery_log (json) VALUES (?)').run(JSON.stringify(entry));
   };

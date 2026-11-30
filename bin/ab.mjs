@@ -219,6 +219,10 @@ import { healAnswers, recordResponse } from "../src/answered.ts";
 import { clearNote, isRevise, reaskItem, reraise, retireAnswerAsks, reviseAskId, carryItem } from "../src/card-lifecycle.ts";
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
 import { backfillAnswers, hydrateRows, storeRows } from "../src/review-rows.ts";
+import { boardOp, instrumentCli } from "../src/telemetry.ts";
+
+// Telemetry (observational only: never changes output or exit codes; src/telemetry.ts, docs/telemetry.md).
+instrumentCli("ab", process.argv.slice(2));
 
 // Storage: the agent-board SQLite file (AGENT_BOARD_DB, default ./agent-board.db) unless AB_FILE names a board.ts
 // file (the file mode is kept for the UI's own tests and for importing an old board.ts).
@@ -896,7 +900,7 @@ function planQuestions(md) {
     return { id, question, body, ...(recommendation ? { recommendation } : {}), ...(context ? { context } : {}) };
   });
 }
-const log = (o) => { const line = JSON.stringify({ at: new Date().toISOString(), ...o }); if (SQL) sql().prepare("INSERT INTO ui_log (json) VALUES (?)").run(line); else fs.appendFileSync(LOG, line + "\n"); };
+const log = (o) => { const line = JSON.stringify({ at: new Date().toISOString(), ...o }); if (SQL) sql().prepare("INSERT INTO ui_log (json) VALUES (?)").run(line); else fs.appendFileSync(LOG, line + "\n"); boardOp(JSON.parse(line)); };
 const addTomb = (o) => { const line = JSON.stringify(o); if (SQL) sql().prepare("INSERT INTO ui_tombstones (card_id, json) VALUES (?, ?)").run(o.id, line); else fs.appendFileSync(TOMB, line + "\n"); };
 const logLines = () => SQL ? sql().prepare("SELECT json FROM ui_log ORDER BY id").all().map((r) => r.json) : fs.existsSync(LOG) ? fs.readFileSync(LOG, "utf8").split("\n") : [];
 const tombstones = () => SQL ? sql().prepare("SELECT json FROM ui_tombstones ORDER BY id").all().map((r) => JSON.parse(r.json)) : fs.existsSync(TOMB) ? fs.readFileSync(TOMB, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];

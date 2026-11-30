@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { spawnSync } from 'node:child_process';
+import { subprocessEvent } from './telemetry-board.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -26,7 +27,11 @@ export const DEFAULT_SDM_LOG = '/home/box/.local/state/eric-hooks/scheduled-dev-
 
 export const spawnRun: Runner = (cmd, args, cwd) => {
   const opts = { cwd, encoding: 'utf8', maxBuffer: 256 << 20 } as const;
+  const startedAt = Date.now();
   const r = args === 'shell' ? spawnSync(cmd, { ...opts, shell: true }) : spawnSync(cmd, args, opts);
+  // Telemetry: category is the program (first word for shell lines), never the arguments or output.
+  subprocessEvent({ category: `dev-merge.${args === 'shell' ? String(cmd).split(/\s+/)[0] : cmd}`, startedAt, code: r.status ?? null,
+    outBytes: Buffer.byteLength(`${r.stdout ?? ''}${r.stderr ?? ''}`), parent: process.env.AB_TELEMETRY_PARENT ?? null, meta: { subcommand: args === 'shell' ? null : (args[0] ?? null), cwd_repo: cwd ? cwd.split('/').pop() ?? null : null } });
   return { code: r.status ?? 1, out: `${r.stdout ?? ''}${r.stderr ?? ''}${r.error?.message ?? ''}` };
 };
 

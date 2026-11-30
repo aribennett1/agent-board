@@ -12,3 +12,6 @@ ui/node_modules
 # Box restore state (never commit)
 box-restore/
 tailscale-state/
+
+# Telemetry store lives in /workspace/agent-board-data (never commit; *.db above also covers it)
+telemetry.db*

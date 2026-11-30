@@ -1,0 +1,316 @@
+import { test, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  _resetTelemetryForTests, attribute, boardOp, emit, hashOf, openTelemetryDb, span, telemetryHealth,
+} from '../src/telemetry.ts';
+import { feedTransitions, wakesAboutToClose } from '../src/telemetry-board.ts';
+import { deliverToBot } from '../src/deliver.ts';
+import { open } from '../src/db.ts';
+import { env as boardEnv } from './helpers.ts';
+import { addTask, runLiveness, CHECKIN_MS } from '../src/board.ts';
+
+const ROOT = fileURLToPath(new URL('..', import.meta.url));
+const AB = join(ROOT, 'bin', 'ab.mjs');
+const EMIT = join(ROOT, 'bin', 'telemetry-emit');
+const TEL = join(ROOT, 'src', 'telemetry.ts');
+
+let dir = '';
+let dbPath = '';
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'tel-'));
+  dbPath = join(dir, 'telemetry.db');
+  process.env.TELEMETRY_DB = dbPath;
+  delete process.env.AB_TELEMETRY_DISABLE;
+  delete process.env.AB_TELEMETRY_ACTOR;
+  _resetTelemetryForTests();
+});
+
+const rows = (where = '1') => {
+  const db = new DatabaseSync(dbPath);
+  try {
+    return db.prepare(`SELECT * FROM events WHERE ${where} ORDER BY id`).all() as Record<string, any>[];
+  } finally {
+    db.close();
+  }
+};
+
+test('dedup: the same event_uid twice is one row; ingested_at is DB-generated', () => {
+  assert.equal(emit({ source: 'collector', kind: 'x', event_uid: 'same-1' }), true);
+  assert.equal(emit({ source: 'collector', kind: 'x', event_uid: 'same-1', outcome: 'second' }), true);
+  const r = rows();
+  assert.equal(r.length, 1);
+  assert.equal(r[0].outcome, null, 'first write wins');
+  assert.match(r[0].ingested_at, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+  assert.equal(telemetryHealth().duplicates, 1);
+});
+
+test('missing fields are stored as nulls (value_kind defaults to measured)', () => {
+  emit({ source: 'resource', kind: 'sample' });
+  const [r] = rows();
+  for (const k of ['outcome', 'bot', 'pr', 'ticket', 'repo', 'duration_ms', 'metrics', 'meta', 'parent_event_uid']) assert.equal(r[k], null, k);
+  assert.equal(r.value_kind, 'measured');
+  assert.ok(r.event_uid && r.occurred_at);
+});
+
+test('metrics keep finite numbers only; meta keeps small primitives', () => {
+  emit({ source: 'x', kind: 'y', metrics: { a: 1, b: NaN, c: null, d: 2.5 }, meta: { s: 'v', n: 1, o: { nested: 1 } as unknown, long: 'z'.repeat(1000) } });
+  const [r] = rows();
+  assert.deepEqual(JSON.parse(r.metrics), { a: 1, d: 2.5 });
+  const meta = JSON.parse(r.meta);
+  assert.equal(meta.s, 'v');
+  assert.equal(meta.o, undefined);
+  assert.equal(meta.long.length, 300);
+});
+
+function fakeRepo(name: string, branch: string, remote = `git@github.com:ROWSHR/${name}.git`) {
+  const root = join(dir, name);
+  mkdirSync(join(root, '.git', 'refs', 'heads', ...branch.split('/').slice(0, -1)), { recursive: true });
+  mkdirSync(join(root, 'ops'), { recursive: true });
+  writeFileSync(join(root, '.git', 'HEAD'), `ref: refs/heads/${branch}\n`);
+  writeFileSync(join(root, '.git', 'refs', 'heads', ...branch.split('/')), 'a'.repeat(40) + '\n');
+  writeFileSync(join(root, '.git', 'config'), `[core]\n\tbare = false\n[remote "origin"]\n\turl = ${remote}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n`);
+  return root;
+}
+
+test('attribution: repo/branch/ticket/sha from git files, deterministic work categories, exact vs correlated vs unknown', () => {
+  const rb = fakeRepo('rows-backend', 'arib/rows-5368-payroll');
+  let a = attribute({ cwd: join(rb, 'ops'), withSha: true });
+  assert.equal(a.repo, 'rows-backend');
+  assert.equal(a.ticket, 'ROWS-5368');
+  assert.equal(a.sha, 'a'.repeat(40));
+  assert.equal(a.work_category, 'product_dev');
+  assert.equal(a.attribution, 'exact');
+  assert.equal(a.worktree, rb);
+
+  const tm = fakeRepo('rows-backend-teammate', 'feature/x', 'https://github.com/ROWSHR/rows-backend.git');
+  a = attribute({ cwd: tm, prAuthor: 'someone-else', pr: 'rows-backend#2104' });
+  assert.equal(a.work_category, 'teammate_review');
+  assert.equal(a.pr, 'rows-backend#2104');
+
+  assert.equal(attribute({ cwd: fakeRepo('agent-board', 'main') }).work_category, 'board_dev');
+  const es = fakeRepo('eric-skills', 'main');
+  assert.equal(attribute({ cwd: es }).work_category, 'skills_dev');
+  assert.equal(attribute({ cwd: join(es, 'ops') }).work_category, 'ops_maintenance');
+
+  a = attribute({ conventionRefs: ['engineer-pr-2104-push-fixes'] });
+  assert.equal(a.pr, '2104');
+  assert.equal(a.attribution, 'correlated');
+
+  a = attribute({ refs: ['https://github.com/ROWSHR/rows-backend/pull/1886'] });
+  assert.equal(a.pr, 'rows-backend#1886');
+  assert.equal(a.attribution, 'exact');
+  assert.equal(a.work_category, 'unknown', 'own vs teammate is unknown without an author or branch');
+
+  a = attribute({ cwd: dir });
+  assert.equal(a.attribution, 'unknown');
+  assert.equal(a.work_category, 'unknown');
+  assert.equal(attribute({ bot: 'engineer' }).bot, 'Engineer');
+  assert.equal(attribute({ bot: 'Grok Bot' }).bot, 'Grok Bot');
+});
+
+test('concurrent writes: several processes emitting at once all land, none throws', async () => {
+  const N = 6, EACH = 25;
+  const code = `import { emit } from ${JSON.stringify(TEL)}; for (let i = 0; i < ${EACH}; i++) if (!emit({ source: 'collector', kind: 'conc', meta: { i } })) process.exitCode = 3;`;
+  const results = await Promise.all(Array.from({ length: N }, () => new Promise<number | null>((done) => {
+    const c = spawn(process.execPath, ['--input-type=module', '-e', code], { env: { ...process.env, TELEMETRY_DB: dbPath }, stdio: 'ignore' });
+    c.on('close', done);
+  })));
+  assert.deepEqual(results, Array(N).fill(0));
+  assert.equal(rows("kind = 'conc'").length, N * EACH);
+});
+
+test('DB dir missing is created; unwritable path: caller unaffected, dropped counted', () => {
+  process.env.TELEMETRY_DB = join(dir, 'new', 'deeper', 't.db');
+  _resetTelemetryForTests();
+  assert.equal(emit({ source: 'x', kind: 'y' }), true);
+
+  const ro = join(dir, 'ro');
+  mkdirSync(ro);
+  chmodSync(ro, 0o500);
+  process.env.TELEMETRY_DB = join(ro, 'sub', 't.db');
+  _resetTelemetryForTests();
+  const t0 = Date.now();
+  assert.doesNotThrow(() => assert.equal(emit({ source: 'x', kind: 'y' }), false));
+  assert.equal(emit({ source: 'x', kind: 'y' }), false, 'second try backs off without reopening');
+  assert.ok(Date.now() - t0 < 500);
+  assert.ok(telemetryHealth().dropped >= 2);
+  chmodSync(ro, 0o700);
+});
+
+test('corrupt DB file: emit returns false and never throws', () => {
+  writeFileSync(dbPath, 'this is not a sqlite database at all, just text'.repeat(200));
+  assert.doesNotThrow(() => assert.equal(emit({ source: 'x', kind: 'y' }), false));
+  assert.equal(telemetryHealth().dropped, 1);
+});
+
+test('locked DB: write dropped within the short busy timeout, counted in telemetry_health once unlocked', () => {
+  assert.equal(emit({ source: 'x', kind: 'warm' }), true);
+  const locker = new DatabaseSync(dbPath);
+  locker.exec('BEGIN EXCLUSIVE');
+  const t0 = Date.now();
+  assert.equal(emit({ source: 'x', kind: 'while-locked' }), false);
+  assert.ok(Date.now() - t0 < 1500, 'busy timeout is short');
+  locker.exec('COMMIT');
+  locker.close();
+  assert.equal(emit({ source: 'x', kind: 'after' }), true);
+  const db = new DatabaseSync(dbPath);
+  const h = Object.fromEntries((db.prepare('SELECT key, value FROM telemetry_health').all() as { key: string; value: number }[]).map((r) => [r.key, r.value]));
+  db.close();
+  assert.equal(h.dropped_writes, 1);
+  assert.equal(h.dropped_writes_busy, 1);
+  assert.equal(rows("kind = 'while-locked'").length, 0);
+});
+
+test('parent/child: nested spans link by parent_event_uid; top-level and leaf views never double count', async () => {
+  const outer = span({ source: 'ab_cli', kind: 'outer', propagateEnv: true }, (o) => {
+    assert.equal(process.env.AB_TELEMETRY_PARENT, o.uid, 'children see this span as parent');
+    span({ source: 'subprocess', kind: 'inner', parent_event_uid: o.uid, correlation_id: o.correlation_id }, () => 1);
+    return o.uid;
+  });
+  assert.equal(process.env.AB_TELEMETRY_PARENT, undefined, 'env restored');
+  await assert.rejects(span({ source: 'x', kind: 'async-fail' }, async () => { throw new Error('boom'); }), /boom/);
+  await new Promise((r) => setImmediate(r));
+  const all = rows();
+  const inner = all.find((r) => r.kind === 'inner')!;
+  assert.equal(inner.parent_event_uid, outer);
+  assert.equal(all.find((r) => r.kind === 'async-fail')!.outcome, 'error');
+  const db = new DatabaseSync(dbPath);
+  const top = db.prepare("SELECT count(*) n FROM events_top WHERE kind IN ('outer','inner')").get() as { n: number };
+  const leaf = db.prepare("SELECT count(*) n FROM events_leaf WHERE kind IN ('outer','inner')").get() as { n: number };
+  db.close();
+  assert.equal(top.n, 1);
+  assert.equal(leaf.n, 1);
+});
+
+test('wake given up without a check-in: board keeps "nothing", telemetry says expired_no_ack with work_result unknown', () => {
+  const e = boardEnv();
+  addTask(e.db, { id: 't1', title: 'T', state: 'building' }, e.clock);
+  e.db.prepare("INSERT INTO wakes (task_id, bot, reason, cycle, sent_at, send_ok, created_at) VALUES ('t1', 'engineer', 'state:building', 1, ?, 1, ?)").run(e.clock.now().toISOString(), e.clock.now().toISOString());
+  e.advance(CHECKIN_MS + 1000);
+  runLiveness(e.db, e.run);
+  assert.equal(e.wakes()[0].outcome, 'nothing', 'board data unchanged');
+  const closed = rows("kind = 'wake.closed'");
+  assert.equal(closed.length, 1);
+  assert.equal(closed[0].outcome, 'expired_no_ack');
+  assert.equal(JSON.parse(closed[0].meta).work_result, 'unknown');
+  assert.equal(JSON.parse(closed[0].meta).board_outcome, 'nothing');
+  assert.ok(rows("kind = 'task.create'").length === 1);
+
+  // pr-watch's bulk close goes through the same label
+  const db = open(':memory:');
+  db.prepare("INSERT INTO tasks (id, title, state) VALUES ('pr-watch', 'w', 'building')").run();
+  db.prepare("INSERT INTO wakes (task_id, bot, reason, cycle, sent_at, send_ok) VALUES ('pr-watch', 'engineer', 'pr_watch', 1, '2026-01-01T00:00:00Z', 1)").run();
+  wakesAboutToClose(db, 'task_id = ? AND done_at IS NULL', ['pr-watch'], 'nothing', '2026-01-01T01:00:00Z', 'pr_watch_superseded');
+  assert.equal(rows("kind = 'wake.closed'").filter((r) => r.outcome === 'expired_no_ack').length, 2);
+});
+
+test('webhook delivery success is recorded as delivered, never completed', async () => {
+  const envFile = join(dir, '.env');
+  writeFileSync(envFile, 'AB_WEBHOOK_URL_ENGINEER=https://engineer.example.test/hook\nAB_WEBHOOK_SECRET_ENGINEER=Bearer s3cret\n');
+  const db = open(':memory:');
+  const fetchImpl = async () => ({ ok: true, status: 200 });
+  const r = await deliverToBot(db, { event: 'pr.watch', to_bot: 'Engineer', prs: [] }, { envFile, fetchImpl });
+  assert.equal(r, 'delivered');
+  const [ev] = rows("source = 'webhook'");
+  assert.equal(ev.kind, 'deliver.pr.watch');
+  assert.equal(ev.outcome, 'delivered');
+  assert.equal(ev.bot, 'Engineer');
+  assert.equal(JSON.parse(ev.metrics).http_status, 200);
+  assert.equal(rows("outcome = 'completed'").length, 0);
+  const text = JSON.stringify(rows());
+  assert.ok(!text.includes('s3cret') && !text.includes('engineer.example.test'), 'no URL or secret stored');
+});
+
+test('board ops: metadata only, actor human when the UI ran ab, lifecycle state recorded', () => {
+  process.env.AB_TELEMETRY_ACTOR = 'human';
+  boardOp({ at: '2026-11-29T00:00:00.000Z', op: 'answer', id: 'engineer-pr-2104-push-fixes', by: 'app' });
+  delete process.env.AB_TELEMETRY_ACTOR;
+  boardOp({ at: '2026-11-29T00:01:00.000Z', op: 'clear', id: 'engineer-pr-2104-push-fixes' }, 'Engineer');
+  const [a, c] = rows("source = 'board_mutation'");
+  assert.equal(a.kind, 'card.answer');
+  assert.equal(a.trigger, 'human');
+  assert.equal(JSON.parse(a.meta).to_state, 'answered');
+  assert.equal(a.pr, '2104');
+  assert.equal(a.attribution, 'correlated');
+  assert.equal(c.bot, 'Engineer');
+  assert.equal(JSON.parse(c.meta).actor, 'bot');
+  assert.equal(JSON.parse(c.meta).to_state, 'cleared');
+});
+
+test('feed transitions: state/CI/review changes and PRs leaving the feed become pr.lifecycle events', () => {
+  const pr = (n: number, x: Record<string, unknown> = {}) => ({ link: `https://github.com/ROWSHR/rows-backend/pull/${n}`, author: 'aribennett1', state: 'ready', ci: 'pending', review_decision: null, reviews: 0, comments: 0, branch: 'arib/rows-1-x', ...x });
+  const prev = { mine: [pr(1), pr(2)], others: [] };
+  const next = { mine: [pr(1, { ci: 'failing', reviews: 2, state: 'changes requested' })], others: [pr(3, { author: 'teammate' })] };
+  feedTransitions(prev, next, '2026-11-29T00:00:00.000Z', 10, true);
+  const ev = rows("kind = 'pr.lifecycle'");
+  const by = Object.fromEntries(ev.map((e) => [e.pr, e]));
+  assert.equal(by['rows-backend#1'].outcome, 'changed');
+  assert.equal(JSON.parse(by['rows-backend#1'].meta).ci_to, 'failing');
+  assert.equal(JSON.parse(by['rows-backend#1'].metrics).reviews_delta, 2);
+  assert.equal(by['rows-backend#1'].work_category, 'product_dev');
+  assert.equal(by['rows-backend#2'].outcome, 'left_feed');
+  assert.equal(by['rows-backend#3'].outcome, 'appeared');
+  assert.equal(by['rows-backend#3'].work_category, 'teammate_review');
+  assert.equal(rows("kind = 'feed.refresh'").length, 1);
+});
+
+function runAb(args: string[], extra: Record<string, string>) {
+  return spawnSync(process.execPath, [AB, ...args], { encoding: 'utf8', env: { ...process.env, AGENT_BOARD_DB: join(dir, 'board.db'), AB_NO_SERVER: '1', ...extra } });
+}
+
+test('ab CLI wrapper: stdout, stderr and exit code are identical with telemetry on and off', () => {
+  for (const args of [['context', '--bot', 'QA'], ['bogus-command'], ['lint']]) {
+    const off = runAb(args, { AB_TELEMETRY_DISABLE: '1' });
+    const on = runAb(args, { TELEMETRY_DB: dbPath });
+    assert.equal(on.status, off.status, `exit code for ${args[0]}`);
+    assert.equal(on.stdout, off.stdout, `stdout for ${args[0]}`);
+    assert.equal(on.stderr, off.stderr, `stderr for ${args[0]}`);
+  }
+  const ev = rows("source = 'ab_cli'");
+  assert.equal(ev.length, 3);
+  const ctx = ev.find((e) => e.kind === 'ab.context')!;
+  const out = runAb(['context', '--bot', 'QA'], { AB_TELEMETRY_DISABLE: '1' }).stdout;
+  assert.equal(JSON.parse(ctx.metrics).stdout_bytes, Buffer.byteLength(out));
+  assert.equal(ctx.bot, 'QA');
+  assert.equal(JSON.parse(ctx.meta).args_sha256, hashOf(JSON.stringify(['context', '--bot', 'QA'])));
+  const bad = ev.find((e) => e.kind === 'ab.bogus-command')!;
+  assert.equal(bad.outcome, `exit_${runAb(['bogus-command'], { AB_TELEMETRY_DISABLE: '1' }).status}`);
+});
+
+test('telemetry-emit always exits 0 silently (good args, bad args, bad stdin, unwritable DB)', () => {
+  const cases: [string[], Record<string, string>, string?][] = [
+    [['--source', 'verification', '--kind', 'php_check.job', '--outcome', 'pass', '--duration-ms', '12', '--metric', 'files=3', '--meta', 'step=pint'], { TELEMETRY_DB: dbPath }],
+    [['--nonsense'], { TELEMETRY_DB: dbPath }],
+    [['--metric'], { TELEMETRY_DB: dbPath }],
+    [['--stdin-jsonl'], { TELEMETRY_DB: dbPath }, '{"source":"verification","kind":"batch"}\nnot json\n{"kind":"no-source"}\n'],
+    [['--source', 'x', '--kind', 'y'], { TELEMETRY_DB: '/proc/1/forbidden/t.db' }],
+  ];
+  for (const [args, env, input] of cases) {
+    const r = spawnSync(EMIT, args, { encoding: 'utf8', env: { ...process.env, ...env }, input: input ?? '' });
+    assert.equal(r.status, 0, args.join(' '));
+    assert.equal(r.stdout, '');
+    assert.equal(r.stderr, '');
+  }
+  const ev = rows();
+  assert.equal(ev.length, 2);
+  assert.deepEqual(JSON.parse(ev[0].metrics), { files: 3 });
+  assert.equal(ev[1].kind, 'batch');
+});
+
+test('schema is idempotent and versioned', () => {
+  openTelemetryDb(dbPath).close();
+  const db = openTelemetryDb(dbPath);
+  const v = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
+  const m = db.prepare('SELECT version FROM schema_migrations').all();
+  const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((t) => t.name);
+  db.close();
+  assert.equal(v, 1);
+  assert.equal(m.length, 1);
+  for (const t of ['events', 'provider_quota_snapshots', 'provider_usage_breakdown', 'provider_usage_events', 'provider_aggregated_usage', 'provider_period_usage', 'collector_runs', 'collector_state', 'telemetry_health']) assert.ok(tables.includes(t), t);
+});

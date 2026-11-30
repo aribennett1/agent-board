@@ -1,0 +1,572 @@
+// Shared telemetry writer: the ONE module every boundary uses (board server, bin/ab.mjs, bin/telemetry-emit,
+// ops/php-check, hooks via telemetry-emit). Purely observational:
+// - never throws, never prints, never changes a caller's result, stdout or exit code;
+// - one cached connection per process, busy_timeout 250 ms, a failed open backs off for 30 s;
+// - dropped writes are counted in-process and flushed into telemetry_health on the next good write.
+// Stores structured metadata, sizes and sha256 hashes only: never prompts, code, command output, card bodies
+// or credentials. Schema: telemetry-schema.sql. Decisions and rules: docs/telemetry.md.
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { TICKET_RE } from './ticket-links.ts';
+
+export const SCHEMA_VERSION = 1;
+export const DEFAULT_TELEMETRY_DB = '/workspace/agent-board-data/telemetry.db';
+export const ENV_CORRELATION = 'AB_TELEMETRY_CORRELATION_ID';
+export const ENV_PARENT = 'AB_TELEMETRY_PARENT';
+const BUSY_MS = 250;
+const RETRY_OPEN_MS = 30_000;
+const META_MAX = 4096;
+
+/** Off with AB_TELEMETRY_DISABLE=1, and under `node --test` unless the test names its own TELEMETRY_DB (never the live file). */
+export const telemetryDisabled = (env: Record<string, string | undefined> = process.env): boolean =>
+  env.AB_TELEMETRY_DISABLE === '1' || (!!env.NODE_TEST_CONTEXT && !env.TELEMETRY_DB);
+const STR_MAX = 300;
+
+export type Source = 'board_mutation' | 'ab_cli' | 'webhook' | 'wake' | 'subprocess' | 'claude_review' | 'verification' | 'github' | 'learning' | 'resource' | 'collector' | 'http';
+export type WorkCategory = 'product_dev' | 'teammate_review' | 'board_dev' | 'skills_dev' | 'research' | 'ops_maintenance' | 'unknown';
+export type Attribution = 'exact' | 'correlated' | 'unknown';
+export type ValueKind = 'measured' | 'provider_reported' | 'inferred' | 'estimated' | 'unknown';
+
+export type TelemetryEvent = {
+  source: Source | string;
+  kind: string;
+  event_uid?: string;
+  occurred_at?: string;
+  ended_at?: string | null;
+  duration_ms?: number | null;
+  outcome?: string | null;
+  correlation_id?: string | null;
+  parent_event_uid?: string | null;
+  bot?: string | null;
+  model?: string | null;
+  session_id?: string | null;
+  invocation_id?: string | null;
+  parent_invocation_id?: string | null;
+  trigger?: string | null;
+  ticket?: string | null;
+  pr?: string | number | null;
+  repo?: string | null;
+  worktree?: string | null;
+  sha?: string | null;
+  workflow?: string | null;
+  work_category?: WorkCategory | null;
+  attribution?: Attribution | null;
+  value_kind?: ValueKind | null;
+  metrics?: Record<string, number | null | undefined> | null;
+  meta?: Record<string, unknown> | null;
+};
+
+const COLS = ['event_uid', 'occurred_at', 'ended_at', 'duration_ms', 'source', 'kind', 'outcome', 'correlation_id', 'parent_event_uid', 'bot', 'model',
+  'session_id', 'invocation_id', 'parent_invocation_id', 'trigger', 'ticket', 'pr', 'repo', 'worktree', 'sha', 'workflow', 'work_category', 'attribution',
+  'value_kind', 'metrics', 'meta'] as const;
+
+// ── connection ──────────────────────────────────────────────────────────
+type Conn = { path: string; db: DatabaseSync; insert: StatementSync; health: StatementSync };
+let conn: Conn | null = null;
+let openFailedAt = 0;
+let openFailedPath = '';
+const pending: Record<string, number> = {};
+const counters = { written: 0, duplicates: 0, dropped: 0, lastError: null as string | null };
+
+export function telemetryDbPath(env: Record<string, string | undefined> = process.env): string {
+  return resolve(env.TELEMETRY_DB?.trim() || DEFAULT_TELEMETRY_DB);
+}
+
+const schemaFile = () => new URL('../telemetry-schema.sql', import.meta.url);
+
+/** mkdir -p without { recursive: true } (which can spin forever on some pseudo filesystems such as /proc). */
+function ensureDir(dir: string): void {
+  const missing: string[] = [];
+  let d = dir;
+  for (let i = 0; i < 16 && !existsSync(d); i++) {
+    missing.unshift(d);
+    const up = dirname(d);
+    if (up === d) break;
+    d = up;
+  }
+  for (const m of missing) mkdirSync(m);
+}
+
+/** Open (creating if needed) a telemetry DB with the schema applied. Throws; emit() wraps it. */
+export function openTelemetryDb(path = telemetryDbPath()): DatabaseSync {
+  ensureDir(dirname(path));
+  const db = new DatabaseSync(path, { timeout: BUSY_MS });
+  try {
+    db.exec(`PRAGMA busy_timeout = ${BUSY_MS}`);
+    const v = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
+    if (v < SCHEMA_VERSION) {
+      db.exec('PRAGMA journal_mode = WAL');
+      db.exec(readFileSync(schemaFile(), 'utf8'));
+      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    }
+  } catch (e) {
+    try { db.close(); } catch { /* ignore */ }
+    throw e;
+  }
+  return db;
+}
+
+function getConn(): Conn | null {
+  const path = telemetryDbPath();
+  if (conn && conn.path === path) return conn;
+  if (conn) closeTelemetry();
+  if (openFailedPath === path && Date.now() - openFailedAt < RETRY_OPEN_MS) {
+    drop('open_backoff', null);
+    return null;
+  }
+  try {
+    const db = openTelemetryDb(path);
+    conn = {
+      path,
+      db,
+      insert: db.prepare(`INSERT OR IGNORE INTO events (${COLS.join(', ')}) VALUES (${COLS.map(() => '?').join(', ')})`),
+      health: db.prepare(`INSERT INTO telemetry_health (key, value, updated_at) VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+        ON CONFLICT(key) DO UPDATE SET value = value + excluded.value, updated_at = excluded.updated_at`),
+    };
+    openFailedAt = 0;
+    return conn;
+  } catch (e) {
+    openFailedAt = Date.now();
+    openFailedPath = path;
+    drop('open', e);
+    return null;
+  }
+}
+
+function drop(reason: string, e: unknown): void {
+  counters.dropped++;
+  counters.lastError = `${reason}: ${(e as any)?.code ?? (e instanceof Error ? e.message.split('\n')[0].slice(0, 120) : 'error')}`;
+  pending.dropped_writes = (pending.dropped_writes ?? 0) + 1;
+  pending[`dropped_writes_${reason}`] = (pending[`dropped_writes_${reason}`] ?? 0) + 1;
+}
+
+function flushHealth(c: Conn): void {
+  for (const k of Object.keys(pending)) {
+    try {
+      c.health.run(k, pending[k]);
+      delete pending[k];
+    } catch { /* keep for next time */ }
+  }
+}
+
+/** Close the cached connection (tests; long-lived processes never need it). */
+export function closeTelemetry(): void {
+  try { conn?.db.close(); } catch { /* ignore */ }
+  conn = null;
+}
+
+/** In-process counters (tests and diagnostics). */
+export function telemetryHealth() {
+  return { ...counters, pending: { ...pending } };
+}
+
+export function _resetTelemetryForTests(): void {
+  closeTelemetry();
+  openFailedAt = 0;
+  openFailedPath = '';
+  for (const k of Object.keys(pending)) delete pending[k];
+  counters.written = 0; counters.duplicates = 0; counters.dropped = 0; counters.lastError = null;
+}
+
+// ── values ──────────────────────────────────────────────────────────────
+export const hashOf = (s: string | Buffer): string => createHash('sha256').update(s).digest('hex');
+const nowIso = () => new Date().toISOString();
+
+function cleanMetrics(m: TelemetryEvent['metrics']): string | null {
+  if (!m) return null;
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(m)) if (typeof v === 'number' && Number.isFinite(v)) out[k] = v;
+  return Object.keys(out).length ? JSON.stringify(out) : null;
+}
+
+function cleanMeta(m: TelemetryEvent['meta']): string | null {
+  if (!m) return null;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(m)) {
+    if (v === undefined) continue;
+    if (typeof v === 'string') out[k] = v.length > STR_MAX ? v.slice(0, STR_MAX) : v;
+    else if (v === null || typeof v === 'number' || typeof v === 'boolean') out[k] = v;
+    else if (Array.isArray(v)) out[k] = v.slice(0, 20).map((x) => (typeof x === 'string' ? x.slice(0, 120) : typeof x === 'number' || typeof x === 'boolean' ? x : null));
+  }
+  if (!Object.keys(out).length) return null;
+  const s = JSON.stringify(out);
+  return s.length > META_MAX ? JSON.stringify({ truncated: true, sha256: hashOf(s) }) : s;
+}
+
+const str = (v: unknown): string | null => (v === undefined || v === null || v === '' ? null : String(v).slice(0, STR_MAX));
+const int = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? Math.round(v) : null);
+
+/** Write one event. Returns true when stored (or already stored: same event_uid), false when dropped. Never throws. */
+export function emit(e: TelemetryEvent): boolean {
+  try {
+    if (telemetryDisabled()) return false;
+    const c = getConn();
+    if (!c) return false;
+    const row: Record<(typeof COLS)[number], string | number | null> = {
+      event_uid: str(e.event_uid) ?? randomUUID(),
+      occurred_at: str(e.occurred_at) ?? nowIso(),
+      ended_at: str(e.ended_at),
+      duration_ms: int(e.duration_ms),
+      source: str(e.source) ?? 'unknown',
+      kind: str(e.kind) ?? 'unknown',
+      outcome: str(e.outcome),
+      correlation_id: str(e.correlation_id),
+      parent_event_uid: str(e.parent_event_uid),
+      bot: str(e.bot),
+      model: str(e.model),
+      session_id: str(e.session_id),
+      invocation_id: str(e.invocation_id),
+      parent_invocation_id: str(e.parent_invocation_id),
+      trigger: str(e.trigger),
+      ticket: str(e.ticket),
+      pr: str(e.pr),
+      repo: str(e.repo),
+      worktree: str(e.worktree),
+      sha: str(e.sha),
+      workflow: str(e.workflow),
+      work_category: str(e.work_category),
+      attribution: str(e.attribution),
+      value_kind: str(e.value_kind) ?? 'measured',
+      metrics: cleanMetrics(e.metrics),
+      meta: cleanMeta(e.meta),
+    };
+    let r;
+    try {
+      r = c.insert.run(...COLS.map((k) => row[k]));
+    } catch (err) {
+      drop((err as any)?.errcode === 5 || /locked|busy/i.test(String((err as any)?.message)) ? 'busy' : 'insert', err);
+      return false;
+    }
+    if (r.changes) counters.written++;
+    else counters.duplicates++;
+    if (Object.keys(pending).length) flushHealth(c);
+    return true;
+  } catch (err) {
+    try { drop('unexpected', err); } catch { /* ignore */ }
+    return false;
+  }
+}
+
+// ── runtime context and spans ───────────────────────────────────────────
+/**
+ * Identifiers inherited from the environment, for CLI processes only (the server must not use this: its env is
+ * whatever started it). CURSOR_CONVERSATION_ID / CURSOR_REQUEST_ID are set by the Grok Bot runtime for every
+ * command a bot runs; AB_TELEMETRY_* are set by span({ propagateEnv }) for child processes.
+ */
+export function fromEnv(env: Record<string, string | undefined> = process.env): Partial<TelemetryEvent> {
+  const out: Partial<TelemetryEvent> = {};
+  if (env[ENV_CORRELATION]) out.correlation_id = env[ENV_CORRELATION];
+  if (env[ENV_PARENT]) out.parent_event_uid = env[ENV_PARENT];
+  if (env.CURSOR_CONVERSATION_ID) out.session_id = env.CURSOR_CONVERSATION_ID;
+  if (env.CURSOR_REQUEST_ID) out.invocation_id = env.CURSOR_REQUEST_ID;
+  const bot = normalizeBot(env.AGENT_BOT);
+  if (bot) out.bot = bot;
+  return out;
+}
+
+export type SpanCtx = { uid: string; correlation_id: string; set: (f: Partial<TelemetryEvent>) => void; childEnv: () => Record<string, string> };
+
+/**
+ * Run fn and record one event with its duration and outcome ('ok', or 'error' when fn throws; fn may override via
+ * ctx.set). fn's result, rejection and exceptions pass through untouched. With propagateEnv, AB_TELEMETRY_* are set
+ * on process.env while fn runs so spawned children link to this span (CLI processes only; never in the server).
+ */
+export function span<T>(fields: TelemetryEvent & { propagateEnv?: boolean }, fn: (ctx: SpanCtx) => T): T {
+  const { propagateEnv, ...base } = fields;
+  const uid = base.event_uid ?? randomUUID();
+  const correlation = base.correlation_id ?? uid;
+  const extra: Partial<TelemetryEvent> = {};
+  const started = Date.now();
+  const ctx: SpanCtx = {
+    uid,
+    correlation_id: correlation,
+    set: (f) => Object.assign(extra, f, { metrics: { ...(extra.metrics ?? {}), ...(f.metrics ?? {}) }, meta: { ...(extra.meta ?? {}), ...(f.meta ?? {}) } }),
+    childEnv: () => ({ [ENV_CORRELATION]: correlation, [ENV_PARENT]: uid }),
+  };
+  const saved = propagateEnv ? { c: process.env[ENV_CORRELATION], p: process.env[ENV_PARENT] } : null;
+  if (saved) Object.assign(process.env, ctx.childEnv());
+  const restore = () => {
+    if (!saved) return;
+    if (saved.c === undefined) delete process.env[ENV_CORRELATION]; else process.env[ENV_CORRELATION] = saved.c;
+    if (saved.p === undefined) delete process.env[ENV_PARENT]; else process.env[ENV_PARENT] = saved.p;
+  };
+  const finish = (threw: boolean) => {
+    restore();
+    const ended = Date.now();
+    emit({
+      ...base, ...extra, event_uid: uid, correlation_id: correlation,
+      occurred_at: new Date(started).toISOString(), ended_at: new Date(ended).toISOString(), duration_ms: ended - started,
+      outcome: extra.outcome ?? base.outcome ?? (threw ? 'error' : 'ok'),
+      metrics: { ...(base.metrics ?? {}), ...(extra.metrics ?? {}) },
+      meta: { ...(base.meta ?? {}), ...(extra.meta ?? {}) },
+    });
+  };
+  let r: T;
+  try {
+    r = fn(ctx);
+  } catch (e) {
+    finish(true);
+    throw e;
+  }
+  if (r && typeof (r as any).then === 'function') {
+    (r as any).then(() => finish(false), () => finish(true));
+    return r;
+  }
+  finish(false);
+  return r;
+}
+
+// ── attribution (deterministic, no AI) ──────────────────────────────────
+const BOT_NAMES: Record<string, string> = {
+  planner: 'Planner', qa: 'QA', engineer: 'Engineer', 'dr eggbot': 'dr eggbot', eggbot: 'dr eggbot', 'grok bot': 'Grok Bot', grok: 'Grok Bot',
+  ops: 'ops', chief: 'chief', human: 'human', script: 'script', hook: 'hook',
+};
+/** Board display names (Planner, QA, Engineer, dr eggbot, Grok Bot); the tasks tables use lowercase ids. */
+export function normalizeBot(b: unknown): string | null {
+  if (typeof b !== 'string' || !b.trim()) return null;
+  return BOT_NAMES[b.trim().toLowerCase()] ?? b.trim().slice(0, 40);
+}
+
+/** Eric's own branches and GitHub login: rows-backend work on these is product_dev, anyone else's PR is teammate_review. */
+export const OWN_BRANCH_PREFIXES = ['ericb/', 'arib/'];
+export const OWN_LOGINS = ['aribennett1'];
+
+type GitInfo = { root: string; repo: string | null; branch: string | null; sha: string | null };
+const gitCache = new Map<string, { at: number; info: GitInfo | null }>();
+
+function readText(p: string): string | null {
+  try { return readFileSync(p, 'utf8'); } catch { return null; }
+}
+
+/** Git facts from files only (no git subprocess): root, repo name (origin url, else folder), branch, HEAD sha. */
+export function gitInfo(cwd: string): GitInfo | null {
+  const hit = gitCache.get(cwd);
+  if (hit && Date.now() - hit.at < 5000) return hit.info;
+  let info: GitInfo | null = null;
+  try {
+    let dir = resolve(cwd);
+    for (let i = 0; i < 40; i++) {
+      const dotgit = join(dir, '.git');
+      if (existsSync(dotgit)) {
+        let gitDir = dotgit;
+        if (statSync(dotgit).isFile()) {
+          const m = /gitdir:\s*(.+)/.exec(readText(dotgit) ?? '');
+          if (m) gitDir = resolve(dir, m[1].trim());
+        }
+        const common = readText(join(gitDir, 'commondir'));
+        const commonDir = common ? resolve(gitDir, common.trim()) : gitDir;
+        const head = (readText(join(gitDir, 'HEAD')) ?? '').trim();
+        const ref = /^ref:\s*(.+)$/.exec(head)?.[1] ?? null;
+        let sha: string | null = ref ? null : /^[0-9a-f]{40}$/.test(head) ? head : null;
+        if (ref) {
+          sha = (readText(join(gitDir, ref)) ?? readText(join(commonDir, ref)))?.trim() || null;
+          if (!sha) sha = new RegExp(`^([0-9a-f]{40}) ${ref.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm').exec(readText(join(commonDir, 'packed-refs')) ?? '')?.[1] ?? null;
+        }
+        const url = /\[remote "origin"\][^[]*?url\s*=\s*(\S+)/.exec(readText(join(commonDir, 'config')) ?? '')?.[1];
+        const repo = url ? basename(url).replace(/\.git$/, '') : basename(dirname(commonDir)) || null;
+        info = { root: dir, repo, branch: ref?.replace(/^refs\/heads\//, '') ?? null, sha };
+        break;
+      }
+      const up = dirname(dir);
+      if (up === dir) break;
+      dir = up;
+    }
+  } catch {
+    info = null;
+  }
+  gitCache.set(cwd, { at: Date.now(), info });
+  return info;
+}
+
+/** Ticket key (ROWS-1234) in a branch name or text: the same pattern ticket-links.ts enforces on board text. */
+export function ticketOf(s: unknown): string | null {
+  if (typeof s !== 'string') return null;
+  const m = new RegExp(TICKET_RE.source, 'i').exec(s);
+  return m ? m[0].toUpperCase() : null;
+}
+
+/** "repo#N" from a GitHub PR url, an item key (pr:repo/N, mypr:repo/N) or a "repo#N" string. */
+export function prOf(s: unknown): string | null {
+  if (typeof s === 'number' && s > 0) return String(s);
+  if (typeof s !== 'string') return null;
+  let m = /github\.com\/[\w.-]+\/([\w.-]+)\/pull\/(\d+)/.exec(s);
+  if (m) return `${m[1]}#${m[2]}`;
+  m = /^(?:pr|mypr):([\w.-]+)\/(\d+)$/.exec(s);
+  if (m) return `${m[1]}#${m[2]}`;
+  m = /^([\w.-]+)#(\d+)$/.exec(s);
+  if (m) return `${m[1]}#${m[2]}`;
+  return null;
+}
+
+export type AttributeCtx = {
+  cwd?: string;
+  repo?: string | null;
+  branch?: string | null;
+  pr?: string | number | null;
+  prAuthor?: string | null;
+  ticket?: string | null;
+  bot?: string | null;
+  /** Explicit ids embedded in structured fields (card_ref url, group, item key); never free text. */
+  refs?: unknown[];
+  /** Names guessed by convention (e.g. "engineer-pr-2104-..." card ids): attribution 'correlated'. */
+  conventionRefs?: unknown[];
+  category?: WorkCategory | null;
+  withSha?: boolean;
+};
+
+/**
+ * Deterministic attribution. 'exact' when ticket/PR/repo come from explicit identifiers (args, git, structured refs);
+ * 'correlated' when only a naming convention or checkout location ties it; 'unknown' when nothing does.
+ */
+export function attribute(ctx: AttributeCtx): Pick<TelemetryEvent, 'repo' | 'worktree' | 'sha' | 'ticket' | 'pr' | 'bot' | 'work_category' | 'attribution'> & { branch: string | null } {
+  let exact = false;
+  let correlated = false;
+  const g = ctx.cwd ? gitInfo(ctx.cwd) : null;
+  const repo = ctx.repo ?? g?.repo ?? null;
+  const branch = ctx.branch ?? g?.branch ?? null;
+  if (ctx.repo || g?.repo) exact = true;
+  let pr: string | null = ctx.pr != null ? prOf(ctx.pr) ?? String(ctx.pr) : null;
+  let ticket: string | null = ctx.ticket ? ticketOf(ctx.ticket) ?? ctx.ticket : null;
+  if (pr || ticket) exact = true;
+  for (const r of ctx.refs ?? []) {
+    if (!pr) { pr = prOf(r); if (pr) exact = true; }
+    if (!ticket && typeof r === 'string' && /^(?:ticket:)?ROWS-\d+$|linear\.app\//i.test(r)) { ticket = ticketOf(r); if (ticket) exact = true; }
+  }
+  if (!ticket && branch) { ticket = ticketOf(branch); if (ticket) exact = true; }
+  for (const r of ctx.conventionRefs ?? []) {
+    if (pr || typeof r !== 'string') break;
+    const m = /(?:^|[-_/])pr-?(\d{3,})(?:$|[-_/])/i.exec(r);
+    if (m) { pr = m[1]; correlated = true; }
+    if (!ticket) { const t = ticketOf(r); if (t) { ticket = t; correlated = true; } }
+  }
+  const prRepo = pr && pr.includes('#') ? pr.split('#')[0] : null;
+  const effRepo = repo ?? prRepo;
+  let category: WorkCategory = ctx.category ?? 'unknown';
+  if (!ctx.category) {
+    const own = (ctx.prAuthor && OWN_LOGINS.includes(ctx.prAuthor.toLowerCase())) || (branch && OWN_BRANCH_PREFIXES.some((p) => branch.startsWith(p)));
+    const teammate = ctx.prAuthor ? !OWN_LOGINS.includes(ctx.prAuthor.toLowerCase()) : false;
+    const where = g?.root ?? ctx.cwd ?? '';
+    if (effRepo === 'rows-backend') {
+      if (teammate) category = 'teammate_review';
+      else if (own) category = 'product_dev';
+      else if (/\/qa-clones\/|^\/tmp\/pr-\d+/.test(where)) { category = 'teammate_review'; correlated = true; }
+      else category = 'unknown';
+    } else if (effRepo === 'agent-board') category = 'board_dev';
+    else if (effRepo === 'eric-skills') category = /\/ops(\/|$)/.test(ctx.cwd ?? '') ? 'ops_maintenance' : 'skills_dev';
+  }
+  return {
+    repo: effRepo,
+    worktree: g?.root ?? null,
+    sha: ctx.withSha ? g?.sha ?? null : null,
+    ticket,
+    pr,
+    bot: normalizeBot(ctx.bot),
+    branch,
+    work_category: category,
+    attribution: exact ? 'exact' : correlated ? 'correlated' : 'unknown',
+  };
+}
+
+// ── CLI wrapper (bin/ab.mjs) ────────────────────────────────────────────
+let cliBot: string | null = null;
+const isRefArg = (a: string) => a.length < 300 && !a.trimStart().startsWith('{') && !a.trimStart().startsWith('[');
+
+/**
+ * Observe one CLI process: command, duration, exit code, stdout/stderr bytes, args hash, bot. Counts bytes as they
+ * pass through process.stdout/stderr.write (the bytes themselves are untouched) and writes one event from the exit
+ * handler. Children inherit AB_TELEMETRY_PARENT so their events nest under this one. Never throws.
+ */
+export function instrumentCli(tool: string, argv: string[]): { uid: string } | null {
+  try {
+    if (telemetryDisabled()) return null;
+    const started = Date.now();
+    const uid = randomUUID();
+    const env = fromEnv();
+    const m = { stdout_bytes: 0, stdout_lines: 0, stderr_bytes: 0 };
+    const count = (chunk: unknown, key: 'stdout' | 'stderr') => {
+      try {
+        if (typeof chunk === 'string') {
+          m[`${key}_bytes`] += Buffer.byteLength(chunk);
+          if (key === 'stdout') for (let i = chunk.indexOf('\n'); i !== -1; i = chunk.indexOf('\n', i + 1)) m.stdout_lines++;
+        } else if (chunk instanceof Uint8Array) {
+          m[`${key}_bytes`] += chunk.byteLength;
+          if (key === 'stdout') for (const b of chunk) if (b === 10) m.stdout_lines++;
+        }
+      } catch { /* counting only */ }
+    };
+    for (const key of ['stdout', 'stderr'] as const) {
+      const stream = process[key];
+      const orig = stream.write;
+      stream.write = function (this: unknown, chunk: unknown, ...rest: unknown[]) {
+        count(chunk, key);
+        return (orig as any).call(stream, chunk, ...rest);
+      } as typeof stream.write;
+    }
+    const cmd = argv[0] ?? '(none)';
+    const flags = [...argv];
+    const botAt = flags.indexOf('--bot');
+    const bot = normalizeBot(botAt >= 0 ? flags[botAt + 1] : undefined) ?? env.bot ?? null;
+    cliBot = bot;
+    const actor = process.env.AB_TELEMETRY_ACTOR || null;
+    const refs = argv.filter(isRefArg);
+    const correlation = env.correlation_id ?? uid;
+    process.env[ENV_CORRELATION] = correlation;
+    process.env[ENV_PARENT] = uid;
+    process.on('exit', (code) => {
+      try {
+        const a = attribute({ cwd: process.cwd(), bot, refs, conventionRefs: refs });
+        const ended = Date.now();
+        emit({
+          ...env, ...a,
+          event_uid: uid, correlation_id: correlation, parent_event_uid: env.parent_event_uid ?? null,
+          source: 'ab_cli', kind: `${tool}.${cmd}`, outcome: code === 0 ? 'ok' : `exit_${code}`,
+          occurred_at: new Date(started).toISOString(), ended_at: new Date(ended).toISOString(), duration_ms: ended - started,
+          bot, trigger: actor === 'human' ? 'ui' : env.invocation_id ? 'bot' : null,
+          // repo/worktree of the caller's cwd says nothing about board CLI work; keep the PR/ticket refs only
+          repo: a.pr ? a.repo : null, worktree: null, work_category: a.pr || a.ticket ? a.work_category : null,
+          metrics: { ...m, exit_code: typeof code === 'number' ? code : null, argv_count: argv.length, argv_bytes: Buffer.byteLength(argv.join('\0')) },
+          meta: { command: cmd, args_sha256: hashOf(JSON.stringify(argv)), actor },
+        });
+      } catch { /* never affect the exit */ }
+    });
+    return { uid };
+  } catch {
+    return null;
+  }
+}
+
+// ── board mutations ─────────────────────────────────────────────────────
+/** Lifecycle state a board-document op moves a card or item to (history is the ordered events per id). */
+export const OP_TO_STATE: Record<string, string> = {
+  raise: 'open', assistant: 'open', 'slack-draft': 'open', restore: 'open',
+  answer: 'answered', 'already-answered': 'answered', 'note-pending': 'noted', clear: 'cleared', supersede: 'superseded',
+  ask: 'asked', reply: 'replied', 'review-status': 'review_status',
+};
+
+/**
+ * One board-document mutation (the metadata line bin/ab.mjs writes to ui_log: op, ids, counts; never text).
+ * actor 'human' when the board UI ran ab (AB_TELEMETRY_ACTOR), else the bot (--bot / AGENT_BOT) or script.
+ */
+export function boardOp(o: Record<string, unknown>, bot: string | null = null): boolean {
+  try {
+    const op = String(o.op ?? 'unknown');
+    const actor = process.env.AB_TELEMETRY_ACTOR || (o.by === 'app' ? 'human' : null);
+    const id = typeof o.id === 'string' ? o.id : null;
+    const key = typeof o.key === 'string' ? o.key : null;
+    const env = fromEnv();
+    const a = attribute({ bot: bot ?? cliBot ?? env.bot, refs: [key, o.pr, o.group].filter(Boolean), conventionRefs: [id, key].filter(Boolean) });
+    const meta: Record<string, unknown> = { op, card_id: id, item_key: key, to_state: OP_TO_STATE[op] ?? null, actor: actor ?? (a.bot ? 'bot' : 'script') };
+    for (const k of ['by', 'live', 'kind', 'settled', 'healed', 'status', 'priority', 'edited', 'replace', 'dry']) if (o[k] !== undefined && o[k] !== null) meta[k] = o[k];
+    const metrics: Record<string, number> = {};
+    for (const k of ['count', 'questions', 'recovered', 'missing', 'parked', 'milestones']) if (typeof o[k] === 'number') metrics[k] = o[k] as number;
+    return emit({
+      ...env, ...a, repo: a.pr ? a.repo : null, worktree: null, work_category: a.pr || a.ticket ? a.work_category : null,
+      source: 'board_mutation', kind: `card.${op}`, outcome: 'ok', occurred_at: typeof o.at === 'string' ? o.at : undefined,
+      trigger: actor === 'human' ? 'human' : null, meta, metrics,
+    });
+  } catch {
+    return false;
+  }
+}

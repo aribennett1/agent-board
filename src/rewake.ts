@@ -3,6 +3,7 @@ import { askTarget } from './context.ts';
 import { hydrateRows } from './review-rows.ts';
 import { deliverToBot, type DeliverOpts } from './deliver.ts';
 import type { BoardBot } from '../ui/src/raisedBy.ts';
+import { rewakeEvent } from './telemetry-board.ts';
 
 // Backstop for answers that get no reply. When Eric answers or notes something on the board (a card, a thread, a
 // Reviews-tab draft) and the bot it went to writes nothing on that item for REWAKE_AFTER_MS, the server wakes that
@@ -167,7 +168,7 @@ function since(db: DatabaseSync, now: Date): string {
 }
 
 const final = (db: DatabaseSync, id: string, bot: string, key: string, state: string, at: string) =>
-  db.prepare('INSERT INTO ask_rewakes (ask_id, bot, item_key, state, attempts, updated_at) VALUES (?, ?, ?, ?, 0, ?) ON CONFLICT(ask_id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at').run(id, bot, key, state, at);
+  (rewakeEvent(state, { askId: id, bot, itemKey: key, at }), db).prepare('INSERT INTO ask_rewakes (ask_id, bot, item_key, state, attempts, updated_at) VALUES (?, ?, ?, ?, 0, ?) ON CONFLICT(ask_id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at').run(id, bot, key, state, at);
 
 const notify = (db: DatabaseSync, text: string, link: string | null, at: string) =>
   Number(db.prepare('INSERT INTO ui_notifications (bot, text, link, created_at) VALUES (?, ?, ?, ?)').run('Grok Bot', clip(text, 800), link, at).lastInsertRowid);
@@ -199,6 +200,7 @@ export async function runRewakes(db: DatabaseSync, now: Date, send: RewakeSend):
     if (!a || handledAfter(db, b, a, itemOf(b, a), r.bot, r.woken_at)) {
       if (r.notification_id != null) db.prepare('UPDATE ui_notifications SET cleared_at = ? WHERE id = ? AND cleared_at IS NULL').run(at, r.notification_id);
       db.prepare("UPDATE ask_rewakes SET state = 'woken-answered', updated_at = ? WHERE ask_id = ?").run(at, r.ask_id);
+      rewakeEvent('woken-answered', { askId: r.ask_id, bot: r.bot, itemKey: a?.item_key ?? '', at });
     }
   }
 
@@ -236,6 +238,7 @@ export async function runRewakes(db: DatabaseSync, now: Date, send: RewakeSend):
       for (const a of asks) {
         db.prepare("INSERT INTO ask_rewakes (ask_id, bot, item_key, state, attempts, woken_at, notification_id, updated_at) VALUES (?, ?, ?, 'woken', ?, ?, ?, ?) ON CONFLICT(ask_id) DO UPDATE SET state = 'woken', attempts = excluded.attempts, woken_at = excluded.woken_at, notification_id = excluded.notification_id, updated_at = excluded.updated_at")
           .run(a.id, bot, it.key, (done.get(a.id)?.attempts ?? 0) + 1, at, noteId, at);
+        rewakeEvent('woken', { askId: a.id, bot, itemKey: it.key, link, attempts: (done.get(a.id)?.attempts ?? 0) + 1, at });
         woken.push(a.id);
       }
       continue;
@@ -246,6 +249,7 @@ export async function runRewakes(db: DatabaseSync, now: Date, send: RewakeSend):
     for (const a of asks) {
       db.prepare('INSERT INTO ask_rewakes (ask_id, bot, item_key, state, attempts, notification_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(ask_id) DO UPDATE SET state = excluded.state, attempts = excluded.attempts, notification_id = excluded.notification_id, updated_at = excluded.updated_at')
         .run(a.id, bot, it.key, state, attempts, noteId, at);
+      rewakeEvent(state, { askId: a.id, bot, itemKey: it.key, link, attempts, at });
     }
   }
   return woken;

@@ -1,0 +1,200 @@
+// Board-specific telemetry emitters built on src/telemetry.ts (the one writer). Each is observational: it reads
+// values the caller already has, writes one or more events, and never throws or changes the caller's result.
+import type { DatabaseSync } from 'node:sqlite';
+import { attribute, emit, hashOf, normalizeBot, OWN_LOGINS, prOf, type TelemetryEvent } from './telemetry.ts';
+
+type Json = Record<string, any>;
+const safe = (fn: () => void) => { try { fn(); } catch { /* telemetry never breaks the board */ } };
+
+/**
+ * Hono middleware: one event per non-GET request (UI writes are human interventions; /webhooks/* are inbound
+ * GitHub/Linear deliveries). Route pattern, method, status, duration and body size only. GET reads are not recorded.
+ */
+export function httpTelemetry() {
+  return async (c: any, next: () => Promise<void>) => {
+    if (c.req.method === 'GET' || c.req.method === 'HEAD' || c.req.method === 'OPTIONS') return next();
+    const started = Date.now();
+    let threw = false;
+    try {
+      await next();
+    } catch (e) {
+      threw = true;
+      throw e;
+    } finally {
+      safe(() => {
+        const path: string = c.req.path;
+        const route: string = c.req.routePath && c.req.routePath !== '/*' ? c.req.routePath : path;
+        const inbound = path.startsWith('/webhooks/');
+        const status = threw ? 500 : c.res?.status ?? null;
+        emit({
+          source: inbound ? 'webhook' : 'http',
+          kind: inbound ? `inbound.${path.slice('/webhooks/'.length)}` : `${c.req.method} ${route}`,
+          outcome: status === null ? 'unknown' : status < 400 ? 'ok' : `http_${status}`,
+          occurred_at: new Date(started).toISOString(), ended_at: new Date().toISOString(), duration_ms: Date.now() - started,
+          trigger: inbound ? 'external' : path.startsWith('/__ab/') || path.startsWith('/api/') ? 'human' : null,
+          metrics: { http_status: status, request_bytes: Number(c.req.header('Content-Length')) || null },
+          meta: { route, actor: inbound ? 'external' : 'human', github_event: inbound ? c.req.header('X-GitHub-Event') ?? null : null },
+        });
+      });
+    }
+  };
+}
+
+/** A webhook POST to a bot (deliver.ts, the /__ab/webhook forwarder, the wake webhook). Success is 'delivered', never 'completed'. */
+export function webhookDelivery(f: {
+  kind: string; event: unknown; recipient: unknown; via: unknown; http: number | null; ok: boolean | null; startedAt: number;
+  outcome?: string; meta?: Json; refs?: unknown[];
+}): void {
+  safe(() => {
+    const a = attribute({ refs: f.refs ?? [] });
+    emit({
+      source: 'webhook', kind: f.kind,
+      outcome: f.outcome ?? (f.ok ? 'delivered' : f.ok === false ? 'failed' : 'unknown'),
+      occurred_at: new Date(f.startedAt).toISOString(), ended_at: new Date().toISOString(), duration_ms: Date.now() - f.startedAt,
+      bot: normalizeBot(f.recipient), pr: a.pr, ticket: a.ticket, repo: a.pr ? a.repo : null, work_category: a.pr ? a.work_category : null,
+      attribution: a.attribution,
+      metrics: { http_status: f.http },
+      meta: { event: typeof f.event === 'string' ? f.event : null, recipient: normalizeBot(f.recipient), route_via: typeof f.via === 'string' ? f.via : null, ...(f.meta ?? {}) },
+    });
+  });
+}
+
+/**
+ * Wakes in the `wakes` table (tasks, pr-watch). The board stores outcome 'nothing' when a wake is given up or
+ * superseded without a check-in; that is not evidence nothing happened, so telemetry records it as
+ * outcome 'expired_no_ack' with work_result 'unknown' (board data and UI are unchanged; docs/telemetry.md).
+ */
+export function wakeEvent(kind: 'wake.sent' | 'wake.ack' | 'wake.closed', w: Json, f: { outcome?: string | null; boardOutcome?: string | null; at?: string; reason?: string } = {}): void {
+  safe(() => {
+    const id = w?.id ?? null;
+    let outcome = f.outcome ?? null;
+    let workResult: string | null = null;
+    if (kind === 'wake.closed') {
+      const noAck = !w?.checkin_at;
+      if (f.boardOutcome === 'nothing') { outcome = noAck ? 'expired_no_ack' : 'expired_after_ack'; workResult = 'unknown'; }
+      else { outcome = f.boardOutcome ?? outcome; workResult = f.boardOutcome ?? null; }
+    }
+    emit({
+      source: 'wake', kind, outcome,
+      event_uid: id != null ? `wake:${w?.task_id ?? ''}:${id}:${kind}` : undefined,
+      occurred_at: f.at,
+      bot: normalizeBot(w?.bot),
+      trigger: w?.rewake_of ? 'rewake' : typeof w?.reason === 'string' ? w.reason.slice(0, 120) : null,
+      metrics: { wake_id: id, cycle: w?.cycle ?? null, rewake_of: w?.rewake_of ?? null },
+      meta: { task_id: w?.task_id ?? null, reason: f.reason ?? null, board_outcome: f.boardOutcome ?? null, work_result: workResult },
+    });
+  });
+}
+
+/** Close of wakes by a bulk UPDATE: read the rows that will change first (same WHERE), then emit per wake. */
+export function wakesAboutToClose(db: DatabaseSync, where: string, params: (string | number | null)[], boardOutcome: string, at: string, reason: string): void {
+  safe(() => {
+    const rows = db.prepare(`SELECT * FROM wakes WHERE ${where}`).all(...params) as Json[];
+    for (const w of rows) if (!w.done_at && !w.outcome) wakeEvent('wake.closed', w, { boardOutcome, at, reason });
+  });
+}
+
+/** Rewake backstop outcomes (rewake.ts ask_rewakes states). */
+export function rewakeEvent(state: string, f: { askId: string; bot: unknown; itemKey: string; link?: unknown; attempts?: number; at: string }): void {
+  safe(() => {
+    const a = attribute({ refs: [f.itemKey, f.link] });
+    emit({
+      source: 'wake', kind: 'rewake', outcome: state,
+      event_uid: `rewake:${f.askId}:${state}:${f.attempts ?? 0}`,
+      occurred_at: f.at, bot: normalizeBot(f.bot), trigger: 'rewake_backstop',
+      pr: a.pr, ticket: a.ticket, repo: a.pr ? a.repo : null, attribution: a.attribution,
+      metrics: { attempts: f.attempts ?? null },
+      meta: { ask_id: f.askId, item_key: f.itemKey },
+    });
+  });
+}
+
+/** Tasks-table mutations (board.ts): state transitions keep from -> to, notes keep kind and author, sizes only. */
+export function taskEvent(kind: string, f: { task?: Json | null; taskId: string; by?: string | null; from?: string | null; to?: string | null; noteKind?: string | null; bodyBytes?: number; at?: string; uid?: string }): void {
+  safe(() => {
+    const t = f.task ?? {};
+    const human = f.by === 'human';
+    emit({
+      source: 'board_mutation', kind, outcome: 'ok', event_uid: f.uid, occurred_at: f.at,
+      bot: normalizeBot(f.by), ticket: t.ticket ?? null, pr: t.pr ?? null, attribution: t.ticket || t.pr ? 'exact' : 'unknown',
+      trigger: human ? 'human' : null,
+      metrics: { cycle: t.cycle ?? null, body_bytes: f.bodyBytes ?? null },
+      meta: { task_id: f.taskId, from_state: f.from ?? null, to_state: f.to ?? null, note_kind: f.noteKind ?? null, actor: human ? 'human' : f.by ?? null },
+    });
+  });
+}
+
+/** One subprocess run through a shared helper (category, duration, exit, output size). */
+export function subprocessEvent(f: { category: string; startedAt: number; code: number | null; outBytes?: number | null; uid?: string; parent?: string | null; retries?: number; meta?: Json }): void {
+  safe(() => emit({
+    source: 'subprocess', kind: f.category, event_uid: f.uid, parent_event_uid: f.parent ?? null, correlation_id: f.parent ? process.env.AB_TELEMETRY_CORRELATION_ID ?? null : null,
+    outcome: f.code === 0 ? 'ok' : f.code === null ? 'error' : `exit_${f.code}`,
+    occurred_at: new Date(f.startedAt).toISOString(), ended_at: new Date().toISOString(), duration_ms: Date.now() - f.startedAt,
+    metrics: { exit_code: f.code, output_bytes: f.outBytes ?? null, retries: f.retries ?? 0 },
+    meta: f.meta ?? null,
+  }));
+}
+
+const ownPr = (author: unknown) => typeof author === 'string' && OWN_LOGINS.includes(author.toLowerCase());
+
+/** GitHub as the PR watcher saw it: one event per newly stored pr_watch_seen row (review comment, review, failed check). */
+export function prWatchFound(f: { pr: string; kind: string; author: string; snippetState?: string | null; at: string; extId: string }): void {
+  safe(() => {
+    const repo = f.pr.split('#')[0];
+    emit({
+      source: 'github', kind: `pr_watch.${f.kind}`, outcome: f.snippetState ?? null,
+      event_uid: `prwatch:${hashOf(`${f.pr}\0${f.kind}\0${f.extId}`).slice(0, 32)}`,
+      occurred_at: f.at, pr: f.pr, repo, work_category: repo === 'rows-backend' ? 'product_dev' : 'unknown', attribution: 'exact',
+      meta: { author_kind: f.author === 'ci' ? 'ci' : /\[bot\]|bugbot|cursor/i.test(f.author) ? 'bot' : 'human', review_state: f.snippetState ?? null },
+    });
+  });
+}
+
+const FEED_FIELDS = ['state', 'ci', 'review_decision', 'mergeable'] as const;
+const FEED_COUNTS = ['reviews', 'comments', 'unresolved_count', 'additions', 'deletions', 'files'] as const;
+
+/**
+ * PR lifecycle as the feed observed it between two refreshes: one event per changed PR (state, CI, review decision,
+ * mergeable; review/comment count deltas), and 'left_feed' when an open PR is no longer listed (merged or closed:
+ * the feed does not say which). The first refresh only records nothing (no baseline).
+ */
+export function feedTransitions(prev: Json, next: Json, at: string, durationMs: number, ok: boolean): void {
+  safe(() => {
+    emit({ source: 'github', kind: 'feed.refresh', outcome: ok ? 'ok' : 'failed', occurred_at: at, duration_ms: durationMs,
+      metrics: { mine: next.mine?.length ?? 0, others: next.others?.length ?? 0 } });
+    if (!ok || !Array.isArray(prev.mine)) return;
+    for (const list of ['mine', 'others'] as const) {
+      const before = new Map<string, Json>((prev[list] ?? []).map((p: Json) => [p.link, p]));
+      const after = new Map<string, Json>((next[list] ?? []).map((p: Json) => [p.link, p]));
+      for (const [link, p] of after) {
+        const o = before.get(link);
+        const changed: Json = {};
+        const deltas: Record<string, number> = {};
+        if (!o) changed.appeared = true;
+        else {
+          for (const k of FEED_FIELDS) if ((o[k] ?? null) !== (p[k] ?? null)) { changed[`${k}_from`] = o[k] ?? null; changed[`${k}_to`] = p[k] ?? null; }
+          for (const k of FEED_COUNTS) { const d = Number(p[k] ?? 0) - Number(o[k] ?? 0); if (d) deltas[`${k}_delta`] = d; }
+          if (o.updated_at !== p.updated_at && !Object.keys(changed).length && !Object.keys(deltas).length) changed.updated = true;
+        }
+        if (!Object.keys(changed).length && !Object.keys(deltas).length) continue;
+        lifecycle(list, link, p, at, o ? 'changed' : 'appeared', changed, deltas);
+      }
+      for (const [link, o] of before) if (!after.has(link)) lifecycle(list, link, o, at, 'left_feed', {}, {});
+    }
+  });
+}
+
+function lifecycle(list: string, link: string, p: Json, at: string, outcome: string, changed: Json, deltas: Record<string, number>) {
+  const pr = prOf(link);
+  emit({
+    source: 'github', kind: 'pr.lifecycle', outcome,
+    event_uid: `feed:${hashOf(`${link}\0${at}`).slice(0, 32)}`,
+    occurred_at: at, pr, repo: pr?.split('#')[0] ?? null, attribution: 'exact',
+    ticket: typeof p.branch === 'string' ? (/ROWS-\d+/i.exec(p.branch)?.[0]?.toUpperCase() ?? null) : null,
+    work_category: pr?.startsWith('rows-backend#') ? (ownPr(p.author) ? 'product_dev' : 'teammate_review') : pr?.startsWith('agent-board#') ? 'board_dev' : 'unknown',
+    metrics: { ...deltas, reviews: Number(p.reviews ?? 0) || null, comments: Number(p.comments ?? 0) || null, unresolved: Number(p.unresolved_count ?? 0) || null },
+    meta: { list, state: p.state ?? null, ci: p.ci ?? null, review_decision: p.review_decision ?? null, own: ownPr(p.author), ...changed },
+  });
+}
+
+export type { TelemetryEvent };

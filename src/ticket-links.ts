@@ -10,7 +10,7 @@ export type BareRef = { kind: 'ticket' | 'pr'; raw: string; key: string };
 
 type Json = { [k: string]: unknown };
 
-const TICKET_RE = /\bROWS-\d+\b/gi;
+export const TICKET_RE = /\bROWS-\d+\b/gi;
 const PR_WORD_RE = /\bPR\s*#?(\d+)\b/gi;
 const REPO_PR_RE = /\b([A-Za-z0-9._-]+)#(\d+)\b/g;
 const HASH_PR_RE = /#(\d{3,})\b/g;

@@ -4,6 +4,7 @@ import { deliverToBot, type DeliverOpts } from './deliver.ts';
 import { inShabbos } from './rewake.ts';
 import { tx } from './board.ts';
 import { prDataAsync } from '../bin/gh-enrich.mjs';
+import { prWatchFound, subprocessEvent, wakeEvent, wakesAboutToClose } from './telemetry-board.ts';
 
 // Wakes Engineer when something new lands on one of Eric's open PRs, so a card gets raised without anyone asking.
 // - Reads only: one gh search lists his open PRs, then bin/gh-enrich.mjs makes one read-only GraphQL call per PR (prDataAsync: the same query as prData, without blocking the server).
@@ -93,7 +94,9 @@ export function eventsOf(pr: Json): Found[] {
 }
 
 const ghList = (): Promise<PrRef[]> => new Promise((resolve, reject) => {
+  const startedAt = Date.now();
   execFile('gh', ['search', 'prs', '--owner', 'ROWSHR', '--author', AUTHOR, '--state', 'open', '--limit', String(MAX_PRS), '--json', 'number,repository'], { timeout: 60_000, maxBuffer: 8 << 20 }, (err, stdout, stderr) => {
+    subprocessEvent({ category: 'gh', startedAt, code: err ? (typeof err.code === 'number' ? err.code : null) : 0, outBytes: typeof stdout === 'string' ? Buffer.byteLength(stdout) : null, meta: { caller: 'pr-watch', subcommand: 'search prs' } });
     if (err) return reject(new Error(String(stderr || err.message).split('\n')[0].slice(0, 200)));
     try {
       resolve((JSON.parse(stdout) as Json[]).map((p) => ({ repo: String(p.repository?.name), number: Number(p.number) })).filter((p) => p.repo && p.number > 0));
@@ -137,6 +140,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
         const r = db.prepare('INSERT OR IGNORE INTO pr_watch_seen (pr, kind, ext_id, author, url, snippet, first_seen, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
           .run(key, f.kind, f.ext_id, f.author, f.url, f.snippet, at, seed ? at : null);
         if (r.changes && !seed) result.found++;
+        if (r.changes && !seed) prWatchFound({ pr: key, kind: f.kind, author: f.author, extId: f.ext_id, at, snippetState: f.kind === 'review' ? (/^(APPROVED|CHANGES_REQUESTED|COMMENTED|DISMISSED)\b/.exec(f.snippet)?.[1] ?? null) : null });
       }
       db.prepare('INSERT OR IGNORE INTO pr_watch_prs (pr, seeded_at) VALUES (?, ?)').run(key, at);
     });
@@ -150,6 +154,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
 
   // A wake sent in the last ABSORB_MS absorbs these events; older open wakes are closed so nothing stays open forever.
   const cut = new Date(now.getTime() - ABSORB_MS).toISOString();
+  wakesAboutToClose(db, 'task_id = ? AND done_at IS NULL AND sent_at <= ?', [TASK, cut], 'nothing', at, 'pr_watch_superseded');
   db.prepare("UPDATE wakes SET done_at = coalesce(done_at, ?), outcome = coalesce(outcome, 'nothing') WHERE task_id = ? AND done_at IS NULL AND sent_at <= ?").run(at, TASK, cut);
   if (db.prepare("SELECT 1 FROM wakes WHERE task_id = ? AND bot = 'engineer' AND done_at IS NULL AND send_ok = 1").get(TASK)) return result;
 
@@ -174,8 +179,9 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
   tx(db, () => {
     db.prepare('UPDATE pr_watch_seen SET sent_at = ? WHERE sent_at IS NULL').run(at);
     db.prepare("INSERT OR IGNORE INTO tasks (id, title, state) VALUES (?, 'Watch Eric''s open PRs for new feedback', 'building')").run(TASK);
-    db.prepare('INSERT INTO wakes (task_id, bot, reason, event_ids, cycle, sent_at, send_ok, created_at) VALUES (?, ?, ?, ?, 1, ?, 1, ?)')
+    const w = db.prepare('INSERT INTO wakes (task_id, bot, reason, event_ids, cycle, sent_at, send_ok, created_at) VALUES (?, ?, ?, ?, 1, ?, 1, ?)')
       .run(TASK, 'engineer', 'pr_watch', JSON.stringify([...groups.keys()]), at, at);
+    wakeEvent('wake.sent', { id: Number(w.lastInsertRowid), task_id: TASK, bot: 'engineer', reason: 'pr_watch', cycle: 1 }, { outcome: 'delivered', at, reason: 'pr_watch' });
   });
   console.log(`pr-watch: woke Engineer for ${pending.length} new event(s) on ${groups.size} PR(s)`);
   result.woke = true;

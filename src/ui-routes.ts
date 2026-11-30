@@ -14,6 +14,9 @@ import { deliveryLogEntry } from './deliver.ts';
 import { readFeed, refreshFeed, type FeedDeps } from './feed.ts';
 import { boardDeltas, doneView, liveView, prDetail } from './board-view.ts';
 import { isRevise, reviseAskId, storesAnswer } from './card-lifecycle.ts';
+import { randomUUID } from 'node:crypto';
+import { subprocessEvent, webhookDelivery } from './telemetry-board.ts';
+import { ENV_CORRELATION, ENV_PARENT } from './telemetry.ts';
 
 // The action board UI's server side, ported from the original local board's dev-server routes (/__ab/*):
 // the live board feed, the webhook forwarder, the conversation record, delivery log, priority and "Not relevant".
@@ -212,12 +215,16 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
   const repliesDir = o.repliesDir ?? (o.dbPath ? join(resolve(o.dbPath, '..'), 'replies') : null);
   const runAb = o.runAb ?? ((args: string[], stdin?: string) => new Promise<{ code: number | null }>((done) => {
     if (!o.dbPath) return done({ code: null });
-    const env: NodeJS.ProcessEnv = { ...process.env, AGENT_BOARD_DB: o.dbPath, AB_NO_SERVER: '1' };
+    // Telemetry: the UI runs ab for a person (actor human); the ab event nests under this subprocess event.
+    const uid = randomUUID();
+    const startedAt = Date.now();
+    const env: NodeJS.ProcessEnv = { ...process.env, AGENT_BOARD_DB: o.dbPath, AB_NO_SERVER: '1', AB_TELEMETRY_ACTOR: 'human', [ENV_CORRELATION]: uid, [ENV_PARENT]: uid };
     delete env.AB_FILE;
     delete env.AB_URL;
-    const child = execFile(process.execPath, [AB_BIN, ...args], { env, timeout: 15000 }, (err) => {
-      if (!err) return done({ code: 0 });
-      done({ code: typeof err.code === 'number' && !err.killed ? err.code : null });
+    const child = execFile(process.execPath, [AB_BIN, ...args], { env, timeout: 15000 }, (err, stdout) => {
+      const code = !err ? 0 : typeof err.code === 'number' && !err.killed ? err.code : null;
+      subprocessEvent({ category: `ab.${args[0] ?? ''}`, startedAt, code, uid, outBytes: typeof stdout === 'string' ? Buffer.byteLength(stdout) : null, meta: { actor: 'human', timed_out: !!err?.killed } });
+      done({ code });
     });
     if (stdin !== undefined) child.stdin?.end(stdin);
   }));
@@ -342,7 +349,12 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
 
     const route = routeWebhook(db, p, () => derivedDecisions(db), o.webhook ?? null, o.envFile);
     const hook = route.webhook;
-    if (!hook) return local ? reply(200, 200) : reply(503, null);
+    const fwdStarted = Date.now();
+    const fwd = (http: number | null, ok: boolean | null, outcome?: string) => webhookDelivery({
+      kind: `forward.${String(p.event)}`, event: p.event, recipient: route.bot ?? (route.via === 'default' ? 'Grok Bot' : null), via: route.via, http, ok, startedAt: fwdStarted, outcome,
+      refs: [p.item_key, p.link, p.card_ref], meta: { actor: 'human', decision_id: isStr(p.decision_id) ? p.decision_id : null, local },
+    });
+    if (!hook) { fwd(null, null, local ? 'stored_local' : 'no_route'); return local ? reply(200, 200) : reply(503, null); }
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (hook.auth) headers.Authorization = hook.auth;
     let status: number | null = null;
@@ -360,6 +372,7 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     } catch {
       status = null;
     }
+    fwd(status, status !== null && status < 300);
     if (local && (status === null || status >= 400)) return reply(200, 200); // the board already took it; the assistant copy failed
     return status === null ? reply(502, null) : reply(200, status);
   });

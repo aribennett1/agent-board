@@ -1,4 +1,5 @@
 import type { WebhookConfig } from './config.ts';
+import { webhookDelivery } from './telemetry-board.ts';
 
 export type Payload = { event: 'task.answered' | 'task.message'; task_id: string; text: string; sent_at: string };
 export type Fetch = (url: string, init: { method: string; headers: Record<string, string>; body: string; signal: AbortSignal }) => Promise<{ ok: boolean; status: number }>;
@@ -10,10 +11,13 @@ export function makeNotify(cfg: WebhookConfig | null, fetchImpl: Fetch = fetch a
     if (!cfg) return 'disabled';
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (cfg.auth) headers.Authorization = cfg.auth;
+    const startedAt = Date.now();
     try {
       const r = await fetchImpl(cfg.url, { method: 'POST', headers, body: JSON.stringify(p), signal: AbortSignal.timeout(timeoutMs) });
+      webhookDelivery({ kind: `notify.${p.event}`, event: p.event, recipient: 'Grok Bot', via: 'default', http: r.status, ok: r.ok, startedAt, meta: { task_id: p.task_id } });
       return r.ok ? 'sent' : 'failed';
     } catch {
+      webhookDelivery({ kind: `notify.${p.event}`, event: p.event, recipient: 'Grok Bot', via: 'default', http: null, ok: false, startedAt, meta: { task_id: p.task_id } });
       return 'failed';
     }
   };

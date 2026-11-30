@@ -14,6 +14,7 @@ import { makeEngineerAttentionWake } from './attention.ts';
 import { makeRewakeSend, startRewakeTimer } from './rewake.ts';
 import { makePrWatchSend, startPrWatchTimer } from './pr-watch.ts';
 import { mountUi, uiBuild, type UiOptions } from './ui-routes.ts';
+import { httpTelemetry } from './telemetry-board.ts';
 
 // shortcut: no auth here; run the board behind an auth proxy (e.g. Cloudflare Access) and never expose it directly. Linear signatures are not verified yet; add before exposing.
 
@@ -43,6 +44,8 @@ export type AppOptions = { notify?: Notify; githubWebhookSecret?: string | null;
 
 export function createApp(db: DatabaseSync, clock: Clock, opts: AppOptions = {}): Hono {
   const app = new Hono();
+  // Telemetry: one event per non-GET request (observational; src/telemetry-board.ts).
+  app.use(httpTelemetry());
   // Gzip (or deflate) JSON and other compressible responses when the browser asks; the board payload is large enough
   // that this is most of the download time if it goes out raw.
   app.use(compress());

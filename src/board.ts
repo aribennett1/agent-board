@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { AUTHORS, BOTS, type Bot } from './db.ts';
+import { taskEvent, wakeEvent } from './telemetry-board.ts';
 
 export const OWNERS = {
   planning: 'planner',
@@ -78,6 +79,7 @@ export function addTask(db: DatabaseSync, t: { id: string; title: string; ticket
   const now = iso(c);
   db.prepare('INSERT INTO tasks (id, title, ticket, pr, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
     .run(t.id, t.title, t.ticket ?? null, t.pr ?? null, state, now, now);
+  taskEvent('task.create', { task: { ticket: t.ticket, pr: t.pr, cycle: 1 }, taskId: t.id, to: state, at: now, uid: `task:${t.id}:create` });
 }
 
 /** Intake for every event; returns false when the dedup_key was already seen. */
@@ -101,6 +103,8 @@ export function ingest(
 }
 
 function closeWake(db: DatabaseSync, task: string, bot: string, outcome: Outcome, now: string): void {
+  const open = db.prepare('SELECT * FROM wakes WHERE task_id = ? AND bot = ? AND done_at IS NULL ORDER BY id DESC LIMIT 1').get(task, bot);
+  if (open) wakeEvent('wake.closed', open as Record<string, unknown>, { boardOutcome: outcome, at: now, reason: 'bot_work' });
   db.prepare(`UPDATE wakes SET done_at = ?, outcome = ? WHERE id =
     (SELECT id FROM wakes WHERE task_id = ? AND bot = ? AND done_at IS NULL ORDER BY id DESC LIMIT 1)`)
     .run(now, outcome, task, bot);
@@ -119,6 +123,7 @@ export function addNote(
       VALUES (?, ?, ?, ?, ?, (SELECT cycle FROM tasks WHERE id = ?), ?)`)
       .run(n.task, n.author, n.kind, n.body, n.supersedes ?? null, n.task, now);
     const id = Number(r.lastInsertRowid);
+    taskEvent(`task.note.${n.kind}`, { task: getTask(db, n.task), taskId: n.task, by: n.author, noteKind: n.kind, bodyBytes: Buffer.byteLength(n.body), at: now, uid: `note:${id}` });
     ingest(db, { task_id: n.task, source: sourceOf(n.author), type: `note:${n.kind}`, dedup_key: `note:${id}`, payload: { by: n.author, note_id: id } }, c);
     const outcome = OUTCOME[n.kind];
     if (outcome) closeWake(db, n.task, n.author, outcome, now);
@@ -136,6 +141,7 @@ export function setState(db: DatabaseSync, s: { task: string; by: string; to: st
     db.prepare('UPDATE tasks SET state = ?, cycle = ?, updated_at = ? WHERE id = ?').run(s.to, cycle, now, s.task);
     const r = db.prepare('INSERT INTO state_changes (task_id, from_state, to_state, by, cycle, created_at) VALUES (?, ?, ?, ?, ?, ?)')
       .run(s.task, t.state, s.to, s.by, cycle, now);
+    taskEvent('task.transition', { task: t, taskId: s.task, by: s.by, from: t.state, to: s.to, at: now, uid: `state:${r.lastInsertRowid}` });
     ingest(db, { task_id: s.task, source: sourceOf(s.by), type: `state:${s.to}`, dedup_key: `state:${r.lastInsertRowid}`, payload: { by: s.by, from: t.state, to: s.to } }, c);
     closeWake(db, s.task, s.by, 'real_work', now);
   });
@@ -149,6 +155,7 @@ export function checkin(db: DatabaseSync, task: string, bot: string, c: Clock): 
     const w = db.prepare('SELECT id FROM wakes WHERE task_id = ? AND bot = ? AND done_at IS NULL ORDER BY id DESC LIMIT 1').get(task, bot) as { id: number } | undefined;
     if (!w) return null;
     db.prepare('UPDATE wakes SET checkin_at = ? WHERE id = ?').run(iso(c), w.id);
+    wakeEvent('wake.ack', db.prepare('SELECT * FROM wakes WHERE id = ?').get(w.id) as Record<string, unknown>, { outcome: 'ack', at: iso(c) });
     return w.id;
   });
 }
@@ -215,6 +222,7 @@ export function deliver(db: DatabaseSync, w: Wake, send: Sender): void {
     console.error(`send failed for wake #${w.id}:`, e);
   }
   db.prepare('UPDATE wakes SET send_ok = ? WHERE id = ?').run(ok ? 1 : 0, w.id);
+  wakeEvent('wake.sent', w, { outcome: ok ? 'delivered' : 'failed', reason: w.reason });
 }
 
 /** The save/event script: one wake per task per settled batch, owner only, real work only. */
@@ -231,8 +239,12 @@ export function runWake(db: DatabaseSync, c: Run): Wake[] {
   return woken;
 }
 
-const giveUp = (db: DatabaseSync, id: number, now: string) =>
-  db.prepare(`UPDATE wakes SET done_at = coalesce(done_at, ?), outcome = coalesce(outcome, 'nothing') WHERE id = ?`).run(now, id);
+const giveUp = (db: DatabaseSync, id: number, now: string) => {
+  // Telemetry records this 'nothing' as expired_no_ack / work_result unknown (src/telemetry-board.ts wakeEvent).
+  const w = db.prepare('SELECT * FROM wakes WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  if (w && !w.done_at && !w.outcome) wakeEvent('wake.closed', w, { boardOutcome: 'nothing', at: now, reason: 'liveness_give_up' });
+  return db.prepare(`UPDATE wakes SET done_at = coalesce(done_at, ?), outcome = coalesce(outcome, 'nothing') WHERE id = ?`).run(now, id);
+};
 
 /** Missed check-in (2 min) or stuck after check-in (20 min): one re-wake, then a card. */
 export function runLiveness(db: DatabaseSync, c: Run): Wake[] {

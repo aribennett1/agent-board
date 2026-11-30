@@ -1,0 +1,68 @@
+#!/usr/bin/env node
+// telemetry-emit: the one shell entrypoint into src/telemetry.ts for bash/python scripts.
+// Silent and always exits 0, whatever happens (bad args, missing or locked DB).
+//   telemetry-emit --source verification --kind php_check.job --outcome pass --duration-ms 1234 \
+//     [--started-ms <epoch ms> (duration = now - started)] [--uid ID] [--parent UID] [--correlation ID]
+//     [--bot B] [--pr P] [--ticket T] [--repo R] [--cwd DIR] [--sha S] [--workflow W] [--category C] [--trigger T]
+//     [--model M] [--value-kind K] [--metric k=<number> ...] [--meta k=v ...]
+//   telemetry-emit --stdin-jsonl     one JSON event per line on stdin (same fields as src/telemetry.ts TelemetryEvent)
+// Runtime ids (CURSOR_CONVERSATION_ID / CURSOR_REQUEST_ID, AB_TELEMETRY_*) and AGENT_BOT are picked up from the env.
+// Never pass secrets, prompts or command output: sizes, counts, hashes and identifiers only.
+try {
+  process.stdout.write = () => true;
+  process.stderr.write = () => true;
+  const { emit, fromEnv, attribute } = await import('../src/telemetry.ts');
+  const argv = process.argv.slice(2);
+  const base = fromEnv();
+  if (argv.includes('--stdin-jsonl')) {
+    const { readFileSync } = await import('node:fs');
+    let text = '';
+    try { text = readFileSync(0, 'utf8'); } catch { /* no stdin */ }
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const e = JSON.parse(line);
+        if (!e || typeof e !== 'object' || !e.source || !e.kind) continue;
+        const { cwd, with_sha, branch, ...rest } = e;
+        const a = cwd ? attribute({ cwd, branch: branch ?? null, bot: rest.bot ?? base.bot ?? null, pr: rest.pr ?? null, ticket: rest.ticket ?? null, withSha: !!with_sha }) : {};
+        const { branch: _b, ...attr } = a;
+        emit({ ...base, ...attr, ...Object.fromEntries(Object.entries(rest).filter(([, v]) => v !== null && v !== undefined)) });
+      } catch { /* skip bad line */ }
+    }
+  } else {
+    const o = { metrics: {}, meta: {} };
+    for (let i = 0; i < argv.length; i++) {
+      const a = argv[i];
+      if (!a.startsWith('--')) continue;
+      const v = argv[i + 1];
+      const key = a.slice(2);
+      if (v === undefined) break;
+      i++;
+      if (key === 'metric' || key === 'meta') {
+        const eq = v.indexOf('=');
+        if (eq <= 0) continue;
+        const k = v.slice(0, eq), val = v.slice(eq + 1);
+        if (key === 'metric') { const n = Number(val); if (val !== '' && Number.isFinite(n)) o.metrics[k] = n; }
+        else o.meta[k] = val;
+      } else o[key] = v;
+    }
+    if (o.source && o.kind) {
+      const started = Number(o['started-ms']);
+      const duration = o['duration-ms'] !== undefined ? Number(o['duration-ms']) : Number.isFinite(started) && started > 0 ? Date.now() - started : undefined;
+      const a = attribute({ cwd: o.cwd ?? process.cwd(), pr: o.pr ?? null, ticket: o.ticket ?? null, repo: o.repo ?? null, bot: o.bot ?? base.bot ?? null, category: o.category ?? null });
+      emit({
+        ...base,
+        ...a,
+        source: o.source, kind: o.kind, outcome: o.outcome ?? null,
+        event_uid: o.uid, parent_event_uid: o.parent ?? base.parent_event_uid, correlation_id: o.correlation ?? base.correlation_id,
+        occurred_at: Number.isFinite(started) && started > 0 ? new Date(started).toISOString() : undefined,
+        ended_at: Number.isFinite(started) && started > 0 ? new Date().toISOString() : undefined,
+        duration_ms: Number.isFinite(duration) ? duration : null,
+        sha: o.sha ?? a.sha, workflow: o.workflow ?? null, trigger: o.trigger ?? null, model: o.model ?? null,
+        value_kind: o['value-kind'] ?? 'measured',
+        metrics: o.metrics, meta: o.meta,
+      });
+    }
+  }
+} catch { /* never fail the caller */ }
+process.exit(0);
