@@ -165,6 +165,22 @@
 //                                                      optional "repeat_of":"<earlier card id>" (kept on a re-raise that leaves it out; unknown
 //                                                      earlier id: exit 2). Counts (total and per bot, last 7 days) are in the telemetry
 //                                                      report repeat-cards and GET /api/telemetry/health. -> {"ok","status":"repeat-tagged","id","repeat_of"}
+//   ab qa-record --bot QA '<json>' | ab qa-record --bot QA < review.json
+//                                                      QA's per-criterion result for one review, stored in telemetry.db (table qa_reviews), not the board.
+//                                                      {"repo":"acme/app","pr":123,"sha":"<head sha reviewed, 7-40 hex>","verdict":"approve|request_changes|comment",
+//                                                       "criteria":[{"id":"tests","pass":true,"note":"optional, one line, 200 chars or fewer"},...]}
+//                                                      criteria: 1 to 50, unique ids (letters, digits, - _ .); unknown fields refused. One row per criterion,
+//                                                      idempotent per (repo, pr, sha, criterion): a re-run updates pass, note and the review's verdict.
+//                                                      Bad input: exit 2 with the expected shape; telemetry store unavailable or off: exit 1, nothing recorded.
+//                                                      -> {"ok","repo","pr","sha","verdict","criteria","inserted","updated"}
+//   ab qa-escape --bot QA '<json>' | ab qa-escape --bot QA < escape.json
+//                                                      an escape: QA approved at approved_sha and someone else found a problem later (table qa_escapes).
+//                                                      {"repo":"acme/app","pr":123,"approved_sha":"<sha QA approved>","found_by":"bugbot|reviewer|ci|human",
+//                                                       "found_sha"?:"<sha it was found on>","ref":"<comment url or id>","summary":"one short line, 300 chars or fewer",
+//                                                       "criterion"?:"<the QA criterion id that should have caught it>"}
+//                                                      Idempotent per (repo, pr, ref). Same exit codes. -> {"ok","repo","pr","ref","created"}
+//                                                      Report counts (per-criterion pass rate, reviews, escapes) are the qa-criteria and qa-escapes telemetry
+//                                                      reports and qa_criteria_7d / qa_escapes_7d in GET /api/telemetry/health.
 //   ab supersede <id> --by <id>                     marks a Home decision as superseded (not an open ask). The existing
 //                                                      form ab supersede <item> <question-id> [--by <question-id>] still
 //                                                      marks a thread question as replaced.
@@ -241,7 +257,8 @@ import { healAnswers, recordResponse } from "../src/answered.ts";
 import { clearNote, isRevise, reaskItem, reraise, retireAnswerAsks, reviseAskId, carryItem } from "../src/card-lifecycle.ts";
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
 import { backfillAnswers, hydrateRows, migrateCards, storeRows } from "../src/review-rows.ts";
-import { adoptBot, boardOp, instrumentCli, setRefusalRule } from "../src/telemetry.ts";
+import { adoptBot, boardOp, instrumentCli, openTelemetryDb, setRefusalRule, telemetryDbPath, telemetryDisabled } from "../src/telemetry.ts";
+import { parseQaEscape, parseQaRecord, QA_ESCAPE_USAGE, QA_RECORD_USAGE, saveQaEscape, saveQaRecord } from "../src/qa-record.ts";
 import { turnHooks } from "../src/telemetry-turns.ts";
 
 // Telemetry (observational only: never changes output or exit codes; src/telemetry.ts, docs/telemetry.md).
@@ -1868,6 +1885,23 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const u = save(f, f.b); const live = await waitServed((b) => b.updated_at === u);
   log({ op: "wipe", at });
   console.log(JSON.stringify({ ok: true, live, reset_at: at }));
+} else if (cmd === "qa-record" || cmd === "qa-escape") {
+  // QA's review record, kept in telemetry.db (not the board): per-criterion results per review, and escapes. Strict input, idempotent upserts.
+  const bot = flag(args, "--bot") ?? process.env.AGENT_BOT;
+  const record = cmd === "qa-record";
+  if (!BOARD_BOTS.has(bot)) die(2, cmd + ": usage: ab " + cmd + " --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> '" + (record ? QA_RECORD_USAGE : QA_ESCAPE_USAGE) + "' (or the JSON on stdin)");
+  const text = args[0] && args[0].trim().startsWith("{") ? args[0] : fs.readFileSync(0, "utf8");
+  let json; try { json = JSON.parse(text); } catch (e) { die(2, cmd + ": input is not valid JSON (" + e.message + "); expected " + (record ? QA_RECORD_USAGE : QA_ESCAPE_USAGE)); }
+  const parsed = record ? parseQaRecord(json) : parseQaEscape(json);
+  if (!parsed.ok) die(2, parsed.error + "; expected " + (record ? QA_RECORD_USAGE : QA_ESCAPE_USAGE));
+  if (telemetryDisabled()) die(1, cmd + ": telemetry is off here (AB_TELEMETRY_DISABLE or a test run without TELEMETRY_DB); nothing was recorded");
+  let db; try { db = openTelemetryDb(telemetryDbPath()); } catch (e) { die(1, cmd + ": cannot open the telemetry store (" + String(e.message ?? e).split("\n")[0].slice(0, 120) + "); nothing was recorded"); }
+  try {
+    const v = parsed.value;
+    if (record) { const r = saveQaRecord(db, v, bot); console.log(JSON.stringify({ ok: true, repo: v.repo, pr: v.pr, sha: v.sha, verdict: v.verdict, criteria: v.criteria.length, ...r })); }
+    else console.log(JSON.stringify({ ok: true, repo: v.repo, pr: v.pr, ref: v.ref, created: saveQaEscape(db, v, bot) }));
+  } catch (e) { die(1, cmd + ": could not write the telemetry store (" + String(e.message ?? e).split("\n")[0].slice(0, 120) + ")"); }
+  finally { try { db.close(); } catch { /* ignore */ } }
 } else if (cmd === "already-answered" && args.includes("--card")) {
   // ab already-answered --card <id> --repeat-of <earlier card id> [--bot <name>]: tags a card as a repeat of an earlier card he
   // already answered. Capture only: the card's text, stamps and answer flow are untouched (its updated_at stays, like ab priority).
