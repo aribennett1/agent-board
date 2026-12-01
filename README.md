@@ -168,6 +168,18 @@ node --env-file=.env bin/ab.mjs answer <id> --action send --text "This is Eric's
 node --env-file=.env bin/ab.mjs answer <id> --action decline --by app
 ```
 
+### My PRs: what each one is waiting on
+
+Every open PR of Eric's on the My PRs tab shows a step strip (Draft, Ready, Approved), a lead "Waiting on: <who>" chip and small chips for everything else holding it up. The board works this out on each read (`src/my-pr-status.ts` is the model, `src/my-pr-inputs.ts` gathers the facts); nothing is stored. First match wins for who it waits on: an open card for Eric tied to the PR (its link, group, or the ROWS ticket in its title or branch), failing checks (by name), merge conflicts, open review comments or changes requested, a product question that is out, QA checking the latest push, a stacked base PR that is not merged, Engineer's note, Engineer's recent work, checks still running, and last reviewers (shown quietly). A PR with nothing from anyone for a day, and not just waiting on reviewers, is flagged as stalled.
+
+Engineer adds a one-line note whenever it acts on a PR:
+
+```
+ab pr-status <pr> --waiting-on <eric|product|qa|ci|base|engineer|reviewers> --note "..." [--card <id>] [--bot <name>]
+```
+
+`<pr>` is `2114`, `#2114`, `owner/repo#2114` or a pull URL (default repo `ROWSHR/rows-backend`). The note is stored in the board database (`pr_notes`, one row per PR, the newest wins) and shown on the row as "Engineer: <note> · 2h ago". What the board sees itself always decides who the PR waits on; the note decides only when nothing else does, and a note that points elsewhere is marked. A note older than a day, or older than the PR's last update, shows "note may be out of date". Set `AB_MY_PR_DIGEST=1` for one morning notice (9:00 AM ET, Monday to Friday, never on Shabbos) listing only the PRs waiting on Eric; it wakes no bot.
+
 ### Planner ticket glance
 
 The Home side panel's **Planner tickets** list shows one row per ticket the Planner is on, built by the server from board data and plan files (never written by a bot): the stage (PR open, With Engineer, QA plan review, Waiting on Eric, Waiting on product, Planning), how long since a bot last touched it ("2h 10m ago"), and "stalled" when Eric answered more than 30 minutes ago and no bot has acted since. Tickets are the ids in `planner-routed.txt` (next to the database, or `AB_PLANNER_ROUTED_FILE`) plus tickets with an open Planner card, or one answered or raised in the last 14 days. `plan.md` is read from `/workspace/plans` (or `AB_PLANS_DIR`) only for those tickets, and gives the row its title when it has a heading. The stage rules are in the header of `src/planner-glance.ts`.

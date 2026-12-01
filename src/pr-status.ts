@@ -62,6 +62,8 @@ export type PrFacts = {
 const latest = <T>(xs: T[]): T | undefined => xs[xs.length - 1];
 const maxIso = (xs: (string | undefined)[]): string => xs.filter((x): x is string => !!x).sort().pop() ?? '';
 const isMerge = (c: PrFacts['commits'][number]) => c.parents > 1;
+/** A stored short or full SHA names one of these heads (QA records and draft verdicts carry short SHAs). */
+export const shaCovers = (sha: string, ...heads: string[]): boolean => !!sha && heads.some((h) => h.startsWith(sha));
 
 export function classifyPr(f: PrFacts): PrStatus {
   const mine = f.reviews.filter((r) => r.author === f.me);
@@ -83,7 +85,7 @@ export function classifyPr(f: PrFacts): PrStatus {
 
   // QA's last look at the head we are on (a head that only merged the base counts as the last real commit).
   const realHead = [...f.commits].reverse().find((c) => !isMerge(c))?.oid ?? f.head;
-  const covers = (sha: string) => !!sha && (f.head.startsWith(sha) || realHead.startsWith(sha));
+  const covers = (sha: string) => shaCovers(sha, f.head, realHead);
   const record = f.qa.records.find((q) => covers(q.sha));
   const draftCovers = f.qa.draftVerdicts.some((v) => v.includes(f.head.slice(0, 9)) || v.includes(realHead.slice(0, 9)));
   const qaLook: string | null = record ? record.at : draftCovers ? 'draft' : null;

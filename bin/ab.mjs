@@ -131,6 +131,14 @@
 //   ab mypr '<json>' | ab mypr [-] < mine.json      replaces My PRs: [{"repo","number","title","link","state":"draft|ready|approved|
 //                                                      changes requested","ci"?:"passing|failing|pending|none","reviews"?:<int>}] -> {"ok","live","count"}
 //                                                      (ab glance keeps My PRs)
+//   ab pr-status <pr> --waiting-on <eric|product|qa|ci|base|engineer|reviewers> --note "..." [--card <id>] [--bot <name>]
+//                                                   Engineer: run it whenever you act on one of Eric's PRs. One line on who it waits on and why; the
+//                                                      newest note per PR replaces the older one. <pr>: 2114, #2114, owner/repo#2114 or a pull URL
+//                                                      (default repo ROWSHR/rows-backend). --note is 280 characters or fewer; --card (a card id on the
+//                                                      board) links the note to that card. My PRs shows it as "Engineer: <note> . 2h ago" and uses it
+//                                                      for "Waiting on" only when the board sees nothing itself (failing checks, an open card for Eric,
+//                                                      open review comments, merge conflicts, an unmerged base); a note over a day old, or older than
+//                                                      the PR's last update, shows "may be out of date" -> {"ok","pr","waiting_on","note","card","bot","set_at"}
 //   ab reviews [--replace] [-] < drafts.json        upserts drafted reviews by repo+pr: [{"repo","pr","verdict","notes"?,"done"?,
 //                                                      "comments":[{"id","severity":"high|medium|low","title"?,"path","line":<int>|null,
 //                                                      "start_line"?:<int below line, multi-line comment>,"head"?:<sha drafted at>,
@@ -295,6 +303,7 @@ import { adoptBot, boardOp, instrumentCli, openTelemetryDb, setRefusalRule, tele
 import { parseSpikeVerdict, saveSpikeVerdict, SPIKE_VERDICT_USAGE } from "../src/spike-verdict.ts";
 import { parseQaEscape, parseQaRecord, QA_ESCAPE_USAGE, QA_RECORD_USAGE, saveQaEscape, saveQaRecord } from "../src/qa-record.ts";
 import { turnHooks } from "../src/telemetry-turns.ts";
+import { parsePrNote, savePrNote } from "../src/pr-note.ts";
 
 // Telemetry (observational only: never changes output or exit codes; src/telemetry.ts, docs/telemetry.md).
 // Bot turns (CURSOR_REQUEST_ID + a bot identity) record whether the board changed per turn: src/telemetry-turns.ts, board DB only.
@@ -1529,6 +1538,13 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const u = save(f, f.b); const live = await waitServed((b) => b.updated_at === u);
   log({ op: "glance", live });
   console.log(JSON.stringify({ ok: true, live, counts: { waiting: g.waiting.length, tickets: g.tickets.length, others: others.length } }));
+} else if (cmd === "pr-status") {
+  if (!SQL) die(2, "pr-status: needs the board database (AB_FILE mode has no PR notes)");
+  const p = parsePrNote(args, process.env.AGENT_BOT || "Engineer");
+  if (!p.ok) die(2, p.error);
+  if (p.card) { let b = {}; try { b = JSON.parse(docGet("board") ?? "{}"); } catch {} if (!(b.decisions ?? []).some((d) => d.id === p.card)) die(5, "pr-status: no card " + p.card + " on the board"); }
+  const saved = savePrNote(sql(), p.repo, p.number, p, new Date());
+  console.log(JSON.stringify({ ok: true, ...saved }));
 } else if (cmd === "mypr") {
   // My PRs: replaces glance.mine with the user's own open PRs.
   const raw = args[0] === undefined || args[0] === "-" ? fs.readFileSync(0, "utf8") : args[0];
@@ -2438,5 +2454,5 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   log({ op: "project-refresh", milestones: r.milestones.length });
   console.log(JSON.stringify({ ok: true, milestones: r.milestones.length, totals, updated_at: updated }));
 } else {
-  die(2, "usage: ab raise|assistant|slack-draft|slack-posted|slack-error|answer|heal-answers|read|context|prune|notify|clear|restore|priority|glance|mypr|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|backfill-stamps|backfill-titles|project-refresh (see header of " + process.argv[1] + ")");
+  die(2, "usage: ab raise|assistant|slack-draft|slack-posted|slack-error|answer|heal-answers|read|context|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|backfill-stamps|backfill-titles|project-refresh (see header of " + process.argv[1] + ")");
 }

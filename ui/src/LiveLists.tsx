@@ -6,7 +6,8 @@ import { PR_DETAIL_PATH } from "./useLiveBoard";
 import { sortReviews } from "./reviewSort";
 import { ReviewSortLabels, useReviewSort } from "./ReviewSortControl";
 import { ReviewStatusBadge, WaitingOn } from "./PrStatus";
-import { ago, groupMine, groupOthers, groupTickets, isQaDrafted, isReviewRequested, linesChanged, mineOpenReasons, priorityName, type FeedLabel, type FeedMeta, type FeedPr, type FeedTicket, type Group } from "./liveLists";
+import { MyPrWait } from "./MyPrWait";
+import { ago, groupMine, groupOthers, groupTickets, isQaDrafted, isReviewRequested, linesChanged, priorityName, type FeedLabel, type FeedMeta, type FeedPr, type FeedTicket, type Group } from "./liveLists";
 
 // My tickets, My PRs and Others' PRs: compact rows grouped under plain headings, filled by the server's own timer.
 // A row shows the facts on two lines; the chevron opens the description and anything left to address.
@@ -56,7 +57,7 @@ function Groups<T>({ groups, empty, row }: { groups: Group<T>[]; empty: string; 
   );
 }
 
-type PrExtras = { badge?: (p: FeedPr) => ReactNode; extra?: (p: FeedPr) => ReactNode; needsYou?: (p: FeedPr) => boolean };
+type PrExtras = { badge?: (p: FeedPr) => ReactNode; extra?: (p: FeedPr) => ReactNode };
 
 // A row from an older feed may carry only title, author, who and link: fill the repo and number from the link.
 const withRef = (p: FeedPr): FeedPr => {
@@ -99,7 +100,7 @@ function PrRow({ p: raw, others, x }: { p: FeedPr; others: boolean; x: PrExtras 
   const unresolved = p.unresolved ?? [];
   const status = others ? p.pr_status : undefined;
   return (
-    <li className={open ? "live-row open" : "live-row"} data-pr={`${p.repo}/${p.number}`}>
+    <li className={`live-row${open ? " open" : ""}${!others && p.my_status ? ` wait-row-${p.my_status.waiting_on === "eric" ? "eric" : p.my_status.waiting_on === "reviewers" ? "calm" : "other"}` : ""}`} data-pr={`${p.repo}/${p.number}`}>
       <button type="button" className="chev-btn row-chev" aria-expanded={open} aria-label={open ? "Collapse" : "Expand"} onClick={() => setOpen((o) => !o)}>
         <span className="chev" aria-hidden="true" />
       </button>
@@ -109,10 +110,6 @@ function PrRow({ p: raw, others, x }: { p: FeedPr; others: boolean; x: PrExtras 
           <a className="live-title" href={p.link} target="_blank" rel="noopener noreferrer">{p.title}</a>
           <span className="live-chips">
             {status && <ReviewStatusBadge status={status} />}
-            {!others && x.needsYou?.(p) && <span className="reason-chip needs-you">Needs you</span>}
-            {!others && mineOpenReasons(p).map((r) => (
-              <span key={r} className="reason-chip">{r}</span>
-            ))}
             {x.badge?.(p)}
             {!others && (
               <>
@@ -138,6 +135,7 @@ function PrRow({ p: raw, others, x }: { p: FeedPr; others: boolean; x: PrExtras 
           <span className="when">{ago(p.updated_at)}</span>
         </div>
         {status && <WaitingOn status={status} />}
+        {!others && p.my_status && <MyPrWait status={p.my_status} />}
         {open && (
           <div className="live-body">
             {failing.length > 0 && <p className="live-fail">Failing checks: {failing.join(", ")}</p>}

@@ -19,3 +19,15 @@ export function prPath(link: string | undefined): string | undefined {
   const m = link?.match(/github\.com\/[^/]+\/([^/]+)\/pull\/(\d+)/);
   return m ? `${m[1]}/${m[2]}` : undefined;
 }
+
+/** "rows-backend/2019" from a GitHub URL, repo#2019 group, or pr:rows-backend/2019. */
+export function prIdentity(s?: string | null): string | null {
+  if (!s) return null;
+  const url = /github\.com\/[^/]+\/([^/]+)\/pull\/(\d+)/i.exec(s);
+  if (url) return `${url[1]}/${url[2]}`.toLowerCase();
+  const hash = /^([A-Za-z0-9._-]+)#(\d+)$/.exec(s.trim());
+  if (hash) return `${hash[1]}/${hash[2]}`.toLowerCase();
+  const slash = /^(?:pr:)?([A-Za-z0-9._-]+)[/:#](\d+)$/i.exec(s.trim());
+  if (slash) return `${slash[1]}/${slash[2]}`.toLowerCase();
+  return null;
+}

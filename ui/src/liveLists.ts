@@ -2,6 +2,7 @@
 // (board.feed), never from a bot. Grouping and counts live here so the view and the tests agree.
 
 import type { PrStatus } from "../../src/pr-status";
+import { waitRank, type MyPrStatus } from "../../src/my-pr-status";
 
 export type FeedLabel = { name: string; color?: string };
 export type FeedPr = {
@@ -27,6 +28,8 @@ export type FeedPr = {
   my_review?: { state: "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED" | null; submitted_at?: string | null; commit_oid?: string | null; stale?: boolean };
   /** What we did and what it waits on, worked out by the server (src/pr-status.ts). Others' PRs only. */
   pr_status?: PrStatus;
+  /** What one of Eric's own PRs is waiting on, worked out on each board read (src/my-pr-status.ts). My PRs only. */
+  my_status?: MyPrStatus;
   /** Other pending requested reviewers (user logins and team names). */
   other_requested?: string[];
   unresolved?: { author: string; path: string; body: string; url: string }[];
@@ -67,19 +70,7 @@ export const isQaDrafted = (p: Pick<FeedPr, "who" | "qa_drafted">) => p.qa_draft
 
 /** My PR that has work still open on GitHub (not a board "needs you" signal). */
 export const mineHasOpenItems = (p: FeedPr) => !isDraft(p) && (p.state === "changes requested" || p.ci === "failing" || (p.unresolved_count ?? 0) > 0);
-/** @deprecated alias kept for tests that still import the old name */
-export const mineNeedsAttention = mineHasOpenItems;
 
-/** Plain-words chips that say why a My PR sits in "Has open items". */
-export function mineOpenReasons(p: FeedPr): string[] {
-  const out: string[] = [];
-  if (p.state === "changes requested") out.push("changes requested");
-  const failed = p.checks?.failed ?? (p.ci === "failing" ? 1 : 0);
-  if (p.ci === "failing" || failed > 0) out.push(failed === 1 ? "1 failing check" : `${failed} failing checks`);
-  const n = p.unresolved_count ?? 0;
-  if (n > 0) out.push(n === 1 ? "1 unresolved comment" : `${n} unresolved comments`);
-  return out;
-}
 const isDraft = (p: FeedPr) => p.state === "draft";
 
 /** Checks passed, nothing open, not a draft: safe to approve (the old Reviews "Ready to approve" signal). */
@@ -87,13 +78,16 @@ export const readyToApprove = (p: FeedPr) => !isDraft(p) && p.ci === "passing" &
 
 const keep = <T,>(key: string, title: string, items: T[]): Group<T>[] => (items.length ? [{ key, title, items }] : []);
 
+/** 0 waiting on you, 1 needs someone (CI, Engineer, QA, product, a base PR), 2 only waiting on reviewers. A row without the server's status (an old feed) falls back to the open-items test. */
+export const mineRank = (p: FeedPr): 0 | 1 | 2 => (p.my_status ? waitRank(p.my_status) : mineHasOpenItems(p) ? 1 : 2);
+
+/** My PRs: waiting on you first, then everything that needs someone else, then the ones only reviewers hold. */
 export function groupMine(items: FeedPr[]): Group<FeedPr>[] {
-  const needs = items.filter(mineHasOpenItems);
-  const rest = items.filter((p) => !mineHasOpenItems(p));
+  const at = (r: number) => items.filter((p) => mineRank(p) === r);
   return [
-    ...keep("open", "Has open items", needs),
-    ...keep("review", "In review", rest.filter((p) => !isDraft(p))),
-    ...keep("draft", "Drafts", rest.filter(isDraft)),
+    ...keep("eric", "Waiting on you", at(0)),
+    ...keep("needs", "Needs someone", at(1)),
+    ...keep("reviewers", "Waiting on reviewers", at(2)),
   ];
 }
 
@@ -122,7 +116,9 @@ export function groupTickets(items: FeedTicket[]): Group<FeedTicket>[] {
 export const counts = (feed: { tickets: unknown[]; mine: FeedPr[]; others: FeedPr[] }) => ({
   tickets: feed.tickets.length,
   mine: feed.mine.length,
-  mineNeeds: feed.mine.filter(mineHasOpenItems).length,
+  /** The My PRs tab count: waiting on you plus everything that needs someone (not the reviewers-only ones). */
+  mineNeeds: feed.mine.filter((p) => mineRank(p) < 2).length,
+  mineEric: feed.mine.filter((p) => mineRank(p) === 0).length,
   others: feed.others.length,
   othersAsked: feed.others.filter(isReviewRequested).length,
 });
@@ -141,14 +137,4 @@ export function ago(iso: string | undefined, now: Date = new Date()): string {
   return m < 60 ? `${m}m ago` : m < 1440 ? `${Math.round(m / 60)}h ago` : `${Math.round(m / 1440)}d ago`;
 }
 
-/** "rows-backend/2019" from a GitHub URL, repo#2019 group, or pr:rows-backend/2019. */
-export function prIdentity(s?: string | null): string | null {
-  if (!s) return null;
-  const url = /github\.com\/[^/]+\/([^/]+)\/pull\/(\d+)/i.exec(s);
-  if (url) return `${url[1]}/${url[2]}`.toLowerCase();
-  const hash = /^([A-Za-z0-9._-]+)#(\d+)$/.exec(s.trim());
-  if (hash) return `${hash[1]}/${hash[2]}`.toLowerCase();
-  const slash = /^(?:pr:)?([A-Za-z0-9._-]+)[/:#](\d+)$/i.exec(s.trim());
-  if (slash) return `${slash[1]}/${slash[2]}`.toLowerCase();
-  return null;
-}
+export { prIdentity } from "./others";

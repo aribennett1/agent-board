@@ -3578,6 +3578,25 @@ a.live-title:hover { text-decoration: underline; }
 .waiting-on { font-size: 12.5px; font-weight: 500; }
 .waiting-on .waiting-label { font-weight: 700; }
 .waiting-on .waiting-rest { font-size: 11px; font-weight: 400; opacity: 0.8; }
+/* My PRs: stage strip, who it waits on, and the other things holding it up */
+.my-wait { margin-top: 4px; }
+.wait-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.stage-strip { display: inline-flex; list-style: none; margin: 0 4px 0 0; padding: 0; font-size: 11px; font-weight: 600; color: var(--faint); }
+.stage-strip li + li::before { content: "\203A"; margin: 0 5px; font-weight: 400; }
+.stage-strip li.done { color: var(--muted); }
+.stage-strip li.current { color: var(--cobalt); text-decoration: underline; text-underline-offset: 3px; }
+.wait-lead { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; }
+.wait-chip { font-size: 12px; font-weight: 600; color: var(--c-7c2d12); background: var(--c-ffedd5); border-radius: 99px; padding: 1px 8px; }
+.wait-chip small { font-weight: 500; }
+.wait-chip a { color: inherit; text-decoration: underline; }
+.wait-chip.who-eric { color: var(--high-text); background: var(--high-bg); }
+.wait-chip.who-reviewers { color: var(--muted); background: transparent; font-weight: 500; padding: 0; }
+.wait-chip.lead { font-size: 12.5px; }
+.wait-stalled { font-size: 11.5px; font-weight: 700; color: var(--high-text); }
+.wait-note { display: block; margin-top: 2px; font-size: 11px; color: var(--muted); }
+.live-row.wait-row-eric { border-left: 3px solid var(--high-text); }
+.live-row.wait-row-eric .wait-lead > b { color: var(--high-text); }
+.live-row.wait-row-calm { opacity: 0.75; }
 .live-line2.muted { font-size: 11.5px; }
 .live-line2.muted .lbl { font-size: 11px; opacity: 0.85; }
 

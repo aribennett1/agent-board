@@ -36,6 +36,7 @@ export const sameSha = triage.sameSha;
 export const choiceText = delivery.choiceText;
 export const slug = messages.slug;
 export const prPath = others.prPath;
+export const prIdentity = others.prIdentity;
 export const flattenBoard = delta.flattenBoard;
 export const fingerprint = delta.fingerprint;
 export const diffBoard = delta.diffBoard;

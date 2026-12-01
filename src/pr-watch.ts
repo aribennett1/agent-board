@@ -83,7 +83,7 @@ const clip = (s: unknown, n = SNIPPET) => {
   return t.length <= n ? t : `${t.slice(0, n - 1).trimEnd()}…`;
 };
 
-export const INSTRUCTION = `New feedback on Eric's open PRs. For each PR, raise a board card: a push-OK card if you have a fix ready, or a question card if the comment needs his call. Check Bugbot against the saved lesson before agreeing with it. For draft PRs, keep pushing each one toward ready for review, raising cards as you go. Never write to GitHub without his OK. ${NOTICE_TAIL}`;
+export const INSTRUCTION = `New feedback on Eric's open PRs. For each PR, raise a board card: a push-OK card if you have a fix ready, or a question card if the comment needs his call. Check Bugbot against the saved lesson before agreeing with it. For draft PRs, keep pushing each one toward ready for review, raising cards as you go. Never write to GitHub without his OK. Whenever you act on a PR, record who it waits on: ab pr-status <pr> --waiting-on <eric|product|qa|ci|base|engineer|reviewers> --note "one line". ${NOTICE_TAIL}`;
 
 /** Logins that never count: Eric's own account, plus AB_PRWATCH_IGNORE (the QA and Engineer logins if they post under their own). */
 export function ignoreList(extra: string[] = [], env: string | undefined = process.env.AB_PRWATCH_IGNORE): string[] {

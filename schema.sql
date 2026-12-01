@@ -336,3 +336,13 @@ CREATE TABLE IF NOT EXISTS slack_reply_seen (
   last_ts TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+-- Engineer's latest one-line note on each of Eric's PRs (ab pr-status, src/pr-note.ts): who the PR waits on and why. One row per PR (lower case owner/repo#n), the newest write wins.
+CREATE TABLE IF NOT EXISTS pr_notes (
+  pr TEXT PRIMARY KEY,
+  bot TEXT NOT NULL,
+  waiting_on TEXT NOT NULL CHECK (waiting_on IN ('eric','product','qa','ci','base','engineer','reviewers')),
+  note TEXT NOT NULL,
+  card TEXT,
+  set_at TEXT NOT NULL
+);

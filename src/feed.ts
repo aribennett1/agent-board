@@ -217,7 +217,7 @@ const STATUS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
 const STATUS_CONCURRENCY = 6;
 const QA_REPOS = new Set(['rows-backend']);
 
-const qaRecordsOf = (repoFull: string, pr: number) => withTelemetryDb((t) =>
+export const qaRecordsOf = (repoFull: string, pr: number) => withTelemetryDb((t) =>
   t.prepare('SELECT sha, MAX(recorded_at) AS at FROM qa_reviews WHERE repo = ? AND pr = ? GROUP BY sha').all(repoFull, pr) as { sha: string; at: string }[]) ?? [];
 
 /** The inputs of classifyPr for one Others' PR: the row, GitHub's detail and what the board knows of QA. */
