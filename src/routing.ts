@@ -91,3 +91,10 @@ export function routeWebhook(db: DatabaseSync, p: Json, derived: () => Json[], d
   const fresh = envFile ? asWebhook(vars.AGENT_BOARD_WEBHOOK_URL, vars.AGENT_BOARD_WEBHOOK_AUTH) : null;
   return { webhook: fresh ?? defaultHook, bot: bot ?? null, via: 'default' };
 }
+
+/** True when this bot has a webhook the board can post to (its own key, or Grok Bot's board hook). */
+export function hasWakeLink(db: DatabaseSync, bot: BoardBot, envFile?: string): boolean {
+  const route = routeWebhook(db, { event: 'bot.rewake', to_bot: bot }, () => [], null, envFile);
+  if (bot === 'Grok Bot') return !!route.webhook;
+  return route.via === 'bot' && !!route.webhook;
+}

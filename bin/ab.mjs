@@ -911,29 +911,29 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   // ab say --bot <name> --text "..." [--ref <card id or PR/ticket link>]: a bot's response that needs no answer, stored as a sidebar
   // NOTIFICATION (the same ui_notifications row and lifecycle as ab notify, plus a title when one fits). Never a card, never waits on Eric.
   const NO_QUESTION = ["--options", "--option", "--question", "--multi", "--multiSelect", "--allow-custom", "--priority", "--what-happens-after", "--context"];
-  for (const a of args) if (NO_QUESTION.includes(a.split("=")[0])) die(2, "say: " + a.split("=")[0] + " is not allowed: a statement has no options and no question (use ab raise to ask Eric something)", "say_has_question");
+  for (const a of args) if (NO_QUESTION.includes(a.split("=")[0])) dieRefuse(2, "say: " + a.split("=")[0] + " is not allowed: a statement has no options and no question (use ab raise to ask Eric something)", "say_has_question");
   const sayBot = flag(args, "--bot"), sayText = flag(args, "--text"), sayTitle = flag(args, "--title"), sayRef = flag(args, "--ref");
-  if (args.length) die(2, "say: unexpected argument " + args[0] + " (usage: ab say --bot <name> --text \"...\" [--title \"short complete line\"] [--ref <card id or PR/ticket link>])", "say_usage");
-  if (!BOARD_BOTS.has(sayBot)) die(2, "say: --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> is required", sayBot === undefined ? "no_bot" : "bad_bot");
+  if (args.length) dieRefuse(2, "say: unexpected argument " + args[0] + " (usage: ab say --bot <name> --text \"...\" [--title \"short complete line\"] [--ref <card id or PR/ticket link>])", "say_usage");
+  if (!BOARD_BOTS.has(sayBot)) dieRefuse(2, "say: --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> is required", sayBot === undefined ? "no_bot" : "bad_bot");
   adoptBot(sayBot);
-  if (typeof sayText !== "string" || !sayText.trim()) die(2, "say: --text is required (what you want Eric to know)", "say_no_text");
+  if (typeof sayText !== "string" || !sayText.trim()) dieRefuse(2, "say: --text is required (what you want Eric to know)", "say_no_text");
   const text = sayText.trim();
-  if (text.length > SAY_MAX) die(2, "say: text is " + text.length + " chars; keep it to " + SAY_MAX + " or fewer, in short paragraphs or bullets", "say_too_long");
+  if (text.length > SAY_MAX) dieRefuse(2, "say: text is " + text.length + " chars; keep it to " + SAY_MAX + " or fewer, in short paragraphs or bullets", "say_too_long");
   const para = paragraphError(text, "text");
-  if (para) die(2, "say: " + para, "long_paragraph");
-  if (words(text).length < 3) die(2, "say: text needs at least 3 plain words besides ids", "say_too_short");
+  if (para) dieRefuse(2, "say: " + para, "long_paragraph");
+  if (words(text).length < 3) dieRefuse(2, "say: text needs at least 3 plain words besides ids", "say_too_short");
   if (sayTitle !== undefined) {
-    if (typeof sayTitle !== "string" || !sayTitle.trim()) die(2, "say: --title is blank; pass a short complete line (100 visible chars or fewer) or leave it out", "say_bad_title");
+    if (typeof sayTitle !== "string" || !sayTitle.trim()) dieRefuse(2, "say: --title is blank; pass a short complete line (100 visible chars or fewer) or leave it out", "say_bad_title");
     const te = noticeTitleError(sayTitle);
-    if (te) die(2, "say: " + te + " (not truncated)", "say_bad_title");
+    if (te) dieRefuse(2, "say: " + te + " (not truncated)", "say_bad_title");
   }
   const linkErr = cardTicketLinkError({ text, ...(sayTitle !== undefined ? { title: sayTitle.trim() } : {}) });
-  if (linkErr) die(2, "say: " + linkErr, "ticket_link");
-  if (sayRef !== undefined && !(isHttp(sayRef) && !/\s/.test(sayRef)) && !ID_RE.test(sayRef)) die(2, "say: --ref must be an https link (PR or ticket) or the id of a card on the board", "bad_ref");
-  if (!SQL) die(2, "say: needs the SQLite board (unset AB_FILE)");
+  if (linkErr) dieRefuse(2, "say: " + linkErr, "ticket_link");
+  if (sayRef !== undefined && !(isHttp(sayRef) && !/\s/.test(sayRef)) && !ID_RE.test(sayRef)) dieRefuse(2, "say: --ref must be an https link (PR or ticket) or the id of a card on the board", "bad_ref");
+  if (!SQL) dieRefuse(2, "say: needs the SQLite board (unset AB_FILE)");
   lock();
   const f = load();
-  if (sayRef !== undefined && !isHttp(sayRef) && !cardKnown(f.b, sayRef)) die(2, "say: --ref " + sayRef + " is not a card on the board; give its link instead", "bad_ref");
+  if (sayRef !== undefined && !isHttp(sayRef) && !cardKnown(f.b, sayRef)) dieRefuse(2, "say: --ref " + sayRef + " is not a card on the board; give its link instead", "bad_ref");
   const at = new Date().toISOString();
   const title = noticeTitle(text, sayTitle) || null;
   let id;

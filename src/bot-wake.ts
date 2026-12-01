@@ -68,10 +68,11 @@ export type WakeTarget = {
 
 export const targetKey = (t: Pick<WakeTarget, 'kind' | 'bot' | 'item_key'>): string => `${t.kind}:${t.bot}:${t.item_key}`;
 
-/** Starts (or restarts) the clock for a wake target. Safe to call again for the same target: the newest wake wins. */
+/** Starts (or restarts) the clock for a wake target. An item already marked acted is left alone: a later wake must not wipe its proof or restart the clock. */
 export function recordWakeTarget(db: DatabaseSync, t: WakeTarget, at: string, retries = 0): void {
   const key = targetKey(t);
-  const old = db.prepare('SELECT notification_id FROM wake_targets WHERE key = ?').get(key) as { notification_id: number | null } | undefined;
+  const old = db.prepare('SELECT notification_id, state FROM wake_targets WHERE key = ?').get(key) as { notification_id: number | null; state: string } | undefined;
+  if (old?.state === 'acted') return;
   if (old?.notification_id != null) db.prepare('UPDATE ui_notifications SET cleared_at = ? WHERE id = ? AND cleared_at IS NULL').run(at, old.notification_id);
   db.prepare(`INSERT INTO wake_targets (key, kind, bot, item_key, pr, label, link, ask_ids, woken_at, retries, state, notification_id, updated_at, wake_kind, item_kind, item_ref, comment_id, branch_sha_at_wake)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', NULL, ?, ?, ?, ?, ?, ?)

@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import type { DeliverOpts } from './deliver.ts';
 import { etTime, makeBotSend, NOTICE_TAIL, shabbosGate, wakeBot, withWake, type WakeEntry } from './bot-wake.ts';
 import { commentCovered, commentIdOf, commentKey, ensurePlaceholder, placeholderId } from './pr-comment-card.ts';
-import { endTarget, type WakeTargetRow } from './rewake.ts';
+import { commentHasProof, commentProofAfter, endTarget, type WakeTargetRow } from './rewake.ts';
 import { tx } from './board.ts';
 import { loadAttentionConfig, loadDbPath } from './config.ts';
 import { migratePrWatch, open } from './db.ts';
@@ -33,8 +33,9 @@ import { errText, ghRun, startPoller } from './gh.ts';
 //   a wake with no act targets gets 'nothing'. A failed send leaves events pending for the next pass.
 //   Every attempt, ok or not, is also a row in bot_wake_log. An accepted wake is also a wake target per PR: src/rewake.ts wakes Engineer again if nothing from it lands on the board.
 // - It is an act wake (src/bot-wake.ts): each comment, review and failed check is its own item and wake target (`prc:<repo>/<pr>:<comment id>`, a review is `r<id>`),
-//   with the PR head SHA at the wake. A new commit on the PR branch, or a reply in that comment's thread by Eric's account (the bots post as aribennett1), proves
-//   the item(s) of that PR from this poll's data, with no extra GitHub call (settleProof); src/rewake.ts re-wakes an item without proof after 10 minutes.
+//   with the PR head SHA at the wake. settleProof proves a comment only from a later thread reply by Eric's account (the bots post as aribennett1) or from board
+//   proof for that comment; a failed check only when that same check is passing. A new commit is never itself completion (it only gives this pass fresh data).
+//   src/rewake.ts re-wakes an item without proof after 10 minutes, grouping due items per bot into one webhook.
 // - A comment or review that needs action (not an approval) and has a body also gets a placeholder card owned by Engineer, created in the same pass
 //   (engineer-prc-<pr>-<comment id>, src/pr-comment-card.ts); the item line tells Engineer to re-raise that id. An APPROVED review, with or without
 //   text, is an FYI wake only: no must-act item and no placeholder. Each pass also unions a paginated REST list of review comments, reviews and
@@ -114,7 +115,7 @@ export function isActEvent(f: { kind: Kind; state?: string; snippet?: string }):
 
 export const FYI_INSTRUCTION = `New approval(s) on Eric's open PRs. Nothing is needed from you unless you disagree. ${NOTICE_TAIL}`;
 
-export const INSTRUCTION = `New feedback on Eric's open PRs. Each comment or review above already has a placeholder card (the id after "->"). Handle every item: re-raise that SAME id with ab raise as a push-OK card if you have a fix ready, or as a question card if the comment needs his call (a new commit or a reply on the thread also counts). A failed check is handled by pushing a fix or telling Eric on the board. Check Bugbot against the saved lesson before agreeing with it. For draft PRs, keep pushing each one toward ready for review, raising cards as you go. Never write to GitHub without his OK. Whenever you act on a PR, record who it waits on: ab pr-status <pr> --waiting-on <eric|product|qa|ci|base|engineer|reviewers> --note "one line". ${NOTICE_TAIL}`;
+export const INSTRUCTION = `New feedback on Eric's open PRs. Each comment or review above already has a placeholder card (the id after "->"). Handle every item: re-raise that SAME id with ab raise as a push-OK card if you have a fix ready, or as a question card if the comment needs his call. An \`ab say --ref\` with that id, a reply on the thread, or a passing check for a failed check also counts. A new commit alone does not. A failed check is handled by pushing a fix or telling Eric on the board. Check Bugbot against the saved lesson before agreeing with it. For draft PRs, keep pushing each one toward ready for review, raising cards as you go. Never write to GitHub without his OK. Whenever you act on a PR, record who it waits on: ab pr-status <pr> --waiting-on <eric|product|qa|ci|base|engineer|reviewers> --note "one line". ${NOTICE_TAIL}`;
 
 /** Logins that never count: Eric's own account, plus AB_PRWATCH_IGNORE (the QA and Engineer logins if they post under their own). */
 export function ignoreList(extra: string[] = [], env: string | undefined = process.env.AB_PRWATCH_IGNORE): string[] {
@@ -133,6 +134,8 @@ export type Found = {
   bugbot: boolean;
   /** ...and the thread is unresolved with no reply from anyone but Bugbot: it must reach Engineer once, seeded or not. */
   open: boolean;
+  /** GitHub createdAt / submittedAt, when known. */
+  created_at?: string;
 };
 
 /** Everything on one PR that could be an event, before the ignore list and the seen check. */
@@ -146,7 +149,7 @@ export function eventsOf(pr: Json): Found[] {
       if (!c?.url) return;
       const author = c.author?.login ?? 'unknown';
       const bugbot = i === 0 && isBugbot(author);
-      out.push({ ...base, kind: 'review_comment', ext_id: String(c.url), author, url: String(c.url), snippet: clip(c.body), path: t.path ?? null, line: t.line ?? t.originalLine ?? null, outdated: !!t.isOutdated, bugbot, open: bugbot && open });
+      out.push({ ...base, kind: 'review_comment', ext_id: String(c.url), author, url: String(c.url), snippet: clip(c.body), path: t.path ?? null, line: t.line ?? t.originalLine ?? null, outdated: !!t.isOutdated, bugbot, open: bugbot && open, created_at: c.createdAt ? String(c.createdAt) : undefined });
     });
   }
   for (const r of pr?.reviews?.nodes ?? []) {
@@ -154,11 +157,11 @@ export function eventsOf(pr: Json): Found[] {
     const body = clip(r.body);
     // A plain COMMENTED review with no text only wraps its line comments, which count on their own.
     if (!body && !['APPROVED', 'CHANGES_REQUESTED'].includes(r.state)) continue;
-    out.push({ ...base, kind: 'review', ext_id: String(r.url), author: r.author?.login ?? 'unknown', url: String(r.url), snippet: body ? `${r.state}: ${body}`.slice(0, SNIPPET) : String(r.state), body: !!body, state: r.state ? String(r.state) : undefined });
+    out.push({ ...base, kind: 'review', ext_id: String(r.url), author: r.author?.login ?? 'unknown', url: String(r.url), snippet: body ? `${r.state}: ${body}`.slice(0, SNIPPET) : String(r.state), body: !!body, state: r.state ? String(r.state) : undefined, created_at: r.submittedAt ? String(r.submittedAt) : undefined });
   }
   for (const c of pr?.comments?.nodes ?? []) {
     if (!c?.url || isIssueBot(c.author?.login, c.author?.__typename)) continue;
-    out.push({ ...base, kind: 'issue_comment', ext_id: String(c.url), author: c.author?.login ?? 'unknown', url: String(c.url), snippet: clip(c.body) });
+    out.push({ ...base, kind: 'issue_comment', ext_id: String(c.url), author: c.author?.login ?? 'unknown', url: String(c.url), snippet: clip(c.body), created_at: c.createdAt ? String(c.createdAt) : undefined });
   }
   const sha = String(pr?.headRefOid ?? '');
   for (const c of pr?.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? []) {
@@ -202,17 +205,17 @@ async function ghAllComments(repo: string, n: number): Promise<Found[]> {
   for (const c of await list(`pulls/${n}/comments`)) {
     if (!c?.html_url) continue;
     const line = c.line ?? c.original_line ?? null;
-    out.push({ ...base, kind: 'review_comment', ext_id: String(c.html_url), author: c.user?.login ?? 'unknown', url: String(c.html_url), snippet: clip(c.body), path: c.path ?? null, line, outdated: c.line == null && c.original_line != null });
+    out.push({ ...base, kind: 'review_comment', ext_id: String(c.html_url), author: c.user?.login ?? 'unknown', url: String(c.html_url), snippet: clip(c.body), path: c.path ?? null, line, outdated: c.line == null && c.original_line != null, created_at: c.created_at ? String(c.created_at) : undefined });
   }
   for (const r of await list(`pulls/${n}/reviews`)) {
     if (!r?.html_url) continue;
     const body = clip(r.body);
     if (!body && !['APPROVED', 'CHANGES_REQUESTED'].includes(r.state)) continue;
-    out.push({ ...base, kind: 'review', ext_id: String(r.html_url), author: r.user?.login ?? 'unknown', url: String(r.html_url), snippet: body ? `${r.state}: ${body}`.slice(0, SNIPPET) : String(r.state), body: !!body, state: r.state ? String(r.state) : undefined });
+    out.push({ ...base, kind: 'review', ext_id: String(r.html_url), author: r.user?.login ?? 'unknown', url: String(r.html_url), snippet: body ? `${r.state}: ${body}`.slice(0, SNIPPET) : String(r.state), body: !!body, state: r.state ? String(r.state) : undefined, created_at: (r.submitted_at ?? r.created_at) ? String(r.submitted_at ?? r.created_at) : undefined });
   }
   for (const c of await list(`issues/${n}/comments`)) {
     if (!c?.html_url || isIssueBot(c.user?.login, c.user?.type)) continue;
-    out.push({ ...base, kind: 'issue_comment', ext_id: String(c.html_url), author: c.user?.login ?? 'unknown', url: String(c.html_url), snippet: clip(c.body) });
+    out.push({ ...base, kind: 'issue_comment', ext_id: String(c.html_url), author: c.user?.login ?? 'unknown', url: String(c.html_url), snippet: clip(c.body), created_at: c.created_at ? String(c.created_at) : undefined });
   }
   return out;
 }
@@ -229,7 +232,7 @@ const ghList = async (): Promise<PrRef[]> => {
 const metaGet = (db: DatabaseSync, key: string) => (db.prepare('SELECT value FROM pr_watch_meta WHERE key = ?').get(key) as { value: string } | undefined)?.value;
 
 /** What the wake shows besides author, link and snippet, kept with the row so a retry carries it too. */
-const detailOf = (f: Found) => JSON.stringify({ path: f.path, line: f.line, outdated: f.outdated, check: f.check, sha: f.sha, run: f.run, body: f.body, state: f.state });
+const detailOf = (f: Found) => JSON.stringify({ path: f.path, line: f.line, outdated: f.outdated, check: f.check, sha: f.sha, run: f.run, body: f.body, state: f.state, created_at: f.created_at ?? null });
 
 const MAX_NOTICE_CHECKS = 5;
 
@@ -241,23 +244,67 @@ export function failNotice(link: string, number: number, checks: { name: string;
   return `[#${number}](${link}) ${shown}${more} failed at ${etTime(now)}. Engineer is on it.\n\n${NOTICE_TAIL}`;
 }
 
+
+/** Board proof for this comment, after it existed: do not reopen or re-send it, even if a later wake reset its target. */
+function commentAlreadyProven(db: DatabaseSync, url: string | null | undefined, pr: string, b?: Json): boolean {
+  const id = url ? commentIdOf(url) : null;
+  if (!id || !url) return false;
+  return commentHasProof(db, b ?? loadBoard(db), { bot: 'Engineer', pr, link: url, comment_id: id });
+}
+
+function loadBoard(db: DatabaseSync): Json {
+  const row = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
+  try { return row ? JSON.parse(row.json) : { decisions: [] }; } catch { return { decisions: [] }; }
+}
+
+/** The check name stored in a failed-check wake target key (`chk:repo/n:name`). */
+const checkNameOf = (t: { item_key: string; item_kind?: string | null }): string | null => {
+  if (t.item_kind !== 'check') return null;
+  const m = /^chk:[^/]+\/\d+:(.+)$/.exec(t.item_key);
+  return m ? m[1] : null;
+};
+
+const PASSED_RUN = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
+const PASSED_STATUS = new Set(['SUCCESS']);
+
+/** True when this named check (or status context) is passing on the PR data we already have. */
+function checkPassed(data: Json, name: string): boolean {
+  for (const c of data?.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? []) {
+    if (c?.__typename === 'CheckRun' && c.name === name) return PASSED_RUN.has(String(c.conclusion ?? ''));
+    if (c?.__typename === 'StatusContext' && c.context === name) return PASSED_STATUS.has(String(c.state ?? ''));
+  }
+  return false;
+}
+
 /**
- * Proof from this poll's own data (no extra GitHub call): an act item of this PR that was woken is handled when the head SHA is no longer the one at its wake
- * (a new commit on the branch), or, for a comment, when its thread has a later reply by Eric's account or an ignored account (a bot's own login, AB_PRWATCH_IGNORE).
- * Each item is judged alone: a reply in one thread never closes another comment's item.
+ * Proof from this poll's own data (no extra GitHub call), judged per item.
+ * A comment is handled only when its own thread has a later reply by Eric's account or an ignored account, or when the board
+ * already has proof for that comment (a say, re-raise or reply naming it). A failed check is handled only when that same
+ * check is passing. A new commit on the branch is never itself completion: it only gives this pass fresh data to verify.
  */
 export function settleProof(db: DatabaseSync, pr: string, data: Json, at: string, ignore: Set<string> = new Set(ignoreList())): string[] {
   const rows = db.prepare("SELECT key, kind, bot, item_key, pr, label, link, ask_ids, woken_at, retries, notification_id, wake_kind, item_kind, item_ref, comment_id, branch_sha_at_wake FROM wake_targets WHERE state = 'waiting' AND kind = 'pr' AND pr = ? AND wake_kind = 'act'").all(pr) as WakeTargetRow[];
-  const head = data?.headRefOid ? String(data.headRefOid) : null;
   const closed: string[] = [];
+  let board: Json | undefined;
+  const boardDoc = (): Json => {
+    if (board) return board;
+    const row = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
+    try { board = row ? JSON.parse(row.json) : { decisions: [] }; } catch { board = { decisions: [] }; }
+    return board!;
+  };
   for (const t of rows) {
-    let proof = !!(t.branch_sha_at_wake && head && head !== t.branch_sha_at_wake);
-    if (!proof && t.comment_id && t.link) {
+    let proof = false;
+    const check = checkNameOf(t);
+    if (check) proof = checkPassed(data, check);
+    else if (t.comment_id && t.link) {
+      const after = commentProofAfter(db, t.link, t.woken_at);
+      const afterMs = Date.parse(after);
       for (const th of data?.reviewThreads?.nodes ?? []) {
         const cs: Json[] = th?.comments?.nodes ?? [];
         if (!cs.some((c) => c?.url === t.link)) continue;
-        proof = cs.some((c) => ignore.has(String(c?.author?.login ?? '').toLowerCase()) && Date.parse(c.createdAt) > Date.parse(t.woken_at));
+        proof = cs.some((c) => ignore.has(String(c?.author?.login ?? '').toLowerCase()) && Date.parse(c.createdAt) > afterMs);
       }
+      if (!proof) proof = commentHasProof(db, boardDoc(), t);
     }
     if (proof) { endTarget(db, t, 'acted', at); closed.push(t.item_key); }
   }
@@ -327,7 +374,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
         if (!row.sent_at) {
           db.prepare('UPDATE pr_watch_seen SET detail = ? WHERE pr = ? AND kind = ? AND ext_id = ?').run(detail, key, f.kind, f.ext_id);
           item('retry');
-        } else if ((row.delivery === 'seeded' && f.open) || (f.kind !== 'failed_check' && f.body && isActEvent(f) && !commentCovered(db, f.url, ref.number) && (row.delivery !== 'seeded' || !isBugbot(f.author)))) {
+        } else if ((row.delivery === 'seeded' && f.open) || (f.kind !== 'failed_check' && f.body && isActEvent(f) && !commentCovered(db, f.url, ref.number) && !commentAlreadyProven(db, f.url, key) && (row.delivery !== 'seeded' || !isBugbot(f.author)))) {
           // Uncovered human comments, seeded or sent: the first-pass seed buried real feedback, and pre-placeholder 'sent' rows never got a card.
           // Bugbot stays on the existing open-thread path only. A card that already names the comment is left alone.
           db.prepare('UPDATE pr_watch_seen SET sent_at = NULL, delivery = NULL, detail = ? WHERE pr = ? AND kind = ? AND ext_id = ?').run(detail, key, f.kind, f.ext_id);
@@ -398,6 +445,23 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
   };
 
   const sendBunch = async (rows: Row[], kind: 'act' | 'fyi', instruction: string) => {
+    if (!rows.length) return false;
+    const board = loadBoard(db);
+    const keep: Row[] = [];
+    for (const r of rows) {
+      if (kind === 'act' && commentAlreadyProven(db, r.url, r.pr, board)) {
+        markSent([r]);
+        const id = commentIdOf(r.url ?? '');
+        if (id) {
+          const itemKey = commentKey(r.pr.split('#')[0], Number(r.pr.split('#')[1]), id);
+          const t = db.prepare(`SELECT key, kind, bot, item_key, pr, label, link, ask_ids, woken_at, retries, notification_id, wake_kind, item_kind, item_ref, comment_id, branch_sha_at_wake FROM wake_targets WHERE item_key = ? AND state = 'waiting'`).get(itemKey) as WakeTargetRow | undefined;
+          if (t) endTarget(db, t, 'acted', at);
+        }
+        continue;
+      }
+      keep.push(r);
+    }
+    rows = keep;
     if (!rows.length) return false;
     const { groups, refs, list, entries } = build(rows);
     const payload: PrWatchPayload = { event: 'pr.watch', to_bot: 'Engineer', agent_id: deps.agentId ?? loadAttentionConfig().engineerAgentId, text: wakeText(list), prs: list, instruction, read_more: 'ab context --bot Engineer' };

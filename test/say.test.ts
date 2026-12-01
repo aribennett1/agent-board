@@ -80,8 +80,11 @@ test('say lints the text like raise: bare #NNNN and ticket refs, length, empty, 
   const db = fresh();
   const bad = (args: string[], re: RegExp) => {
     const r = ab(db, 'say', ...args);
+    assert.notEqual(r.code, 0, args.join(' '));
     assert.equal(r.code, 2, args.join(' '));
     assert.match(r.stderr, re);
+    assert.match(r.stderr, /NOT POSTED/);
+    assert.equal(r.out, null);
   };
   bad(['--bot', 'QA', '--text', 'Fixed it in #2014 and the build is green again.'], /link PRs as \[#2014\]/);
   bad(['--bot', 'QA', '--text', 'This one is for ROWS-5207 and it is done now.'], /link tickets as \[ROWS-5207\]/);
@@ -93,6 +96,20 @@ test('say lints the text like raise: bare #NNNN and ticket refs, length, empty, 
   bad(['--text', TEXT], /--bot/);
   assert.equal(ab(db, 'say', '--bot', 'QA', '--text', `Fixed it in [#2014](${PR}) and the build is green.`).code, 0);
   assert.equal(notices(db).length, 1, 'refused says write nothing');
+});
+
+test('a say refusal exits non-zero with NOT POSTED and no ok:true, including a bare PR link and a long paragraph', () => {
+  const db = fresh();
+  const bare = ab(db, 'say', '--bot', 'QA', '--text', 'Fixed it in #2014 and the build is green again.');
+  assert.notEqual(bare.code, 0);
+  assert.match(bare.stderr, /NOT POSTED/);
+  assert.match(bare.stderr, /link PRs as \[#2014\]/);
+  assert.equal(bare.out, null);
+  const para = ab(db, 'say', '--bot', 'QA', '--text', 'word '.repeat(70));
+  assert.equal(para.code, 2);
+  assert.match(para.stderr, /NOT POSTED/);
+  assert.match(para.stderr, /paragraph of/);
+  assert.deepEqual(notices(db), []);
 });
 
 test('say rejects options and question flags with a clear error', () => {

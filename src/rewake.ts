@@ -3,8 +3,9 @@ import { askTarget } from './context.ts';
 import { hydrateRows } from './review-rows.ts';
 import { deliverToBot, type DeliverOpts } from './deliver.ts';
 import { afterShabbos, etTime, inShabbos, NOTICE_TAIL, recordWakeTarget, wakeBot, type WakeItem, type WakeKind, type WakeTarget } from './bot-wake.ts';
-import { cardNamesComment, placeholderId } from './pr-comment-card.ts';
-import { writeCard } from './card-write.ts';
+import { cardNamesComment, namesComment, placeholderId } from './pr-comment-card.ts';
+import { cardEverExisted, writeCard } from './card-write.ts';
+import { hasWakeLink } from './routing.ts';
 import { createHash } from 'node:crypto';
 import type { BoardBot } from '../ui/src/raisedBy.ts';
 import { rewakeEvent } from './telemetry-board.ts';
@@ -18,13 +19,15 @@ import { allPosts } from './bot-posts.ts';
 //   clear, supersede or answer on the card (or a follow-up card in the same group), a notify or an `ab say` notification linking it (handledAfter). For a PR, any
 //   raise, reply, notify, review-status or clear by that bot that names the PR by card id, group, card_ref, link or pr.
 // - Every target is one item (an answer key, a card, a ticket, or one PR comment) with its own wake_kind. A must-act item (act) has no proof 10 minutes
-//   after its wake (ACT_RETRY_MS): wake that bot again for just that item (an act wake listing only it), up to 3 retries, 10 minutes apart. An fyi item
+//   after its wake (ACT_RETRY_MS): wake that bot again, grouping every due item for the same bot into one webhook, up to 3 retries, 10 minutes apart. An fyi item
 //   keeps the 30 minute backstop (REWAKE_AFTER_MS). One item's proof never closes another item.
 //   Every attempt is a bot_wake_log row (task rewake) and gets one notification for Eric naming the bot, what it was for and the next try in ET.
 //   A webhook that refuses still uses up a retry. After the 3rd retry and one more quiet interval: an act item raises ONE card to Eric from Grok Bot
 //   (grok-stuck-<bot>-<hash of the item>, high priority, ending in NOTICE_TAIL; raising it again is a no-op); an fyi item gets a last notice.
-// - A PR comment item is also proved from pr-watch's own poll (src/pr-watch.ts settleProof: a new commit on the branch, or a reply by Eric's account in that thread),
-//   or here by a card, say or notify naming that comment (its URL or id), or by Engineer re-raising the comment's placeholder card id.
+// - A missing webhook fails loudly once per bot (grok-no-wake-link-<slug>) and does not burn retries or raise a stuck card; targets stay waiting until the link exists.
+// - A PR comment item is also proved from pr-watch's own poll (src/pr-watch.ts settleProof: a later thread reply by Eric's account, or board proof for that comment; a failed
+//   check only when that same check is passing; a new commit is never itself completion),
+//   or here by a card, say or notify naming that comment (its URL, id, or placeholder card id engineer-prc-<pr>-<commentid>), or by Engineer re-raising that id.
 // - The notification is cleared when the bot acts. Targets and their retries live in wake_targets, so restarts never repeat or lose one.
 // - An answer's first re-wake is found here (ask_rewakes keeps the outcome per ask id); watcher wakes register through sendWake.
 // - Nothing fires on a closed item (card gone, cleared or superseded; draft comment posted, skipped or done).
@@ -276,34 +279,95 @@ const prItem = (t: Target): Item => ({ key: t.item_key, pr: t.pr, strictBot: tru
 /** The one item a re-wake of this target lists. */
 const itemOfTarget = (t: Target): WakeItem => ({ key: t.item_key, kind: t.item_kind ?? (t.kind === 'pr' ? 'pr' : 'answer'), ref: t.item_ref ?? t.label, link: t.link });
 
+/** The earliest time proof can count for this comment: its GitHub created_at (in pr_watch_seen.detail), else first_seen, else the wake. */
+export function commentProofAfter(db: DatabaseSync, link: string | null | undefined, wokenAt?: string): string {
+  if (link) {
+    const row = db.prepare('SELECT first_seen, detail FROM pr_watch_seen WHERE url = ?').get(link) as { first_seen: string; detail: string | null } | undefined;
+    if (row) {
+      try {
+        const d = row.detail ? JSON.parse(row.detail) : {};
+        if (typeof d.created_at === 'string' && d.created_at) return d.created_at;
+      } catch { /* use first_seen */ }
+      if (row.first_seen) return row.first_seen;
+    }
+  }
+  return wokenAt ?? '';
+}
+
 /**
- * Proof that one PR comment item was handled since its wake, by the bot's own write: Engineer re-raising the comment's placeholder card id, a card that names the
- * comment (its URL or id) raised, replied on, superseded or cleared, or an `ab say` / `ab notify` note linking it. (A new commit or a reply on the thread is proved from
- * pr-watch's poll.) Nothing about another comment, or the PR as a whole, counts.
+ * Proof that one PR comment item was handled after the comment existed, by the bot's own write: Engineer re-raising the
+ * placeholder card id, a card that names the comment, or an `ab say` / `ab notify` with the comment URL or that placeholder id
+ * as --ref or in the text. (A new commit or a reply on the thread is proved from pr-watch's poll.) A later wake must not
+ * ignore proof that landed before it. Nothing about another comment, or the PR as a whole, counts.
  */
-function commentHandled(db: DatabaseSync, b: Json, t: Target): boolean {
+export function commentHasProof(db: DatabaseSync, b: Json, t: { bot: string; pr?: string | null; link?: string | null; comment_id?: string | null; woken_at?: string }): boolean {
   const n = Number(t.pr?.split('#')[1]);
   const id = t.comment_id;
   if (!id || !t.link || !Number.isInteger(n)) return false;
+  const after = commentProofAfter(db, t.link, t.woken_at);
   const cards: Json[] = (b.decisions ?? []).filter((d: Json) => cardNamesComment(d, t.link!, id, n));
   const mine = new Set(cards.map((d) => d.id));
   const ph = cards.find((d) => d.id === placeholderId(n, id));
-  if (ph && typeof ph.reraised_at === 'string' && ph.reraised_at > t.woken_at) return true;
-  const rows = db.prepare("SELECT json FROM ui_log WHERE json_extract(json, '$.at') > ? ORDER BY id").all(t.woken_at) as { json: string }[];
+  if (ph && typeof ph.reraised_at === 'string' && ph.reraised_at > after) return true;
+  const rows = db.prepare("SELECT json FROM ui_log WHERE json_extract(json, '$.at') > ? ORDER BY id").all(after) as { json: string }[];
   for (const r of rows) {
     let e: Json;
     try { e = JSON.parse(r.json); } catch { continue; }
     if (e.by === 'script' || (typeof e.bot === 'string' && e.bot.toLowerCase() !== t.bot.toLowerCase())) continue;
     const card = e.op === 'reply' || e.op === 'ticket' ? String(e.key ?? '').replace(/^decision:/, '') : e.id;
     if (['reply', 'raise', 'assistant', 'slack-draft', 'clear', 'supersede', 'priority'].includes(e.op) && mine.has(card)) return true;
+    if (e.op === 'say' && (namesComment(e.ref ?? e.link, t.link!, id, n) || namesComment(e.text, t.link!, id, n))) return true;
   }
-  const re = new RegExp(`(?:discussion_r|issuecomment-|pullrequestreview-)${id.replace(/^r/, '')}(?!\\d)`);
-  for (const nt of db.prepare('SELECT text, link FROM ui_notifications WHERE bot = ? AND created_at > ?').all(t.bot, t.woken_at) as Json[]) {
+  for (const nt of db.prepare('SELECT text, link FROM ui_notifications WHERE bot = ? AND created_at > ?').all(t.bot, after) as Json[]) {
     if (String(nt.text).endsWith(NOTICE_TAIL)) continue;
-    if (typeof nt.link === 'string' && (nt.link === t.link || re.test(nt.link))) return true;
-    if (String(nt.text).includes(t.link)) return true;
+    if (namesComment(nt.link, t.link!, id, n) || namesComment(nt.text, t.link!, id, n)) return true;
   }
   return false;
+}
+
+function commentHandled(db: DatabaseSync, b: Json, t: Target): boolean {
+  return commentHasProof(db, b, t);
+}
+
+/** Sends reminder `n` for one or more due targets of the same bot as a single webhook. */
+async function attemptMany(db: DatabaseSync, b: Json, now: Date, send: RewakeSend, group: { t: Target; n: number }[]): Promise<boolean> {
+  if (!group.length) return false;
+  if (group.length === 1) return attempt(db, b, now, send, group[0].t, group[0].n);
+  const at = now.toISOString();
+  const bot = group[0].t.bot;
+  const items = group.map((g) => itemOfTarget(g.t));
+  const asks: Json[] = [];
+  for (const g of group) {
+    if (g.t.kind !== 'ask') continue;
+    asks.push(...((b.asks ?? []) as Json[]).filter((a: Json) => (JSON.parse(g.t.ask_ids) as string[]).includes(a?.id)));
+  }
+  const labels = group.map((g) => g.t.label);
+  const what = labels.length <= 3 ? labels.join(', ') : `${labels.slice(0, 3).join(', ')} and ${labels.length - 3} more`;
+  const n = Math.max(...group.map((g) => g.n));
+  const allAsk = group.every((g) => g.t.kind === 'ask') && asks.length > 0;
+  const payload = allAsk
+    ? rewakePayload(bot, what, group[0].t.item_key, group[0].t.link, asks, n)
+    : botRewakePayload(bot, what, group[0].t.item_key, group[0].t.link, n);
+  const kind: WakeKind = payload.event === 'ask.rewake' || group.some((g) => g.t.wake_kind === 'act') ? 'act' : group[0].t.wake_kind;
+  const refs = [...new Set(group.map((g) => (g.t.kind === 'pr' ? g.t.pr! : g.t.item_key))), `reminder ${n}`];
+  const ok = await wakeBot<RewakePayload | BotRewakePayload>({
+    db, send, kind, items, track: false, payload, task: 'rewake', bot: bot.toLowerCase(), at, refs,
+    okLine: `rewake: woke ${bot} again on ${group.length} items (reminder ${n} of ${MAX_RETRIES})`,
+    failLine: `rewake: ${bot}'s webhook did not accept reminder ${n} of ${MAX_RETRIES} on ${group.length} items`,
+  });
+  const every = Math.min(...group.map((g) => retryMsOf(g.t.wake_kind)));
+  const next = group.some((g) => g.n < MAX_RETRIES) ? `Next retry about ${etTime(afterShabbos(new Date(now.getTime() + every)))}.` : 'Last try.';
+  const mins = Math.round(every / 60_000);
+  const text = ok
+    ? `${bot} did not act ${mins} minutes after its last wake. Woke it again on ${what}: reminder ${n} of ${MAX_RETRIES}. ${next} Nothing needed from you. ${NOTICE_TAIL}`
+    : `${bot}'s webhook did not accept reminder ${n} of ${MAX_RETRIES} on ${what}. ${next} Nothing needed from you. ${NOTICE_TAIL}`;
+  const noteId = notify(db, text, group[0].t.link, at);
+  for (const g of group) {
+    clearNotice(db, g.t.notification_id, at);
+    db.prepare('UPDATE wake_targets SET retries = ?, woken_at = ?, notification_id = ?, updated_at = ? WHERE key = ?').run(g.n, at, noteId, at, g.t.key);
+    rewakeEvent(ok ? 'woken' : 'wake-refused', { askId: g.t.key, bot, itemKey: g.t.item_key, link: g.t.link, attempts: g.n, at });
+  }
+  return ok;
 }
 
 /** Sends reminder number `n` for the target as a wake listing just that item, logs it, tells Eric once (replacing the notice for the miss before), and restarts the clock. */
@@ -332,6 +396,7 @@ async function attempt(db: DatabaseSync, b: Json, now: Date, send: RewakeSend, t
   rewakeEvent(ok ? 'woken' : 'wake-refused', { askId: t.key, bot: t.bot, itemKey: t.item_key, link: t.link, attempts: n, at });
   return ok;
 }
+
 
 /** Ends a target: its notice is cleared (the bot acted or the item closed) or replaced by the last notice (gave up). */
 export function endTarget(db: DatabaseSync, t: Pick<Target, 'key' | 'kind' | 'bot' | 'item_key' | 'label' | 'link' | 'ask_ids' | 'notification_id'>, state: 'acted' | 'closed' | 'gave-up', at: string) {
@@ -369,9 +434,27 @@ function raiseStuck(db: DatabaseSync, t: Target, now: Date): boolean {
   return r.ok || r.reason !== 'invalid';
 }
 
-/** Follows every waiting target: stop when the bot acted, wake again after the item's quiet interval (10 minutes act, 30 fyi), give up after the 3rd retry. Never in Shabbos. */
+export const noWakeLinkCardId = (bot: string): string => `grok-no-wake-link-${slug(bot)}`;
+
+/** One card per bot when it has no wake webhook: do not retry silently or raise a stuck card. */
+function raiseNoWakeLink(db: DatabaseSync, bot: BoardBot, now: Date): void {
+  const id = noWakeLinkCardId(bot);
+  if (cardEverExisted(db, id)) return;
+  const r = writeCard(db, {
+    id, raised_by: 'Grok Bot', priority: 'high',
+    title: clip(`${bot} has no wake link`, 60),
+    context: `The board has no wake URL for ${bot}, so reminders to it cannot be sent. They are paused until that link is added (${bot === 'dr eggbot' ? 'AB_WEBHOOK_URL_EGGBOT' : 'AB_WEBHOOK_URL_' + bot.toUpperCase().replace(/ /g, '_')}).\n\n${NOTICE_TAIL}`,
+    question: `The board cannot wake ${bot}. Who will add its wake link?`,
+    what_happens_after: 'Reminders stay paused until the wake link is in place. Nothing else is needed from you if the bot is adding it.',
+    options: [{ id: 'ok', label: 'OK, I will add it' }, { id: 'bot', label: 'The bot is adding it' }],
+  }, now);
+  if (!r.ok && r.reason === 'invalid') console.error(`rewake: no-wake-link card for ${bot} refused: ${r.detail}`);
+  notify(db, `${bot} has no wake link, so the board is not sending it reminders. Nothing needed from you if the bot is adding the link. ${NOTICE_TAIL}`, null, now.toISOString());
+}
+
 async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json): Promise<void> {
   const at = now.toISOString();
+  const due: { t: Target; n: number }[] = [];
   for (const t of db.prepare(`SELECT ${TARGET_COLS} FROM wake_targets WHERE state = 'waiting' ORDER BY rowid`).all() as Target[]) {
     let acted: boolean;
     if (t.kind === 'ask') {
@@ -391,7 +474,21 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
       endTarget(db, t, 'gave-up', at);
       continue;
     }
-    await attempt(db, b, now, send, t, t.retries + 1);
+    due.push({ t, n: t.retries + 1 });
+  }
+  const byBot = new Map<string, { t: Target; n: number }[]>();
+  for (const g of due) {
+    const list = byBot.get(g.t.bot) ?? [];
+    list.push(g);
+    byBot.set(g.t.bot, list);
+  }
+  for (const [bot, group] of byBot) {
+    const envFile = sendEnv.get(send);
+    if (envFile !== undefined && !hasWakeLink(db, bot as BoardBot, envFile)) {
+      raiseNoWakeLink(db, bot as BoardBot, now);
+      continue;
+    }
+    await attemptMany(db, b, now, send, group);
   }
 }
 
@@ -426,10 +523,8 @@ export async function runRewakes(db: DatabaseSync, now: Date, send: RewakeSend):
     const link = typeof first.link === 'string' ? first.link : typeof it.card?.card_ref === 'string' ? it.card.card_ref : null;
     const label = clip(first.label || it.key, 120);
     const target: WakeTarget = { kind: 'ask', bot, item_key: it.key, label, link, ask_ids: asks.map((a) => a.id), wake_kind: 'act', item_kind: first.kind === 'click' ? 'clarify' : first.kind === 'note' ? 'note' : 'answer', item_ref: `${it.key} – Eric's ${first.kind === 'note' ? 'note' : 'answer'} on "${label.slice(0, 80)}"` };
-    // The first wake was his answer itself (sent from the board); this is reminder 1.
+    // The first wake was his answer itself (sent from the board); this is reminder 1, sent in the grouped retry pass below.
     recordWakeTarget(db, target, first.at);
-    const row = db.prepare(`SELECT ${TARGET_COLS} FROM wake_targets WHERE key = ?`).get(`ask:${bot}:${it.key}`) as Target;
-    await attempt(db, b, now, send, row, 1);
     for (const a of asks) {
       db.prepare("INSERT INTO ask_rewakes (ask_id, bot, item_key, state, attempts, woken_at, updated_at) VALUES (?, ?, ?, 'woken', 1, ?, ?) ON CONFLICT(ask_id) DO UPDATE SET state = 'woken', attempts = 1, woken_at = excluded.woken_at, updated_at = excluded.updated_at")
         .run(a.id, bot, it.key, at, at);
@@ -440,9 +535,13 @@ export async function runRewakes(db: DatabaseSync, now: Date, send: RewakeSend):
   return woken;
 }
 
+const sendEnv = new WeakMap<RewakeSend, string | undefined>();
+
 /** Sends through the bot's own webhook; Grok Bot uses its board webhook. Never logs a URL or secret. */
 export function makeRewakeSend(db: DatabaseSync, opts: DeliverOpts = {}): RewakeSend {
-  return async (p) => (await deliverToBot(db, p, { ...opts, allowDefaultFor: 'Grok Bot' })) === 'delivered';
+  const send: RewakeSend = async (p) => (await deliverToBot(db, p, { ...opts, allowDefaultFor: 'Grok Bot' })) === 'delivered';
+  sendEnv.set(send, opts.envFile);
+  return send;
 }
 
 /** Runs every REWAKE_TICK_MS inside the server; overlapping runs are skipped. Returns a stop function. */

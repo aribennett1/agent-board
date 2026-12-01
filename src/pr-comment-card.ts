@@ -26,11 +26,23 @@ export const placeholderId = (n: number, commentId: string): string => `engineer
 /** The key of the wake item for a comment (a review is `r<id>`). */
 export const commentKey = (repo: string, n: number, commentId: string): string => `prc:${repo}/${n}:${commentId}`;
 
+/** True when a string names this comment: its GitHub URL, a discussion/review/issue fragment, or the placeholder card id. */
+export function namesComment(text: string | null | undefined, url: string, commentId: string, n?: number): boolean {
+  if (typeof text !== 'string' || !text) return false;
+  const bare = commentId.replace(/^r/, '');
+  if (url && text.includes(url)) return true;
+  if (n != null) {
+    const ph = placeholderId(n, commentId);
+    if (text === ph || text.includes(ph)) return true;
+  }
+  return new RegExp(`(?:discussion_r|issuecomment-|pullrequestreview-)${bare}(?!\\d)`).test(text);
+}
+
 /** True when a card's own text names this comment: its URL, or `#discussion_r<id>` / `pullrequestreview-<id>` / the placeholder id. */
 export function cardNamesComment(d: Json, url: string, commentId: string, n: number): boolean {
-  const bare = commentId.replace(/^r/, '');
+  if (d.id === placeholderId(n, commentId)) return true;
   const text = [d.id, d.card_ref, d.title, d.context, d.question, d.what_happens_after].filter((x) => typeof x === 'string').join('\n');
-  return text.includes(url) || d.id === placeholderId(n, commentId) || new RegExp(`(?:discussion_r|issuecomment-|pullrequestreview-)${bare}(?!\\d)`).test(text);
+  return namesComment(text, url, commentId, n);
 }
 
 export type CommentRef = { repo: string; number: number; prLink: string; author: string; url: string; snippet: string; path: string | null; line: number | null; review: boolean };

@@ -1,15 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { open, migrateWake } from '../src/db.ts';
 import { DatabaseSync } from 'node:sqlite';
-import { ACT_HEADER, FYI_HEADER, NOTICE_TAIL, WAKE_OF, wakeBot, withWake } from '../src/bot-wake.ts';
+import { ACT_HEADER, FYI_HEADER, NOTICE_TAIL, WAKE_OF, recordWakeTarget, wakeBot, withWake } from '../src/bot-wake.ts';
 import { slimPayload } from '../src/context.ts';
 import { runPrWatch, settleProof, type PrWatchPayload } from '../src/pr-watch.ts';
-import { ACT_RETRY_MS, REWAKE_AFTER_MS, runRewakes, stuckCardId, type BotRewakePayload } from '../src/rewake.ts';
+import { ACT_RETRY_MS, REWAKE_AFTER_MS, makeRewakeSend, noWakeLinkCardId, runRewakes, stuckCardId, type BotRewakePayload } from '../src/rewake.ts';
 import { cardEverExisted, writeCard } from '../src/card-write.ts';
 import { attentionItems, attentionPayload } from '../src/attention.ts';
 import { abEnv } from './helpers.ts';
@@ -140,20 +140,63 @@ test('a reply by Eric\'s account in one comment\'s thread proves only that comme
   assert.deepEqual(e.rewoken.map((p: any) => p.items.map((i: Json) => i.key)), [['prc:rows-backend/2014:32']], 'only the unproved comment is re-woken');
 });
 
-test('a new commit on the PR branch since the wake proves the PR\'s comment items; the same SHA proves nothing', async () => {
+test('a new commit on the PR branch is not proof for comment items; the same SHA is not either', async () => {
   const e = await woken(data([thread([c(31, 'teammate-a', 6 * MIN)]), thread([c(32, 'cursor', 6 * MIN)])], { sha: 'sha1' }));
   await e.watch(10 * MIN);
   assert.deepEqual(e.targets().map((t) => t.state), ['waiting', 'waiting']);
   e.set(data([thread([c(31, 'teammate-a', 6 * MIN)]), thread([c(32, 'cursor', 6 * MIN)])], { sha: 'sha2' }));
   await e.watch(15 * MIN);
-  assert.deepEqual(e.targets().map((t) => t.state), ['acted', 'acted']);
+  assert.deepEqual(e.targets().map((t) => t.state), ['waiting', 'waiting'], 'a new commit only triggers verification, never completion');
 });
 
 test('settleProof only reads the data it is given and only touches that PR\'s act items', async () => {
   const e = await woken(data([thread([c(31, 'teammate-a', 6 * MIN)])], { sha: 'sha1' }));
   assert.deepEqual(settleProof(e.db, 'rows-backend#9999', data([], { sha: 'zzz' }), iso(20 * MIN)), []);
   assert.deepEqual(settleProof(e.db, 'rows-backend#2014', data([], { sha: 'sha1' }), iso(20 * MIN)), []);
-  assert.deepEqual(settleProof(e.db, 'rows-backend#2014', data([], { sha: 'sha9' }), iso(20 * MIN)), ['prc:rows-backend/2014:31']);
+  assert.deepEqual(settleProof(e.db, 'rows-backend#2014', data([], { sha: 'sha9' }), iso(20 * MIN)), [], 'a SHA change is not proof');
+});
+
+test('a passing check proves only that check; a still-failing check on a new SHA does not', async () => {
+  const passing = (name: string) => ({ ...check(name), conclusion: 'SUCCESS' });
+  const e = await woken(data([thread([c(31, 'teammate-a', 6 * MIN)])], { checks: [check('Tests')], sha: 'sha1' }));
+  e.set(data([thread([c(31, 'teammate-a', 6 * MIN)])], { checks: [check('Tests')], sha: 'sha2' }));
+  await e.watch(15 * MIN);
+  assert.deepEqual(e.targets().map((t) => [t.item_key, t.state]), [
+    ['prc:rows-backend/2014:31', 'waiting'],
+    ['chk:rows-backend/2014:Tests', 'waiting'],
+  ]);
+  e.set(data([thread([c(31, 'teammate-a', 6 * MIN)])], { checks: [passing('Tests')], sha: 'sha2' }));
+  await e.watch(20 * MIN);
+  assert.deepEqual(e.targets().map((t) => [t.item_key, t.state]), [
+    ['prc:rows-backend/2014:31', 'waiting'],
+    ['chk:rows-backend/2014:Tests', 'acted'],
+  ]);
+});
+
+test('an ab say --ref of the placeholder id after the comment existed proves that comment, and a later wake does not reopen it', async () => {
+  const e = await woken(data([thread([c(31, 'teammate-a', 6 * MIN)])]));
+  assert.equal(e.sent.length, 1);
+  e.log({ at: iso(7 * MIN), op: 'say', bot: 'Engineer', ref: CARD('31'), text: 'Handled this comment', id: CARD('31') });
+  e.db.prepare('INSERT INTO ui_notifications (bot, text, link, created_at) VALUES (?, ?, ?, ?)').run('Engineer', 'Handled this comment', CARD('31'), iso(7 * MIN));
+  await e.watch(15 * MIN);
+  assert.equal(e.targets()[0].state, 'acted');
+  assert.equal(e.sent.length, 1, 'a proved comment is not sent again');
+  const wokenAt = e.targets()[0].woken_at;
+  recordWakeTarget(e.db, { kind: 'pr', bot: 'Engineer', item_key: 'prc:rows-backend/2014:31', pr: 'rows-backend#2014', label: '#2014 comment 31', link: `${URL}#discussion_r31`, wake_kind: 'act', item_kind: 'comment', comment_id: '31', sha: 'sha9' }, iso(20 * MIN));
+  assert.equal(e.targets()[0].state, 'acted');
+  assert.equal(e.targets()[0].woken_at, wokenAt, 'an acted target is not reset');
+});
+
+test('recordWakeTarget leaves an acted target waiting clock and state alone', async () => {
+  const e = await woken(data([thread([c(31, 'teammate-a', 6 * MIN)])]));
+  e.db.prepare("UPDATE wake_targets SET state = 'acted', updated_at = ? WHERE item_key = ?").run(iso(8 * MIN), 'prc:rows-backend/2014:31');
+  const before = e.targets()[0];
+  recordWakeTarget(e.db, { kind: 'pr', bot: 'Engineer', item_key: 'prc:rows-backend/2014:31', pr: 'rows-backend#2014', label: 'reset me', link: `${URL}#discussion_r31`, wake_kind: 'act', item_kind: 'comment', comment_id: '31', sha: 'other' }, iso(20 * MIN));
+  const after = e.targets()[0];
+  assert.equal(after.state, 'acted');
+  assert.equal(after.woken_at, before.woken_at);
+  assert.equal(after.label, before.label);
+  assert.equal(after.branch_sha_at_wake, before.branch_sha_at_wake);
 });
 
 test('a card tied to one comment proves only that comment: a card on the PR, another comment\'s card or a sibling placeholder do not', async () => {
@@ -217,7 +260,7 @@ test('after the third miss one Grok Bot card is raised to Eric, high priority, e
   const e = await woken(data([thread([c(31, 'teammate-a', 6 * MIN)]), thread([c(32, 'teammate-a', 6 * MIN)])]));
   const step = ACT_RETRY_MS + MIN;
   for (let n = 1; n <= 3; n++) await e.rewake(5 * MIN + n * step);
-  assert.equal(e.rewoken.length, 6, 'three retries for each of the two items');
+  assert.equal(e.rewoken.length, 3, 'three grouped retries, one webhook per cycle for both items');
   assert.equal(e.cards().filter((d) => d.id.startsWith('grok-stuck-')).length, 0, 'no card before the third miss has run out');
   await e.rewake(5 * MIN + 4 * step);
   const stuck = e.cards().filter((d) => d.id.startsWith('grok-stuck-'));
@@ -232,10 +275,41 @@ test('after the third miss one Grok Bot card is raised to Eric, high priority, e
   }
   for (let n = 5; n < 12; n++) await e.rewake(5 * MIN + n * step);
   assert.equal(e.cards().filter((d) => d.id.startsWith('grok-stuck-')).length, 2, 'no duplicates');
-  assert.equal(e.rewoken.length, 6);
+  assert.equal(e.rewoken.length, 3);
   assert.deepEqual(e.targets().map((t) => t.state), ['gave-up', 'gave-up']);
   // Re-waking the same item later reuses the card id: still no duplicate.
   assert.equal(writeCard(e.db, { id: stuckCardId('Engineer', 'prc:rows-backend/2014:31'), raised_by: 'Grok Bot', priority: 'high', title: 'Engineer has not acted: again', context: 'Engineer was woken again about this one comment and nothing covers it.', question: 'How should it be handled now?', what_happens_after: 'Grok Bot wakes it again if you pick re-wake.', options: [{ id: 'a', label: 'One' }, { id: 'b', label: 'Two' }] }, at(0)).ok, false);
+});
+
+test('due items for the same bot go out as one rewake and one webhook, listing every pending item', async () => {
+  const e = await woken(data([thread([c(31, 'teammate-a', 6 * MIN)]), thread([c(32, 'teammate-a', 6 * MIN)])]));
+  await e.rewake(5 * MIN + ACT_RETRY_MS + MIN);
+  assert.equal(e.rewoken.length, 1);
+  const p = e.rewoken[0] as any;
+  assert.equal(p.event, 'bot.rewake');
+  assert.deepEqual(p.items.map((i: Json) => i.key).sort(), ['prc:rows-backend/2014:31', 'prc:rows-backend/2014:32']);
+  const logs = e.db.prepare("SELECT refs FROM bot_wake_log WHERE task = 'rewake'").all() as { refs: string }[];
+  assert.equal(logs.length, 1);
+  const refs = JSON.parse(logs[0].refs) as string[];
+  assert.ok(refs.includes('rows-backend#2014'));
+  assert.ok(refs.includes('reminder 1'));
+});
+
+test('a bot with no wake link is told once, is not retried silently, and never gets a stuck card', async () => {
+  const e = await woken(data([thread([c(31, 'teammate-a', 6 * MIN)]), thread([c(32, 'teammate-a', 6 * MIN)])]));
+  const envFile = join(mkdtempSync(join(tmpdir(), 'ab-nowake-')), '.env');
+  writeFileSync(envFile, '');
+  const send = makeRewakeSend(e.db, { envFile });
+  const step = ACT_RETRY_MS + MIN;
+  for (let n = 1; n <= 3; n++) await runRewakes(e.db, at(5 * MIN + n * step), send);
+  const cards = e.cards();
+  assert.deepEqual(cards.filter((d) => d.id.startsWith('grok-no-wake-link-')).map((d) => d.id), [noWakeLinkCardId('Engineer')]);
+  assert.equal(cards.filter((d) => d.id.startsWith('grok-stuck-')).length, 0);
+  assert.deepEqual(e.targets().map((t) => [t.state, t.retries]), [['waiting', 0], ['waiting', 0]]);
+  assert.equal((e.db.prepare("SELECT COUNT(*) AS n FROM bot_wake_log WHERE task = 'rewake'").get() as { n: number }).n, 0);
+  await runRewakes(e.db, at(5 * MIN + 6 * step), send);
+  assert.equal(e.cards().filter((d) => d.id.startsWith('grok-no-wake-link-')).length, 1, 'the card is raised only once');
+  assert.deepEqual(e.targets().filter((t) => t.item_key.startsWith('prc:') || t.item_key.startsWith('chk:')).map((t) => t.state), e.targets().filter((t) => t.kind === 'pr').map(() => 'waiting'));
 });
 
 test('Shabbos holds the retries and the escalation', async () => {
