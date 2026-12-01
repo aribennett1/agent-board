@@ -118,7 +118,8 @@ export function classifyMine(pr: MyPrRow, ctx: MyPrCtx, now: Date, base?: { numb
     const contradicted = (kind === 'reviewers' && derived.length > 0) || (kind === 'ci' && (pr.ci === 'passing' || pr.ci === 'none')) || (kind === 'base' && !base);
     add({ who: kind, label: contradicted ? `Note says ${NOTE_WORDS[kind].toLowerCase()}` : NOTE_WORDS[kind], link: kind === 'eric' && n!.card ? cardLink(n!.card) : undefined, since: n!.set_at, from_note: true, ...(contradicted ? { contradicted: true } : {}) });
   }
-  if (!n && ctx.touch && now.getTime() - ms(ctx.touch) <= PR_STALLED_AFTER_MS && !b.some((x) => x.who === 'engineer')) add({ who: 'engineer', label: 'Engineer working on it', since: ctx.touch });
+  // Only a draft is Engineer's work in progress; a ready PR with nothing open waits on reviewers even if Engineer was just woken.
+  if (!n && stage === 'draft' && ctx.touch && now.getTime() - ms(ctx.touch) <= PR_STALLED_AFTER_MS && !b.some((x) => x.who === 'engineer')) add({ who: 'engineer', label: 'Engineer working on it', since: ctx.touch });
 
   if (!b.some((x) => !x.contradicted)) {
     if (stage === 'draft') add({ who: 'eric', label: "Draft: nothing blocking, mark ready when you're happy" });

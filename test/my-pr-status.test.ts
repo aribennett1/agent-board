@@ -99,9 +99,10 @@ test('blockers are a list: one PR can wait on Eric, CI, Engineer, Slack, QA and 
   assert.equal(waitRank(s), 1);
 });
 
-test('Engineer working on it shows only when nothing else is Engineer\'s, and pending checks come after', () => {
-  const quiet = run(pr({ ci: 'pending', checks: { pending: 1, failed: 0, failing: [] } }), ctx({ touch: ago(1) }));
+test('Engineer working on it shows only on a draft when nothing else is Engineer\'s, and pending checks come after', () => {
+  const quiet = run(pr({ state: 'draft', ci: 'pending', checks: { pending: 1, failed: 0, failing: [] } }), ctx({ touch: ago(1) }));
   assert.deepEqual(quiet.blockers.map((b) => b.label), ['1 check still running', 'Engineer working on it']);
+  assert.deepEqual(whos(run(pr({}), ctx({ touch: ago(1) }))), ['reviewers'], 'a ready PR with nothing open waits on reviewers even right after an Engineer wake');
   assert.deepEqual(whos(run(pr({ mergeable: 'CONFLICTING' }), ctx({ touch: ago(1) }))), ['engineer']);
 });
 
