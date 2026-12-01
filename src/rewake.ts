@@ -5,6 +5,7 @@ import { deliverToBot, type DeliverOpts } from './deliver.ts';
 import { afterShabbos, etTime, inShabbos, NOTICE_TAIL, recordWakeTarget, sendWake, type WakeTarget } from './bot-wake.ts';
 import type { BoardBot } from '../ui/src/raisedBy.ts';
 import { rewakeEvent } from './telemetry-board.ts';
+import { ticketCards } from './planner-glance.ts';
 
 // Wake until acted. A bot that was woken (HTTP 200) may still never take a turn, so every wake is followed until the bot writes on the board.
 // A wake target is recorded in wake_targets: Eric's answer or note on a board item, or a PR the Engineer / QA watchers woke a bot about.
@@ -127,10 +128,16 @@ function cardNamesPr(d: Json, pr: string): boolean {
   return [d.id, d.group].some((t) => typeof t === 'string' && re.test(t));
 }
 
+/** A raise whose group names the ticket (a first card that is not on the board doc yet). */
+const ticketOf = (e: Json, tid: string) => typeof e.group === 'string' && [tid, `ticket:${tid}`].includes(e.group.toUpperCase().replace(/^TICKET:/, 'ticket:'));
+
 /** Any bot write tied to the item (a card or a PR) after `after` (ISO). One path for answers and PR wakes. */
 function handledAfter(db: DatabaseSync, b: Json, a: Json, it: Item, bot: BoardBot, after: string): boolean {
+  // A ticket target (ticket:ROWS-n, a board nudge): a write on any of the ticket's cards counts, like one on the card itself.
+  const tid = /^ticket:(ROWS-\d+)$/i.exec(it.key)?.[1].toUpperCase();
+  const tCards = tid ? new Set(ticketCards(b.decisions ?? [], tid).map((d) => String(d.id))) : new Set<string>();
   const prKeys = it.pr ? [`pr:${it.pr.replace('#', '/')}`, `mypr:${it.pr.replace('#', '/')}`] : [];
-  const keys = [it.key, ...prKeys];
+  const keys = [it.key, ...prKeys, ...[...tCards].map((id) => `decision:${id}`)];
   if (keys.some((k) => (b.details?.[k]?.thread ?? []).some((t: Json) => t?.from === 'bot' && typeof t.at === 'string' && t.at > after))) return true;
   const m = typeof a.ref === 'string' ? /^([\w.-]+)#(\d+):(.+)$/.exec(a.ref) : null;
   if (m) {
@@ -174,6 +181,7 @@ function handledAfter(db: DatabaseSync, b: Json, a: Json, it: Item, bot: BoardBo
       case 'priority':
       case 'supersede':
         if (cardId && (e.id === cardId || e.by === cardId)) return true;
+        if (tCards.has(e.id) || tCards.has(e.by) || (tid && e.op === 'raise' && ticketOf(e, tid))) return true;
         if (e.op === 'raise' && e.id !== cardId && sameGroup(e.id)) return true;
         if (namesPr(e.id) || namesPr(e.by)) return true;
         break;

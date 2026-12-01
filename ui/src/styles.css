@@ -3414,6 +3414,9 @@ a.live-title:hover { text-decoration: underline; }
 .live-chips { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
 .live-line2 { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; font-size: 12px; color: var(--quiet); }
 .live-line2 .strong { color: var(--text); font-weight: 600; }
+.live-line2 .nudge { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; }
+.live-line2 .nudge .btn { padding: 2px 10px; font-size: 12px; }
+.nudge-note.warn { color: var(--warn-text); background: var(--warn-bg); border: 1px solid var(--warn-line); border-radius: 6px; padding: 2px 8px; }
 .live-line2 .when { margin-left: auto; }
 .live-line2 .diff b { font-weight: 600; font-variant-numeric: tabular-nums; }
 .live-line2 .add { color: var(--c-166534); }

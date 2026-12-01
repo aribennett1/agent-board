@@ -167,6 +167,24 @@ export function ago(iso: string | undefined, now: Date = new Date()): string {
   return m < 60 ? `${m}m ago` : m < 1440 ? `${Math.round(m / 60)}h ago` : `${Math.round(m / 1440)}d ago`;
 }
 
+/** The Nudge button's label: "Send to Planner" for a ticket Planner never got, else "Nudge <bot>". */
+export const nudgeLabel = (n: NonNullable<Ticket["nudge"]>) => (n.kind === "start" ? "Send to Planner" : `Nudge ${n.bot}`);
+
+/** The line under a nudged row: "Nudged 2m ago", or in the warn style "Nudged 40m ago, no reply from QA". `at` is a nudge sent in this tab, newer than the row's. */
+export function nudgeNote(t: Pick<Ticket, "nudge" | "nudged_at" | "nudge_unanswered">, now: Date, at?: string): { text: string; warn: boolean } | null {
+  const when = [t.nudged_at, at].filter((x): x is string => !!x).sort().pop();
+  if (!when || !t.nudge) return null;
+  return t.nudge_unanswered && when === t.nudged_at ? { text: `Nudged ${ago(when, now)}, no reply from ${t.nudge.bot}`, warn: true } : { text: `Nudged ${ago(when, now)}`, warn: false };
+}
+
+/** When the button unlocks: 10 minutes after the newest nudge, from the server's row or one sent from this tab; null when it is ready. */
+export function nudgeReadyAt(t: Pick<Ticket, "nudge_ready_at">, now: Date, at?: string): string | null {
+  const local = at ? new Date(Date.parse(at) + NUDGE_COOLDOWN_MS).toISOString() : null;
+  const ready = [t.nudge_ready_at, local].filter((x): x is string => !!x).sort().pop();
+  return ready && Date.parse(ready) > now.getTime() ? ready : null;
+}
+export const NUDGE_COOLDOWN_MS = 10 * 60_000;
+
 /** "rows-backend/2019" from a GitHub URL, repo#2019 group, or pr:rows-backend/2019. */
 export function prIdentity(s?: string | null): string | null {
   if (!s) return null;

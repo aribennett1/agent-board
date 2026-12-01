@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { useNow } from "./useNow";
 import { Markdown } from "./markdown";
 import { TIME_ZONE } from "./config";
 import { prRef } from "./others";
@@ -7,7 +8,7 @@ import { sortReviews } from "./reviewSort";
 import { ReviewSortLabels, useReviewSort } from "./ReviewSortControl";
 import { ReviewStatusBadge, WaitingOn } from "./PrStatus";
 import type { Ticket } from "./data/types";
-import { ago, groupPlanner, groupMine, groupOthers, groupTickets, isQaDrafted, isReviewRequested, linesChanged, mineOpenReasons, priorityName, type FeedLabel, type FeedMeta, type FeedPr, type FeedTicket, type Group } from "./liveLists";
+import { ago, groupPlanner, groupMine, groupOthers, groupTickets, isQaDrafted, isReviewRequested, linesChanged, mineOpenReasons, nudgeLabel, nudgeNote, nudgeReadyAt, priorityName, type FeedLabel, type FeedMeta, type FeedPr, type FeedTicket, type Group } from "./liveLists";
 
 // My tickets, My PRs and Others' PRs: compact rows grouped under plain headings, filled by the server's own timer.
 // A row shows the facts on two lines; the chevron opens the description and anything left to address.
@@ -242,6 +243,44 @@ export function MyTickets({ items, meta }: { items: FeedTicket[]; meta?: FeedMet
 
 const AGO = (iso?: string | null) => (iso ? ago(iso) : "no touch yet");
 
+const NUDGE_PATH = "/__ab/tickets/nudge";
+
+// Wakes the bot the row waits on (the server picks it). Shows the server's error text when it refuses.
+function NudgeButton({ t }: { t: Ticket }) {
+  const now = useNow();
+  const [state, setState] = useState<"idle" | "busy" | "done">("idle");
+  const [sentAt, setSentAt] = useState<string | undefined>();
+  const [error, setError] = useState("");
+  const n = t.nudge;
+  if (!n) return null;
+  const ready = nudgeReadyAt(t, now, sentAt);
+  const note = nudgeNote(t, now, sentAt);
+  const justNow = state === "done" && !!sentAt && now.getTime() - Date.parse(sentAt) < 60_000;
+  const click = async () => {
+    setState("busy");
+    setError("");
+    try {
+      const r = await fetch(NUDGE_PATH, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ticket: t.id }), signal: AbortSignal.timeout(20000) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || `Nudge failed (${r.status})`);
+      setSentAt(j.nudged_at ?? new Date().toISOString());
+      setState("done");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Nudge failed");
+      setState("idle");
+    }
+  };
+  return (
+    <span className="nudge">
+      <button type="button" className={n.emphasized ? "btn" : "btn ghost"} disabled={state === "busy" || !!ready} title={ready ? `You can nudge again at ${stamp(ready)}` : undefined} onClick={click}>
+        {state === "busy" ? "Nudging…" : justNow ? "Nudged just now" : nudgeLabel(n)}
+      </button>
+      {note && !justNow && <span className={note.warn ? "nudge-note warn" : "nudge-note"}>{note.text}</span>}
+      {error && <span className="nudge-note warn" role="alert">{error}</span>}
+    </span>
+  );
+}
+
 function PlannerRow({ t }: { t: Ticket }) {
   return (
     <li className="live-row ticket-row" data-ticket={t.id}>
@@ -265,6 +304,7 @@ function PlannerRow({ t }: { t: Ticket }) {
             <a key={c.id} href={`#decision/${c.id}`} className="pr-link">{c.title}</a>
           ))}
           {t.product_link && <a href={t.product_link} target="_blank" rel="noopener noreferrer" className="pr-link">Slack thread</a>}
+          <NudgeButton t={t} />
         </div>
       </div>
     </li>

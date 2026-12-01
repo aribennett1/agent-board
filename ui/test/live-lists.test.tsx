@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { MyPrs, MyTickets, OthersPrs, PlannerTickets } from "../src/LiveLists";
 import type { Ticket } from "../src/data/types";
-import { counts, groupPlanner, plannerCount, groupMine, groupOthers, groupTickets, linesChanged, mineHasOpenItems, mineOpenReasons, readyToApprove, type FeedPr, type FeedTicket } from "../src/liveLists";
+import { counts, groupPlanner, nudgeNote, nudgeReadyAt, plannerCount, groupMine, groupOthers, groupTickets, linesChanged, mineHasOpenItems, mineOpenReasons, readyToApprove, type FeedPr, type FeedTicket } from "../src/liveLists";
 
 afterEach(cleanup);
 
@@ -147,5 +147,69 @@ describe("Planner view", () => {
     expect(r.getByText("Pick one").getAttribute("href")).toBe("#decision/planner-ROWS-5-q1");
     expect(r.getByText("ROWS-5").getAttribute("href")).toBe("https://linear.example.test/ROWS-5");
     expect(screen.getAllByText("Not sent to Planner").length).toBeGreaterThan(1);
+  });
+});
+
+describe("Nudge button", () => {
+  const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
+  const at = (min: number) => new Date(Date.now() + min * 60_000).toISOString();
+  const row = (id: string, extra: Partial<Ticket> = {}): Ticket => ({ id, title: id, name: `Name ${id}`, status: "Planning", stage: "Planning", received: true, blockers: [], open_cards: [], last_bot_touch: null, stalled: false, link: `https://linear.example.test/${id}`, ...extra });
+  const button = (id: string) => within(document.querySelector<HTMLElement>(`[data-ticket="${id}"]`)!);
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("labels the button by whom it wakes; rows waiting on you or product have none; stalled is emphasized", () => {
+    render(<PlannerTickets items={[
+      row("ROWS-1", { stalled: true, blockers: ["Stalled"], nudge: { bot: "Planner", kind: "nudge", emphasized: true } }),
+      row("ROWS-2", { received: false, stage: "Not started", blockers: ["Not sent to Planner"], nudge: { bot: "Planner", kind: "start", emphasized: false } }),
+      row("ROWS-3", { stage: "QA plan review", blockers: ["Waiting on QA"], nudge: { bot: "QA", kind: "nudge", emphasized: false } }),
+      row("ROWS-4", { blockers: ["Waiting on you"], nudge: null }),
+    ]} linear />);
+    expect(button("ROWS-1").getByRole("button", { name: "Nudge Planner" }).className).toBe("btn");
+    expect(button("ROWS-2").getByRole("button", { name: "Send to Planner" }).className).toBe("btn ghost");
+    expect(button("ROWS-3").getByRole("button", { name: "Nudge QA" }).className).toBe("btn ghost");
+    expect(button("ROWS-4").queryByRole("button")).toBeNull();
+  });
+
+  it("is disabled until nudge_ready_at with a tooltip, and shows the nudged text, in warn style when unanswered", () => {
+    const n = { bot: "QA", kind: "nudge" as const, emphasized: true };
+    render(<PlannerTickets items={[
+      row("ROWS-1", { nudge: n, nudged_at: ago(2), nudge_ready_at: at(8) }),
+      row("ROWS-2", { nudge: n, nudged_at: ago(40), nudge_ready_at: ago(30), nudge_unanswered: true }),
+    ]} linear />);
+    const b = button("ROWS-1").getByRole("button") as HTMLButtonElement;
+    expect(b.disabled).toBe(true);
+    expect(b.title).toMatch(/^You can nudge again at \d{1,2}:\d{2} [AP]M ET$/);
+    expect(button("ROWS-1").getByText("Nudged 2m ago").className).toBe("nudge-note");
+    expect((button("ROWS-2").getByRole("button") as HTMLButtonElement).disabled).toBe(false);
+    expect(button("ROWS-2").getByText("Nudged 40m ago, no reply from QA").className).toContain("warn");
+  });
+
+  it("click shows Nudging…, then Nudged just now; an error shows the server's text", async () => {
+    let finish!: (r: unknown) => void;
+    const f = vi.fn().mockImplementationOnce(() => new Promise((res) => (finish = res)));
+    vi.stubGlobal("fetch", f);
+    const n = { bot: "Planner", kind: "nudge" as const, emphasized: true };
+    render(<PlannerTickets items={[row("ROWS-1", { nudge: n }), row("ROWS-2", { nudge: n })]} linear />);
+    fireEvent.click(button("ROWS-1").getByRole("button"));
+    expect(button("ROWS-1").getByRole("button", { name: "Nudging…" })).toBeTruthy();
+    expect(JSON.parse(f.mock.calls[0][1].body)).toEqual({ ticket: "ROWS-1" });
+    expect(f.mock.calls[0][0]).toBe("/__ab/tickets/nudge");
+    finish({ ok: true, json: async () => ({ ok: true, nudged_at: new Date().toISOString() }) });
+    expect(await button("ROWS-1").findByRole("button", { name: "Nudged just now" })).toBeTruthy();
+    expect((button("ROWS-1").getByRole("button") as HTMLButtonElement).disabled).toBe(true);
+    f.mockResolvedValueOnce({ ok: false, status: 429, json: async () => ({ error: "You can nudge Planner again at 6:10 PM ET" }) });
+    fireEvent.click(button("ROWS-2").getByRole("button"));
+    expect((await button("ROWS-2").findByRole("alert")).textContent).toBe("You can nudge Planner again at 6:10 PM ET");
+  });
+
+  it("pure helpers: the note and the unlock time", () => {
+    const now = new Date("2026-11-26T23:00:00.000Z");
+    const t = { nudge: { bot: "Engineer", kind: "nudge" as const, emphasized: false }, nudged_at: "2026-11-26T22:58:00.000Z", nudge_ready_at: "2026-11-26T23:08:00.000Z" };
+    expect(nudgeNote(t, now)).toEqual({ text: "Nudged 2m ago", warn: false });
+    expect(nudgeNote({ ...t, nudge_unanswered: true }, now)?.warn).toBe(true);
+    expect(nudgeNote({ nudge: null }, now)).toBeNull();
+    expect(nudgeReadyAt(t, now)).toBe(t.nudge_ready_at);
+    expect(nudgeReadyAt({ nudge_ready_at: null }, now)).toBeNull();
+    expect(nudgeReadyAt({ nudge_ready_at: null }, now, "2026-11-26T22:59:00.000Z")).toBe("2026-11-26T23:09:00.000Z");
   });
 });

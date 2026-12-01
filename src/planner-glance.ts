@@ -3,6 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { etTime } from './bot-wake.ts';
 import { isCleared } from './card-lifecycle.ts';
 import type { PlannerGlanceConfig } from './config.ts';
+import { BOARD_BOTS, type BoardBot } from '../ui/src/raisedBy.ts';
 
 // A board glance per Planner ticket: its stage and how long since a bot last touched it. Built here from board data and the
 // plan files, never written by a bot. boardFeed puts these rows in glance.tickets, the list the Home side panel already shows.
@@ -34,12 +35,18 @@ import type { PlannerGlanceConfig } from './config.ts';
 //   and has not replied for 30 min (both reasons are kept, joined with "; ", and the ball is in Planner's court so Waiting on QA is
 //   dropped; product questions stay); or Planning / Not started with nobody else to wait on and no touch for 24 h, only while the
 //   ticket is not started in Linear (or Linear state unknown).
+// - Nudge (src/board-nudge.ts): `nudge` {bot, kind, emphasized} says whom the row's Nudge button wakes: a stalled row goes to Planner (or the bot
+//   whose wake target stalled it), Waiting on QA to QA, With Engineer + stalled to Engineer, Not sent to Planner is a 'start'. Rows waiting on
+//   you, product or Linear info get none. nudged_at / nudge_ready_at (10 min later) are that bot's newest board-nudge in bot_wake_log. A nudge
+//   ignored for 30 min is Stalled ("<Bot> was nudged ... and hasn't replied", nudge_unanswered).
 // - Plan files are read once per mtime; the ui_log is scanned once, then only the rows added since.
 
 type Json = Record<string, any>;
 
 
 export const STALLED_AFTER_MS = 30 * 60_000;
+/** One nudge per ticket per 10 minutes (src/board-nudge.ts). */
+export const NUDGE_COOLDOWN_MS = 10 * 60_000;
 export const PLANNING_IDLE_MS = 24 * 3_600_000;
 const LINEAR = 'https://linear.app/rows/issue/';
 const TICKET = /\bROWS-\d+\b/g;
@@ -138,8 +145,10 @@ const same = (a: unknown, b: string) => typeof a === 'string' && a.toLowerCase()
 const isGroupOf = (g: unknown, id: string) => same(g, id) || same(g, `ticket:${id}`);
 const newest = (xs: (string | undefined | null)[]) => xs.filter((x): x is string => !!x && Number.isFinite(Date.parse(x))).sort().pop() ?? null;
 const isPlanner = (d: Json) => d.raised_by === 'Planner' || /^planner-/i.test(String(d.id));
+/** A ticket's cards: in its group, or a planner-<ticket>-* id. */
+export const ticketCards = (decisions: Json[], id: string): Json[] => decisions.filter((d) => isGroupOf(d.group, id) || new RegExp(`^planner-${id}-`, 'i').test(String(d.id)));
 const isEngineer = (d: Json) => d.raised_by === 'Engineer' || /^engineer-/i.test(String(d.id));
-const answerText = (d: Json) => [d.answer?.answer_label, d.answer?.custom_text, d.answer?.text, d.answer?.answer].flat().filter((x) => typeof x === 'string').join(' ');
+export const answerText = (d: Json) => [d.answer?.answer_label, d.answer?.custom_text, d.answer?.text, d.answer?.answer].flat().filter((x) => typeof x === 'string').join(' ');
 const NO_PR = /\bno\b[^.\n]*\bPRs?\b/i;
 const namesPr = (s: string, id: string) => {
   if (NO_PR.test(s) || !/\bPRs?\s*#|\bPR\s*\d+|[\w.-]+#\d+|pull\/\d+/i.test(s)) return false;
@@ -178,6 +187,10 @@ const LINEAR_INFO = /(?:waiting|need|needs|missing)[^.\n]*(?:linear|ticket (?:in
 const PRODUCT_ANSWERED = /product (?:answered|replied)|answered:|replied/i;
 const isSent = (d: Json) => (d.kind === 'slack_draft' || d.slack) && (d.answer?.action === 'send' || d.answer?.answer === 'send');
 
+/** When each bot was last nudged about each ticket from the board (an accepted board-nudge wake, refs [ticket, kind, bot]): `${ticket}|${bot}` -> ISO time. */
+export const lastNudges = (db: DatabaseSync): Map<string, string> =>
+  new Map((db.prepare("SELECT json_extract(refs, '$[0]') AS t, json_extract(refs, '$[2]') AS bot, max(at) AS at FROM bot_wake_log WHERE task = 'board-nudge' AND ok = 1 GROUP BY t, bot").all() as { t: string; bot: string; at: string }[]).map((r) => [`${r.t}|${r.bot}`, r.at]));
+
 /** One row per open ticket: the Planner's tickets plus the open-tickets file's. Keeps the Home panel fields ({id, title, link, status},
  *  stage, last_bot_touch, stalled, product_link) and adds name, received, blockers, open_cards, stalled_reason and linear_state. */
 export function plannerGlance(db: DatabaseSync, cfg: PlannerGlanceConfig, b: Json, now: Date): Json[] {
@@ -186,7 +199,8 @@ export function plannerGlance(db: DatabaseSync, cfg: PlannerGlanceConfig, b: Jso
   const planner = new Set(plannerTicketIds(db, cfg, b, now));
   const linear = new Map((openTickets(cfg.openTicketsFile) ?? []).map((t) => [t.id, t]));
   const replySeen = new Set((db.prepare('SELECT card_id FROM slack_reply_seen').all() as { card_id: string }[]).map((r) => r.card_id));
-  const woken = (db.prepare("SELECT item_key, woken_at, retries FROM wake_targets WHERE state = 'waiting' AND lower(bot) = 'planner'").all() as Json[]);
+  const woken: Json[] = (db.prepare("SELECT bot, item_key, woken_at, retries FROM wake_targets WHERE state = 'waiting'").all() as Json[]).map((w) => ({ ...w, bot: BOARD_BOTS.find((b) => b.toLowerCase() === String(w.bot).toLowerCase()) ?? w.bot }));
+  const nudges = lastNudges(db);
   let routedAt: string | null = null;
   try {
     routedAt = new Date(statSync(cfg.routedFile).mtimeMs).toISOString();
@@ -197,7 +211,7 @@ export function plannerGlance(db: DatabaseSync, cfg: PlannerGlanceConfig, b: Jso
     const lin = linear.get(id);
     const planFile = `${cfg.plansDir}/${id}/plan.md`;
     const plan = received && existsSync(planFile) ? readPlan(planFile) : null;
-    const cards = received ? decisions.filter((d) => isGroupOf(d.group, id) || new RegExp(`^planner-${id}-`, 'i').test(String(d.id))) : [];
+    const cards = received ? ticketCards(decisions, id) : [];
     const engineer = cards.some(isEngineer);
     const approve = cards.find((d) => new RegExp(`^planner-${id}-approve`, 'i').test(String(d.id)));
     const sentToQa = !!approve?.answer && /\bqa\b/i.test(answerText(approve)) && !/\b(don'?t|do not|not)\b/i.test(answerText(approve));
@@ -234,11 +248,13 @@ export function plannerGlance(db: DatabaseSync, cfg: PlannerGlanceConfig, b: Jso
 
     const ericAt = newest([...cards.map((d) => d.answer?.answered_at), ...(b.asks ?? []).filter((a: Json) => keys.includes(String(a.item_key))).map((a: Json) => a.at)]);
     const over = (at: string | null, ms: number) => !!at && now.getTime() - Date.parse(at) > ms;
-    const wake = woken.find((w) => keys.includes(String(w.item_key)) && over(w.woken_at, STALLED_AFTER_MS) && (!touch || touch <= w.woken_at));
+    const wake = woken.find((w) => (w.bot === 'Planner' ? keys.includes(String(w.item_key)) : w.item_key === `ticket:${id}`) && over(w.woken_at, STALLED_AFTER_MS) && (!touch || touch <= w.woken_at));
     const idleSince = touch ?? routedAt;
     const reasons: string[] = [];
     if (ericAt && (!touch || ericAt > touch) && over(ericAt, STALLED_AFTER_MS)) reasons.push(`You answered ${etTime(new Date(ericAt))}, no Planner action since`);
-    if (wake) reasons.push(`Planner was woken ${etTime(new Date(wake.woken_at))} and hasn't replied${wake.retries > 0 ? ` (reminder ${wake.retries})` : ''}`);
+    // A wake of the ticket itself (item_key ticket:<id>) is Eric's nudge from the board; any bot's counts.
+    const nudgeUnanswered = !!wake && wake.item_key === `ticket:${id}` && nudges.has(`${id}|${wake.bot}`);
+    if (wake) reasons.push(`${wake.bot} was ${nudgeUnanswered ? 'nudged' : 'woken'} ${etTime(new Date(wake.woken_at))} and hasn't replied${wake.retries > 0 ? ` (reminder ${wake.retries})` : ''}`);
     // Planner's court: QA is not what the ticket waits on right now (product threads are separate and stay).
     if (reasons.length) blockers.splice(0, blockers.length, ...blockers.filter((x) => x !== 'Waiting on QA'));
     else if (received && !started && (stage === 'Planning' || stage === 'Not started') && !blockers.length && over(idleSince, PLANNING_IDLE_MS)) reasons.push(`No Planner progress for ${ago(now.getTime() - Date.parse(idleSince!)).replace(/ ago$/, '')}`);
@@ -251,7 +267,14 @@ export function plannerGlance(db: DatabaseSync, cfg: PlannerGlanceConfig, b: Jso
     const name = plan?.title || lin?.title || id;
     const parts = [name, touch ? `last bot touch ${ago(now.getTime() - Date.parse(touch))}` : 'no bot touch yet'];
     if (reason) parts.push(reason);
+    // Whom the Nudge button wakes (null: waiting on Eric, product or Linear, or nothing to wake).
+    const nudge: { bot: BoardBot; kind: 'nudge' | 'start' } | null = stalled
+      ? { bot: stage === 'With Engineer' ? 'Engineer' : ((wake?.bot ?? 'Planner') as BoardBot), kind: 'nudge' }
+      : blockers.includes('Not sent to Planner') ? { bot: 'Planner', kind: 'start' }
+      : blockers.includes('Waiting on QA') ? { bot: 'QA', kind: 'nudge' } : null;
+    const nudgedAt = (nudge && nudges.get(`${id}|${nudge.bot}`)) || null;
     out.push({
+      nudge: nudge && { ...nudge, emphasized: stalled }, nudged_at: nudgedAt, nudge_ready_at: nudgedAt ? new Date(Date.parse(nudgedAt) + NUDGE_COOLDOWN_MS).toISOString() : null, nudge_unanswered: nudgeUnanswered,
       id, name, title: parts.join(' · '), link: lin?.url || `${LINEAR}${id}`, status: stalled ? `${label} · stalled` : label, stage, received, blockers,
       open_cards: openCards.map((d) => ({ id: d.id, title: d.title ?? d.question ?? d.id })), last_bot_touch: touch, stalled, stalled_reason: reason,
       ...(lin ? { linear_state: lin.state } : {}), ...(onProduct && posted?.permalink ? { product_link: posted.permalink } : {}),

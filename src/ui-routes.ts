@@ -8,6 +8,7 @@ import type { Hono } from 'hono';
 import { OWNERS, addNote, getTask, type Clock } from './board.ts';
 import type { PlannerGlanceConfig, WebhookConfig } from './config.ts';
 import { hasOpenTickets, plannerGlance } from './planner-glance.ts';
+import { nudgeTicket } from './board-nudge.ts';
 import { routeWebhook } from './routing.ts';
 import { slimPayload } from './context.ts';
 import { hydrateRows } from './review-rows.ts';
@@ -343,6 +344,20 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     lastFeedRun = Date.now();
     const f = await refreshFeed(db, o.feed);
     return c.json({ ok: true, github: f.github.ok, linear: f.linear.ok });
+  });
+
+  // Nudge the bot a ticket row waits on (src/board-nudge.ts). Takes {ticket}; the server decides whom from its own row, never the client.
+  app.post('/__ab/tickets/nudge', async (c) => {
+    if (!jsonOnly(c.req.header('Content-Type'))) return c.json({ error: 'JSON only' }, 415);
+    const raw = await body(c.req.raw, MAX_AB_BODY);
+    let b: Json | null = null;
+    try {
+      b = raw === null ? null : JSON.parse(raw);
+    } catch { /* bad JSON */ }
+    if (!b || !isStr(b.ticket)) return c.json({ error: 'Send {ticket}' }, 400);
+    const now = clock.now();
+    const r = await nudgeTicket(db, boardFeed(db, o.planner, now), b.ticket, now, { envFile: o.envFile, fetchImpl: o.fetchImpl });
+    return c.json(r.body, r.status as 200);
   });
 
   // Clear a notification. Takes {id}, {ids: [...]} (at most MAX_CLEAR_IDS) or {all: true}. Never forwards to the wake webhook: this is only for the human's feed.
