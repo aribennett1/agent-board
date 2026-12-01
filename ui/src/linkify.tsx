@@ -20,7 +20,8 @@ export function Link({ href, className, children }: { href: string; className?: 
 
 // Text with every http(s) URL turned into a Link. Other text is passed through as plain strings, so
 // textContent is unchanged.
-export function linkify(text: string): ReactNode[] {
+export function linkify(text: string | null | undefined): ReactNode[] {
+  if (typeof text !== "string" || !text) return [];
   const out: ReactNode[] = [];
   let last = 0;
   for (const m of text.matchAll(URL_RE)) {
@@ -36,7 +37,8 @@ export function linkify(text: string): ReactNode[] {
 }
 
 // The URL when the whole text (trimmed) is a single URL, else null.
-export function bareUrl(text: string): string | null {
+export function bareUrl(text: string | null | undefined): string | null {
+  if (typeof text !== "string") return null;
   const t = text.trim();
   const m = t.match(/^https?:\/\/[^\s<>"')\]]+$/);
   return m && clean(m[0]) === t ? t : null;

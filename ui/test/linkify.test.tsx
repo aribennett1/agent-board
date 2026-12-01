@@ -44,3 +44,13 @@ describe("bareUrl", () => {
     expect(bareUrl("see https://x.io/a")).toBeNull();
   });
 });
+
+describe("linkify is null-safe", () => {
+  it("does not throw on undefined, null or empty text", () => {
+    expect(linkify(undefined)).toEqual([]);
+    expect(linkify(null)).toEqual([]);
+    expect(linkify("")).toEqual([]);
+    expect(bareUrl(undefined)).toBe(null);
+    expect(bareUrl(null)).toBe(null);
+  });
+});

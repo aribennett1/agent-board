@@ -82,3 +82,15 @@ test('glance.ticket is required only when the card has a ticket', () => {
   assert.match(bad?.msg ?? '', /glance\.ticket needs an id/);
   assert.equal(lintRaise({ ...ticket, glance: { ticket: { id: 'ROWS-5207', summary: 'Checkout page loads images at full size.' }, ...glance } }, 'raise'), null);
 });
+
+test('a nested glance.ticket { ticket: { id, summary } } is refused, even on a card with no Linear ticket', () => {
+  const glance = {
+    asking: 'Whether the PTO chip should hide fully for viewers without pay access.',
+    outcomes: [{ id: 'post', happens: 'Reply posted on the thread as written.' }, { id: 'leave', happens: 'Nothing is posted on GitHub.' }],
+    ticket: { ticket: { id: 'ROWS-4410', summary: 'Approved time off shows on the timecard' } },
+  };
+  const card = { ...base({ id: 'engineer-prc-2027-4740143140', raised_by: 'Engineer', group: 'rows-backend#2027', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2027' }), glance, options: [{ id: 'post', label: 'Post the reply' }, { id: 'leave', label: 'Leave it' }] };
+  const bad = lintRaise(card, 'raise');
+  assert.equal(bad?.ok, false);
+  assert.match(bad?.msg ?? '', /glance\.ticket should be \{id, summary\}/);
+});

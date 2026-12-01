@@ -38,6 +38,7 @@ import { hasUnread, loadMyNotes, loadSeen, rememberMyNote, saveSeen } from "./Th
 import { Conversation } from "./Conversation";
 import { Badge } from "./Badge";
 import { Notifications } from "./Notifications";
+import { ErrorBoundary } from "./ErrorBoundary";
 import { MyPrs, MyTickets, OthersPrs, PlannerTickets } from "./LiveLists";
 import { counts as feedCounts, plannerCount, type FeedPr, type FeedTicket } from "./liveLists";
 import { buildTopics, openCount, type Topic } from "./topics";
@@ -706,6 +707,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
     return (
     <Fragment key={d.id}>
     {sent && sent.state !== "sent" && <OutboxChip item={sent} />}
+    <ErrorBoundary name={`card:${d.id}`}>
     <DecisionCard
       decision={d}
       index={index}
@@ -723,6 +725,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
       findingAnswered={findingAnswersOf(d)}
       {...(rich ? decisionExtras(d) : {})}
     />
+    </ErrorBoundary>
     </Fragment>
     );
   };
@@ -1129,6 +1132,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
                 <ItemDetails detail={details[detailKey("decision", d.id)]} actions={[]} onSend={(t) => sendNote(decisionItem(d), t)} />
               </>
             ) : (
+              <ErrorBoundary name={`card:${d.id}`}>
               <DecisionCard
                 decision={d}
                 index={queue.indexOf(d) + 1}
@@ -1147,6 +1151,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
                 {...decisionExtras(d)}
                 onFocus={undefined}
               />
+              </ErrorBoundary>
             )
           ) : (
             <p className="panel-empty">This decision is no longer on the board.</p>

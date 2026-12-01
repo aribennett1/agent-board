@@ -221,6 +221,11 @@ export function cardHasTicket(d: any) {
 export function glanceError(g: any, d: any = {}) {
   if (!g || typeof g !== "object" || Array.isArray(g)) return "glance is required: ticket summary, what is being asked, and what happens on each answer";
   const ticket = g.ticket;
+  // A nested { ticket: { id, summary } } was treated as "omitted" (blank id and summary) and accepted
+  // on a non-ticket card, then the renderer crashed on ticket.summary.
+  if (ticket && typeof ticket === "object" && !Array.isArray(ticket) && ticket.ticket && typeof ticket.ticket === "object" && (!isBlank(ticket.ticket.id) || !isBlank(ticket.ticket.summary))) {
+    return "glance.ticket should be {id, summary}, not {ticket: {id, summary}}";
+  }
   const omitted = ticket == null || (typeof ticket === "object" && !Array.isArray(ticket) && isBlank(ticket.id) && isBlank(ticket.summary));
   if (omitted) {
     if (cardHasTicket(d)) return "glance.ticket needs an id and a one-line summary (never just the id, never the raw ticket)";

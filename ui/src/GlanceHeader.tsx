@@ -1,23 +1,38 @@
-import type { Decision, Glance } from "./data/types";
+import type { Decision, Glance, GlanceTicket } from "./data/types";
 import { Link, linkify } from "./linkify";
+
+/** A ticket object, or one wrongly nested as { ticket: { id, summary } }. */
+export function glanceTicketOf(ticket: Glance["ticket"] | { ticket?: GlanceTicket } | null | undefined): GlanceTicket | undefined {
+  if (!ticket || typeof ticket !== "object") return undefined;
+  const t = ticket as GlanceTicket & { ticket?: GlanceTicket };
+  if (typeof t.id === "string" && typeof t.summary === "string") return t;
+  const inner = t.ticket;
+  if (inner && typeof inner === "object" && typeof inner.id === "string" && typeof inner.summary === "string") return inner;
+  return undefined;
+}
 
 // Fixed "At a glance" header: ticket, PR stack and state, what's done, what's asked, and what each answer does.
 export function GlanceHeader({ glance }: { glance?: Glance }) {
-  if (!glance?.ticket) return null;
-  const { ticket, pr, done, asking, outcomes } = glance;
+  const ticket = glanceTicketOf(glance?.ticket);
+  if (!ticket) return null;
+  const { pr, done, asking, outcomes } = glance!;
   return (
     <section className="glance" aria-label="At a glance">
       <h4 className="glance-kicker">At a glance</h4>
       <p className="glance-ticket">
-        <strong>{ticket.id}</strong>
+        {ticket.id ? <strong>{ticket.id}</strong> : null}
         {ticket.link ? (
           <>
             {" "}
             <Link href={ticket.link}>Open the ticket</Link>
           </>
         ) : null}
-        {": "}
-        {linkify(ticket.summary)}
+        {ticket.summary ? (
+          <>
+            {ticket.id || ticket.link ? ": " : null}
+            {linkify(ticket.summary)}
+          </>
+        ) : null}
       </p>
       {pr && (
         <p className="glance-pr">

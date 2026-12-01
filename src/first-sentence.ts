@@ -12,7 +12,8 @@ export function visibleLength(s: string): number {
 
 /** The first sentence of a notice as markdown source, in full. A sentence ends at . ! ? (before whitespace or the end) or a
  *  newline. Links are never split, so a "." inside a URL does not end it. */
-export function firstSentence(text: string): string {
+export function firstSentence(text: string | null | undefined): string {
+  if (typeof text !== "string") return "";
   const t = text.trim();
   let out = "";
   let last = 0;
@@ -52,7 +53,8 @@ export function isCompleteTitle(title?: string | null): title is string {
 
 /** The text left to show under the title line. Without a complete title, or when the text does not start with it, the full
  *  text. Never prefixed with an ellipsis. */
-export function bodyAfterTitle(text: string, title?: string | null): string {
+export function bodyAfterTitle(text: string | null | undefined, title?: string | null): string {
+  if (typeof text !== "string") return "";
   const t = text.trim();
   if (!isCompleteTitle(title)) return t;
   const stem = title.trim();

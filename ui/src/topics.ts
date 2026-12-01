@@ -90,6 +90,7 @@ export const isClarifying = (text: string) => CLARIFY.test(text.replace(/https?:
 const ACK = /^\s*\**\s*got (?:it|your)\b/i;
 // "Q1–Q5", "Q1-Q5", "Q2 and Q3", "Q4": the labels a bot acknowledgement covers.
 export function mentionsLabel(text: string, label: string) {
+  if (typeof text !== "string" || !text) return false;
   const n = Number(/\d+/.exec(label)?.[0]);
   const exact = new RegExp(`\\b${label}\\b`, "i").test(text);
   if (exact) return true;

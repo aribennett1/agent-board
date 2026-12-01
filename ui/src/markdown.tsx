@@ -8,11 +8,12 @@ import type { ReactNode } from "react";
 
 const SAFE_URL = /^(https?:\/\/|mailto:)/i;
 
-export function hasFence(text: string): boolean {
-  return /^\s*(```|~~~)/m.test(text);
+export function hasFence(text: string | null | undefined): boolean {
+  return typeof text === "string" && /^\s*(```|~~~)/m.test(text);
 }
 
-export function RichText({ text, k = "t", className = "md md-frag" }: { text: string; k?: string; className?: string }) {
+export function RichText({ text, k = "t", className = "md md-frag" }: { text: string | null | undefined; k?: string; className?: string }) {
+  if (typeof text !== "string" || !text) return null;
   const promoted = promoteBareCode(text);
   if (hasFence(promoted) || looksLikeCodeText(promoted)) return <Markdown text={promoted} className={className} />;
   return <>{inline(text, k)}</>;
@@ -20,7 +21,8 @@ export function RichText({ text, k = "t", className = "md md-frag" }: { text: st
 
 // Inline: `code`, **bold**, *italic* / _italic_, ++underline++ or <u>underline</u>, ==highlight==, [text](url) and
 // bare http(s) URLs.
-export function inline(text: string, key = "i"): ReactNode[] {
+export function inline(text: string | null | undefined, key = "i"): ReactNode[] {
+  if (typeof text !== "string" || !text) return [];
   const out: ReactNode[] = [];
   const re = /(`+)([\s\S]+?)\1|\+\+([^+]+?)\+\+|<u>([\s\S]+?)<\/u>|==([^=]+?)==|\*\*([^*]+?)\*\*|__([^_]+?)__|\[([^\]]+)\]\(([^)\s]+)\)|(?<![\w*])\*(?!\s)([^*]+?)\*(?!\w)|(?<![\w_])_(?!\s)([^_]+?)_(?!\w)|(https?:\/\/[^\s)<]+[^\s)<.,;:!?'"])/g;
   let last = 0;
@@ -106,7 +108,8 @@ function codeBlock(key: string, lang: string, body: string): ReactNode {
   );
 }
 
-export function Markdown({ text: raw, className = "md" }: { text: string; className?: string }) {
+export function Markdown({ text: raw, className = "md" }: { text: string | null | undefined; className?: string }) {
+  if (typeof raw !== "string" || !raw) return null;
   const text = annotateTickets(promoteBareCode(raw));
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const blocks: ReactNode[] = [];

@@ -11,6 +11,7 @@ import type { AnsweredQuestion, Topic, TopicQuestion } from "./topics";
 import { sentKey, summaryLine } from "./topics";
 import { clockTime, NoteBox } from "./ItemExpand";
 import { CardSvg, CardVideo, AssistantFacts, AssistantTable, DecisionCard, type ClarifyState, type NotRelevantState } from "./DecisionCard";
+import { ErrorBoundary } from "./ErrorBoundary";
 import { optionColorClass } from "./optionColor";
 import { AlreadyDecidedBanner, PostApprovalBlock } from "./PostApprovalBlock";
 import { FindingDraft, FindingStatusLine, type OnAnswerFinding } from "./ReviewFindingsBlock";
@@ -374,6 +375,7 @@ function HomeDecision({ d, a, chrome, onDone, index }: { d: Decision; a: Answere
   };
   const extras = chrome.extras?.(d) ?? {};
   return (
+    <ErrorBoundary name={`card:${d.id}`}>
     <DecisionCard
       decision={d}
       index={index}
@@ -397,6 +399,7 @@ function HomeDecision({ d, a, chrome, onDone, index }: { d: Decision; a: Answere
       findingAnswered={chrome.findingAnswered?.(d)}
       {...extras}
     />
+    </ErrorBoundary>
   );
 }
 

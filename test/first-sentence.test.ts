@@ -33,3 +33,10 @@ test('bodyAfterTitle: remainder, empty for one sentence, full text for legacy or
   assert.equal(isCompleteTitle(cut), false);
   assert.equal(isCompleteTitle('All done.'), true);
 });
+
+test('firstSentence and bodyAfterTitle do not throw on missing text', () => {
+  assert.equal(firstSentence(undefined), '');
+  assert.equal(firstSentence(null), '');
+  assert.equal(bodyAfterTitle(undefined, 'All done.'), '');
+  assert.equal(bodyAfterTitle(null, null), '');
+});

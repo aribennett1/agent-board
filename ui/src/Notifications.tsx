@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import type { BoardNotification } from "./data/types";
 import { TIME_ZONE } from "./config";
 import { Markdown, RichText } from "./markdown";
+import { ErrorBoundary } from "./ErrorBoundary";
 import { bodyAfterTitle, isCompleteTitle } from "../../src/first-sentence";
 import { Badge } from "./Badge";
 import { isBoardBot, botPillClass } from "./raisedBy";
@@ -123,6 +124,7 @@ export function Notifications({ items, now = new Date() }: { items: BoardNotific
         <ol className="feed-list">
           {visible.map((n) => (
             <li key={n.id} data-notice-id={n.id} className="notice">
+              <ErrorBoundary name={`notice:${n.id}`}>
               <span className={`notice-avatar ${avatarClass(n.bot)}`} aria-hidden="true">
                 {initial(n.bot)}
               </span>
@@ -153,6 +155,7 @@ export function Notifications({ items, now = new Date() }: { items: BoardNotific
                   </p>
                 )}
               </div>
+              </ErrorBoundary>
             </li>
           ))}
         </ol>

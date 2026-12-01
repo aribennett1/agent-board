@@ -1,6 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import Tabs from "./Tabs";
+import { AppErrorFallback, ErrorBoundary } from "./ErrorBoundary";
 import "./styles.css";
 import { initTheme } from "./theme";
 
@@ -11,6 +12,8 @@ if (import.meta.env.PROD && "serviceWorker" in navigator) void navigator.service
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <Tabs />
+    <ErrorBoundary name="app" fallback={AppErrorFallback}>
+      <Tabs />
+    </ErrorBoundary>
   </StrictMode>,
 );

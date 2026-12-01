@@ -3660,3 +3660,6 @@ body.has-offline-banner { padding-top: 34px; }
 
 /* A statement notice (ab say) has a first-sentence title line above its markdown text. */
 .notice-title { margin: 0 0 2px; font-weight: 600; }
+
+.item-error, .app-error { margin: 8px 0; padding: 10px 12px; font-size: 13px; color: var(--text, #222); background: var(--warn-bg, #f6f0e8); border-radius: 8px; }
+.app-error { margin: 24px 16px; }
