@@ -80,7 +80,7 @@ Ticket and PR mentions in visible text must be markdown links, except the card's
 
 \`ab reply <item> "text"\` appends to that item's thread. \`<item>\` is a wake item key, a bare ticket key (\`ROWS-1234\` → \`ticket:ROWS-1234\`), a bare card id (→ \`decision:<id>\`), or a PR shorthand (\`repo#N\` or \`#N\`) for a PR already on the board. Unknown \`kind:\` prefixes are refused.
 
-Optional: \`--image\`, \`--video\`, \`--svg\`, \`--question\` with at least two \`--option\`s and \`--context\` (${QUESTION_CONTEXT_MAX} characters or fewer), \`--status working|done|passed:assistant|passed:ops|waiting:<who>\`, or \`--at <iso>\` to replace an existing reply's text.
+Optional: \`--image\`, \`--video\`, \`--svg\`, \`--question\` with at least two \`--option\`s and \`--context\` (${QUESTION_CONTEXT_MAX} characters or fewer), \`--status working|done|passed:assistant|passed:ops|waiting:<who>\`, or \`--at <iso>\` to replace an existing reply's text. \`--progress "one short line"\` (90 characters or fewer) sets what the Where it's up to column shows.
 
 ## Wake item keys
 

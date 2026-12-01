@@ -3,7 +3,10 @@ import { CollapseChevron } from "./collapse";
 import { prRef } from "./others";
 import { weekdayTimeET } from "./stamp";
 import { ago, type FeedLabel, type FeedPr, type FeedThread } from "./liveLists";
-import { waitRank, type Blocker } from "../../src/my-pr-status";
+import { waitRank } from "../../src/my-pr-status";
+import { waitPhrase } from "./waitPhrase";
+
+export { waitPhrase };
 import type { TimelineEvent } from "../../src/timeline-event";
 
 // One of Eric's PRs as aligned columns: State, Labels, Approved by, Changes requested, Comments, Waiting on; under them what blocks the
@@ -20,22 +23,6 @@ const ext = (href: string) => (href.startsWith("#") ? {} : { target: "_blank", r
 const Link = ({ href, children }: { href?: string; children: React.ReactNode }) => (href ? <a href={href} {...ext(href)}>{children}</a> : <>{children}</>);
 
 const clip = (t: string, n: number) => { const x = t.replace(/\s+/g, " ").trim(); return x.length > n ? `${x.slice(0, n - 1).trimEnd()}…` : x; };
-
-/** "You", "Engineer", "Reviewers: a, b", "CI", "Product", "QA", "#n to merge". */
-export function waitPhrase(b: Blocker, reviewers: string[] = []): string {
-  switch (b.who) {
-    case "eric": return "You";
-    case "engineer": return "Engineer";
-    case "reviewers": return reviewers.length ? `Reviewers: ${reviewers.join(", ")}` : "Reviewers";
-    case "ci": return "CI";
-    case "product": return "Product";
-    case "qa": return "QA";
-    case "base": {
-      const n = /#(\d+)/.exec(b.label)?.[1] ?? /\/pull\/(\d+)/.exec(b.link ?? "")?.[1];
-      return n ? `#${n} to merge` : "Base PR to merge";
-    }
-  }
-}
 
 /** Not answered: nobody of ours replied and it is still open. Answered: we replied, or it is resolved. */
 export function splitThreads(threads: FeedThread[]): { open: FeedThread[]; answered: FeedThread[] } {

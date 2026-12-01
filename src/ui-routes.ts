@@ -1,5 +1,6 @@
 import { clearNotices } from './notices.ts';
 import { botStatus } from './bot-status.ts';
+import { taskTableOf } from './task-table.ts';
 import { execFile } from 'node:child_process';
 import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
 import { Readable } from 'node:stream';
@@ -218,7 +219,8 @@ export function boardFeed(db: DatabaseSync, planner?: PlannerGlanceConfig, now: 
   const glance = { ...(b.glance ?? {}), tickets, mine: withTicketLinks(withMyStatus(db, b, f?.mine ?? [], f?.others ?? [], stages, now), stages), others: f?.others ?? [], ...(planner ? { planner: stages, planner_linear: hasOpenTickets(planner) } : {}) };
   const watchSynced = (db.prepare("SELECT value FROM pr_watch_meta WHERE key = 'last_sync'").get() as { value: string } | undefined)?.value ?? null;
   const feed = f ? { fetched_at: f.fetched_at, github: f.github, linear: f.linear, watch_synced_at: watchSynced } : null;
-  return { ...b, ...(Array.isArray(b.reviews) ? { reviews: b.reviews.map(({ card: _card, ...r }: Json) => r) } : {}), glance, feed, ...(Array.isArray(b.asks) ? { asks: asksWithStatus(db, b.asks) } : {}), decisions: [...(Array.isArray(b.decisions) ? b.decisions : []), ...derivedDecisions(db)], project: doc(db, 'project') ?? EMPTY_PROJECT(), notifications, bot_status: botStatus(db) };
+  const decisions = [...(Array.isArray(b.decisions) ? b.decisions : []), ...derivedDecisions(db)];
+  return { ...b, ...(Array.isArray(b.reviews) ? { reviews: b.reviews.map(({ card: _card, ...r }: Json) => r) } : {}), glance, feed, ...(Array.isArray(b.asks) ? { asks: asksWithStatus(db, b.asks) } : {}), decisions, project: doc(db, 'project') ?? EMPTY_PROJECT(), notifications, bot_status: botStatus(db), task_table: taskTableOf(db, { decisions, details: b.details }, glance, now) };
 }
 
 export { deliveryLogEntry };

@@ -3682,16 +3682,40 @@ body.has-offline-banner { padding-top: 34px; }
 .item-error, .app-error { margin: 8px 0; padding: 10px 12px; font-size: 13px; color: var(--text, #222); background: var(--warn-bg, #f6f0e8); border-radius: 8px; }
 .app-error { margin: 24px 16px; }
 
-/* Per-bot status table (BotStatusStrip): in the flow at the top of .content, not an overlay. */
-.bot-status { margin: 0; padding: 6px 32px 8px; font-size: 12px; color: var(--quiet); border-bottom: 1px solid var(--border); }
-.bot-status-h { margin: 0 0 4px; font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
-.bot-status-scroll { overflow-x: auto; }
-.bot-status table { width: 100%; border-collapse: collapse; table-layout: auto; }
-.bot-status th, .bot-status td { padding: 2px 14px 2px 0; text-align: left; vertical-align: baseline; font-weight: 400; }
-.bot-status thead th { font-size: 10px; text-transform: uppercase; letter-spacing: .04em; border-bottom: 1px solid var(--border); }
-.bot-status td, .bot-status tbody th { white-space: nowrap; }
-.bot-status td.bot-status-on { white-space: normal; overflow-wrap: anywhere; min-width: 16ch; width: 100%; }
-.bot-status tr[data-state="working"] td:nth-child(2) { font-weight: 600; }
+/* Pinned bot task table (TaskTable): sticky at the top of .content, an opaque band with a shadow below. */
+.inflight { position: sticky; top: 0; z-index: 5; background: var(--header); border-bottom: 1px solid var(--border); box-shadow: 0 8px 16px rgba(0, 0, 0, .18); padding: 8px 32px; }
+.inflight-top { position: relative; display: flex; align-items: baseline; gap: 10px; margin-bottom: 4px; }
+.inflight-h { margin: 0; font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--quiet); }
+.inflight-sub { font-size: 12px; color: var(--quiet); }
+.task-key-btn { width: 16px; height: 16px; padding: 0; border: 1px solid var(--border); border-radius: 50%; background: none; color: var(--quiet); font-size: 10px; font-weight: 700; line-height: 1; align-self: center; cursor: pointer; }
+.task-key-btn[aria-expanded="true"] { color: var(--text); border-color: var(--quiet); }
+.task-key { position: absolute; z-index: 6; top: 30px; left: 32px; width: 320px; max-width: calc(100% - 64px); padding: 10px 12px; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 8px 20px rgba(0, 0, 0, .25); font-size: 12px; }
+.task-key ul { list-style: none; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 5px; }
+.task-key li { display: flex; align-items: center; gap: 8px; }
+.task-key-ok { padding: 3px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2); color: var(--text); font-size: 12px; cursor: pointer; }
+.tasks-scroll { max-height: calc(9 * 32px + 26px); overflow-y: auto; overflow-x: hidden; }
+table.tasks { width: 100%; border-collapse: collapse; table-layout: fixed; }
+table.tasks th { position: sticky; top: 0; z-index: 1; background: var(--header); color: var(--quiet); font-weight: 500; text-align: left; font-size: 10px; text-transform: uppercase; letter-spacing: .04em; padding: 4px 10px 5px 0; border-bottom: 1px solid var(--border); }
+table.tasks th.icon, table.tasks td.icon { width: 28px; padding-right: 4px; text-align: center; }
+table.tasks th.bot, table.tasks td.bot { width: 108px; }
+table.tasks th.task, table.tasks td.task { width: 280px; }
+table.tasks th.blocked, table.tasks td.blocked { width: 210px; }
+table.tasks th.upd, table.tasks td.upd { width: 64px; text-align: right; padding-right: 0; font-variant-numeric: tabular-nums; }
+table.tasks td { height: 32px; padding: 0 10px 0 0; border-bottom: 1px solid var(--border); font-size: 13px; color: var(--text); vertical-align: middle; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+table.tasks td.icon { overflow: visible; }
+table.tasks tr.stuck { background: var(--high-bg); }
+table.tasks tr.done td { color: var(--quiet); }
+table.tasks .num { color: var(--cobalt); font-weight: 600; font-family: var(--code); font-size: 12.5px; margin-right: 6px; }
+table.tasks .draft { font-size: 10px; color: var(--quiet); border: 1px solid var(--border); border-radius: 8px; padding: 0 6px; margin-left: 6px; }
+table.tasks td.upd { color: var(--quiet); font-size: 12px; }
+.blocked-you, .blocked-ci { color: var(--warn-text); font-weight: 600; }
+.blocked-wait { color: var(--quiet); }
+.blocked-stuck { color: var(--high-text); font-weight: 600; }
+.blocked-ok { color: var(--fill-ok); }
+.ico { display: inline-block; width: 14px; height: 14px; vertical-align: -2px; flex: none; }
+.idle-line { display: flex; align-items: center; gap: 8px; margin-top: 6px; font-size: 12px; color: var(--faint); }
+.idle-line .label { text-transform: uppercase; letter-spacing: .04em; font-size: 10px; font-weight: 600; }
+.visually { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
 /* Notifications: open by default; when collapsed, one title line and a one-line preview. */
 .notice-content { position: relative; cursor: pointer; padding-right: 18px; min-width: 0; }

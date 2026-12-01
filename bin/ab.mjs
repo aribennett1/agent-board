@@ -1419,8 +1419,9 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   // The item moves to Needs you with an unread dot until the owner opens it. <item> is a detail key (pr:app/203,
   // mypr:app/209, ticket:PROJ-2512, decision:<id>, prc:<repo>/<n>:<comment>, chk:<repo>/<n>:<name>, and other wake keys),
   // a bare ticket key, or repo#N / #N for a PR.
+  // ab reply <item> --progress "one short line" (max 90 chars): what the Where it's up to column on Home shows; alone, or with text / --status.
   // ab reply <item> --at <iso> "text": replaces the text of the existing reply with that timestamp (other fields stay).
-  const image = flag(args, "--image"); const video = flag(args, "--video"); const alt = flag(args, "--alt"); const question = flag(args, "--question"); const status = flag(args, "--status");
+  const image = flag(args, "--image"); const video = flag(args, "--video"); const alt = flag(args, "--alt"); const question = flag(args, "--question"); const status = flag(args, "--status"); const progress = flag(args, "--progress");
   const qContext = flag(args, "--context"); const svg = flag(args, "--svg"); const suggestion = flag(args, "--suggestion");
   const answersCommentFlag = flag(args, "--answers-comment"); const postTextFlag = flag(args, "--post-text");
   const noPostTextFlag = args.includes("--no-post-text");
@@ -1428,10 +1429,11 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (postTextFlag !== undefined && noPostTextFlag) die(2, "reply: use --post-text or --no-post-text, not both");
   const atFlag = flag(args, "--at");
   if (status !== undefined && !STATUS_RE.test(status)) die(2, "reply: --status must be working, done, passed:assistant, passed:ops or waiting:<who>");
+  if (progress !== undefined && (!nonBlank(progress) || progress.trim().length > 90)) die(2, "reply: --progress must be one short line, 1 to 90 characters (it sets the Where it's up to column on Home)");
   const options = []; for (let o; (o = flag(args, "--option")) !== undefined; ) options.push(o);
   const [target, text] = args;
   if (text !== undefined && (!nonBlank(text) || text.trimStart().startsWith("--"))) die(2, 'reply: the text must not be empty or start with "--" (a mistyped flag such as --text would be posted as the reply). Pass the reply as the second argument: ab reply <item> "text"');
-  if (!nonBlank(target) || (!nonBlank(text) && status === undefined && atFlag === undefined)) die(2, 'reply: usage: ab reply <item> "text" [--image path] [--video path.mp4] [--alt "text"] [--svg file.svg] [--question "q" --context "short paragraph" --option "Label" ...] [--supersedes id,...] [--status working|done|passed:assistant|passed:ops|waiting:<who>] (text is optional with --status); or ab reply <item> --at <iso> "text" to replace an existing reply\'s text');
+  if (!nonBlank(target) || (!nonBlank(text) && status === undefined && progress === undefined && atFlag === undefined)) die(2, 'reply: usage: ab reply <item> "text" [--image path] [--video path.mp4] [--alt "text"] [--svg file.svg] [--question "q" --context "short paragraph" --option "Label" ...] [--supersedes id,...] [--status working|done|passed:assistant|passed:ops|waiting:<who>] [--progress \"one short line\"] (text is optional with --status or --progress); or ab reply <item> --at <iso> "text" to replace an existing reply\'s text');
   if (question !== undefined && (!nonBlank(question) || options.length < 2 || !options.every(nonBlank))) die(2, "reply: --question needs text and at least two --option values");
   if (question === undefined && options.length) die(2, "reply: --option needs --question");
   if (question !== undefined) { const e = contextParaError(qContext); if (e) die(2, "reply: --question " + e); }
@@ -1470,7 +1472,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (!key) die(2, "reply: bad item " + target);
   if (atFlag !== undefined) {
     if (!nonBlank(atFlag) || Number.isNaN(Date.parse(atFlag))) die(2, "reply: --at must be an ISO timestamp of an existing reply");
-    if (question !== undefined || image !== undefined || video !== undefined || svg !== undefined || suggestion !== undefined || qContext !== undefined || supersedes !== undefined || status !== undefined || options.length) die(2, "reply: --at only updates the reply text");
+    if (question !== undefined || image !== undefined || video !== undefined || svg !== undefined || suggestion !== undefined || qContext !== undefined || supersedes !== undefined || status !== undefined || progress !== undefined || options.length) die(2, "reply: --at only updates the reply text");
     if (!nonBlank(text)) die(2, 'reply: usage: ab reply <item> --at <iso> "text"');
     const all = f.b.details && typeof f.b.details === "object" ? f.b.details : {};
     const prior = all[key]?.thread ?? [];
@@ -1488,6 +1490,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   markRead(key);
   const entry = { at, from: "bot", text: (text ?? "").trim() };
   if (status !== undefined) entry.status = status;
+  if (progress !== undefined) entry.progress = progress.trim();
   if (image !== undefined) {
     const dir = REPLIES_DIR;
     fs.mkdirSync(dir, { recursive: true });

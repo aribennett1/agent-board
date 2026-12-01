@@ -66,7 +66,7 @@ import { recordAsk } from "./delivery";
 import { markReachable, onReconnect, useOffline } from "./offline";
 import { latestFor, setSharedOutbox } from "./outbox";
 import { useOutboxItems } from "./useOutboxItems";
-import { BotStatusStrip } from "./BotStatusStrip";
+import { TaskTable } from "./TaskTable";
 import { OutboxChip, OutboxStrip } from "./OutboxStrip";
 import { setTicketSummaries } from "./ticketRefs";
 import { draftSummary, reviewKey, ReviewDrafts, type OnReview, type ReviewLocal, type ReviewLocals } from "./ReviewDrafts";
@@ -74,7 +74,7 @@ import { effectivePriority, groupByPriority, PRIORITY_LABEL, PRIORITY_PATH, sort
 import { headerDate } from "./stamp";
 import { useLiveBoard, useLiveReady } from "./useLiveBoard";
 import { useTurnSounds } from "./useTurnSounds";
-import { prRowOwner, raisedByOf, type BoardBot } from "./raisedBy";
+import { isBoardBot, prRowOwner, raisedByOf, type BoardBot } from "./raisedBy";
 import { SoundControl } from "./SoundControl";
 import { ThemeToggle } from "./ThemeToggle";
 import { useNow } from "./useNow";
@@ -1162,7 +1162,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
       </div>
 
       <div className="content">
-        <BotStatusStrip items={board.bot_status} now={now.getTime()} />
+        <TaskTable rows={board.task_table} idle={(board.bot_status ?? []).map((b) => b.bot).filter(isBoardBot).filter((b) => !board.task_table?.some((r) => r.bot === b))} now={now.getTime()} />
         {markerEl && <div className="content-marker">{markerEl}</div>}
         {view === "focus" && focusView}
         {(view === "home" || view === "conversation") && (

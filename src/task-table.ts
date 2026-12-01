@@ -1,0 +1,200 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { BOARD_BOTS, raisedByOf, type BoardBot } from '../ui/src/raisedBy.ts';
+import { waitPhrase } from '../ui/src/waitPhrase.ts';
+import { isHomeQuestion, isYourTurn } from './card-lifecycle.ts';
+import { latestStatus, ms, openTargets, signedOff, threadEntries, type Entry, type Json } from './bot-status.ts';
+
+// The pinned bot task table on Home: one row per task, worked out on each read from rows that already exist; nothing is stored.
+// Sources: (1) open cards on Eric's turn, (2) My PRs (my_status), (3) open wake_targets and a bot's latest `working` reply,
+// (4) a thread that just said done / passed:*, (5) Planner tab stages. One row per task (same link or same ref): the stronger
+// state wins, stuck > you > ci > reviewer > working > done. "Where it's up to" is only ever a reply's `--progress` line.
+
+export type TaskState = 'you' | 'working' | 'ci' | 'reviewer' | 'stuck' | 'done';
+export type TaskRow = {
+  id: string; state: TaskState; bot: BoardBot; ref: string | null; title: string; link: string | null; draft?: boolean;
+  progress: string | null; next: { who: string; label: string } | null; at: string | null;
+};
+export type TaskTableInput = {
+  now: Date;
+  decisions: Json[]; details: Json;
+  mine: Json[]; planner: Json[];
+  /** Open wake_targets plus recent gave-up ones. */
+  targets: Json[];
+  /** Unfinished wake_outbox rows. */
+  outbox: Json[];
+  entries: Entry[];
+};
+
+export const DONE_VISIBLE_MS = 60 * 60_000;
+export const STUCK_GAVE_UP_MS = 24 * 3_600_000;
+const WORKING_REPLY_MS = 24 * 3_600_000;
+const STRENGTH: TaskState[] = ['stuck', 'you', 'ci', 'reviewer', 'working', 'done'];
+const ORDER: TaskState[] = ['stuck', 'you', 'working', 'ci', 'reviewer', 'done'];
+type Internal = TaskRow & { keys: string[] };
+
+const botOf = (v: unknown): BoardBot | undefined => BOARD_BOTS.find((b) => b.toLowerCase() === String(v ?? '').trim().toLowerCase());
+const newest = (...at: (string | null | undefined)[]): string | null => at.filter((a): a is string => ms(a) > 0).sort((a, b) => ms(b) - ms(a))[0] ?? null;
+const clip = (t: string, n = 90) => (t.length > n ? `${t.slice(0, n - 1).trimEnd()}…` : t);
+const ticketRef = (s: unknown) => /^(?:ticket:)?([A-Za-z]+-\d+)$/.exec(String(s ?? '').trim())?.[1]?.toUpperCase() ?? null;
+const prRef = (link: unknown) => { const n = /\/pull\/(\d+)/.exec(String(link ?? ''))?.[1]; return n ? `#${n}` : null; };
+const keysOf = (link: string | null, ref: string | null, ...more: string[]) => [...(link ? [`link:${link}`] : []), ...(ref ? [`ref:${ref}`] : []), ...more];
+
+export function taskTable(i: TaskTableInput): TaskRow[] {
+  const now = i.now.getTime();
+  // The newest `--progress` line per thread key.
+  const progressOf = new Map<string, { text: string; at: string }>();
+  for (const [key, d] of Object.entries<Json>(i.details ?? {})) {
+    for (const t of Array.isArray(d?.thread) ? d.thread : []) {
+      if (t?.from !== 'bot' || typeof t.progress !== 'string' || !t.progress.trim() || typeof t.at !== 'string') continue;
+      if (ms(t.at) >= ms(progressOf.get(key)?.at)) progressOf.set(key, { text: t.progress.trim(), at: t.at });
+    }
+  }
+  const progress = (...keys: string[]) => keys.map((k) => progressOf.get(k)).filter((p): p is { text: string; at: string } => !!p).sort((a, b) => ms(b.at) - ms(a.at))[0];
+  const rows: Internal[] = [];
+  const add = (r: Omit<Internal, 'progress' | 'at'> & { progress?: string | null; at?: (string | null | undefined)[] }, p?: { text: string; at: string }) =>
+    rows.push({ ...r, progress: p?.text ?? r.progress ?? null, at: newest(p?.at, ...(r.at ?? [])) });
+
+  // 1. Waiting on you: one row per bot.
+  const groups = new Map<string, { bot: BoardBot; group: string; cards: Json[] }>();
+  for (const d of i.decisions) {
+    if (!d || !isHomeQuestion(d) || !isYourTurn(d) || d.superseded_by || d.settled || d.section === 'assistant') continue;
+    const bot = raisedByOf(d, i.details);
+    if (!bot) continue;
+    const group = String(d.group || `decision:${d.id}`);
+    const g = groups.get(`${bot}|${group}`) ?? { bot, group, cards: [] };
+    g.cards.push(d);
+    groups.set(`${bot}|${group}`, g);
+  }
+  const refOf = (group: string) => ticketRef(group) ?? (/^pr:[^/]+\/(\d+)$/.exec(group)?.[1] ? `#${/(\d+)$/.exec(group)![1]}` : null);
+  const cardAt = (c: Json) => c.updated_at ?? c.created_at;
+  const youByBot = new Map<BoardBot, { group: string; cards: Json[] }[]>();
+  for (const g of groups.values()) youByBot.set(g.bot, [...(youByBot.get(g.bot) ?? []), g]);
+  for (const [bot, gs] of youByBot) {
+    if (gs.length === 1 && gs[0].cards.length === 1) {
+      const g = gs[0];
+      const card = g.cards[0];
+      const ref = refOf(g.group);
+      const link = `#decision/${card.id}`;
+      const p = progress(`decision:${card.id}`);
+      add({
+        id: `you:${bot}`, state: 'you', bot, ref, title: String(card.title ?? card.question ?? card.id), link,
+        progress: p?.text ?? null, next: { who: 'You', label: '' },
+        keys: keysOf(link, ref, `link:#decision/${card.id}`), at: [p?.at, cardAt(card)],
+      });
+      continue;
+    }
+    const cards = gs.flatMap((g) => g.cards).sort((a, b) => ms(b.created_at) - ms(a.created_at));
+    const latest = cards[0];
+    const p = progress(`decision:${latest.id}`);
+    const titles = cards.slice(0, 2).map((c) => String(c.title ?? c.question ?? c.id)).join(' · ');
+    const more = cards.length > 2 ? ` +${cards.length - 2} more` : '';
+    const link = `#decision/${latest.id}`;
+    add({
+      id: `you:${bot}`, state: 'you', bot, ref: null, title: `${cards.length} cards waiting on you`, link,
+      progress: p?.text ?? `${clip(titles)}${more}`, next: { who: 'You', label: '' },
+      keys: [...new Set([...cards.map((c) => `link:#decision/${c.id}`), ...gs.flatMap((g) => keysOf(null, refOf(g.group)))])], at: [p?.at, cardAt(latest)],
+    });
+  }
+
+  // 2. My PRs.
+  const mineLinks = new Set<string>();
+  for (const pr of i.mine) {
+    const s = pr?.my_status;
+    if (!s || typeof pr.link !== 'string') continue;
+    mineLinks.add(pr.link);
+    const first = (s.blockers ?? []).find((b: Json) => !b.contradicted && !b.held);
+    const state: TaskState | null = first
+      ? ({ eric: 'you', ci: 'ci', reviewers: 'reviewer', base: 'reviewer', product: 'reviewer', engineer: 'working', qa: 'working' } as Record<string, TaskState>)[first.who] ?? null
+      : s.stage === 'ready' || s.stage === 'approved' ? 'done' : null;
+    if (!state) continue;
+    const ref = `#${pr.number}`;
+    const p = progress(`mypr:${pr.repo}/${pr.number}`);
+    add({
+      id: `pr:${pr.repo_full ?? pr.repo}/${pr.number}`, state, bot: botOf(s.note?.bot) ?? 'Engineer', ref, title: String(pr.title ?? ref), link: pr.link,
+      ...(pr.state === 'draft' ? { draft: true } : {}),
+      progress: s.note?.text ? clip(String(s.note.text)) : state === 'done' ? 'Ready to merge' : null,
+      next: first ? { who: waitPhrase(first, pr.other_requested ?? []), label: String(first.label ?? '') } : { who: 'Ready', label: '' },
+      keys: keysOf(pr.link, null), at: [s.note?.set_at ?? pr.updated_at],
+    }, p);
+  }
+
+  // 3. Working (and stuck): open wake targets, a bot's latest `working` reply, a failed wake.
+  const byBot = (bot: BoardBot) => i.entries.filter((e) => e.bot === bot);
+  const openKeys = new Set<string>();
+  for (const t of i.targets) {
+    const bot = botOf(t.bot);
+    if (!bot) continue;
+    const open = t.state !== 'gave-up';
+    if (signedOff(t, latestStatus(byBot(bot)))) continue;
+    const stuck = open ? t.retries >= 1 : now - ms(t.woken_at) <= STUCK_GAVE_UP_MS;
+    if (!stuck && !open) continue;
+    if (open) openKeys.add(`${bot}|${t.item_key}`);
+    const ref = ticketRef(t.item_key) ?? (t.kind === 'pr' ? prRef(t.link) : null);
+    const link = typeof t.link === 'string' ? t.link : null;
+    add({
+      id: `wake:${t.key ?? `${bot}:${t.item_key}`}`, state: stuck ? 'stuck' : 'working', bot, ref, title: String(t.label), link,
+      progress: stuck ? 'No reply since the wake' : null, next: stuck ? { who: 'You', label: 'Nudge or check' } : null,
+      keys: keysOf(link, ref, ...(String(t.item_key).startsWith('decision:') ? [`link:#decision/${String(t.item_key).slice(9)}`] : [])),
+      at: [t.woken_at],
+    }, progress(String(t.item_key)));
+  }
+  for (const bot of BOARD_BOTS) {
+    const last = latestStatus(byBot(bot));
+    if (last?.status !== 'working' || openKeys.has(`${bot}|${last.key}`) || now - ms(last.at) > WORKING_REPLY_MS) continue;
+    add({ id: `reply:${last.key}`, state: 'working', bot, ref: null, title: last.title, link: last.link, progress: null, next: null, keys: keysOf(last.link, null), at: [last.at] }, progress(last.key));
+  }
+  for (const o of i.outbox) {
+    const bot = botOf(o.bot);
+    if (!bot || o.state !== 'failed' || o.completed_at || now - ms(o.updated_at) > STUCK_GAVE_UP_MS) continue;
+    add({
+      id: `outbox:${o.id}`, state: 'stuck', bot, ref: null, title: 'Wake not delivered', link: null,
+      progress: o.last_error ? clip(String(o.last_error)) : null, next: { who: 'You', label: 'Check the webhook' }, keys: [`outbox:${o.id}`], at: [o.updated_at],
+    });
+  }
+
+  // 4. Done: a decision thread whose latest status is done or passed:* in the last hour.
+  const latestByKey = new Map<string, Entry>();
+  for (const e of i.entries) if (e.status && ms(e.at) >= ms(latestByKey.get(e.key)?.at)) latestByKey.set(e.key, e);
+  for (const e of latestByKey.values()) {
+    if (!(e.status === 'done' || e.status?.startsWith('passed:')) || now - ms(e.at) > DONE_VISIBLE_MS) continue;
+    add({ id: `done:${e.key}`, state: 'done', bot: e.bot, ref: null, title: e.title, link: e.link, progress: null, next: null, keys: keysOf(e.link, null), at: [e.at] }, progress(e.key));
+  }
+
+  // 5. Planner tab stages.
+  for (const t of i.planner) {
+    if (t?.received !== true || t.stage === 'Merged' || t.stage === 'Outside Planner') continue;
+    if (t.pr?.link && mineLinks.has(t.pr.link)) continue;
+    const state: TaskState | null = t.stalled ? 'stuck' : t.open_cards?.length ? 'you' : (t.blockers ?? []).includes('Waiting on product') ? 'reviewer' : null;
+    if (!state) continue;
+    const link = typeof t.link === 'string' ? t.link : null;
+    add({
+      id: `ticket:${t.id}`, state, bot: 'Planner', ref: t.id, title: String(t.name ?? t.id), link, progress: String(t.stage ?? ''),
+      next: state === 'you' ? { who: 'You', label: '' } : state === 'reviewer' ? { who: 'Product', label: '' } : { who: 'You', label: clip(String(t.stalled_reason ?? 'Nudge or check')) },
+      keys: keysOf(link, t.id), at: [t.last_bot_touch],
+    }, progress(`ticket:${t.id}`));
+  }
+
+  // One row per task: rows sharing a link or ref merge, and the stronger state wins.
+  const rank = (r: Internal) => STRENGTH.indexOf(r.state);
+  const merged: Internal[] = [];
+  for (const r of [...rows].sort((a, b) => rank(a) - rank(b))) {
+    const hit = merged.find((m) => m.keys.some((k) => r.keys.includes(k)));
+    if (!hit) merged.push(r);
+    else {
+      hit.keys.push(...r.keys);
+      hit.ref ??= r.ref; hit.link ??= r.link; hit.progress ??= r.progress;
+      hit.at = newest(hit.at, r.at);
+    }
+  }
+  return merged
+    .sort((a, b) => ORDER.indexOf(a.state) - ORDER.indexOf(b.state) || ms(b.at) - ms(a.at))
+    .map(({ keys: _keys, ...r }) => r);
+}
+
+/** Reads the rows taskTable needs: `board` is the live board (decisions already include the derived ones). */
+export function taskTableOf(db: DatabaseSync, board: Json, glance: Json, now: Date): TaskRow[] {
+  const gaveUp = db.prepare("SELECT key, bot, kind, item_key, label, link, woken_at, retries, state FROM wake_targets WHERE state = 'gave-up' AND woken_at > ?").all(new Date(now.getTime() - STUCK_GAVE_UP_MS).toISOString()) as Json[];
+  const outbox = db.prepare("SELECT id, bot, state, last_error, updated_at, completed_at FROM wake_outbox WHERE completed_at IS NULL AND state = 'failed'").all() as Json[];
+  const targets = [...openTargets(db), ...gaveUp];
+  return taskTable({ now, decisions: board.decisions ?? [], details: board.details ?? {}, mine: glance.mine ?? [], planner: glance.planner ?? [], targets, outbox, entries: threadEntries(db) });
+}
