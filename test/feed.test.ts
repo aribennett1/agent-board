@@ -8,7 +8,7 @@ import { open } from '../src/db.ts';
 import { createApp } from '../src/server.ts';
 import { normalizePr, normalizeTicket, readFeed, refreshFeed, startFeedTimer, type Gh } from '../src/feed.ts';
 import { boardVersion } from '../src/version.ts';
-import { env } from './helpers.ts';
+import { env, abEnv } from './helpers.ts';
 
 const prNode = (n: number, extra: Record<string, any> = {}) => ({
   number: n, title: `PR ${n}`, url: `https://github.com/ROWSHR/rows-backend/pull/${n}`, isDraft: false, body: 'Adds a thing.', additions: 120, deletions: 30, changedFiles: 4,
@@ -168,7 +168,7 @@ test('ab ask keeps who the answer was sent to (to_bot) and ignores an unknown na
   const dir = mkdtempSync(join(tmpdir(), 'ab-ask-'));
   const dbPath = join(dir, 'board.db');
   open(dbPath).close();
-  const run = (input: unknown) => execFileSync(process.execPath, [join(import.meta.dirname, '..', 'bin', 'ab.mjs'), 'ask', '-'], { env: { ...process.env, AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1' }, input: JSON.stringify(input), encoding: 'utf8' });
+  const run = (input: unknown) => execFileSync(process.execPath, [join(import.meta.dirname, '..', 'bin', 'ab.mjs'), 'ask', '-'], { env: { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1' }, input: JSON.stringify(input), encoding: 'utf8' });
   run({ event: 'item.message', message_id: 'm1', item_id: 'd1', item_section: 'decision', item_title: 'T', text: 'hi', sent_at: '2026-11-26T17:00:00Z', to_bot: 'QA' });
   run({ event: 'item.message', message_id: 'm2', item_id: 'd1', item_section: 'decision', item_title: 'T', text: 'again', sent_at: '2026-11-26T17:01:00Z', to_bot: 'Nobody' });
   const db = open(dbPath);
@@ -238,7 +238,7 @@ test('ab reviews stores drafts for a PR that does not request Eric\'s review', (
   const dir = mkdtempSync(join(tmpdir(), 'ab-reviews-'));
   const dbPath = join(dir, 'board.db');
   open(dbPath).close();
-  execFileSync(process.execPath, [join(import.meta.dirname, '..', 'bin', 'ab.mjs'), 'reviews', '-'], { env: { ...process.env, AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1' }, input: JSON.stringify([draft(2004, ['pending', 'pending'])]), encoding: 'utf8' });
+  execFileSync(process.execPath, [join(import.meta.dirname, '..', 'bin', 'ab.mjs'), 'reviews', '-'], { env: { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1' }, input: JSON.stringify([draft(2004, ['pending', 'pending'])]), encoding: 'utf8' });
   const db = open(dbPath);
   const board = JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string }).json);
   assert.deepEqual(board.reviews.map((r: any) => [r.pr, r.comments.length]), [[2004, 2]]);

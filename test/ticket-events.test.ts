@@ -10,7 +10,7 @@ import { sendWake } from '../src/bot-wake.ts';
 import { addTask, checkin } from '../src/board.ts';
 import { refreshFeed, type Gh } from '../src/feed.ts';
 import { backfillTicketEvents, ticketsIn, readTimeline, recordEvent } from '../src/ticket-events.ts';
-import { env } from './helpers.ts';
+import { env, abEnv } from './helpers.ts';
 
 type Json = Record<string, any>;
 const kinds = (db: ReturnType<typeof open>, t: string) => readTimeline(db, t).map((e) => `${e.bot ?? '-'}:${e.kind}`);
@@ -40,7 +40,7 @@ test('recordEvent dedups on source_key, writes one row per ticket, and never thr
 test('ab log() records raise, reply, notify, clear and answer on the ticket, by the bot that ran them', () => {
   const dbPath = join(mkdtempSync(join(tmpdir(), 'ab-ledger-')), 'board.db');
   open(dbPath).close();
-  const ab = (bot: string, ...args: string[]) => execFileSync(process.execPath, ['bin/ab.mjs', ...args], { env: { ...process.env, AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '', AGENT_BOT: bot }, encoding: 'utf8' });
+  const ab = (bot: string, ...args: string[]) => execFileSync(process.execPath, ['bin/ab.mjs', ...args], { env: { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '', AGENT_BOT: bot }, encoding: 'utf8' });
   const card = { id: 'planner-rows-9001-q', title: 'Checkout image compression', context: 'The checkout page is slow because it loads every product image at full size before the page can be used.', question: 'Should we compress the images?', what_happens_after: 'The assistant starts compressing them.', options: [{ id: 'a', label: 'Yes' }, { id: 'b', label: 'Hold' }], priority: 'medium', group: 'ROWS-9001', card_ref: 'https://linear.app/rows/issue/ROWS-9001/checkout-images' };
   ab('Planner', 'raise', '--bot', 'Planner', JSON.stringify(card));
   ab('Planner', 'reply', 'decision:planner-rows-9001-q', 'Working on it now');

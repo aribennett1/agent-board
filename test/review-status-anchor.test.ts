@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { open } from '../src/db.ts';
 import { anchorOf } from '../src/review-auto-post.ts';
+import { abEnv } from './helpers.ts';
 
 const CTX = 'The widget list screen loads slowly because of this code path today.';
 const board = () => ({
@@ -23,7 +24,7 @@ function rig() {
   const db0 = open(dbPath);
   db0.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify(board()));
   db0.close();
-  const env = { ...process.env, AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1', AB_FILE: '' };
+  const env = { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1', AB_FILE: '' };
   const ab = (...args: string[]) => spawnSync(process.execPath, ['bin/ab.mjs', 'review-status', 'widgets#7', ...args], { env, encoding: 'utf8' });
   const read = () => { const db = open(dbPath); const j = JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string }).json); db.close(); return j; };
   const row = (id: string) => read().reviews[0].comments.find((c: any) => c.id === id);

@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { open } from '../src/db.ts';
 import { contextInBodyError, missingContext, postableBody, recoverBoardContext, splitAtAsk, splitBoardContext, splitContext } from '../src/comment-context.ts';
 import { slimPayload } from '../src/context.ts';
+import { abEnv } from './helpers.ts';
 
 // The #2004 draft Eric posted with the whole story on Nov 27 2026 (shortened code, same shape).
 const ASK = "What do you think about making the job's constructor arguments `public readonly` promoted properties? That way we could drop the reflection.\n\n```suggestion\nBus::assertDispatched(SendEmailJob::class, fn ($job) => $job->subject === 'Retry Subject');\n```";
@@ -15,7 +16,7 @@ const FULL = `${STORY}\n\n${ASK}\n`;
 
 const ab = (dbPath: string, ...args: string[]) => {
   try {
-    return { code: 0, out: JSON.parse(execFileSync(process.execPath, ['bin/ab.mjs', ...args], { env: { ...process.env, AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1', AB_FILE: '' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })), stderr: '' };
+    return { code: 0, out: JSON.parse(execFileSync(process.execPath, ['bin/ab.mjs', ...args], { env: { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1', AB_FILE: '' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })), stderr: '' };
   } catch (err: any) {
     return { code: typeof err.status === 'number' ? err.status : 1, out: null, stderr: String(err.stderr ?? '') };
   }

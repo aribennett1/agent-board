@@ -11,6 +11,7 @@ import { isCleared, reraise } from '../src/card-lifecycle.ts';
 import { buildContext, REVISE_INSTRUCTION, slimPayload } from '../src/context.ts';
 import { askIdOf, payloadText } from '../src/ui-routes.ts';
 import { splitBoard } from '../src/board-view.ts';
+import { abEnv } from './helpers.ts';
 
 // A revise note on a Slack draft card: Eric tells the bot what to change. Nothing is posted and the card is never
 // answered. Through the shared card lifecycle (src/card-lifecycle.ts) his note parks on the card (pending_bot), which
@@ -23,7 +24,7 @@ const ID = 'engineer-slack-rows-5300';
 
 const ab = (dbPath: string, ...args: string[]) => {
   try {
-    return { code: 0, out: JSON.parse(execFileSync(process.execPath, ['bin/ab.mjs', ...args], { env: { ...process.env, AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '' }, encoding: 'utf8' })), stderr: '' };
+    return { code: 0, out: JSON.parse(execFileSync(process.execPath, ['bin/ab.mjs', ...args], { env: { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '' }, encoding: 'utf8' })), stderr: '' };
   } catch (err: any) {
     return { code: typeof err.status === 'number' ? err.status : 1, out: null, stderr: String(err.stderr ?? '') };
   }

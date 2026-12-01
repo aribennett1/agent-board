@@ -5,9 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { open } from '../src/db.ts';
+import { abEnv } from './helpers.ts';
 
 const run = (db: string, ...args: string[]) =>
-  execFileSync(process.execPath, ['bin/ab.mjs', ...args], { env: { ...process.env, AGENT_BOARD_DB: db, AB_NO_SERVER: '1', AB_FILE: '' }, encoding: 'utf8' });
+  execFileSync(process.execPath, ['bin/ab.mjs', ...args], { env: { ...abEnv(), AGENT_BOARD_DB: db, AB_NO_SERVER: '1', AB_FILE: '' }, encoding: 'utf8' });
 
 test('ab show / thread print each reply\'s exact at, and ab reply --at edits that reply', () => {
   const dir = mkdtempSync(join(tmpdir(), 'ab-show-'));

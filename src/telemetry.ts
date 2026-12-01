@@ -20,12 +20,12 @@ const RETRY_OPEN_MS = 30_000;
 const META_MAX = 4096;
 
 /**
- * Off with AB_TELEMETRY_DISABLE=1, and under `node --test` (NODE_TEST_CONTEXT, inherited by spawned CLI children) unless the test names
- * its own TELEMETRY_DB. A TELEMETRY_DB that resolves to the live DEFAULT_TELEMETRY_DB does not count as "its own": a shell that exports
- * the live path (bots do) must not make `npm test` write the live store.
+ * Off with AB_TELEMETRY_DISABLE=1, and under `node --test` (NODE_TEST_CONTEXT) or vitest (VITEST), both inherited by spawned CLI
+ * children, unless the test names its own TELEMETRY_DB. A TELEMETRY_DB that resolves to the live DEFAULT_TELEMETRY_DB does not count
+ * as "its own": a shell that exports the live path (bots do) must not make `npm test` write the live store.
  */
 export const telemetryDisabled = (env: Record<string, string | undefined> = process.env): boolean =>
-  env.AB_TELEMETRY_DISABLE === '1' || (!!env.NODE_TEST_CONTEXT && (!env.TELEMETRY_DB?.trim() || resolve(env.TELEMETRY_DB.trim()) === DEFAULT_TELEMETRY_DB));
+  env.AB_TELEMETRY_DISABLE === '1' || (!!(env.NODE_TEST_CONTEXT || env.VITEST) && (!env.TELEMETRY_DB?.trim() || resolve(env.TELEMETRY_DB.trim()) === DEFAULT_TELEMETRY_DB));
 const STR_MAX = 300;
 
 export type Source = 'board_mutation' | 'ab_cli' | 'webhook' | 'wake' | 'subprocess' | 'claude_review' | 'verification' | 'github' | 'learning' | 'resource' | 'collector' | 'http';

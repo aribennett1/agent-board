@@ -9,7 +9,7 @@ import { open } from '../src/db.ts';
 import { createApp } from '../src/server.ts';
 import { boardVersion } from '../src/version.ts';
 import { deliveryLogEntry, payloadText, WEBHOOK_EVENTS } from '../src/ui-routes.ts';
-import { env } from './helpers.ts';
+import { env, abEnv } from './helpers.ts';
 
 const HOOK = { url: 'https://hooks.example.test/s3cr3t-path', auth: 'Bearer s3cr3t-token' };
 
@@ -322,7 +322,7 @@ test('ab CLI: raise writes a decision card with options and a diagram into SQLit
   const dir = mkdtempSync(join(tmpdir(), 'ab-cli-'));
   const dbPath = join(dir, 'board.db');
   open(dbPath).close();
-  const run = (...args: string[]) => execFileSync(process.execPath, [join(import.meta.dirname, '..', 'bin', 'ab.mjs'), ...args], { env: { ...process.env, AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1' }, encoding: 'utf8' });
+  const run = (...args: string[]) => execFileSync(process.execPath, [join(import.meta.dirname, '..', 'bin', 'ab.mjs'), ...args], { env: { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1' }, encoding: 'utf8' });
   run('raise', '--bot', 'Planner', JSON.stringify(card('planner-card-one', {
     context: 'The checkout page is slow because it loads every product image at full size before the page can be used.',
     question: 'Should we compress the images?', what_happens_after: 'The assistant starts compressing them.',

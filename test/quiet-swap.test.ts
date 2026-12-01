@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { open } from '../src/db.ts';
 import { applyQuietSwap, quietSwapBody, quietSwapText } from '../src/quiet-swap.ts';
 import { slimPayload } from '../src/context.ts';
+import { abEnv } from './helpers.ts';
 
 const LONG = [
   '`EmployeePosition` has an observer, so this `update()` runs its side effects, and the other `$secondaryPosition` changes in this file use `updateQuietly()` (lines 261, 1233, 1246). What do you think about `updateQuietly()` here too?',
@@ -60,7 +61,7 @@ test('the review.answer payload sent to the bot carries the trimmed body', () =>
 });
 
 const abRun = (dbPath: string, input: string, ...args: string[]) =>
-  execFileSync(process.execPath, ['bin/ab.mjs', ...args], { input, env: { ...process.env, AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '' }, encoding: 'utf8' });
+  execFileSync(process.execPath, ['bin/ab.mjs', ...args], { input, env: { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '' }, encoding: 'utf8' });
 
 test('ab reviews stores a quiet-swap comment trimmed and leaves the others alone', () => {
   const dbPath = join(mkdtempSync(join(tmpdir(), 'ab-quiet-')), 'board.db');

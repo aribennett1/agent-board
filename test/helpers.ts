@@ -24,3 +24,10 @@ export function env(start = T0) {
   };
   return e;
 }
+
+/**
+ * The environment for a child that runs bin/ab.mjs (or any CLI that writes telemetry): the test's own env with telemetry off, so a
+ * test never writes the live telemetry.db however it was started. A test of telemetry itself passes its own TELEMETRY_DB and
+ * AB_TELEMETRY_DISABLE: undefined to turn it back on.
+ */
+export const abEnv = (extra: Record<string, string | undefined> = {}): NodeJS.ProcessEnv => ({ ...process.env, AB_TELEMETRY_DISABLE: '1', ...extra });

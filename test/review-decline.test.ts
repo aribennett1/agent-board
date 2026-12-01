@@ -10,7 +10,7 @@ import { createApp } from '../src/server.ts';
 import { _resetTelemetryForTests, closeTelemetry } from '../src/telemetry.ts';
 import { runReport, telemetryHealthJson } from '../src/telemetry-reports.ts';
 import { declinedHit } from '../src/review-rows.ts';
-import { env } from './helpers.ts';
+import { env, abEnv } from './helpers.ts';
 
 // Synthetic fixtures only; the QA webhook is a mock and telemetry goes to a temp db.
 type Json = Record<string, any>;
@@ -127,9 +127,10 @@ test("telemetry stays off the live db: without TELEMETRY_DB a decline writes not
 
 // ab CLI on a temp board.
 function cli(dbPath: string) {
-  const abEnv = { ...process.env, AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1', AB_FILE: '' };
+  // The telemetry tests name a temp TELEMETRY_DB and read what the child wrote to it; every other test keeps telemetry off.
+  const childEnv = { ...abEnv(process.env.TELEMETRY_DB ? { AB_TELEMETRY_DISABLE: undefined } : {}), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1', AB_FILE: '' };
   return (args: string[], input?: unknown) => {
-    const r = spawnSync(process.execPath, ['bin/ab.mjs', ...args], { env: abEnv, encoding: 'utf8', ...(input ? { input: JSON.stringify(input) } : {}) });
+    const r = spawnSync(process.execPath, ['bin/ab.mjs', ...args], { env: childEnv, encoding: 'utf8', ...(input ? { input: JSON.stringify(input) } : {}) });
     return { code: r.status, out: r.stdout, err: r.stderr };
   };
 }

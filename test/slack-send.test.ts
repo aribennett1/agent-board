@@ -130,8 +130,9 @@ test('a second tap does not repost, with or without a client id', async () => {
   assert.equal(e.s.posts().length, 1);
   assert.equal(e.bot.filter((p) => p.event === 'slack.sent').length, 1, 'the bot is told once');
   const viaClient = await e.tap(EDITED, { client_id: 'c-1' });
-  assert.equal(viaClient.status, 409);
+  assert.equal(viaClient.status, 200, 'the card is closed: the bot gets his text as a closed-card note');
   assert.equal(e.s.posts().length, 1);
+  assert.equal(e.bot.filter((p) => p.event === 'item.message' && /ANSWER ON A CLOSED CARD/.test(p.text)).length, 1);
 });
 
 test('concurrent double tap posts once', async () => {
@@ -143,8 +144,9 @@ test('concurrent double tap posts once', async () => {
   assert.equal(e.bot.filter((p) => p.event === 'slack.sent').length, 1);
   const withIds = setup();
   const rs = await Promise.all([withIds.tap(EDITED, { client_id: 'a-1' }), withIds.tap(EDITED, { client_id: 'b-2' })]);
-  assert.deepEqual(rs.map((r) => r.status).sort(), [200, 409]);
-  assert.equal(withIds.s.posts().length, 1);
+  assert.deepEqual(rs.map((r) => r.status), [200, 200]);
+  assert.equal(withIds.s.posts().length, 1, 'the loser is a closed-card note, not a second post');
+  assert.equal(withIds.bot.filter((p) => p.event === 'slack.sent').length, 1);
 });
 
 test('retry after an unknown failure adopts the identical message instead of reposting', async () => {

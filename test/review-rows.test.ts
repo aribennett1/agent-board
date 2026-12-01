@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { open } from '../src/db.ts';
 import { createApp } from '../src/server.ts';
 import { backfillAnswers, hydrateRows, markAnswered, storeRows } from '../src/review-rows.ts';
-import { env } from './helpers.ts';
+import { env, abEnv } from './helpers.ts';
 
 const PATH = 'tests/Feature/Controllers/Api/Employees/EmployeeCompanyTerminationControllerTest.php';
 const BODY = '`updateQuietly()`\n\n```suggestion\n        $secondaryPosition->updateQuietly([\n```';
@@ -141,8 +141,8 @@ test('ab: answering Post on the card closes the Reviews-tab comment, and review-
   b.decisions[0].post_comments[0].status = 'pending'; delete b.decisions[0].post_comments[0].posted_url;
   db0.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify(b));
   db0.close();
-  const abEnv = { ...process.env, AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1', AB_FILE: '' };
-  const ab = (args: string[], input?: unknown) => execFileSync(process.execPath, ['bin/ab.mjs', ...args], { env: abEnv, encoding: 'utf8', ...(input ? { input: JSON.stringify(input) } : {}) });
+  const childEnv = { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1', AB_FILE: '' };
+  const ab = (args: string[], input?: unknown) => execFileSync(process.execPath, ['bin/ab.mjs', ...args], { env: childEnv, encoding: 'utf8', ...(input ? { input: JSON.stringify(input) } : {}) });
   const stored = () => { const db = open(dbPath); const j = JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string }).json); db.close(); return j; };
   ab(['ask', '-'], { event: 'review.answer', decision_id: 'qa-1994-quiet-update', card_id: 'qa-1994-quiet-update', finding: 1, repo: 'rows-backend', pr: 1994, comment_id: '1', action: 'post', path: PATH, line: 849, answered_at: '2026-11-27T18:11:02.552Z' });
   let s = stored();

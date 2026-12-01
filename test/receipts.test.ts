@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { open } from '../src/db.ts';
 import { createApp } from '../src/server.ts';
 import { boardVersion } from '../src/version.ts';
-import { env } from './helpers.ts';
+import { env, abEnv } from './helpers.ts';
 
 const HOOK = { url: 'https://hooks.example.test/path', auth: 'Bearer x' };
 const ASK = { id: 'm1', at: '2026-11-26T10:00:00.000Z', item_key: 'ticket:PROJ-1', label: 'PROJ-1', kind: 'note', text: 'hello' };
@@ -84,7 +84,7 @@ test('ab read, ab reply and ab answer record read_at; no AI involved', () => {
   const dir = mkdtempSync(join(tmpdir(), 'ab-read-'));
   const dbPath = join(dir, 'board.db');
   open(dbPath).close();
-  const ab = (...args: string[]) => JSON.parse(execFileSync(process.execPath, ['bin/ab.mjs', ...args], { env: { ...process.env, AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '' }, encoding: 'utf8' }));
+  const ab = (...args: string[]) => JSON.parse(execFileSync(process.execPath, ['bin/ab.mjs', ...args], { env: { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '' }, encoding: 'utf8' }));
   const read = (key: string) => (open(dbPath).prepare('SELECT read_at FROM ui_item_read WHERE item_key = ?').get(key) as { read_at: string } | undefined)?.read_at;
   assert.equal(ab('read', 'task:T1:4').key, 'decision:task:T1:4');
   assert.ok(read('decision:task:T1:4'));

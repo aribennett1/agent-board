@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { open } from '../src/db.ts';
 import { buildContext, slimPayload, clip, clipKeepLines } from '../src/context.ts';
+import { abEnv } from './helpers.ts';
 
 const NOW = new Date('2026-11-26T20:00:00.000Z'); // 3:00 PM ET
 const card = (id: string, extra: object = {}) => ({ id, title: `Card ${id}`, context: 'ctx '.repeat(50), question: 'What now?', options: [{ id: 'a', label: 'Yes' }, { id: 'b', label: 'No' }], priority: 'medium', created_at: '2026-11-26T17:00:00.000Z', ...extra });
@@ -81,7 +82,7 @@ test('webhook payloads keep the answer and the card, drop the rest, and point to
 });
 
 const ab = (dbPath: string, ...args: string[]) =>
-  execFileSync(process.execPath, ['bin/ab.mjs', ...args], { env: { ...process.env, AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '', AGENT_BOARD_TIMEZONE: 'America/New_York' }, encoding: 'utf8' });
+  execFileSync(process.execPath, ['bin/ab.mjs', ...args], { env: { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '', AGENT_BOARD_TIMEZONE: 'America/New_York' }, encoding: 'utf8' });
 
 test('ab context reads the database, marks the shown messages read, and --no-mark leaves them', () => {
   const dbPath = join(mkdtempSync(join(tmpdir(), 'ab-ctx-')), 'board.db');

@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { open } from '../src/db.ts';
 import { migratePrNotes, parsePrNote, parsePrRef, readPrNotes, savePrNote, NOTE_MAX } from '../src/pr-note.ts';
 import { boardFeed } from '../src/ui-routes.ts';
+import { abEnv } from './helpers.ts';
 
 test('a PR can be named four ways, default repo ROWSHR/rows-backend', () => {
   assert.deepEqual(parsePrRef('2114'), { repo: 'ROWSHR/rows-backend', number: 2114 });
@@ -54,7 +55,7 @@ test('savePrNote keeps one row per PR, newest wins, any owner/repo case', () => 
 
 const ab = (dbPath: string, ...args: string[]) => {
   try {
-    return { code: 0, out: JSON.parse(execFileSync(process.execPath, ['bin/ab.mjs', 'pr-status', ...args], { env: { ...process.env, AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })), stderr: '' };
+    return { code: 0, out: JSON.parse(execFileSync(process.execPath, ['bin/ab.mjs', 'pr-status', ...args], { env: { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })), stderr: '' };
   } catch (err: any) {
     return { code: typeof err.status === 'number' ? err.status : 1, out: null, stderr: String(err.stderr ?? '') };
   }

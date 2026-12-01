@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { open } from '../src/db.ts';
 import { createApp } from '../src/server.ts';
-import { env } from './helpers.ts';
+import { env, abEnv } from './helpers.ts';
 
 const DAY = 86_400_000;
 const ago = (days: number) => new Date(Date.now() - days * DAY).toISOString();
@@ -40,7 +40,7 @@ function setup() {
   n.run('QA', 'old cleared', ago(10), ago(9));
   n.run('QA', 'just cleared', ago(1), ago(0.1));
   n.run('QA', 'never cleared', ago(10), null);
-  const run = (...args: string[]) => JSON.parse(execFileSync(process.execPath, ['bin/ab.mjs', 'prune', ...args], { env: { ...process.env, AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '' }, encoding: 'utf8' }));
+  const run = (...args: string[]) => JSON.parse(execFileSync(process.execPath, ['bin/ab.mjs', 'prune', ...args], { env: { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '' }, encoding: 'utf8' }));
   const count = (t: string) => (db.prepare(`SELECT count(*) c FROM ${t}`).get() as any).c as number;
   const board = () => JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as any).json);
   return { db, dbPath, run, count, board };

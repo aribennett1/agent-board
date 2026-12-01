@@ -12,7 +12,7 @@ import {
 import { feedTransitions, wakesAboutToClose } from '../src/telemetry-board.ts';
 import { deliverToBot } from '../src/deliver.ts';
 import { open } from '../src/db.ts';
-import { env as boardEnv } from './helpers.ts';
+import { abEnv, env as boardEnv } from './helpers.ts';
 import { addTask, runLiveness, CHECKIN_MS } from '../src/board.ts';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -475,4 +475,15 @@ test('under node --test the live telemetry file is never written: unset or live-
   assert.equal(probe({ TELEMETRY_DB: dbPath, AB_TELEMETRY_DISABLE: undefined }), 'false', 'a test temp TELEMETRY_DB still works');
   assert.equal(telemetryDisabled({ NODE_TEST_CONTEXT: 'x', TELEMETRY_DB: DEFAULT_TELEMETRY_DB }), true);
   assert.equal(telemetryDisabled({ TELEMETRY_DB: DEFAULT_TELEMETRY_DB }), false, 'outside tests the live path is the normal one');
+});
+
+test('abEnv, the env test helpers give a spawned ab, turns telemetry off and never writes a telemetry db even outside node --test', () => {
+  assert.equal(abEnv().AB_TELEMETRY_DISABLE, '1');
+  assert.equal(abEnv({ AB_TELEMETRY_DISABLE: undefined }).AB_TELEMETRY_DISABLE, undefined, 'a telemetry test can turn it back on');
+  // A runner that is not node --test (vitest sets VITEST; a bare `node file.test.ts` sets neither) must not depend on the NODE_TEST_CONTEXT guard.
+  const env = abEnv({ NODE_TEST_CONTEXT: undefined, TELEMETRY_DB: dbPath, AGENT_BOARD_DB: join(dir, 'board.db'), AB_NO_SERVER: '1', AB_NO_GH: '1', AB_FILE: '' });
+  assert.equal(spawnSync(process.execPath, [AB, 'lint', '{}'], { env, encoding: 'utf8' }).error, undefined);
+  assert.throws(() => readFileSync(dbPath), /ENOENT/);
+  assert.equal(telemetryDisabled({ VITEST: 'true' }), true);
+  assert.equal(telemetryDisabled({ VITEST: 'true', TELEMETRY_DB: dbPath }), false);
 });

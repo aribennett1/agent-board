@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { open } from '../src/db.ts';
 import { createApp } from '../src/server.ts';
+import { abEnv } from './helpers.ts';
 
 // A bot re-raises a card id (ab raise replaces it) after Eric answered a copy of it. The new copy must take his answer;
 // two clients answering the SAME current copy: the later one goes to the bot as a closed-card note, and a re-raise never drops an unread answer.
@@ -27,7 +28,7 @@ function setup() {
   const app = createApp(db, { now: () => new Date() }, {
     ui: { webhook: HOOK, dbPath, timeZone: 'UTC', fetchImpl: async (_u: string, init: any) => (up.push(JSON.parse(init.body)), { ok: true, status: 200 }) },
   } as any);
-  const env = { ...process.env, AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1', AB_FILE: '' };
+  const env = { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1', AB_FILE: '' };
   const cli = (...args: string[]) => spawnSync(process.execPath, ['bin/ab.mjs', ...args], { env, encoding: 'utf8' });
   const raise = (id: string, v: 1 | 2) => cli('raise', '--bot', 'Planner', raiseJson(id, v));
   const send = (client: string, id: string, text: string) => app.request('/__ab/webhook', {

@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { open } from '../src/db.ts';
 import { hydrateRows, migrateCards } from '../src/review-rows.ts';
 import { splitBoard } from '../src/board-view.ts';
+import { abEnv } from './helpers.ts';
 
 const PATH = 'src/widgets/Widget.php';
 const LINK = 'https://github.com/ROWSHR/widgets/pull/7';
@@ -31,7 +32,7 @@ function rig(board: Record<string, any>) {
   const db0 = open(dbPath);
   db0.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify(board));
   db0.close();
-  const env = { ...process.env, AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1', AB_FILE: '' };
+  const env = { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1', AB_FILE: '' };
   const ab = (args: string[], input?: unknown) => execFileSync(process.execPath, ['bin/ab.mjs', ...args], { env, encoding: 'utf8', ...(input ? { input: JSON.stringify(input) } : {}) });
   const read = () => { const db = open(dbPath); const j = JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string }).json); db.close(); return j; };
   return { ab, read };

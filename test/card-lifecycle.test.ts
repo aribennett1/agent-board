@@ -9,6 +9,7 @@ import { CARD_KINDS, cardKindOf, claimClosesCard, isCleared, isYourTurn, reraise
 import { recordResponse } from '../src/answered.ts';
 import { splitBoard } from '../src/board-view.ts';
 import { SLACK_PREFIX } from '../src/slack-draft.ts';
+import { abEnv } from './helpers.ts';
 
 // One card lifecycle for every card kind (src/card-lifecycle.ts): Eric's note clears the card (off his turn, hidden from
 // the board), and the bot re-raising the same id with a changed ask brings it back as his turn with an empty note box.
@@ -17,7 +18,7 @@ import { SLACK_PREFIX } from '../src/slack-draft.ts';
 type Json = Record<string, any>;
 const ab = (dbPath: string, ...args: string[]) => {
   try {
-    return { code: 0, out: JSON.parse(execFileSync(process.execPath, ['bin/ab.mjs', ...args], { env: { ...process.env, AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })), stderr: '' };
+    return { code: 0, out: JSON.parse(execFileSync(process.execPath, ['bin/ab.mjs', ...args], { env: { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })), stderr: '' };
   } catch (err: any) {
     return { code: typeof err.status === 'number' ? err.status : 1, out: null, stderr: String(err.stderr ?? '') };
   }

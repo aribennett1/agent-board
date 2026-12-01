@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { addNote, addTask, checkin, runFailedWakes, runLiveness, runTick, runWake } from '../src/board.ts';
 import { open } from '../src/db.ts';
-import { env } from './helpers.ts';
+import { env, abEnv } from './helpers.ts';
 
 const MIN = 60_000;
 
@@ -56,7 +56,7 @@ test('8. checkin CLI against a tmp DB file', (t) => {
   assert.equal(runWake(db, { ...clock, send: () => true }).length, 1);
   db.close();
   const out = execFileSync(process.execPath, ['bin/board.ts', 'checkin', 'T1', '--bot', 'engineer'], {
-    cwd: new URL('..', import.meta.url), env: { ...process.env, AGENT_BOARD_DB: file }, encoding: 'utf8',
+    cwd: new URL('..', import.meta.url), env: { ...abEnv(), AGENT_BOARD_DB: file }, encoding: 'utf8',
   });
   assert.match(out, /checked in to wake #1/);
   const db2 = open(file);

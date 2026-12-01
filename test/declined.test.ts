@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { open } from '../src/db.ts';
 import { carryDeclined, declinedOf, matchesDeclined, suggestionOf } from '../src/declined.ts';
+import { abEnv } from './helpers.ts';
 
 const PATH = 'app/Http/Resources/PositionsAndPay/PayrollDetailsOptionsResource.php';
 const BODY = 'The ticket wants Auto Pay to default by pay type.\n\n```suggestion\n$data[\'auto_pay_default\'] = $isSalaried;\n```';
@@ -48,7 +49,7 @@ test('suggestionOf normalizes whitespace and case', () => {
 });
 
 const ab = (dbPath: string, input: unknown) =>
-  execFileSync(process.execPath, ['bin/ab.mjs', 'reviews', JSON.stringify(input)], { env: { ...process.env, AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '' }, encoding: 'utf8' });
+  execFileSync(process.execPath, ['bin/ab.mjs', 'reviews', JSON.stringify(input)], { env: { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '' }, encoding: 'utf8' });
 
 const stored = (dbPath: string) => {
   const db = new DatabaseSync(dbPath);

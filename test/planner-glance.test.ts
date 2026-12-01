@@ -10,6 +10,7 @@ import { etTime } from '../src/bot-wake.ts';
 import { boardFeed } from '../src/ui-routes.ts';
 import { loadPlannerGlanceConfig } from '../src/config.ts';
 import { SLACK_PREFIX } from '../src/slack-draft.ts';
+import { abEnv } from './helpers.ts';
 
 type Json = Record<string, any>;
 const NOW = new Date('2026-11-26T23:00:00.000Z'); // 6:00 PM ET
@@ -165,7 +166,7 @@ test('ab slack-posted records channel, ts and permalink on the card and in the l
   open(dbPath).close();
   const ab = (...args: string[]) => {
     try {
-      return { code: 0, out: JSON.parse(execFileSync(process.execPath, ['bin/ab.mjs', ...args], { env: { ...process.env, AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '', AGENT_BOT: '' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })) };
+      return { code: 0, out: JSON.parse(execFileSync(process.execPath, ['bin/ab.mjs', ...args], { env: { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '', AGENT_BOT: '' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })) };
     } catch (err: any) {
       return { code: typeof err.status === 'number' ? err.status : 1, out: null };
     }
