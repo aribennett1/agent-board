@@ -4,13 +4,13 @@
 // Every option set on the board (decision cards, reply questions, plan questions, review comments) also has a
 // free text box with a mic for dictation.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Board } from "../src/data/types";
 import { itemStatus } from "../src/itemStatus";
+import { abDb } from "./ab-db";
 
 const HOOK = "/__ab/webhook"; // every send goes through the server route
 const REPLY_AT = "2026-11-24T21:06:21.000Z";
@@ -187,28 +187,19 @@ describe("status", () => {
 });
 
 describe("ab reply", () => {
-  const dir = mkdtempSync(join(tmpdir(), "ab-reply-"));
-  const file = join(dir, "app/src/data/board.ts");
-  mkdirSync(join(dir, "app/src/data"), { recursive: true });
-  afterAll(() => rmSync(dir, { recursive: true, force: true }));
-  const A = "/* BOARD-JSON-START */";
-  const Z = "/* BOARD-JSON-END */";
+  const abdb = abDb("ab-reply-");
+  const dir = abdb.dir;
+  afterAll(abdb.cleanup);
   const AB = join(process.cwd(), "..", "bin/ab.mjs");
-  const ab = (args: string[]) => spawnSync("node", [AB, ...args], { encoding: "utf8", env: { ...process.env, AB_FILE: file, AB_NO_SERVER: "1" } });
-  const read = (): Board => {
-    const s = readFileSync(file, "utf8");
-    return JSON.parse(s.slice(s.indexOf(A) + A.length, s.indexOf(Z)));
-  };
+  const ab = (args: string[]) => spawnSync("node", [AB, ...args], { encoding: "utf8", env: abdb.env });
+  const read = (): Board => abdb.read();
 
   it("appends replies with a timestamp, an image under public/replies and a question; resolves #N", () => {
-    writeFileSync(
-      file,
-      `export const board = ${A}\n${JSON.stringify({
+    abdb.write({
         updated_at: "2026-11-10T09:00:00.000Z",
         decisions: [],
         glance: { waiting: [], tickets: [], others: [{ title: "x", author: "a", who: "w", link: "https://github.com/example/app/pull/203" }], mine: [{ repo: "app", number: 209, title: "y", state: "open", link: "https://github.com/example/app/pull/209" }] },
-      })}\n${Z};\n`,
-    );
+      });
     const png = join(dir, "shot.png");
     writeFileSync(png, "png");
     expect(ab(["reply", "#203"]).status).toBe(2);
@@ -225,6 +216,6 @@ describe("ab reply", () => {
     const t = d["mypr:app/209"].thread![0];
     expect(Number.isNaN(Date.parse(t.at))).toBe(false);
     expect(t.image).toMatch(/^\/replies\/mypr-app-209-\d+\.png$/);
-    expect(existsSync(join(dir, "app/public", t.image!))).toBe(true);
+    expect(existsSync(join(dir, t.image!))).toBe(true);
   });
 });

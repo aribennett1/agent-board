@@ -1,33 +1,25 @@
 // @vitest-environment jsdom
 // Dr. Assistant tab: ab assistant posts findings, the tab lists them, Home does not, answers use decision.answered.
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Board, Decision } from "../src/data/types";
+import { abDb } from "./ab-db";
 
-const A = "/* BOARD-JSON-START */";
-const Z = "/* BOARD-JSON-END */";
-const dir = mkdtempSync(join(tmpdir(), "ab-assistant-"));
-const file = join(dir, "app/src/data/board.ts");
-mkdirSync(join(dir, "app/src/data"), { recursive: true });
-afterAll(() => rmSync(dir, { recursive: true, force: true }));
+const abdb = abDb("ab-assistant-");
+afterAll(abdb.cleanup);
 const AB = join(process.cwd(), "..", "bin/ab.mjs");
 const ab = (args: string[]) => {
   if ((args[0] === "assistant" || args[0] === "raise") && !args.includes("--bot")) {
     args = [args[0], "--bot", "dr eggbot", ...args.slice(1)];
   }
-  return spawnSync("node", [AB, ...args], { encoding: "utf8", env: { ...process.env, AB_FILE: file, AB_NO_SERVER: "1" } });
+  return spawnSync("node", [AB, ...args], { encoding: "utf8", env: abdb.env });
 };
-const read = (): Board => {
-  const s = readFileSync(file, "utf8");
-  return JSON.parse(s.slice(s.indexOf(A) + A.length, s.indexOf(Z)));
-};
+const read = (): Board => abdb.read();
 const at = "2026-11-24T23:00:00.000Z";
 const seed = (b: Partial<Board>) =>
-  writeFileSync(file, `export const board = ${A}\n${JSON.stringify({ updated_at: at, decisions: [], glance: { waiting: [], tickets: [], others: [] }, ...b })}\n${Z};\n`);
+  abdb.write({ updated_at: at, decisions: [], glance: { waiting: [], tickets: [], others: [] }, ...b });
 
 const finding = {
   id: "eggbot-sample-finding",

@@ -47,7 +47,7 @@
 //                                                      as ab notify, plus a title: --title (a complete line, 100 visible chars or fewer) or else the first sentence when it fits, else none; --ref is kept as its link: https, a card id, or a wake item key such as decision:<id>, pr:<repo>/<n>, prc:<repo>/<n>:<comment>; decision:<id> is stored as the bare id). Prints the
 //                                                      new notice id (id). Text lint like raise: required, 800 chars, 280 per paragraph, ticket/PR mentions as
 //                                                      markdown links. --options/--question and other raise-only flags exit 2. Never counts as waiting on Eric;
-//                                                      he dismisses it in the sidebar like any notice. Storage mode only.
+//                                                      he dismisses it in the sidebar like any notice.
 //   ab raise --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> '<json>'
 //                                                      --bot (or raised_by in the JSON) is required. The card id must start
 //                                                      with that bot's prefix: planner-, qa-, engineer-, eggbot-, grok-.
@@ -116,7 +116,7 @@
 //                                                      (alias of ab say: same code path; --link is --ref, --next "<when>" is stored as next_update; prints posted/id/next_update/link)
 //                                                      posts a short Markdown status note to the Notifications tab (starting work, a next-update time, a QA approval).
 //                                                      Ticket and PR mentions in --text must be markdown links, same rule as raise.
-//                                                      Acknowledging one never wakes a bot. Storage mode only.
+//                                                      Acknowledging one never wakes a bot.
 //   ab read <id|item>                               marks the human's messages on that item as read by the assistant (blue checks on the board).
 //                                                      <id> is a decision id (task:T-1:4 too) or an item key (ticket:PROJ-1, decision:<id>).
 //                                                      ab answer and ab reply do this for their item too. Deterministic: no AI involved.
@@ -296,12 +296,11 @@
 // too, so only reraised_at says "a new copy"): a "someone already answered" claim from before it no longer closes the card.
 // A re-raise that reopens a card he wrote on before the bot read his words prints them: {"unread_answers":[{id,at,text}]} and a stderr line;
 // the retired ask stays NEW in ab context. (A re-raise never drops an answer: a final one refuses it, a written one stays an ask.)
-// Writes are serialized by a lock dir (board.ts.lock: wait up to 10s then exit 5; stale after 30s) and replace board.ts
-// atomically (unique temp file, fsync, rename). A corrupt board (not exactly one START/END marker) is refused, exit 2.
-// project-refresh uses the same lock and atomic replace on project.ts (lock project.ts.lock).
-// Env: AB_FILE (board.ts), AB_PROJECT_FILE (default project.ts next to AB_FILE), AB_URL (default
-// http://127.0.0.1:<ACTION_BOARD_PORT>), ACTION_BOARD_HOST and ACTION_BOARD_PORT (shell, then app/.env.local; defaults
-// board.localhost and 8085, used for AB_URL and the card footer), AB_NO_SERVER=1 (tests).
+// Writes are serialized by a lock dir (<db>.ab.lock: wait up to 10s then exit 5; stale after 30s). A corrupt board document is refused, exit 2.
+// project-refresh uses the same kind of lock (<db>.project.lock).
+// Env: AGENT_BOARD_DB (the SQLite board, default ./agent-board.db), AB_URL (default http://127.0.0.1:<PORT>), PORT (default 8787),
+// AGENT_BOARD_HOST (default localhost, used for the card footer), AB_NO_SERVER=1 (tests). AB_FILE (the retired board.ts file mode)
+// must be unset or empty: a non-empty AB_FILE exits 2.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -318,7 +317,7 @@ import { carryDeclined, declinedForPr, declinedOf } from "../src/declined.ts";
 import { healAnswers, recordResponse } from "../src/answered.ts";
 import { clearNote, githubDraftOf, isRevise, isStatement, reaskItem, reraise, retireAnswerAsks, reviseAskId, carryItem } from "../src/card-lifecycle.ts";
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
-import { backfillAnswers, declinedHit, hydrateRows, isDeclinedRow, keepsApproved, migrateCards, storeRows } from "../src/review-rows.ts";
+import { backfillAnswers, declinedHit, hydrateRows, isDeclinedRow, keepsApproved, migrateCards } from "../src/review-rows.ts";
 import { writeDecision } from "../src/review-decline.ts";
 import { adoptBot, boardOp, instrumentCli, openTelemetryDb, setRefusalRule, telemetryDbPath, telemetryDisabled } from "../src/telemetry.ts";
 import { logEvent } from "../src/ticket-events.ts";
@@ -333,17 +332,15 @@ import { lintRaise, sqlBoardIO, writeLog, writeRaise, ALLOWED, BOARD_BOTS, BULK_
 import { detailKeyOf, parseSayRef } from "../src/item-keys.ts";
 import { rulesMarkdown } from "../src/bot-rules.ts";
 
+if (process.env.AB_FILE) { console.error("ab: AB_FILE file mode was retired: ab only uses the SQLite board (AGENT_BOARD_DB). Unset AB_FILE."); process.exit(2); }
+
 // Telemetry (observational only: never changes output or exit codes; src/telemetry.ts, docs/telemetry.md).
 // Bot turns (CURSOR_REQUEST_ID + a bot identity) record whether the board changed per turn: src/telemetry-turns.ts, board DB only.
-instrumentCli("ab", process.argv.slice(2), process.env.AB_FILE ? undefined : turnHooks(path.resolve(process.env.AGENT_BOARD_DB || "agent-board.db")));
+instrumentCli("ab", process.argv.slice(2), turnHooks(path.resolve(process.env.AGENT_BOARD_DB || "agent-board.db")));
 
-// Storage: the agent-board SQLite file (AGENT_BOARD_DB, default ./agent-board.db) unless AB_FILE names a board.ts
-// file (the file mode is kept for the UI's own tests and for importing an old board.ts).
-const SQL = !process.env.AB_FILE;
+// Storage: the agent-board SQLite file (AGENT_BOARD_DB, default ./agent-board.db).
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const DB_PATH = path.resolve(process.env.AGENT_BOARD_DB || "agent-board.db");
-const FILE = process.env.AB_FILE || DB_PATH;
-const APP_DIR = SQL ? path.join(ROOT, "ui") : path.join(path.dirname(FILE), "..", "..");
 let sqlDb = null;
 function sql() {
   if (sqlDb) return sqlDb;
@@ -364,27 +361,14 @@ function sql() {
 }
 const docGet = (key) => sql().prepare("SELECT json FROM ui_doc WHERE key = ?").get(key)?.json;
 const docPut = (key, json) => sql().prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at").run(key, json, new Date().toISOString());
-// The assistant has seen the human's messages on this item: the board shows their checks as read. Storage mode only.
-const markRead = (key) => { if (SQL && key) sql().prepare("INSERT INTO ui_item_read (item_key, read_at) VALUES (?, ?) ON CONFLICT(item_key) DO UPDATE SET read_at = excluded.read_at").run(key, new Date().toISOString()); };
+// The assistant has seen the human's messages on this item: the board shows their checks as read.
+const markRead = (key) => { if (key) sql().prepare("INSERT INTO ui_item_read (item_key, read_at) VALUES (?, ?) ON CONFLICT(item_key) DO UPDATE SET read_at = excluded.read_at").run(key, new Date().toISOString()); };
 export { EMPTY_BOARD };
 export const EMPTY_PROJECT = () => ({ title: "", updated_at: new Date(0).toISOString(), parent: { id: "", url: "" }, milestones: [] });
-// A setting from the shell, else from app/.env.local (plain KEY=value lines), else undefined.
-function setting(key) {
-  if (process.env[key]) return process.env[key];
-  try {
-    const line = fs.readFileSync(path.join(APP_DIR, ".env.local"), "utf8").split("\n").filter((l) => l.startsWith(key + "=")).pop();
-    return line?.slice(key.length + 1).trim().replace(/^["']|["']$/g, "") || undefined;
-  } catch { return undefined; }
-}
-const PORT = SQL ? Number(process.env.PORT) || 8787 : Number(setting("ACTION_BOARD_PORT")) || 8085;
-const HOST = SQL ? (process.env.AGENT_BOARD_HOST || "localhost").toLowerCase() : (setting("ACTION_BOARD_HOST") || "board.localhost").toLowerCase();
-const REPLIES_DIR = SQL ? path.resolve(process.env.AGENT_BOARD_REPLIES_DIR || path.join(path.dirname(DB_PATH), "replies")) : path.join(APP_DIR, "public", "replies");
+const PORT = Number(process.env.PORT) || 8787;
+const HOST = (process.env.AGENT_BOARD_HOST || "localhost").toLowerCase();
+const REPLIES_DIR = path.resolve(process.env.AGENT_BOARD_REPLIES_DIR || path.join(path.dirname(DB_PATH), "replies"));
 const URL_ = process.env.AB_URL || "http://127.0.0.1:" + PORT;
-const TOMB = path.join(APP_DIR, ".ab-cleared.jsonl");
-const LOG = path.join(APP_DIR, ".ab-log.jsonl");
-const A = "/* BOARD-JSON-START */", Z = "/* BOARD-JSON-END */";
-const PROJECT_FILE = process.env.AB_PROJECT_FILE || path.join(path.dirname(FILE), "project.ts");
-const PA = "/* PROJECT-JSON-START */", PZ = "/* PROJECT-JSON-END */";
 
 // rule: a short stable id for a refused raise (telemetry meta.rule on the ab.raise event; never the message text).
 const die = (code, msg, rule) => { if (rule) setRefusalRule(rule); console.error("ab: " + msg); process.exit(code); };
@@ -401,7 +385,7 @@ function confirmed(kind, id, bot, at) {
 }
 const announce = (p) => console.error(postedLine(p));
 // Writers take LOCK before load() and hold it until save() is done (released before waiting on the server, or at exit).
-const LOCK = (SQL ? DB_PATH + ".ab" : FILE) + ".lock";
+const LOCK = DB_PATH + ".ab.lock";
 let held = null;
 const unlock = () => { if (held) { fs.rmSync(held, { recursive: true, force: true }); held = null; } };
 process.on("exit", unlock);
@@ -416,28 +400,9 @@ function lock(dir = LOCK) {
 }
 // soft: return { error } instead of exiting (open/check report it as a problem).
 function load(soft) {
-  if (SQL) {
-    const json = docGet("board");
-    if (json === undefined) return { b: EMPTY_BOARD() };
-    try { return { b: hydrateRows(JSON.parse(json)) }; } catch (e) { return soft ? { error: "board is corrupt in " + DB_PATH } : die(2, "board is corrupt in " + DB_PATH + "; refusing to read or write it"); }
-  }
-  const s = fs.readFileSync(FILE, "utf8");
-  const bad = (m) => soft ? { error: "board is corrupt: " + m + " in " + FILE } : die(2, "board is corrupt: " + m + " in " + FILE + "; refusing to read or write it");
-  const nA = s.split(A).length - 1, nZ = s.split(Z).length - 1;
-  if (nA !== 1 || nZ !== 1) return bad(nA + " BOARD-JSON-START and " + nZ + " BOARD-JSON-END markers (need exactly one each)");
-  const i = s.indexOf(A) + A.length, j = s.indexOf(Z);
-  if (j < i) return bad("BOARD-JSON-END comes before BOARD-JSON-START");
-  if (!/^\s*;?\s*$/.test(s.slice(j + Z.length))) return bad("unexpected text after BOARD-JSON-END");
-  try { return { s, i, j, b: hydrateRows(JSON.parse(s.slice(i, j))) }; } catch (e) { return bad("board JSON does not parse (" + e.message + ")"); }
-}
-// Atomic replace: unique temp file in the same directory, fsync, rename over file.
-function writeAtomic(file, text) {
-  const tmp = file + "." + process.pid + "." + Math.random().toString(36).slice(2) + ".tmp";
-  try {
-    const fd = fs.openSync(tmp, "wx");
-    try { fs.writeFileSync(fd, text); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    fs.renameSync(tmp, file);
-  } catch (e) { fs.rmSync(tmp, { force: true }); throw e; }
+  const json = docGet("board");
+  if (json === undefined) return { b: EMPTY_BOARD() };
+  try { return { b: hydrateRows(JSON.parse(json)) }; } catch (e) { return soft ? { error: "board is corrupt in " + DB_PATH } : die(2, "board is corrupt in " + DB_PATH + "; refusing to read or write it"); }
 }
 // A re-raise of a draft Eric declined is dropped: say so on stderr (stdout stays the command's JSON), log it, count it.
 function declinedNotice(repo, pr, rowId, cardId = null) {
@@ -446,43 +411,15 @@ function declinedNotice(repo, pr, rowId, cardId = null) {
   writeDecision({ repo, pr, row_id: rowId, card_id: cardId, decision: "reraise_suppressed", has_note: 0, bot_wake_avoided: 0 });
 }
 const onDeclined = (x) => declinedNotice(x.repo, x.pr, x.row.id, x.cardId);
-function save({ s, i, j }, b) {
+function save(_f, b) {
   b.updated_at = new Date().toISOString();
   // One record per drafted review: its Home card is folded into it and card findings are references to its rows (src/review-rows.ts).
-  if (SQL) return sqlBoardIO(sql(), { onDeclined: onDeclined }).save(b);
-  storeRows(b, onDeclined);
-  try {
-    writeAtomic(FILE, s.slice(0, i) + "\n" + JSON.stringify(b, null, 2) + "\n" + s.slice(j));
-    return b.updated_at;
-  } finally { hydrateRows(b); }
+  return sqlBoardIO(sql(), { onDeclined: onDeclined }).save(b);
 }
-// The board document for the shared raise core (src/raise-core.ts): SQL storage uses its transaction, file mode the lock the CLI already holds.
-function boardIO() {
-  if (SQL) return sqlBoardIO(sql(), { onDeclined, where: DB_PATH });
-  let f;
-  return {
-    tx: (fn) => fn(),
-    load() { f = load(true); return f.error ? { error: f.error + "; refusing to read or write it" } : f; },
-    save: (b) => save(f, b),
-    isCleared,
-    archived: () => false,
-    itemReadAt: () => "",
-    cardKnown: (b, id) => b.decisions.some((x) => x.id === id),
-  };
-}
-// project.ts: the JSON between the PROJECT markers. Missing file, bad markers or bad JSON: exit 2.
-function loadProject() {
-  if (SQL) { const j = docGet("project"); return { p: j === undefined ? EMPTY_PROJECT() : JSON.parse(j) }; }
-  const bad = (m) => die(2, "project file " + m + ": " + PROJECT_FILE + "; refusing to read or write it");
-  if (!fs.existsSync(PROJECT_FILE)) bad("not found");
-  const s = fs.readFileSync(PROJECT_FILE, "utf8");
-  if (s.split(PA).length !== 2 || s.split(PZ).length !== 2) bad("needs exactly one PROJECT-JSON-START and one PROJECT-JSON-END marker");
-  const i = s.indexOf(PA) + PA.length, j = s.indexOf(PZ);
-  if (j < i) bad("has PROJECT-JSON-END before PROJECT-JSON-START");
-  let p; try { p = JSON.parse(s.slice(i, j)); } catch (e) { bad("JSON does not parse (" + e.message + ")"); }
-  if (!p || typeof p !== "object" || !Array.isArray(p.milestones)) bad("has no milestones array");
-  return { s, i, j, p };
-}
+// The board document for the shared raise core (src/raise-core.ts): its transaction.
+const boardIO = () => sqlBoardIO(sql(), { onDeclined, where: DB_PATH });
+// The project document. Missing: an empty project.
+function loadProject() { const j = docGet("project"); return { p: j === undefined ? EMPTY_PROJECT() : JSON.parse(j) }; }
 const COUNTS = ["done", "in_progress", "left", "total"];
 const VIDEO_MAX_BYTES = 200 * 1024 * 1024;
 // Copies an .mp4 into the replies dir and returns the /replies/<name>.mp4 URL the board stores and serves.
@@ -668,16 +605,14 @@ function planQuestions(md) {
   });
 }
 // `ev` is extra detail for the ticket ledger only (src/ticket-events.ts logEvent); it is never written to the log line.
-const log = (o, ev = {}) => { const line = JSON.stringify({ at: new Date().toISOString(), ...(process.env.AGENT_BOT ? { bot: process.env.AGENT_BOT } : {}), ...o }); if (SQL) writeLog(sql(), JSON.parse(line), ev); else fs.appendFileSync(LOG, line + "\n"); boardOp(JSON.parse(line)); };
-const addTomb = (o) => { const line = JSON.stringify(o); if (SQL) sql().prepare("INSERT INTO ui_tombstones (card_id, json) VALUES (?, ?)").run(o.id, line); else fs.appendFileSync(TOMB, line + "\n"); };
-const logLines = () => SQL ? sql().prepare("SELECT json FROM ui_log ORDER BY id").all().map((r) => r.json) : fs.existsSync(LOG) ? fs.readFileSync(LOG, "utf8").split("\n") : [];
-const tombstones = () => SQL ? sql().prepare("SELECT json FROM ui_tombstones ORDER BY id").all().map((r) => JSON.parse(r.json)) : fs.existsSync(TOMB) ? fs.readFileSync(TOMB, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+const log = (o, ev = {}) => { const line = JSON.stringify({ at: new Date().toISOString(), ...(process.env.AGENT_BOT ? { bot: process.env.AGENT_BOT } : {}), ...o }); writeLog(sql(), JSON.parse(line), ev); boardOp(JSON.parse(line)); };
+const addTomb = (o) => { sql().prepare("INSERT INTO ui_tombstones (card_id, json) VALUES (?, ?)").run(o.id, JSON.stringify(o)); };
+const logLines = () => sql().prepare("SELECT json FROM ui_log ORDER BY id").all().map((r) => r.json);
+const tombstones = () => sql().prepare("SELECT json FROM ui_tombstones ORDER BY id").all().map((r) => JSON.parse(r.json));
 // The latest tombstone line for id (a clear {id, reason, at, card?} or a restore marker {id, restored, at}), or undefined.
 const lastTomb = (id) => tombstones().filter((t) => t.id === id).pop();
-// Cleared means the latest line for the id is a clear, not a restore marker.
-const isCleared = (id) => { const t = lastTomb(id); return !!t && !t.restored; };
 // A card id the board knows: on the board (open or answered) or archived. Used by repeat_of.
-const cardKnown = (b, id) => b.decisions.some((x) => x.id === id) || (SQL && Boolean(sql().prepare("SELECT 1 FROM archive_cards WHERE card_id = ?").get(id)));
+const cardKnown = (b, id) => b.decisions.some((x) => x.id === id) || Boolean(sql().prepare("SELECT 1 FROM archive_cards WHERE card_id = ?").get(id));
 async function served() {
   if (process.env.AB_NO_SERVER) return null;
   try { const r = await fetch(URL_ + "/__ab/board?view=all", { cache: "no-store" }); return r.ok ? await r.json() : null; } catch { return null; }
@@ -894,7 +829,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (!wrote.ok) dieRefuse(wrote.code, wrote.msg, wrote.rule);
   for (const a of wrote.unreadAnswers) console.error("raise: " + d.id + " re-raised before you read his answer (" + a.at + "), verbatim: " + a.text);
   const title = wrote.stored.title;
-  const posted = SQL ? confirmed("card", d.id, d.raised_by ?? "", d.reraised_at ?? d.created_at ?? new Date().toISOString()) : null;
+  const posted = confirmed("card", d.id, d.raised_by ?? "", d.reraised_at ?? d.created_at ?? new Date().toISOString());
   const live = await waitServed((b) => b.decisions.some((x) => x.id === d.id && !x.answer && x.question === d.question));
   log({ op: asSlack ? "slack-draft" : asAssistant ? "assistant" : "raise", id: d.id, live, ...(d.repeat_of ? { repeat_of: d.repeat_of, card_bot: d.raised_by } : {}) });
   if (!live) die(3, "written to the board but the live board at " + URL_ + " does not serve it. Is the board server running (npm start)? Do NOT send the chat card until this passes.");
@@ -942,7 +877,6 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     else if (parsed.kind === "item") storedRef = parsed.key;
     else storedRef = parsed.stored;
   }
-  if (!SQL) dieRefuse(2, sayCmd + ": needs the SQLite board (unset AB_FILE)");
   lock();
   const f = load();
   if (sayRef !== undefined) {
@@ -1098,7 +1032,6 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   log({ op: "glance", live });
   console.log(JSON.stringify({ ok: true, live, counts: { waiting: g.waiting.length, tickets: g.tickets.length, others: others.length } }));
 } else if (cmd === "pr-status") {
-  if (!SQL) die(2, "pr-status: needs the board database (AB_FILE mode has no PR notes)");
   const p = parsePrNote(args, process.env.AGENT_BOT || "Engineer");
   if (!p.ok) die(2, p.error);
   if (p.card) { let b = {}; try { b = JSON.parse(docGet("board") ?? "{}"); } catch {} if (!(b.decisions ?? []).some((d) => d.id === p.card)) die(5, "pr-status: no card " + p.card + " on the board"); }
@@ -1602,7 +1535,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (!nonBlank(args[0]) || /\s/.test(args[0])) die(2, "usage: ab read <decision id | item key>");
   const key = detailKeyOf(args[0]) ?? "decision:" + args[0];
   markRead(key);
-  console.log(JSON.stringify({ ok: true, key, read: SQL }));
+  console.log(JSON.stringify({ ok: true, key, read: true }));
 } else if (cmd === "wipe") {
   // ab wipe --yes: empties the board (cards, items, PRs, reviews, details, threads, asks) and sets reset_at, so asks
   // older than the wipe are ignored when a browser re-syncs. Keeps ticket_summaries. Back up board.ts first.
@@ -1838,7 +1771,6 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   }
   if (cmd === "check" && problems.length) process.exit(1);
 } else if (cmd === "context") {
-  if (!SQL) die(2, "context: needs the SQLite board (unset AB_FILE)");
   const bot = flag(args, "--bot") ?? process.env.AGENT_BOT;
   const intFlag = (name) => { const v = flag(args, name); if (v === undefined) return undefined; const n = Number(v); if (!Number.isInteger(n) || n < 1) die(2, "context: " + name + " must be a positive integer"); return n; };
   const last = intFlag("--last"), clipN = intFlag("--clip"), asksN = intFlag("--asks");
@@ -1850,7 +1782,6 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   console.log(r.text);
   if (!noMark) for (const k of r.read_keys) markRead(k);
 } else if (cmd === "prune") {
-  if (!SQL) die(2, "prune: needs the SQLite board (unset AB_FILE)");
   const dryRun = args.includes("--dry-run");
   const num = (name) => { const v = flag(args, name); if (v === undefined) return undefined; const n = Number(v); if (!Number.isFinite(n) || n < 0) die(2, "prune: " + name + " must be a number of days, 0 or more"); return n; };
   const o = { cardDays: num("--card-days"), askDays: num("--ask-days"), logDays: num("--log-days"), notificationDays: num("--notification-days") };
@@ -1985,12 +1916,12 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     if (typeof u !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.test(u) || Number.isNaN(Date.parse(u))) die(2, "project-refresh: updated_at must be an ISO 8601 time with a zone, like 2026-11-23T18:35:00Z");
     updated = new Date(u).toISOString();
   }
-  lock((SQL ? DB_PATH + ".project" : PROJECT_FILE) + ".lock");
+  lock(DB_PATH + ".project.lock");
   const f = loadProject();
   const r = projectData(input, f.p);
   if (r.error) die(2, "project-refresh: " + r.error);
   const p = { title: r.title, updated_at: updated, parent: r.parent, milestones: r.milestones };
-  if (SQL) docPut("project", JSON.stringify(p)); else writeAtomic(PROJECT_FILE, f.s.slice(0, f.i) + "\n" + JSON.stringify(p, null, 2) + "\n" + f.s.slice(f.j));
+  docPut("project", JSON.stringify(p));
   unlock();
   const totals = Object.fromEntries(COUNTS.map((k) => [k, r.milestones.reduce((n, m) => n + m[k], 0)]));
   log({ op: "project-refresh", milestones: r.milestones.length });

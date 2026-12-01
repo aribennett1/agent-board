@@ -2,30 +2,24 @@
 // t111u / t112u: every question carries a short plain-words context paragraph shown above its options, cards can be
 // rich (tables, underline, highlight, colored callouts) and can carry a sanitized SVG diagram (ab reply --svg).
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { Markdown } from "../src/markdown";
 import type { Board } from "../src/data/types";
+import { abDb } from "./ab-db";
 
-const A = "/* BOARD-JSON-START */";
-const Z = "/* BOARD-JSON-END */";
-const dir = mkdtempSync(join(tmpdir(), "ab-qfmt-"));
-const file = join(dir, "app/src/data/board.ts");
-mkdirSync(join(dir, "app/src/data"), { recursive: true });
-afterAll(() => rmSync(dir, { recursive: true, force: true }));
+const abdb = abDb("ab-qfmt-");
+const dir = abdb.dir;
+afterAll(abdb.cleanup);
 afterEach(cleanup);
 const AB = join(process.cwd(), "..", "bin/ab.mjs");
-const ab = (args: string[]) => spawnSync("node", [AB, ...args], { encoding: "utf8", env: { ...process.env, AB_FILE: file, AB_NO_SERVER: "1" } });
-const read = (): Board => {
-  const s = readFileSync(file, "utf8");
-  return JSON.parse(s.slice(s.indexOf(A) + A.length, s.indexOf(Z)));
-};
+const ab = (args: string[]) => spawnSync("node", [AB, ...args], { encoding: "utf8", env: abdb.env });
+const read = (): Board => abdb.read();
 const at = new Date().toISOString();
 const seed = (b: Partial<Board>) =>
-  writeFileSync(file, `export const board = ${A}\n${JSON.stringify({ updated_at: at, decisions: [], glance: { waiting: [], tickets: [], others: [] }, ...b })}\n${Z};\n`);
+  abdb.write({ updated_at: at, decisions: [], glance: { waiting: [], tickets: [], others: [] }, ...b });
 
 describe("question context (t111u)", () => {
   it("ab reply --question needs a short --context, and stores it on the question", () => {
@@ -60,7 +54,7 @@ describe("question context (t111u)", () => {
     expect(r.status).toBe(0);
     const e = read().details!["ticket:PROJ-3"].thread![0];
     expect(e.image).toMatch(/^\/replies\/.*\.svg$/);
-    const out = join(dir, "app/public", e.image!);
+    const out = join(dir, e.image!);
     expect(existsSync(out)).toBe(true);
     const clean = readFileSync(out, "utf8");
     expect(clean).toContain("<text>Bank</text>");

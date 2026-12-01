@@ -2,7 +2,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Conversation } from "../src/Conversation";
@@ -10,17 +9,13 @@ import { DecisionCard } from "../src/DecisionCard";
 import { NoteBox } from "../src/ItemExpand";
 import type { Board, Decision } from "../src/data/types";
 import { buildTopics } from "../src/topics";
+import { abDb, dbEnv, readDoc } from "./ab-db";
 
 const AB_MJS = path.resolve(__dirname, "../../bin/ab.mjs");
-const BOARD_SRC = path.resolve(__dirname, "../src/data/board.ts");
 
 function makeTempBoard() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ab-fix-test-"));
-  const dataDir = path.join(dir, "app", "src", "data");
-  fs.mkdirSync(dataDir, { recursive: true });
-  const boardFile = path.join(dataDir, "board.ts");
-  fs.copyFileSync(BOARD_SRC, boardFile);
-  return { dir, boardFile };
+  const db = abDb("ab-fix-test-");
+  return { dir: db.dir, boardFile: db.path };
 }
 
 function runAb(boardFile: string, args: string[]) {
@@ -29,7 +24,7 @@ function runAb(boardFile: string, args: string[]) {
   }
   try {
     const out = execFileSync(process.execPath, [AB_MJS, ...args], {
-      env: { ...process.env, AB_FILE: boardFile, AB_NO_SERVER: "1" },
+      env: dbEnv(boardFile),
       encoding: "utf8",
     });
     return { code: 0, out, err: "" };
@@ -39,12 +34,6 @@ function runAb(boardFile: string, args: string[]) {
   }
 }
 
-function readBoard(boardFile: string): Board {
-  const s = fs.readFileSync(boardFile, "utf8");
-  const A = "/* BOARD-JSON-START */";
-  const Z = "/* BOARD-JSON-END */";
-  return JSON.parse(s.slice(s.indexOf(A) + A.length, s.indexOf(Z)));
-}
 
 afterEach(() => {
   cleanup();
@@ -379,7 +368,7 @@ describe("ab.mjs structural rules", () => {
         "No",
       ]);
       expect(r1.code).toBe(0);
-      const b1 = readBoard(boardFile);
+      const b1 = readDoc(boardFile);
       const openQ4 = (b1.details?.["decision:time-off-approval-plan"]?.thread ?? []).filter(
         (t) => t.question && /^Q97\b/.test(t.question.text) && !t.question.superseded_by,
       );
@@ -449,7 +438,7 @@ describe("ab.mjs structural rules", () => {
         ]).code,
       ).toBe(0);
 
-      const b2 = readBoard(boardFile);
+      const b2 = readDoc(boardFile);
       const p1 = b2.decisions.find((d) => d.id === "planner-test-push-1");
       const p2 = b2.decisions.find((d) => d.id === "planner-test-push-2");
       expect(p1?.superseded_by).toBe("planner-test-push-2");

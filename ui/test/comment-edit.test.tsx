@@ -2,24 +2,19 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DecisionCard } from "../src/DecisionCard";
 import type { Decision } from "../src/data/types";
+import { abDb, dbEnv } from "./ab-db";
 
 const AB_MJS = path.resolve(__dirname, "../../bin/ab.mjs");
-const BOARD_SRC = path.resolve(__dirname, "../src/data/board.ts");
 
 afterEach(() => cleanup());
 
 function makeTempBoard() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ab-comment-edit-"));
-  const dataDir = path.join(dir, "app", "src", "data");
-  fs.mkdirSync(dataDir, { recursive: true });
-  const boardFile = path.join(dataDir, "board.ts");
-  fs.copyFileSync(BOARD_SRC, boardFile);
-  return { dir, boardFile };
+  const db = abDb("ab-comment-edit-");
+  return { dir: db.dir, boardFile: db.path };
 }
 
 function runAb(boardFile: string, args: string[]) {
@@ -28,7 +23,7 @@ function runAb(boardFile: string, args: string[]) {
   }
   try {
     const out = execFileSync(process.execPath, [AB_MJS, ...args], {
-      env: { ...process.env, AB_FILE: boardFile, AB_NO_SERVER: "1" },
+      env: dbEnv(boardFile),
       encoding: "utf8",
     });
     return { code: 0, out, err: "" };

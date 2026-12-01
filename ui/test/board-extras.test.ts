@@ -1,27 +1,21 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import type { Board } from "../src/data/types";
+import { abDb } from "./ab-db";
 
 // ab mypr, reviews, review-status, detail and plan against a temp board.
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const AB = join(ROOT, "bin/ab.mjs");
-const repo = mkdtempSync(join(tmpdir(), "ab-extras-"));
-const file = join(repo, "app/src/data/board.ts");
-mkdirSync(join(repo, "app/src/data"), { recursive: true });
-afterAll(() => rmSync(repo, { recursive: true, force: true }));
-const A = "/* BOARD-JSON-START */";
-const Z = "/* BOARD-JSON-END */";
+const abdb = abDb("ab-extras-");
+const repo = abdb.dir;
+afterAll(abdb.cleanup);
 const empty: Board = { updated_at: "2026-11-10T09:00:00.000Z", decisions: [], glance: { waiting: [], tickets: [], others: [] } };
-beforeEach(() => writeFileSync(file, `export const board = ${A}\n${JSON.stringify(empty)}\n${Z};\n`));
-const read = (): Board => {
-  const s = readFileSync(file, "utf8");
-  return JSON.parse(s.slice(s.indexOf(A) + A.length, s.indexOf(Z)));
-};
-const ab = (args: string[], input?: string) => spawnSync("node", [AB, ...args], { input, encoding: "utf8", env: { ...process.env, AB_FILE: file, AB_NO_SERVER: "1" } });
+beforeEach(() => abdb.write(empty));
+const read = (): Board => abdb.read();
+const ab = (args: string[], input?: string) => spawnSync("node", [AB, ...args], { input, encoding: "utf8", env: abdb.env });
 
 const pr = { repo: "app", number: 209, title: "Banks in seconds", link: "https://github.com/example/app/pull/209", state: "ready", ci: "passing", reviews: 1 };
 const draft = {
@@ -72,7 +66,7 @@ describe("ab board extras", () => {
     };
     const b = read();
     b.decisions = [card as any];
-    writeFileSync(file, `export const board = ${A}\n${JSON.stringify(b)}\n${Z};\n`);
+    abdb.write(b);
     expect(ab(["review-status", "app#211", "1", "posted"]).status).toBe(2);
     const posted = ab(["review-status", "app#211", "#1", "posted", "--url", "https://github.com/example/app/pull/211#discussion_r1"]);
     expect(posted.status).toBe(0);

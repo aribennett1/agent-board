@@ -2,13 +2,12 @@
 // The Conversation view (the landing tab, t102u): one card per topic with who has the ball, only the open questions
 // (answerable inline), answered ones as one line, history folded. ab ask stores his side.
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Board } from "../src/data/types";
 import { buildTopics, summaryLine } from "../src/topics";
+import { abDb } from "./ab-db";
 
 const HOOK = "/__ab/webhook"; // every send goes through the server route
 const now = Date.now();
@@ -228,22 +227,15 @@ describe("buildTopics", () => {
 });
 
 describe("ab ask / ab reply --status", () => {
-  const dir = mkdtempSync(join(tmpdir(), "ab-ask-"));
-  const file = join(dir, "app/src/data/board.ts");
-  mkdirSync(join(dir, "app/src/data"), { recursive: true });
-  afterAll(() => rmSync(dir, { recursive: true, force: true }));
-  const A = "/* BOARD-JSON-START */";
-  const Z = "/* BOARD-JSON-END */";
+  const abdb = abDb("ab-ask-");
+  afterAll(abdb.cleanup);
   const AB = join(process.cwd(), "..", "bin/ab.mjs");
-  const ab = (args: string[]) => spawnSync("node", [AB, ...args], { encoding: "utf8", env: { ...process.env, AB_FILE: file, AB_NO_SERVER: "1" } });
-  const read = (): Board => {
-    const s = readFileSync(file, "utf8");
-    return JSON.parse(s.slice(s.indexOf(A) + A.length, s.indexOf(Z)));
-  };
+  const ab = (args: string[]) => spawnSync("node", [AB, ...args], { encoding: "utf8", env: abdb.env });
+  const read = (): Board => abdb.read();
 
   it("stores webhook payloads once, maps them to items and links answers to their question", () => {
     const q = { id: "q9", text: "Approve?", options: [{ id: "o1", label: "Yes" }, { id: "o2", label: "No" }] };
-    writeFileSync(file, `export const board = ${A}\n${JSON.stringify({ updated_at: t(0), decisions: [{ id: "d1", title: "Pick", question: "Which?", options: [{ id: "a", label: "A" }], created_at: t(60) }], glance: { waiting: [], tickets: [], others: [] }, details: { "pr:app/9": { thread: [{ at: t(5), from: "bot", text: "x", question: q }] } } })}\n${Z};\n`);
+    abdb.write({ updated_at: t(0), decisions: [{ id: "d1", title: "Pick", question: "Which?", options: [{ id: "a", label: "A" }], created_at: t(60) }], glance: { waiting: [], tickets: [], others: [] }, details: { "pr:app/9": { thread: [{ at: t(5), from: "bot", text: "x", question: q }] } } });
     const msg = { event: "item.message", message_id: "m-1", item_id: "https://github.com/example/app/pull/9", item_section: "others", item_title: "Nine", item_link: "https://github.com/example/app/pull/9", text: 'Answer to "Approve?": Yes', sent_at: t(1) };
     expect(ab(["ask", JSON.stringify(msg)]).status).toBe(0);
     expect(JSON.parse(ab(["ask", JSON.stringify(msg)]).stdout).duplicate).toBe(true);

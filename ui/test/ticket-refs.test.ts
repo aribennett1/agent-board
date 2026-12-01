@@ -1,10 +1,9 @@
 // Standing rule: board text that mentions another ticket shows a short summary of it.
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { annotateTickets, setTicketSummaries } from "../src/ticketRefs";
+import { abDb } from "./ab-db";
 
 describe("annotateTickets", () => {
   it("adds the summary after the first plain mention only", () => {
@@ -22,17 +21,13 @@ describe("annotateTickets", () => {
 });
 
 describe("ab lint / ab ticket-summaries", () => {
-  const dir = mkdtempSync(join(tmpdir(), "ab-refs-"));
-  const file = join(dir, "app/src/data/board.ts");
-  mkdirSync(join(dir, "app/src/data"), { recursive: true });
-  afterAll(() => rmSync(dir, { recursive: true, force: true }));
-  const A = "/* BOARD-JSON-START */";
-  const Z = "/* BOARD-JSON-END */";
+  const abdb = abDb("ab-refs-");
+  afterAll(abdb.cleanup);
   const AB = join(process.cwd(), "..", "bin/ab.mjs");
-  const ab = (args: string[]) => spawnSync("node", [AB, ...args], { encoding: "utf8", env: { ...process.env, AB_FILE: file, AB_NO_SERVER: "1" } });
+  const ab = (args: string[]) => spawnSync("node", [AB, ...args], { encoding: "utf8", env: abdb.env });
 
   it("flags a mentioned ticket with no summary until one is added", () => {
-    writeFileSync(file, `export const board = ${A}\n${JSON.stringify({ updated_at: "2026-11-24T21:00:00.000Z", decisions: [], glance: { waiting: [], tickets: [], others: [] }, details: { "ticket:PROJ-1": { plain: "Needs PROJ-4411 first." } } })}\n${Z};\n`);
+    abdb.write({ updated_at: "2026-11-24T21:00:00.000Z", decisions: [], glance: { waiting: [], tickets: [], others: [] }, details: { "ticket:PROJ-1": { plain: "Needs PROJ-4411 first." } } });
     const bad = ab(["lint"]);
     expect(bad.status).toBe(1);
     expect(bad.stdout).toContain("PROJ-4411 is mentioned but has no summary");

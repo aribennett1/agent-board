@@ -2,30 +2,23 @@
 // t103u: The owner answers every assistant question himself. No card or thread offers "accept all picks", no option is
 // labelled "(pick)", nothing is preselected, and a question already answered (ab already-answered) is never re-asked.
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { ItemDetails } from "../src/ItemExpand";
 import type { Board } from "../src/data/types";
+import { abDb } from "./ab-db";
 
-const A = "/* BOARD-JSON-START */";
-const Z = "/* BOARD-JSON-END */";
-const dir = mkdtempSync(join(tmpdir(), "ab-bulk-"));
-const file = join(dir, "app/src/data/board.ts");
-mkdirSync(join(dir, "app/src/data"), { recursive: true });
-afterAll(() => rmSync(dir, { recursive: true, force: true }));
+const abdb = abDb("ab-bulk-");
+afterAll(abdb.cleanup);
 afterEach(cleanup);
 const AB = join(process.cwd(), "..", "bin/ab.mjs");
-const ab = (args: string[]) => spawnSync("node", [AB, ...args], { encoding: "utf8", env: { ...process.env, AB_FILE: file, AB_NO_SERVER: "1" } });
-const read = (): Board => {
-  const s = readFileSync(file, "utf8");
-  return JSON.parse(s.slice(s.indexOf(A) + A.length, s.indexOf(Z)));
-};
+const ab = (args: string[]) => spawnSync("node", [AB, ...args], { encoding: "utf8", env: abdb.env });
+const read = (): Board => abdb.read();
 const at = new Date().toISOString();
 const seed = (b: Partial<Board>) =>
-  writeFileSync(file, `export const board = ${A}\n${JSON.stringify({ updated_at: at, decisions: [], glance: { waiting: [], tickets: [], others: [] }, ...b })}\n${Z};\n`);
+  abdb.write({ updated_at: at, decisions: [], glance: { waiting: [], tickets: [], others: [] }, ...b });
 const card = (options: { id: string; label: string }[]) => ({
   id: "planner-plan-x",
   title: "Missing PTO entry plan",

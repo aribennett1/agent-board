@@ -66,21 +66,19 @@ test('ab notify stores a short note and the board serves it newest first, never 
   assert.ok(feed.decisions.every((d: { id: string }) => !String(d.id).includes('notify')));
 });
 
-test('ab notify rejects a bad bot, blank text, a non-http link, and file-mode storage', () => {
+test('ab notify rejects a bad bot, blank text, a non-http link, and the retired file-mode AB_FILE', () => {
   const dir = mkdtempSync(join(tmpdir(), 'ab-notify-bad-'));
   const dbPath = join(dir, 'board.db');
   open(dbPath).close();
   assert.equal(ab(dbPath, 'notify', '--bot', 'ops', '--text', 'hi').code, 2);
   assert.equal(ab(dbPath, 'notify', '--bot', 'Planner', '--text', '   ').code, 2);
   assert.equal(ab(dbPath, 'notify', '--bot', 'Engineer', '--text', 'hi', '--link', 'javascript:alert(1)').code, 2);
-  const file = join(dir, 'board.ts');
-  writeFileSync(file, '/* BOARD-JSON-START */{"updated_at":"x","decisions":[],"glance":{"waiting":[],"tickets":[]}}/* BOARD-JSON-END */');
   try {
-    execFileSync(process.execPath, ['bin/ab.mjs', 'notify', '--bot', 'Planner', '--text', 'Starting the plan now.'], { env: { ...abEnv(), AB_FILE: file, AB_NO_SERVER: '1' }, encoding: 'utf8', stdio: 'pipe' });
+    execFileSync(process.execPath, ['bin/ab.mjs', 'notify', '--bot', 'Planner', '--text', 'Starting the plan now.'], { env: { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_FILE: join(dir, 'board.ts'), AB_NO_SERVER: '1' }, encoding: 'utf8', stdio: 'pipe' });
     assert.fail('expected exit 2');
   } catch (err: any) {
     assert.equal(err.status, 2);
-    assert.match(String(err.stderr), /unset AB_FILE/);
+    assert.match(String(err.stderr), /file mode was retired/);
   }
 });
 

@@ -2,13 +2,12 @@
 // Review comment bodies are raw Markdown. A body that arrived with HTML entities (`-&gt;`) must show and post as `->`,
 // and `ab reviews` must store the raw characters.
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Board } from "../src/data/types";
 import { decodeEntities, postText } from "../src/entities";
+import { abDb } from "./ab-db";
 
 const HOOK = "/__ab/webhook"; // every send goes through the server route
 const ENCODED = "Calls `$employee-&gt;loadMissing()` when a &lt;row&gt; has &quot;notes&quot; &amp; it&#39;s noted.\n\n```suggestions\n$a-&gt;b();\n```";
@@ -102,22 +101,17 @@ describe("review comment entities", () => {
 
   it("ab reviews stores raw characters", () => {
     const root = join(process.cwd(), "..");
-    const dir = mkdtempSync(join(tmpdir(), "ab-entities-"));
-    const file = join(dir, "app/src/data/board.ts");
-    mkdirSync(join(dir, "app/src/data"), { recursive: true });
-    const A = "/* BOARD-JSON-START */";
-    const Z = "/* BOARD-JSON-END */";
-    writeFileSync(file, `export const board = ${A}\n${JSON.stringify({ updated_at: "2026-11-10T09:00:00.000Z", decisions: [], glance: { waiting: [], tickets: [], others: [] } })}\n${Z};\n`);
+    const abdb = abDb("ab-entities-");
+    abdb.write({ updated_at: "2026-11-10T09:00:00.000Z", decisions: [], glance: { waiting: [], tickets: [], others: [] } });
     try {
       const draft = { repo: "app", pr: 210, verdict: "Comment", comments: [{ id: "c1", severity: "low", title: "a -&gt; b", path: "a.php", line: 66, context: "Story for Eric.", body: ENCODED, status: "pending" }] };
-      const r = spawnSync("node", [join(root, "bin/ab.mjs"), "reviews"], { input: JSON.stringify([draft]), encoding: "utf8", env: { ...process.env, AB_FILE: file, AB_NO_SERVER: "1" } });
+      const r = spawnSync("node", [join(root, "bin/ab.mjs"), "reviews"], { input: JSON.stringify([draft]), encoding: "utf8", env: abdb.env });
       expect(r.status).toBe(0);
-      const s = readFileSync(file, "utf8");
-      const c = (JSON.parse(s.slice(s.indexOf(A) + A.length, s.indexOf(Z))) as Board).reviews![0].comments[0];
+      const c = abdb.read().reviews![0].comments[0];
       expect(c.body).toBe(RAW);
       expect(c.title).toBe("a -> b");
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      abdb.cleanup();
     }
   });
 });

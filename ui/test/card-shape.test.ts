@@ -1,18 +1,13 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import type { Board, Decision } from "../src/data/types";
+import { abDb } from "./ab-db";
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const AB = join(ROOT, "bin/ab.mjs");
-const repo = mkdtempSync(join(tmpdir(), "ab-shape-"));
-const file = join(repo, "app/src/data/board.ts");
-mkdirSync(join(repo, "app/src/data"), { recursive: true });
-afterAll(() => rmSync(repo, { recursive: true, force: true }));
-const A = "/* BOARD-JSON-START */";
-const Z = "/* BOARD-JSON-END */";
+const abdb = abDb("ab-shape-");
+afterAll(abdb.cleanup);
 const base = (): Decision => ({
   id: "ssn-match-path",
   title: "SSN match on an old row",
@@ -30,10 +25,10 @@ const base = (): Decision => ({
 });
 const seed = (d: Decision) => {
   const b: Board = { updated_at: "2026-11-25T22:00:00.000Z", decisions: [d], glance: { waiting: [], tickets: [], others: [] } };
-  writeFileSync(file, `export const board = ${A}\n${JSON.stringify(b)}\n${Z};\n`);
+  abdb.write(b);
 };
 const lint = () => {
-  const r = spawnSync("node", [AB, "lint"], { encoding: "utf8", env: { ...process.env, AB_FILE: file, AB_NO_SERVER: "1" } });
+  const r = spawnSync("node", [AB, "lint"], { encoding: "utf8", env: abdb.env });
   return { status: r.status, json: JSON.parse(r.stdout || "{}"), err: r.stderr };
 };
 
