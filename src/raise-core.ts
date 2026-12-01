@@ -92,6 +92,23 @@ export function paragraphsOf(text: any) {
   }
   return chunks;
 }
+// Splits an over-long prose paragraph at sentence ends into paragraphs of PARA_MAX or fewer, instead of refusing the raise
+// (Engineer's raise was refused for a 315-char context paragraph, Dec 1 2026). Bullets and a single over-long sentence are left alone.
+export function splitLongParagraphs(text: string): string {
+  return text.split(/\n\s*\n/).map((block) => {
+    const b = block.trim();
+    if (b.length <= PARA_MAX || /^\s*(?:[-*]|\d+\.)\s+/m.test(b) || b.includes('```')) return block;
+    const sentences = b.replace(/\s*\n\s*/g, ' ').split(/(?<=[.!?])\s+(?=[A-Z0-9*_(\[`])/);
+    const out: string[] = [];
+    let cur = '';
+    for (const s of sentences) {
+      if (cur && (cur + ' ' + s).length > PARA_MAX) { out.push(cur); cur = s; }
+      else cur = cur ? cur + ' ' + s : s;
+    }
+    if (cur) out.push(cur);
+    return out.join('\n\n');
+  }).join('\n\n');
+}
 export function paragraphError(text: any, field: any) {
   if (text === undefined || text === null || text === "") return null;
   if (typeof text !== "string") return null;
@@ -581,6 +598,7 @@ export function lintRaise(d: Json, cmd: string, opts: { statement?: boolean } = 
     const fixed = String(d.id ?? '').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/-+/g, '-').replace(/^-+|-+$/g, '').slice(0, 81);
     return refuse('bad_id', 'id must be lowercase-kebab, 3-81 chars (got ' + JSON.stringify(String(d.id ?? '').slice(0, 100)) + ')' + (ID_RE.test(fixed) ? '; use "' + fixed + '"' : ''));
   }
+  if (typeof d.context === 'string') d.context = splitLongParagraphs(d.context);
   if (d.options !== undefined && !Array.isArray(d.options)) return refuse('bad_options', 'options must be an array when set');
   d.options = Array.isArray(d.options) ? d.options : [];
   const freeText = d.allowCustom === true && d.options.length === 0;
