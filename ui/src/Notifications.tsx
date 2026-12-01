@@ -16,7 +16,7 @@ import { CollapseChevron } from "./collapse";
 // An X on a bubble, or Dismiss all, clears it through /__ab/notifications/clear. With the shared outbox the dismissal is
 // queued and the note hides at once, so it also works offline and stays hidden after a reload until the board shows it cleared.
 // Without an outbox (standalone) it posts directly.
-// A notice is one title line (clipped with an ellipsis) plus a one-line preview of the body; the chevron, or a click on the text, opens the full text.
+// A notice is one title line (clipped with an ellipsis) plus a one-line preview of the body; notices open by default (full text shown); the chevron, or a click on the text, collapses them to this clipped form.
 // That call never hits the wake webhook; the bots are not notified. Cleared notes leave the feed.
 
 export const CLEAR_PATH = NOTIFICATIONS_CLEAR_PATH;
@@ -59,9 +59,9 @@ async function postClear(body: { id: number } | { all: true } | { ids: number[] 
 export const initial = (bot: string) => (bot.trim()[0] ?? "?").toUpperCase();
 export const avatarClass = (bot: string) => (isBoardBot(bot) ? botPillClass(bot).replace("bot-pill ", "") : "bot-pill-grok");
 
-// The title and body of one notice: clipped to a line each until opened. Missing or empty text renders nothing (the helpers are null-safe).
+// The title and body of one notice: open by default; collapsed (via the chevron or a click), each is clipped to a line. Missing or empty text renders nothing (the helpers are null-safe).
 function NoticeText({ n }: { n: BoardNotification }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(true);
   const title = isCompleteTitle(n.title) ? n.title : "";
   const body = bodyAfterTitle(n.text, n.title);
   if (!title && !body) return null;
