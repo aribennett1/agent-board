@@ -41,7 +41,7 @@ describe("grouping", () => {
     ]);
     render(<OthersPrs items={items} meta={ok} />);
     const row = document.querySelector<HTMLElement>('[data-pr="rows-backend/2004"]')!;
-    expect(within(row).getByText("Not requested, QA drafted").className).toBe("strong");
+    expect(row.closest("section")?.getAttribute("aria-label")).toBe("Not requested, QA drafted");
     expect(within(row).queryByText("Ready to approve")).toBeNull();
   });
 
@@ -63,24 +63,24 @@ describe("source line", () => {
 });
 
 describe("rows", () => {
-  it("a PR row shows labels, comment count, +/-, files, checks and review state, with the description collapsed under a chevron", () => {
-    render(<OthersPrs items={[pr(9, { who: "Your review requested", pr_status: { did: "commented", rereq_at: null, waiting: ["Author to reply or push (2 open threads)", "Merge conflicts"] }, unresolved_count: 2, unresolved: [{ author: "ann", path: "a.php", body: "Rename this", url: "https://github.com/x" }] })]} meta={ok} />);
+  it("a PR row is one dense line: labels, comments, checks, review state and waiting on, with the description collapsed under a chevron", () => {
+    render(<OthersPrs items={[pr(9, { who: "Your review requested", checks: { passed: 20, failed: 0, pending: 0, failing: [] }, pr_status: { did: "commented", rereq_at: null, waiting: ["Author to reply or push (2 open threads)", "Merge conflicts"] }, unresolved_count: 2, unresolved: [{ author: "ann", path: "a.php", body: "Rename this", url: "https://github.com/x" }] })]} meta={ok} />);
     const row = document.querySelector<HTMLElement>('[data-pr="rows-backend/9"]')!;
-    expect(within(row).getByText("PR 9")).toBeTruthy();
+    expect(within(row).getByText("PR 9").getAttribute("href")).toContain("/pull/9");
     expect(within(row).getByText("Ready For Review!")).toBeTruthy();
-    expect(within(row).getByText("7 comments")).toBeTruthy();
-    expect(within(row).getByText("2 unresolved")).toBeTruthy();
-    expect(row.querySelector(".diff")?.textContent).toBe("+120 \u221230");
-    expect(within(row).getByText("4 files")).toBeTruthy();
+    expect(row.querySelector('[data-col="comments"]')?.textContent).toBe("7");
+    expect(row.querySelector(".ghpr-ci")?.textContent).toBe("\u2713 20/20");
     expect(within(row).getByText("Commented")).toBeTruthy();
-    expect(row.querySelector(".waiting-on")?.textContent).toBe("Waiting on: Author to reply or push (2 open threads) \u00b7 Merge conflicts");
-    expect(within(row).getByText("sam")).toBeTruthy();
+    const wait = row.querySelector<HTMLElement>('[data-col="waiting"] .ghpr-pill')!;
+    expect(wait.textContent).toBe("Author to reply or push (2 open threads)");
+    expect(wait.getAttribute("title")).toBe("Author to reply or push (2 open threads) \u00b7 Merge conflicts");
+    expect(row.querySelector('[data-col="updated"]')?.textContent).toMatch(/ago|now/);
+    expect(within(row).getByText(/sam opened/)).toBeTruthy();
     expect(within(row).getByText("rows-backend #9")).toBeTruthy();
     expect(row.querySelector(".live-body")).toBeNull();
     expect(screen.queryByText("thing")).toBeNull();
     fireEvent.click(within(row).getByRole("button", { name: "Expand" }));
-    expect(row.querySelector(".live-desc strong")?.textContent).toBe("thing");
-    expect(within(row).getByText("Rename this")).toBeTruthy();
+    expect(row.querySelector(".live-body")).not.toBeNull();
     fireEvent.click(within(row).getByRole("button", { name: "Collapse" }));
     expect(row.querySelector(".live-body")).toBeNull();
   });
@@ -90,6 +90,7 @@ describe("rows", () => {
     expect(screen.getByRole("region", { name: "Needs someone" })).toBeTruthy();
     const row = document.querySelector<HTMLElement>('[data-pr="rows-backend/3"]')!;
     expect(row.querySelector(".ci-chip")).toBeNull();
+    expect(row.querySelector(".ghpr-ci")?.textContent).toBe("\u2715 13/14");
     fireEvent.click(within(row).getByRole("button", { name: "Expand" }));
     expect(within(row).getByText(/Failing checks: test/)).toBeTruthy();
     expect(within(row).getByText("Comments left for you to address (1)")).toBeTruthy();

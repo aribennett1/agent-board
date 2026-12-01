@@ -3630,31 +3630,7 @@ a.live-title:hover { text-decoration: underline; }
 .live-line2.muted { font-size: 11.5px; }
 .live-line2.muted .lbl { font-size: 11px; opacity: 0.85; }
 /* My PRs: one aligned grid per row; the head row shares the same columns. */
-.mypr-head, .mypr-grid { display: grid; grid-template-columns: minmax(110px, 1.3fr) 96px 120px 96px minmax(110px, 1.4fr) minmax(170px, 2.2fr) 96px; gap: 4px 10px; align-items: start; }
-.mypr-head { list-style: none; padding: 6px 10px 4px 32px; font-size: 11px; font-weight: 700; color: var(--muted); border-bottom: 1px solid var(--border); }
-.live-row.mypr { padding-left: 4px; }
-.mypr-grid { font-size: 12px; color: var(--text); overflow-wrap: anywhere; }
-.mypr-grid > div { min-width: 0; overflow-wrap: anywhere; }
-.mypr-head > span { min-width: 0; }
-.mypr-state .state-chip { white-space: nowrap; }
-.mypr-grid, .mypr-head { align-items: start; }
-.mypr-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
-.mypr-name { font-size: 13px; font-weight: 600; color: var(--text); text-decoration: none; }
-.mypr-name:hover { text-decoration: underline; }
-.mypr-labels { display: flex; flex-wrap: wrap; gap: 3px; }
-.mypr-changes, .mypr-threads ul, .mypr-block ol, .mypr-timeline ol { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }
-.mypr-threads + .mypr-threads { margin-top: 6px; }
-.mypr-threads h5 { margin: 0 0 2px; font-size: 11px; font-weight: 700; color: var(--muted); }
-.mypr-threads h5 .n { font-weight: 600; }
-.mypr-threads.unanswered h5 { color: var(--high-text); }
-.mypr-threads .reply { color: var(--muted); }
-.mypr-threads a, .mypr-changes a, .mypr-block a, .mypr-timeline a, .mypr-wait a { color: inherit; text-decoration: none; }
-.mypr-threads a:hover, .mypr-changes a:hover, .mypr-block a:hover, .mypr-timeline a:hover, .mypr-wait a:hover { text-decoration: underline; }
-.mypr-threads .gist, .mypr-changes .gist { color: var(--text); }
-.mypr-threads .reply small { font-size: 11px; }
-.mypr-threads .reply a { color: var(--cobalt); }
-.live-row.mypr { align-items: flex-start; }
-.live-row.mypr .row-chev { align-self: flex-start; padding: 4px 8px; }
+.mypr-block ol, .mypr-timeline ol { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }
 .mypr-more { background: none; border: 0; padding: 0; margin-top: 2px; font-size: 11px; color: var(--cobalt); cursor: pointer; }
 .mypr-wait b { font-weight: 700; }
 .mypr-block, .mypr-timeline { margin-top: 4px; font-size: 12px; overflow-wrap: anywhere; }
@@ -3782,3 +3758,66 @@ table.tasks td.upd { color: var(--quiet); font-size: 12px; }
 .ticket-note .composer-input { flex: 1; min-width: 0; font-size: 12px; }
 .ticket-note .btn { padding: 2px 10px; font-size: 12px; }
 .ticket-note .msg-status { font-size: 11.5px; padding-top: 4px; }
+
+/* PR lists in GitHub's style: a header bar, then one dense line per PR (src/GhPrRow.tsx). */
+.live-list.ghpr-list { border-radius: 6px; overflow: hidden; background: var(--surface); }
+.ghpr-head, .ghpr-grid { display: grid; grid-template-columns: 28px 20px minmax(0, 1fr) 96px 112px 150px 64px; gap: 0 8px; align-items: center; padding: 0 8px; }
+.ghpr-head { list-style: none; height: 22px; background: var(--surface-2); border-bottom: 1px solid var(--border); font-size: 11px; font-weight: 600; color: var(--muted); }
+.ghpr-head .r, .ghpr-upd { text-align: right; }
+.live-row.ghpr { display: block; padding: 0; gap: 0; }
+.ghpr-grid { min-height: 32px; padding-top: 2px; padding-bottom: 2px; font-size: 12px; }
+.live-row.ghpr:hover .ghpr-grid, .live-row.ghpr.open .ghpr-grid { background: var(--surface-2); }
+.ghpr-grid .row-chev { padding: 4px; }
+.ghpr-state { display: block; }
+.ghpr-state.open { color: #3fb950; }
+.ghpr-state.draft { color: var(--faint); }
+.ghpr-main { min-width: 0; }
+.ghpr-l1, .ghpr-l2 { display: flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; overflow: hidden; }
+.ghpr-title { font-size: 13px; font-weight: 600; color: var(--text); text-decoration: none; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; min-width: 80px; }
+.ghpr-title:hover { text-decoration: underline; }
+.ghpr-l2 { font-size: 11px; color: var(--quiet); }
+.ghpr-l2 > * { flex: none; }
+.ghpr-ci.ok { color: var(--c-166534); }
+.ghpr-ci.bad { color: var(--high-text); }
+.ghpr-ci.wait { color: var(--warn-text); }
+.ghpr-cmts { display: flex; align-items: center; gap: 4px; color: var(--muted); white-space: nowrap; }
+.ghpr-cmt { width: 14px; height: 14px; }
+.ghpr-open { font-size: 11px; font-weight: 700; color: var(--high-text); background: var(--high-bg); border: 1px solid var(--high-line); border-radius: 99px; padding: 0 6px; }
+.ghpr-appr, .ghpr-faces, .ghpr-chg { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
+.ghpr-appr { gap: 8px; color: var(--muted); }
+.ghpr-chg { color: var(--high-text); font-weight: 700; font-size: 11px; }
+.ghpr-stack { display: inline-flex; }
+.ghpr-av { width: 20px; height: 20px; border-radius: 50%; border: 2px solid var(--surface); background: var(--border); flex: none; box-sizing: border-box; }
+.ghpr-stack .ghpr-av + .ghpr-av { margin-left: -6px; }
+.ghpr-av.chg { border-color: var(--high-text); }
+.ghpr-more { display: inline-flex; align-items: center; justify-content: center; font-size: 9px; font-weight: 700; color: var(--muted); }
+.ghpr-wait { min-width: 0; }
+.ghpr-pill { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; font-size: 11px; font-weight: 600; border-radius: 99px; padding: 1px 8px; color: var(--muted); background: var(--low-bg); }
+.ghpr-pill a { color: inherit; text-decoration: none; }
+.ghpr-pill a:hover { text-decoration: underline; }
+.ghpr-pill.w-eric, .ghpr-pill.w-product { color: var(--warn-text); background: var(--warn-bg); }
+.ghpr-pill.w-engineer, .ghpr-pill.w-other { color: var(--cobalt); background: var(--accent-soft); }
+.ghpr-pill.w-ci { color: var(--high-text); background: var(--high-bg); }
+.ghpr-pill.w-qa { color: var(--c-1e3a8a); background: var(--qa-bg); }
+.ghpr-upd { font-size: 11px; white-space: nowrap; }
+.ghpr-expand { padding: 6px 12px 10px 64px; display: flex; flex-direction: column; gap: 8px; font-size: 12px; background: var(--surface-2); border-top: 1px solid var(--border); }
+.ghpr-ctbl, .ghpr-kv { border-collapse: collapse; width: 100%; font-size: 12px; background: var(--surface); }
+.ghpr-ctbl th, .ghpr-ctbl td, .ghpr-kv th, .ghpr-kv td { text-align: left; vertical-align: top; padding: 3px 8px; border: 1px solid var(--border); }
+.ghpr-ctbl th, .ghpr-kv th { font-size: 11px; font-weight: 700; color: var(--muted); white-space: nowrap; }
+.ghpr-kv th { width: 1%; }
+.ghpr-ctbl td.who { white-space: nowrap; }
+.ghpr-ctbl td.who .ghpr-av { margin-right: 6px; vertical-align: middle; }
+.ghpr-ctbl td.gist a, .ghpr-ctbl td a { color: inherit; text-decoration: none; }
+.ghpr-ctbl td a:hover { text-decoration: underline; }
+.ghpr-ctbl td:last-child a { color: var(--cobalt); }
+.ghpr-ctbl .st { white-space: nowrap; font-weight: 600; }
+.ghpr-ctbl .st-no, .ghpr-ctbl .st-changes { color: var(--high-text); }
+.ghpr-ctbl .st-yes { color: var(--c-166534); }
+.ghpr-ctbl .st-resolved { color: var(--muted); font-weight: 400; }
+.ghpr-none { margin: 0; }
+.ghpr-expand .mypr-block, .ghpr-expand .mypr-timeline { margin-top: 0; }
+.mypr-block a, .mypr-timeline a, .mypr-wait a { color: inherit; text-decoration: none; }
+.mypr-block a:hover, .mypr-timeline a:hover, .mypr-wait a:hover { text-decoration: underline; }
+
+.ghpr-l2 .review-status { font-size: 10.5px; padding: 0 7px; line-height: 16px; gap: 4px; }
+.ghpr-l2 .review-status small { font-size: 10px; }

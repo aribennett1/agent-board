@@ -2,12 +2,10 @@ import { useEffect, useState, type ReactNode } from "react";
 import { useNow } from "./useNow";
 import { Markdown } from "./markdown";
 import { TIME_ZONE } from "./config";
-import { prRef } from "./others";
 import { PR_DETAIL_PATH } from "./useLiveBoard";
 import { sortReviews } from "./reviewSort";
 import { ReviewSortLabels, useReviewSort } from "./ReviewSortControl";
-import { ReviewStatusBadge, WaitingOn } from "./PrStatus";
-import { MyPrHead, MyPrRow } from "./MyPrRow";
+import { GhPrHead, GhPrRow, Labels } from "./GhPrRow";
 import type { Ticket } from "./data/types";
 import { SplitButton } from "./sendTo";
 import { GrowingTextarea } from "./GrowingTextarea";
@@ -20,26 +18,13 @@ import type { MessageRecord } from "./delivery";
 import type { BoardItem } from "./messages";
 import { TicketTimeline } from "./TicketTimeline";
 import { isBoardBot, type BoardBot } from "./raisedBy";
-import { ago, elapsed, groupPlanner, groupMine, groupOthers, groupTickets, isQaDrafted, isReviewRequested, linesChanged, nudgeLabel, nudgeNote, nudgeReadyAt, priorityName, showNudge, ticketPrLine, type FeedLabel, type FeedMeta, type FeedPr, type FeedTicket, type Group } from "./liveLists";
+import { ago, elapsed, groupPlanner, groupMine, groupOthers, groupTickets, linesChanged, nudgeLabel, nudgeNote, nudgeReadyAt, priorityName, showNudge, ticketPrLine, type FeedMeta, type FeedPr, type FeedTicket, type Group } from "./liveLists";
 
 // My tickets, My PRs and Others' PRs: compact rows grouped under plain headings, filled by the server's own timer.
 // A row shows the facts on two lines; the chevron opens the description and anything left to address.
 
 const CLOCK = new Intl.DateTimeFormat("en-US", { timeZone: TIME_ZONE, hour: "numeric", minute: "2-digit" });
 const stamp = (iso?: string) => (iso && !Number.isNaN(Date.parse(iso)) ? `${CLOCK.format(Date.parse(iso)).replace(/[\u202f\u00a0]/g, " ")} ET` : "never");
-
-function Labels({ labels }: { labels?: FeedLabel[] }) {
-  return (
-    <>
-      {(labels ?? []).map((l) => (
-        <span key={l.name} className="lbl" style={l.color ? { borderColor: `#${l.color}` } : undefined}>
-          <i style={l.color ? { background: `#${l.color}` } : undefined} aria-hidden="true" />
-          {l.name}
-        </span>
-      ))}
-    </>
-  );
-}
 
 // Source status line under the header: when it last refreshed, or what is wrong and how to fix it.
 function Source({ meta, which }: { meta?: FeedMeta; which: "github" | "linear" }) {
@@ -63,7 +48,7 @@ function Groups<T>({ groups, empty, row, head }: { groups: Group<T>[]; empty: st
           <h3>
             {g.title} <span className="n">{g.items.length}</span>
           </h3>
-          <ul className="live-list">{head}{g.items.map(row)}</ul>
+          <ul className={`live-list${head ? " ghpr-list" : ""}`}>{head}{g.items.map(row)}</ul>
         </section>
       ))}
     </>
@@ -138,56 +123,15 @@ function PrBody({ p, waiting, failed, others, x }: { p: FeedPr; waiting: boolean
   );
 }
 
-// Others' PRs. (Eric's own rows are MinePr / MyPrRow.)
-function PrRow({ p: raw, x }: { p: FeedPr; x: PrExtras }) {
-  const [open, setOpen] = useState(false);
-  const lazy = usePrDetail(raw, open);
-  const p = withRef(lazy.detail ? { ...raw, ...lazy.detail } : raw);
-  const waiting = !!raw.detail_deferred && !lazy.detail;
-  const status = p.pr_status;
-  return (
-    <li className={`live-row${open ? " open" : ""}`} data-pr={`${p.repo}/${p.number}`}>
-      <button type="button" className="chev-btn row-chev" aria-expanded={open} aria-label={open ? "Collapse" : "Expand"} onClick={() => setOpen((o) => !o)}>
-        <span className="chev" aria-hidden="true" />
-      </button>
-      <div className="live-main">
-        <div className="live-line1">
-          <span className="live-ref">{prRef(p.link) ?? `${p.repo} #${p.number}`}</span>
-          <a className="live-title" href={p.link} target="_blank" rel="noopener noreferrer">{p.title}</a>
-          <span className="live-chips">
-            {status && <ReviewStatusBadge status={status} />}
-            {x.badge?.(p)}
-          </span>
-        </div>
-        <div className="live-line2 muted">
-          <span>{p.author}</span>
-          {!isReviewRequested(p) && <span className={isReviewRequested(p) || isQaDrafted(p) ? "strong" : undefined}>{p.who}</span>}
-          <Labels labels={p.labels} />
-          <span title="Comments">{p.comments ?? 0} comments</span>
-          {(p.unresolved_count ?? 0) > 0 && <span className="strong">{p.unresolved_count} unresolved</span>}
-          <span className="diff" title={`${p.files ?? 0} files`}>
-            <b className="add">+{p.additions ?? 0}</b> <b className="del">{`\u2212${p.deletions ?? 0}`}</b>
-          </span>
-          <span>{p.files ?? 0} files</span>
-          <span>{p.reviews ?? 0} reviews</span>
-          <span className="when">{ago(p.updated_at)}</span>
-        </div>
-        {status && <WaitingOn status={status} />}
-        {open && <PrBody p={p} waiting={waiting} failed={lazy.failed} others x={x} />}
-      </div>
-    </li>
-  );
-}
-
-// One of Eric's PRs: the column row (src/MyPrRow.tsx) and, when opened, the same description and comments body.
-function MinePr({ p: raw }: { p: FeedPr }) {
+// One PR row for both tabs: the shared GitHub-style row (src/GhPrRow.tsx) and, when opened, the description and comments body.
+function PrRow({ p: raw, x, mine }: { p: FeedPr; x: PrExtras; mine: boolean }) {
   const [open, setOpen] = useState(false);
   const lazy = usePrDetail(raw, open);
   const p = withRef(lazy.detail ? { ...raw, ...lazy.detail } : raw);
   return (
-    <MyPrRow p={p} open={open} onToggle={() => setOpen((o) => !o)}>
-      {open && <PrBody p={p} waiting={!!raw.detail_deferred && !lazy.detail} failed={lazy.failed} others={false} x={{}} />}
-    </MyPrRow>
+    <GhPrRow p={p} open={open} onToggle={() => setOpen((o) => !o)} mine={mine} badge={x.badge?.(p)}>
+      <PrBody p={p} waiting={!!raw.detail_deferred && !lazy.detail} failed={lazy.failed} others={!mine} x={x} />
+    </GhPrRow>
   );
 }
 
@@ -201,7 +145,7 @@ export function MyPrs({ items, meta, toggle }: { items: FeedPr[]; meta?: FeedMet
         <p>Your open pull requests, and the comments others left for you to address.</p>
         <Source meta={meta} which="github" />
       </header>
-      <Groups groups={groupMine(items)} empty="No open PRs of yours." head={<MyPrHead />} row={(p) => <MinePr key={p.link} p={p} />} />
+      <Groups groups={groupMine(items)} empty="No open PRs of yours." head={<GhPrHead />} row={(p) => <PrRow key={p.link} p={p} x={{}} mine />} />
     </div>
   );
 }
@@ -217,7 +161,7 @@ export function OthersPrs({ items, meta, x = {}, toggle }: { items: FeedPr[]; me
         <Source meta={meta} which="github" />
         <ReviewSortLabels sort={sort} onPick={pickSort} />
       </header>
-      <Groups groups={groupOthers(items).map((g) => ({ ...g, items: sortReviews(g.items, sort, (p) => ({ author: p.author, number: p.number })) }))} empty="No open PRs from others involve you." row={(p) => <PrRow key={p.link} p={p} x={x} />} />
+      <Groups groups={groupOthers(items).map((g) => ({ ...g, items: sortReviews(g.items, sort, (p) => ({ author: p.author, number: p.number })) }))} empty="No open PRs from others involve you." head={<GhPrHead />} row={(p) => <PrRow key={p.link} p={p} x={x} mine={false} />} />
     </div>
   );
 }

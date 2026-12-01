@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MyPrs } from "../src/LiveLists";
 import { counts, groupMine, type FeedPr, type FeedThread } from "../src/liveLists";
-import { waitPhrase } from "../src/MyPrRow";
+import { waitPhrase } from "../src/GhPrRow";
 import type { MyPrStatus } from "../../src/my-pr-status";
 
 afterEach(cleanup);
@@ -13,6 +13,7 @@ const pr = (n: number, my_status: MyPrStatus, extra: Partial<FeedPr> = {}): Feed
   repo: "widgets", number: n, title: `Change ${n}`, link: `https://github.com/acme/widgets/pull/${n}`, author: "me", who: "Involves you",
   state: "ready", ci: "passing", my_status, updated_at: new Date().toISOString(), ...extra,
 });
+const expand = (n: number) => { const row = document.querySelector<HTMLElement>(`[data-pr="widgets/${n}"]`)!; fireEvent.click(within(row).getByRole("button", { name: "Expand" })); return row; };
 const ok = { fetched_at: "2026-11-30T17:00:00.000Z", github: { ok: true } };
 
 const reviewers = pr(1, status());
@@ -30,7 +31,7 @@ describe("My PRs: who is it waiting on", () => {
 
   it("a PR waiting on you is highlighted and links its card; blockers are an ordered list, no chips, stepper or counts", () => {
     render(<MyPrs items={[reviewers, ci, eric]} meta={ok} />);
-    const row = document.querySelector<HTMLElement>('[data-pr="widgets/3"]')!;
+    const row = expand(3);
     expect(row.className).toContain("wait-row-eric");
     expect(row.closest("section")?.getAttribute("aria-label")).toBe("Waiting on you");
     const list = Array.from(row.querySelectorAll(".mypr-block ol li"));
@@ -42,54 +43,81 @@ describe("My PRs: who is it waiting on", () => {
     expect(row.querySelector(".mypr-wait")?.textContent).toBe("You");
   });
 
-  it("columns: state, labels, approved by, changes requested, comments, waiting on", () => {
+  it("columns: state icon, labels, approved faces, changes requested, comments, waiting on", () => {
     const p = pr(20, status({ blockers: [{ who: "reviewers", label: "Ready, reviewers asked: al, bo" }] }), {
-      labels: [{ name: "backend", color: "0e8a16" }], approved_by: ["cy", "di"], other_requested: ["al", "bo"],
+      labels: [{ name: "backend", color: "0e8a16" }], approved_by: ["cy", "di", "ed", "fy", "gi"], other_requested: ["al", "bo"],
       change_requests: [{ by: "ann", gist: "Rename the thing", url: "https://github.com/r/1" }, { by: "ed", gist: "" }],
-      threads: [], approved: undefined,
-    } as Partial<FeedPr>);
+      threads: [], comments: 4,
+    });
     render(<MyPrs items={[p]} meta={ok} />);
     const row = document.querySelector<HTMLElement>('[data-pr="widgets/20"]')!;
     const col = (k: string) => row.querySelector<HTMLElement>(`[data-col="${k}"]`)!;
-    expect(col("state").textContent).toBe("Ready for review");
-    expect(col("labels").textContent).toBe("backend");
-    expect(col("approved").textContent).toBe("cy, di");
-    expect(col("changes").textContent).toBe("ann: Rename the thing" + "ed");
-    expect(within(col("changes")).getByRole("link", { name: "ann" }).getAttribute("href")).toBe("https://github.com/r/1");
+    expect(row.querySelector(".ghpr-state title")?.textContent).toBe("Open");
+    expect(row.querySelector(".lbl")?.textContent).toBe("backend");
+    const faces = Array.from(col("approved").querySelectorAll("img"));
+    expect(faces.map((i) => i.getAttribute("src"))).toEqual(["cy", "di", "ed"].map((l) => `https://github.com/${l}.png?size=40`));
+    expect(faces[0].getAttribute("title")).toBe("cy approved");
+    expect(faces[0].getAttribute("loading")).toBe("lazy");
+    expect(col("approved").querySelector(".ghpr-more")?.textContent).toBe("+2");
+    expect(col("approved").querySelector(".ghpr-n")?.textContent).toBe("5");
+    expect(col("changes").textContent).toBe("✕ 2");
+    expect(Array.from(col("changes").querySelectorAll("img.chg")).map((i) => i.getAttribute("alt"))).toEqual(["ann", "ed"]);
+    expect(col("comments").textContent).toBe("4");
     expect(col("waiting").textContent).toBe("Reviewers: al, bo");
     expect(within(row).getByRole("link", { name: "Change 20" }).getAttribute("href")).toContain("/pull/20");
   });
 
-  it("a draft says Draft; an approved PR is still Ready for review", () => {
+  it("a draft gets the draft icon; an approved PR keeps the open icon", () => {
     render(<MyPrs items={[eric, pr(21, status(), { state: "approved", approved_by: ["cy"] })]} meta={ok} />);
-    expect(document.querySelector('[data-pr="widgets/3"] [data-col="state"]')?.textContent).toBe("Draft");
-    expect(document.querySelector('[data-pr="widgets/21"] [data-col="state"]')?.textContent).toBe("Ready for review");
+    expect(document.querySelector('[data-pr="widgets/3"] .ghpr-state')?.getAttribute("class")).toContain("draft");
+    expect(document.querySelector('[data-pr="widgets/3"] .ghpr-state title')?.textContent).toBe("Draft");
+    expect(document.querySelector('[data-pr="widgets/21"] .ghpr-state title')?.textContent).toBe("Open");
   });
 
-  it("comments: Not answered and Answered lists with our reply, Resolved, and +N more", () => {
+  it("comments column highlights the unanswered threads", () => {
+    const t = (id: string, extra: Partial<FeedThread> = {}): FeedThread => ({ id, author: `u${id}`, path: "a", url: `https://github.com/c/${id}`, at: "x", gist: `gist ${id}`, resolved: false, reply: null, ...extra });
+    render(<MyPrs items={[pr(24, status(), { comments: 13, threads: [t("1"), t("2"), t("3", { resolved: true })] }), pr(25, status(), { comments: 2, threads: [t("4", { resolved: true })] })]} meta={ok} />);
+    const col = (n: number) => document.querySelector<HTMLElement>(`[data-pr="widgets/${n}"] [data-col="comments"]`)!;
+    expect(col(24).textContent).toBe("132 open");
+    expect(col(24).querySelector(".ghpr-open")?.textContent).toBe("2 open");
+    expect(col(25).querySelector(".ghpr-open")).toBeNull();
+  });
+
+  it("expanded: a comments table of Who, Comment, Our reply?, Reply with changes requested on top and +N more", () => {
     const t = (id: string, extra: Partial<FeedThread> = {}): FeedThread => ({ id, author: `u${id}`, path: "a", url: `https://github.com/c/${id}`, at: "x", gist: `gist ${id}`, resolved: false, reply: null, ...extra });
     const threads = [
-      t("1"), t("2"), t("3"), t("4"), t("5"), t("6"),
+      t("1"), t("2"), t("3"), t("4"),
       t("7", { reply: { gist: "fixed it", at: "y", url: "https://github.com/c/r7" } }),
-      t("8", { resolved: true }),
+      t("8", { resolved: true }), t("9"),
     ];
-    render(<MyPrs items={[pr(22, status(), { threads })]} meta={ok} />);
-    const row = document.querySelector<HTMLElement>('[data-pr="widgets/22"]')!;
-    const open = row.querySelector<HTMLElement>('[data-list="not-answered"]')!;
-    const done = row.querySelector<HTMLElement>('[data-list="answered"]')!;
-    expect(open.querySelectorAll("li")).toHaveLength(3);
-    expect(within(open).getByRole("link", { name: "u1" }).getAttribute("href")).toBe("https://github.com/c/1");
-    fireEvent.click(within(open).getByRole("button", { name: "+3 more" }));
-    expect(open.querySelectorAll("li")).toHaveLength(6);
-    const items = Array.from(done.querySelectorAll("li")).map((li) => li.textContent);
-    expect(items).toEqual(["u7 gist 7 ↳ We: fixed it reply", "u8 gist 8 ↳ Resolved"]);
-    expect(within(done).getByRole("link", { name: "reply" }).getAttribute("href")).toBe("https://github.com/c/r7");
+    render(<MyPrs items={[pr(22, status(), { threads, change_requests: [{ by: "ann", gist: "Rename it", url: "https://github.com/r/1" }] })]} meta={ok} />);
+    const row = expand(22);
+    const tbl = row.querySelector<HTMLTableElement>("table.ghpr-ctbl")!;
+    expect(Array.from(tbl.querySelectorAll("th")).map((h) => h.textContent)).toEqual(["Who", "Comment", "Our reply?", "Reply"]);
+    const rows = () => Array.from(tbl.querySelectorAll("tbody tr")).map((r) => Array.from(r.children).map((c) => c.textContent));
+    expect(rows()).toHaveLength(6);
+    expect(rows()[0]).toEqual(["ann", "Rename it", "Changes requested", "—"]);
+    expect(rows()[1]).toEqual(["u1", "gist 1", "No", "—"]);
+    expect(tbl.querySelector("td.st-no")?.textContent).toBe("No");
+    expect(within(tbl).getByRole("link", { name: "gist 1" }).getAttribute("href")).toBe("https://github.com/c/1");
+    fireEvent.click(within(row).getByRole("button", { name: "+2 more" }));
+    expect(rows()).toHaveLength(8);
+    expect(rows()[5]).toEqual(["u9", "gist 9", "No", "—"]);
+    expect(rows()[6]).toEqual(["u7", "gist 7", "Yes", "reply"]);
+    expect(rows()[7]).toEqual(["u8", "gist 8", "Resolved", "—"]);
+    expect(within(tbl).getByRole("link", { name: "reply" }).getAttribute("href")).toBe("https://github.com/c/r7");
+  });
+
+  it("expanded with no threads says so", () => {
+    render(<MyPrs items={[pr(26, status())]} meta={ok} />);
+    expect(expand(26).querySelector(".ghpr-none")?.textContent).toBe("No review threads");
   });
 
   it("a row from an older feed without the new fields shows dashes", () => {
     render(<MyPrs items={[pr(23, status())]} meta={ok} />);
     const row = document.querySelector<HTMLElement>('[data-pr="widgets/23"]')!;
-    for (const k of ["approved", "changes", "comments", "labels"]) expect(row.querySelector(`[data-col="${k}"]`)?.textContent).toBe("—");
+    expect(row.querySelector('[data-col="approved"]')?.textContent).toBe("—");
+    expect(row.querySelector('[data-col="changes"]')).toBeNull();
   });
 
   it("waiting on maps who to a short phrase", () => {
@@ -102,7 +130,7 @@ describe("My PRs: who is it waiting on", () => {
 
   it("the first non-contradicted blocker is who it waits on, linked when it has a link", () => {
     render(<MyPrs items={[ci]} meta={ok} />);
-    const row = document.querySelector<HTMLElement>('[data-pr="widgets/2"]')!;
+    const row = expand(2);
     expect(row.querySelector(".mypr-wait")?.textContent).toBe("CI");
     const base = within(row).getByRole("link", { name: "Stacked on #2014 (not merged)" });
     expect(base.getAttribute("href")).toBe("https://github.com/acme/widgets/pull/2014");
@@ -112,7 +140,7 @@ describe("My PRs: who is it waiting on", () => {
   it("drops note-only contradicted blockers from the blocking list", () => {
     const noted = pr(6, status({ blockers: [{ who: "ci", label: "lint failing" }, { who: "qa", label: "Waiting on QA", from_note: true }, { who: "reviewers", label: "Note says waiting on reviewers", contradicted: true }] }));
     render(<MyPrs items={[noted]} meta={ok} />);
-    const row = document.querySelector<HTMLElement>('[data-pr="widgets/6"]')!;
+    const row = expand(6);
     expect(Array.from(row.querySelectorAll(".mypr-block ol li")).map((li) => li.textContent)).toEqual(["lint failing", "Waiting on QA"]);
   });
 
@@ -120,7 +148,8 @@ describe("My PRs: who is it waiting on", () => {
     const stalled = pr(4, status({ blockers: [{ who: "engineer", label: "Merge conflicts with the base branch" }], stalled: { since: new Date(Date.now() - 2 * 86_400_000).toISOString() } }));
     const u = pr(12, status({ stage: "draft", blockers: [{ who: "product", label: "Waiting on product" }], unattended: { reason: "Only waiting on product's Slack reply (via #A), and no bot is scheduled to follow up." } }), { state: "draft" });
     render(<MyPrs items={[stalled, u]} meta={ok} />);
-    expect(within(document.querySelector<HTMLElement>('[data-pr="widgets/4"]')!).getByText("Stalled: nothing for 2d")).toBeTruthy();
+    expand(12);
+    expect(within(expand(4)).getByText("Stalled: nothing for 2d")).toBeTruthy();
     expect(document.querySelector('[data-pr="widgets/12"] .wait-stalled')?.textContent).toBe("Nothing will move this. Only waiting on product's Slack reply (via #A), and no bot is scheduled to follow up.");
   });
 
@@ -131,8 +160,8 @@ describe("My PRs: who is it waiting on", () => {
 
   it("one header row of column names per list", () => {
     render(<MyPrs items={[reviewers, eric]} meta={ok} />);
-    const head = document.querySelector(".mypr-head")!;
-    expect(Array.from(head.children).map((c) => c.textContent)).toEqual(["PR", "State", "Labels", "Approved by", "Changes requested", "Comments", "Waiting on"]);
+    expect(document.querySelectorAll(".ghpr-head")).toHaveLength(2);
+    expect(Array.from(document.querySelector(".ghpr-head")!.children).map((c) => c.textContent)).toEqual(["", "", "PR", "Comments", "Approved", "Waiting on", "Updated"]);
   });
 
   it("the Timeline is collapsed until opened, then loads once and lists events in ET", async () => {
@@ -140,7 +169,7 @@ describe("My PRs: who is it waiting on", () => {
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({ link: "x", events }), { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
     render(<MyPrs items={[pr(30, status())]} meta={ok} />);
-    const row = document.querySelector<HTMLElement>('[data-pr="widgets/30"]')!;
+    const row = expand(30);
     expect(fetchMock).not.toHaveBeenCalled();
     fireEvent.click(within(row).getByRole("button", { name: "Expand timeline" }));
     await waitFor(() => expect(row.querySelectorAll(".mypr-timeline li")).toHaveLength(2));
@@ -152,7 +181,7 @@ describe("My PRs: who is it waiting on", () => {
   it("a timeline error is shown quietly", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "gh: HTTP 504" }), { status: 502 })));
     render(<MyPrs items={[pr(31, status())]} meta={ok} />);
-    const row = document.querySelector<HTMLElement>('[data-pr="widgets/31"]')!;
+    const row = expand(31);
     fireEvent.click(within(row).getByRole("button", { name: "Expand timeline" }));
     await waitFor(() => expect(row.querySelector(".mypr-timeline p")?.textContent).toBe("Could not load the timeline (gh: HTTP 504)."));
     vi.unstubAllGlobals();
