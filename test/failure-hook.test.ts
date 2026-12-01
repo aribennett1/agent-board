@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { open } from '../src/db.ts';
-import { reportFailure, reportWakeFailure, scrub, wireFailureHook, DEDUPE_MS } from '../src/failure-hook.ts';
+import { failureHookOff, reportFailure, reportWakeFailure, scrub, wireFailureHook, DEDUPE_MS } from '../src/failure-hook.ts';
 import { sendWake } from '../src/bot-wake.ts';
 import { startPoller } from '../src/gh.ts';
 import { createApp } from '../src/server.ts';
@@ -122,4 +122,13 @@ test('wiring: the server onError reports a throwing route as a 500', async () =>
   assert.equal(r, 500);
   assert.equal(calls.length, 1);
   assert.deepEqual([calls[0].body.failure_kind, calls[0].body.ref], ['request', 'GET /api/tasks']);
+});
+
+test('detached failure wakes are off under any test runner, even with telemetry turned on (no test can wake the live Grok Bot)', () => {
+  assert.equal(failureHookOff({ NODE_TEST_CONTEXT: 'child', TELEMETRY_DB: '/tmp/t.db' }), true);
+  assert.equal(failureHookOff({ VITEST: 'true' }), true);
+  assert.equal(failureHookOff({ AB_FAILURE_HOOK_DISABLE: '1' }), true);
+  assert.equal(failureHookOff({ AB_TELEMETRY_DISABLE: '1' }), false);
+  assert.equal(failureHookOff({}), false);
+  assert.equal(failureHookOff(), true); // this very run
 });

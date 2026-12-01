@@ -386,8 +386,8 @@ function refusalNotice(msg, rule) {
     postNoticeOnce(sql(), { bot: "Grok Bot", text: `${prefix} (rule ${rule}): ${clipped} ${NOTICE_TAIL}` }, { prefix, withinMs: 3_600_000 });
   } catch (e) { console.error("ab: could not post the refusal notice: " + String(e?.message ?? e).slice(0, 120)); }
 }
-// A refusal or rejected write also wakes Grok Bot (src/failure-hook.ts), from a detached child so the exit does not cut it off. Off under tests (telemetryDisabled).
-const refusalWake = (msg, rule) => { if (!telemetryDisabled()) reportFailureDetached({ kind: "refusal", ref: (process.env.AGENT_BOT?.trim() || "unknown") + ":" + cmd, error: "rule " + rule + ": " + msg }, DB_PATH); };
+// A refusal or rejected write also wakes Grok Bot (src/failure-hook.ts), from a detached child so the exit does not cut it off. Off under tests (failureHookOff, not tied to telemetry).
+const refusalWake = (msg, rule) => { reportFailureDetached({ kind: "refusal", ref: (process.env.AGENT_BOT?.trim() || "unknown") + ":" + cmd, error: "rule " + rule + ": " + msg }, DB_PATH); };
 const die = (code, msg, rule) => { if (rule) { setRefusalRule(rule); refusalWake(msg, rule); } console.error("ab: " + msg); if (rule && code === 2) refusalNotice(msg, rule); process.exit(code); };
 const notPostedMsg = (msg) => /^NOT POSTED\b/.test(msg) ? msg : "NOT POSTED: " + msg;
 const dieRefuse = (code, msg, rule) => die(code, notPostedMsg(msg), rule);

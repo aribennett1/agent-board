@@ -68,8 +68,14 @@ export const reportWakeFailure = (db: DatabaseSync | null, bot: string, task: st
   if (bot.toLowerCase() !== FAILURE_BOT.toLowerCase()) void reportFailure(db, { kind: 'wake', ref: `${task}:${bot}`, error, now });
 };
 
+/** Off under a test runner (node --test / vitest, inherited by spawned CLIs) or with AB_FAILURE_HOOK_DISABLE=1. The detached child reads the
+ *  live .env, so a test that turns telemetry on (TELEMETRY_DB) must still never wake the real Grok Bot. Kept apart from telemetryDisabled(). */
+export const failureHookOff = (env: NodeJS.ProcessEnv = process.env): boolean =>
+  env.AB_FAILURE_HOOK_DISABLE === '1' || !!(env.NODE_TEST_CONTEXT || env.VITEST);
+
 /** For a CLI about to process.exit: reports from a detached child on the same board DB, so the exit does not cut the wake off. */
 export function reportFailureDetached(f: Omit<Failure, 'now'>, dbPath: string): void {
+  if (failureHookOff()) return;
   try {
     spawn(process.execPath, [fileURLToPath(import.meta.url), JSON.stringify({ ...f, error: scrub(f.error) })], {
       detached: true, stdio: 'ignore', env: { ...process.env, AGENT_BOARD_DB: dbPath },
@@ -77,7 +83,7 @@ export function reportFailureDetached(f: Omit<Failure, 'now'>, dbPath: string): 
   } catch (e) { console.error(`FAILURE HOOK could not start: ${scrub(e)}`); }
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (process.argv[1] === fileURLToPath(import.meta.url) && !failureHookOff()) {
   const db = open(process.env.AGENT_BOARD_DB || 'agent-board.db');
   wireFailureHook(db, { envFile: fileURLToPath(new URL('../.env', import.meta.url)) });
   await reportFailure(db, JSON.parse(process.argv[2]));
