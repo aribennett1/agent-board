@@ -21,6 +21,7 @@ function setup(board: Json = { decisions: [], asks: [] }) {
   mkdirSync(plansDir);
   const cfg = { routedFile: join(dir, 'planner-routed.txt'), plansDir };
   const db = open(join(dir, 'board.db'));
+  writeFileSync(cfg.routedFile, 'ROWS-9001\n');
   const plan = (id: string, text: string, ageMin = 24 * 60) => {
     mkdirSync(join(plansDir, id), { recursive: true });
     const f = join(plansDir, id, 'plan.md');
@@ -35,15 +36,48 @@ function setup(board: Json = { decisions: [], asks: [] }) {
 
 const card = (id: string, extra: Json = {}): Json => ({ id, title: id, question: 'Go?', options: [], created_at: iso(-600), ...extra });
 
-test('tickets come from the routed file and the plans dir, deduped and in order', () => {
+test('tickets: routed file, plus tickets with an open or recent Planner card or raise; the plans dir alone adds nothing', () => {
   const e = setup();
   writeFileSync(e.cfg.routedFile, 'ROWS-9002\nROWS-9001 routed to Planner\nnot a ticket\nROWS-9002\n');
-  e.plan('ROWS-9003', '# Third\n');
-  mkdirSync(join(e.cfg.plansDir, 'notes'));
-  assert.deepEqual(plannerTicketIds(e.cfg), ['ROWS-9001', 'ROWS-9002', 'ROWS-9003']);
+  e.plan('ROWS-9003', '# Old engineer-only ticket\n');
+  const ids = (board: Json) => plannerTicketIds(e.db, e.cfg, board, NOW);
+  assert.deepEqual(ids({ decisions: [] }), ['ROWS-9001', 'ROWS-9002'], 'ROWS-9003 has a plan dir but no Planner card');
+  const d = [
+    card('planner-ROWS-9004-q', { raised_by: 'Planner' }),
+    card('x-1', { group: 'ticket:ROWS-9005', raised_by: 'Planner', answer: { answer: 'a', answered_at: iso(-3 * 1440) } }),
+    card('planner-ROWS-9006-q', { answer: { answer: 'a', answered_at: iso(-20 * 1440) }, created_at: iso(-21 * 1440) }),
+    card('engineer-ROWS-9007-fix', { group: 'ROWS-9007', raised_by: 'Engineer' }),
+  ];
+  assert.deepEqual(ids({ decisions: d }), ['ROWS-9001', 'ROWS-9002', 'ROWS-9004', 'ROWS-9005'], 'old answered and Engineer cards do not count');
+  e.log({ at: iso(-2 * 1440), op: 'raise', id: 'planner-rows-9008-q', bot: 'Planner' });
+  e.log({ at: iso(-30 * 1440), op: 'raise', id: 'planner-rows-9009-q', bot: 'Planner' });
+  e.log({ at: iso(-1440), op: 'raise', id: 'engineer-rows-9010-q', bot: 'Engineer' });
+  assert.deepEqual(ids({ decisions: [] }), ['ROWS-9001', 'ROWS-9002', 'ROWS-9008'], 'recent Planner raise rows count; old and other bots do not');
   const r = loadPlannerGlanceConfig({ AGENT_BOARD_DB: '/data/x/agent-board.db' });
   assert.deepEqual(r, { routedFile: '/data/x/planner-routed.txt', plansDir: '/workspace/plans' });
   assert.deepEqual(loadPlannerGlanceConfig({ AB_PLANNER_ROUTED_FILE: '/a/r.txt', AB_PLANS_DIR: '/a/p' }, '/d/b.db'), { routedFile: '/a/r.txt', plansDir: '/a/p' });
+});
+
+test('title is plan.md\'s first heading, else the ticket id', () => {
+  const e = setup();
+  assert.match(e.row().title, /^ROWS-9001 · no bot touch yet$/);
+  e.plan('ROWS-9001', 'no heading here\n');
+  assert.match(e.row().title, /^ROWS-9001 · /);
+  e.plan('ROWS-9001', '# Alice export\n', 90);
+  assert.match(e.row().title, /^Alice export · /);
+});
+
+test('"no PR" in the Status line is never PR open from plan.md; the base branch\'s PR is not this ticket\'s', () => {
+  const stage = (plan: string, board: Json = { decisions: [] }) => {
+    const e = setup(board);
+    e.plan('ROWS-9001', plan);
+    return e.row().stage;
+  };
+  assert.equal(stage('# T\nStatus: draft, waiting on product and Alice. Read on origin/dev 54e4244d5 and origin/alice/ROWS-9002-fix (PR #2027). No ROWS-9001 branch, no PR.\n'), 'Waiting on product');
+  for (const no of ['no PR', 'No branch, no PR', 'No ROWS-9001 branch, no PR']) assert.equal(stage(`# T\nStatus: draft. Base is PR #2027. ${no}\n`), 'Planning', no);
+  assert.equal(stage('# T\nStatus: base is origin/alice/ROWS-9002-fix (PR #2027)\n'), 'Planning', 'names another ticket\'s PR');
+  assert.equal(stage('# T\nStatus: ROWS-9001 opened PR #2030\n'), 'PR open');
+  assert.equal(stage('# T\nStatus: no PR yet\n', { decisions: [card('engineer-ROWS-9001-fix', { group: 'ROWS-9001', card_ref: 'https://github.com/example/repo/pull/2030' })] }), 'PR open', 'a pull-link card_ref still counts');
 });
 
 test('stages: first match wins', () => {
@@ -65,6 +99,7 @@ test('stages: first match wins', () => {
   assert.equal(stage({ decisions: [card('planner-ROWS-9001-q1', { group: 'ROWS-9001', raised_by: 'Planner' })] }), 'Waiting on Eric');
   assert.equal(stage({ decisions: [card('planner-ROWS-9001-q1', { group: 'ROWS-9001', raised_by: 'Planner', answer: { answer: 'a', answered_at: iso(-5) } })] }), 'Planning');
   assert.equal(stage({ decisions: [] }, '# T\nStatus: pending product answer\n'), 'Waiting on product');
+  assert.equal(stage({ decisions: [card('planner-ROWS-9001-q1', { group: 'ROWS-9001', raised_by: 'Planner', answer: { answer: 'a', answered_at: iso(-5) } })] }, '# T\nStatus: draft, waiting on product\n'), 'Waiting on product', 'beats Planning');
   const draft = card('planner-ROWS-9001-slack', { group: 'ROWS-9001', raised_by: 'Planner', kind: 'slack_draft', slack: { channel_id: 'C01234567', channel: '#product', text: SLACK_PREFIX }, answer: { action: 'send', answered_at: iso(-60) } });
   assert.equal(stage({ decisions: [draft] }), 'Waiting on product');
   assert.equal(stage({ decisions: [draft, card('planner-ROWS-9001-next', { group: 'ROWS-9001', raised_by: 'Planner', created_at: iso(-30), answer: { answer: 'a', answered_at: iso(-20) } })] }), 'Planning', 'something newer than the sent draft');

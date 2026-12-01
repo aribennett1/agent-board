@@ -160,7 +160,7 @@ node --env-file=.env bin/ab.mjs answer <id> --action decline --by app
 
 ### Planner ticket glance
 
-The Home side panel's **Planner tickets** list shows one row per ticket the Planner is on, built by the server from board data and plan files (never written by a bot): the stage (PR open, With Engineer, QA plan review, Waiting on Eric, Waiting on product, Planning), how long since a bot last touched it ("2h 10m ago"), and "stalled" when Eric answered more than 30 minutes ago and no bot has acted since. Tickets are the ids in `planner-routed.txt` (next to the database, or `AB_PLANNER_ROUTED_FILE`) plus every `ROWS-*` directory in `/workspace/plans` (or `AB_PLANS_DIR`). The stage rules are in the header of `src/planner-glance.ts`.
+The Home side panel's **Planner tickets** list shows one row per ticket the Planner is on, built by the server from board data and plan files (never written by a bot): the stage (PR open, With Engineer, QA plan review, Waiting on Eric, Waiting on product, Planning), how long since a bot last touched it ("2h 10m ago"), and "stalled" when Eric answered more than 30 minutes ago and no bot has acted since. Tickets are the ids in `planner-routed.txt` (next to the database, or `AB_PLANNER_ROUTED_FILE`) plus tickets with an open Planner card, or one answered or raised in the last 14 days. `plan.md` is read from `/workspace/plans` (or `AB_PLANS_DIR`) only for those tickets, and gives the row its title when it has a heading. The stage rules are in the header of `src/planner-glance.ts`.
 
 ### Product Slack replies (off until a token is set)
 
