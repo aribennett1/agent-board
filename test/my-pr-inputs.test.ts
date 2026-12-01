@@ -67,7 +67,7 @@ test('follow-up: a future notification naming the PR or its ticket, a recent PR 
   assert.equal(unattended(db), null, 'recent PR wake');
   db = mk(); db.prepare("INSERT INTO wake_targets (key, kind, bot, item_key, pr, label, woken_at, state, updated_at) VALUES ('k', 'pr', 'Engineer', 'pr:app/10', 'app#10', 'l', ?, 'waiting', ?)").run(at(-30), at(-30));
   assert.ok(unattended(db), 'wake older than the stall window');
-  db = mk(); db.prepare("INSERT INTO ask_rewakes (ask_id, bot, item_key, state, attempts, updated_at) VALUES ('a', 'Planner', 'ask-1', 'woken', 1, ?)").run(at(-1));
+  db = mk(); db.prepare("INSERT INTO ask_rewakes (ask_id, bot, item_key, state, attempts, updated_at) VALUES ('a', 'Planner', 'decision:ask-1', 'woken', 1, ?)").run(at(-1));
   assert.equal(unattended(db), null, 're-wake pending on a tied card');
   db = mk(); db.prepare("INSERT INTO ask_rewakes (ask_id, bot, item_key, state, attempts, updated_at) VALUES ('a', 'Planner', 'ask-1', 'woken-answered', 1, ?)").run(at(-1));
   assert.ok(unattended(db), 're-wake finished');
@@ -75,7 +75,7 @@ test('follow-up: a future notification naming the PR or its ticket, a recent PR 
 
 test('a parked card whose re-wake is handled is deferred (not pending or woken); a pending one stays the bot\'s', () => {
   const parked = { id: 'rev-2', title: 'Nudge product', group: 'ROWS-1', raised_by: 'Grok Bot', created_at: at(-3), pending_bot: { at: at(-2), note: 'nudge later' } };
-  const rewake = (db: ReturnType<typeof open>, state: string) => db.prepare("INSERT INTO ask_rewakes (ask_id, bot, item_key, state, attempts, updated_at) VALUES (?, 'Grok Bot', 'rev-2', ?, 1, ?)").run(`a-${state}`, state, at(-1));
+  const rewake = (db: ReturnType<typeof open>, state: string) => db.prepare("INSERT INTO ask_rewakes (ask_id, bot, item_key, state, attempts, updated_at) VALUES (?, 'Grok Bot', 'decision:rev-2', ?, 1, ?)").run(`a-${state}`, state, at(-1));
   const label = (db: ReturnType<typeof open>) => status(db).blockers.find((b: any) => b.who === 'engineer');
   let db = seed([row()], [parked]);
   assert.equal(label(db).label, 'Grok Bot owes a rework: Nudge product', 'no re-wake row: still owed');

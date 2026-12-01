@@ -71,9 +71,9 @@ function followUpOf(db: DatabaseSync, row: Json, cards: MyPrCard[], now: Date): 
   const since = new Date(now.getTime() - PR_STALLED_AFTER_MS).toISOString();
   const wake = db.prepare("SELECT bot, woken_at FROM wake_targets WHERE kind = 'pr' AND lower(pr) IN (?, ?) AND state IN ('waiting', 'pending', 'woken') AND woken_at > ? AND woken_at <= ? ORDER BY woken_at DESC").get(ref, full, since, nowIso) as Json | undefined;
   if (wake) return { at: wake.woken_at, by: wake.bot };
-  const ask = db.prepare("SELECT bot, woken_at, updated_at FROM ask_rewakes WHERE item_key = ? AND state IN ('pending', 'woken')");
+  const ask = db.prepare("SELECT bot, woken_at, updated_at FROM ask_rewakes WHERE item_key IN (?, 'decision:' || ?) AND state IN ('pending', 'woken')");
   for (const c of cards) {
-    const r = ask.get(c.id) as Json | undefined;
+    const r = ask.get(c.id, c.id) as Json | undefined;
     if (r) return { at: r.woken_at ?? r.updated_at, by: r.bot };
   }
   return null;
@@ -89,8 +89,8 @@ export function withMyStatus(db: DatabaseSync, b: Json, mine: Json[], others: Js
   const replyOf = db.prepare('SELECT last_ts FROM slack_reply_seen WHERE card_id = ?');
   const replyTs = (id: string) => (replyOf.get(id) as { last_ts: string } | undefined)?.last_ts;
   // A parked revise whose re-wake the bot already handled (and none is pending or woken): the bot deferred the card.
-  const rewakeStates = db.prepare('SELECT state FROM ask_rewakes WHERE item_key = ?');
-  const handled = (id: string) => { const st = (rewakeStates.all(id) as { state: string }[]).map((r) => r.state); return st.includes('handled') && !st.some((x) => x === 'pending' || x === 'woken'); };
+  const rewakeStates = db.prepare("SELECT state FROM ask_rewakes WHERE item_key IN (?, 'decision:' || ?)");  // the rewake ledger keys cards as decision:<id>
+  const handled = (id: string) => { const st = (rewakeStates.all(id, id) as { state: string }[]).map((r) => r.state); return st.includes('handled') && !st.some((x) => x === 'pending' || x === 'woken'); };
   const ledgerOf = db.prepare('SELECT last_sha, skipped FROM review_push_seen WHERE repo = ? AND pr = ?');
   const ctxOf = (p: MyPrRow): MyPrCtx => {
     const row = p as Json;
