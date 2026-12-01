@@ -6,6 +6,7 @@ import { tx } from './board.ts';
 import { loadDbPath, loadReviewPushConfig, type ReviewPushConfig } from './config.ts';
 import { emit } from './telemetry.ts';
 import { errText, ghRun, startPoller } from './gh.ts';
+import { reportFailure } from './failure-hook.ts';
 
 // Wakes QA once per new head SHA on teammate PRs where Eric is asked to review or has reviewed.
 // - Reads only: two gh searches (review-requested, reviewed-by) list the PRs; per changed PR, gh api compare plus the PR's commit list check for a base-merge-only push.
@@ -104,6 +105,7 @@ export async function runReviewPushWatch(db: DatabaseSync | null, deps: PushDeps
   } catch (e) {
     result.failed++;
     console.error(`review-push-watch: could not list PRs: ${errText(e)}`);
+    void reportFailure(db, { kind: 'review-push-watch', ref: cfg.repo, error: e });
     note('error', 'list_failed', { repo: cfg.repo });
     return result;
   }
@@ -153,6 +155,7 @@ export async function runReviewPushWatch(db: DatabaseSync | null, deps: PushDeps
     for (const p of result.reviewed) note('skip', 'already_reviewed', { repo: cfg.repo, pr: p.number, sha: p.new_sha });
   } catch (e) {
     console.error(`review-push-watch: could not record skipped pushes: ${errText(e)}`);
+    void reportFailure(db, { kind: 'review-push-watch', ref: cfg.repo, error: e });
   }
   if (!result.woke.length) return result;
 
@@ -168,6 +171,7 @@ export async function runReviewPushWatch(db: DatabaseSync | null, deps: PushDeps
     tx(db, () => record(result.woke, 0));
   } catch (e) {
     console.error(`review-push-watch: delivered but could not record: ${errText(e)}`);
+    void reportFailure(db, { kind: 'review-push-watch', ref: cfg.repo, error: e });
   }
   for (const p of result.woke) note('wake', 'delivered', { repo: cfg.repo, pr: p.number, sha: p.new_sha });
   result.delivered = true;

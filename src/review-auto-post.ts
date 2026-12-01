@@ -18,6 +18,7 @@ import { GhApiError, errText, ghWrite } from './gh.ts';
 import { NOTICE_TAIL, postNotice } from './notices.ts';
 import { answerTargets, hydrateRows, postedAnswers, type AnswerTarget } from './review-rows.ts';
 import { withTelemetryDb } from './telemetry.ts';
+import { reportFailure } from './failure-hook.ts';
 
 type Json = Record<string, any>;
 
@@ -228,6 +229,7 @@ export function makeAutoPost(deps: AutoPostDeps) {
     for (const t of targets) {
       const o = await post(t);
       if (o.ok === false) {
+        void reportFailure(deps.db, { kind: 'auto-post', ref: `${t.repo}#${t.pr}:${t.rowId}`, error: `${o.failure.reason}: ${o.failure.detail}` });
         try { await deps.wake(payloadOf(t, p, o.failure)); } catch (e) { console.error(`review-auto-post: could not wake QA: ${errText(e)}`); }
       }
     }

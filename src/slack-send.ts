@@ -15,6 +15,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { errText } from './gh.ts';
 import { hydrateRows } from './review-rows.ts';
 import { SLACK_PREFIX, isSlackDraft } from './slack-draft.ts';
+import { reportFailure } from './failure-hook.ts';
 
 type Json = Record<string, any>;
 
@@ -159,6 +160,7 @@ export function makeSlackSend(deps: SlackSendDeps) {
         const f = e instanceof Fail ? e : new Fail(errText(e));
         const msg = f.maybePosted ? `${f.message}. It may have been posted; tap Send again and the board will check Slack first.` : f.message;
         await writeCard(['slack-error', cardId, '--message', msg, ...(f.maybePosted ? ['--maybe-posted'] : [])]);
+        void reportFailure(deps.db, { kind: 'slack-send', ref: cardId, error: msg });
         return { ok: false, error: msg };
       }
     } catch (e) {

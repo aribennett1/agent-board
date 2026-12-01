@@ -1,0 +1,125 @@
+import { test, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { open } from '../src/db.ts';
+import { reportFailure, reportWakeFailure, scrub, wireFailureHook, DEDUPE_MS } from '../src/failure-hook.ts';
+import { sendWake } from '../src/bot-wake.ts';
+import { startPoller } from '../src/gh.ts';
+import { createApp } from '../src/server.ts';
+
+// Synthetic fixtures only: a temp .env with a dummy Grok Bot webhook, a recording fetch, in-memory DBs.
+const T0 = Date.parse('2026-11-26T10:00:00.000Z');
+const MIN = 60_000;
+const at = (ms: number) => new Date(T0 + ms);
+const envFile = () => {
+  const f = join(mkdtempSync(join(tmpdir(), 'ab-failhook-')), '.env');
+  writeFileSync(f, 'AGENT_BOARD_WEBHOOK_URL=https://grok.example.test/hook\nAGENT_BOARD_WEBHOOK_AUTH=Bearer dummy-secret-value\n');
+  return f;
+};
+function setup(ok = true) {
+  const db = open(':memory:');
+  const calls: any[] = [];
+  const fetchImpl = async (url: string, init: { body: string }) => { calls.push({ url, body: JSON.parse(init.body) }); return { ok, status: ok ? 200 : 500 }; };
+  wireFailureHook(db, { envFile: envFile(), fetchImpl });
+  return { db, calls };
+}
+const outbox = (db: ReturnType<typeof open>) => db.prepare('SELECT * FROM wake_outbox ORDER BY id').all() as any[];
+const loud = async <T>(fn: () => Promise<T>): Promise<{ r: T; lines: string[] }> => {
+  const l = console.log, e = console.error, lines: string[] = [];
+  console.log = () => {}; console.error = (...m: unknown[]) => void lines.push(m.join(' '));
+  try { return { r: await fn(), lines }; } finally { console.log = l; console.error = e; }
+};
+afterEach(() => wireFailureHook(null));
+
+test('a failure wakes Grok Bot once with kind, error and ref, and leaves a wake_outbox row', async () => {
+  const { db, calls } = setup();
+  await loud(() => reportFailure(db, { kind: 'poller', ref: 'feed', error: new Error('boom at https://x.example.test/a?token=abc123'), now: at(0) }));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'https://grok.example.test/hook');
+  const b = calls[0].body;
+  assert.equal(b.event, 'board.failure');
+  assert.equal(b.wake, 'act');
+  assert.equal(b.failure_kind, 'poller');
+  assert.equal(b.ref, 'feed');
+  assert.match(b.error, /^boom at/);
+  assert.doesNotMatch(JSON.stringify(b), /abc123|x\.example\.test|dummy-secret/);
+  assert.match(b.instruction, /prevent|stop it happening again/);
+  const rows = outbox(db);
+  assert.deepEqual(rows.map((r) => [r.task, r.bot, r.state]), [['failure-hook', 'Grok Bot', 'completed']]);
+});
+
+test('the same failure inside 10 minutes is deduped; a different error or ref, or 10 minutes later, wakes again', async () => {
+  const { db, calls } = setup();
+  const f = (kind: string, ref: string, error: string, ms: number) => loud(() => reportFailure(db, { kind, ref, error, now: at(ms) }));
+  await f('poller', 'feed', 'HTTP 502 after 31 ms', 0);
+  await f('poller', 'feed', 'HTTP 502 after 44 ms', 5 * MIN); // same once numbers are normalised
+  assert.equal(calls.length, 1);
+  await f('poller', 'feed', 'socket hang up', 6 * MIN);
+  await f('poller', 'other', 'HTTP 502 after 31 ms', 6 * MIN);
+  assert.equal(calls.length, 3);
+  await f('poller', 'feed', 'HTTP 502 after 31 ms', DEDUPE_MS + MIN);
+  assert.equal(calls.length, 4);
+  assert.equal(outbox(db).length, 4);
+});
+
+test('no loop: a failed wake to Grok Bot is only logged loudly, and the hook never throws', async () => {
+  const { db, calls } = setup(false);
+  const { r, lines } = await loud(() => reportFailure(db, { kind: 'poller', ref: 'feed', error: 'x', now: at(0) }));
+  assert.equal(r, undefined);
+  assert.equal(calls.length, 1); // the one attempt; no wake about the failed wake
+  assert.ok(lines.some((l) => /FAILURE HOOK: could not wake Grok Bot/.test(l)));
+  assert.equal(outbox(db).length, 1);
+  // A failed wake to Grok Bot from anywhere else is not reported either; one to another bot is.
+  await loud(async () => { reportWakeFailure(db, 'Grok Bot', 'rewake', 'down', at(20 * MIN)); reportWakeFailure(db, 'grok bot', 'rewake', 'down', at(20 * MIN)); });
+  assert.equal(calls.length, 1);
+  await loud(async () => { reportWakeFailure(db, 'QA', 'pr-watch', 'down', at(20 * MIN)); });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].body.failure_kind, 'wake');
+  // Never throws, even with a broken DB; unwired it does nothing.
+  const broken = open(':memory:');
+  broken.close();
+  const b = await loud(() => reportFailure(broken, { kind: 'x', ref: 'y', error: 'z' }));
+  assert.equal(b.r, undefined);
+  assert.ok(b.lines.some((l) => /FAILURE HOOK failed/.test(l)));
+  wireFailureHook(null);
+  assert.equal(await reportFailure(db, { kind: 'x', ref: 'y', error: 'z' }), undefined);
+});
+
+test('a wake that fails to another bot is reported through sendWake; one to Grok Bot is not', async () => {
+  const { db, calls } = setup();
+  const wake = (bot: string) => sendWake({ db, send: async () => false, payload: { to_bot: bot }, task: 'pr-watch', bot, at: at(0).toISOString(), refs: [bot], okLine: 'ok', failLine: 'failed' });
+  await loud(async () => { await wake('Grok Bot'); });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls.length, 0);
+  await loud(async () => { await wake('QA'); await new Promise((r) => setTimeout(r, 20)); });
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].body.ref, /pr-watch:QA/);
+});
+
+test('scrub removes URLs, auth values and token-shaped strings and clips', () => {
+  const s = scrub('Authorization: Bearer abc.def https://h.example.test/x SLACK_TOKEN=xoxb-123-456 ghp_abcdefghijklmnop ' + 'a'.repeat(400));
+  assert.doesNotMatch(s, /abc\.def|h\.example|xoxb|ghp_|aaaaaaaa/);
+  assert.ok(s.length <= 300);
+});
+
+test('wiring: startPoller reports a failing pass', async () => {
+  const { db, calls } = setup();
+  const stop = startPoller('demo-poller', async () => { throw new Error('pass exploded'); }, 3_600_000);
+  const { } = await loud(async () => { await new Promise((r) => setTimeout(r, 50)); });
+  stop();
+  assert.equal(calls.length, 1);
+  assert.deepEqual([calls[0].body.failure_kind, calls[0].body.ref, calls[0].body.error], ['poller', 'demo-poller', 'pass exploded']);
+  assert.equal(outbox(db).length, 1);
+});
+
+test('wiring: the server onError reports a throwing route as a 500', async () => {
+  const { db, calls } = setup();
+  const app = createApp(db, { now: () => at(0) });
+  db.exec('DROP TABLE tasks');
+  const { r } = await loud(async () => { const res = await app.request('/api/tasks'); await new Promise((x) => setTimeout(x, 20)); return res.status; });
+  assert.equal(r, 500);
+  assert.equal(calls.length, 1);
+  assert.deepEqual([calls[0].body.failure_kind, calls[0].body.ref], ['request', 'GET /api/tasks']);
+});

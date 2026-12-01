@@ -12,6 +12,7 @@ import { migratePrWatch, open } from './db.ts';
 import { prDataAsync } from '../bin/gh-enrich.mjs';
 import { prWatchFound, wakeEvent, wakesAboutToClose } from './telemetry-board.ts';
 import { errText, getLastRateRemaining, ghProbe, ghRun, startAdaptivePoller, startPoller } from './gh.ts';
+import { reportFailure } from './failure-hook.ts';
 
 // The ONE detector-to-queue path for PR problems on Eric's open PRs (drafts included): changes requested, comments, failing checks. pr_watch_seen is the
 // queue (identity = comment/review URL id, or `${headSha}:${checkName}`), and only this file's dispatch (wakeBot in runPrWatch) wakes Engineer about them
@@ -414,6 +415,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
     } catch (e) {
       result.failed++;
       console.error(`pr-watch: could not read ${key}: ${errText(e)}`);
+      void reportFailure(db, { kind: 'pr-watch', ref: key, error: e });
       continue;
     }
     if (!data) { result.failed++; continue; }
@@ -429,6 +431,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
         for (const f of await listAll(ref.repo, ref.number)) if (!have.has(`${f.kind}\n${f.ext_id}`)) found.push(f);
       } catch (e) {
         console.error(`pr-watch: could not list all comments of ${key}: ${errText(e)}`);
+        void reportFailure(db, { kind: 'pr-watch', ref: key, error: e });
       }
     }
     const seen = !!db.prepare('SELECT 1 FROM pr_watch_prs WHERE pr = ?').get(key);

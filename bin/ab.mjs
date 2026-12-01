@@ -322,6 +322,7 @@ import { writeDecision } from "../src/review-decline.ts";
 import { adoptBot, boardOp, instrumentCli, openTelemetryDb, setRefusalRule, telemetryDbPath, telemetryDisabled } from "../src/telemetry.ts";
 import { logEvent } from "../src/ticket-events.ts";
 import { NOTICE_TAIL, postNotice, postNoticeOnce } from "../src/notices.ts";
+import { reportFailureDetached } from "../src/failure-hook.ts";
 import { confirmPost, postedLine } from "../src/bot-posts.ts";
 import { noticeTitle, noticeTitleError } from "../src/first-sentence.ts";
 import { parseSpikeVerdict, saveSpikeVerdict, SPIKE_VERDICT_USAGE } from "../src/spike-verdict.ts";
@@ -385,7 +386,9 @@ function refusalNotice(msg, rule) {
     postNoticeOnce(sql(), { bot: "Grok Bot", text: `${prefix} (rule ${rule}): ${clipped} ${NOTICE_TAIL}` }, { prefix, withinMs: 3_600_000 });
   } catch (e) { console.error("ab: could not post the refusal notice: " + String(e?.message ?? e).slice(0, 120)); }
 }
-const die = (code, msg, rule) => { if (rule) setRefusalRule(rule); console.error("ab: " + msg); if (rule && code === 2) refusalNotice(msg, rule); process.exit(code); };
+// A refusal or rejected write also wakes Grok Bot (src/failure-hook.ts), from a detached child so the exit does not cut it off. Off under tests (telemetryDisabled).
+const refusalWake = (msg, rule) => { if (!telemetryDisabled()) reportFailureDetached({ kind: "refusal", ref: (process.env.AGENT_BOT?.trim() || "unknown") + ":" + cmd, error: "rule " + rule + ": " + msg }, DB_PATH); };
+const die = (code, msg, rule) => { if (rule) { setRefusalRule(rule); refusalWake(msg, rule); } console.error("ab: " + msg); if (rule && code === 2) refusalNotice(msg, rule); process.exit(code); };
 const notPostedMsg = (msg) => /^NOT POSTED\b/.test(msg) ? msg : "NOT POSTED: " + msg;
 const dieRefuse = (code, msg, rule) => die(code, notPostedMsg(msg), rule);
 // The board decides whether a bot posted: re-read the row after the write (src/bot-posts.ts). Unreadable: NOT POSTED, non-zero exit.

@@ -6,6 +6,7 @@ import type { BoardBot } from '../ui/src/raisedBy.ts';
 import { tx } from './board.ts';
 import { recordEvent } from './ticket-events.ts';
 import { NOTICE_TAIL } from './notices.ts';
+import { reportWakeFailure } from './failure-hook.ts';
 import { withWake, type WakeItem, type WakeKind } from './wake-kind.ts';
 
 export { ACT_HEADER, FYI_HEADER, WAKE_OF, wakeOf, withWake, type WakeItem, type WakeKind } from './wake-kind.ts';
@@ -172,6 +173,7 @@ export async function sendWake<P>(a: WakeAttempt<P>): Promise<boolean> {
       db.prepare('INSERT INTO bot_wake_log (task, bot, at, ok, refs, kind) VALUES (?, ?, ?, 0, ?, ?)').run(a.task, a.bot, a.at, refs, a.kind ?? null);
       event(false);
       console.error(a.failLine);
+      reportWakeFailure(db, String(p.to_bot ?? a.bot), a.task, err, new Date(a.at));
       return false;
     }
     db.prepare("UPDATE wake_outbox SET state = 'acked', acked_at = ?, updated_at = ?, last_error = NULL WHERE id = ?").run(a.at, a.at, row);

@@ -14,6 +14,7 @@ import { ticketCards } from './planner-glance.ts';
 import { recordEvent } from './ticket-events.ts';
 import { clearNotices, postNotice } from './notices.ts';
 import { allPosts } from './bot-posts.ts';
+import { reportFailure } from './failure-hook.ts';
 
 export { noWakeLinkCardId };
 
@@ -535,6 +536,7 @@ export function startRewakeTimer(db: DatabaseSync, send: RewakeSend, now: () => 
       await runRewakes(db, now(), send);
     } catch (e) {
       console.error(`rewake pass failed: ${(e instanceof Error ? e.message : String(e)).slice(0, 200)}`);
+      void reportFailure(db, { kind: 'rewake', ref: 'pass', error: e });
     } finally {
       running = false;
     }

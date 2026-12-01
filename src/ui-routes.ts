@@ -32,6 +32,7 @@ import { handleDecline } from './review-decline.ts';
 import { makeAutoPost, type GhRunner } from './review-auto-post.ts';
 import { makeGithubSend } from './github-post.ts';
 import { makeSlackSend, type SlackCall } from './slack-send.ts';
+import { reportFailure } from './failure-hook.ts';
 
 // The action board UI's server side, ported from the original local board's dev-server routes (/__ab/*):
 // the live board feed, the webhook forwarder, the conversation record, delivery log, priority and "Not relevant".
@@ -363,6 +364,7 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     try {
       return c.json({ link, events: await timeline(link, String(feed?.github?.login ?? '')) }, 200, { 'Cache-Control': 'no-store' });
     } catch (e) {
+      void reportFailure(db, { kind: 'request', ref: 'GET /__ab/pr-timeline', error: e });
       return c.json({ error: (e instanceof Error ? e.message : String(e)).slice(0, 200) }, 502, { 'Cache-Control': 'no-store' });
     }
   });
@@ -657,7 +659,9 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     }
     const r = await runAb(cmd.args);
     if (r.code === 0) return c.json(cmd.ok, 200);
-    return fail((r.code !== null && exits[r.code]) || 502);
+    const code = (r.code !== null && exits[r.code]) || 502;
+    if (code >= 500) void reportFailure(db, { kind: 'request', ref: `ab ${cmd.args[0]} ${b.id}`, error: `ab exited ${r.code}` });
+    return fail(code);
   }
 
   app.post('/__ab/priority', (c) => abRoute(c,

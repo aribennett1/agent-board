@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { subprocessEvent } from './telemetry-board.ts';
+import { reportFailure } from './failure-hook.ts';
 
 export const errText = (e: unknown) => (e instanceof Error ? e.message : String(e)).split('\n')[0].slice(0, 200);
 
@@ -58,6 +59,7 @@ export function startPoller(name: string, tick: () => Promise<unknown>, everyMs:
       await tick();
     } catch (e) {
       console.error(`${name} pass failed: ${errText(e)}`);
+      void reportFailure(null, { kind: 'poller', ref: name, error: e });
     } finally {
       running = false;
     }
@@ -77,10 +79,11 @@ export function startAdaptivePoller(name: string, tick: () => Promise<unknown>, 
       await tick();
     } catch (e) {
       console.error(`${name} pass failed: ${errText(e)}`);
+      void reportFailure(null, { kind: 'poller', ref: name, error: e });
     }
     if (stopped) return;
     let delay = 60_000;
-    try { delay = nextDelayMs(); } catch (e) { console.error(`${name} delay failed: ${errText(e)}`); }
+    try { delay = nextDelayMs(); } catch (e) { console.error(`${name} delay failed: ${errText(e)}`); void reportFailure(null, { kind: 'poller', ref: name, error: e }); }
     timer = setTimeout(run, delay);
     timer.unref?.();
   };

@@ -7,6 +7,7 @@ import { recordEvent, ticketsIn } from './ticket-events.ts';
 import { withTelemetryDb } from './telemetry.ts';
 import { gist } from './gist.ts';
 import { classifyPr, type PrFacts, type PrStatus } from './pr-status.ts';
+import { reportFailure } from './failure-hook.ts';
 
 // The data behind My tickets, My PRs and Others' PRs. The board server fetches it itself on a timer: GitHub through
 // the gh CLI (GraphQL) and Linear through its GraphQL API with LINEAR_API_KEY. No bot, no AI call and no `ab` command
@@ -222,6 +223,7 @@ async function prEvents(db: DatabaseSync, gh: Gh, prev: Json[], mine: Json[], at
       if (pr?.state === 'MERGED') recordEvent(db, { ticket: ticketsIn(p.title, p.branch), kind: 'pr.merged', at: pr.mergedAt ?? at, detail: { pr: `${p.repo}#${p.number}`, link: p.link }, source_key: `pr:${p.link}:merged` });
     } catch (e) {
       console.error(`merged check ${p.repo}#${p.number}: ${errText(e)}`);
+      void reportFailure(db, { kind: 'feed', ref: `merged-check ${p.repo}#${p.number}`, error: e });
     }
   }
 }
@@ -322,6 +324,7 @@ async function withStatus(gh: Gh, db: DatabaseSync, deps: FeedDeps, rows: Json[]
         return { ...row, pr_status: classifyPr(statusFacts(row, pr, me, { drafts, ledger, records })) satisfies PrStatus };
       } catch (e) {
         console.error(`PR status ${row.repo}#${row.number}: ${errText(e)}`);
+        void reportFailure(db, { kind: 'feed', ref: `pr-status ${row.repo}#${row.number}`, error: e });
         const old = prev.find((p) => p.repo === row.repo && p.number === row.number)?.pr_status;
         return old ? { ...row, pr_status: old } : row;
       }
@@ -395,6 +398,7 @@ export async function refreshFeed(db: DatabaseSync, deps: FeedDeps = {}): Promis
     feed.github = { ok: true, login: g.login, error: null, last_ok: iso };
   } catch (e) {
     feed.github.error = errText(e);
+    void reportFailure(db, { kind: 'feed', ref: 'github', error: e });
   }
   // Linear is off while My tickets is hidden. The fetch, normalizeTicket and LINEAR_QUERY stay so this is one flag to turn back on.
   if (!(deps.linearEnabled ?? LINEAR_FEED_ENABLED)) {
@@ -413,6 +417,7 @@ export async function refreshFeed(db: DatabaseSync, deps: FeedDeps = {}): Promis
         feed.linear = { ok: true, configured: true, enabled: true, error: null, last_ok: iso };
       } catch (e) {
         feed.linear.error = errText(e);
+        void reportFailure(db, { kind: 'feed', ref: 'linear', error: e });
       }
     }
   }
@@ -442,6 +447,7 @@ export function startFeedTimer(db: DatabaseSync, deps: FeedDeps = {}, everyMs = 
       await refreshFeed(db, deps);
     } catch (e) {
       console.error(`feed refresh failed: ${errText(e)}`);
+      void reportFailure(db, { kind: 'feed', ref: 'refresh', error: e });
     } finally {
       running = false;
     }

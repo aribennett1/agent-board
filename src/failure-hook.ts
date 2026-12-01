@@ -1,0 +1,84 @@
+import { createHash } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import type { DatabaseSync } from 'node:sqlite';
+import { open } from './db.ts';
+import { makeBotSend, wakeBot } from './bot-wake.ts';
+import type { DeliverOpts } from './deliver.ts';
+
+// The ONE failure hook. Anything on the board that fails (a request that threw, a poller pass, a failed wake, a failed Slack send or GitHub
+// post, a linter refusal) calls reportFailure(), which wakes Grok Bot through the normal wake path (wakeBot -> sendWake -> wake_outbox -> its
+// own webhook) so it can triage and work out how to stop it happening again. It adds the wake only: every existing notice to Eric stays.
+//   - Deduped: the same kind + ref + normalised error inside DEDUPE_MS sends one wake (looked up in wake_outbox by idem_key).
+//   - No loops: a failed wake to Grok Bot (this hook's own included) is only logged loudly, never reported again.
+//   - Never throws and never blocks: callers `void reportFailure(...)`; every error in here is caught and logged.
+//   - Never carries secrets: the error, ref and detail are scrubbed of URLs, auth values and token-shaped strings, then clipped.
+// Unwired (no sender) it does nothing, so tests and one-off scripts stay silent; the server calls wireFailureHook() at boot.
+
+export const DEDUPE_MS = 10 * 60_000;
+export const FAILURE_BOT = 'Grok Bot';
+const TASK = 'failure-hook';
+
+export type Failure = { kind: string; ref: string; error: unknown; detail?: string; now?: Date };
+type Send = (payload: Record<string, any>) => Promise<boolean>;
+
+let wired: { db: DatabaseSync; send: Send } | null = null;
+
+/** Turns the hook on: failures wake Grok Bot through its webhook (opts as for deliverToBot). Pass a `send` of your own in tests; null turns it off. */
+export function wireFailureHook(db: DatabaseSync | null, opts: DeliverOpts & { send?: Send } = {}): void {
+  wired = db ? { db, send: opts.send ?? makeBotSend(db, { ...opts, allowDefaultFor: 'Grok Bot' }) } : null;
+}
+
+const SECRET = [/https?:\/\/\S+/gi, /\b(?:bearer|basic|token)\s+\S+/gi, /\b[\w-]*(?:token|secret|key|auth|password|passwd|cookie)[\w-]*\s*[=:]\s*\S+/gi,
+  /\b(?:xox[a-z]-|gh[pousr]_|github_pat_|sk-|lin_api_)[\w-]+/gi, /\b[A-Za-z0-9_-]{32,}\b/g];
+/** No URLs, auth values or token-shaped strings; one line; at most `max` characters. */
+export const scrub = (v: unknown, max = 300): string =>
+  SECRET.reduce((s, re) => s.replace(re, '[redacted]'), String((v as Error)?.message ?? v ?? '')).replace(/\s+/g, ' ').trim().slice(0, max);
+
+const normal = (s: string) => s.toLowerCase().replace(/\d+/g, '#');
+const keyOf = (f: { kind: string; ref: string; error: string }) => createHash('sha256').update(JSON.stringify([f.kind, f.ref, normal(f.error)])).digest('hex').slice(0, 32);
+
+/** Wakes Grok Bot about a failure (see above). Resolves when done; callers do not await it. */
+export async function reportFailure(db: DatabaseSync | null | undefined, f: Failure): Promise<void> {
+  try {
+    const w = wired;
+    if (!w) return;
+    const d = db ?? w.db, at = (f.now ?? new Date()).toISOString();
+    const kind = scrub(f.kind, 40), ref = scrub(f.ref, 120), error = scrub(f.error), detail = f.detail ? scrub(f.detail, 400) : undefined;
+    const key = keyOf({ kind, ref, error });
+    const since = new Date(Date.parse(at) - DEDUPE_MS).toISOString();
+    if (d.prepare('SELECT 1 FROM wake_outbox WHERE idem_key = ? AND updated_at > ?').get(key, since)) return;
+    const line = `${kind} failed on ${ref}: ${error}`;
+    await wakeBot({
+      db: d, send: w.send, task: TASK, bot: FAILURE_BOT, at, kind: 'act', track: false, idempotencyKey: key, refs: [kind, ref],
+      okLine: `failure-hook: woke ${FAILURE_BOT}: ${line}`.slice(0, 300), failLine: `FAILURE HOOK: could not wake ${FAILURE_BOT} about: ${line}`.slice(0, 300),
+      items: [{ key: `failure:${kind}:${ref}`, kind: 'failure', ref: line, link: null }],
+      payload: {
+        event: 'board.failure', to_bot: FAILURE_BOT, failure_kind: kind, ref, error, ...(detail ? { detail } : {}), at,
+        instruction: `A board failure just happened (${kind}, ${ref}). Triage it: find the cause, fix it or route it to the bot that owns it, and work out how to stop it happening again. Eric wants to hear about the prevention, not the failure itself.`,
+      },
+    });
+  } catch (e) {
+    console.error(`FAILURE HOOK failed (${scrub(f?.kind, 40)}): ${scrub(e)}`);
+  }
+}
+
+/** Failure of a wake to `bot`: reported, except a wake to Grok Bot itself (that is only logged, so a down webhook cannot loop). */
+export const reportWakeFailure = (db: DatabaseSync | null, bot: string, task: string, error: unknown, now?: Date): void => {
+  if (bot.toLowerCase() !== FAILURE_BOT.toLowerCase()) void reportFailure(db, { kind: 'wake', ref: `${task}:${bot}`, error, now });
+};
+
+/** For a CLI about to process.exit: reports from a detached child on the same board DB, so the exit does not cut the wake off. */
+export function reportFailureDetached(f: Omit<Failure, 'now'>, dbPath: string): void {
+  try {
+    spawn(process.execPath, [fileURLToPath(import.meta.url), JSON.stringify({ ...f, error: scrub(f.error) })], {
+      detached: true, stdio: 'ignore', env: { ...process.env, AGENT_BOARD_DB: dbPath },
+    }).unref();
+  } catch (e) { console.error(`FAILURE HOOK could not start: ${scrub(e)}`); }
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const db = open(process.env.AGENT_BOARD_DB || 'agent-board.db');
+  wireFailureHook(db, { envFile: fileURLToPath(new URL('../.env', import.meta.url)) });
+  await reportFailure(db, JSON.parse(process.argv[2]));
+}

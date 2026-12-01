@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { Hono } from 'hono';
+import { HTTPException } from 'hono/http-exception';
 import { compress } from 'hono/compress';
 import { serve } from '@hono/node-server';
 import { open } from './db.ts';
@@ -21,6 +22,7 @@ import { telemetryHealthJson } from './telemetry-reports.ts';
 import { startPoller } from './gh.ts';
 import { alertMissingWakeLinks } from './wake-alert.ts';
 import { DIGEST_EVERY_MS, runMyPrDigest } from './my-pr-digest.ts';
+import { reportFailure, wireFailureHook } from './failure-hook.ts';
 
 // shortcut: no auth here; run the board behind an auth proxy (e.g. Cloudflare Access) and never expose it directly. Linear signatures are not verified yet; add before exposing.
 
@@ -56,6 +58,13 @@ export function createApp(db: DatabaseSync, clock: Clock, opts: AppOptions = {})
   // that this is most of the download time if it goes out raw.
   app.use(compress());
   const notify = opts.notify ?? (async () => 'disabled' as const);
+  // An exception in a handler is a board failure: 500 as Hono does by default, and Grok Bot is woken (src/failure-hook.ts). Client errors (HTTPException 4xx) are not.
+  app.onError((e, c) => {
+    if (e instanceof HTTPException && e.status < 500) return e.getResponse();
+    console.error(e);
+    void reportFailure(db, { kind: 'request', ref: `${c.req.method} ${c.req.path}`, error: e });
+    return e instanceof HTTPException ? e.getResponse() : c.text('Internal Server Error', 500);
+  });
 
   // The board has no login of its own. Reject cross-site browser writes; real access control is the auth proxy in front.
   const sameOrigin = async (c: any, next: () => Promise<void>) => {
@@ -175,6 +184,15 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const clock = { now: () => new Date() };
   const assistantName = process.env.AGENT_BOARD_ASSISTANT_NAME?.trim() || undefined;
   const envFile = fileURLToPath(new URL('../.env', import.meta.url));
+  wireFailureHook(db, { envFile });
+  // Same exit as before (Node's default for both is a crash); the failure is logged and Grok Bot told first, for at most 5 seconds.
+  for (const kind of ['uncaughtException', 'unhandledRejection'] as const) {
+    process.on(kind, (e) => {
+      console.error(`${kind}:`, e);
+      setTimeout(() => process.exit(1), 5000);
+      void reportFailure(db, { kind: 'process', ref: kind, error: e }).finally(() => process.exit(1));
+    });
+  }
   const app = createApp(db, clock, {
     notify: makeNotify(cfg.webhook), githubWebhookSecret: cfg.githubWebhookSecret, assistantName,
     ui: { envFile, dbPath: cfg.dbPath, planner: loadPlannerGlanceConfig(process.env, cfg.dbPath), webhook: cfg.webhook, timeZone: cfg.timeZone, repliesDir: process.env.AGENT_BOARD_REPLIES_DIR?.trim() || undefined },

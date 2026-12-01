@@ -4,6 +4,7 @@ import { makeBotSend, shabbosGate, wakeBot } from './bot-wake.ts';
 import type { DeliverOpts } from './deliver.ts';
 import { isBoardBot, type BoardBot } from '../ui/src/raisedBy.ts';
 import { startPoller } from './gh.ts';
+import { reportFailure } from './failure-hook.ts';
 
 // Wakes the bot that posted a product Slack message when someone replies in its thread.
 // - It reads with SLACK_USER_TOKEN (Eric's user token, the one Slack Send posts with) when set, else AB_SLACK_BOT_TOKEN (a Slack app bot token);
@@ -78,6 +79,7 @@ export async function checkSlackReplies(db: DatabaseSync, now: Date, deps: Slack
   const self = cards.some((d) => d?.slack_posted?.ts) ? await selfOf(deps.token, fetchImpl) : null;
   if (self === undefined) {
     console.error('slack-replies: could not tell whose token this is; checking again next time');
+    void reportFailure(db, { kind: 'slack-replies', ref: 'token', error: 'could not tell whose token this is' });
     return [];
   }
   for (const d of cards) {
@@ -92,11 +94,13 @@ export async function checkSlackReplies(db: DatabaseSync, now: Date, deps: Slack
       const j = r.ok ? await r.json() : null;
       if (!j?.ok) {
         console.error(`slack-replies: could not read the thread for ${d.id}: ${j?.error ?? `HTTP ${r.status}`}`);
+        void reportFailure(db, { kind: 'slack-replies', ref: d.id, error: j?.error ?? `HTTP ${r.status}` });
         continue;
       }
       msgs = j.messages ?? [];
     } catch {
       console.error(`slack-replies: could not read the thread for ${d.id}`);
+      void reportFailure(db, { kind: 'slack-replies', ref: d.id, error: 'could not read the thread' });
       continue;
     }
     const fresh = msgs.filter((m) => typeof m?.ts === 'string' && Number(m.ts) > Number(seen) && m.ts !== p.ts && !m.bot_id && m.subtype !== 'bot_message' && !(self && m.user === self));
