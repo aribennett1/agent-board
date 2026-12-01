@@ -17,7 +17,8 @@ import { deliveryLogEntry } from './deliver.ts';
 import { readFeed, refreshFeed, type FeedDeps } from './feed.ts';
 import { withMyStatus } from './my-pr-inputs.ts';
 import { boardDeltas, doneView, liveView, prDetail } from './board-view.ts';
-import { claimClosesCard, isRevise, reviseAskId, storesAnswer } from './card-lifecycle.ts';
+import { claimClosesCard, closedCardNote, isRevise, reviseAskId, storesAnswer } from './card-lifecycle.ts';
+import { isBoardBot, raisedByOf, type BoardBot } from '../ui/src/raisedBy.ts';
 import { randomUUID } from 'node:crypto';
 import { subprocessEvent, webhookDelivery } from './telemetry-board.ts';
 import { ENV_CORRELATION, ENV_PARENT } from './telemetry.ts';
@@ -222,6 +223,9 @@ export function payloadText(p: Json): string {
   return String(p.text ?? '');
 }
 
+/** Delivery-log outcome for Eric's answer on a closed card, sent to its owner as a note. */
+const CLOSED_CARD_NOTE = 'closed_card_note';
+
 function derivedTarget(db: DatabaseSync, id: unknown): { task: string; card?: number } | null {
   if (!isStr(id)) return null;
   let m = /^task:(.+):(\d+)$/.exec(id);
@@ -256,12 +260,12 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
   // Sends a board payload to the bot it is for (or the default hook) with the server-side URL and auth. The bot gets the
   // answer and the card it is about, not the browser's whole payload; the full payload is already recorded (recordAsk) and
   // the bot reads the rest with `ab context`. Records the delivery; status is null when nothing reached the receiver.
-  const forward = async (p: Json, how: { msgId?: string | null; local?: boolean } = {}): Promise<{ status: number | null; hook: boolean }> => {
+  const forward = async (p: Json, how: { msgId?: string | null; local?: boolean; outcome?: string } = {}): Promise<{ status: number | null; hook: boolean }> => {
     const route = routeWebhook(db, p, () => derivedDecisions(db), o.webhook ?? null, o.envFile);
     const hook = route.webhook;
     const fwdStarted = Date.now();
     const fwd = (http: number | null, ok: boolean | null, outcome?: string) => webhookDelivery({
-      kind: `forward.${String(p.event)}`, event: p.event, recipient: route.bot ?? (route.via === 'default' ? 'Grok Bot' : null), via: route.via, http, ok, startedAt: fwdStarted, outcome,
+      kind: `forward.${String(p.event)}`, event: p.event, recipient: route.bot ?? (route.via === 'default' ? 'Grok Bot' : null), via: route.via, http, ok, startedAt: fwdStarted, outcome: outcome ?? how.outcome,
       refs: [p.item_key, p.link, p.card_ref], meta: { actor: 'human', decision_id: isStr(p.decision_id) ? p.decision_id : null, local: !!how.local },
     });
     if (!hook) { fwd(null, null, how.local ? 'stored_local' : 'no_route'); return { status: null, hook: false }; }
@@ -401,8 +405,9 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
   });
 
 
-  // Why a write must not be applied: the card it is about is closed (answered, archived, cleared, superseded or gone from the
-  // task list). A card the board has never heard of is not refused: the write goes through as it always did.
+  // Is the card this write is about closed (answered, archived, cleared, superseded or gone from the task list)? Such a write is
+  // never applied to the card: it reaches the owner as a note (handleWrite). A card the board has never heard of is not closed:
+  // the write goes through as it always did.
   const closedCard = (id: string, clientId: string | null): boolean => {
     const d = ((doc(db, 'board')?.decisions ?? []) as Json[]).find((x) => x?.id === id);
     // Answered by someone else through this route, whose answer the board document may not show yet. A claim made on an
@@ -412,6 +417,14 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     if (d) return Boolean(d.superseded_by || d.answer);
     if (derivedTarget(db, id)) return !derivedDecisions(db).some((x) => x.id === id);
     return Boolean(db.prepare('SELECT 1 FROM archive_cards WHERE card_id = ?').get(id));
+  };
+  // A closed card's title and owner bot: from the board document, else the archive, else the task behind a derived card.
+  const closedCardInfo = (id: string): { title: string; bot: BoardBot | null } => {
+    const board = doc(db, 'board');
+    const arch = db.prepare('SELECT json FROM archive_cards WHERE card_id = ?').get(id) as { json: string } | undefined;
+    const d = ((board?.decisions ?? []) as Json[]).find((x) => x?.id === id) ?? (arch ? JSON.parse(arch.json) : null);
+    const task = derivedTarget(db, id);
+    return { title: String(d?.title ?? (task ? getTask(db, task.task)?.title : null) ?? id), bot: d ? raisedByOf(d, board?.details) ?? null : null };
   };
   const cardOf = (p: Json): string | null => {
     if (p.event === 'review.answer') return isId(p.card_id) ? p.card_id : null;
@@ -427,8 +440,8 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
   const inFlight = new Map<string, Promise<Response>>();
 
   // Forwards a board payload to the wake webhook with the server-side URL and auth. Replies only {status}.
-  // A write with a client_id (the browser's outbox) is applied once: the same id again gets the first reply back, and a write
-  // for a closed card is refused with 409 {error:'card_closed'} and applied nowhere.
+  // A write with a client_id (the browser's outbox) is applied once: the same id again gets the first reply back. A write for a
+  // closed card is not applied to it (it stays closed, no answer stored): it goes to the card's owner as a note and gets 200.
   app.post('/__ab/webhook', async (c) => {
     const reply = (code: number, status: number | null) => c.json({ status }, code as 200);
     if (!jsonOnly(c.req.header('Content-Type'))) return reply(415, null);
@@ -463,19 +476,42 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
       return c.json(json, code as 200);
     };
     const reply = (code: number, status: number | null) => finish(code, { status });
-    const msgId = p.event === 'item.message' && isId(p.message_id) ? p.message_id : null;
+    const msgOf = (x: Json) => (x.event === 'item.message' && isId(x.message_id) ? x.message_id : null);
+    let msgId = msgOf(p);
     if (msgId && db.prepare('SELECT 1 FROM ui_delivered WHERE message_id = ?').get(msgId)) return reply(200, 200);
 
+    const card = cardOf(p);
+    // A retry keeps what the first try decided: the card is closed by then if that try answered it.
+    const closed = cid !== null && card !== null && (retry ? Boolean(db.prepare('SELECT 1 FROM client_writes WHERE client_id = ? AND closed = 1').get(cid)) : closedCard(card, cid));
     if (cid && !retry) {
-      const card = cardOf(p);
-      const closed = card !== null && closedCard(card, cid);
       // The claim is written before anything awaits, so two clients racing for one card cannot both get through.
-      db.prepare('INSERT INTO client_writes (client_id, decision_id, event, final, created_at) VALUES (?, ?, ?, ?, ?)')
-        .run(cid, card ?? (isStr(p.decision_id) ? p.decision_id : null), String(p.event), !closed && isFinalWrite(p) ? 1 : 0, clock.now().toISOString());
-      if (closed) return finish(409, { error: 'card_closed' });
+      db.prepare('INSERT INTO client_writes (client_id, decision_id, event, final, closed, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(cid, card ?? (isStr(p.decision_id) ? p.decision_id : null), String(p.event), !closed && isFinalWrite(p) ? 1 : 0, closed ? 1 : 0, clock.now().toISOString());
+    }
+    const logClosedNote = (http: number | null, via: 'direct' | null, ok: boolean) => db.prepare('INSERT INTO ui_delivery_log (json) VALUES (?)').run(JSON.stringify({
+      ...deliveryLogEntry({ event: 'item.message', message_id: msgId, item_id: card, item_section: 'decision', http, via, attempt: retry ? 2 : 1, status: ok ? 'delivered' : 'failed', at: clock.now().toISOString() }), outcome: CLOSED_CARD_NOTE,
+    }));
+    // Eric's answer on a closed card is not lost and does not touch the card: it becomes a note on it for the owner bot.
+    if (closed && card !== null) {
+      const info = closedCardInfo(card);
+      const when = isStr(p.answered_at) ? p.answered_at : isStr(p.sent_at) ? p.sent_at : clock.now().toISOString();
+      p = { event: 'item.message', message_id: `closed:${cid}`, item_id: card, item_section: 'decision', item_title: info.title, text: closedCardNote({ id: card, title: info.title }, payloadText(p) || `(no text, ${p.event}${p.action ? ` ${p.action}` : ''})`), sent_at: when, to_bot: isBoardBot(p.to_bot) ? p.to_bot : info.bot ?? undefined };
+      raw = JSON.stringify(p);
+      msgId = msgOf(p);
+      if (db.prepare('SELECT 1 FROM ui_delivered WHERE message_id = ?').get(msgId)) return reply(200, 200);
     }
 
     if (!retry && p.event !== 'decision.clarify') ericEvent(db, p, payloadText(p), isStr(p.answered_at) ? p.answered_at : isStr(p.sent_at) ? p.sent_at : clock.now().toISOString(), `ask:${askIdOf(p) ?? msgId ?? randomUUID()}`);
+    // A closed task card has no bot webhook: the note on its task wakes the owner, as a normal answer does.
+    if (closed && card !== null) {
+      const task = derivedTarget(db, card);
+      if (task) {
+        if (!retry) addNote(db, { task: task.task, author: 'human', kind: 'info', body: p.text }, clock);
+        webhookDelivery({ kind: 'forward.item.message', event: p.event, recipient: null, via: null, http: null, ok: null, startedAt: Date.now(), outcome: CLOSED_CARD_NOTE, refs: [`decision:${card}`], meta: { actor: 'human', decision_id: card, local: true } });
+        logClosedNote(null, null, true);
+        return reply(200, 200);
+      }
+    }
     // Task questions and cards are answered on the board itself: the answer becomes a note that wakes the owner.
     const target = derivedTarget(db, p.decision_id);
     let local = false;
@@ -523,7 +559,8 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
       webhookDelivery({ kind: 'forward.review.answer', event: p.event, recipient: null, via: null, http: null, ok: null, startedAt: Date.now(), outcome: 'auto_post', refs: [p.link], meta: { actor: 'human', decision_id: isStr(p.decision_id) ? p.decision_id : null, local } });
       return reply(200, 200);
     }
-    const r = await forward(p, { msgId, local });
+    const r = await forward(p, { msgId, local, outcome: closed ? CLOSED_CARD_NOTE : undefined });
+    if (closed) logClosedNote(r.status, r.hook ? 'direct' : null, r.status !== null && r.status < 300);
     if (!r.hook) return local ? reply(200, 200) : reply(503, null);
     if (local && (r.status === null || r.status >= 400)) return reply(200, 200); // the board already took it; the assistant copy failed
     return r.status === null ? reply(502, null) : reply(200, r.status);

@@ -17,6 +17,7 @@ export function open(path: string): DatabaseSync {
   db.exec(schema);
   migrateNotifications(db);
   migrateAttention(db);
+  migrateClientWrites(db);
   migratePrWatch(db);
   backfillTicketEvents(db);
   repairEventBots(db);
@@ -40,6 +41,12 @@ export function migrateAttention(db: DatabaseSync) {
   if (!cols.includes('woken_at')) db.exec('ALTER TABLE pr_attention ADD COLUMN woken_at TEXT');
 }
 
+
+/** Existing DBs may have client_writes without closed (the write was an answer on a closed card). */
+export function migrateClientWrites(db: DatabaseSync) {
+  const cols = (db.prepare('PRAGMA table_info(client_writes)').all() as { name: string }[]).map((c) => c.name);
+  if (cols.length && !cols.includes('closed')) db.exec('ALTER TABLE client_writes ADD COLUMN closed INTEGER NOT NULL DEFAULT 0');
+}
 
 /**
  * Existing DBs may have pr_watch_seen without delivery / detail. Rows already sent are labelled: 'seeded' when they were marked sent by the

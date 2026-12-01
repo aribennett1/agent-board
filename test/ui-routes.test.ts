@@ -210,46 +210,105 @@ test('a task answer with a client_id adds one note, however often it is sent', a
   assert.equal((e.db.prepare("SELECT COUNT(*) AS n FROM notes WHERE task_id = 't1' AND author = 'human'").get() as any).n, 1);
 });
 
-test('a write for a closed card is refused with 409 card_closed and applied nowhere', async () => {
+const closedDeliveries = (e: ReturnType<typeof setup>) => (e.db.prepare('SELECT json FROM ui_delivery_log ORDER BY id').all() as { json: string }[]).map((r) => JSON.parse(r.json)).filter((x) => x.outcome === 'closed_card_note');
+const noteOf = (e: ReturnType<typeof setup>, i = -1) => e.up.at(i)!.body;
+const BOARD = { glance: { waiting: [], tickets: [], others: [], mine: [] } };
+
+test('an answer on a closed card goes to its owner as a note with his words, the card id and title, and the card stays closed', async () => {
   const e = setup();
-  e.put('board', {
-    updated_at: 'x', glance: { waiting: [], tickets: [], others: [], mine: [] },
-    decisions: [card('open'), card('done', { answer: 'a' }), card('old', { superseded_by: 'new' }), card('new')],
-  });
-  e.db.prepare('INSERT INTO archive_cards (card_id, json, archived_at) VALUES (?, ?, ?)').run('gone', '{}', 'x');
+  e.put('board', { updated_at: 'x', ...BOARD, decisions: [card('open'), card('done', { answer: { answer: 'a' }, raised_by: 'Planner' }), card('old', { superseded_by: 'new' }), card('new')] });
+  e.db.prepare('INSERT INTO archive_cards (card_id, json, archived_at) VALUES (?, ?, ?)').run('gone', JSON.stringify({ id: 'gone', title: 'Gone card' }), 'x');
   for (const id of ['done', 'old', 'gone']) {
-    const r = await e.post('/__ab/webhook', answerOf(id, `c-${id}`));
-    assert.deepEqual([r.status, await r.json()], [409, { error: 'card_closed' }], id);
+    const r = await e.post('/__ab/webhook', answerOf(id, `c-${id}`, { answer: 'custom', answer_label: 'Ship it, "quoted" & done', custom_text: 'Ship it, "quoted" & done' }));
+    assert.deepEqual([r.status, await r.json()], [200, { status: 200 }], id);
+    const n = noteOf(e);
+    assert.equal(n.event, 'item.message');
+    assert.equal(n.item_id, id);
+    assert.match(n.text, new RegExp(`closed card[\\s\\S]*${id}`, 'i'));
+    assert.ok(n.text.includes(`"${id === 'gone' ? 'Gone card' : id}"`), n.text);
+    assert.ok(n.text.endsWith('Ship it, "quoted" & done'), n.text);
   }
-  // notes and review answers on those cards too, and the 409 is replayed for the same client_id
-  const note = await e.post('/__ab/webhook', { event: 'item.message', message_id: 'm1', item_id: 'old', item_section: 'decision', text: 'hi', sent_at: 'x', client_id: 'c-note' });
-  assert.equal(note.status, 409);
-  const rev = await e.post('/__ab/webhook', { event: 'review.answer', decision_id: 'old:1', card_id: 'old', finding: 1, repo: 'o/r', pr: 1, comment_id: 'x', action: 'post', answered_at: 'x', client_id: 'c-rev' });
-  assert.equal(rev.status, 409);
-  assert.equal((await e.post('/__ab/webhook', answerOf('done', 'c-done'))).status, 409);
+  assert.equal(e.up.length, 3);
+  assert.equal(e.up[0].body.to_bot, 'Planner'); // the owner of the closed card
+  // the notes are recorded as asks, the card is not given an answer, and the delivery log says what happened
+  assert.deepEqual(e.ab.map((a) => a[0]), ['ask', 'ask', 'ask']);
+  assert.ok(e.ab.every((a, i) => !JSON.stringify(a).includes('decision.answered') && i >= 0));
+  assert.deepEqual(closedDeliveries(e).map((x) => [x.item_id, x.status, x.http]), [['done', 'delivered', 200], ['old', 'delivered', 200], ['gone', 'delivered', 200]]);
+  const finals = e.db.prepare('SELECT client_id FROM client_writes WHERE final = 1').all();
+  assert.deepEqual(finals, []);
   // the replacement card is untouched and still open
-  assert.equal(e.up.length, 0);
-  assert.equal(e.ab.length, 0);
   assert.equal((await e.post('/__ab/webhook', answerOf('new', 'c-new'))).status, 200);
+  assert.equal(noteOf(e).event, 'decision.answered');
 });
 
-test('a second client answering a card the first already answered is refused, the first stays applied', async () => {
+test('the same client_id again on a closed card gets the same reply and no second note', async () => {
+  const e = setup();
+  e.put('board', { updated_at: 'x', ...BOARD, decisions: [card('done', { answer: { answer: 'a' } })] });
+  const send = () => e.post('/__ab/webhook', answerOf('done', 'c-dup', { answer: 'custom', answer_label: 'Later', custom_text: 'Later' }));
+  const [r1, r2] = await Promise.all([send(), send()]);
+  assert.deepEqual([r1.status, await r1.json(), r2.status, await r2.json()], [200, { status: 200 }, 200, { status: 200 }]);
+  assert.equal((await send()).status, 200);
+  assert.equal(e.up.length, 1);
+  assert.equal(e.ab.length, 1);
+  assert.equal(closedDeliveries(e).length, 1);
+});
+
+test('a note, a review answer and a Not relevant on a closed card are delivered as closed-card notes too', async () => {
+  const e = setup();
+  e.put('board', { updated_at: 'x', ...BOARD, decisions: [card('old', { superseded_by: 'new' }), card('new')] });
+  const note = await e.post('/__ab/webhook', { event: 'item.message', message_id: 'm1', item_id: 'old', item_section: 'decision', text: 'hi there', sent_at: 'x', client_id: 'c-note' });
+  assert.equal(note.status, 200);
+  const rev = await e.post('/__ab/webhook', { event: 'review.answer', decision_id: 'old:1', card_id: 'old', finding: 1, repo: 'o/r', pr: 1, comment_id: 'x', action: 'post', answered_at: 'x', client_id: 'c-rev' });
+  assert.equal(rev.status, 200);
+  const nr = await e.post('/__ab/webhook', { event: 'decision.not_relevant', decision_id: 'old', cleared_at: 'x', client_id: 'c-nr' });
+  assert.equal(nr.status, 200);
+  assert.ok(noteOf(e, 0).text.endsWith('hi there'));
+  assert.match(noteOf(e, 1).text, /closed card[\s\S]*post/i);
+  assert.match(noteOf(e, 2).text, /Not relevant anymore\.$/);
+  assert.equal(closedDeliveries(e).length, 3);
+});
+
+test('a closed card answer with no route to the owner is not delivered (503), keeps its closed mark for the retry and is never stored as the card answer', async () => {
+  const e = setup({ webhook: false });
+  e.put('board', { updated_at: 'x', ...BOARD, decisions: [card('done', { answer: { answer: 'a' } })] });
+  const send = () => e.post('/__ab/webhook', answerOf('done', 'c-retry', { answer: 'custom', answer_label: 'Later', custom_text: 'Later' }));
+  assert.equal((await send()).status, 503);
+  assert.equal((await send()).status, 503);
+  const w = e.db.prepare("SELECT final, closed FROM client_writes WHERE client_id = 'c-retry'").get() as any;
+  assert.deepEqual([w.final, w.closed], [0, 1]);
+  assert.ok(e.ab.every((a) => !JSON.stringify(a).includes('decision.answered')));
+  assert.deepEqual(closedDeliveries(e).map((x) => x.status), ['failed', 'failed']);
+});
+
+test('a second client answering a card the first already answered is delivered as a closed-card note, the first stays applied', async () => {
   const e = setup();
   e.put('board', { updated_at: 'x', decisions: [card('d1')], glance: { waiting: [], tickets: [], others: [], mine: [] } });
   assert.equal((await e.post('/__ab/webhook', answerOf('d1', 'c-first'))).status, 200);
   const r = await e.post('/__ab/webhook', answerOf('d1', 'c-second', { answer: 'b', answer_label: 'B' }));
-  assert.deepEqual([r.status, await r.json()], [409, { error: 'card_closed' }]);
-  assert.equal(e.up.length, 1);
+  assert.deepEqual([r.status, await r.json()], [200, { status: 200 }]);
+  assert.equal(e.up.length, 2);
+  assert.equal(e.up[0].body.event, 'decision.answered');
+  assert.match(noteOf(e).text, /closed card[\s\S]*d1[\s\S]*B$/i);
   assert.equal((await e.post('/__ab/webhook', answerOf('d1', 'c-first'))).status, 200);
+  assert.equal(e.up.length, 2);
 });
 
-test('a closed derived task card is refused too', async () => {
+test('an answer on a closed derived task card becomes a note on the task and wakes its owner, and the card stays closed', async () => {
   const e = setup();
-  addTask(e.db, { id: 't2', title: 'T', state: 'waiting_human' }, e.clock);
+  addTask(e.db, { id: 't2', title: 'Task two', state: 'waiting_human' }, e.clock);
   addNote(e.db, { task: 't2', author: 'planner', kind: 'question', body: 'Which?' }, e.clock);
   const id = (await (await e.app.request('/__ab/board')).json()).decisions.find((x: any) => x.id.startsWith('task:t2:')).id;
   assert.equal((await e.post('/__ab/webhook', answerOf(id, 'c-a'))).status, 200);
-  assert.equal((await e.post('/__ab/webhook', answerOf(id, 'c-b'))).status, 409);
+  const notes = () => e.db.prepare("SELECT kind, body FROM notes WHERE task_id = 't2' AND author = 'human' ORDER BY id").all() as { kind: string; body: string }[];
+  assert.equal(notes().length, 1);
+  const late = () => e.post('/__ab/webhook', answerOf(id, 'c-b', { answer: 'custom', answer_label: 'Blue', custom_text: 'Blue' }));
+  assert.deepEqual([(await late()).status, (await late()).status], [200, 200]);
+  assert.equal(notes().length, 2);
+  assert.equal(notes()[1].kind, 'info');
+  assert.match(notes()[1].body, new RegExp(`closed card[\\s\\S]*Task two[\\s\\S]*${id}[\\s\\S]*Blue$`, 'i'));
+  assert.equal(e.up.length, 1, 'only the first answer was forwarded');
+  assert.equal(closedDeliveries(e).length, 1);
+  assert.equal((await (await e.app.request('/__ab/board')).json()).decisions.some((x: any) => x.id === id), false);
 });
 
 test('a cross-site write to the board routes is refused', async () => {

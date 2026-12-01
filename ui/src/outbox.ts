@@ -8,7 +8,8 @@ export const NOTIFICATIONS_CLEAR_PATH = "/__ab/notifications/clear";
 
 export type OutboxKind = "answer" | "message" | "review" | "revise" | "dismiss";
 // queued: waiting to go out (or being retried). sent: the server took it. closed: the server said the card is closed
-// (409 card_closed). failed: the server rejected it for another reason; it is never sent again.
+// (409 card_closed; a current server delivers such an answer to the owner as a note and replies 200, but items stored
+// by an earlier version keep this state until dismissed). failed: the server rejected it for another reason; it is never sent again.
 export type OutboxState = "queued" | "sent" | "closed" | "failed";
 
 export type OutboxItem = {

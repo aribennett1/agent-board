@@ -8,7 +8,7 @@ import { open } from '../src/db.ts';
 import { createApp } from '../src/server.ts';
 
 // A bot re-raises a card id (ab raise replaces it) after Eric answered a copy of it. The new copy must take his answer;
-// only two clients answering the SAME current copy race (409 card_closed), and a re-raise never drops an unread answer.
+// two clients answering the SAME current copy: the later one goes to the bot as a closed-card note, and a re-raise never drops an unread answer.
 
 type Json = Record<string, any>;
 const HOOK = { url: 'https://hooks.example.test/path', auth: 'Bearer t' };
@@ -57,8 +57,12 @@ test('an answer after a re-raise reaches the new copy, though a claim from the o
   const ctx = e.cli('context', '--bot', 'Planner', '--no-mark');
   assert.match(ctx.stdout, /Only the grid, thanks/);
   const third = await e.send('client-c', 'planner-card-1', 'Something else');
-  assert.deepEqual([third.status, await third.json()], [409, { error: 'card_closed' }]);
-  assert.equal(e.up.length, 1);
+  assert.deepEqual([third.status, await third.json()], [200, { status: 200 }]);
+  // not the card's answer: the bot hears it as a note on the closed card
+  assert.equal(e.card('planner-card-1').answer.custom_text, 'Only the grid, thanks');
+  assert.equal(e.up.length, 2);
+  assert.equal(e.up[1].event, 'item.message');
+  assert.match(e.up[1].text, /ANSWER ON A CLOSED CARD[\s\S]*planner-card-1[\s\S]*Something else$/);
 });
 
 test('a client that rendered the old copy answers after the re-raise: delivered', async () => {
@@ -73,7 +77,7 @@ test('a client that rendered the old copy answers after the re-raise: delivered'
   assert.equal(e.card('planner-card-2').answer.custom_text, 'Go ahead');
 });
 
-test('a cleared card still refuses an answer, and so does an answered current copy', async () => {
+test('an answer on a cleared card goes to the bot as a closed-card note, not as the card\'s answer', async () => {
   const e = setup();
   { const r0 = e.raise('planner-card-3', 1); assert.equal(r0.status, 0, r0.stderr); }
   await tick();
@@ -81,8 +85,10 @@ test('a cleared card still refuses an answer, and so does an answered current co
   assert.equal(e.cli('clear', 'planner-card-3', '--reason', 'obsolete').status, 0);
   e.up.length = 0;
   const res = await e.send('client-b', 'planner-card-3', 'late');
-  assert.deepEqual([res.status, await res.json()], [409, { error: 'card_closed' }]);
-  assert.equal(e.up.length, 0);
+  assert.deepEqual([res.status, await res.json()], [200, { status: 200 }]);
+  assert.equal(e.up.length, 1);
+  assert.equal(e.up[0].event, 'item.message');
+  assert.match(e.up[0].text, /ANSWER ON A CLOSED CARD[\s\S]*late$/);
 });
 
 test('a re-raise before the bot read his answer prints it (unread_answers + stderr) and it stays NEW in ab context', async () => {

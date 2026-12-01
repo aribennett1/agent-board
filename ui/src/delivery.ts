@@ -369,7 +369,7 @@ export function createDelivery(deps: DeliveryDeps) {
   // One POST, always through the server, which holds the webhook URL and auth and forwards it.
   // Returns the receiver's HTTP status (null if it never answered).
   // offline: the board never answered (error, timeout, or a proxy's non-JSON 5xx). A 4xx is a rejection, kept as http.
-  // closed: the board refused the write because its card is closed (409 card_closed).
+  // closed: the board refused the write because its card is closed (409 card_closed; only an older server does).
   async function post(body: string, clientId?: string): Promise<{ http: number | null; via: DeliveryVia; offline: boolean; closed: boolean }> {
     try {
       const res = await deps.fetch(deps.fallbackUrl, {

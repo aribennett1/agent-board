@@ -298,3 +298,10 @@ export function claimClosesCard(claimAt: unknown, card: Json | null | undefined)
   const re = ms(card?.reraised_at);
   return !(Number.isFinite(t) && Number.isFinite(re) && t < re);
 }
+
+/**
+ * What the owner bot is told when Eric answers a card that is already closed (answered, cleared, archived, replaced): his
+ * words verbatim, and plainly that the card stays closed and this is not its answer.
+ */
+export const closedCardNote = (card: { id: string; title: string }, text: string): string =>
+  `ANSWER ON A CLOSED CARD: Eric answered card "${card.title}" (${card.id}) after it was closed. The card stays closed and this is not stored as its answer. His words, verbatim:\n${text}`;
