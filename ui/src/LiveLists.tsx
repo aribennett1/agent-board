@@ -8,7 +8,8 @@ import { ReviewSortLabels, useReviewSort } from "./ReviewSortControl";
 import { ReviewStatusBadge, WaitingOn } from "./PrStatus";
 import { MyPrWait } from "./MyPrWait";
 import { waitRank } from "../../src/my-pr-status";
-import { ago, groupMine, groupOthers, groupTickets, isQaDrafted, isReviewRequested, linesChanged, priorityName, type FeedLabel, type FeedMeta, type FeedPr, type FeedTicket, type Group } from "./liveLists";
+import type { Ticket } from "./data/types";
+import { ago, groupPlanner, groupMine, groupOthers, groupTickets, isQaDrafted, isReviewRequested, linesChanged, priorityName, type FeedLabel, type FeedMeta, type FeedPr, type FeedTicket, type Group } from "./liveLists";
 
 // My tickets, My PRs and Others' PRs: compact rows grouped under plain headings, filled by the server's own timer.
 // A row shows the facts on two lines; the chevron opens the description and anything left to address.
@@ -234,6 +235,50 @@ export function MyTickets({ items, meta }: { items: FeedTicket[]; meta?: FeedMet
         <Source meta={meta} which="linear" />
       </header>
       <Groups groups={groupTickets(items)} empty="No open tickets assigned to you." row={(t) => <TicketRow key={t.id} t={t} />} />
+    </div>
+  );
+}
+
+const AGO = (iso?: string | null) => (iso ? ago(iso) : "no touch yet");
+
+function PlannerRow({ t }: { t: Ticket }) {
+  return (
+    <li className="live-row ticket-row" data-ticket={t.id}>
+      <div className="live-main">
+        <div className="live-line1">
+          <a className="live-ref" href={t.link} target="_blank" rel="noopener noreferrer">{t.id}</a>
+          <span className="live-title">{t.name ?? t.title}</span>
+          <span className="live-chips">
+            {t.linear_state && <span className="muted">{t.linear_state}</span>}
+            {(t.received || t.blockers?.includes("Not sent to Planner")) && <span className={t.received ? "reason-chip" : "reason-chip warn"}>{t.received ? "Planner has it" : "Not sent to Planner"}</span>}
+            <span className="status-pill">{t.stage}</span>
+            {(t.blockers ?? []).filter((b) => b !== "Not sent to Planner").map((b) => (
+              <span key={b} className={b === "Waiting on you" ? "reason-chip needs-you" : b === "Stalled" ? "reason-chip warn" : "reason-chip"}>{b}</span>
+            ))}
+          </span>
+        </div>
+        <div className="live-line2">
+          {t.stalled_reason && <span className="strong">{t.stalled_reason}</span>}
+          {t.received && <span>last Planner touch {AGO(t.last_bot_touch)}</span>}
+          {(t.open_cards ?? []).map((c) => (
+            <a key={c.id} href={`#decision/${c.id}`} className="pr-link">{c.title}</a>
+          ))}
+          {t.product_link && <a href={t.product_link} target="_blank" rel="noopener noreferrer" className="pr-link">Slack thread</a>}
+        </div>
+      </div>
+    </li>
+  );
+}
+
+export function PlannerTickets({ items, linear }: { items: Ticket[]; linear?: boolean }) {
+  return (
+    <div className="view live">
+      <header className="view-head">
+        <h1>Planner</h1>
+        <p>Every open ticket of yours: whether Planner has it, its stage, what blocks it, and whether it stalled.</p>
+        {!linear && <p className="live-note warn" role="status">Linear list not found (open-tickets.json); showing only tickets Planner has.</p>}
+      </header>
+      <Groups groups={groupPlanner(items)} empty="No open tickets." row={(t) => <PlannerRow key={t.id} t={t} />} />
     </div>
   );
 }

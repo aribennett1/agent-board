@@ -3,6 +3,7 @@
 
 import type { PrStatus } from "../../src/pr-status";
 import { waitRank, type MyPrStatus } from "../../src/my-pr-status";
+import type { Ticket } from "./data/types";
 
 export type FeedLabel = { name: string; color?: string };
 export type FeedPr = {
@@ -112,6 +113,31 @@ export function groupTickets(items: FeedTicket[]): Group<FeedTicket>[] {
   }
   return out;
 }
+
+const OTHERS = ["Waiting on product", "Waiting on QA", "Waiting on Linear info"];
+
+/** The Planner view: each ticket in exactly one group, the one Eric most needs to act on first. */
+export function groupPlanner(items: Ticket[]): Group<Ticket>[] {
+  const has = (t: Ticket, b: string) => (t.blockers ?? []).includes(b);
+  const rules: [string, string, (t: Ticket) => boolean][] = [
+    ["you", "Waiting on you", (t) => has(t, "Waiting on you")],
+    ["stalled", "Stalled", (t) => !!t.stalled],
+    ["unsent", "Not sent to Planner", (t) => !!t.blockers?.includes("Not sent to Planner")],
+    ["others", "Waiting on others", (t) => OTHERS.some((b) => has(t, b))],
+  ];
+  let left = items;
+  const out = rules.flatMap(([key, title, test]) => {
+    const mine = left.filter(test);
+    left = left.filter((t) => !test(t));
+    return keep(key, title, mine);
+  });
+  return [...out, ...keep("moving", "Moving", left)];
+}
+
+export const plannerCount = (items: Ticket[]) => ({
+  you: items.filter((t) => t.blockers?.includes("Waiting on you")).length,
+  needs: items.filter((t) => t.blockers?.includes("Waiting on you") || t.stalled).length,
+});
 
 export const counts = (feed: { tickets: unknown[]; mine: FeedPr[]; others: FeedPr[] }) => ({
   tickets: feed.tickets.length,

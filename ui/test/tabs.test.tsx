@@ -65,6 +65,7 @@ describe("Left nav", () => {
     expect([...nav().querySelectorAll(".nav-item")].map((b) => b.getAttribute("data-view"))).toEqual([
       "home",
       "mine",
+      "planner",
       "others",
     ]);
     expect(item("notifications")).toBeNull();

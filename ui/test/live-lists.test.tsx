@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { MyPrs, MyTickets, OthersPrs } from "../src/LiveLists";
-import { counts, groupMine, groupOthers, groupTickets, linesChanged, mineHasOpenItems, readyToApprove, type FeedPr, type FeedTicket } from "../src/liveLists";
+import { MyPrs, MyTickets, OthersPrs, PlannerTickets } from "../src/LiveLists";
+import type { Ticket } from "../src/data/types";
+import { counts, groupPlanner, plannerCount, groupMine, groupOthers, groupTickets, linesChanged, mineHasOpenItems, readyToApprove, type FeedPr, type FeedTicket } from "../src/liveLists";
 
 afterEach(cleanup);
 
@@ -101,5 +102,37 @@ describe("rows", () => {
     rerender(<MyPrs items={[]} meta={{ github: { ok: false, error: "gh: HTTP 504" }, linear: { ok: true, configured: true } }} />);
     expect(screen.getByRole("status").textContent).toMatch(/GitHub fetch failed: gh: HTTP 504/);
     expect(screen.getByText("No open PRs of yours.")).toBeTruthy();
+  });
+});
+
+describe("Planner view", () => {
+  const row = (id: string, extra: Partial<Ticket> = {}): Ticket => ({ id, title: id, name: `Name ${id}`, status: "Planning", stage: "Planning", received: true, blockers: [], open_cards: [], last_bot_touch: new Date().toISOString(), stalled: false, link: `https://linear.example.test/${id}`, ...extra });
+
+  it("groups each ticket once: you, stalled, not sent, others, moving", () => {
+    const items = [
+      row("ROWS-1"),
+      row("ROWS-2", { blockers: ["Waiting on product"] }),
+      row("ROWS-3", { received: false, stage: "Not started", blockers: ["Not sent to Planner"] }),
+      row("ROWS-4", { stalled: true, blockers: ["Waiting on product", "Stalled"] }),
+      row("ROWS-5", { stalled: true, blockers: ["Waiting on you", "Waiting on product", "Stalled"] }),
+      row("ROWS-6", { received: false, stage: "Outside Planner", status: "Outside Planner" }),
+    ];
+    expect(groupPlanner(items).map((g) => [g.title, g.items.map((t) => t.id)])).toEqual([
+      ["Waiting on you", ["ROWS-5"]], ["Stalled", ["ROWS-4"]], ["Not sent to Planner", ["ROWS-3"]], ["Waiting on others", ["ROWS-2"]], ["Moving", ["ROWS-1", "ROWS-6"]],
+    ]);
+    expect(plannerCount(items)).toEqual({ you: 1, needs: 2 });
+  });
+
+  it("renders chips, the stalled reason, card links and the missing-file note", () => {
+    const t = row("ROWS-5", { linear_state: "In Progress", stage: "Waiting on Eric", stalled: true, stalled_reason: "No Planner progress for 1d 2h", blockers: ["Waiting on you", "Waiting on product", "Stalled"], open_cards: [{ id: "planner-ROWS-5-q1", title: "Pick one" }], product_link: "https://slack.example.test/p1" });
+    render(<PlannerTickets items={[t, row("ROWS-6", { received: false, stage: "Not started", blockers: ["Not sent to Planner"] })]} linear={false} />);
+    expect(screen.getByText(/Linear list not found \(open-tickets.json\)/)).toBeTruthy();
+    const r = within(screen.getByText("Name ROWS-5").closest("li") as HTMLElement);
+    expect(r.getByText("Waiting on you").className).toContain("needs-you");
+    expect(r.getByText("Stalled").className).toContain("warn");
+    for (const s of ["Waiting on product", "Planner has it", "In Progress", "Waiting on Eric", "No Planner progress for 1d 2h"]) expect(r.getByText(s)).toBeTruthy();
+    expect(r.getByText("Pick one").getAttribute("href")).toBe("#decision/planner-ROWS-5-q1");
+    expect(r.getByText("ROWS-5").getAttribute("href")).toBe("https://linear.example.test/ROWS-5");
+    expect(screen.getAllByText("Not sent to Planner").length).toBeGreaterThan(1);
   });
 });

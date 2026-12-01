@@ -1,6 +1,6 @@
 import type { Board, Decision, MyPR, OtherPR, Ticket, WaitingItem } from "./data/types";
 
-export type GlanceSection = Exclude<keyof Board["glance"], "parked">;
+export type GlanceSection = Exclude<keyof Board["glance"], "parked" | "planner" | "planner_linear">;
 export type ItemSection = "decision" | GlanceSection;
 
 // A board item as a "Message <assistant>" note names it, in payload field names. Optional fields are absent, never null.

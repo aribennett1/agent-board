@@ -6,7 +6,7 @@ import { useLiveProject } from "./useLiveBoard";
 import { OfflineBanner } from "./OfflineBanner";
 import type { Project } from "./data/types";
 
-const BOARD_VIEWS: View[] = ["home", "mine", "others"]; // "tickets" is hidden for now; add it back with LINEAR_FEED_ENABLED to restore My tickets.
+const BOARD_VIEWS: View[] = ["home", "mine", "planner", "others"]; // "tickets" is hidden for now; add it back with LINEAR_FEED_ENABLED to restore My tickets.
 const views = (project: Project | null): View[] => (project && hasProject(project) ? [...BOARD_VIEWS, "project"] : BOARD_VIEWS);
 const FOCUS_KINDS = ["ticket", "mypr", "pr", "waiting", "decision"];
 

@@ -7,7 +7,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { Hono } from 'hono';
 import { OWNERS, addNote, getTask, type Clock } from './board.ts';
 import type { PlannerGlanceConfig, WebhookConfig } from './config.ts';
-import { plannerGlance } from './planner-glance.ts';
+import { hasOpenTickets, plannerGlance } from './planner-glance.ts';
 import { routeWebhook } from './routing.ts';
 import { slimPayload } from './context.ts';
 import { hydrateRows } from './review-rows.ts';
@@ -200,9 +200,9 @@ export function boardFeed(db: DatabaseSync, planner?: PlannerGlanceConfig, now: 
   const f = readFeed(db);
   // Planner tickets (stage and last bot touch, src/planner-glance.ts) come first; a Linear feed ticket with the same id is left out.
   const stages = planner ? plannerGlance(db, planner, b, now) : [];
-  const tickets = [...stages, ...(f?.tickets ?? []).filter((t: Json) => !stages.some((s) => s.id === t.id))];
+  const tickets = [...stages.filter((s) => s.received), ...(f?.tickets ?? []).filter((t: Json) => !stages.some((s) => s.id === t.id))];
   // My PRs get what each one waits on, worked out on this read (src/my-pr-status.ts); nothing of it is stored.
-  const glance = { ...(b.glance ?? {}), tickets, mine: withMyStatus(db, b, f?.mine ?? [], f?.others ?? [], stages, now), others: f?.others ?? [] };
+  const glance = { ...(b.glance ?? {}), tickets, mine: withMyStatus(db, b, f?.mine ?? [], f?.others ?? [], stages, now), others: f?.others ?? [], ...(planner ? { planner: stages, planner_linear: hasOpenTickets(planner) } : {}) };
   const feed = f ? { fetched_at: f.fetched_at, github: f.github, linear: f.linear } : null;
   return { ...b, ...(Array.isArray(b.reviews) ? { reviews: b.reviews.map(({ card: _card, ...r }: Json) => r) } : {}), glance, feed, ...(Array.isArray(b.asks) ? { asks: asksWithStatus(db, b.asks) } : {}), decisions: [...(Array.isArray(b.decisions) ? b.decisions : []), ...derivedDecisions(db)], project: doc(db, 'project') ?? EMPTY_PROJECT(), notifications };
 }

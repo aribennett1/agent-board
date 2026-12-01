@@ -3450,6 +3450,7 @@ a.live-title:hover { text-decoration: underline; }
 .bot-section-head[aria-expanded="true"] .chev { transform: rotate(45deg); }
 
 .reason-chip { font-size: 12px; font-weight: 600; color: var(--c-7c2d12); background: var(--c-ffedd5); border-radius: 99px; padding: 1px 8px; }
+.reason-chip.warn { color: var(--warn-text); background: var(--warn-bg); }
 .reason-chip.needs-you { color: var(--high-text); background: var(--high-bg); }
 .topic-explain { margin: 8px 0 12px; padding: 10px 12px; background: var(--c-f3f6fb); border-radius: 8px; border-left: 3px solid var(--cobalt); }
 .topic-explain .msg-who { margin: 0 0 4px; font-size: 12px; font-weight: 700; color: var(--muted); }
