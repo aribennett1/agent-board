@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process';
 import type { DatabaseSync } from 'node:sqlite';
 import { watchAttention, type AttentionWake } from './attention.ts';
+import { findingOnEricsTurn } from './card-lifecycle.ts';
+import { hydrateRows } from './review-rows.ts';
 import { feedTransitions, subprocessEvent } from './telemetry-board.ts';
 import { withTelemetryDb } from './telemetry.ts';
 import { classifyPr, type PrFacts, type PrStatus } from './pr-status.ts';
@@ -165,13 +167,17 @@ const PR_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
 }`;
 
 const repoName = (r: unknown) => String(r ?? '').replace(/^ROWSHR\//i, '');
-const hasPending = (d: Json) => (Array.isArray(d.comments) ? d.comments : []).some((c: Json) => c?.status === 'pending');
+const comments = (d: Json): Json[] => (Array.isArray(d.comments) ? d.comments : []);
+/** A finding is still open (not posted or skipped): the PR stays listed while QA works. */
+const hasOpen = (d: Json) => comments(d).some((c) => c?.status !== 'posted' && c?.status !== 'skipped');
+/** A finding is truly on Eric's turn: the one rule (src/card-lifecycle.ts). */
+const hasTurn = (d: Json) => comments(d).some(findingOnEricsTurn);
 
 /** The stored QA drafts (board.reviews), [] when there are none. */
 function boardReviews(db: DatabaseSync): Json[] {
   const row = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
   let reviews: unknown = [];
-  try { reviews = row ? JSON.parse(row.json)?.reviews : []; } catch { reviews = []; }
+  try { reviews = row ? hydrateRows(JSON.parse(row.json))?.reviews : []; } catch { reviews = []; }
   return Array.isArray(reviews) ? (reviews as Json[]).filter((d) => d && typeof d === 'object') : [];
 }
 
@@ -180,7 +186,7 @@ export function draftedPrKeys(db: DatabaseSync): { repo: string; number: number 
   const out: { repo: string; number: number }[] = [];
   for (const d of boardReviews(db)) {
     const repo = repoName(d.repo);
-    if (d.done === true || !/^[\w.-]+$/.test(repo) || !Number.isInteger(d.pr) || d.pr < 1 || !hasPending(d)) continue;
+    if (d.done === true || !/^[\w.-]+$/.test(repo) || !Number.isInteger(d.pr) || d.pr < 1 || !hasOpen(d)) continue;
     if (!out.some((k) => k.repo === repo && k.number === d.pr)) out.push({ repo, number: d.pr });
   }
   return out;
@@ -232,7 +238,7 @@ export function statusFacts(row: Json, pr: Json, me: string, qa: { drafts: Json[
     })),
     requests: (pr.timelineItems?.nodes ?? []).filter((n: Json) => n.__typename === 'ReviewRequestedEvent').map((n: Json) => ({ createdAt: String(n.createdAt ?? ''), reviewer: n.requestedReviewer?.login })),
     qa: {
-      draftPending: drafts.some((d) => d.done !== true && hasPending(d)),
+      draftPending: drafts.some((d) => d.done !== true && hasTurn(d)),
       handed: !!qa.ledger && qa.ledger.last_sha === head && !qa.ledger.skipped,
       records: qa.records,
       draftVerdicts: drafts.map((d) => String(d.verdict ?? '')),

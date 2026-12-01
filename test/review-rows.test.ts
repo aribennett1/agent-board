@@ -176,3 +176,98 @@ test('backfill: a Post he tapped on the card before rows kept answers closes the
   hydrateRows(b);
   assert.deepEqual(backfillAnswers(b), [], 'safe to rerun');
 });
+
+// ---- One "whose turn" rule: a bot reply hands a parked note back --------------------------------------------------
+import { botRepliedAfter, findingOnEricsTurn, releaseHandedBack } from '../src/card-lifecycle.ts';
+import { withSettled, liveView } from '../src/board-view.ts';
+import { allFindingsAnswered } from '../src/ui-modules.ts';
+import { draftedPrKeys, statusFacts } from '../src/feed.ts';
+
+const NOTE_AT = '2026-11-27T10:00:00.000Z';
+const reply = (at: string, extra: object = {}) => ({ from: 'bot', at, text: 'Answer. Post or Don\'t post as you like', ...extra });
+
+test('release rule: a plain bot reply after the note hands it back; status, earlier, and user messages do not', () => {
+  const mk = () => ({ id: 'c1', status: 'pending', pending_bot: { at: NOTE_AT, note: 'why?' } });
+  const t = (...e: object[]) => e;
+  assert.equal(botRepliedAfter(t(reply('2026-11-27T10:05:00Z')), NOTE_AT), true);
+  assert.equal(botRepliedAfter(t(reply('2026-11-27T10:05:00Z', { status: 'working' })), NOTE_AT), false);
+  assert.equal(botRepliedAfter(t(reply('2026-11-27T09:55:00Z')), NOTE_AT), false);
+  assert.equal(botRepliedAfter(t({ from: 'user', at: '2026-11-27T10:05:00Z', text: 'hm' }), NOTE_AT), false);
+  const f = mk();
+  assert.equal(findingOnEricsTurn(f), false);
+  assert.equal(releaseHandedBack(f, undefined, t(reply('2026-11-27T10:05:00Z'))), true);
+  assert.equal(f.pending_bot, undefined);
+  assert.equal(findingOnEricsTurn(f), true);
+  assert.equal(findingOnEricsTurn({ status: 'pending', answered: { action: 'post' }, auto_post: { state: 'failed' } }), false);
+  assert.equal(findingOnEricsTurn({ status: 'skipped' }), false);
+});
+
+const CARD_ID = 'qa-4242-drafts';
+function parked(threadEntries: object[], key = `decision:${CARD_ID}`) {
+  const ask = { id: `${CARD_ID}:1:note:1`, at: NOTE_AT, item_key: `decision:${CARD_ID}`, kind: 'review', ref: `${CARD_ID}:1`, text: 'Finding #1 (src/a.php:5): why is this needed?' };
+  return {
+    updated_at: 'x', asks: [ask], glance: { waiting: [], tickets: [], others: [], mine: [] },
+    details: { [key]: { thread: threadEntries } },
+    reviews: [{ repo: 'demo-repo', pr: 4242, verdict: 'v', comments: [{ id: 'c1', severity: 'low', path: 'src/a.php', line: 5, body: 'Use x.', status: 'pending', pending_bot: { at: NOTE_AT, note: 'why is this needed?' } }],
+      card: { id: CARD_ID, title: 'Demo', group: '#4242', sha: 'abc1234', card_ref: 'https://github.com/ROWSHR/demo-repo/pull/4242', question: 'Which comments should be posted on #4242?', options: [], post_comments: [{ label: '#1 c1', n: 1, review: 'c1' }] } }],
+    decisions: [],
+  } as Record<string, any>;
+}
+
+test('hydrateRows releases a parked row on read (card thread or PR thread), not for a --status reply', () => {
+  for (const key of [`decision:${CARD_ID}`, 'pr:demo-repo/4242']) {
+    const b = hydrateRows(parked([reply('2026-11-27T10:05:00Z')], key));
+    assert.equal(b.reviews[0].comments[0].pending_bot, undefined);
+    assert.equal(card2(b).post_comments[0].pending_bot, undefined);
+  }
+  const keep = hydrateRows(parked([reply('2026-11-27T10:05:00Z', { status: 'working' })]));
+  assert.ok(keep.reviews[0].comments[0].pending_bot);
+  assert.ok(card2(keep).post_comments[0].pending_bot);
+});
+const card2 = (b: any) => b.decisions.find((d: any) => d.id === CARD_ID);
+
+test('hydrateRows releases an inline finding on a card with no drafted review', () => {
+  const b = hydrateRows({ asks: [], reviews: [], details: { 'decision:inl-1': { thread: [reply('2026-11-27T10:05:00Z')] } },
+    decisions: [{ id: 'inl-1', title: 't', question: 'q', options: [], post_comments: [{ label: '#1', n: 1, path: 'a.php', line: 1, body: 'x', pending_bot: { at: NOTE_AT, note: 'why?' } }] }] });
+  assert.equal(b.decisions[0].post_comments[0].pending_bot, undefined);
+});
+
+test('after release the card is not settled, stays on Home, and his earlier note is not an answer', () => {
+  const stuck = hydrateRows(parked([]));
+  assert.equal(withSettled(stuck)[0].settled, true);
+  assert.equal(liveView(stuck).decisions.some((d: any) => d.id === CARD_ID), false);
+  const b = hydrateRows(parked([reply('2026-11-27T10:05:00Z')]));
+  assert.equal(allFindingsAnswered(card2(b), b.asks), false);
+  assert.notEqual(withSettled(b)[0].settled, true);
+  assert.equal(liveView(b).decisions.some((d: any) => d.id === CARD_ID), true);
+});
+
+test('answering on the card closes the Reviews row, and answering the row closes the card, after a release', () => {
+  const at = '2026-11-27T11:00:00Z';
+  const fromCard = hydrateRows(parked([reply('2026-11-27T10:05:00Z')]));
+  assert.equal(markAnswered(fromCard, { event: 'review.answer', action: 'post', card_id: CARD_ID, finding: 1, comment_id: '1', answered_at: at }), true);
+  storeRows(fromCard);
+  assert.ok(fromCard.reviews[0].comments[0].answered);
+  assert.equal(findingOnEricsTurn(fromCard.reviews[0].comments[0]), false);
+
+  const fromRow = hydrateRows(parked([reply('2026-11-27T10:05:00Z')]));
+  assert.equal(markAnswered(fromRow, { event: 'review.answer', action: 'post', repo: 'demo-repo', pr: 4242, comment_id: 'c1', answered_at: at }), true);
+  const again = hydrateRows(fromRow);
+  assert.equal(allFindingsAnswered(card2(again), []), true);
+  assert.equal(withSettled(again)[0].settled, true);
+});
+
+test('feed: draftPending is false for parked and answered-not-posted rows, true once released', () => {
+  const facts = (b: any) => statusFacts({ repo: 'demo-repo', number: 4242, author: 'sam' }, {}, 'me', { drafts: hydrateRows(b).reviews, ledger: undefined, records: [] }).qa.draftPending;
+  assert.equal(facts(parked([])), false);
+  assert.equal(facts(parked([reply('2026-11-27T10:05:00Z')])), true);
+  const failed = parked([reply('2026-11-27T10:05:00Z')]);
+  Object.assign(failed.reviews[0].comments[0], { answered: { action: 'post' }, auto_post: { state: 'failed' } });
+  assert.equal(facts(failed), false);
+});
+
+test('feed: draftedPrKeys keeps a PR listed while a finding is open, even if parked', () => {
+  const db = open(join(mkdtempSync(join(tmpdir(), 'ab-')), 'x.db'));
+  db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'x')").run(JSON.stringify(parked([])));
+  assert.deepEqual(draftedPrKeys(db), [{ repo: 'demo-repo', number: 4242 }]);
+});

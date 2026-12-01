@@ -86,6 +86,9 @@
 //                                                      DON'T SEND: post nothing, then re-raise the same id with a new slack.text.
 //                                                      His note clears the card from his turn and the board (pending_bot) until
 //                                                      that re-raise brings it back fresh (src/card-lifecycle.ts).
+//                                                      A note on a review finding parks it the same way; replying on the card
+//                                                      (ab reply decision:<id> "...") without rewriting the draft hands the finding
+//                                                      back to Eric, so use --status working to keep it parked.
 //                                                      slack.text must start with "This is Eric's bot posting on his behalf."
 //                                                      A bot must never post to Slack without this card's Send answer.
 //                                                      Same group/card_ref/id-prefix rules as raise. -> {"ok","board":"live","card":{...}}
@@ -158,6 +161,8 @@
 //                                                      and, when the comment changed, --body with the revised Will post
 //                                                      text. Status can be omitted when only those flags are set. Never
 //                                                      leave the card showing only "You said" plus the old comment text.
+//                                                      A plain ab reply on the card or PR thread (no --status) hands a parked note
+//                                                      back to Eric; --status working keeps it parked.
 //   ab review-status <repo>#<pr> --done|--undone      marks a drafted review done (not used on per-comment cards)
 //   ab review-rows [--dry-run]                       one-time move to one record per drafted review: each card with findings
 //                                                      (qa-<pr>-drafts) on a PR that has a drafted review becomes that review's

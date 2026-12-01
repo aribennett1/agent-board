@@ -12,6 +12,8 @@
 //   board.decisions (cleared, pruned) is dropped from the record.
 // A card on a PR with no drafted review stays in board.decisions: it is the only copy.
 
+import { releaseHandedBack } from './card-lifecycle.ts';
+
 type Json = Record<string, any>;
 
 /** Fields that live on the row. A card finding names the posted comment posted_url; the row names it url. */
@@ -91,6 +93,10 @@ function set(o: Json, k: string, v: unknown) {
 
 /** The Home card of every drafted review that has one, added to board.decisions; each row copied onto the findings that point at it. Idempotent; returns the board. */
 export function hydrateRows(b: Json): Json {
+  const thread = (k: string) => b.details?.[k]?.thread;
+  // A bot reply after his note hands the finding back: one rule for row-backed and inline findings, applied on every read.
+  for (const r of Array.isArray(b.reviews) ? b.reviews : [])
+    for (const c of r?.comments ?? []) releaseHandedBack(c, thread(`decision:${r.card?.id}`), thread(`pr:${r.repo}/${r.pr}`));
   const all: Json[] = (Array.isArray(b.decisions) ? b.decisions : []).filter((d: Json) => !derived.has(d));
   for (const r of Array.isArray(b.reviews) ? b.reviews : []) {
     if (!r?.card?.id || all.some((d) => d?.id === r.card.id)) continue;
@@ -98,6 +104,10 @@ export function hydrateRows(b: Json): Json {
     derived.add(d); derivedFrom.add(r); all.push(d);
   }
   if (Array.isArray(b.decisions) || all.length) b.decisions = all;
+  for (const d of cards(b)) {
+    const p = cardPr(d);
+    for (const f of d.post_comments) releaseHandedBack(f, thread(`decision:${d.id}`), p && thread(`pr:${p.repo}/${p.pr}`));
+  }
   for (const d of cards(b)) {
     const draft = draftFor(b, d);
     if (!draft) continue;

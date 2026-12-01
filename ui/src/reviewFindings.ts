@@ -1,6 +1,6 @@
 import type { Ask, Decision, PostCommentDraft } from "./data/types";
 import type { ReviewPayload } from "./delivery";
-import { noteOf } from "./cardLifecycle";
+import { findingOnEricsTurn } from "./cardLifecycle";
 
 // ops review cards answer one finding at a time: Post, Don't post, or a free-text note.
 // Card-level multi-select and a "Post none" option are not used.
@@ -116,15 +116,11 @@ export function answersFromAsks(asks: Ask[] | undefined, cardId: string, finding
   return out;
 }
 
-// Settled (grayed out, no buttons): posted/skipped on GitHub, or the owner tapped Post / Don't post.
-// A free-text note parks the finding with the bot (pending_bot) until the bot rewrites the draft; the rewrite
-// brings Post / Don't post back. Fully settled cards drop off the board.
+// Settled (grayed out, no buttons): not on his turn (findingOnEricsTurn: posted/skipped on GitHub, answered on the row
+// from either view, or his note parked with the bot), or the owner tapped Post / Don't post here. A bot reply
+// on the thread releases a parked note on read, and the finding is answerable again.
 export function isFindingSettled(finding: Pick<ReviewFinding, "status" | "pending_bot" | "answered">, answer?: string): boolean {
-  if (finding.status === "posted" || finding.status === "skipped") return true;
-  // Answered on the Reviews tab or this card: one shared row, so it is settled on both.
-  if (finding.answered) return true;
-  // His note is parked with the bot (shared card lifecycle): off his turn until the bot rewrites the draft.
-  if (noteOf(finding)) return true;
+  if (!findingOnEricsTurn(finding)) return true;
   const a = (answer ?? "").trim();
   if (!a) return false;
   if (/^don't post(?: any)?$/i.test(a)) return true;

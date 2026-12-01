@@ -1,6 +1,7 @@
 // A free-text note on a review finding ("Send to assistant") takes the finding off Eric's turn: the server stores the note
 // on the finding as pending_bot {at, note}. It stays off his turn until the bot rewrites the draft (a changed body, or
 // ab review-status --body / --answer-to-question) or posts or skips it; then pending_bot is gone and he is asked again.
+// A plain bot reply on the card or PR thread (no --status) also hands it back, on read (hydrateRows).
 
 import { carryItem, parkNote, saidOf } from './card-lifecycle.ts';
 

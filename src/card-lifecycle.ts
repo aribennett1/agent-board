@@ -15,6 +15,10 @@
 // name on a draft card and is read the same way). A written answer on an ordinary card stays the card's answer
 // (answer: "custom"), because bots take it as the answer; it is still a note here, so a changed re-raise reopens it.
 //
+// A parked note comes back to him when the bot replies on the card's thread (or the PR thread) without rewriting the
+// draft and without --status (a --status reply keeps it parked): see handedBack / releaseHandedBack, applied on every read.
+// "Is a review finding on his turn" is one rule, findingOnEricsTurn; Home, the Reviews tab and the PR status all use it.
+//
 // Pure and dependency-free: Node runs it with type stripping (server, ab) and Vite bundles it (UI), so it must stay
 // erasable TypeScript with no imports.
 
@@ -177,6 +181,23 @@ export function parkNote(x: Json | undefined, at: unknown, note: unknown): boole
   if (kept && (ms(kept.at) > t || (ms(kept.at) === t && kept.note === words))) return false;
   x.pending_bot = { at: new Date(t).toISOString(), note: words };
   delete x.revise_pending;
+  return true;
+}
+
+/** A finding is on his turn: not posted or skipped, not answered on its row, and no live parked note. */
+export const findingOnEricsTurn = (f: Json | null | undefined): boolean => !!f && !doneItem(f) && !f.answered && !noteOf(f);
+
+/** True when a thread has a plain bot message (no --status) after `at`: the bot answered the note without rewriting. */
+export const botRepliedAfter = (thread: unknown, at: unknown): boolean => {
+  const t = ms(at);
+  return Array.isArray(thread) && thread.some((e: Json) => e?.from === 'bot' && !e.status && Number.isFinite(t) && ms(e.at) > t);
+};
+
+/** Hands a parked note back (deletes pending_bot) when a thread has a bot reply after it. True when it released. */
+export function releaseHandedBack(x: Json | undefined, ...threads: unknown[]): boolean {
+  const n = noteOf(x);
+  if (!x || !n || !threads.some((t) => botRepliedAfter(t, n.at))) return false;
+  clearNote(x);
   return true;
 }
 

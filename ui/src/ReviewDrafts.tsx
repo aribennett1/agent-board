@@ -6,6 +6,7 @@ import type { ReviewAction } from "./delivery";
 import { clockTime, NoteBox } from "./ItemExpand";
 import { Markdown } from "./markdown";
 import { CardShell } from "./CardShell";
+import { findingOnEricsTurn } from "./cardLifecycle";
 
 // Per-comment state in the app: an answer in flight, the last answer that went through, or a failed send.
 export type ReviewLocal = {
@@ -77,8 +78,8 @@ export type OnReview = (
   text?: string,
 ) => Promise<boolean>;
 
-// "2 to answer", "With QA" or Done. pending counts only comments on his turn; a comment he sent a note on
-// (pending_bot) waits on QA's rewrite and is counted in waiting instead.
+// "2 to answer", "With QA" or Done. pending counts only comments on his turn (findingOnEricsTurn); one he sent a note
+// on waits on QA and is counted in waiting instead.
 export function draftSummary(
   d: ReviewDraft,
   locals: ReviewLocals,
@@ -86,7 +87,7 @@ export function draftSummary(
   const open = d.comments.filter(
     (c) => commentStatus(d, c, locals) === "pending",
   );
-  const waiting = open.filter((c) => Boolean(c.pending_bot)).length;
+  const waiting = open.filter((c) => !findingOnEricsTurn(c)).length;
   const pending = open.length - waiting;
   if (d.done || (d.comments.length > 0 && open.length === 0))
     return { label: "Done", done: true, pending: 0, waiting: 0 };
@@ -114,7 +115,7 @@ function CommentCard({
   const status = commentStatus(draft, comment, locals);
   const sending = local?.status === "sending";
   // His note is with the assistant: no Post, Skip or note box until the draft is rewritten.
-  const waiting = status === "pending" && Boolean(comment.pending_bot);
+  const waiting = status === "pending" && !findingOnEricsTurn(comment);
   const where = comment.line ? `${comment.path}:${comment.line}` : comment.path;
   const post = async (edited?: string) => {
     const ok = await onReview(draft, comment, "post", edited);
