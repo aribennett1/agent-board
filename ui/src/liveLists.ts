@@ -233,7 +233,7 @@ export function eventText(e: TicketEvent): string {
     case "card.raised": return `${who} raised a card${said(d.title ?? d.card)}`;
     case "card.cleared": return `${who} cleared card ${d.card ?? ""}`.trim();
     case "card.superseded": return `Card ${d.card ?? ""} replaced${d.by ? ` by ${d.by}` : ""}`.trim();
-    case "eric.answered": return `Eric answered${said(d.text)}`;
+    case "eric.answered": return d.event === "item.message" ? `Eric sent Planner a note${said(d.text)}` : `Eric answered${said(d.text)}`;
     case "answer.delivered": return `Delivered to ${who}${d.http ? ` (HTTP ${d.http})` : ""}`;
     case "bot.reply": return `${who} replied${said(d.text)}`;
     case "bot.notify": return `${who} notified${said(d.text)}`;

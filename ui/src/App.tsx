@@ -464,6 +464,19 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
     },
     [delivery],
   );
+  // A Planner-tab row note: same delivery as Message assistant, but it must not open that composer (tickets|id is shared).
+  const sendPlannerNote = useCallback(
+    (item: BoardItem, text: string) => {
+      let payload;
+      try {
+        payload = buildMessagePayload(item, text, new Date(), newMessageId(), "Planner");
+      } catch {
+        return;
+      }
+      void delivery.message(payload);
+    },
+    [delivery],
+  );
 
   // owner: the bot a PR row belongs to (QA for a review row); the note goes to it, not to the global assistant.
   const renderMessage = (item: BoardItem, owner?: BoardBot) => (
@@ -1186,7 +1199,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
         )}
         {/* My tickets is hidden for now. Re-enable: add it back to the nav and BOARD_VIEWS, and set LINEAR_FEED_ENABLED. */}
         {view === "tickets" && <MyTickets items={(board.glance.tickets ?? []) as unknown as FeedTicket[]} meta={board.feed ?? undefined} />}
-        {view === "planner" && <PlannerTickets items={board.glance.planner ?? []} linear={board.glance.planner_linear} />}
+        {view === "planner" && <PlannerTickets items={board.glance.planner ?? []} linear={board.glance.planner_linear} note={{ onSend: sendPlannerNote, latest, webhookConfigured }} />}
         {view === "mine" && <MyPrs items={(board.glance.mine ?? []) as unknown as FeedPr[]} meta={board.feed ?? undefined} />}
         {view === "others" && <OthersPrs
             items={(board.glance.others ?? []) as unknown as FeedPr[]}

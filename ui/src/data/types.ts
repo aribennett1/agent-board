@@ -239,7 +239,7 @@ export type Ticket = {
   name?: string; stage?: string; stage_source?: string; received?: boolean; blockers?: string[]; open_cards?: { id: string; title: string }[];
   last_bot_touch?: string | null; stalled?: boolean; stalled_reason?: string | null; linear_state?: string;
   // The Nudge button (src/board-nudge.ts): whom a click wakes, and the last nudge to that bot. nudge is null when nothing waits on a bot.
-  nudge?: { bot: string; kind: "nudge" | "start"; emphasized: boolean } | null; nudged_at?: string | null; nudge_ready_at?: string | null; nudge_unanswered?: boolean;
+  nudge?: { bot: string; kind: "nudge" | "start"; emphasized: boolean } | null; nudged_at?: string | null; nudge_ready_at?: string | null; nudge_unanswered?: boolean; noted_at?: string | null;
   // Every bot Eric nudged on this ticket and when (the ledger, src/ticket-events.ts), and its progress strip (src/ticket-progress.ts).
   nudged?: Record<string, string>; progress?: TicketProgress;
 };

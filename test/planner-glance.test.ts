@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { open } from '../src/db.ts';
-import { ago, plannerGlance, plannerTicketIds } from '../src/planner-glance.ts';
+import { ago, plannerGlance, plannerTicketIds, lastNotes } from '../src/planner-glance.ts';
 import { etTime } from '../src/bot-wake.ts';
 import { boardFeed } from '../src/ui-routes.ts';
 import { loadPlannerGlanceConfig } from '../src/config.ts';
@@ -336,4 +336,16 @@ test('PR open: a pr.opened event or a live open PR naming the ticket; the last S
   assert.equal(e.row().stage, 'Merged', 'merged with no live open PR: Merged');
   const live = plannerGlance(e.db, e.cfg, e.board, NOW, prs).find((x) => x.id === 'ROWS-9001')!;
   assert.equal(live.stage, 'PR open', 'a live open PR still naming the ticket keeps it PR open');
+});
+
+test('noted_at: the newest item.message note per ticket; card answers and other tickets do not count', () => {
+  const e = setup();
+  const ev = (ticket: string, at: string, event: string, key: string) => e.db.prepare('INSERT INTO ticket_events (ticket, bot, kind, at, detail, source_key) VALUES (?, ?, ?, ?, ?, ?)').run(ticket, 'Eric', 'eric.answered', at, JSON.stringify({ text: 'x', event }), key);
+  assert.equal(e.row().noted_at, null);
+  ev('ROWS-9001', iso(-30), 'item.message', 'k1');
+  ev('ROWS-9001', iso(-10), 'item.message', 'k2');
+  ev('ROWS-9001', iso(-1), 'answer', 'k3');
+  ev('ROWS-9002', iso(-5), 'item.message', 'k4');
+  assert.equal(e.row().noted_at, iso(-10));
+  assert.deepEqual([...lastNotes(e.db)].sort(), [['ROWS-9001', iso(-10)], ['ROWS-9002', iso(-5)]]);
 });

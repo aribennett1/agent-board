@@ -10,6 +10,14 @@ import { ReviewStatusBadge, WaitingOn } from "./PrStatus";
 import { MyPrHead, MyPrRow } from "./MyPrRow";
 import type { Ticket } from "./data/types";
 import { SplitButton } from "./sendTo";
+import { GrowingTextarea } from "./GrowingTextarea";
+import { messageStatusText } from "./MessageAssistant";
+import { useOffline } from "./offline";
+import { useOutboxItems } from "./useOutboxItems";
+import { latestFor, OUTBOX_LABEL, type OutboxItem } from "./outbox";
+import { weekdayTimeET } from "./stamp";
+import type { MessageRecord } from "./delivery";
+import type { BoardItem } from "./messages";
 import { TicketTimeline } from "./TicketTimeline";
 import { isBoardBot, type BoardBot } from "./raisedBy";
 import { ago, elapsed, groupPlanner, groupMine, groupOthers, groupTickets, isQaDrafted, isReviewRequested, linesChanged, nudgeLabel, nudgeNote, nudgeReadyAt, priorityName, showNudge, ticketPrLine, type FeedLabel, type FeedMeta, type FeedPr, type FeedTicket, type Group } from "./liveLists";
@@ -293,7 +301,39 @@ function NudgeButton({ t }: { t: Ticket }) {
   );
 }
 
-function PlannerRow({ t }: { t: Ticket }) {
+/** What the note box says under a ticket: the newest local message's state (times in ET), else the server's last note time. */
+export function noteStatusText(rec: MessageRecord | undefined, webhookConfigured: boolean, offline: boolean, outbox: Pick<OutboxItem, "state"> | undefined, notedAt?: string | null): string {
+  if (rec && rec.status !== "delivered") return outbox?.state === "closed" ? OUTBOX_LABEL.closed : messageStatusText(rec, webhookConfigured, offline, outbox, "Planner");
+  const at = rec ? rec.last_at ?? rec.payload.sent_at : notedAt;
+  return at && !Number.isNaN(Date.parse(at)) ? `Sent to Planner · ${weekdayTimeET(at)}` : "";
+}
+
+export type PlannerNote = { onSend?: (item: BoardItem, text: string) => void; latest?: Map<string, MessageRecord>; webhookConfigured?: boolean };
+
+// One short note to Planner about a ticket. Goes out as an item.message (the answers path: outbox, wake, ledger).
+function TicketNote({ t, note }: { t: Ticket; note?: PlannerNote }) {
+  const [text, setText] = useState("");
+  const offline = useOffline().offline;
+  const outbox = useOutboxItems();
+  const item: BoardItem = { item_id: t.id, item_section: "tickets", item_title: `${t.id} ${t.name ?? t.title}`, ...(t.link ? { item_link: t.link } : {}), ...(t.stage ? { item_status: t.stage } : {}) };
+  const rec = note?.latest?.get(`tickets|${t.id}`);
+  const status = noteStatusText(rec, note?.webhookConfigured ?? true, offline, rec && latestFor(outbox, rec.payload.message_id, ["message"]), t.noted_at);
+  const canSend = !!note?.onSend && text.trim() !== "";
+  const send = () => {
+    if (!canSend) return;
+    note!.onSend!(item, text);
+    setText("");
+  };
+  return (
+    <form className="ticket-note" onSubmit={(e) => { e.preventDefault(); send(); }}>
+      <GrowingTextarea className="composer-input" rows={1} value={text} onChange={setText} onSubmit={send} aria-label={`Note to Planner about ${t.id}`} placeholder="Tell Planner about this ticket" />
+      <button type="submit" className="btn" disabled={!canSend}>Send</button>
+      {status && <span className={`msg-status ${rec?.status ?? "delivered"}`} aria-live="polite">{status}</span>}
+    </form>
+  );
+}
+
+function PlannerRow({ t, note }: { t: Ticket; note?: PlannerNote }) {
   const [open, setOpen] = useState(false);
   const now = useNow();
   const current = t.progress?.steps.find((s) => s.state === "current");
@@ -332,13 +372,14 @@ function PlannerRow({ t }: { t: Ticket }) {
           {t.product_link && <a href={t.product_link} target="_blank" rel="noopener noreferrer" className="pr-link">Slack thread</a>}
           {showNudge(t) && <NudgeButton t={t} />}
         </div>
+        <TicketNote t={t} note={note} />
         {open && <TicketTimeline id={t.id} progress={t.progress} />}
       </div>
     </li>
   );
 }
 
-export function PlannerTickets({ items, linear }: { items: Ticket[]; linear?: boolean }) {
+export function PlannerTickets({ items, linear, note }: { items: Ticket[]; linear?: boolean; note?: PlannerNote }) {
   return (
     <div className="view live">
       <header className="view-head">
@@ -346,7 +387,7 @@ export function PlannerTickets({ items, linear }: { items: Ticket[]; linear?: bo
         <p>Every open ticket of yours: whether Planner has it, its stage, what blocks it, and whether it stalled.</p>
         {!linear && <p className="live-note warn" role="status">Linear list not found (open-tickets.json); showing only tickets Planner has.</p>}
       </header>
-      <Groups groups={groupPlanner(items)} empty="No open tickets." row={(t) => <PlannerRow key={t.id} t={t} />} />
+      <Groups groups={groupPlanner(items)} empty="No open tickets." row={(t) => <PlannerRow key={t.id} t={t} note={note} />} />
     </div>
   );
 }

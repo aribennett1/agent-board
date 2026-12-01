@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MyPrs, MyTickets, OthersPrs, PlannerTickets } from "../src/LiveLists";
+import { MyPrs, MyTickets, OthersPrs, PlannerTickets, noteStatusText } from "../src/LiveLists";
 import type { Ticket, TicketProgress } from "../src/data/types";
+import type { MessageRecord } from "../src/delivery";
 import { counts, elapsed, eventBot, eventText, groupPlanner, nudgeNote, showNudge, nudgeReadyAt, plannerCount, groupMine, groupOthers, groupTickets, linesChanged, mineHasOpenItems, readyToApprove, type FeedPr, type FeedTicket } from "../src/liveLists";
 
 afterEach(cleanup);
@@ -305,5 +306,51 @@ describe("ticket and PR links", () => {
     expect(within(seven).getByText("ROWS-7").getAttribute("href")).toBe("https://linear.app/rows/issue/ROWS-7");
     expect(seven.textContent).toContain("Waiting on product");
     expect(nine.textContent).toBe("ROWS-9");
+  });
+});
+
+describe("Planner note box", () => {
+  const row = (id: string, extra: Partial<Ticket> = {}): Ticket => ({ id, title: id, name: `Name ${id}`, status: "Planning", stage: "Planning", received: true, blockers: [], open_cards: [], last_bot_touch: null, stalled: false, link: `https://linear.example.test/${id}`, ...extra });
+  const rec = (status: MessageRecord["status"], extra: Partial<MessageRecord> = {}): MessageRecord => ({ status, attempts: 1, last_http: null, last_at: "2026-11-30T22:44:00.000Z", payload: { event: "item.message", message_id: "m1", item_id: "ROWS-9001", item_section: "tickets", item_title: "x", text: "t", sent_at: "2026-11-30T22:44:00.000Z", to_bot: "Planner" }, ...extra });
+
+  it("every row has a note box; Send is disabled when blank and sends the ticket and exact text", () => {
+    const onSend = vi.fn();
+    render(<PlannerTickets items={[row("ROWS-9001", { blockers: ["Waiting on product"], stage: "Waiting on product" }), row("ROWS-9002")]} linear note={{ onSend }} />);
+    expect(screen.getAllByPlaceholderText("Tell Planner about this ticket")).toHaveLength(2);
+    const li = within(document.querySelector<HTMLElement>('[data-ticket="ROWS-9001"]')!);
+    const send = li.getByRole("button", { name: "Send" }) as HTMLButtonElement;
+    expect(send.disabled).toBe(true);
+    const box = li.getByLabelText("Note to Planner about ROWS-9001") as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "  mark blocked\nwaiting on product " } });
+    fireEvent.click(li.getByRole("button", { name: "Send" }));
+    expect(onSend).toHaveBeenCalledWith({ item_id: "ROWS-9001", item_section: "tickets", item_title: "ROWS-9001 Name ROWS-9001", item_link: "https://linear.example.test/ROWS-9001", item_status: "Waiting on product" }, "  mark blocked\nwaiting on product ");
+    expect(box.value).toBe("");
+  });
+
+  it("renders without props, Send disabled", () => {
+    render(<PlannerTickets items={[row("ROWS-9001")]} linear />);
+    const box = screen.getByLabelText("Note to Planner about ROWS-9001");
+    fireEvent.change(box, { target: { value: "hi" } });
+    expect((screen.getByRole("button", { name: "Send" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("shows Sent to Planner with an ET time after a delivered send, and the server's noted_at after reload", () => {
+    const latest = new Map([["tickets|ROWS-9001", rec("delivered")]]);
+    render(<PlannerTickets items={[row("ROWS-9001"), row("ROWS-9002", { noted_at: "2026-12-01T22:44:00.000Z" })]} linear note={{ latest }} />);
+    expect(screen.getByText("Sent to Planner · Mon 5:44 PM ET")).toBeTruthy();
+    expect(screen.getByText("Sent to Planner · Tue 5:44 PM ET")).toBeTruthy();
+  });
+
+  it("status text: queued, sending, failed, delivered", () => {
+    expect(noteStatusText(rec("pending", { attempts: 0 }), true, true, { state: "queued" })).toBe("Queued");
+    expect(noteStatusText(rec("pending", { attempts: 0 }), true, false, undefined)).toBe("Sending...");
+    expect(noteStatusText(rec("failed"), true, false, undefined)).toBe("Not delivered, will retry");
+    expect(noteStatusText(undefined, true, false, undefined, null)).toBe("");
+  });
+
+  it("the timeline reads a card-less item.message as a note", () => {
+    const e = { id: 1, ticket: "ROWS-9001", bot: "Eric", kind: "eric.answered", at: "2026-12-01T22:44:00.000Z", detail: { event: "item.message", text: "nudge product" } };
+    expect(eventText(e)).toBe("Eric sent Planner a note: nudge product");
+    expect(eventText({ ...e, detail: { event: "answer", text: "yes" } })).toBe("Eric answered: yes");
   });
 });

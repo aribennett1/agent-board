@@ -200,6 +200,10 @@ const isSent = (d: Json) => (d.kind === 'slack_draft' || d.slack) && (d.answer?.
 export const lastNudges = (db: DatabaseSync): Map<string, string> =>
   new Map((db.prepare("SELECT ticket, bot, max(at) AS at FROM ticket_events WHERE kind = 'nudge.requested' AND json_extract(detail, '$.ok') = 1 GROUP BY ticket, bot").all() as { ticket: string; bot: string; at: string }[]).map((r) => [`${r.ticket}|${r.bot}`, r.at]));
 
+/** When Eric last sent Planner a note about each ticket from its row (an eric.answered with detail.event item.message): ticket -> ISO time. */
+export const lastNotes = (db: DatabaseSync): Map<string, string> =>
+  new Map((db.prepare("SELECT ticket, max(at) AS at FROM ticket_events WHERE kind = 'eric.answered' AND json_extract(detail, '$.event') = 'item.message' GROUP BY ticket").all() as { ticket: string; at: string }[]).map((r) => [r.ticket, r.at]));
+
 /** One row per open ticket: the Planner's tickets plus the open-tickets file's. Keeps the Home panel fields ({id, title, link, status},
  *  stage, last_bot_touch, stalled, product_link) and adds name, received, blockers, open_cards, stalled_reason and linear_state. */
 export function plannerGlance(db: DatabaseSync, cfg: PlannerGlanceConfig, b: Json, now: Date, prs: Json[] = []): Json[] {
@@ -210,6 +214,7 @@ export function plannerGlance(db: DatabaseSync, cfg: PlannerGlanceConfig, b: Jso
   const replySeen = new Set((db.prepare('SELECT card_id FROM slack_reply_seen').all() as { card_id: string }[]).map((r) => r.card_id));
   const woken: Json[] = (db.prepare("SELECT bot, item_key, woken_at, retries FROM wake_targets WHERE state = 'waiting'").all() as Json[]).map((w) => ({ ...w, bot: BOARD_BOTS.find((b) => b.toLowerCase() === String(w.bot).toLowerCase()) ?? w.bot }));
   const nudges = lastNudges(db);
+  const notes = lastNotes(db);
   const livePr = openPrByTicket(prs);
   let routedAt: string | null = null;
   try {
@@ -302,7 +307,7 @@ export function plannerGlance(db: DatabaseSync, cfg: PlannerGlanceConfig, b: Jso
     const open_cards = openCards.map((d) => ({ id: d.id, title: d.title ?? d.question ?? d.id }));
     out.push({
       nudge: nudge && { ...nudge, emphasized: nudgeEmphasized(events, { stalled, nudge }, now) }, progress: ticketProgress(events, { blockers, stalled }, now),
-      nudged: Object.fromEntries(BOARD_BOTS.flatMap((b) => (nudges.has(`${id}|${b}`) ? [[b, nudges.get(`${id}|${b}`)]] : []))), nudged_at: nudgedAt, nudge_ready_at: nudgedAt ? new Date(Date.parse(nudgedAt) + NUDGE_COOLDOWN_MS).toISOString() : null, nudge_unanswered: nudgeUnanswered,
+      nudged: Object.fromEntries(BOARD_BOTS.flatMap((b) => (nudges.has(`${id}|${b}`) ? [[b, nudges.get(`${id}|${b}`)]] : []))), nudged_at: nudgedAt, nudge_ready_at: nudgedAt ? new Date(Date.parse(nudgedAt) + NUDGE_COOLDOWN_MS).toISOString() : null, nudge_unanswered: nudgeUnanswered, noted_at: notes.get(id) ?? null,
       ...(pr ? { pr: prBrief(pr) } : {}),
       id, name, title: parts.join(' · '), link: lin?.url || `${LINEAR}${id}`, status: stalled ? `${label} · stalled` : label, stage, ...(stageSource ? { stage_source: stageSource } : {}), received, blockers,
       open_cards, last_bot_touch: touch, stalled, stalled_reason: reason,
