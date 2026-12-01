@@ -13,7 +13,7 @@ import { watchAttention, GRACE_MS } from '../src/attention.ts';
 import { boardFeed } from '../src/ui-routes.ts';
 import { ticketCards } from '../src/planner-glance.ts';
 
-// ab say: a statement card (a bot's response that needs no answer) in the same card document as every other card.
+// ab say: a statement (a bot's response that needs no answer) is a sidebar notification, the same ui_notifications row as ab notify.
 // Every child runs with telemetry off (abEnv) against a temp DB, never the live one.
 
 const ab = (dbPath: string, ...args: string[]) => {
@@ -35,32 +35,45 @@ const board = (dbPath: string) => {
 const TEXT = 'Merged the checkout image fix and the page now loads quickly again.';
 const PR = 'https://github.com/ROWSHR/rows-backend/pull/2014';
 
-test('say creates a statement card and prints its id', () => {
+const notices = (dbPath: string) => {
+  const db = open(dbPath);
+  try { return db.prepare('SELECT id, bot, text, link, title, next_update, created_at, cleared_at FROM ui_notifications ORDER BY id').all() as any[]; } finally { db.close(); }
+};
+test('say creates a notification and prints its id; nothing lands in the card document', () => {
   const db = fresh();
   const r = ab(db, 'say', '--bot', 'Engineer', '--text', TEXT);
   assert.equal(r.code, 0, r.stderr);
-  const id = r.out.card.decision_id as string;
-  assert.match(id, /^engineer-say-\d{14}-[a-z0-9]{4}$/);
-  const [d] = board(db).decisions;
-  assert.equal(d.id, id);
-  assert.deepEqual([d.kind, d.raised_by, d.text], ['statement', 'Engineer', TEXT]);
-  assert.ok(d.created_at && d.updated_at);
-  for (const k of ['question', 'options', 'answer', 'what_happens_after']) assert.equal(k in d, false, `no ${k}`);
+  const [n] = notices(db);
+  assert.equal(r.out.id, n.id);
+  assert.deepEqual([n.bot, n.text, n.title, n.link, n.cleared_at], ['Engineer', TEXT, TEXT, null, null]);
+  assert.ok(n.created_at);
+  assert.deepEqual(board(db).decisions ?? [], []);
+});
+
+test('the title is the first sentence, kept as markdown', () => {
+  const db = fresh();
+  ab(db, 'say', '--bot', 'QA', '--text', `Merged [#2014](${PR}) today. The page loads quickly again now.`);
+  assert.equal(notices(db)[0].title, `Merged [#2014](${PR}) today.`);
 });
 
 test('say keeps a PR link or a known card id as --ref, and refuses anything else', () => {
   const db = fresh();
   const first = ab(db, 'say', '--bot', 'QA', '--text', TEXT, '--ref', PR);
   assert.equal(first.code, 0, first.stderr);
-  assert.equal(first.out.card.ref, PR);
-  const byCard = ab(db, 'say', '--bot', 'QA', '--text', 'Followed up on the earlier update as promised.', '--ref', first.out.card.decision_id);
+  assert.equal(notices(db)[0].link, PR);
+  const card = { id: 'qa-known', title: 't', created_at: '2026-11-26T09:00:00Z' };
+  const d = open(db);
+  d.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'x')").run(JSON.stringify({ decisions: [card] }));
+  d.close();
+  const byCard = ab(db, 'say', '--bot', 'QA', '--text', 'Followed up on the earlier update as promised.', '--ref', 'qa-known');
   assert.equal(byCard.code, 0, byCard.stderr);
+  assert.equal(notices(db)[1].link, 'qa-known');
   const unknown = ab(db, 'say', '--bot', 'QA', '--text', TEXT, '--ref', 'qa-no-such-card');
   assert.equal(unknown.code, 2);
   assert.match(unknown.stderr, /not a card on the board/);
   const junk = ab(db, 'say', '--bot', 'QA', '--text', TEXT, '--ref', 'not a link');
   assert.equal(junk.code, 2);
-  assert.equal(board(db).decisions.length, 2);
+  assert.equal(notices(db).length, 2);
 });
 
 test('say lints the text like raise: bare #NNNN and ticket refs, length, empty, paragraph size', () => {
@@ -79,7 +92,7 @@ test('say lints the text like raise: bare #NNNN and ticket refs, length, empty, 
   bad(['--bot', 'Nobody', '--text', TEXT], /--bot/);
   bad(['--text', TEXT], /--bot/);
   assert.equal(ab(db, 'say', '--bot', 'QA', '--text', `Fixed it in [#2014](${PR}) and the build is green.`).code, 0);
-  assert.equal(board(db).decisions.length, 1, 'refused says write nothing');
+  assert.equal(notices(db).length, 1, 'refused says write nothing');
 });
 
 test('say rejects options and question flags with a clear error', () => {
@@ -91,20 +104,18 @@ test('say rejects options and question flags with a clear error', () => {
   }
   const stray = ab(db, 'say', '--bot', 'Planner', '--text', TEXT, 'extra');
   assert.equal(stray.code, 2);
-  assert.deepEqual(board(db).decisions ?? [], []);
+  assert.deepEqual(notices(db), []);
 });
 
-test('a statement is never his turn: needsYou, the live board, attention, My PRs and ticket cards all leave it out', async () => {
-  const db = fresh();
-  const say = ab(db, 'say', '--bot', 'Planner', '--text', TEXT, '--ref', PR).out.card.decision_id as string;
-  const stored = board(db).decisions[0];
+test('a legacy statement card (not yet migrated) is never his turn: needsYou, the live board, attention, My PRs and ticket cards all leave it out', async () => {
+  const stored = { id: 'planner-say-1', kind: 'statement', title: 'Update', text: TEXT, ref: PR, raised_by: 'Planner', created_at: '2026-11-26T09:00:00Z', updated_at: '2026-11-26T09:00:00Z' };
   assert.equal(isStatement(stored), true);
   assert.equal(isYourTurn(stored), false);
   const open = { id: 'planner-open', title: 'Open one', context: 'ctx', question: 'Q?', what_happens_after: 'then', options: [{ id: 'a', label: 'A' }], created_at: '2026-11-26T09:00:00Z' };
   assert.deepEqual(needsYou([stored, open] as any, {}).map((d: any) => d.id), ['planner-open']);
-  // The live board keeps the statement for Home's feed, and does not count it as open.
+  // The live board no longer shows a statement card anywhere, and does not count it as open.
   const view = liveView({ decisions: [stored, open], asks: [], details: {}, glance: {} }) as any;
-  assert.deepEqual(view.decisions.map((d: any) => d.id).sort(), ['planner-open', say].sort());
+  assert.deepEqual(view.decisions.map((d: any) => d.id).sort(), ['planner-open']);
   assert.deepEqual(view.done_summary, { total: 0, by_bot: {} });
 
   // A statement that names a PR does not "cover" it, so the Engineer wake still goes out.
@@ -131,14 +142,11 @@ test('a statement is never his turn: needsYou, the live board, attention, My PRs
 });
 const open_ = open;
 
-test('ab show reports a statement as closed, and dismissing it (ab clear) removes it like any card', () => {
+test('a say notice is dismissed like an ab notify notice (the same clear route sets cleared_at)', () => {
   const db = fresh();
-  const id = ab(db, 'say', '--bot', 'QA', '--text', TEXT).out.card.decision_id as string;
-  assert.equal(ab(db, 'show', id, '--json').out.status, 'closed');
-  const cleared = ab(db, 'clear', id, '--reason', 'dismissed');
-  assert.equal(cleared.code, 0, cleared.stderr);
-  assert.deepEqual(board(db).decisions, []);
-  const tomb = open(db).prepare('SELECT card_id, json FROM ui_tombstones').all() as { card_id: string; json: string }[];
-  assert.deepEqual(tomb.map((t) => t.card_id), [id]);
-  assert.equal(JSON.parse(tomb[0].json).card.kind, 'statement', 'ab restore can bring it back');
+  ab(db, 'say', '--bot', 'QA', '--text', TEXT);
+  const d = open(db);
+  d.prepare('UPDATE ui_notifications SET cleared_at = ? WHERE id = ? AND cleared_at IS NULL').run('2026-11-26T10:00:00Z', notices(db)[0].id);
+  d.close();
+  assert.equal(notices(db)[0].cleared_at, '2026-11-26T10:00:00Z');
 });

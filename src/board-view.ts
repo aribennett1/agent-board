@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { isStatement } from './card-lifecycle.ts';
 import { allFindingsAnswered, buildTopics, choiceText, diffBoard, fingerprint, flattenBoard, isPerFindingReview, needsYou, prPath, sameSha, slug, staleContext } from './ui-modules.ts';
 
 // What GET /__ab/board sends by default: only what Eric can see without opening "Show done". Done topics (the same
@@ -100,8 +99,7 @@ export function liveView(b: Json): Json {
   // A topic's own key can be an item it merged into (ticket:PROJ-n); the card shows that item's details.
   const shown = new Set(topics.flatMap((t) => [t.key, ...t.keys]).filter((k) => !hiddenKeys.has(k)));
   // A card stays when a topic shows it or it is open; cards no topic shows (superseded, stale) are not rendered anywhere.
-  // Statements (ab say) are never open or in a topic, but they are what Home's per-bot feed shows until he dismisses them.
-  const decisions = all.filter((d) => shown.has(`decision:${d.id}`) || openIds.has(String(d.id)) || isStatement(d));
+  const decisions = all.filter((d) => shown.has(`decision:${d.id}`) || openIds.has(String(d.id)));
   const kept = new Set(decisions.map((d) => String(d.id)));
   const groups = new Set(decisions.flatMap((d) => [d.group, d.card_ref].filter(Boolean).map(String)));
   const details: Json = {};

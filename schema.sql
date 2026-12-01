@@ -168,7 +168,7 @@ CREATE TABLE IF NOT EXISTS ui_item_read (
   read_at TEXT NOT NULL
 );
 
--- Status notes from the bots (ab notify). Clearing one never wakes a bot.
+-- Status notes from the bots (ab notify) and statements (ab say, which also sets title: the first sentence, and link: the ref). Clearing one never wakes a bot.
 CREATE TABLE IF NOT EXISTS ui_notifications (
   id INTEGER PRIMARY KEY,
   bot TEXT NOT NULL,
@@ -176,7 +176,8 @@ CREATE TABLE IF NOT EXISTS ui_notifications (
   next_update TEXT,
   link TEXT,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-  cleared_at TEXT
+  cleared_at TEXT,
+  title TEXT
 );
 
 -- Tickets and PRs for My tickets, My PRs and Others' PRs: fetched by the board server itself (src/feed.ts), never written by a bot.
@@ -222,7 +223,8 @@ CREATE TABLE IF NOT EXISTS archive_ui_notifications (
   link TEXT,
   created_at TEXT NOT NULL,
   cleared_at TEXT,
-  archived_at TEXT NOT NULL
+  archived_at TEXT NOT NULL,
+  title TEXT
 );
 
 -- My PRs that need work (changes requested, failing checks, open reviewer threads) while no open card names them.

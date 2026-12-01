@@ -79,7 +79,6 @@ import { useNow } from "./useNow";
 import { needsYou } from "./visibility";
 import { useNeedsYouBadge } from "./needsYouBadge";
 import { sameSha, staleContext } from "./triage";
-import { isStatement } from "./cardLifecycle";
 import { TriageQueue } from "./TriageQueue";
 import { WEBHOOK_CONFIGURED } from "./config";
 import { useSidebarWidth } from "./useSidebarWidth";
@@ -409,16 +408,6 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
         });
     },
     [delivery, notRelevant],
-  );
-
-  // Dismiss a statement (ab say): it asked nothing, so nobody is told; it is cleared like any card (ab clear) and leaves the board.
-  const dismissStatement = useCallback(
-    (d: Decision) =>
-      window
-        .fetch(CLEAR_PATH, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: d.id }) })
-        .then((r) => r.ok)
-        .catch(() => false),
-    [],
   );
 
   // A card's not relevant state ends once the live board no longer has it open (cleared, or answered meanwhile).
@@ -1244,8 +1233,6 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
             </header>
             <Conversation
               topics={topics}
-              statements={board.decisions.filter(isStatement)}
-              onDismissStatement={dismissStatement}
               reviewKey={reviewKeyOf}
               briefs={board.briefs}
               details={details}

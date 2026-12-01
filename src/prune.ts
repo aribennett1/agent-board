@@ -104,7 +104,7 @@ export function applyPrune(db: DatabaseSync, plan: PrunePlan, now: Date, writeBo
     }
     for (const ids of chunk(plan.notificationIds)) {
       const q = ids.map(() => '?').join(',');
-      db.prepare(`INSERT OR IGNORE INTO archive_ui_notifications (id, bot, text, next_update, link, created_at, cleared_at, archived_at) SELECT id, bot, text, next_update, link, created_at, cleared_at, ? FROM ui_notifications WHERE id IN (${q})`).run(at, ...ids);
+      db.prepare(`INSERT OR IGNORE INTO archive_ui_notifications (id, bot, text, next_update, link, created_at, cleared_at, archived_at, title) SELECT id, bot, text, next_update, link, created_at, cleared_at, ?, title FROM ui_notifications WHERE id IN (${q})`).run(at, ...ids);
       db.prepare(`DELETE FROM ui_notifications WHERE id IN (${q})`).run(...ids);
     }
     writeBoard();

@@ -365,6 +365,8 @@ export type BoardNotification = {
   text: string;
   next_update?: string | null;
   link?: string | null;
+  // ab say: the first sentence of the text, shown as the title line; the link is then the statement's ref (an https link or a card id).
+  title?: string | null;
   created_at: string;
   cleared_at?: string | null;
 };

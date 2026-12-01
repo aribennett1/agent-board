@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import type { BoardNotification } from "./data/types";
 import { TIME_ZONE } from "./config";
-import { Markdown } from "./markdown";
+import { Markdown, RichText } from "./markdown";
 import { Badge } from "./Badge";
 import { isBoardBot, botPillClass } from "./raisedBy";
 import { dismissedIds, getSharedOutbox, NOTIFICATIONS_CLEAR_PATH } from "./outbox";
@@ -52,6 +52,18 @@ async function postClear(body: { id: number } | { all: true } | { ids: number[] 
 
 const initial = (bot: string) => (bot.trim()[0] ?? "?").toUpperCase();
 const avatarClass = (bot: string) => (isBoardBot(bot) ? botPillClass(bot).replace("bot-pill ", "") : "bot-pill-grok");
+
+/** The text left to show under a title line: the title is the text's own first sentence, so it is not repeated. A cut title
+ *  (ends with an ellipsis) continues the body with one. Text that does not start with the title is shown whole. */
+export function bodyAfterTitle(text: string, title?: string | null): string {
+  const t = text.trim();
+  if (!title) return t;
+  const cut = title.endsWith("…");
+  const stem = cut ? title.slice(0, -1) : title;
+  if (!stem || !t.startsWith(stem)) return t;
+  const rest = t.slice(stem.length).trim();
+  return cut && rest ? `…${rest}` : rest;
+}
 
 export function Notifications({ items, now = new Date() }: { items: BoardNotification[]; now?: Date }) {
   const [hidden, setHidden] = useState<Set<number>>(() => new Set());
@@ -131,13 +143,22 @@ export function Notifications({ items, now = new Date() }: { items: BoardNotific
                   <strong className={`notice-bot ${avatarClass(n.bot)}`}>{n.bot}</strong>
                   <time dateTime={n.created_at}>{noticeTime(n.created_at, now)}</time>
                 </p>
-                <Markdown text={n.text} className="md notice-text" />
+                {n.title && (
+                  <p className="notice-title">
+                    <RichText text={n.title} k={`nt-${n.id}`} className="md md-frag" />
+                  </p>
+                )}
+                {bodyAfterTitle(n.text, n.title) && <Markdown text={bodyAfterTitle(n.text, n.title)} className="md notice-text" />}
                 {n.next_update && <p className="notice-next">Next update by {n.next_update}</p>}
                 {n.link && (
                   <p className="notice-link">
-                    <a href={n.link} target="_blank" rel="noopener noreferrer">
-                      {n.link}
-                    </a>
+                    {/^https?:\/\//.test(n.link) ? (
+                      <a href={n.link} target="_blank" rel="noopener noreferrer">
+                        {n.link}
+                      </a>
+                    ) : (
+                      <span>About card {n.link}</span>
+                    )}
                   </p>
                 )}
               </div>

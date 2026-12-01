@@ -37,10 +37,11 @@
 //     must say what actually happens on GitHub (edit, or delete and re-post), not that the answer only goes to ops.
 //     Recommendations are shown, never preselected. Dr. Assistant cards are not required to have triage fields.
 //   ab say --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." [--ref <card id or PR/ticket link>]
-//                                                      A STATEMENT card: a bot's response that needs no answer (kind "statement" in the same card document).
-//                                                      Prints the new card id (card.decision_id). Text lint like raise: required, 800 chars, 280 per paragraph,
-//                                                      ticket/PR mentions as markdown links. --options/--question and other raise-only flags exit 2. Never counts
-//                                                      as waiting on Eric (isOpen/isYourTurn exclude it); Home shows it in the bot's feed and he dismisses it (ab clear).
+//                                                      A STATEMENT: a bot's response that needs no answer, stored as a sidebar NOTIFICATION (the same notice
+//                                                      as ab notify, plus a first-sentence title; --ref is kept as its link, https or a card id). Prints the
+//                                                      new notice id (id). Text lint like raise: required, 800 chars, 280 per paragraph, ticket/PR mentions as
+//                                                      markdown links. --options/--question and other raise-only flags exit 2. Never counts as waiting on Eric;
+//                                                      he dismisses it in the sidebar like any notice. Storage mode only.
 //   ab raise --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> '<json>'
 //                                                      --bot (or raised_by in the JSON) is required. The card id must start
 //                                                      with that bot's prefix: planner-, qa-, engineer-, eggbot-, grok-.
@@ -308,6 +309,7 @@ import { backfillAnswers, declinedHit, hydrateRows, isDeclinedRow, migrateCards,
 import { writeDecision } from "../src/review-decline.ts";
 import { adoptBot, boardOp, instrumentCli, openTelemetryDb, setRefusalRule, telemetryDbPath, telemetryDisabled } from "../src/telemetry.ts";
 import { logEvent, notifyEvent } from "../src/ticket-events.ts";
+import { firstSentence } from "../src/first-sentence.ts";
 import { parseSpikeVerdict, saveSpikeVerdict, SPIKE_VERDICT_USAGE } from "../src/spike-verdict.ts";
 import { parseQaEscape, parseQaRecord, QA_ESCAPE_USAGE, QA_RECORD_USAGE, saveQaEscape, saveQaRecord } from "../src/qa-record.ts";
 import { turnHooks } from "../src/telemetry-turns.ts";
@@ -335,6 +337,11 @@ function sql() {
   const cols = sqlDb.prepare("PRAGMA table_info(ui_notifications)").all().map((c) => c.name);
   if (cols.includes("read_at") && !cols.includes("cleared_at")) sqlDb.exec("ALTER TABLE ui_notifications RENAME COLUMN read_at TO cleared_at");
   else if (cols.length && !cols.includes("cleared_at")) sqlDb.exec("ALTER TABLE ui_notifications ADD COLUMN cleared_at TEXT");
+  // title: the first sentence of a statement (ab say); null for an ab notify note. Idempotent on every open, like src/db.ts.
+  for (const t of ["ui_notifications", "archive_ui_notifications"]) {
+    const c = sqlDb.prepare(`PRAGMA table_info(${t})`).all().map((x) => x.name);
+    if (c.length && !c.includes("title")) sqlDb.exec(`ALTER TABLE ${t} ADD COLUMN title TEXT`);
+  }
   return sqlDb;
 }
 const docGet = (key) => sql().prepare("SELECT json FROM ui_doc WHERE key = ?").get(key)?.json;
@@ -1430,8 +1437,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     ...(asAssistant ? { section: "assistant", bot: d.bot, rule: d.rule, ...(d.seen ? { seen: d.seen } : {}), ...(d.proposed_fix ? { proposed_fix: d.proposed_fix } : {}), ...(d.fixes ? { fixes: d.fixes } : {}) } : {}),
     footer: "Also on your Action Board: http://" + HOST + ":" + PORT + (asAssistant ? "/#assistant" : "") + " (" + d.id + ")" } }, null, 2));
 } else if (cmd === "say") {
-  // ab say --bot <name> --text "..." [--ref <card id or PR/ticket link>]: a STATEMENT card, a bot's response that needs no answer.
-  // Same card document and lifecycle as raise (kind: "statement"); never counted as waiting on Eric; he dismisses it (ab clear).
+  // ab say --bot <name> --text "..." [--ref <card id or PR/ticket link>]: a bot's response that needs no answer, stored as a sidebar
+  // NOTIFICATION (the same ui_notifications row and lifecycle as ab notify, plus a first-sentence title). Never a card, never waits on Eric.
   const NO_QUESTION = ["--options", "--option", "--question", "--multi", "--multiSelect", "--allow-custom", "--priority", "--what-happens-after", "--context", "--title"];
   for (const a of args) if (NO_QUESTION.includes(a.split("=")[0])) die(2, "say: " + a.split("=")[0] + " is not allowed: a statement has no options and no question (use ab raise to ask Eric something)", "say_has_question");
   const sayBot = flag(args, "--bot"), sayText = flag(args, "--text"), sayRef = flag(args, "--ref");
@@ -1447,19 +1454,17 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const linkErr = cardTicketLinkError({ text });
   if (linkErr) die(2, "say: " + linkErr, "ticket_link");
   if (sayRef !== undefined && !(isHttp(sayRef) && !/\s/.test(sayRef)) && !ID_RE.test(sayRef)) die(2, "say: --ref must be an https link (PR or ticket) or the id of a card on the board", "bad_ref");
+  if (!SQL) die(2, "say: needs the SQLite board (unset AB_FILE)");
   lock();
   const f = load();
   if (sayRef !== undefined && !isHttp(sayRef) && !cardKnown(f.b, sayRef)) die(2, "say: --ref " + sayRef + " is not a card on the board; give its link instead", "bad_ref");
-  const now = new Date();
-  const stamp = now.toISOString().replace(/\D/g, "").slice(0, 14);
-  const id = prefixesFor(sayBot)[0] + "say-" + stamp + "-" + Math.random().toString(36).slice(2, 6).padEnd(4, "0");
-  const title = text.split(/\n/)[0].replace(/^\s*(?:[-*]|\d+\.)\s+/, "").slice(0, 60).trim();
-  f.b.decisions.push({ id, title: title || "Update", kind: "statement", text, ...(sayRef !== undefined ? { ref: sayRef } : {}), raised_by: sayBot, created_at: now.toISOString(), updated_at: now.toISOString() });
-  save(f, f.b);
-  const live = await waitServed((b) => b.decisions.some((x) => x.id === id));
-  log({ op: "say", id, live, kind: "statement" });
-  if (!live) die(3, "written to the board but the live board at " + URL_ + " does not serve it. Is the board server running (npm start)?");
-  console.log(JSON.stringify({ ok: true, board: "live", card: { decision_id: id, kind: "statement", text, ...(sayRef !== undefined ? { ref: sayRef } : {}) } }, null, 2));
+  const at = new Date().toISOString();
+  const title = firstSentence(text);
+  const r = sql().prepare("INSERT INTO ui_notifications (bot, text, link, title, created_at) VALUES (?, ?, ?, ?, ?)").run(sayBot, text, sayRef ?? null, title, at);
+  const id = Number(r.lastInsertRowid);
+  notifyEvent(sql(), { id, bot: sayBot, text, link: sayRef ?? null, created_at: at });
+  log({ op: "say", id, kind: "notice" });
+  console.log(JSON.stringify({ ok: true, id, bot: sayBot, title, text, ref: sayRef ?? null, created_at: at }));
 } else if (cmd === "answer") {
   const by = flag(args, "--by"), at = flag(args, "--at") || new Date().toISOString(), custom = flag(args, "--custom");
   const action = flag(args, "--action");

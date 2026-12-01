@@ -20,8 +20,6 @@ import type { HistoryMsg } from "./topics";
 import { authorOf, sortReviews, type ReviewKey } from "./reviewSort";
 import { SortLabel, useReviewSort } from "./ReviewSortControl";
 import { loadMoreDone, useDoneInfo } from "./useLiveBoard";
-import { StatementFeed, statementsOf } from "./StatementFeed";
-import { raisedByOf } from "./raisedBy";
 
 // The landing view (t102u): one card per topic (ticket, PR or plan). Each card says what it is, what's happening and
 // who has the ball, then "Your turn" with only the open questions (context inline, options, own words + mic), answered
@@ -548,7 +546,7 @@ export function scrollToTop() {
   }
 }
 
-function BotSection({ name, open, collapsed, onToggle, topics, card, reviewKey, statements, onDismissStatement }: { statements?: Decision[]; onDismissStatement?: (d: Decision) => Promise<boolean> | void; name: string; open: number; collapsed: boolean; onToggle: () => void; topics: Topic[]; card: (t: Topic, row?: boolean) => ReactNode; reviewKey?: (t: Topic) => ReviewKey | undefined }) {
+function BotSection({ name, open, collapsed, onToggle, topics, card, reviewKey }: { name: string; open: number; collapsed: boolean; onToggle: () => void; topics: Topic[]; card: (t: Topic, row?: boolean) => ReactNode; reviewKey?: (t: Topic) => ReviewKey | undefined }) {
   const [sort, pickSort] = useReviewSort();
   const [showProgress, setShowProgress] = useState(false);
   const [showDone, setShowDone] = useState(false);
@@ -624,7 +622,6 @@ function BotSection({ name, open, collapsed, onToggle, topics, card, reviewKey, 
       {!collapsed && (
         <div className="bot-section-body">
           {!qa && rows}
-          {statements && statements.length > 0 && <StatementFeed statements={statements} onDismiss={onDismissStatement} />}
           {groups}
         </div>
       )}
@@ -632,7 +629,7 @@ function BotSection({ name, open, collapsed, onToggle, topics, card, reviewKey, 
   );
 }
 
-export function Conversation({ topics, onOpen, briefs, details, chrome, reviewKey, statements, onDismissStatement, ...a }: { statements?: Decision[]; onDismissStatement?: (d: Decision) => Promise<boolean> | void; reviewKey?: (t: Topic) => ReviewKey | undefined; topics: Topic[]; onOpen: (itemKey: string) => void; briefs?: Record<string, Brief>; details?: Record<string, ItemDetail>; chrome?: DecisionChrome } & Answerers) {
+export function Conversation({ topics, onOpen, briefs, details, chrome, reviewKey, ...a }: { reviewKey?: (t: Topic) => ReviewKey | undefined; topics: Topic[]; onOpen: (itemKey: string) => void; briefs?: Record<string, Brief>; details?: Record<string, ItemDetail>; chrome?: DecisionChrome } & Answerers) {
   const [sent, setSent] = useState<Record<string, string>>({});
   const [sentTo, setSentTo] = useState<Record<string, string>>({});
   const [collapsed, setCollapsed] = useState<string[]>(loadCollapsed);
@@ -659,9 +656,7 @@ export function Conversation({ topics, onOpen, briefs, details, chrome, reviewKe
   };
   const nameOf = (t: Topic) => t.raisedBy ?? UNKNOWN;
   const doneInfo = useDoneInfo();
-  const feed = statementsOf(statements ?? []);
-  const feedOf = (n: string) => feed.filter((d) => (raisedByOf(d, details) ?? UNKNOWN) === n);
-  const names = SECTION_ORDER.filter((n) => topics.some((t) => nameOf(t) === n) || (doneInfo.summary?.by_bot?.[n] ?? 0) > 0 || feedOf(n).length > 0);
+  const names = SECTION_ORDER.filter((n) => topics.some((t) => nameOf(t) === n) || (doneInfo.summary?.by_bot?.[n] ?? 0) > 0);
   return (
     <div className="view convo">
       <p className="convo-summary" role="status">
@@ -678,8 +673,6 @@ export function Conversation({ topics, onOpen, briefs, details, chrome, reviewKe
           topics={topics.filter((t) => nameOf(t) === n)}
           card={card}
           reviewKey={n === "QA" ? reviewKey : undefined}
-          statements={feedOf(n)}
-          onDismissStatement={onDismissStatement}
         />
       ))}
     </div>

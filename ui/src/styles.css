@@ -3664,11 +3664,5 @@ body.has-offline-banner { padding-top: 34px; }
 .event-list .event-bot { font-weight: 600; min-width: 5.5em; }
 .event-list .event-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 
-/* Statement cards (ab say): a compact, newest-first feed of a bot's updates in its Home section. */
-.statement-feed { margin: 8px 0 12px; }
-.statement-feed-head { margin: 0 0 6px; font-size: 0.8rem; font-weight: 600; opacity: 0.7; }
-.statement.card-shell { padding: 6px 10px; margin: 0 0 6px; }
-.statement .statement-title { flex: 1; min-width: 0; font-size: 0.9rem; overflow: hidden; text-overflow: ellipsis; }
-.statement .statement-at { font-size: 0.75rem; opacity: 0.6; white-space: nowrap; }
-.statement .statement-dismiss { padding: 2px 8px; font-size: 0.75rem; }
-.statement .statement-text, .statement .statement-ref { margin: 6px 0 0; font-size: 0.9rem; }
+/* A statement notice (ab say) has a first-sentence title line above its markdown text. */
+.notice-title { margin: 0 0 2px; font-weight: 600; }

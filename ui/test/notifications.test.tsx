@@ -13,6 +13,7 @@ const note = (id: number, extra: Partial<BoardNotification> = {}): BoardNotifica
   text: extra.text ?? `Update ${id}`,
   next_update: extra.next_update ?? null,
   link: extra.link ?? null,
+  title: extra.title ?? null,
   created_at: extra.created_at ?? `2026-11-26T17:0${id}:00.000Z`,
   cleared_at: extra.cleared_at ?? null,
 });
@@ -22,6 +23,27 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+describe("Notifications feed: statements (ab say)", () => {
+  it("renders the title as inline markdown (links clickable), the rest of the text once, and the ref link", () => {
+    const text = "Merged [PR #7](https://github.com/o/r/pull/7) today. Second **sentence** here.";
+    render(<Notifications items={[note(1, { text, title: "Merged [PR #7](https://github.com/o/r/pull/7) today.", link: "https://github.com/o/r/pull/9" })]} now={now} />);
+    const row = document.querySelector<HTMLElement>("[data-notice-id]")!;
+    expect(row.querySelector(".notice-title a")?.getAttribute("href")).toBe("https://github.com/o/r/pull/7");
+    expect(row.querySelector(".notice-text")?.textContent).toBe("Second sentence here.");
+    expect(row.textContent!.match(/Merged/g)).toHaveLength(1);
+    expect(row.querySelector(".notice-link a")?.getAttribute("href")).toBe("https://github.com/o/r/pull/9");
+  });
+  it("a one-sentence statement shows only the title; a card-id ref is plain text; a plain notify note has no title line", () => {
+    render(<Notifications items={[note(1, { text: "All done.", title: "All done.", link: "qa-1" }), note(2, { text: "Plain note." })]} now={now} />);
+    const [a, b] = [...document.querySelectorAll<HTMLElement>("[data-notice-id]")];
+    expect(a.querySelector(".notice-text")).toBeNull();
+    expect(a.querySelector(".notice-link a")).toBeNull();
+    expect(a.querySelector(".notice-link")?.textContent).toContain("qa-1");
+    expect(b.querySelector(".notice-title")).toBeNull();
+    expect(b.querySelector(".notice-text")?.textContent).toBe("Plain note.");
+  });
 });
 
 describe("Notifications feed", () => {
