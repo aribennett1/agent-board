@@ -509,7 +509,14 @@ export function groupLinkError(d: any) {
   }
   const g = parseGroup(d.group);
   if (!g) return { rule: "missing_group", msg: "group is required and must be a ticket key (ROWS-1234) or a PR (#1234 or repo#1234), or bots/setup (or left out) for a bot-setup card" };
-  if (!url) return { rule: "missing_link", msg: "card_ref (or link) is required: a Linear URL for a ticket group, or a GitHub URL for a PR group" };
+  if (!url) {
+    // The link follows from the group for a ticket or a rows-backend PR, so fill it in instead of refusing (Planner left it out, Dec 1 2026).
+    const derived = g.kind === "ticket" ? "https://linear.app/rows/issue/" + g.key
+      : (!g.repo || g.repo.toLowerCase() === "rows-backend") ? "https://github.com/ROWSHR/rows-backend/pull/" + g.number : "";
+    if (!derived) return { rule: "missing_link", msg: "card_ref (or link) is required: a Linear URL for a ticket group, or a GitHub URL for a PR group" };
+    d.card_ref = derived;
+    return null;
+  }
   if (g.kind === "ticket") {
     const m = /^https:\/\/linear\.app\/rows\/issue\/(ROWS-\d+)(?:\/|$|\?)/i.exec(url);
     if (!m) return { rule: "bad_link", msg: "card_ref must be a Linear URL starting with https://linear.app/rows/issue/" + g.key };
@@ -569,7 +576,11 @@ export const EMPTY_BOARD = () => ({ updated_at: new Date(0).toISOString(), decis
 export function lintRaise(d: Json, cmd: string, opts: { statement?: boolean } = {}): Fail | null {
   const asAssistant = cmd === 'assistant';
   const statement = !!opts.statement && d.kind === 'statement';
-  if (!ID_RE.test(d.id || '')) return refuse('bad_id', 'id must be lowercase-kebab, 3-81 chars');
+  if (!ID_RE.test(d.id || '')) {
+    // Say which id failed and hand back a fixed one, so the bot retries right the first time (Planner sent an uppercase ticket key, Dec 1 2026).
+    const fixed = String(d.id ?? '').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/-+/g, '-').replace(/^-+|-+$/g, '').slice(0, 81);
+    return refuse('bad_id', 'id must be lowercase-kebab, 3-81 chars (got ' + JSON.stringify(String(d.id ?? '').slice(0, 100)) + ')' + (ID_RE.test(fixed) ? '; use "' + fixed + '"' : ''));
+  }
   if (d.options !== undefined && !Array.isArray(d.options)) return refuse('bad_options', 'options must be an array when set');
   d.options = Array.isArray(d.options) ? d.options : [];
   const freeText = d.allowCustom === true && d.options.length === 0;
