@@ -3732,6 +3732,10 @@ body.has-offline-banner { padding-top: 34px; }
 
 /* Pinned bot task table (TaskTable): sticky at the top of .content, an opaque band with a shadow below. */
 .inflight { position: sticky; top: 0; z-index: 5; background: var(--header); border-bottom: 1px solid var(--border); box-shadow: 0 8px 16px rgba(0, 0, 0, .18); padding: 8px 32px; }
+.inflight-resize { position: absolute; left: 0; right: 0; bottom: -4px; height: 8px; cursor: ns-resize; touch-action: none; z-index: 2; }
+.inflight-resize::after { content: ""; position: absolute; left: 50%; top: 3px; width: 48px; height: 3px; transform: translateX(-50%); border-radius: 2px; background: var(--border); }
+.inflight-resize:hover::after, .inflight-resize:focus-visible::after, .inflight.is-resizing .inflight-resize::after { background: var(--cobalt); }
+.inflight.is-resizing, .inflight.is-resizing * { cursor: ns-resize !important; user-select: none !important; }
 .inflight-top { position: relative; display: flex; align-items: baseline; gap: 10px; margin-bottom: 4px; }
 .inflight-h { margin: 0; font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--quiet); }
 .inflight-sub { font-size: 12px; color: var(--quiet); }
@@ -3741,7 +3745,7 @@ body.has-offline-banner { padding-top: 34px; }
 .task-key ul { list-style: none; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 5px; }
 .task-key li { display: flex; align-items: center; gap: 8px; }
 .task-key-ok { padding: 3px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2); color: var(--text); font-size: 12px; cursor: pointer; }
-.tasks-scroll { max-height: calc(9 * 32px + 26px); overflow-y: auto; overflow-x: hidden; }
+.tasks-scroll { overflow-y: auto; overflow-x: hidden; }
 table.tasks { width: 100%; border-collapse: collapse; table-layout: fixed; }
 table.tasks th { position: sticky; top: 0; z-index: 1; background: var(--header); color: var(--quiet); font-weight: 500; text-align: left; font-size: 10px; text-transform: uppercase; letter-spacing: .04em; padding: 4px 10px 5px 0; border-bottom: 1px solid var(--border); }
 table.tasks th.icon, table.tasks td.icon { width: 28px; padding-right: 4px; text-align: center; }

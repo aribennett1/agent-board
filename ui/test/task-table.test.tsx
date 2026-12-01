@@ -1,10 +1,31 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
-import { TaskTable } from "../src/TaskTable";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { TaskTable, titleAfterRef } from "../src/TaskTable";
+import { INFLIGHT_DEFAULT, INFLIGHT_KEY } from "../src/inflightHeight";
 import type { TaskRow } from "../src/data/types";
 
-afterEach(cleanup);
+// jsdom has no PointerEvent; stand one up on MouseEvent (as in sidebar-resize.test.tsx).
+if (typeof window.PointerEvent === "undefined") {
+  class PointerEventPolyfill extends MouseEvent {
+    pointerId: number;
+    constructor(type: string, init: PointerEventInit = {}) { super(type, init); this.pointerId = init.pointerId ?? 0; }
+  }
+  window.PointerEvent = PointerEventPolyfill as unknown as typeof PointerEvent;
+}
+
+// jsdom lays nothing out: report the table as CONTENT tall and the band's chrome as 60px.
+const CONTENT = 300;
+Object.defineProperty(HTMLElement.prototype, "offsetHeight", {
+  configurable: true,
+  get(this: HTMLElement) { return this.tagName === "TABLE" ? CONTENT : this.classList.contains("inflight") ? 60 : 0; },
+});
+
+beforeEach(() => {
+  window.localStorage.clear();
+  Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: 1000 });
+});
+afterEach(() => { cleanup(); document.body.style.userSelect = ""; document.body.style.cursor = ""; });
 
 const NOW = Date.parse("2026-11-10T15:00:00.000Z");
 const iso = (minAgo: number) => new Date(NOW - minAgo * 60_000).toISOString();
@@ -81,5 +102,111 @@ describe("TaskTable", () => {
     expect(container.querySelector("table")).toBeNull();
     expect(screen.getByText("Idle")).toBeTruthy();
     expect(screen.getByText("dr eggbot")).toBeTruthy();
+  });
+
+  describe("task cell ref", () => {
+    const cell = (r: TaskRow) => { const { container } = render(<TaskTable rows={[r]} now={NOW} />); return container.querySelector("td.task")!; };
+    it("does not repeat a ref the title already starts with", () => {
+      const td = cell(row("a", "working", { ref: "#2095", title: "#2095 review" }));
+      expect(td.textContent).toBe("#2095review"); // .num then the stripped title
+      expect(td.querySelector(".num")!.textContent).toBe("#2095");
+      expect(td.textContent!.match(/#2095/g)).toHaveLength(1);
+      expect(td.getAttribute("title")).toBe("#2095 review");
+    });
+    it("keeps both when the title does not include the ref", () => {
+      expect(cell(row("a", "working", { ref: "#2095", title: "review it" })).textContent).toBe("#2095review it");
+    });
+    it("shows only the styled ref when the title is exactly the ref", () => {
+      const td = cell(row("a", "working", { ref: "#2095", title: "#2095" }));
+      expect(td.textContent).toBe("#2095");
+      expect(td.querySelector(".num")).toBeTruthy();
+      expect(td.querySelector("a")?.getAttribute("href")).toBe("https://example.com/pull/101");
+    });
+    it("titleAfterRef strips case-insensitively with a colon or space, but not a longer ref", () => {
+      expect(titleAfterRef("rows-9: Fix it", "ROWS-9")).toBe("Fix it");
+      expect(titleAfterRef("#20951 x", "#2095")).toBe("#20951 x");
+      expect(titleAfterRef("Fix", null)).toBe("Fix");
+    });
+  });
+
+  describe("resize handle", () => {
+    const handle = () => screen.getByRole("separator", { name: "Resize In flight table" });
+    const scroll = () => document.querySelector<HTMLElement>(".tasks-scroll");
+    const ptr = (type: string, clientY: number) => act(() => {
+      handle().dispatchEvent(new PointerEvent(type, { pointerId: 1, button: 0, clientY, bubbles: true, cancelable: true }));
+    });
+    const drag = (from: number, to: number) => { ptr("pointerdown", from); ptr("pointermove", to); ptr("pointerup", to); };
+    const stored = () => JSON.parse(window.localStorage.getItem(INFLIGHT_KEY)!);
+
+    it("has an accessible horizontal separator and starts at the default, clamped to content", () => {
+      render(<TaskTable rows={rows} now={NOW} />);
+      expect(handle().getAttribute("aria-orientation")).toBe("horizontal");
+      expect(scroll()!.style.height).toBe(`${Math.min(INFLIGHT_DEFAULT, CONTENT)}px`);
+    });
+
+    it("drag up collapses to the header line (handle stays, key still works); drag down grows, clamped to content", () => {
+      const { container } = render(<TaskTable rows={rows} idle={["dr eggbot"]} now={NOW} />);
+      drag(500, 0);
+      expect(scroll()).toBeNull();
+      expect(container.querySelector("table")).toBeNull();
+      expect(screen.queryByText("Idle")).toBeNull();
+      expect(screen.getByText("5 active · 1 just finished")).toBeTruthy();
+      expect(handle()).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "What do the state icons mean?" }));
+      expect(screen.queryByRole("dialog")).toBeNull();
+
+      drag(0, 100);
+      expect(scroll()!.style.height).toBe("100px");
+      drag(100, 5000);
+      expect(scroll()!.style.height).toBe(`${CONTENT}px`);
+    });
+
+    it("sets ns-resize and is-resizing while dragging, then restores", () => {
+      const { container } = render(<TaskTable rows={rows} now={NOW} />);
+      ptr("pointerdown", 100);
+      expect(container.querySelector(".inflight")!.className).toContain("is-resizing");
+      expect(document.body.style.cursor).toBe("ns-resize");
+      ptr("pointerup", 100);
+      expect(container.querySelector(".inflight")!.className).not.toContain("is-resizing");
+      expect(document.body.style.cursor).toBe("");
+    });
+
+    it("caps at what the viewport leaves", () => {
+      Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: 300 });
+      render(<TaskTable rows={rows} now={NOW} />);
+      expect(scroll()!.style.height).toBe(`${300 - 60 - 8 - 80}px`);
+    });
+
+    it("saves only on pointer-up and restores on remount", () => {
+      const first = render(<TaskTable rows={rows} now={NOW} />);
+      ptr("pointerdown", 500);
+      ptr("pointermove", 400);
+      expect(window.localStorage.getItem(INFLIGHT_KEY)).toBeNull();
+      ptr("pointerup", 400);
+      const h = parseInt(scroll()!.style.height);
+      expect(stored()).toEqual({ height: h, last: h });
+      first.unmount();
+      render(<TaskTable rows={rows} now={NOW} />);
+      expect(scroll()!.style.height).toBe(`${h}px`);
+    });
+
+    it("double-click toggles collapsed and the last height", () => {
+      window.localStorage.setItem(INFLIGHT_KEY, JSON.stringify({ height: 150, last: 150 }));
+      render(<TaskTable rows={rows} now={NOW} />);
+      fireEvent.doubleClick(handle());
+      expect(scroll()).toBeNull();
+      expect(stored()).toEqual({ height: 0, last: 150 });
+      fireEvent.doubleClick(handle());
+      expect(scroll()!.style.height).toBe("150px");
+      expect(stored()).toEqual({ height: 150, last: 150 });
+    });
+
+    it("double-click from collapsed with no last uses the default", () => {
+      window.localStorage.setItem(INFLIGHT_KEY, JSON.stringify({ height: 0, last: null }));
+      render(<TaskTable rows={rows} now={NOW} />);
+      expect(scroll()).toBeNull();
+      fireEvent.doubleClick(handle());
+      expect(scroll()!.style.height).toBe(`${Math.min(INFLIGHT_DEFAULT, CONTENT)}px`);
+    });
   });
 });
