@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { DeliverOpts } from './deliver.ts';
-import { makeBotSend, NOTICE_TAIL, sendWake, shabbosGate, type WakeTarget } from './bot-wake.ts';
+import { etTime, makeBotSend, NOTICE_TAIL, sendWake, shabbosGate, type WakeTarget } from './bot-wake.ts';
 import { tx } from './board.ts';
 import { loadAttentionConfig, loadDbPath } from './config.ts';
 import { migratePrWatch, open } from './db.ts';
@@ -24,6 +24,8 @@ import { errText, ghRun, startPoller } from './gh.ts';
 //   `wakes` (task pr-watch) like dev-merge does. A wake sent in the last ABSORB_MS absorbs new events: they stay pending and ride
 //   in the next wake, so nothing is lost and Engineer is not woken twice in a row. A failed send leaves them pending for the next pass.
 //   Every attempt, ok or not, is also a row in bot_wake_log. An accepted wake is also a wake target per PR: src/rewake.ts wakes Engineer again if nothing from it lands on the board.
+// - The first time a check is seen failing, Eric also gets a board notification (one per PR per poll, Grok Bot) in the same transaction as its pr_watch_seen row,
+//   so it never repeats and does not depend on the wake being sent, absorbed or failing. Seeded backlog and --dry-run post nothing.
 // - Nothing runs from Friday 1 PM to Saturday 9 PM ET (shabbosGate); whatever happened meanwhile goes out in one wake after.
 // - `node --env-file-if-exists=.env src/pr-watch.ts --dry-run` prints what the next pass would send, on a throwaway copy of the DB.
 //   `--once` runs one real pass.
@@ -165,6 +167,16 @@ const metaGet = (db: DatabaseSync, key: string) => (db.prepare('SELECT value FRO
 /** What the wake shows besides author, link and snippet, kept with the row so a retry carries it too. */
 const detailOf = (f: Found) => JSON.stringify({ path: f.path, line: f.line, outdated: f.outdated, check: f.check, sha: f.sha, run: f.run });
 
+const MAX_NOTICE_CHECKS = 5;
+
+/** The board notice for the checks that just failed on one PR: short, Markdown, under the 800 character limit. */
+export function failNotice(link: string, number: number, checks: { name: string; run?: string }[], now: Date): string {
+  const label = (c: { name: string; run?: string }) => { const n = c.name.replace(/[\[\]\r\n]+/g, ' ').trim(); return c.run ? `[${n.slice(0, 80)}](${c.run})` : n.slice(0, 80); };
+  const shown = checks.slice(0, MAX_NOTICE_CHECKS).map(label).join(', ');
+  const more = checks.length > MAX_NOTICE_CHECKS ? ` and ${checks.length - MAX_NOTICE_CHECKS} more` : '';
+  return `[#${number}](${link}) ${shown}${more} failed at ${etTime(now)}. Engineer is on it.\n\n${NOTICE_TAIL}`;
+}
+
 /** One pass. Safe to run any number of times and after restarts. */
 export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend, deps: PrWatchDeps = {}): Promise<PrWatchResult> {
   const result: PrWatchResult = { prs: 0, failed: 0, found: 0, resent: 0, pending: 0, woke: false, items: [] };
@@ -194,6 +206,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
     const seen = !!db.prepare('SELECT 1 FROM pr_watch_prs WHERE pr = ?').get(key);
     const seed = firstRun && !seen; // while the first pass is unfinished, a PR it has not read yet is backlog too
     tx(db, () => {
+      const failedNow: { name: string; run?: string }[] = [];
       for (const f of eventsOf(data)) {
         if (ignore.has(f.author.toLowerCase())) continue;
         const quiet = seed && !f.open; // an open Bugbot thread is never seeded quietly
@@ -207,6 +220,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
           item(quiet ? 'seeded' : 'new');
           if (quiet) continue;
           result.found++;
+          if (f.kind === 'failed_check') failedNow.push({ name: f.check ?? f.snippet, run: f.run });
           prWatchFound({ pr: key, kind: f.kind, author: f.author, extId: f.ext_id, at, snippetState: f.kind === 'review' ? (/^(APPROVED|CHANGES_REQUESTED|COMMENTED|DISMISSED)\b/.exec(f.snippet)?.[1] ?? null) : null });
           continue;
         }
@@ -219,6 +233,11 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
           result.resent++;
           item('resent');
         } else item(row.delivery === 'seeded' ? 'seeded' : 'sent');
+      }
+      // Written with the seen rows: a failure is announced once, even if the wake is absorbed or never sent.
+      if (failedNow.length && !deps.dryRun) {
+        const link = info.get(key)!.link;
+        db.prepare('INSERT INTO ui_notifications (bot, text, next_update, link, created_at) VALUES (?, ?, ?, ?, ?)').run('Grok Bot', failNotice(link, ref.number, failedNow, now), null, link, at);
       }
       db.prepare('INSERT OR IGNORE INTO pr_watch_prs (pr, seeded_at) VALUES (?, ?)').run(key, at);
     });
