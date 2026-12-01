@@ -430,14 +430,18 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
   return result;
 }
 
-/** Close expired pr-watch wakes. Outcome comes from wake_targets for that wake (woken_at = sent_at): waiting act items are 'superseded', proved items 'acted', none 'nothing'. */
+/** Close expired pr-watch wakes. Outcome comes from act wake_targets on the PRs in event_ids (not woken_at, which a re-wake rewrites): waiting items are pass_through, proved items real_work, none nothing. */
 function closeExpiredWakes(db: DatabaseSync, cut: string, at: string): void {
-  const rows = db.prepare('SELECT id, sent_at FROM wakes WHERE task_id = ? AND done_at IS NULL AND sent_at <= ?').all(TASK, cut) as { id: number; sent_at: string }[];
+  const rows = db.prepare('SELECT id, sent_at, event_ids FROM wakes WHERE task_id = ? AND done_at IS NULL AND sent_at <= ?').all(TASK, cut) as { id: number; sent_at: string; event_ids: string }[];
   for (const w of rows) {
-    const waiting = (db.prepare("SELECT COUNT(*) AS n FROM wake_targets WHERE bot = 'Engineer' AND wake_kind = 'act' AND state = 'waiting' AND woken_at = ?").get(w.sent_at) as { n: number }).n;
-    const acted = (db.prepare("SELECT COUNT(*) AS n FROM wake_targets WHERE bot = 'Engineer' AND wake_kind = 'act' AND state = 'acted' AND woken_at = ?").get(w.sent_at) as { n: number }).n;
-    const outcome = waiting > 0 ? 'pass_through' : acted > 0 ? 'real_work' : 'nothing';
-    wakesAboutToClose(db, 'id = ?', [w.id], outcome, at, waiting > 0 ? 'pr_watch_superseded' : 'pr_watch_closed');
+    let prs: string[] = [];
+    try { prs = (JSON.parse(w.event_ids) as unknown[]).filter((x): x is string => typeof x === 'string'); } catch { /* leave empty */ }
+    const counts = prs.length
+      ? db.prepare(`SELECT COUNT(*) FILTER (WHERE state = 'waiting') AS waiting, COUNT(*) FILTER (WHERE state = 'acted') AS acted
+          FROM wake_targets WHERE bot = 'Engineer' AND wake_kind = 'act' AND pr IN (${prs.map(() => '?').join(',')})`).get(...prs) as { waiting: number; acted: number }
+      : { waiting: 0, acted: 0 };
+    const outcome = counts.waiting > 0 ? 'pass_through' : counts.acted > 0 ? 'real_work' : 'nothing';
+    wakesAboutToClose(db, 'id = ?', [w.id], outcome, at, counts.waiting > 0 ? 'pr_watch_superseded' : 'pr_watch_closed');
     db.prepare('UPDATE wakes SET done_at = coalesce(done_at, ?), outcome = coalesce(outcome, ?) WHERE id = ?').run(at, outcome, w.id);
   }
 }

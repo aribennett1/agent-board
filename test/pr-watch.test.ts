@@ -144,6 +144,18 @@ test('a wake sent in the last 15 minutes absorbs new events: they stay pending a
   assert.equal(w[1].done_at, null);
 });
 
+test('closing an expired wake uses the PR\'s wake_targets, even if a re-wake rewrote woken_at', async () => {
+  const e = setup();
+  await e.run(0);
+  e.set(pr({ comments: [comment(1, 'abucurows')] }));
+  await e.run(5 * MIN);
+  e.db.prepare("UPDATE wake_targets SET woken_at = ? WHERE state = 'waiting'").run(at(5 * MIN + 10 * MIN).toISOString());
+  e.set(pr({ comments: [comment(1, 'abucurows'), comment(2, 'vladutdb')] }));
+  await e.run(5 * MIN + ABSORB_MS + MIN);
+  const closed = e.db.prepare("SELECT outcome FROM wakes WHERE done_at IS NOT NULL ORDER BY id").get() as Json;
+  assert.equal(closed.outcome, 'pass_through');
+});
+
 test('events from several PRs go out in one wake, grouped per PR, with a cap per PR', async () => {
   const db = open(':memory:');
   const sent: PrWatchPayload[] = [];
