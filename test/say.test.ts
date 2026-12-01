@@ -310,3 +310,18 @@ test('say splits an over-long prose paragraph at sentence ends instead of refusi
   assert.ok(String(n.text).includes('\n\n'));
   assert.equal(String(n.text).replace(/\n\n/g, ' '), long);
 });
+
+test('say --text - reads the text from stdin, and empty stdin is refused as say_no_text (Engineer say_no_text, Dec 1 2026)', () => {
+  const db = fresh();
+  const run = (input: string) => {
+    try { return { code: 0, out: JSON.parse(execFileSync(process.execPath, ['bin/ab.mjs', 'say', '--bot', 'Engineer', '--text', '-'], { env: { ...abEnv(), AGENT_BOARD_DB: db, AB_NO_SERVER: '1', AB_FILE: '' }, encoding: 'utf8', input })), stderr: '' }; }
+    catch (err: any) { return { code: err.status, out: null, stderr: String(err.stderr ?? '') }; }
+  };
+  const ok = run(TEXT + '\n');
+  assert.equal(ok.code, 0, ok.stderr);
+  assert.equal(notices(db)[0].text, TEXT);
+  const empty = run('');
+  assert.equal(empty.code, 2);
+  assert.match(empty.stderr, /--text - with a quoted heredoc/);
+  assert.equal(notices(db).length, 1);
+});

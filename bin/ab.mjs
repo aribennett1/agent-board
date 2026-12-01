@@ -42,7 +42,7 @@
 //     nobody. So do NOT raise "Post as written" / "Edit, then post" / "Don't post" options: no "edit" option, and no skip option either. Raise just
 //     post_text (or options:[{id:"post",label:"Post",post_text:"..."}]); old cards with those options still work. Cards that edit an existing comment
 //     (current_text + post_text) are unchanged. If the post fails the card shows the error and stays open.
-//   ab say --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." [--title "short complete line"] [--ref <card id, PR/ticket link, or wake item key>] [--next "1:15 PM ET"]
+//   ab say --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." (or --text - to read stdin) [--title "short complete line"] [--ref <card id, PR/ticket link, or wake item key>] [--next "1:15 PM ET"]
 //                                                      A STATEMENT: a bot's response that needs no answer, stored as a sidebar NOTIFICATION (the same notice
 //                                                      as ab notify, plus a title: --title (a complete line, 100 visible chars or fewer) or else the first sentence when it fits, else none; --ref is kept as its link: https, a card id, or a wake item key such as decision:<id>, pr:<repo>/<n>, prc:<repo>/<n>:<comment>; decision:<id> is stored as the bare id). Prints the
 //                                                      new notice id (id). Text lint like raise: required, 800 chars, 280 per paragraph, ticket/PR mentions as
@@ -873,7 +873,10 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   // NOTIFICATION (the same ui_notifications row and lifecycle as ab notify, plus a title when one fits). Never a card, never waits on Eric.
   const NO_QUESTION = ["--options", "--option", "--question", "--multi", "--multiSelect", "--allow-custom", "--priority", "--what-happens-after", "--context"];
   for (const a of args) if (NO_QUESTION.includes(a.split("=")[0])) dieRefuse(2, sayCmd + ": " + a.split("=")[0] + " is not allowed: a statement has no options and no question (use ab raise to ask Eric something)", "say_has_question");
-  const sayBot = flag(args, "--bot"), sayText = flag(args, "--text"), sayTitle = flag(args, "--title"), sayNext = flag(args, "--next");
+  const sayBot = flag(args, "--bot"), sayTitle = flag(args, "--title"), sayNext = flag(args, "--next");
+  // --text - reads the text from stdin (a quoted heredoc: --text - <<'EOF'), so long text never rides in a shell variable that can arrive empty (Engineer say_no_text twice, Dec 1 2026 6 PM).
+  let sayText = flag(args, "--text");
+  if (sayText === "-") { try { sayText = fs.readFileSync(0, "utf8"); } catch { sayText = ""; } }
   let sayRef = flag(args, "--ref");
   const sayLink = flag(args, "--link");
   if (sayLink !== undefined) { if (sayRef !== undefined) dieRefuse(2, sayCmd + ": give --ref or --link, not both", "say_usage"); sayRef = sayLink; }
@@ -881,7 +884,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (!BOARD_BOTS.has(sayBot)) dieRefuse(2, sayCmd + ": --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> is required", sayBot === undefined ? "no_bot" : "bad_bot");
   adoptBot(sayBot);
   // An empty --text usually means an unset shell variable (--text "$MSG"): Engineer say refused, argv 77 bytes, Dec 1 2026 6 PM. Say so, so the retry fixes the cause.
-  if (typeof sayText !== "string" || !sayText.trim()) dieRefuse(2, sayCmd + ": --text is required (what you want Eric to know)" + (typeof sayText === "string" ? "; it arrived empty, likely an unset or empty shell variable: write the text inline in single quotes in the same command" : ""), "say_no_text");
+  if (typeof sayText !== "string" || !sayText.trim()) dieRefuse(2, sayCmd + ": --text is required (what you want Eric to know)" + (typeof sayText === "string" ? "; it arrived empty, likely an unset or empty shell variable. Write it inline in single quotes, or pass --text - with a quoted heredoc: ab say --bot <name> --text - <<'EOF' (text) EOF" : ""), "say_no_text");
   // Bare ticket ids and PR numbers are linked here, not refused: a PR number takes the --ref's repo, else rows-backend (Dec 1 2026 Engineer refusal).
   // An over-long prose paragraph is split at sentence ends, not refused (Engineer say refused for 294 chars, Dec 1 2026), same as raise context.
   const text = splitLongParagraphs(linkBarePrs(linkBareTickets(fenceBareCode(sayText.trim())), refRepo(sayRef ?? sayLink) ?? "rows-backend"));
