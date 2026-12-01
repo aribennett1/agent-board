@@ -5,6 +5,7 @@ import { deliverToBot, type DeliverOpts } from './deliver.ts';
 import type { BoardBot } from '../ui/src/raisedBy.ts';
 import { tx } from './board.ts';
 import { recordEvent } from './ticket-events.ts';
+import { NOTICE_TAIL } from './notices.ts';
 import { withWake, type WakeItem, type WakeKind } from './wake-kind.ts';
 
 export { ACT_HEADER, FYI_HEADER, WAKE_OF, wakeOf, withWake, type WakeItem, type WakeKind } from './wake-kind.ts';
@@ -29,7 +30,7 @@ export { ACT_HEADER, FYI_HEADER, WAKE_OF, wakeOf, withWake, type WakeItem, type 
 // per item with its exact id, and the payload has `items: [{key, kind, ref, link}]`. An fyi wake starts with `FYI (no action required):`.
 // Act items are re-woken after 10 minutes without proof and escalated to Eric after the 3rd miss; fyi items keep the 30 minute backstop.
 
-export const NOTICE_TAIL = '(This action was performed via scheduled script, not a bot.)';
+export { NOTICE_TAIL };
 
 const ZONE = 'America/New_York';
 

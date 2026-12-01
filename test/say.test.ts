@@ -34,9 +34,10 @@ const board = (dbPath: string) => {
 const TEXT = 'Merged the checkout image fix and the page now loads quickly again.';
 const PR = 'https://github.com/ROWSHR/rows-backend/pull/2014';
 
+// The script's own refusal notice (src/notices.ts, test/refusal-notice.test.ts) is not a statement, so it is left out here.
 const notices = (dbPath: string) => {
   const db = open(dbPath);
-  try { return db.prepare('SELECT id, bot, text, link, title, next_update, created_at, cleared_at FROM ui_notifications ORDER BY id').all() as any[]; } finally { db.close(); }
+  try { return db.prepare('SELECT id, bot, text, link, title, next_update, created_at, cleared_at FROM ui_notifications WHERE text NOT LIKE \'%refused by the linter%\' ORDER BY id').all() as any[]; } finally { db.close(); }
 };
 test('say creates a notification and prints its id; nothing lands in the card document', () => {
   const db = fresh();

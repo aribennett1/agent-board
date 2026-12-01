@@ -53,6 +53,8 @@ export type PostCommentDraft = {
   pending_bot?: { at: string; note: string };
   // Eric's Post / Don't post on either view (the card or the Reviews tab), stored on the one shared row.
   answered?: ReviewAnswered;
+  // The board's own GitHub post for the current answer (src/review-auto-post.ts). failed + for === answered.at means it did not post.
+  auto_post?: { state: "posting" | "posted" | "failed"; at: string; attempt?: number; for?: string; reason?: string };
   // The Reviews-tab row this finding is (src/review-rows.ts): both views render that one row.
   review?: string;
   // The PR head the comment was last drafted against.
@@ -272,6 +274,8 @@ export type ReviewComment = {
   pending_bot?: { at: string; note: string };
   // Eric's Post / Don't post from either view; the bot then posts it and sets status.
   answered?: ReviewAnswered;
+  // The board's own GitHub post for the current answer (src/review-auto-post.ts). failed + for === answered.at means it did not post.
+  auto_post?: { state: "posting" | "posted" | "failed"; at: string; attempt?: number; for?: string; reason?: string };
   // The PR head the comment was last drafted against.
   head?: string;
 };

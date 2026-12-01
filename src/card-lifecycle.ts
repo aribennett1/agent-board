@@ -208,8 +208,15 @@ export function parkNote(x: Json | undefined, at: unknown, note: unknown): boole
   return true;
 }
 
-/** A finding is on his turn: not posted or skipped, not answered on its row, and no live parked note. */
-export const findingOnEricsTurn = (f: Json | null | undefined): boolean => !!f && !doneItem(f) && !f.answered && !noteOf(f);
+/**
+ * The board tried to post his answer to GitHub and failed for this very answer (auto_post.for is answered.at), so it is not posted and
+ * it is on his turn again (the UI offers Retry). A fresh Post tap re-stamps answered.at, which ends this state.
+ */
+export const postFailed = (f: Json | null | undefined): boolean =>
+  !!f && f.answered?.action === 'post' && f.auto_post?.state === 'failed' && !!f.auto_post.for && f.auto_post.for === f.answered.at && f.status !== 'posted' && f.status !== 'skipped';
+
+/** A finding is on his turn: not posted or skipped, not answered on its row, and no live parked note (or a failed post, see postFailed). */
+export const findingOnEricsTurn = (f: Json | null | undefined): boolean => !!f && !doneItem(f) && (postFailed(f) || (!f.answered && !noteOf(f)));
 
 /** True when a thread has a plain bot message (no --status) after `at`: the bot answered the note without rewriting. */
 export const botRepliedAfter = (thread: unknown, at: unknown): boolean => {

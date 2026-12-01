@@ -1,7 +1,7 @@
 import type { Ask, Decision, PostCommentDraft } from "./data/types";
 import { isEditedPost, type ReviewPayload } from "./delivery";
 import { postText } from "./entities";
-import { findingOnEricsTurn } from "./cardLifecycle";
+import { findingOnEricsTurn, postFailed } from "./cardLifecycle";
 
 // ops review cards answer one finding at a time: Post, Don't post, or a free-text note.
 // Card-level multi-select and a "Post none" option are not used.
@@ -117,11 +117,28 @@ export function answersFromAsks(asks: Ask[] | undefined, cardId: string, finding
   return out;
 }
 
+// Why the board's GitHub post failed (the reason codes of src/review-auto-post.ts), in plain words. One map for the Reviews tab and Home.
+const POST_FAIL_WORDS: Record<string, string> = {
+  line_not_in_diff: "the line is no longer in the diff",
+  unprocessable: "GitHub refused the comment",
+  auth: "the board is not signed in to GitHub",
+  not_found: "the PR or comment was not found on GitHub",
+  rate_limited: "GitHub is rate limiting the board",
+  network: "the board could not reach GitHub",
+  context_in_body: "the comment text still has the private context in it",
+  missing_anchor: "the comment has no file, line or text to post",
+  unknown: "something went wrong",
+};
+export const postFailText = (c: { auto_post?: { reason?: string } }): string =>
+  `Post to GitHub failed: ${POST_FAIL_WORDS[c.auto_post?.reason ?? ""] ?? POST_FAIL_WORDS.unknown}`;
+
 // Settled (grayed out, no buttons): not on his turn (findingOnEricsTurn: posted/skipped on GitHub, answered on the row
 // from either view, or his note parked with the bot), or the owner tapped Post / Don't post here. A bot reply
 // on the thread releases a parked note on read, and the finding is answerable again.
-export function isFindingSettled(finding: Pick<ReviewFinding, "status" | "pending_bot" | "answered">, answer?: string): boolean {
+export function isFindingSettled(finding: Pick<ReviewFinding, "status" | "pending_bot" | "answered" | "auto_post">, answer?: string): boolean {
   if (!findingOnEricsTurn(finding)) return true;
+  // The board could not post his answer: whatever he remembers saying, it is on his turn again (Retry post).
+  if (postFailed(finding)) return false;
   const a = (answer ?? "").trim();
   if (!a) return false;
   if (/^don't post(?: any)?$/i.test(a)) return true;
@@ -163,6 +180,26 @@ export function buildFindingPayload(
   const c = reviewFindings(d).find((f) => f.n === finding);
   if (!c) throw new Error(`Unknown finding ${finding} on ${d.id}`);
   const note = text?.trim();
+  // A retry after a failed post: a second final write on a card counts as a closed card (src/ui-routes.ts), so answer the Reviews-tab row like it does.
+  if (postFailed(c) && c.review && action === "post") {
+    // The stored row's repo is the bare name (src/review-rows.ts cardPr), not owner/name from the card link.
+    const repo = pr.repo.replace(/^[^/]+\//, "");
+    return {
+      event: "review.answer",
+      decision_id: `review:${repo}#${pr.pr}:${c.review}`,
+      repo,
+      pr: pr.pr,
+      ...(pr.link ? { pr_link: pr.link } : {}),
+      comment_id: c.review,
+      action,
+      ...(text !== undefined && isEditedPost(c.body, text) ? { text: postText(text), edited: true } : {}),
+      ...(c.severity ? { severity: c.severity } : {}),
+      path: c.path,
+      line: c.line ?? null,
+      body: postText(c.body),
+      answered_at: now.toISOString(),
+    };
+  }
   return {
     event: "review.answer",
     decision_id: `${d.id}:${finding}`,

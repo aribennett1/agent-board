@@ -9,6 +9,7 @@
 // - AUTO_POST_REVIEWS=0 turns it off (Post wakes QA as before).
 
 import type { DatabaseSync } from 'node:sqlite';
+import { postFailed } from './card-lifecycle.ts';
 import { contextInBodyError } from './comment-context.ts';
 import { GhApiError, errText, ghWrite } from './gh.ts';
 import { answerTargets, hydrateRows, postedAnswers, type AnswerTarget } from './review-rows.ts';
@@ -108,7 +109,7 @@ export function makeAutoPost(deps: AutoPostDeps) {
     const row = deps.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
     try { return row ? hydrateRows(JSON.parse(row.json)) : null; } catch { return null; }
   };
-  const handedToQa = (t: AnswerTarget) => t.c.auto_post?.state === 'failed' && t.c.auto_post.for === t.c.answered?.at;
+  const handedToQa = (t: AnswerTarget) => postFailed(t.c);
   const keyOf = (t: AnswerTarget) => `${t.repo}#${t.pr}:${t.rowId}`;
   const setState = (t: AnswerTarget, state: 'posting' | 'posted' | 'failed', attempt: number, flags: string[] = [], status?: 'posted') =>
     deps.runAb(['review-status', `${t.repo}#${t.pr}`, t.ref, ...(status ? [status] : []), '--auto-post', state, '--auto-attempt', String(attempt), ...flags]).then((r) => r.code === 0, () => false);

@@ -19,3 +19,17 @@ export function clearNotices(db: DatabaseSync, target: number | null | readonly 
   const stmt = db.prepare('UPDATE ui_notifications SET cleared_at = ? WHERE id = ? AND cleared_at IS NULL');
   for (const id of typeof target === 'number' ? [target] : new Set(target)) stmt.run(at, id);
 }
+
+/** Every script notice ends with this, so it is never counted as a bot post. */
+export const NOTICE_TAIL = '(This action was performed via scheduled script, not a bot.)';
+
+/** postNotice, unless a notice (live or archived) starting with `once.prefix` was created within `once.withinMs`: then nothing is written and null comes back. */
+export function postNoticeOnce(db: DatabaseSync, n: NoticeIn, once: { prefix: string; withinMs: number }): { id: number; created_at: string } | null {
+  const now = n.at ? new Date(n.at) : new Date();
+  const since = new Date(now.getTime() - once.withinMs).toISOString();
+  const like = once.prefix.replace(/[\\%_]/g, '\\$&') + '%';
+  for (const t of ['ui_notifications', 'archive_ui_notifications']) {
+    if (db.prepare(`SELECT 1 FROM ${t} WHERE text LIKE ? ESCAPE '\\' AND created_at >= ? LIMIT 1`).get(like, since)) return null;
+  }
+  return postNotice(db, { ...n, text: n.text.slice(0, 800), at: now.toISOString() });
+}

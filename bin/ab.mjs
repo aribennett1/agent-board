@@ -317,11 +317,11 @@ import { carryDeclined, declinedForPr, declinedOf } from "../src/declined.ts";
 import { healAnswers, recordResponse } from "../src/answered.ts";
 import { clearNote, githubDraftOf, isRevise, isStatement, reaskItem, reraise, retireAnswerAsks, reviseAskId, carryItem } from "../src/card-lifecycle.ts";
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
-import { backfillAnswers, declinedHit, hydrateRows, isDeclinedRow, keepsApproved, migrateCards } from "../src/review-rows.ts";
+import { backfillAnswers, declinedHit, hydrateRows, isDeclinedRow, clearFailedPostOnReanchor, keepsApproved, migrateCards } from "../src/review-rows.ts";
 import { writeDecision } from "../src/review-decline.ts";
 import { adoptBot, boardOp, instrumentCli, openTelemetryDb, setRefusalRule, telemetryDbPath, telemetryDisabled } from "../src/telemetry.ts";
 import { logEvent } from "../src/ticket-events.ts";
-import { postNotice } from "../src/notices.ts";
+import { NOTICE_TAIL, postNotice, postNoticeOnce } from "../src/notices.ts";
 import { confirmPost, postedLine } from "../src/bot-posts.ts";
 import { noticeTitle, noticeTitleError } from "../src/first-sentence.ts";
 import { parseSpikeVerdict, saveSpikeVerdict, SPIKE_VERDICT_USAGE } from "../src/spike-verdict.ts";
@@ -371,7 +371,21 @@ const REPLIES_DIR = path.resolve(process.env.AGENT_BOARD_REPLIES_DIR || path.joi
 const URL_ = process.env.AB_URL || "http://127.0.0.1:" + PORT;
 
 // rule: a short stable id for a refused raise (telemetry meta.rule on the ab.raise event; never the message text).
-const die = (code, msg, rule) => { if (rule) setRefusalRule(rule); console.error("ab: " + msg); process.exit(code); };
+let noticing = false;
+// A linter refusal tells Eric once an hour per bot (src/notices.ts); never changes the output or the exit code.
+function refusalNotice(msg, rule) {
+  if (noticing) return;
+  noticing = true;
+  try {
+    const bot = process.env.AGENT_BOT?.trim();
+    if (!bot || !BOARD_BOTS.has(bot) || !["raise", "assistant", "slack-draft", "say"].includes(cmd)) return;
+    const reason = String(msg).replace(/^NOT POSTED: /, "").replace(/\s+/g, " ").trim();
+    const clipped = reason.length > 300 ? reason.slice(0, 299).trimEnd() + "…" : reason;
+    const prefix = `${bot}'s card or statement was refused by the linter`;
+    postNoticeOnce(sql(), { bot: "Grok Bot", text: `${prefix} (rule ${rule}): ${clipped} ${NOTICE_TAIL}` }, { prefix, withinMs: 3_600_000 });
+  } catch (e) { console.error("ab: could not post the refusal notice: " + String(e?.message ?? e).slice(0, 120)); }
+}
+const die = (code, msg, rule) => { if (rule) setRefusalRule(rule); console.error("ab: " + msg); if (rule && code === 2) refusalNotice(msg, rule); process.exit(code); };
 const notPostedMsg = (msg) => /^NOT POSTED\b/.test(msg) ? msg : "NOT POSTED: " + msg;
 const dieRefuse = (code, msg, rule) => die(code, notPostedMsg(msg), rule);
 // The board decides whether a bot posted: re-read the row after the write (src/bot-posts.ts). Unreadable: NOT POSTED, non-zero exit.
@@ -1147,9 +1161,11 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     for (const c of d.comments) {
       const was = (prev?.comments ?? []).find((q) => q.id === c.id); if (!was) continue;
       // His edited-and-approved text is the row's body: a pass with QA's original draft is the same comment, still answered.
-      if (keepsApproved(was, c.body)) { c.body = was.body; c.answered = was.answered; for (const k of ["auto_post", "posted_comment_id", "url", "status"]) if (was[k] !== undefined) c[k] = was[k]; continue; }
-      if (was.answered && was.body === c.body && c.status === "pending") { c.answered = was.answered; if (was.auto_post) c.auto_post = was.auto_post; }
-      for (const k of ["head", "answer_to_question", "start_line"]) if (was[k] !== undefined && c[k] === undefined && was.body === c.body) c[k] = was[k];
+      // A failed post whose anchor moved is a fresh pending comment: no answered or auto_post carried over (but his approved body stays).
+      const moved = clearFailedPostOnReanchor(was, c);
+      if (keepsApproved(was, c.body)) { c.body = was.body; if (moved) continue; c.answered = was.answered; for (const k of ["auto_post", "posted_comment_id", "url", "status"]) if (was[k] !== undefined) c[k] = was[k]; continue; }
+      if (!moved && was.answered && was.body === c.body && c.status === "pending") { c.answered = was.answered; if (was.auto_post) c.auto_post = was.auto_post; }
+      for (const k of ["head", "answer_to_question", "start_line"]) if (!(moved && k === "start_line") && was[k] !== undefined && c[k] === undefined && was.body === c.body) c[k] = was[k];
     }
     const all = declinedOf({ declined: known, comments: d.comments });
     if (all.length) d.declined = all;
@@ -1218,8 +1234,10 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
           const line = lineFlag !== undefined ? Number(lineFlag) : c.line;
           const start = startFlag === undefined ? c.start_line : clearStart ? undefined : Number(startFlag);
           if (Number.isInteger(start) && Number.isInteger(line) && start > line) die(2, "review-status: start_line (" + start + ") must be no greater than line (" + line + ")");
+          const before = { ...c };
           if (lineFlag !== undefined) c.line = line;
           if (startFlag !== undefined) { if (start === undefined) delete c.start_line; else c.start_line = start; }
+          clearFailedPostOnReanchor(before, c); // a failed post that moves is a fresh pending comment
         }
         if (status !== undefined) { c.status = status; clearNote(c); }
         // A rewrite answers his note: --body replaces the draft, and either flag takes it off QA's plate.

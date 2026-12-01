@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { open } from '../src/db.ts';
 import { createApp } from '../src/server.ts';
 import { GhApiError } from '../src/gh.ts';
+import { clearFailedPostOnReanchor } from '../src/review-rows.ts';
 import { anchorOf, autoPostEnabled, classify, commentRequest, type GhRunner } from '../src/review-auto-post.ts';
 import { _resetTelemetryForTests, closeTelemetry } from '../src/telemetry.ts';
 import { runReport, telemetryHealthJson } from '../src/telemetry-reports.ts';
@@ -235,6 +236,28 @@ test('after a failure a second Post of the same answer does not wake QA again; a
   assert.equal(e.rowOf('c1').status, 'posted');
   assert.equal(e.rowOf('c1').auto_post.attempt, 2);
   assert.equal(e.qa.length, 1);
+});
+
+test('after a failure and a re-anchor, a fresh Post is auto-posted again, not skipped as handed to QA', async () => {
+  let down = true;
+  const gh = mockGh({ fail: (c) => (down && c.args.includes('POST') ? new GhApiError('gh: Unprocessable Entity (HTTP 422) line is not part of the diff', 422) : null) });
+  const e = setup(rowBoard([row('c1')]), { gh });
+  await e.tap(e.rowTap('c1'));
+  assert.equal(e.rowOf('c1').auto_post.state, 'failed');
+  assert.equal(e.qa.length, 1);
+  // QA moves the anchor (review-status --line): the failed answer is dropped from the row.
+  const b = e.stored();
+  const c = b.reviews[0].comments[0];
+  const next = { ...c, line: 21 };
+  assert.equal(clearFailedPostOnReanchor(c, next), true);
+  b.reviews[0].comments[0] = next;
+  e.db.prepare("UPDATE ui_doc SET json = ? WHERE key = 'board'").run(JSON.stringify(b));
+  assert.equal(e.rowOf('c1').answered, undefined);
+  down = false;
+  await e.tap(e.rowTap('c1'));
+  assert.equal(e.rowOf('c1').status, 'posted');
+  assert.equal(gh.posts().filter((x) => x.input?.includes('"line":21') || x.args.join(' ').includes('line=21')).length, 1);
+  assert.equal(e.qa.length, 1, 'QA is not woken again');
 });
 
 test("a crash that left 'posting': the sweep adopts the comment already on GitHub and posts nothing", async () => {

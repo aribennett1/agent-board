@@ -12,7 +12,8 @@ import type { PlannerGlanceConfig, WebhookConfig } from './config.ts';
 import { hasOpenTickets, plannerGlance } from './planner-glance.ts';
 import { nudgeTicket } from './board-nudge.ts';
 import { ericEvent, payloadTickets, readTimeline, recordEvent } from './ticket-events.ts';
-import { routeWebhook } from './routing.ts';
+import { BOT_KEY, routeWebhook } from './routing.ts';
+import { alertNoWakeLink } from './wake-alert.ts';
 import { slimPayload } from './context.ts';
 import { itemOfEvent, wakeOf, withWake } from './wake-kind.ts';
 import { hydrateRows } from './review-rows.ts';
@@ -272,6 +273,10 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
   const forward = async (p: Json, how: { msgId?: string | null; local?: boolean; outcome?: string } = {}): Promise<{ status: number | null; hook: boolean }> => {
     const route = routeWebhook(db, p, () => derivedDecisions(db), o.webhook ?? null, o.envFile);
     const hook = route.webhook;
+    // The answer fell back to Grok Bot's hook because the bot has no key: keep the fallback, but say so loudly.
+    if (route.via === 'default' && route.bot && BOT_KEY[route.bot]) {
+      try { alertNoWakeLink(db, route.bot, clock.now()); } catch (e) { console.error(`wake-alert failed: ${(e as Error).message}`); }
+    }
     const fwdStarted = Date.now();
     const fwd = (http: number | null, ok: boolean | null, outcome?: string) => webhookDelivery({
       kind: `forward.${String(p.event)}`, event: p.event, recipient: route.bot ?? (route.via === 'default' ? 'Grok Bot' : null), via: route.via, http, ok, startedAt: fwdStarted, outcome: outcome ?? how.outcome,

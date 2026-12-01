@@ -667,7 +667,9 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
   const findingGuards = useRef(new Set<string>());
   const findingInflight = useRef(new Map<string, Promise<boolean>>());
   const answerFinding = async (d: Decision, finding: FindingPick, action: FindingAction, text?: string) => {
-    const guard = `${d.id}:${finding}:${action}:${(text ?? "").trim()}`;
+    const failedAt = finding === "all" ? undefined : reviewFindings(d).find((f) => f.n === finding)?.auto_post;
+    // A retry after a failed post is a new answer: a later failure must not be swallowed by the guard of the earlier tap.
+    const guard = `${d.id}:${finding}:${action}:${(text ?? "").trim()}${failedAt?.state === "failed" ? `:retry:${failedAt.at}` : ""}`;
     // Same answer already saved, or the same send is already in flight: treat as success so the
     // finding grays out instead of showing "Could not send" on a second tap.
     if (findingGuards.current.has(guard)) return true;

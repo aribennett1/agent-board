@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { open } from '../src/db.ts';
 import { createApp } from '../src/server.ts';
-import { backfillAnswers, hydrateRows, markAnswered, storeRows } from '../src/review-rows.ts';
+import { backfillAnswers, clearFailedPostOnReanchor, hydrateRows, markAnswered, storeRows } from '../src/review-rows.ts';
 import { env, abEnv } from './helpers.ts';
 
 const PATH = 'tests/Feature/Controllers/Api/Employees/EmployeeCompanyTerminationControllerTest.php';
@@ -270,4 +270,28 @@ test('feed: draftedPrKeys keeps a PR listed while a finding is open, even if par
   const db = open(join(mkdtempSync(join(tmpdir(), 'ab-')), 'x.db'));
   db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'x')").run(JSON.stringify(parked([])));
   assert.deepEqual(draftedPrKeys(db), [{ repo: 'demo-repo', number: 4242 }]);
+});
+
+test('clearFailedPostOnReanchor clears answered and auto_post only when a failed post moves its anchor', () => {
+  const AT = '2026-11-26T10:00:00.000Z';
+  const failed = (extra: Record<string, unknown> = {}) => ({ id: 'c1', path: 'a.php', line: 5, body: 'x', status: 'pending', answered: { at: AT, action: 'post' }, auto_post: { state: 'failed', at: AT, for: AT, reason: 'line_not_in_diff' }, ...extra });
+  const moved = failed({ line: 9 });
+  assert.equal(clearFailedPostOnReanchor(failed(), moved), true);
+  assert.equal('answered' in moved || 'auto_post' in moved, false);
+  const rangeMoved = failed({ start_line: 3 });
+  assert.equal(clearFailedPostOnReanchor(failed(), rangeMoved), true);
+  const pathMoved = failed({ path: 'b.php' });
+  assert.equal(clearFailedPostOnReanchor(failed(), pathMoved), true);
+  const same = failed();
+  assert.equal(clearFailedPostOnReanchor(failed(), same), false);
+  assert.ok(same.answered && same.auto_post);
+  for (const state of ['posting', 'posted'] as const) {
+    const prev = failed({ auto_post: { state, at: AT, for: AT } });
+    const next = failed({ line: 9, auto_post: { state, at: AT, for: AT } });
+    assert.equal(clearFailedPostOnReanchor(prev, next), false);
+    assert.ok(next.answered && next.auto_post);
+  }
+  const stale = failed({ auto_post: { state: 'failed', at: AT, for: '2026-11-26T09:00:00.000Z' } });
+  assert.equal(clearFailedPostOnReanchor(stale, { ...stale, line: 9 }), false, 'a failure for an older answer is not a failed post');
+  assert.equal(clearFailedPostOnReanchor(failed({ status: 'posted' }), failed({ line: 9, status: 'posted' })), false);
 });

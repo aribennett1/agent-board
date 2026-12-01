@@ -4,7 +4,8 @@ import { hydrateRows } from './review-rows.ts';
 import { deliverToBot, type DeliverOpts } from './deliver.ts';
 import { afterShabbos, etTime, inShabbos, NOTICE_TAIL, recordWakeTarget, wakeBot, type WakeItem, type WakeKind, type WakeTarget } from './bot-wake.ts';
 import { cardNamesComment, namesComment, placeholderId } from './pr-comment-card.ts';
-import { cardEverExisted, writeCard } from './card-write.ts';
+import { writeCard } from './card-write.ts';
+import { alertNoWakeLink, noWakeLinkCardId } from './wake-alert.ts';
 import { hasWakeLink } from './routing.ts';
 import { createHash } from 'node:crypto';
 import type { BoardBot } from '../ui/src/raisedBy.ts';
@@ -13,6 +14,8 @@ import { ticketCards } from './planner-glance.ts';
 import { recordEvent } from './ticket-events.ts';
 import { clearNotices, postNotice } from './notices.ts';
 import { allPosts } from './bot-posts.ts';
+
+export { noWakeLinkCardId };
 
 // Wake until acted. A bot that was woken (HTTP 200) may still never take a turn, so every wake is followed until the bot writes on the board.
 // A wake target is recorded in wake_targets: Eric's answer or note on a board item, or a PR the Engineer / QA watchers woke a bot about.
@@ -430,24 +433,6 @@ function raiseStuck(db: DatabaseSync, t: Target, now: Date): boolean {
   return r.ok || r.reason !== 'invalid';
 }
 
-export const noWakeLinkCardId = (bot: string): string => `grok-no-wake-link-${slug(bot)}`;
-
-/** One card per bot when it has no wake webhook: do not retry silently or raise a stuck card. */
-function raiseNoWakeLink(db: DatabaseSync, bot: BoardBot, now: Date): void {
-  const id = noWakeLinkCardId(bot);
-  if (cardEverExisted(db, id)) return;
-  const r = writeCard(db, {
-    id, raised_by: 'Grok Bot', priority: 'high',
-    title: clip(`${bot} has no wake link`, 60),
-    context: `The board has no wake URL for ${bot}, so reminders to it cannot be sent. They are paused until that link is added (${bot === 'dr eggbot' ? 'AB_WEBHOOK_URL_EGGBOT' : 'AB_WEBHOOK_URL_' + bot.toUpperCase().replace(/ /g, '_')}).\n\n${NOTICE_TAIL}`,
-    question: `The board cannot wake ${bot}. Who will add its wake link?`,
-    what_happens_after: 'Reminders stay paused until the wake link is in place. Nothing else is needed from you if the bot is adding it.',
-    options: [{ id: 'ok', label: 'OK, I will add it' }, { id: 'bot', label: 'The bot is adding it' }],
-  }, now);
-  if (!r.ok && r.reason === 'invalid') console.error(`rewake: no-wake-link card for ${bot} refused: ${r.detail}`);
-  notify(db, `${bot} has no wake link, so the board is not sending it reminders. Nothing needed from you if the bot is adding the link. ${NOTICE_TAIL}`, null, now.toISOString());
-}
-
 async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json): Promise<void> {
   const at = now.toISOString();
   const due: { t: Target; n: number }[] = [];
@@ -481,7 +466,7 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
   for (const [bot, group] of byBot) {
     const envFile = sendEnv.get(send);
     if (envFile !== undefined && !hasWakeLink(db, bot as BoardBot, envFile)) {
-      raiseNoWakeLink(db, bot as BoardBot, now);
+      alertNoWakeLink(db, bot as BoardBot, now);
       continue;
     }
     await attemptMany(db, b, now, send, group);

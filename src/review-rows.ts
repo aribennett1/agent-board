@@ -12,7 +12,7 @@
 //   board.decisions (cleared, pruned) is dropped from the record.
 // A card on a PR with no drafted review stays in board.decisions: it is the only copy.
 
-import { releaseHandedBack } from './card-lifecycle.ts';
+import { postFailed, releaseHandedBack } from './card-lifecycle.ts';
 
 type Json = Record<string, any>;
 
@@ -239,6 +239,20 @@ export function migrateCards(b: Json): { migrated: number; skipped: number; done
   const migrated = withCard() - done, skipped = open();
   hydrateRows(b);
   return { migrated, skipped, done, dropped: before - migrated - skipped, linked };
+}
+
+const anchorKey = (r: Json | undefined) => `${r?.path ?? ''}\u0000${r?.line ?? ''}\u0000${r?.start_line ?? ''}`;
+
+/**
+ * A comment whose post failed and whose anchor (path, line, start_line) then moved is a fresh pending comment on his turn: a failed post must not
+ * keep the old answer or the QA hand-off (they would block a new post). Deletes answered and auto_post from `next` and returns true only then.
+ * Not for a post that succeeded or is still in flight, and not when the anchor did not move.
+ */
+export function clearFailedPostOnReanchor(prev: Json | undefined, next: Json): boolean {
+  if (!postFailed(prev) || anchorKey(prev) === anchorKey(next)) return false;
+  delete next.answered;
+  delete next.auto_post;
+  return true;
 }
 
 /**

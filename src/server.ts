@@ -19,6 +19,7 @@ import { mountUi, uiBuild, type UiOptions } from './ui-routes.ts';
 import { httpTelemetry } from './telemetry-board.ts';
 import { telemetryHealthJson } from './telemetry-reports.ts';
 import { startPoller } from './gh.ts';
+import { alertMissingWakeLinks } from './wake-alert.ts';
 import { DIGEST_EVERY_MS, runMyPrDigest } from './my-pr-digest.ts';
 
 // shortcut: no auth here; run the board behind an auth proxy (e.g. Cloudflare Access) and never expose it directly. Linear signatures are not verified yet; add before exposing.
@@ -179,6 +180,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     ui: { envFile, dbPath: cfg.dbPath, planner: loadPlannerGlanceConfig(process.env, cfg.dbPath), webhook: cfg.webhook, timeZone: cfg.timeZone, repliesDir: process.env.AGENT_BOARD_REPLIES_DIR?.trim() || undefined },
   });
   serve({ fetch: app.fetch, port: cfg.port }, (i) => console.log(`agent-board on :${i.port}${cfg.webhook ? ', wake webhook on' : ', wake webhook off'}`));
+  // Missing wake config is loud at boot (card, console line, notice), and again on each failed wake (src/deliver.ts).
+  const noLink = alertMissingWakeLinks(db, envFile, new Date());
+  console.log(noLink.length ? `wake links MISSING for: ${noLink.join(', ')}` : 'wake links ok');
   startFeedTimer(db);
   // Wakes a webhook accepted just before a crash: finish their log row and wake targets without resending (src/bot-wake.ts).
   completeAckedWakes(db, new Date().toISOString());

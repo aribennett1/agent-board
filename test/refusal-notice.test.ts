@@ -1,0 +1,70 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { open } from '../src/db.ts';
+import { abEnv } from './helpers.ts';
+import { NOTICE_TAIL } from '../src/notices.ts';
+
+const ab = (dbPath: string, bot: string | undefined, ...args: string[]) => {
+  const env = { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '' } as NodeJS.ProcessEnv;
+  delete env.AGENT_BOT;
+  if (bot) env.AGENT_BOT = bot;
+  const r = spawnSync(process.execPath, ['bin/ab.mjs', ...args], { env, encoding: 'utf8' });
+  return { code: r.status ?? 1, stderr: r.stderr };
+};
+
+const fresh = () => {
+  const dbPath = join(mkdtempSync(join(tmpdir(), 'ab-refuse-')), 'board.db');
+  open(dbPath).close();
+  return dbPath;
+};
+
+// Missing question: refused by the linter.
+const bad = (id: string) => JSON.stringify({ id, title: 'Checkout image compression', context: 'Short.', options: [], priority: 'medium' });
+const notices = (dbPath: string) => open(dbPath).prepare("SELECT bot, text FROM ui_notifications WHERE text LIKE '%refused by the linter%' ORDER BY id").all() as { bot: string; text: string }[];
+
+test('a refused raise exits non-zero and posts one notice naming the bot and rule', () => {
+  const db = fresh();
+  const r = ab(db, 'Planner', 'raise', '--bot', 'Planner', bad('planner-bad-1'));
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr, /NOT POSTED/);
+  const n = notices(db);
+  assert.equal(n.length, 1);
+  assert.equal(n[0].bot, 'Grok Bot');
+  assert.match(n[0].text, /^Planner's card or statement was refused by the linter \(rule \w+\): /);
+  assert.ok(n[0].text.endsWith(NOTICE_TAIL));
+  assert.ok(n[0].text.length <= 800);
+  assert.doesNotMatch(n[0].text, /NOT POSTED/);
+});
+
+test('a second refusal for the same bot within the hour adds no notice; another bot gets its own', () => {
+  const db = fresh();
+  ab(db, 'Planner', 'raise', '--bot', 'Planner', bad('planner-bad-1'));
+  const again = ab(db, 'Planner', 'raise', '--bot', 'Planner', bad('planner-bad-2'));
+  assert.notEqual(again.code, 0);
+  assert.equal(notices(db).length, 1);
+  ab(db, 'QA', 'raise', '--bot', 'QA', bad('qa-bad-1'));
+  const n = notices(db);
+  assert.equal(n.length, 2);
+  assert.match(n[1].text, /^QA's card/);
+});
+
+test('a refused say also notifies', () => {
+  const db = fresh();
+  const r = ab(db, 'Engineer', 'say', '--bot', 'Engineer', '--text', 'no');
+  assert.notEqual(r.code, 0);
+  const n = notices(db);
+  assert.equal(n.length, 1);
+  assert.match(n[0].text, /^Engineer's card or statement/);
+});
+
+test('a refusal with no known bot posts nothing', () => {
+  const db = fresh();
+  // No --bot and no AGENT_BOT: nobody to name (--bot is adopted as AGENT_BOT, so omit it).
+  assert.notEqual(ab(db, undefined, 'raise', bad('planner-bad-1')).code, 0);
+  assert.notEqual(ab(db, 'Nobody', 'raise', bad('planner-bad-2')).code, 0);
+  assert.equal(notices(db).length, 0);
+});

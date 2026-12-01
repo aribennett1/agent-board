@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { routeWebhook } from './routing.ts';
+import { BOT_KEY, routeWebhook } from './routing.ts';
+import { alertNoWakeLink } from './wake-alert.ts';
 import { slimPayload } from './context.ts';
 import type { Fetch } from './webhook.ts';
 import { webhookDelivery } from './telemetry-board.ts';
@@ -70,6 +71,11 @@ export async function deliverToBot(db: DatabaseSync, payload: Json, opts: Delive
   };
   if (!hook) {
     write(null, 'failed');
+    // Missing config is loud: card + notice (rate limited inside). No fallback to Grok Bot's hook for wakes (pr-watch, attention, rewake,
+    // review-push): it would be tracked as if the target bot got it.
+    if (route.bot && BOT_KEY[route.bot]) {
+      try { alertNoWakeLink(db, route.bot, new Date(at)); } catch (e) { console.error(`wake-alert failed: ${(e as Error).message}`); }
+    }
     return 'failed';
   }
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
