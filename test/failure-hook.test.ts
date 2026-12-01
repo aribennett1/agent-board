@@ -132,3 +132,11 @@ test('detached failure wakes are off under any test runner, even with telemetry 
   assert.equal(failureHookOff({}), false);
   assert.equal(failureHookOff(), true); // this very run
 });
+
+import { failureKey } from '../src/failure-hook.ts';
+import { parseSayRef } from '../src/item-keys.ts';
+test('a failure wake key is a valid ab say --ref, even when the ref has spaces', () => {
+  const key = failureKey('refusal', 'Grok Bot:say');
+  assert.equal(key, 'failure:refusal:Grok-Bot:say');
+  assert.deepEqual(parseSayRef(key), { kind: 'item', key });
+});

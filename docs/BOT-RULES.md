@@ -50,7 +50,7 @@ Optional: `--image`, `--video`, `--svg`, `--question` with at least two `--optio
 
 ## Wake item keys
 
-A wake's `items` array names each thing to handle with a `key`. Paste that exact key as `--ref` or as the reply target. Accepted kinds: `decision:…`, `ticket:…`, `pr:…`, `mypr:…`, `waiting:…`, `page:…`, `prc:…`, `chk:…`, `rev:…`, `attn:…`.
+A wake's `items` array names each thing to handle with a `key`. Paste that exact key as `--ref` or as the reply target. Accepted kinds: `decision:…`, `ticket:…`, `pr:…`, `mypr:…`, `waiting:…`, `page:…`, `prc:…`, `chk:…`, `rev:…`, `attn:…`, `failure:…`.
 
 Examples: `decision:qa-known`, `ticket:ROWS-1234`, `pr:rows-backend/1917`, `mypr:rows-backend/1917`, `prc:rows-backend/1917:31`, `chk:rows-backend/1917:Tests`, `waiting:some-slug`, `page:tickets`, `rev:rows-backend/1917`, `attn:rows-backend/1917`.
 

@@ -38,6 +38,9 @@ export const scrub = (v: unknown, max = 300): string =>
 const normal = (s: string) => s.toLowerCase().replace(/\d+/g, '#');
 const keyOf = (f: { kind: string; ref: string; error: string }) => createHash('sha256').update(JSON.stringify([f.kind, f.ref, normal(f.error)])).digest('hex').slice(0, 32);
 
+/** The wake item key for a failure. No spaces (refs like "Grok Bot:say" have them), so its proof `ab say --ref <key>` parses (Dec 1 2026: the old key with a space was refused as bad_ref every time). */
+export const failureKey = (kind: string, ref: string): string => `failure:${kind}:${ref}`.replace(/\s+/g, '-');
+
 /** Wakes Grok Bot about a failure (see above). Resolves when done; callers do not await it. */
 export async function reportFailure(db: DatabaseSync | null | undefined, f: Failure): Promise<void> {
   try {
@@ -52,7 +55,7 @@ export async function reportFailure(db: DatabaseSync | null | undefined, f: Fail
     await wakeBot({
       db: d, send: w.send, task: TASK, bot: FAILURE_BOT, at, kind: 'act', track: false, idempotencyKey: key, refs: [kind, ref],
       okLine: `failure-hook: woke ${FAILURE_BOT}: ${line}`.slice(0, 300), failLine: `FAILURE HOOK: could not wake ${FAILURE_BOT} about: ${line}`.slice(0, 300),
-      items: [{ key: `failure:${kind}:${ref}`, kind: 'failure', ref: line, link: null }],
+      items: [{ key: failureKey(kind, ref), kind: 'failure', ref: line, link: null }],
       payload: {
         event: 'board.failure', to_bot: FAILURE_BOT, failure_kind: kind, ref, error, ...(detail ? { detail } : {}), at,
         instruction: `A board failure just happened (${kind}, ${ref}). Triage it: find the cause, fix it or route it to the bot that owns it, and work out how to stop it happening again. Eric wants to hear about the prevention, not the failure itself.`,
