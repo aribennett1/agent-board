@@ -23,8 +23,8 @@ export { noWakeLinkCardId };
 // - Acted means a bot write tied to the target after the last wake: for an item, a reply, review-status or rewritten draft, a raise,
 //   clear, supersede or answer on the card (or a follow-up card in the same group), a notify or an `ab say` notification linking it (handledAfter). For a PR, any
 //   raise, reply, notify, review-status or clear by that bot that names the PR by card id, group, card_ref, link or pr.
-// - Every target is one item (an answer key, a card, a ticket, or one PR comment) with its own wake_kind. A must-act item (act) has no proof 10 minutes
-//   after its wake (ACT_RETRY_MS): wake that bot again, grouping every due item for the same bot into one webhook, up to 3 retries, 10 minutes apart. An fyi item
+// - Every target is one item (an answer key, a card, a ticket, or one PR comment) with its own wake_kind. A must-act item (act) has no proof 30 minutes
+//   after its wake (ACT_RETRY_MS, Eric's Nov 30 rule): wake that bot again, grouping every due item for the same bot into one webhook, up to 3 retries, 30 minutes apart. An fyi item
 //   keeps the 30 minute backstop (REWAKE_AFTER_MS). One item's proof never closes another item.
 //   Every attempt is a bot_wake_log row (task rewake) and gets one notification for Eric naming the bot, what it was for and the next try in ET.
 //   A webhook that refuses still uses up a retry. After the 3rd retry and one more quiet interval: an act item raises ONE card to Eric from Grok Bot
@@ -44,7 +44,7 @@ type Json = Record<string, any>;
 /** The backstop for an fyi item. */
 export const REWAKE_AFTER_MS = 30 * 60_000;
 /** A must-act item with no proof this long after its wake is woken again. */
-export const ACT_RETRY_MS = 10 * 60_000;
+export const ACT_RETRY_MS = 30 * 60_000;
 export const retryMsOf = (kind: WakeKind | null | undefined): number => (kind === 'act' ? ACT_RETRY_MS : REWAKE_AFTER_MS);
 export const REWAKE_TICK_MS = 60_000;
 export const MAX_RETRIES = 3;
@@ -107,13 +107,15 @@ function prOf(...xs: unknown[]): string | null {
 }
 
 /** strictBot: a PR target, where only a write by the woken bot counts (log rows carry the bot that ran ab). */
-type Item = { key: string; card?: Json; pr: string | null; strictBot?: boolean; strict?: boolean };
+/** commitPr: the PR whose new commits count as Engineer acting on this item (a card's own PR; Eric, Dec 1 2026). */
+type Item = { key: string; card?: Json; pr: string | null; strictBot?: boolean; strict?: boolean; commitPr?: string | null };
 
 function itemOf(b: Json, a: Json): Item {
   const key = String(a.item_key);
   const card = key.startsWith('decision:') ? (b.decisions ?? []).find((d: Json) => d?.id === key.slice('decision:'.length)) : undefined;
   // A card item is judged on its own card only: a write on another card of the same PR or group is that card's proof, not this one's.
-  return { key, card, pr: card ? null : prOf(key, a.link), strict: !!card };
+  const pr = card ? null : prOf(key, a.link);
+  return { key, card, pr, strict: !!card, commitPr: card ? prOf(card.card_ref, card.link, a.link) : pr };
 }
 
 /** Closed: the card is gone, cleared or superseded; a draft comment he answered is posted, skipped or the draft is done. */
@@ -200,6 +202,7 @@ function handledAfter(db: DatabaseSync, b: Json, a: Json, it: Item, bot: BoardBo
       case 'raise':
       case 'assistant':
       case 'slack-draft':
+      case 'posted':
       case 'clear':
       case 'priority':
       case 'supersede':
@@ -210,6 +213,8 @@ function handledAfter(db: DatabaseSync, b: Json, a: Json, it: Item, bot: BoardBo
         break;
     }
   }
+  // A new commit on the item's PR after the wake counts as Engineer acting (Eric, Dec 1 2026: "Yes, make all three fixes").
+  if (bot === 'Engineer' && it.commitPr && prCommittedAfter(db, it.commitPr, after)) return true;
   // ab say / ab notify by this bot after the wake: counts when it links the item's card, one of the ticket's cards, the target link or the PR.
   for (const n of allPosts(db, { bot, after, kinds: ['notice'] })) {
     if (n.text?.endsWith(NOTICE_TAIL)) continue;
@@ -218,6 +223,11 @@ function handledAfter(db: DatabaseSync, b: Json, a: Json, it: Item, bot: BoardBo
     if (it.pr && (prOf(n.link) === it.pr || cardNamesPr({ id: n.link ?? '', group: String(n.text) }, it.pr))) return true;
   }
   return false;
+}
+
+/** True when the board's PR feed saw a new head commit on pr (repo#n) after `after` (ISO). */
+function prCommittedAfter(db: DatabaseSync, pr: string, after: string): boolean {
+  return !!db.prepare("SELECT 1 FROM ticket_events WHERE kind = 'pr.commit' AND at > ? AND json_extract(detail, '$.pr') = ? LIMIT 1").get(after, pr);
 }
 
 /** Answers that wait for a bot: everything he sends except "Not relevant anymore", which closes the card. */
@@ -314,7 +324,7 @@ export function commentHasProof(db: DatabaseSync, b: Json, t: { bot: string; pr?
     try { e = JSON.parse(r.json); } catch { continue; }
     if (e.by === 'script' || (typeof e.bot === 'string' && e.bot.toLowerCase() !== t.bot.toLowerCase())) continue;
     const card = e.op === 'reply' || e.op === 'ticket' ? String(e.key ?? '').replace(/^decision:/, '') : e.id;
-    if (['reply', 'raise', 'assistant', 'slack-draft', 'clear', 'supersede', 'priority'].includes(e.op) && mine.has(card)) return true;
+    if (['reply', 'raise', 'assistant', 'slack-draft', 'posted', 'clear', 'supersede', 'priority'].includes(e.op) && mine.has(card)) return true;
     if (e.op === 'reply' && namesComment(String(e.key ?? ''), t.link!, id, n)) return true;
     if (e.op === 'say' && (namesComment(e.ref ?? e.link, t.link!, id, n) || namesComment(e.text, t.link!, id, n))) return true;
   }
@@ -341,9 +351,14 @@ async function attemptMany(db: DatabaseSync, b: Json, now: Date, send: RewakeSen
     if (g.t.kind !== 'ask') continue;
     asks.push(...((b.asks ?? []) as Json[]).filter((a: Json) => (JSON.parse(g.t.ask_ids) as string[]).includes(a?.id)));
   }
-  const labels = group.map((g) => g.t.label);
-  const what = labels.length <= 3 ? labels.join(', ') : `${labels.slice(0, 3).join(', ')} and ${labels.length - 3} more`;
   const n = Math.max(...group.map((g) => g.n));
+  // Each item keeps its own reminder number; the shared notice links an item only when every item has that same link.
+  const sameN = group.every((g) => g.n === n);
+  const labels = group.map((g) => (sameN ? g.t.label : `${g.t.label} (reminder ${g.n} of ${MAX_RETRIES})`));
+  const what = labels.length <= 3 ? labels.join(', ') : `${labels.slice(0, 3).join(', ')} and ${labels.length - 3} more`;
+  const links = [...new Set(group.map((g) => g.t.link ?? null))];
+  const noticeLink = links.length === 1 ? links[0] : null;
+  const count = sameN ? `: reminder ${n} of ${MAX_RETRIES}` : '';
   const allAsk = group.every((g) => g.t.kind === 'ask') && asks.length > 0;
   const payload = allAsk
     ? rewakePayload(bot, what, group[0].t.item_key, group[0].t.link, asks, n)
@@ -359,14 +374,14 @@ async function attemptMany(db: DatabaseSync, b: Json, now: Date, send: RewakeSen
   const next = group.some((g) => g.n < MAX_RETRIES) ? `Next retry about ${etTime(afterShabbos(new Date(now.getTime() + every)))}.` : 'Last try.';
   const mins = Math.round(every / 60_000);
   const text = ok
-    ? `${bot} did not act ${mins} minutes after its last wake. Woke it again on ${what}: reminder ${n} of ${MAX_RETRIES}. ${next} Nothing needed from you. ${NOTICE_TAIL}`
-    : `${bot}'s webhook did not accept reminder ${n} of ${MAX_RETRIES} on ${what}. ${next} Nothing needed from you. ${NOTICE_TAIL}`;
-  const noteId = notify(db, text, group[0].t.link, at);
+    ? `${bot} did not act ${mins} minutes after its last wake. Woke it again on ${group.length} items: ${what}${count}. ${next} Nothing needed from you. ${NOTICE_TAIL}`
+    : `${bot}'s webhook did not accept the reminder on ${group.length} items: ${what}${count}. ${next} Nothing needed from you. ${NOTICE_TAIL}`;
+  const noteId = notify(db, text, noticeLink, at);
   for (const g of group) {
-    clearNotices(db, g.t.notification_id, at);
     db.prepare('UPDATE wake_targets SET retries = ?, woken_at = ?, notification_id = ?, updated_at = ? WHERE key = ?').run(g.n, at, noteId, at, g.t.key);
     rewakeEvent(ok ? 'woken' : 'wake-refused', { askId: g.t.key, bot, itemKey: g.t.item_key, link: g.t.link, attempts: g.n, at });
   }
+  for (const id of new Set(group.map((g) => g.t.notification_id))) releaseNotice(db, id, at);
   return ok;
 }
 
@@ -390,19 +405,26 @@ async function attempt(db: DatabaseSync, b: Json, now: Date, send: RewakeSend, t
   const text = ok
     ? `${t.bot} did not act ${mins} minutes after its last wake. Woke it again on ${what}: reminder ${n} of ${MAX_RETRIES}. ${next} Nothing needed from you. ${NOTICE_TAIL}`
     : `${t.bot}'s webhook did not accept reminder ${n} of ${MAX_RETRIES} on ${what}. ${next} Nothing needed from you. ${NOTICE_TAIL}`;
-  clearNotices(db, t.notification_id, at);
   const noteId = notify(db, text, t.link, at);
   db.prepare('UPDATE wake_targets SET retries = ?, woken_at = ?, notification_id = ?, updated_at = ? WHERE key = ?').run(n, at, noteId, at, t.key);
+  releaseNotice(db, t.notification_id, at);
   rewakeEvent(ok ? 'woken' : 'wake-refused', { askId: t.key, bot: t.bot, itemKey: t.item_key, link: t.link, attempts: n, at });
   return ok;
 }
 
 
+/** Clears a reminder notice once no waiting target still shares it, so proof on one grouped item never hides the others' notice. */
+function releaseNotice(db: DatabaseSync, id: number | null, at: string) {
+  if (id == null) return;
+  if (db.prepare("SELECT 1 FROM wake_targets WHERE state = 'waiting' AND notification_id = ? LIMIT 1").get(id)) return;
+  clearNotices(db, id, at);
+}
+
 /** Ends a target: its notice is cleared (the bot acted or the item closed) or replaced by the last notice (gave up). */
 export function endTarget(db: DatabaseSync, t: Pick<Target, 'key' | 'kind' | 'bot' | 'item_key' | 'label' | 'link' | 'ask_ids' | 'notification_id'>, state: 'acted' | 'closed' | 'gave-up', at: string) {
   db.prepare('UPDATE wake_targets SET state = ?, updated_at = ? WHERE key = ?').run(state, at, t.key);
   if (state === 'acted') recordEvent(db, { ticket: [t.item_key, t.label, t.link], bot: t.bot, kind: 'bot.acted', at, detail: { item: t.item_key }, source_key: `acted:${t.key}:${at}` });
-  if (state !== 'gave-up') clearNotices(db, t.notification_id, at);
+  if (state !== 'gave-up') releaseNotice(db, t.notification_id, at);
   if (t.kind === 'ask') for (const id of JSON.parse(t.ask_ids) as string[]) db.prepare("UPDATE ask_rewakes SET state = 'woken-answered', updated_at = ? WHERE ask_id = ? AND state = 'woken'").run(at, id);
   rewakeEvent(state === 'gave-up' ? 'failed' : 'woken-answered', { askId: t.key, bot: t.bot, itemKey: t.item_key, at });
 }
@@ -450,10 +472,10 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
     if (acted) { endTarget(db, t, 'acted', at); continue; }
     if (inShabbos(now) || now.getTime() - Date.parse(t.woken_at) < retryMsOf(t.wake_kind)) continue;
     if (t.retries >= MAX_RETRIES) {
-      clearNotices(db, t.notification_id, at);
       // A must-act item is raised to Eric as a card; an fyi item only gets the last notice.
       if (t.wake_kind !== 'act' || !raiseStuck(db, t, now)) notify(db, `${t.bot} never acted on ${t.label} after ${MAX_RETRIES} reminders. You may want to message it directly. ${NOTICE_TAIL}`, t.link, at);
       endTarget(db, t, 'gave-up', at);
+      releaseNotice(db, t.notification_id, at);
       continue;
     }
     due.push({ t, n: t.retries + 1 });
@@ -486,7 +508,7 @@ export async function runRewakes(db: DatabaseSync, now: Date, send: RewakeSend):
   for (const a of (b.asks ?? []) as Json[]) {
     if (!counts(a) || a.at < start) continue;
     if (done.has(a.id)) continue;
-    // His words are always a must-act item: first reminder 10 minutes after he said them.
+    // His words are always a must-act item: first reminder 30 minutes after he said them.
     if (now.getTime() - Date.parse(a.at) < ACT_RETRY_MS) continue;
     const bot: BoardBot = askTarget(a, cards, b.details) ?? 'Grok Bot';
     const it = itemOf(b, a);

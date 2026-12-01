@@ -13,7 +13,7 @@ import { ACT_RETRY_MS, REWAKE_AFTER_MS, makeRewakeSend, noWakeLinkCardId, runRew
 import { cardEverExisted, writeCard } from '../src/card-write.ts';
 import { abEnv } from './helpers.ts';
 
-// Must-act wakes: act vs fyi tagging and header, per-item targets and proof, 10 minute retries (30 for fyi), the third-miss card to Eric, and the
+// Must-act wakes: act vs fyi tagging and header, per-item targets and proof, 30 minute retries for act and fyi, the third-miss card to Eric, and the
 // placeholder card for a new PR comment. Synthetic fixtures only; every DB is a temp or in-memory one.
 
 type Json = Record<string, any>;
@@ -221,9 +221,9 @@ test('a script notice (ending in the notice tail) and another bot\'s write never
   assert.equal(e.targets()[0].state, 'waiting');
 });
 
-// ---------- fix 3: 10 minute retries, escalation ----------
+// ---------- fix 3: 30 minute retries, escalation ----------
 
-test('an act item with no proof is re-woken after 10 minutes with a wake listing only that item; an fyi item waits 30', async () => {
+test('an act item with no proof is re-woken after 30 minutes with a wake listing only that item; an fyi item also waits 30', async () => {
   const e = await woken(data([thread([c(31, 'teammate-a', 6 * MIN)]), thread([c(32, 'teammate-a', 6 * MIN)])]));
   await e.rewake(5 * MIN + ACT_RETRY_MS - MIN);
   assert.equal(e.rewoken.length, 0);
@@ -238,11 +238,11 @@ test('an act item with no proof is re-woken after 10 minutes with a wake listing
   assert.deepEqual(p.items.map((i: Json) => i.key), ['prc:rows-backend/2014:32']);
   assert.ok(p.instruction.startsWith('ACTION REQUIRED: handle each item below\n- rows-backend#2014 comment 32 by teammate-a -> card engineer-prc-2014-32 (re-raise this id)'));
 
-  // The same silence on an fyi item: nothing at 11 minutes, one re-wake after 30.
+  // The same silence on an fyi item: nothing before 30 minutes, one re-wake after 30.
   const f = setup();
   await wakeBot({ db: f.db, kind: 'fyi', bot: 'qa', items: [{ key: 'ticket:ROWS-7', kind: 'note', ref: 'ticket:ROWS-7 – x', link: null }], send: async () => true, payload: { event: 'slack.sent', to_bot: 'QA' }, task: 't', at: iso(0), refs: [], okLine: 'ok', failLine: 'fail' });
-  await f.rewake(ACT_RETRY_MS + MIN);
-  assert.equal(f.rewoken.length, 0, 'fyi does not use the 10 minute retry');
+  await f.rewake(REWAKE_AFTER_MS - MIN);
+  assert.equal(f.rewoken.length, 0, 'fyi waits the full 30 minutes');
   await f.rewake(REWAKE_AFTER_MS + MIN);
   assert.equal(f.rewoken.length, 1);
   assert.equal((f.rewoken[0] as any).wake, 'fyi');

@@ -30,7 +30,7 @@ const answer = (id: string, at: number, extra: Json = {}) => ({ id: `${id}:answe
 const draftNote = (at: number) => ({ id: `review:rows-backend#1994:c3:note:${iso(at)}`, at: iso(at), item_key: 'pr:rows-backend/1994', label: 'rows-backend #1994', link: 'https://github.com/ROWSHR/rows-backend/pull/1994', kind: 'review', text: 'Note on c3: Nope, we only say updateQuietly(), remember?', ref: 'rows-backend#1994:c3' });
 const draft = (status = 'pending') => ({ repo: 'rows-backend', pr: 1994, verdict: 'v', comments: [{ id: 'c3', severity: 'low', path: 'a.php', line: 1, body: 'x', status }] });
 
-test('no bot write 10 minutes after his answer: that bot is re-woken, he gets one notification naming the bot and the next try, and a restart never repeats it', async () => {
+test('no bot write 30 minutes after his answer: that bot is re-woken, he gets one notification naming the bot and the next try, and a restart never repeats it', async () => {
   const e = setup({ decisions: [card('engineer-pr-1838-push')], asks: [answer('engineer-pr-1838-push', T0)] });
   assert.deepEqual(await e.run(T0 + ACT_RETRY_MS - MIN), []);
   assert.equal(e.sent.length, 0);
@@ -45,7 +45,7 @@ test('no bot write 10 minutes after his answer: that bot is re-woken, he gets on
   assert.match(p.instruction, /ab reply or ab raise/);
   const n = e.notes();
   assert.equal(n.length, 1);
-  assert.match(n[0].text, /^Engineer did not act 10 minutes after its last wake\. Woke it again on Push the cap fix \(you said "Push 7d4f3f241"\): reminder 1 of 3\. Next retry about 5:\d\d AM ET\. Nothing needed from you\. \(This action was performed via scheduled script, not a bot\.\)$/);
+  assert.match(n[0].text, /^Engineer did not act 30 minutes after its last wake\. Woke it again on Push the cap fix \(you said "Push 7d4f3f241"\): reminder 1 of 3\. Next retry about 6:\d\d AM ET\. Nothing needed from you\. \(This action was performed via scheduled script, not a bot\.\)$/);
   assert.deepEqual(e.db.prepare("SELECT task, bot, ok, refs FROM bot_wake_log").all().map((r: any) => [r.task, r.bot, r.ok, JSON.parse(r.refs)]), [['rewake', 'engineer', 1, ['decision:engineer-pr-1838-push', 'reminder 1']]]);
   await e.run(T0 + ACT_RETRY_MS + 2 * MIN);
   const again = await runRewakes(open(':memory:'), new Date(T0), e.send); // an unrelated board does nothing
@@ -116,7 +116,7 @@ test('Shabbos: nothing fires Friday 1 PM to Saturday 9 PM ET; a deadline inside 
   assert.equal(inShabbos(new Date('2026-11-27T18:00:00Z')), true); // Fri 1 PM ET
   assert.equal(inShabbos(new Date('2026-11-29T01:59:00Z')), true); // Sat 8:59 PM ET
   assert.equal(inShabbos(new Date('2026-11-29T02:00:00Z')), false); // Sat 9 PM ET
-  const fri = Date.parse('2026-11-27T17:55:00Z'); // Fri 12:55 PM ET: the 10 minute deadline falls inside Shabbos
+  const fri = Date.parse('2026-11-27T17:55:00Z'); // Fri 12:55 PM ET: the 30 minute deadline falls inside Shabbos
   const e = setup({ decisions: [card('c1')], asks: [answer('c1', fri)] });
   await e.run(fri + ACT_RETRY_MS);
   await e.run(Date.parse('2026-11-28T18:00:00Z'));
@@ -133,7 +133,7 @@ test('answers from before the backstop first ran, Not relevant clicks and task c
   assert.deepEqual(await runRewakes(fresh, new Date(T0 + 5 * ACT_RETRY_MS), e.send), [], 'the first pass sets the start; older answers are skipped');
 });
 
-test('a refused webhook uses up a retry and is tried again 10 minutes later, with one notice per miss', async () => {
+test('a refused webhook uses up a retry and is tried again 30 minutes later, with one notice per miss', async () => {
   const e = setup({ decisions: [card('c1')], asks: [answer('c1', T0)] }, false);
   const t1 = T0 + ACT_RETRY_MS + MIN;
   await e.run(t1);
@@ -189,4 +189,44 @@ test('an ab say notification linking the card counts as acting; one with no ref 
   e.db.prepare('INSERT INTO ui_notifications (bot, text, link, created_at) VALUES (?, ?, ?, ?)').run('Engineer', 'Pushed the change as asked.', 'c1', iso(T0 - MIN));
   await e.run(T0 + REWAKE_AFTER_MS + MIN);
   assert.equal(e.sent.length, 1);
+});
+
+test('the act wait is 30 minutes, the same as fyi (Eric, Nov 30 2026)', () => {
+  assert.equal(ACT_RETRY_MS, 30 * MIN);
+  assert.equal(ACT_RETRY_MS, REWAKE_AFTER_MS);
+});
+
+test("a new commit on the card's PR, or Engineer posting the card's comment, counts as acting; a commit on another PR does not", async () => {
+  const PR = 'https://github.com/ROWSHR/rows-backend/pull/2122';
+  const commit = (e: ReturnType<typeof setup>, pr: string, at: number) =>
+    e.db.prepare("INSERT INTO ticket_events (ticket, kind, at, detail, source_key) VALUES ('ROWS-1', 'pr.commit', ?, ?, ?)").run(iso(at), JSON.stringify({ pr, sha: 'abc' }), `k:${pr}:${at}`);
+  const board = { decisions: [card('engineer-pr-2122-x', { card_ref: PR })], asks: [answer('engineer-pr-2122-x', T0)] };
+  const c = setup(board);
+  commit(c, 'rows-backend#2122', T0 + 5 * MIN);
+  assert.deepEqual(await c.run(T0 + ACT_RETRY_MS + MIN), [], 'commit on its PR');
+  assert.equal(c.sent.length, 0);
+  const old = setup(board);
+  commit(old, 'rows-backend#2122', T0 - MIN);
+  commit(old, 'rows-backend#2076', T0 + 5 * MIN);
+  assert.deepEqual(await old.run(T0 + ACT_RETRY_MS + MIN), ['engineer-pr-2122-x:answer'], 'an older commit or another PR is not proof');
+  const p = setup(board);
+  p.log({ at: iso(T0 + MIN), bot: 'Engineer', op: 'posted', id: 'engineer-pr-2122-x', url: `${PR}#discussion_r1` });
+  assert.deepEqual(await p.run(T0 + ACT_RETRY_MS + MIN), [], 'posted from the card');
+});
+
+test('a grouped reminder links no PR when items differ, keeps each reminder number, and proof on one item keeps the notice for the rest', async () => {
+  const A = 'https://github.com/ROWSHR/rows-backend/pull/2122';
+  const B = 'https://github.com/ROWSHR/rows-backend/pull/2076';
+  const e = setup({ decisions: [card('a', { card_ref: A }), card('b', { card_ref: B })], asks: [answer('a', T0, { label: 'Item A', link: A })] });
+  await e.run(T0 + ACT_RETRY_MS + MIN); // A: reminder 1
+  e.put({ decisions: [card('a', { card_ref: A }), card('b', { card_ref: B })], asks: [answer('a', T0, { label: 'Item A', link: A }), answer('b', T0 + ACT_RETRY_MS + MIN, { label: 'Item B', link: B })] });
+  await e.run(T0 + 2 * (ACT_RETRY_MS + MIN)); // B: reminder 1, A: reminder 2, one webhook
+  const live = e.notes().filter((n) => !n.cleared_at);
+  assert.equal(live.length, 1);
+  assert.equal(live[0].link, null);
+  assert.match(live[0].text, /Item A \(reminder 2 of 3\)/);
+  assert.match(live[0].text, /Item B \(reminder 1 of 3\)/);
+  e.log({ at: iso(T0 + 2 * (ACT_RETRY_MS + MIN) + MIN), op: 'reply', key: 'decision:a' });
+  await e.run(T0 + 2 * (ACT_RETRY_MS + MIN) + 2 * MIN);
+  assert.equal(e.notes().filter((n) => !n.cleared_at).length, 1, 'B still waits, so the shared notice stays');
 });
