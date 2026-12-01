@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { NOTICE_TAIL, shabbosGate } from './bot-wake.ts';
 import type { PlannerGlanceConfig } from './config.ts';
+import { postNotice } from './notices.ts';
 import { hasEric } from './my-pr-status.ts';
 import { boardFeed } from './ui-routes.ts';
 
@@ -32,5 +33,5 @@ export function runMyPrDigest(db: DatabaseSync, now: Date, opts: { enabled?: boo
   db.prepare('INSERT INTO pr_watch_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(DAY_KEY, day);
   const waiting = (boardFeed(db, opts.planner, now).glance.mine as Json[]).filter((p) => p.my_status && hasEric(p.my_status.blockers));
   if (!waiting.length) return null;
-  return Number(db.prepare('INSERT INTO ui_notifications (bot, text, link, created_at) VALUES (?, ?, NULL, ?)').run('Grok Bot', digestText(waiting), now.toISOString()).lastInsertRowid);
+  return postNotice(db, { bot: 'Grok Bot', text: digestText(waiting), at: now.toISOString() }).id;
 }

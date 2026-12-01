@@ -6,6 +6,7 @@ import { etTime, makeBotSend, NOTICE_TAIL, shabbosGate, wakeBot, withWake, type 
 import { commentCovered, commentIdOf, commentKey, ensurePlaceholder, placeholderId } from './pr-comment-card.ts';
 import { commentHasProof, commentProofAfter, endTarget, type WakeTargetRow } from './rewake.ts';
 import { tx } from './board.ts';
+import { postNotice } from './notices.ts';
 import { loadAttentionConfig, loadDbPath } from './config.ts';
 import { migratePrWatch, open } from './db.ts';
 import { prDataAsync } from '../bin/gh-enrich.mjs';
@@ -386,7 +387,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
       // Written with the seen rows: a failure is announced once, even if the wake is absorbed or never sent.
       if (failedNow.length && !deps.dryRun) {
         const link = info.get(key)!.link;
-        db.prepare('INSERT INTO ui_notifications (bot, text, next_update, link, created_at) VALUES (?, ?, ?, ?, ?)').run('Grok Bot', failNotice(link, ref.number, failedNow, now), null, link, at);
+        postNotice(db, { bot: 'Grok Bot', text: failNotice(link, ref.number, failedNow, now), link, at });
       }
       db.prepare('INSERT OR IGNORE INTO pr_watch_prs (pr, seeded_at) VALUES (?, ?)').run(key, at);
     });

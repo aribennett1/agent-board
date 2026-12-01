@@ -10,7 +10,8 @@ import { createHash } from 'node:crypto';
 import type { BoardBot } from '../ui/src/raisedBy.ts';
 import { rewakeEvent } from './telemetry-board.ts';
 import { ticketCards } from './planner-glance.ts';
-import { notifyEvent, recordEvent } from './ticket-events.ts';
+import { recordEvent } from './ticket-events.ts';
+import { postNotice } from './notices.ts';
 import { allPosts } from './bot-posts.ts';
 
 // Wake until acted. A bot that was woken (HTTP 200) may still never take a turn, so every wake is followed until the bot writes on the board.
@@ -231,9 +232,7 @@ const final = (db: DatabaseSync, id: string, bot: string, key: string, state: st
 
 /** The script's own notice (shown under Grok Bot, never counted as a bot write: every one ends with NOTICE_TAIL). */
 const notify = (db: DatabaseSync, text: string, link: string | null, at: string) => {
-  const id = Number(db.prepare('INSERT INTO ui_notifications (bot, text, link, created_at) VALUES (?, ?, ?, ?)').run('Grok Bot', clip(text, 800), link, at).lastInsertRowid);
-  notifyEvent(db, { id, bot: 'Grok Bot', text: clip(text, 800), link, created_at: at });
-  return id;
+  return postNotice(db, { bot: 'Grok Bot', text: clip(text, 800), link, at }).id;
 };
 
 const clearNotice = (db: DatabaseSync, id: number | null, at: string) => {

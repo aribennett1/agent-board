@@ -141,7 +141,7 @@ Every call is a POST of JSON to `https://api2.cursor.sh/aiserver.v1.DashboardSer
 
 **Auth card.** The card goes through the same path as `backup-board.sh`:
 - `ab raise --bot "Grok Bot"` is used when `USAGE_CARD_GROUP` / `USAGE_CARD_LINK` name a ticket or PR, since `ab raise` requires one.
-- Otherwise `ab notify --bot "Grok Bot"` is used.
+- Otherwise `ab notify --bot "Grok Bot"` is used (`ab notify` is an alias of `ab say`).
 - The text is plain and ends with "(This action was performed via scheduled script, not a bot.)".
 
 ## Unavailable metrics and blockers

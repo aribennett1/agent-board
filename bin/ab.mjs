@@ -42,7 +42,7 @@
 //     nobody. So do NOT raise "Post as written" / "Edit, then post" / "Don't post" options: no "edit" option, and no skip option either. Raise just
 //     post_text (or options:[{id:"post",label:"Post",post_text:"..."}]); old cards with those options still work. Cards that edit an existing comment
 //     (current_text + post_text) are unchanged. If the post fails the card shows the error and stays open.
-//   ab say --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." [--title "short complete line"] [--ref <card id or PR/ticket link>]
+//   ab say --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." [--title "short complete line"] [--ref <card id or PR/ticket link>] [--next "1:15 PM ET"]
 //                                                      A STATEMENT: a bot's response that needs no answer, stored as a sidebar NOTIFICATION (the same notice
 //                                                      as ab notify, plus a title: --title (a complete line, 100 visible chars or fewer) or else the first sentence when it fits, else none; --ref is kept as its link, https or a card id). Prints the
 //                                                      new notice id (id). Text lint like raise: required, 800 chars, 280 per paragraph, ticket/PR mentions as
@@ -113,6 +113,7 @@
 //                                                      A bot must never post a Slack draft; only the board posts it, after his Send.
 //                                                      Same group/card_ref/id-prefix rules as raise. -> {"ok","board":"live","card":{...}}
 //   ab notify --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." [--next "1:15 PM ET"] [--link url]
+//                                                      (alias of ab say: same code path; --link is --ref, --next "<when>" is stored as next_update; prints posted/id/next_update/link)
 //                                                      posts a short Markdown status note to the Notifications tab (starting work, a next-update time, a QA approval).
 //                                                      Ticket and PR mentions in --text must be markdown links, same rule as raise.
 //                                                      Acknowledging one never wakes a bot. Storage mode only.
@@ -318,7 +319,8 @@ import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.
 import { backfillAnswers, declinedHit, hydrateRows, isDeclinedRow, keepsApproved, migrateCards, storeRows } from "../src/review-rows.ts";
 import { writeDecision } from "../src/review-decline.ts";
 import { adoptBot, boardOp, instrumentCli, openTelemetryDb, setRefusalRule, telemetryDbPath, telemetryDisabled } from "../src/telemetry.ts";
-import { logEvent, notifyEvent } from "../src/ticket-events.ts";
+import { logEvent } from "../src/ticket-events.ts";
+import { postNotice } from "../src/notices.ts";
 import { confirmPost, postedLine } from "../src/bot-posts.ts";
 import { noticeTitle, noticeTitleError } from "../src/first-sentence.ts";
 import { parseSpikeVerdict, saveSpikeVerdict, SPIKE_VERDICT_USAGE } from "../src/spike-verdict.ts";
@@ -907,44 +909,48 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     ...(isSlackDraft(d) ? { kind: "slack_draft", slack: d.slack } : {}),
     ...(asAssistant ? { section: "assistant", bot: d.bot, rule: d.rule, ...(d.seen ? { seen: d.seen } : {}), ...(d.proposed_fix ? { proposed_fix: d.proposed_fix } : {}), ...(d.fixes ? { fixes: d.fixes } : {}) } : {}),
     footer: "Also on your Action Board: http://" + HOST + ":" + PORT + (asAssistant ? "/#assistant" : "") + " (" + d.id + ")" } }, null, 2));
-} else if (cmd === "say") {
-  // ab say --bot <name> --text "..." [--ref <card id or PR/ticket link>]: a bot's response that needs no answer, stored as a sidebar
+} else if (cmd === "say" || cmd === "notify") {
+  const sayCmd = cmd; // notify is an alias of say: one code path
+  // ab say|notify --bot <name> --text "..." [--ref <card id or PR/ticket link>] [--next "1:15 PM ET"]: a bot's response that needs no answer, stored as a sidebar
   // NOTIFICATION (the same ui_notifications row and lifecycle as ab notify, plus a title when one fits). Never a card, never waits on Eric.
   const NO_QUESTION = ["--options", "--option", "--question", "--multi", "--multiSelect", "--allow-custom", "--priority", "--what-happens-after", "--context"];
-  for (const a of args) if (NO_QUESTION.includes(a.split("=")[0])) dieRefuse(2, "say: " + a.split("=")[0] + " is not allowed: a statement has no options and no question (use ab raise to ask Eric something)", "say_has_question");
-  const sayBot = flag(args, "--bot"), sayText = flag(args, "--text"), sayTitle = flag(args, "--title"), sayRef = flag(args, "--ref");
-  if (args.length) dieRefuse(2, "say: unexpected argument " + args[0] + " (usage: ab say --bot <name> --text \"...\" [--title \"short complete line\"] [--ref <card id or PR/ticket link>])", "say_usage");
-  if (!BOARD_BOTS.has(sayBot)) dieRefuse(2, "say: --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> is required", sayBot === undefined ? "no_bot" : "bad_bot");
+  for (const a of args) if (NO_QUESTION.includes(a.split("=")[0])) dieRefuse(2, sayCmd + ": " + a.split("=")[0] + " is not allowed: a statement has no options and no question (use ab raise to ask Eric something)", "say_has_question");
+  const sayBot = flag(args, "--bot"), sayText = flag(args, "--text"), sayTitle = flag(args, "--title"), sayNext = flag(args, "--next");
+  let sayRef = flag(args, "--ref");
+  const sayLink = flag(args, "--link");
+  if (sayLink !== undefined) { if (sayRef !== undefined) dieRefuse(2, sayCmd + ": give --ref or --link, not both", "say_usage"); sayRef = sayLink; }
+  if (args.length) dieRefuse(2, sayCmd + ": unexpected argument " + args[0] + " (usage: ab " + sayCmd + " --bot <name> --text \"...\" [--title \"short complete line\"] [--ref <card id or PR/ticket link>] [--next \"1:15 PM ET\"])", "say_usage");
+  if (!BOARD_BOTS.has(sayBot)) dieRefuse(2, sayCmd + ": --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> is required", sayBot === undefined ? "no_bot" : "bad_bot");
   adoptBot(sayBot);
-  if (typeof sayText !== "string" || !sayText.trim()) dieRefuse(2, "say: --text is required (what you want Eric to know)", "say_no_text");
-  const text = sayText.trim();
-  if (text.length > SAY_MAX) dieRefuse(2, "say: text is " + text.length + " chars; keep it to " + SAY_MAX + " or fewer, in short paragraphs or bullets", "say_too_long");
+  if (typeof sayText !== "string" || !sayText.trim()) dieRefuse(2, sayCmd + ": --text is required (what you want Eric to know)", "say_no_text");
+  const text = fenceBareCode(sayText.trim());
+  if (text.length > SAY_MAX) dieRefuse(2, sayCmd + ": text is " + text.length + " chars; keep it to " + SAY_MAX + " or fewer, in short paragraphs or bullets", "say_too_long");
   const para = paragraphError(text, "text");
-  if (para) dieRefuse(2, "say: " + para, "long_paragraph");
-  if (words(text).length < 3) dieRefuse(2, "say: text needs at least 3 plain words besides ids", "say_too_short");
+  if (para) dieRefuse(2, sayCmd + ": " + para, "long_paragraph");
+  if (words(text).length < 3) dieRefuse(2, sayCmd + ": text needs at least 3 plain words besides ids", "say_too_short");
   if (sayTitle !== undefined) {
-    if (typeof sayTitle !== "string" || !sayTitle.trim()) dieRefuse(2, "say: --title is blank; pass a short complete line (100 visible chars or fewer) or leave it out", "say_bad_title");
+    if (typeof sayTitle !== "string" || !sayTitle.trim()) dieRefuse(2, sayCmd + ": --title is blank; pass a short complete line (100 visible chars or fewer) or leave it out", "say_bad_title");
     const te = noticeTitleError(sayTitle);
-    if (te) dieRefuse(2, "say: " + te + " (not truncated)", "say_bad_title");
+    if (te) dieRefuse(2, sayCmd + ": " + te + " (not truncated)", "say_bad_title");
   }
+  if (sayNext !== undefined && !nonBlank(sayNext)) dieRefuse(2, sayCmd + ": --next, if given, cannot be blank", "say_bad_next");
   const linkErr = cardTicketLinkError({ text, ...(sayTitle !== undefined ? { title: sayTitle.trim() } : {}) });
-  if (linkErr) dieRefuse(2, "say: " + linkErr, "ticket_link");
-  if (sayRef !== undefined && !(isHttp(sayRef) && !/\s/.test(sayRef)) && !ID_RE.test(sayRef)) dieRefuse(2, "say: --ref must be an https link (PR or ticket) or the id of a card on the board", "bad_ref");
-  if (!SQL) dieRefuse(2, "say: needs the SQLite board (unset AB_FILE)");
+  if (linkErr) dieRefuse(2, sayCmd + ": " + linkErr, "ticket_link");
+  if (sayRef !== undefined && !(isHttp(sayRef) && !/\s/.test(sayRef)) && !ID_RE.test(sayRef)) dieRefuse(2, sayCmd + ": --ref must be an https link (PR or ticket) or the id of a card on the board", "bad_ref");
+  if (!SQL) dieRefuse(2, sayCmd + ": needs the SQLite board (unset AB_FILE)");
   lock();
   const f = load();
-  if (sayRef !== undefined && !isHttp(sayRef) && !cardKnown(f.b, sayRef)) dieRefuse(2, "say: --ref " + sayRef + " is not a card on the board; give its link instead", "bad_ref");
+  if (sayRef !== undefined && !isHttp(sayRef) && !cardKnown(f.b, sayRef)) dieRefuse(2, sayCmd + ": --ref " + sayRef + " is not a card on the board; give its link instead", "bad_ref");
   const at = new Date().toISOString();
   const title = noticeTitle(text, sayTitle) || null;
   let id;
   try {
-    id = Number(sql().prepare("INSERT INTO ui_notifications (bot, text, link, title, created_at) VALUES (?, ?, ?, ?, ?)").run(sayBot, text, sayRef ?? null, title, at).lastInsertRowid);
+    id = postNotice(sql(), { bot: sayBot, text, link: sayRef ?? null, title, next_update: sayNext === undefined ? null : sayNext.trim(), at }).id;
   } catch (e) { die(6, "NOT POSTED: the notice could not be written (" + String(e?.message ?? e).slice(0, 200) + ")", "not_posted"); }
   const posted = confirmed("notice", id, sayBot, at);
-  notifyEvent(sql(), { id, bot: sayBot, text, link: sayRef ?? null, created_at: at });
-  log({ op: "say", id, kind: "notice" });
+  log({ op: "say", as: sayCmd, id, kind: "notice" });
   announce(posted);
-  console.log(JSON.stringify({ ok: true, posted, id, bot: sayBot, title, text, ref: sayRef ?? null, created_at: at }));
+  console.log(JSON.stringify({ ok: true, posted, id, bot: sayBot, title, text, ref: sayRef ?? null, link: sayRef ?? null, next_update: sayNext === undefined ? null : sayNext.trim(), created_at: at }));
 } else if (cmd === "answer") {
   const by = flag(args, "--by"), at = flag(args, "--at") || new Date().toISOString(), custom = flag(args, "--custom");
   const action = flag(args, "--action");
@@ -1583,27 +1589,6 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     console.log(`${id} bot: ${d?.raised_by ?? d?.bot ?? "?"} | ${d?.title ?? "(no title)"} [${status}]`);
     for (const t of replies) console.log(`[at ${t.at}] ${t.from}: ${t.text ?? ""}`);
   }
-} else if (cmd === "notify") {
-  // ab notify --bot <name> --text "..." [--next "1:15 PM ET"] [--link url]: a status note on the Notifications tab.
-  // Acknowledging it never wakes a bot. Short Markdown. Storage mode only.
-  const bot = flag(args, "--bot");
-  const text = flag(args, "--text");
-  const next = flag(args, "--next");
-  const link = flag(args, "--link");
-  if (!BOARD_BOTS.has(bot)) die(2, "notify: usage: ab notify --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text \"...\" [--next \"1:15 PM ET\"] [--link url]");
-  let body = typeof text === "string" ? text.trim() : "";
-  if (!body) die(2, "notify: --text is required");
-  body = fenceBareCode(body);
-  if (body.length > 800) die(2, "notify: --text is too long (800 characters or fewer)");
-  const notifyLinks = ticketLinkError(body, "notify");
-  if (notifyLinks) die(2, notifyLinks);
-  if (next !== undefined && !nonBlank(next)) die(2, "notify: --next, if given, cannot be blank");
-  if (link !== undefined && !isHttp(link)) die(2, "notify: --link must be an http(s) URL");
-  if (!SQL) die(2, "notify: needs the SQLite board (unset AB_FILE)");
-  const at = new Date().toISOString();
-  const r = sql().prepare("INSERT INTO ui_notifications (bot, text, next_update, link, created_at) VALUES (?, ?, ?, ?, ?)").run(bot, body, next === undefined ? null : next.trim(), link ?? null, at);
-  notifyEvent(sql(), { id: Number(r.lastInsertRowid), bot, text: body, link: link ?? null, created_at: at });
-  console.log(JSON.stringify({ ok: true, id: Number(r.lastInsertRowid), bot, text: body, next_update: next === undefined ? null : next.trim(), link: link ?? null, created_at: at }));
 } else if (cmd === "read") {
   if (!nonBlank(args[0]) || /\s/.test(args[0])) die(2, "usage: ab read <decision id | item key>");
   const key = detailKeyOf(args[0]) ?? "decision:" + args[0];

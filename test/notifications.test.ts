@@ -54,6 +54,7 @@ test('ab notify stores a short note and the board serves it newest first, never 
   assert.equal(a.code, 0);
   assert.equal(a.out.bot, 'Planner');
   assert.equal(a.out.next_update, '1:15 PM ET');
+  assert.ok(a.out.posted, 'notify prints posted like say');
   const b = ab(dbPath, 'notify', '--bot', 'QA', '--text', 'Approved [PR #12](https://github.com/ROWSHR/rows-backend/pull/12) at `abc1234`.', '--link', 'https://example.test/12');
   assert.equal(b.code, 0);
   const db = open(dbPath);
@@ -75,7 +76,7 @@ test('ab notify rejects a bad bot, blank text, a non-http link, and file-mode st
   const file = join(dir, 'board.ts');
   writeFileSync(file, '/* BOARD-JSON-START */{"updated_at":"x","decisions":[],"glance":{"waiting":[],"tickets":[]}}/* BOARD-JSON-END */');
   try {
-    execFileSync(process.execPath, ['bin/ab.mjs', 'notify', '--bot', 'Planner', '--text', 'hi'], { env: { ...abEnv(), AB_FILE: file, AB_NO_SERVER: '1' }, encoding: 'utf8', stdio: 'pipe' });
+    execFileSync(process.execPath, ['bin/ab.mjs', 'notify', '--bot', 'Planner', '--text', 'Starting the plan now.'], { env: { ...abEnv(), AB_FILE: file, AB_NO_SERVER: '1' }, encoding: 'utf8', stdio: 'pipe' });
     assert.fail('expected exit 2');
   } catch (err: any) {
     assert.equal(err.status, 2);

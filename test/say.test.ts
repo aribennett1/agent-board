@@ -267,3 +267,22 @@ test('--title is not in the refused set, and the usage mentions it', () => {
   assert.doesNotMatch(r.stderr, /--title is not allowed/);
   assert.match(r.stderr, /--title/);
 });
+
+test('notify is an alias of say: same row via --link or --ref, --next stored, POSTED line printed', () => {
+  const dbPath = fresh();
+  const run = (...args: string[]) => spawnSync(process.execPath, ['bin/ab.mjs', ...args], { env: { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '' }, encoding: 'utf8' });
+  const a = run('notify', '--bot', 'Planner', '--text', TEXT, '--link', PR, '--next', '1:15 PM ET');
+  const b = run('say', '--bot', 'Planner', '--text', TEXT, '--ref', PR, '--next', '1:15 PM ET');
+  assert.equal(a.status, 0);
+  assert.equal(b.status, 0);
+  assert.match(a.stderr, /POSTED/);
+  const oa = JSON.parse(a.stdout);
+  assert.ok(oa.posted);
+  assert.equal(oa.next_update, '1:15 PM ET');
+  assert.equal(oa.link, PR);
+  const [r1, r2] = notices(dbPath);
+  for (const k of ['bot', 'text', 'link', 'title', 'next_update']) assert.equal(r1[k], r2[k], k);
+  assert.equal(r1.next_update, '1:15 PM ET');
+  assert.equal(run('say', '--bot', 'Planner', '--text', TEXT, '--link', PR, '--ref', PR).status, 2);
+  assert.equal(run('say', '--bot', 'Planner', '--text', TEXT, '--next', '  ').status, 2);
+});
