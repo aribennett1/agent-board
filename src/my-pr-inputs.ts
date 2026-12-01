@@ -22,7 +22,7 @@ const isEngineer = (d: Json) => d.raised_by === 'Engineer' || /^engineer-/i.test
 const sentWithoutRecord = (d: Json) => isSlackDraft(d) && !d.slack_posted?.at && (d.answer?.action === 'send' || d.answer?.answer === 'send') && !!d.answer?.answered_at;
 
 /** Cards (open or not) tied to the PR: their card_ref, group or glance names it, or their group or id names its ticket (ROWS-n in the PR title or branch). */
-function tiedCards(pr: Json, decisions: Json[], cleared: Set<string>, replyTs: (id: string) => string | undefined): MyPrCard[] {
+function tiedCards(pr: Json, decisions: Json[], cleared: Set<string>, replyTs: (id: string) => string | undefined, handled: (id: string) => boolean): MyPrCard[] {
   const me = `${pr.repo}/${pr.number}`.toLowerCase();
   const ticket = ticketIn(pr.title, pr.branch);
   const tied = decisions.filter((d) => {
@@ -44,7 +44,7 @@ function tiedCards(pr: Json, decisions: Json[], cleared: Set<string>, replyTs: (
     return {
       id: String(d.id), title: String(d.title ?? d.id), raised_by: d.raised_by,
       open: live && (!!parked || !isCleared(d)),
-      ...(live && parked ? { parked: { at: parked.at } } : {}),
+      ...(live && parked ? { parked: { at: parked.at }, ...(handled(String(d.id)) ? { deferred: true } : {}) } : {}),
       at: newest([d.created_at, d.updated_at, d.answer?.answered_at, d.slack_posted?.at]) ?? '',
       ...(isSlackDraft(d) ? { draft: true } : {}),
       ...(typeof d.question === 'string' ? { question: d.question } : {}),
@@ -88,10 +88,13 @@ export function withMyStatus(db: DatabaseSync, b: Json, mine: Json[], others: Js
   const wakes = new Map((db.prepare("SELECT pr, woken_at FROM wake_targets WHERE kind = 'pr' AND bot = 'Engineer'").all() as { pr: string; woken_at: string }[]).map((r) => [r.pr.toLowerCase(), r.woken_at]));
   const replyOf = db.prepare('SELECT last_ts FROM slack_reply_seen WHERE card_id = ?');
   const replyTs = (id: string) => (replyOf.get(id) as { last_ts: string } | undefined)?.last_ts;
+  // A parked revise whose re-wake the bot already handled (and none is pending or woken): the bot deferred the card.
+  const rewakeStates = db.prepare('SELECT state FROM ask_rewakes WHERE item_key = ?');
+  const handled = (id: string) => { const st = (rewakeStates.all(id) as { state: string }[]).map((r) => r.state); return st.includes('handled') && !st.some((x) => x === 'pending' || x === 'woken'); };
   const ledgerOf = db.prepare('SELECT last_sha, skipped FROM review_push_seen WHERE repo = ? AND pr = ?');
   const ctxOf = (p: MyPrRow): MyPrCtx => {
     const row = p as Json;
-    const cards = tiedCards(row, decisions, cleared, replyTs);
+    const cards = tiedCards(row, decisions, cleared, replyTs, handled);
     const stage = stages.find((s) => s.id === ticketIn(row.title, row.branch));
     const ledger = ledgerOf.get(row.repo_full, row.number) as { last_sha: string; skipped: number } | undefined;
     const head = String(row.head_sha ?? '');

@@ -14,7 +14,7 @@ const showsSinceET = (b: Blocker) => b.who === "product" || b.who === "reviewers
 
 const Chip = ({ b }: { b: Blocker }) => {
   const text = b.link ? <a href={b.link} {...(b.link.startsWith("#") ? {} : { target: "_blank", rel: "noopener noreferrer" })}>{b.label}</a> : b.label;
-  const cls = `wait-chip who-${b.who}${b.from_note ? " from-note" : ""}${b.contradicted ? " contradicted" : ""}${b.held ? " held" : ""}`;
+  const cls = `wait-chip who-${b.who}${b.from_note ? " from-note" : ""}${b.contradicted ? " contradicted" : ""}${b.held ? " held" : ""}${b.deferred ? " deferred" : ""}`;
   return (
     <span className={cls}>
       {text}
@@ -38,7 +38,7 @@ export function MyPrWait({ status: s }: { status: MyPrStatus }) {
           ))}
         </ol>
         {s.blockers.map((b, i) => <Chip key={i} b={b} />)}
-        {s.unattended && <span className="wait-stalled">Nothing will move this: {s.unattended.reason}</span>}
+        {s.unattended && <span className="wait-stalled">Nothing will move this. {s.unattended.reason}</span>}
         {s.stalled && <span className="wait-stalled">Stalled: nothing for {ago(s.stalled.since).replace(" ago", "")}</span>}
       </div>
       {n && (

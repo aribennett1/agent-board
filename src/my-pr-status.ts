@@ -29,8 +29,9 @@
 export const WAITING_ON = ['eric', 'product', 'qa', 'ci', 'base', 'engineer', 'reviewers'] as const;
 export type Who = (typeof WAITING_ON)[number];
 /** from_note: only Engineer's note says so. contradicted: the note says so but the board sees something else (shown small). */
-/** held: Eric's own choice to wait (a draft kept as a draft); who is eric but it is not waiting on him. */
-export type Blocker = { who: Who; label: string; link?: string; since?: string; from_note?: boolean; contradicted?: boolean; held?: boolean };
+/** held: Eric's own choice to wait (a draft kept as a draft); who is eric but it is not waiting on him.
+ *  deferred: the bot already handled the revise note and left the card open (passive). idle: a conflict with a base that is itself passive. */
+export type Blocker = { who: Who; label: string; link?: string; since?: string; from_note?: boolean; contradicted?: boolean; held?: boolean; deferred?: boolean; idle?: boolean };
 export type Stage = 'draft' | 'ready' | 'approved';
 export type NoteView = { bot: string; text: string; set_at: string; card: string | null; kinds: Who[]; stale: boolean };
 export type MyPrStatus = {
@@ -68,7 +69,7 @@ export type MyPrRow = {
 /** parked: Eric's revise note waits with the bot. answer: the option he chose (id, label, when); question: the card's question. */
 export type MyPrCard = {
   id: string; title: string; open: boolean; raised_by?: string; at: string; draft?: boolean; posted?: { at: string; link?: string; replied?: boolean };
-  parked?: { at: string }; question?: string; answer?: { id: string; label: string; at: string };
+  parked?: { at: string }; /** The bot already handled the parked revise (its re-wake is 'handled'): it deferred the card. */ deferred?: boolean; question?: string; answer?: { id: string; label: string; at: string };
 };
 export type MyPrCtx = {
   cards: MyPrCard[];
@@ -109,17 +110,22 @@ export function readyChoice(c: MyPrCard): 'hold' | 'now' | null {
 }
 const productQuestion = (label: string) => label.replace(/^Waiting on product( \(via #\d+\))?:? ?/, '');
 /** A blocker nobody has to act on: the PR is only waiting for something else to move. */
-const passive = (b: Blocker) => !!b.held || b.who === 'product' || b.who === 'base';
+const passive = (b: Blocker) => !!b.held || !!b.deferred || !!b.idle || b.who === 'product' || b.who === 'base';
 
 const NOTE_WORDS: Record<Who, string> = { eric: 'Waiting on you', product: 'Waiting on product', qa: 'Waiting on QA', ci: 'Waiting on checks', base: 'Waiting on the base PR', engineer: 'Waiting on Engineer', reviewers: 'Waiting on reviewers' };
 
 function unattendedReason(live: Blocker[]): string {
   const product = live.find((x) => x.who === 'product');
   const parts: string[] = [];
-  if (product) parts.push(/^Waiting on product: /.test(product.label) || /^Waiting on product \(via #\d+\): /.test(product.label) ? "product's Slack reply" : 'product');
+  if (product) {
+    const via = /^Waiting on product \(via (#\d+)\)/.exec(product.label)?.[1];
+    const slack = /^Waiting on product( \(via #\d+\))?: /.test(product.label);
+    parts.push(`${slack ? "product's Slack reply" : 'product'}${via ? ` (via ${via})` : ''}`);
+  }
   if (live.some((x) => x.held)) parts.push('your choice to keep it a draft');
+  if (live.some((x) => x.deferred)) parts.push('a bot that deferred it');
   if (!parts.length) parts.push('the base PR');
-  return `only waiting on ${parts.join(' and ')} and no bot is scheduled to follow up`;
+  return `Only waiting on ${parts.join(' and ')}, and no bot is scheduled to follow up.`;
 }
 
 export function classifyMine(pr: MyPrRow, ctx: MyPrCtx, now: Date, base?: { number: number; link: string; blockers?: Blocker[] } | null): MyPrStatus {
@@ -129,12 +135,11 @@ export function classifyMine(pr: MyPrRow, ctx: MyPrCtx, now: Date, base?: { numb
   const add = (x: Blocker) => b.push(x);
   // A base PR whose every blocker is passive cannot be moved by Engineer either: a conflict with it is not Engineer's to fix yet.
   const baseLive = (base?.blockers ?? []).filter((x) => !x.contradicted);
-  const baseIdle = baseLive.length > 0 && baseLive.every((x) => passive(x) || (x.who === 'engineer' && x.label.startsWith('Conflicts with')));
-  let idleConflict = false;
+  const baseIdle = baseLive.length > 0 && baseLive.every(passive);
 
   for (const c of open.filter((x) => !x.parked).slice(0, MAX_CHIPS)) add({ who: 'eric', label: `${c.draft ? 'Send or change' : 'Answer'}: ${c.title}`, link: cardLink(c.id), since: c.at });
   // A parked revise note is with the bot that raised the card, not Eric.
-  for (const c of open.filter((x) => x.parked).slice(0, MAX_CHIPS)) add({ who: 'engineer', label: `${c.raised_by || 'Engineer'} owes a rework: ${c.title}`, link: cardLink(c.id), since: c.parked!.at });
+  for (const c of open.filter((x) => x.parked).slice(0, MAX_CHIPS)) add({ who: 'engineer', label: `${c.raised_by || 'Engineer'} ${c.deferred ? 'deferred' : 'owes a rework'}: ${c.title}`, link: cardLink(c.id), since: c.parked!.at, ...(c.deferred ? { deferred: true } : {}) });
   // Eric chose to keep the draft a draft: shown, never his to act on.
   const choice = stage === 'draft' ? ctx.cards.filter((c) => readyChoice(c)).sort((x, y) => ms(y.answer!.at) - ms(x.answer!.at))[0] : undefined;
   if (choice && readyChoice(choice) === 'hold') add({ who: 'eric', label: `You chose: ${choice.answer!.label}`, link: cardLink(choice.id), since: choice.answer!.at, held: true });
@@ -147,8 +152,7 @@ export function classifyMine(pr: MyPrRow, ctx: MyPrCtx, now: Date, base?: { numb
     else if (more > 0) add({ who: 'ci', label: `${num(more, 'more check', 'more checks')} failing` });
   }
   if (pr.mergeable === 'CONFLICTING') {
-    add({ who: 'engineer', label: base ? `Conflicts with ${prLabel(base.number)}` : 'Merge conflicts with the base branch' });
-    idleConflict = !!base && baseIdle;
+    add({ who: 'engineer', label: base ? `Conflicts with ${prLabel(base.number)}` : 'Merge conflicts with the base branch', ...(base && baseIdle ? { idle: true } : {}) });
   }
   if (!open.length) {
     const cr = pr.changes_requested_by ?? [];
@@ -160,19 +164,24 @@ export function classifyMine(pr: MyPrRow, ctx: MyPrCtx, now: Date, base?: { numb
   // A Slack question is out with no reply recorded after it and no newer card (other than a Slack draft or nudge) since; else the
   // base PR's product wait carries over; else the Planner ticket waits on product.
   const posted = ctx.cards.filter((c) => c.posted).sort((x, y) => ms(y.posted!.at) - ms(x.posted!.at))[0];
-  const answered = !!posted && (!!posted.posted!.replied || ctx.cards.some((c) => c !== posted && !c.draft && ms(c.at) > ms(posted.posted!.at)));
+  // A newer card is not an answer while Engineer's newer note still says product is being waited on.
+  const noteHolds = (c: MyPrCard) => !!ctx.note && ctx.note.waiting_on.includes('product') && ms(ctx.note.set_at) > ms(c.at);
+  const answered = !!posted && (!!posted.posted!.replied || ctx.cards.some((c) => c !== posted && !c.draft && ms(c.at) > ms(posted.posted!.at) && !noteHolds(c)));
   const inherited = base?.blockers?.find((x) => x.who === 'product' && !x.contradicted && !x.from_note);
   if (posted && !answered) {
     const q = questionOf(posted.title);
     add({ who: 'product', label: q ? `Waiting on product: ${q}` : 'Waiting on product', link: posted.posted!.link, since: posted.posted!.at });
   } else if (inherited && base) {
     const q = productQuestion(inherited.label);
-    add({ who: 'product', label: `Waiting on product (via ${prLabel(base.number)})${q ? `: ${q}` : ''}`, link: inherited.link, ...(inherited.since ? { since: inherited.since } : {}) });
+    const root = /^Waiting on product \(via (#\d+)\)/.exec(inherited.label)?.[1] ?? prLabel(base.number);
+    add({ who: 'product', label: `Waiting on product (via ${root})${q ? `: ${q}` : ''}`, link: inherited.link, ...(inherited.since ? { since: inherited.since } : {}) });
   } else if (ctx.productStage) add({ who: 'product', label: 'Waiting on product', link: ctx.productStage.link });
   if (ctx.qaOwed) add({ who: 'qa', label: 'QA checking the latest push' });
   if (base) {
-    const first = baseLive.find((x) => x.who !== 'base');
-    add({ who: 'base', label: `Behind ${prLabel(base.number)} (not merged)${first ? `, which is waiting on ${WHO_WORDS[first.who]}: ${first.label}` : ''}`, link: base.link });
+    // The root cause: the base's product wait, else its first live blocker that is not held / base / deferred, else the first one.
+    const first = baseLive.find((x) => x.who === 'product') ?? baseLive.find((x) => !x.held && !x.deferred && x.who !== 'base') ?? baseLive[0];
+    const why = !first ? '' : first.held ? ", which you're keeping as a draft" : `, which is waiting on ${WHO_WORDS[first.who]}: ${first.who === 'product' ? productQuestion(first.label) || first.label : first.label}`;
+    add({ who: 'base', label: `Behind ${prLabel(base.number)} (not merged)${why}`, link: base.link });
   }
   if (pr.ci === 'pending') add({ who: 'ci', label: (pr.checks?.pending ?? 0) > 0 ? `${num(pr.checks!.pending, 'check', 'checks')} still running` : 'Checks still running' });
   if (stage === 'ready' && (pr.other_requested ?? []).length) add({ who: 'reviewers', label: `Ready, reviewers asked: ${pr.other_requested!.join(', ')}` });
@@ -187,7 +196,7 @@ export function classifyMine(pr: MyPrRow, ctx: MyPrCtx, now: Date, base?: { numb
     add({ who: kind, label: contradicted ? `Note says ${NOTE_WORDS[kind].toLowerCase()}` : NOTE_WORDS[kind], link: kind === 'eric' && n!.card ? cardLink(n!.card) : undefined, since: n!.set_at, from_note: true, ...(contradicted ? { contradicted: true } : {}) });
   }
   // Only a draft is Engineer's work in progress; a ready PR with nothing open waits on reviewers even if Engineer was just woken.
-  if (!n && stage === 'draft' && ctx.touch && now.getTime() - ms(ctx.touch) <= PR_STALLED_AFTER_MS && !b.some((x) => x.who === 'engineer')) add({ who: 'engineer', label: 'Engineer working on it', since: ctx.touch });
+  if (!n && stage === 'draft' && ctx.touch && now.getTime() - ms(ctx.touch) <= PR_STALLED_AFTER_MS && !b.some((x) => x.who === 'engineer' || x.held)) add({ who: 'engineer', label: 'Engineer working on it', since: ctx.touch });
 
   if (!b.some((x) => !x.contradicted)) {
     if (stage === 'draft') add({ who: 'eric', label: "Draft: nothing blocking, mark ready when you're happy" });
@@ -204,7 +213,7 @@ export function classifyMine(pr: MyPrRow, ctx: MyPrCtx, now: Date, base?: { numb
   const stalled = last && !reviewersOnly(blockers) && now.getTime() - ms(last) > PR_STALLED_AFTER_MS ? { since: last } : null;
 
   // Nothing will move a draft that only waits on passive things while no bot is scheduled to look at it again.
-  const owned = live.filter((x) => !passive(x) && !(x.who === 'engineer' && x.label.startsWith('Conflicts with') && idleConflict));
+  const owned = live.filter((x) => !passive(x));
   const unattended = stage === 'draft' && live.length > 0 && !owned.length && !ctx.followUp ? { reason: unattendedReason(live) } : null;
   return { stage, blockers, ...(noteView ? { note: noteView } : {}), stalled, unattended };
 }

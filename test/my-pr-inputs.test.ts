@@ -72,3 +72,27 @@ test('follow-up: a future notification naming the PR or its ticket, a recent PR 
   db = mk(); db.prepare("INSERT INTO ask_rewakes (ask_id, bot, item_key, state, attempts, updated_at) VALUES ('a', 'Planner', 'ask-1', 'woken-answered', 1, ?)").run(at(-1));
   assert.ok(unattended(db), 're-wake finished');
 });
+
+test('a parked card whose re-wake is handled is deferred (not pending or woken); a pending one stays the bot\'s', () => {
+  const parked = { id: 'rev-2', title: 'Nudge product', group: 'ROWS-1', raised_by: 'Grok Bot', created_at: at(-3), pending_bot: { at: at(-2), note: 'nudge later' } };
+  const rewake = (db: ReturnType<typeof open>, state: string) => db.prepare("INSERT INTO ask_rewakes (ask_id, bot, item_key, state, attempts, updated_at) VALUES (?, 'Grok Bot', 'rev-2', ?, 1, ?)").run(`a-${state}`, state, at(-1));
+  const label = (db: ReturnType<typeof open>) => status(db).blockers.find((b: any) => b.who === 'engineer');
+  let db = seed([row()], [parked]);
+  assert.equal(label(db).label, 'Grok Bot owes a rework: Nudge product', 'no re-wake row: still owed');
+  rewake(db, 'handled');
+  assert.deepEqual([label(db).label, label(db).deferred], ['Grok Bot deferred: Nudge product', true]);
+  assert.equal(status(db).unattended.reason, 'Only waiting on a bot that deferred it, and no bot is scheduled to follow up.');
+  db = seed([row()], [parked]); rewake(db, 'handled'); rewake(db, 'pending');
+  assert.equal(label(db).label, 'Grok Bot owes a rework: Nudge product');
+});
+
+test('a later answered Engineer card is no answer while Engineer\'s newer note waits on product; the Slack link survives', () => {
+  const status_card = { id: 'engineer-status-1', title: 'Status', group: 'ROWS-1', raised_by: 'Engineer', created_at: at(-4), answer: { answer: 'ok', answer_label: 'OK', answered_at: at(-3.5) } };
+  const db = seed([row()], [sent, nudge, status_card]);
+  db.prepare("INSERT INTO pr_notes (pr, bot, waiting_on, note, card, set_at) VALUES ('acme/app#10', 'Engineer', '[\"product\"]', 'n', NULL, ?)").run(at(-2));
+  const s = status(db);
+  const p = s.blockers.filter((b: any) => b.who === 'product');
+  assert.deepEqual(p.map((b: any) => [b.label, b.link, !!b.from_note]), [['Waiting on product: Round half up or even?', nudge.slack.permalink, false]]);
+  db.prepare('DELETE FROM pr_notes').run();
+  assert.equal(status(db).blockers.some((b: any) => b.who === 'product'), false, 'without the note the later card answers');
+});

@@ -109,10 +109,16 @@ describe("My PRs: who is it waiting on", () => {
     expect(document.querySelector('[data-pr="app/11"] .wait-chip')?.textContent).toBe("Ready, reviewers asked: alice, bob");
   });
 
+  it("draws a deferred chip with its own class", () => {
+    const d = pr(13, status({ stage: "draft", blockers: [{ who: "engineer", label: "Planner deferred: Nudge", deferred: true }] }), { repo: "app", state: "draft" });
+    render(<MyPrs items={[d]} meta={ok} />);
+    expect(document.querySelector('[data-pr="app/13"] .wait-chip.deferred')?.textContent).toContain("Planner deferred: Nudge");
+  });
+
   it("shows a warn line when nothing will move the PR", () => {
-    const u = pr(12, status({ stage: "draft", blockers: [{ who: "product", label: "Waiting on product" }], unattended: { reason: "only waiting on product's Slack reply and no bot is scheduled to follow up" } }), { repo: "app", state: "draft" });
+    const u = pr(12, status({ stage: "draft", blockers: [{ who: "product", label: "Waiting on product" }], unattended: { reason: "Only waiting on product's Slack reply (via #A), and no bot is scheduled to follow up." } }), { repo: "app", state: "draft" });
     render(<MyPrs items={[u]} meta={ok} />);
     const warn = document.querySelector<HTMLElement>('[data-pr="app/12"] .wait-stalled')!;
-    expect(warn.textContent).toBe("Nothing will move this: only waiting on product's Slack reply and no bot is scheduled to follow up");
+    expect(warn.textContent).toBe("Nothing will move this. Only waiting on product's Slack reply (via #A), and no bot is scheduled to follow up.");
   });
 });
