@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { CardShell } from "./CardShell";
 import type { Decision } from "./data/types";
-import { Markdown } from "./markdown";
+import { Markdown, RichText } from "./markdown";
 import { isStatement } from "./cardLifecycle";
 
 // A bot's statement cards (ab say) on Home, in that bot's section: a compact feed, newest first. A statement needs no
@@ -17,6 +17,41 @@ export function statementsOf(decisions: readonly Decision[]): Decision[] {
     .filter(({ d }) => isStatement(d))
     .sort((a, b) => (Date.parse(b.d.created_at) || 0) - (Date.parse(a.d.created_at) || 0) || a.i - b.i)
     .map(({ d }) => d);
+}
+
+const MAX_VISIBLE = 100;
+// A markdown link or a bare URL: kept whole, and counted by its visible text.
+const ATOM = /\[([^\]]+)\]\(([^)\s]+)\)|https?:\/\/[^\s)<]+[^\s)<.,;:!?'"]/g;
+
+/** The first sentence of a statement as markdown source, cut at a word boundary (with an ellipsis) past MAX_VISIBLE visible
+ *  characters. Links are never split: they count as their visible label and are kept or dropped whole. */
+export function firstSentence(text: string, max = MAX_VISIBLE): string {
+  const units: { raw: string; vis: number }[] = [];
+  let ended = false;
+  const plain = (chunk: string) => {
+    const end = chunk.search(/[.!?](?=\s|$)|\n/);
+    const part = end < 0 ? chunk : chunk.slice(0, chunk[end] === "\n" ? end : end + 1);
+    for (const w of part.split(/(\s+)/)) if (w) units.push({ raw: w, vis: w.length });
+    if (end >= 0) ended = true;
+  };
+  let last = 0;
+  for (const m of text.trim().matchAll(ATOM)) {
+    const at = m.index ?? 0;
+    plain(text.trim().slice(last, at));
+    if (ended) break;
+    units.push({ raw: m[0], vis: (m[1] ?? m[0]).length });
+    last = at + m[0].length;
+  }
+  if (!ended) plain(text.trim().slice(last));
+  let len = 0;
+  let out = "";
+  for (let i = 0; i < units.length; i++) {
+    const u = units[i];
+    if (len + u.vis > max && out.trim()) return `${out.replace(/[\s,;:\-]+$/, "")}…`;
+    out += u.raw;
+    len += u.vis;
+  }
+  return out.trim();
 }
 
 const stamp = (iso: string) => {
@@ -43,8 +78,7 @@ function Statement({ d, onDismiss }: { d: Decision; onDismiss?: (d: Decision) =>
       data-statement-id={d.id}
       label={`update ${d.title ?? d.id}`}
       defaultCollapsed={text.length > 120 || text.includes("\n")}
-      title={<span className="statement-title">{d.title ?? text}</span>}
-      collapsedTitle={<span className="statement-title">{(d.title ?? text).slice(0, 100)}</span>}
+      collapsedTitle={<span className="statement-title"><RichText text={firstSentence(text)} k={`st-${d.id}`} className="md md-frag" /></span>}
       header={
         <>
           <span className="statement-at">{stamp(d.created_at)}</span>
@@ -56,7 +90,7 @@ function Statement({ d, onDismiss }: { d: Decision; onDismiss?: (d: Decision) =>
         </>
       }
     >
-      {text !== (d.title ?? text) && <Markdown text={text} className="md statement-text" />}
+      <Markdown text={text} className="md statement-text" />
       {ref && (
         <p className="statement-ref">
           {/^https?:\/\//.test(ref) ? <a href={ref} target="_blank" rel="noreferrer">{ref}</a> : <span>About card {ref}</span>}

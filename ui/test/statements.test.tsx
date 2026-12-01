@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Conversation } from "../src/Conversation";
-import { statementsOf } from "../src/StatementFeed";
+import { firstSentence, statementsOf } from "../src/StatementFeed";
 import { buildTopics } from "../src/topics";
 import { needsYou } from "../src/visibility";
 import { isActionable } from "../src/triage";
@@ -83,5 +83,50 @@ describe("statement feed on Home", () => {
     expect(section("QA").querySelectorAll("[data-statement-id]").length).toBe(5);
     fireEvent.click(screen.getByRole("button", { name: "Show 2 more" }));
     expect(section("QA").querySelectorAll("[data-statement-id]").length).toBe(7);
+  });
+
+  describe("collapsed line", () => {
+    const collapse = (el: HTMLElement) => {
+      if (!el.classList.contains("is-collapsed")) fireEvent.click(within(el).getByRole("button", { name: /Collapse/ }));
+    };
+    const get = (id: string) => document.querySelector<HTMLElement>(`[data-statement-id="${id}"]`)!;
+
+    it("renders a markdown link as an <a>, not raw markdown", () => {
+      const t = "[#2084](https://github.com/ROWSHR/rows-backend/pull/2084) c1 is merged. Second sentence here.";
+      show([say("qa-say-l", "QA", t, "2026-11-26T13:00:00.000Z")]);
+      const el = get("qa-say-l");
+      collapse(el);
+      const title = el.querySelector(".statement-title")!;
+      expect(title.querySelector("a")?.getAttribute("href")).toBe("https://github.com/ROWSHR/rows-backend/pull/2084");
+      expect(title.textContent).toBe("#2084 c1 is merged.");
+    });
+
+    it("keeps only the first sentence", () => {
+      expect(firstSentence("First one here. Second one there.")).toBe("First one here.");
+      expect(firstSentence("Line one\nLine two")).toBe("Line one");
+    });
+
+    it("trims at a word boundary with an ellipsis, never inside a link", () => {
+      const long = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon";
+      const cut = firstSentence(long);
+      expect(cut.endsWith("…")).toBe(true);
+      expect(cut.length).toBeLessThanOrEqual(101);
+      expect(long.startsWith(cut.slice(0, -1))).toBe(true);
+      expect(long[cut.length - 1]).toBe(" ");
+      const linked = `${"word ".repeat(18)}[a long link label](https://example.com/x) tail`;
+      const r = firstSentence(linked);
+      expect(r.includes("[") ? r.includes("](https://example.com/x)") : true).toBe(true);
+      expect(r.endsWith("…")).toBe(true);
+    });
+
+    it("expanded shows the text once, without a separate title line", () => {
+      const t = `Deploy finished for [#1](https://example.com/1). ${"More detail follows here. ".repeat(10)}`;
+      show([say("qa-say-e", "QA", t, "2026-11-26T13:00:00.000Z")]);
+      const el = get("qa-say-e");
+      expect(el.classList.contains("is-collapsed")).toBe(true);
+      fireEvent.click(within(el).getByRole("button", { name: /Expand/ }));
+      expect(el.querySelector(".statement-title")).toBeNull();
+      expect((el.textContent ?? "").split("Deploy finished for").length - 1).toBe(1);
+    });
   });
 });
