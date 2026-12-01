@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { DeliverOpts } from './deliver.ts';
-import { makeBotSend, NOTICE_TAIL, sendWake, shabbosGate, type WakeTarget } from './bot-wake.ts';
+import { makeBotSend, NOTICE_TAIL, shabbosGate, wakeBot, type WakeEntry } from './bot-wake.ts';
 import { tx } from './board.ts';
 import { loadDbPath, loadReviewPushConfig, type ReviewPushConfig } from './config.ts';
 import { emit } from './telemetry.ts';
@@ -12,7 +12,7 @@ import { errText, ghRun, startPoller } from './gh.ts';
 // - GitHub drops a reviewer from requested reviewers once he submits, hence the reviewed-by search. A PR with no ledger row starts from the commit of his latest review, if any.
 // - review_push_seen holds the last SHA handed over per PR. It changes only after the wake was delivered (or the push was
 //   skipped as merge-only), so a failed delivery or gh error retries next tick and a SHA is never sent twice.
-// - Every PR changed in one tick rides in one wake to QA's own webhook. Each is also a wake target: src/rewake.ts wakes QA again if nothing from it lands on the board.
+// - Every PR changed in one tick rides in one wake to QA's own webhook. It is an act wake (src/bot-wake.ts): each PR is an item and wake target, and src/rewake.ts wakes QA again after 10 minutes if nothing from it lands on the board for that PR.
 
 type Json = Record<string, any>;
 
@@ -158,8 +158,8 @@ export async function runReviewPushWatch(db: DatabaseSync | null, deps: PushDeps
 
   const payload: PushPayload = { event: 'pr.review_push', to_bot: 'QA', agent_id: cfg.agentId, repo: cfg.repo, text: messageText(result.woke), prs: result.woke, instruction: INSTRUCTION, read_more: 'ab context --bot QA' };
   const repoName = cfg.repo.split('/').pop()!;
-  const targets: WakeTarget[] = result.woke.map((p) => ({ kind: 'pr', bot: 'QA', item_key: `pr:${repoName}/${p.number}`, pr: `${repoName}#${p.number}`, link: p.url, label: `#${p.number} new push` }));
-  const ok = await sendWake({ db, send: deps.send, payload, task: TASK, bot: 'qa', at, refs: result.woke.map((p) => `#${p.number}@${p.new_sha.slice(0, 7)}`), targets, okLine: `review-push-watch: woke QA for ${result.woke.length} PR(s)`, failLine: `review-push-watch: QA's webhook did not accept the wake; ${result.woke.length} PR(s) retry next tick` });
+  const items: WakeEntry[] = result.woke.map((p) => ({ key: `pr:${repoName}/${p.number}`, kind: 'review_push', ref: `${repoName}#${p.number} new commits (${(p.prev_sha ?? 'none').slice(0, 7)} -> ${p.new_sha.slice(0, 7)}): refresh your draft review`, pr: `${repoName}#${p.number}`, link: p.url, label: `#${p.number} new push` }));
+  const ok = await wakeBot({ db, kind: 'act', items, send: deps.send, payload, task: TASK, bot: 'qa', at, refs: result.woke.map((p) => `#${p.number}@${p.new_sha.slice(0, 7)}`), okLine: `review-push-watch: woke QA for ${result.woke.length} PR(s)`, failLine: `review-push-watch: QA's webhook did not accept the wake; ${result.woke.length} PR(s) retry next tick` });
   if (!ok) {
     note('error', 'delivery_failed', { repo: cfg.repo, meta: { prs: result.woke.length } });
     return result;

@@ -88,7 +88,7 @@ test('decision.answered is forwarded with the server-side URL and auth, and the 
   assert.equal(e.up.length, 1);
   assert.equal(e.up[0].url, HOOK.url);
   assert.equal(e.up[0].headers.Authorization, HOOK.auth);
-  assert.deepEqual(e.up[0].body, payload);
+  assert.deepEqual(e.up[0].body, { ...payload, wake: 'act', items: [{ key: 'decision:d1', kind: 'answer', ref: `decision:d1 – Eric's answer on "d1"`, link: null }], instruction: `ACTION REQUIRED: handle each item below\n- decision:d1 – Eric's answer on "d1"` });
   assert.doesNotMatch(text, /s3cr3t/);
   for (const path of ['/', '/__ab/config', '/__ab/board']) assert.doesNotMatch(await (await e.app.request(path)).text(), /s3cr3t/, path);
 });

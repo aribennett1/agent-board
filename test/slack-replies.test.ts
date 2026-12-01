@@ -44,6 +44,9 @@ test('a new non-bot reply wakes the posting bot once, through sendWake, and is n
   assert.equal(e.sent.length, 1);
   assert.equal(e.sent[0].to_bot, 'Planner');
   assert.equal(e.sent[0].item_key, 'decision:planner-rows-9001-slack');
+  assert.equal((e.sent[0] as any).wake, 'act');
+  assert.match((e.sent[0] as any).instruction, /^ACTION REQUIRED: handle each item below\n- decision:planner-rows-9001-slack – a product reply in Slack/);
+  assert.deepEqual((e.sent[0] as any).items.map((i: any) => [i.key, i.kind]), [['decision:planner-rows-9001-slack', 'slack_reply']]);
   assert.deepEqual(e.sent[0].replies, [{ ts: reply.ts, user: 'UALICE0001', text: 'Approved, go ahead.' }]);
   assert.equal(e.db.prepare("SELECT count(*) AS n FROM bot_wake_log WHERE task = 'slack-replies' AND ok = 1").get()!.n, 1);
   assert.equal(JSON.stringify(e.db.prepare('SELECT * FROM bot_wake_log').all()).includes(TOKEN), false, 'the token is never stored');

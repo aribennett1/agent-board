@@ -283,7 +283,15 @@ CREATE TABLE IF NOT EXISTS wake_targets (
   retries INTEGER NOT NULL DEFAULT 0,
   state TEXT NOT NULL DEFAULT 'waiting',
   notification_id INTEGER,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  -- 'act' (must act: re-woken after 10 minutes, then a Grok Bot card) or 'fyi' (30 minutes). Rows from before this column are fyi.
+  wake_kind TEXT NOT NULL DEFAULT 'fyi',
+  -- What the item is, as the bot read it (WakeItem kind and ref in src/wake-kind.ts); the re-wake repeats it.
+  item_kind TEXT,
+  item_ref TEXT,
+  -- A PR comment or review item: its GitHub id, and the PR head SHA when the bot was woken (a new commit is proof).
+  comment_id TEXT,
+  branch_sha_at_wake TEXT
 );
 
 -- What the PR watcher (src/pr-watch.ts) has seen on Eric's open PRs: one row per review comment, review or failed check.
@@ -321,7 +329,9 @@ CREATE TABLE IF NOT EXISTS bot_wake_log (
   bot TEXT NOT NULL,
   at TEXT NOT NULL,
   ok INTEGER NOT NULL,
-  refs TEXT NOT NULL
+  refs TEXT NOT NULL,
+  -- 'act' or 'fyi' (src/wake-kind.ts); NULL on rows from before the column.
+  kind TEXT
 );
 
 -- Head SHAs of teammate PRs already handed to QA (src/review-push-watch.ts): last_sha is the last SHA recorded, skipped = 1 when it was a base-merge-only push that did not wake QA.

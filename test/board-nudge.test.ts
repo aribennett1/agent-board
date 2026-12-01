@@ -46,7 +46,7 @@ test('stalled row: Planner is nudged with Eric\'s verbatim answer, a wake log ro
   assert.ok(p.eric_answer.length > 2000);
   assert.equal(p.event, 'board.nudge');
   assert.equal(p.item_key, 'ticket:ROWS-9001');
-  assert.match(p.instruction, /^Eric nudged you from the board: ROWS-9001 is Planning \(You answered .*no Planner action since\)\. Act on it now/);
+  assert.match(p.instruction, /Eric nudged you from the board: ROWS-9001 is Planning \(You answered .*no Planner action since\)\. Act on it now/);
   assert.equal(p.read_more, 'ab context --bot Planner');
   const log = e.db.prepare('SELECT task, bot, ok, refs FROM bot_wake_log').all() as Json[];
   assert.deepEqual(log.map((l) => [l.task, l.bot, l.ok, JSON.parse(l.refs)]), [['board-nudge', 'planner', 1, ['ROWS-9001', 'nudge', 'Planner']]]);
@@ -70,7 +70,8 @@ test('Not sent to Planner row gets kind start', async () => {
   assert.deepEqual(e.row('ROWS-9002').nudge, { bot: 'Planner', kind: 'start', emphasized: false });
   assert.equal((await e.nudge('ROWS-9002')).status, 200);
   assert.equal(e.up[0].body.kind, 'start');
-  assert.equal(e.up[0].body.instruction, 'Eric sent ROWS-9002 to you from the board. Start planning it the usual way.');
+  assert.ok(e.up[0].body.instruction.startsWith('ACTION REQUIRED: handle each item below\n- ticket:ROWS-9002'));
+  assert.ok(e.up[0].body.instruction.endsWith('Eric sent ROWS-9002 to you from the board. Start planning it the usual way.'));
 });
 
 test('Waiting on QA goes to QA; waiting on you or a moving row gets 409', async () => {
@@ -152,7 +153,7 @@ test('a picked bot is nudged on any row: a row waiting on Eric is refused only w
   assert.match(e.up[0].url, /engineer\.example/);
   assert.equal(e.up[0].body.to_bot, 'Engineer');
   assert.equal(e.up[0].body.item_key, 'ticket:ROWS-9004');
-  assert.match(e.up[0].body.instruction, /^Eric nudged you from the board: ROWS-9004 is Waiting on Eric/);
+  assert.match(e.up[0].body.instruction, /Eric nudged you from the board: ROWS-9004 is Waiting on Eric/);
   assert.deepEqual(readTimeline(e.db, 'ROWS-9004').filter((x) => x.kind === 'nudge.requested').map((x) => [x.bot, x.at, x.detail.ok, x.detail.picked]), [['Engineer', now.toISOString(), true, true]]);
   assert.deepEqual(e.row('ROWS-9004').nudged, { Engineer: now.toISOString() });
 });

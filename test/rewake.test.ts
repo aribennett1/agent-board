@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { open } from '../src/db.ts';
-import { inShabbos, makeRewakeSend, REWAKE_AFTER_MS, runRewakes, type BotRewakePayload, type RewakePayload } from '../src/rewake.ts';
+import { inShabbos, makeRewakeSend, ACT_RETRY_MS, runRewakes, type BotRewakePayload, type RewakePayload } from '../src/rewake.ts';
 
 type Json = Record<string, any>;
 const T0 = Date.parse('2026-11-26T10:00:00.000Z'); // Thursday 5 AM ET
@@ -30,11 +30,11 @@ const answer = (id: string, at: number, extra: Json = {}) => ({ id: `${id}:answe
 const draftNote = (at: number) => ({ id: `review:rows-backend#1994:c3:note:${iso(at)}`, at: iso(at), item_key: 'pr:rows-backend/1994', label: 'rows-backend #1994', link: 'https://github.com/ROWSHR/rows-backend/pull/1994', kind: 'review', text: 'Note on c3: Nope, we only say updateQuietly(), remember?', ref: 'rows-backend#1994:c3' });
 const draft = (status = 'pending') => ({ repo: 'rows-backend', pr: 1994, verdict: 'v', comments: [{ id: 'c3', severity: 'low', path: 'a.php', line: 1, body: 'x', status }] });
 
-test('no bot write 30 minutes after his answer: that bot is re-woken, he gets one notification naming the bot and the next try, and a restart never repeats it', async () => {
+test('no bot write 10 minutes after his answer: that bot is re-woken, he gets one notification naming the bot and the next try, and a restart never repeats it', async () => {
   const e = setup({ decisions: [card('engineer-pr-1838-push')], asks: [answer('engineer-pr-1838-push', T0)] });
-  assert.deepEqual(await e.run(T0 + REWAKE_AFTER_MS - MIN), []);
+  assert.deepEqual(await e.run(T0 + ACT_RETRY_MS - MIN), []);
   assert.equal(e.sent.length, 0);
-  assert.deepEqual(await e.run(T0 + REWAKE_AFTER_MS + MIN), ['engineer-pr-1838-push:answer']);
+  assert.deepEqual(await e.run(T0 + ACT_RETRY_MS + MIN), ['engineer-pr-1838-push:answer']);
   assert.equal(e.sent.length, 1);
   const p = e.sent[0] as RewakePayload;
   assert.equal(p.event, 'ask.rewake');
@@ -45,21 +45,17 @@ test('no bot write 30 minutes after his answer: that bot is re-woken, he gets on
   assert.match(p.instruction, /ab reply or ab raise/);
   const n = e.notes();
   assert.equal(n.length, 1);
-  assert.match(n[0].text, /^Engineer did not act 30 minutes after its last wake\. Woke it again on Push the cap fix \(you said "Push 7d4f3f241"\): reminder 1 of 3\. Next retry about 6:\d\d AM ET\. Nothing needed from you\. \(This action was performed via scheduled script, not a bot\.\)$/);
+  assert.match(n[0].text, /^Engineer did not act 10 minutes after its last wake\. Woke it again on Push the cap fix \(you said "Push 7d4f3f241"\): reminder 1 of 3\. Next retry about 5:\d\d AM ET\. Nothing needed from you\. \(This action was performed via scheduled script, not a bot\.\)$/);
   assert.deepEqual(e.db.prepare("SELECT task, bot, ok, refs FROM bot_wake_log").all().map((r: any) => [r.task, r.bot, r.ok, JSON.parse(r.refs)]), [['rewake', 'engineer', 1, ['decision:engineer-pr-1838-push', 'reminder 1']]]);
-  await e.run(T0 + REWAKE_AFTER_MS + 2 * MIN);
+  await e.run(T0 + ACT_RETRY_MS + 2 * MIN);
   const again = await runRewakes(open(':memory:'), new Date(T0), e.send); // an unrelated board does nothing
   assert.deepEqual(again, []);
 });
 
-test('a reply, a review-status, a rewritten draft, a clear or a follow-up card in the same group counts as handled', async () => {
+test('a reply, a review-status, a rewritten draft, a clear or a notify counts as handled, and only for its own item', async () => {
   const cases: [string, (e: ReturnType<typeof setup>) => void][] = [
     ['thread reply', (e) => e.put({ decisions: [card('c1')], asks: [answer('c1', T0)], details: { 'decision:c1': { thread: [{ at: iso(T0 + MIN), from: 'bot', text: 'Pushed.' }] } } })],
     ['ab clear', (e) => e.log({ at: iso(T0 + MIN), op: 'clear', id: 'c1' })],
-    ['follow-up card', (e) => {
-      e.put({ decisions: [card('c1', { group: 'PR 1838' }), card('c1-2', { group: 'PR 1838' })], asks: [answer('c1', T0)] });
-      e.log({ at: iso(T0 + MIN), op: 'raise', id: 'c1-2', live: true });
-    }],
     ['notify linking it', (e) => {
       e.put({ decisions: [card('c1')], asks: [answer('c1', T0, { link: 'https://github.com/ROWSHR/rows-backend/pull/1838' })] });
       e.db.prepare('INSERT INTO ui_notifications (bot, text, link, created_at) VALUES (?, ?, ?, ?)').run('Engineer', 'Pushed', 'https://github.com/ROWSHR/rows-backend/pull/1838', iso(T0 + MIN));
@@ -68,10 +64,15 @@ test('a reply, a review-status, a rewritten draft, a clear or a follow-up card i
   for (const [name, act] of cases) {
     const e = setup({ decisions: [card('c1')], asks: [answer('c1', T0)] });
     act(e);
-    assert.deepEqual(await e.run(T0 + REWAKE_AFTER_MS + MIN), [], name);
+    assert.deepEqual(await e.run(T0 + ACT_RETRY_MS + MIN), [], name);
     assert.equal(e.sent.length, 0, name);
     assert.equal(e.notes().filter((n) => n.bot === 'Grok Bot').length, 0, name);
   }
+  // One item's proof never closes another: a follow-up card in the same group, or a reply on a sibling card, leaves this item waiting.
+  const sib = setup({ decisions: [card('c1', { group: 'PR 1838' }), card('c1-2', { group: 'PR 1838' })], asks: [answer('c1', T0)] });
+  sib.log({ at: iso(T0 + MIN), op: 'raise', id: 'c1-2', live: true });
+  sib.log({ at: iso(T0 + MIN), op: 'reply', key: 'decision:c1-2' });
+  assert.deepEqual(await sib.run(T0 + ACT_RETRY_MS + 2 * MIN), ['c1:answer']);
   // A Reviews-tab draft note goes to QA, and review-status or a rewrite on that PR handles it.
   for (const act of [
     (e: ReturnType<typeof setup>) => e.log({ at: iso(T0 + MIN), op: 'review-status', pr: 'rows-backend#1994', comment: 'c3' }),
@@ -80,12 +81,12 @@ test('a reply, a review-status, a rewritten draft, a clear or a follow-up card i
   ]) {
     const e = setup({ decisions: [], reviews: [draft()], asks: [draftNote(T0)] });
     act(e);
-    assert.deepEqual(await e.run(T0 + REWAKE_AFTER_MS + MIN), []);
+    assert.deepEqual(await e.run(T0 + ACT_RETRY_MS + MIN), []);
   }
   const e = setup({ decisions: [], reviews: [draft()], asks: [draftNote(T0)] });
   e.log({ at: iso(T0 - MIN), op: 'review-status', pr: 'rows-backend#1994', comment: 'c3' }); // before his note: does not count
   e.log({ at: iso(T0 + MIN), op: 'reply', key: 'pr:rows-backend/1986' }); // another PR: does not count
-  await e.run(T0 + REWAKE_AFTER_MS + MIN);
+  await e.run(T0 + ACT_RETRY_MS + MIN);
   assert.deepEqual(e.sent.map((p) => [p.to_bot, p.item_key]), [['QA', 'pr:rows-backend/1994']]);
 });
 
@@ -97,14 +98,14 @@ test('a closed item is never re-woken: card gone or superseded, draft comment po
     { decisions: [], reviews: [draft('skipped')], asks: [draftNote(T0)] },
   ]) {
     const e = setup(board);
-    assert.deepEqual(await e.run(T0 + REWAKE_AFTER_MS + MIN), []);
+    assert.deepEqual(await e.run(T0 + ACT_RETRY_MS + MIN), []);
     assert.equal(e.sent.length, 0);
   }
 });
 
 test('several answers on one item from him make one re-wake that carries all his words', async () => {
   const e = setup({ decisions: [], reviews: [draft()], asks: [draftNote(T0), { ...draftNote(T0 + MIN), id: 'review:rows-backend#1994:c3:note:2', text: 'Note on c3: and keep the suggestion' }] });
-  await e.run(T0 + REWAKE_AFTER_MS + 2 * MIN);
+  await e.run(T0 + ACT_RETRY_MS + 2 * MIN);
   assert.equal(e.sent.length, 1);
   assert.equal((e.sent[0] as RewakePayload).asks.length, 2);
   assert.equal(e.notes().length, 1);
@@ -115,9 +116,9 @@ test('Shabbos: nothing fires Friday 1 PM to Saturday 9 PM ET; a deadline inside 
   assert.equal(inShabbos(new Date('2026-11-27T18:00:00Z')), true); // Fri 1 PM ET
   assert.equal(inShabbos(new Date('2026-11-29T01:59:00Z')), true); // Sat 8:59 PM ET
   assert.equal(inShabbos(new Date('2026-11-29T02:00:00Z')), false); // Sat 9 PM ET
-  const fri = Date.parse('2026-11-27T17:45:00Z'); // Fri 12:45 PM ET
+  const fri = Date.parse('2026-11-27T17:55:00Z'); // Fri 12:55 PM ET: the 10 minute deadline falls inside Shabbos
   const e = setup({ decisions: [card('c1')], asks: [answer('c1', fri)] });
-  await e.run(fri + REWAKE_AFTER_MS);
+  await e.run(fri + ACT_RETRY_MS);
   await e.run(Date.parse('2026-11-28T18:00:00Z'));
   assert.equal(e.sent.length, 0);
   await e.run(Date.parse('2026-11-29T02:01:00Z'));
@@ -126,21 +127,21 @@ test('Shabbos: nothing fires Friday 1 PM to Saturday 9 PM ET; a deadline inside 
 
 test('answers from before the backstop first ran, Not relevant clicks and task cards never count', async () => {
   const e = setup({ decisions: [card('c1'), card('c2')], asks: [answer('c1', T0 - 2 * 60 * MIN), { ...answer('c2', T0), id: 'c2:not-relevant', kind: 'click' }] });
-  assert.deepEqual(await e.run(T0 + 5 * REWAKE_AFTER_MS), []);
+  assert.deepEqual(await e.run(T0 + 5 * ACT_RETRY_MS), []);
   const fresh = open(':memory:');
   fresh.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify({ decisions: [card('c1')], asks: [answer('c1', T0)] }));
-  assert.deepEqual(await runRewakes(fresh, new Date(T0 + 5 * REWAKE_AFTER_MS), e.send), [], 'the first pass sets the start; older answers are skipped');
+  assert.deepEqual(await runRewakes(fresh, new Date(T0 + 5 * ACT_RETRY_MS), e.send), [], 'the first pass sets the start; older answers are skipped');
 });
 
-test('a refused webhook uses up a retry and is tried again 30 minutes later, with one notice per miss', async () => {
+test('a refused webhook uses up a retry and is tried again 10 minutes later, with one notice per miss', async () => {
   const e = setup({ decisions: [card('c1')], asks: [answer('c1', T0)] }, false);
-  const t1 = T0 + REWAKE_AFTER_MS + MIN;
+  const t1 = T0 + ACT_RETRY_MS + MIN;
   await e.run(t1);
   await e.run(t1 + 5 * MIN);
   assert.equal(e.sent.length, 1, 'no hammering between retries');
   assert.match(e.notes()[0].text, /^Engineer's webhook did not accept reminder 1 of 3 on Push the cap fix/);
   e.setOk(true);
-  await e.run(t1 + REWAKE_AFTER_MS);
+  await e.run(t1 + ACT_RETRY_MS);
   assert.equal(e.sent.length, 2);
   assert.match((e.sent[1] as RewakePayload).instruction, /Reminder 2 of 3/);
   const live = e.notes().filter((n) => !n.cleared_at);
@@ -150,10 +151,10 @@ test('a refused webhook uses up a retry and is tried again 30 minutes later, wit
 
 test('once the re-woken bot writes on the item, the notification clears itself', async () => {
   const e = setup({ decisions: [card('c1')], asks: [answer('c1', T0)] });
-  await e.run(T0 + REWAKE_AFTER_MS + MIN);
+  await e.run(T0 + ACT_RETRY_MS + MIN);
   assert.equal(e.notes()[0].cleared_at, null);
-  e.log({ at: iso(T0 + REWAKE_AFTER_MS + 2 * MIN), op: 'reply', key: 'decision:c1' });
-  await e.run(T0 + REWAKE_AFTER_MS + 3 * MIN);
+  e.log({ at: iso(T0 + ACT_RETRY_MS + 2 * MIN), op: 'reply', key: 'decision:c1' });
+  await e.run(T0 + ACT_RETRY_MS + 3 * MIN);
   assert.ok(e.notes()[0].cleared_at);
   assert.equal(e.sent.length, 1);
 });

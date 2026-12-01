@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { hydrateRows } from './review-rows.ts';
-import { makeBotSend, sendWake, shabbosGate } from './bot-wake.ts';
+import { makeBotSend, shabbosGate, wakeBot } from './bot-wake.ts';
 import type { DeliverOpts } from './deliver.ts';
 import { isBoardBot, type BoardBot } from '../ui/src/raisedBy.ts';
 import { startPoller } from './gh.ts';
@@ -11,7 +11,7 @@ import { startPoller } from './gh.ts';
 //   With a user token the messages Eric sent himself (auth.test says who the token is) are not replies: only other people's wake the bot.
 // - Threads come from cards with slack_posted (ab slack-posted <card-id> --channel C… --ts …). Every 10 minutes each one posted in
 //   the last 14 days is read with conversations.replies; a reply that is not from a bot and is newer than the last one handed over
-//   wakes the posting bot through sendWake (so wake-until-acted in src/rewake.ts follows it). slack_reply_seen holds the newest ts handed over.
+//   wakes the posting bot through wakeBot as an act wake (so src/rewake.ts follows the item decision:<card> to proof). slack_reply_seen holds the newest ts handed over.
 // - A failed read or a refused wake leaves the reply for the next check. Nothing runs Friday 1 PM to Saturday 9 PM ET.
 
 type Json = Record<string, any>;
@@ -108,9 +108,10 @@ export async function checkSlackReplies(db: DatabaseSync, now: Date, deps: Slack
       read_more: `ab context --bot ${bot}`,
     };
     const at = now.toISOString();
-    const ok = await sendWake({
-      db, send: deps.send, payload, task: SLACK_TASK, bot: bot.toLowerCase(), at, refs: [d.id, ...fresh.map((m) => m.ts)],
-      targets: [{ kind: 'ask', bot, item_key: payload.item_key, label: `a product reply in Slack on "${clip(d.title).slice(0, 80)}"`, link: p.permalink ?? null }],
+    const label = `a product reply in Slack on "${clip(d.title).slice(0, 80)}"`;
+    const ok = await wakeBot({
+      db, kind: 'act', send: deps.send, payload, task: SLACK_TASK, bot: bot.toLowerCase(), at, refs: [d.id, ...fresh.map((m) => m.ts)],
+      items: [{ key: payload.item_key, kind: 'slack_reply', ref: `${payload.item_key} – ${label}`, label, link: p.permalink ?? null }],
       okLine: `slack-replies: woke ${bot} for ${fresh.length} new reply(ies) on ${d.id}`, failLine: `slack-replies: ${bot}'s webhook did not accept the wake for ${d.id}; retry next check`,
     });
     if (!ok) continue;

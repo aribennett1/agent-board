@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { open } from '../src/db.ts';
-import { sendWake } from '../src/bot-wake.ts';
-import { REWAKE_AFTER_MS, runRewakes, type BotRewakePayload, type RewakePayload } from '../src/rewake.ts';
+import { sendWake, NOTICE_TAIL } from '../src/bot-wake.ts';
+import { ACT_RETRY_MS, REWAKE_AFTER_MS, runRewakes, stuckCardId, type BotRewakePayload, type RewakePayload } from '../src/rewake.ts';
 
 type Json = Record<string, any>;
 const T0 = Date.parse('2026-11-26T10:00:00.000Z'); // Thursday 5 AM ET
@@ -34,9 +34,9 @@ function setup(board: Json = { decisions: [], asks: [] }) {
 const card = (id: string, extra: Json = {}) => ({ id, title: id, question: 'Push it?', options: [], ...extra });
 const answer = (id: string, at: number) => ({ id: `${id}:answer`, at: iso(at), item_key: `decision:${id}`, label: 'Plan approval', kind: 'answer', text: 'Send to QA', to_bot: 'Planner' });
 
-test('an answer nobody acts on: 3 reminders 30 minutes apart, each with a notice and a wake log row, then a last notice and nothing more', async () => {
+test('an answer nobody acts on (act): 3 reminders 10 minutes apart, each with a notice and a wake log row, then ONE card to Eric from Grok Bot and nothing more', async () => {
   const e = setup({ decisions: [card('planner-ROWS-9001-approve')], asks: [answer('planner-ROWS-9001-approve', T0)] });
-  const at = (n: number) => T0 + n * (REWAKE_AFTER_MS + MIN);
+  const at = (n: number) => T0 + n * (ACT_RETRY_MS + MIN);
   for (let n = 1; n <= 3; n++) {
     await e.run(at(n));
     assert.equal(e.sent.length, n);
@@ -46,31 +46,36 @@ test('an answer nobody acts on: 3 reminders 30 minutes apart, each with a notice
   assert.equal(live.length, 1);
   assert.match(live[0].text, /reminder 3 of 3\. Last try\. /);
   assert.ok(live[0].text.endsWith(TAIL));
-  assert.match(e.notes()[0].text, /Next retry about 6:\d\d AM ET/);
-  await e.run(at(3) + REWAKE_AFTER_MS + MIN);
-  const last = e.notes().filter((n) => !n.cleared_at);
-  assert.equal(last.length, 1);
-  assert.match(last[0].text, /^Planner never acted on Plan approval after 3 reminders\. You may want to message it directly\. /);
-  assert.ok(last[0].text.endsWith(TAIL));
-  await e.run(at(3) + 10 * REWAKE_AFTER_MS);
+  assert.match(e.notes()[0].text, /Next retry about 5:\d\d AM ET/);
+  await e.run(at(3) + ACT_RETRY_MS + MIN);
+  // The stuck card replaces the "never acted" notice: one card, Grok Bot, high, ending in the script notice tail.
+  const cards = JSON.parse((e.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as any).json).decisions.filter((d: Json) => d.id.startsWith('grok-stuck-'));
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].id, stuckCardId('Planner', 'decision:planner-ROWS-9001-approve'));
+  assert.deepEqual([cards[0].raised_by, cards[0].priority], ['Grok Bot', 'high']);
+  assert.ok(cards[0].context.endsWith(NOTICE_TAIL));
+  assert.match(cards[0].title, /Planner has not acted/);
+  assert.deepEqual(cards[0].options.map((o: Json) => o.label), ['Re-wake it now', "I'll handle it"]);
+  assert.equal(e.notes().filter((n) => !n.cleared_at).length, 0);
+  await e.run(at(3) + 10 * ACT_RETRY_MS);
   assert.equal(e.sent.length, 3, 'never more than 3 retries');
-  assert.equal(e.notes().length, 4);
   assert.equal(e.db.prepare("SELECT count(*) AS n FROM bot_wake_log WHERE task = 'rewake'").get()!.n, 3);
+  assert.equal(e.target()[0].state, 'gave-up');
 });
 
 test('the bot acting stops the retries and clears the notice', async () => {
   const e = setup({ decisions: [card('c1')], asks: [answer('c1', T0)] });
-  await e.run(T0 + 31 * MIN);
-  await e.run(T0 + 62 * MIN);
+  await e.run(T0 + 11 * MIN);
+  await e.run(T0 + 22 * MIN);
   assert.equal(e.sent.length, 2);
-  e.log({ at: iso(T0 + 70 * MIN), op: 'reply', key: 'decision:c1' });
-  await e.run(T0 + 95 * MIN);
+  e.log({ at: iso(T0 + 25 * MIN), op: 'reply', key: 'decision:c1' });
+  await e.run(T0 + 40 * MIN);
   assert.equal(e.sent.length, 2);
   assert.equal(e.notes().filter((n) => !n.cleared_at).length, 0);
   assert.equal(e.target()[0].state, 'acted');
 });
 
-test('a PR wake registers through sendWake; no bot write in 30 minutes wakes the same bot again, naming the PR and the next try', async () => {
+test('an fyi PR wake registers its target; no bot write in 30 minutes wakes the same bot again, naming the PR and the next try', async () => {
   const e = setup();
   await e.watcherWake(T0);
   assert.equal(e.target().length, 1);

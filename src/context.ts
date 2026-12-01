@@ -2,6 +2,7 @@ import { postableBody } from './comment-context.ts';
 import { quietSwapText } from './quiet-swap.ts';
 import { isBoardBot, raisedByOf, type BoardBot } from '../ui/src/raisedBy.ts';
 import { isRevise, isReviseAsk, noteOf } from './card-lifecycle.ts';
+import { ACT_HEADER, FYI_HEADER, wakeOf } from './wake-kind.ts';
 
 // The compact, bot-facing view of the board: `ab context --bot <name>`. Pure functions over the board document, so
 // they are tested without a server. The UI never uses this; it still gets the whole board.
@@ -157,16 +158,21 @@ const PAYLOAD_CLIP = 600;
 
 export function slimPayload(p: Json, bot: BoardBot | null): Json {
   const keep = KEEP[String(p.event)];
-  if (!keep) return p;
+  // Every event carries wake ('act' | 'fyi') and its items (src/wake-kind.ts), whatever else it keeps.
+  if (!keep) return { ...p, wake: p.wake ?? wakeOf(p) };
   const out: Json = {};
-  for (const k of keep) {
+  for (const k of [...keep, 'wake', 'items']) {
     if (p[k] === undefined) continue;
     out[k] = typeof p[k] === 'string' && k !== 'text' && k !== 'custom_text' && k !== 'body' && k !== 'answer_label' ? clip(p[k], PAYLOAD_CLIP) : p[k];
   }
   // The drafted body is all that gets posted: a leading context story for Eric is cut off here too.
   if (p.event === 'review.answer' && typeof out.body === 'string') out.body = quietSwapText(postableBody(out.body));
   // A revise note: his words stay verbatim in text; the instruction says plainly this is not a Send.
-  if (isRevise(p)) out.instruction = REVISE_INSTRUCTION;
+  // The act header and its item lines (src/wake-kind.ts) start the instruction an answer wake carries: the board's own text, never Eric's words.
+  const head = typeof p.instruction === 'string' && (p.instruction.startsWith(ACT_HEADER) || p.instruction.startsWith(FYI_HEADER)) ? p.instruction : null;
+  if (isRevise(p)) out.instruction = head ? `${head}\n\n${REVISE_INSTRUCTION}` : REVISE_INSTRUCTION;
+  else if (head) out.instruction = head;
+  if (out.wake === undefined) out.wake = wakeOf(p);
   if (bot) out.read_more = `ab context --bot ${bot}`;
   return out;
 }

@@ -1,0 +1,82 @@
+// What kind of wake a payload is, and the one text every wake starts with. Pure and dependency-free: src/context.ts (slimPayload),
+// src/bot-wake.ts (wakeBot) and src/ui-routes.ts (the answer forward) all use it, so no path invents its own header.
+//
+// act: the bot has work to do (an answer from Eric, a comment on his PR). Its instruction starts with ACT_HEADER, then one line per item
+//      with the exact id the bot must act on, and the payload has a structured `items` array. Each item is followed to proof (src/rewake.ts).
+// fyi: a status notice. Its instruction starts with FYI_HEADER and nothing is followed.
+
+type Json = Record<string, any>;
+
+export type WakeKind = 'act' | 'fyi';
+/** One thing a wake asks a bot to handle. key: card id (decision:<id>), ticket:<id>, or prc:<repo>/<pr>:<comment id>. ref: the plain line the bot reads. */
+export type WakeItem = { key: string; kind: string; ref: string; link: string | null };
+
+export const ACT_HEADER = 'ACTION REQUIRED: handle each item below';
+export const FYI_HEADER = 'FYI (no action required):';
+
+/** The wake kind of every event the board sends a bot. An event not listed here is act: nothing the board sends is a silent background notice by accident. */
+export const WAKE_OF: Record<string, WakeKind> = {
+  'decision.answered': 'act', // Eric's answer on a card
+  'item.message': 'act', // Eric's note on a card, ticket or PR
+  'decision.clarify': 'act', // "Explain this better"
+  'review.answer': 'act', // Post / note on a drafted review finding
+  'ask.rewake': 'act', // a re-wake of an act item
+  'bot.rewake': 'act', // a re-wake of a watcher item (the target's own kind is used when it was fyi)
+  'pr.watch': 'act', // reviewer / teammate / Bugbot comments and reviews, failed checks on Eric's PRs
+  'pr.attention': 'act', // changes requested, open human threads, failing checks
+  'pr.review_push': 'act', // new commits on a PR QA reviews: refresh the draft review
+  'slack.reply': 'act', // a reply in a product thread
+  'board.nudge': 'act', // Eric pressed Nudge
+  'resource.alert': 'act', // untracked: triage, no per-item proof exists
+  'task.answered': 'act',
+  'task.message': 'act',
+  'decision.not_relevant': 'fyi', // the card is closed
+  'slack.sent': 'fyi', // the board already posted it
+};
+
+/** Events whose `text` is the script's own summary (Eric's words in `text` are never touched). */
+const TEXT_WAKES = new Set(['pr.watch', 'pr.review_push', 'resource.alert']);
+
+export const wakeOf = (p: Json): WakeKind => WAKE_OF[String(p?.event)] ?? 'act';
+
+const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+const slug = (t: unknown) => String(t ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80).replace(/-+$/, '') || 'untitled';
+
+/** The item an answer-type payload from Eric is about, by the same key the board stores the ask under (bin/ab.mjs askOfBase). Null for events that are not about one item. */
+export function itemOfEvent(p: Json): WakeItem | null {
+  const e = p?.event;
+  if (e === 'item.message') {
+    const sec = p.item_section;
+    const m = /github\.com\/[^/]+\/([\w.-]+)\/pull\/(\d+)/.exec(String(p.item_link ?? p.item_id ?? ''));
+    const key = sec === 'tickets' ? `ticket:${p.item_id}` : sec === 'decision' ? `decision:${p.item_id}` : sec === 'waiting' ? `waiting:${slug(p.item_title)}` : m ? `${sec === 'mine' ? 'mypr' : 'pr'}:${m[1]}/${m[2]}` : `${sec}:${slug(p.item_title)}`;
+    return { key, kind: 'note', ref: `${key} – Eric's note on "${String(p.item_title ?? key).slice(0, 80)}"`, link: str(p.item_link) };
+  }
+  if (e === 'decision.answered' || e === 'decision.clarify' || e === 'decision.not_relevant') {
+    const key = `decision:${p.decision_id}`;
+    return { key, kind: e === 'decision.clarify' ? 'clarify' : 'answer', ref: `${key} – Eric's ${e === 'decision.clarify' ? 'request to explain' : 'answer on'} "${String(p.question ?? p.decision_id).slice(0, 80)}"`, link: str(p.card_ref) };
+  }
+  if (e === 'review.answer') {
+    const key = str(p.card_id) ? `decision:${p.card_id}` : `pr:${p.repo}/${p.pr}`;
+    return { key, kind: 'review', ref: `${key} – Eric's ${p.action ?? 'note'} on ${p.repo}#${p.pr} comment ${p.comment_id}`, link: str(p.pr_link) };
+  }
+  return null;
+}
+
+/** The header block of a wake: the kind's header, then one line per item (`- <ref> <link>`). */
+export function wakeHeader(kind: WakeKind, items: WakeItem[]): string {
+  return [kind === 'act' ? ACT_HEADER : FYI_HEADER, ...items.map((i) => `- ${i.ref}${i.link && !i.ref.includes(i.link) ? ` ${i.link}` : ''}`)].join('\n');
+}
+
+/**
+ * The payload as the bot gets it: `wake`, the structured `items`, and an instruction that starts with the header block (a `text` field, when
+ * the payload has one, starts with it too). A wake that already carries the header is returned as it is, so applying this twice is safe.
+ */
+export function withWake<P extends Json>(p: P, kind: WakeKind = wakeOf(p), items: WakeItem[] = []): P & { wake: WakeKind } {
+  if (typeof p.instruction === 'string' && (p.instruction.startsWith(ACT_HEADER) || p.instruction.startsWith(FYI_HEADER))) return { ...p, wake: kind };
+  const header = wakeHeader(kind, items);
+  const out: Json = { ...p, wake: kind };
+  if (items.length || kind === 'act') out.items = items.map(({ key, kind: k, ref, link }) => ({ key, kind: k, ref, link }));
+  out.instruction = typeof p.instruction === 'string' && p.instruction ? `${header}\n\n${p.instruction}` : header;
+  if (typeof p.text === 'string' && TEXT_WAKES.has(String(p.event))) out.text = `${header}\n\n${p.text}`;
+  return out as P & { wake: WakeKind };
+}

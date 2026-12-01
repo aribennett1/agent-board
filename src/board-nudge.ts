@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { isBoardBot, type BoardBot } from '../ui/src/raisedBy.ts';
 import { elapsed } from '../ui/src/elapsed.ts';
-import { etTime, makeBotSend, sendWake, shabbosGate, type WakeTarget } from './bot-wake.ts';
+import { etTime, makeBotSend, shabbosGate, wakeBot } from './bot-wake.ts';
 import type { DeliverOpts } from './deliver.ts';
 import { answerText, lastNudges, NUDGE_COOLDOWN_MS, ticketCards } from './planner-glance.ts';
 import { recordEvent } from './ticket-events.ts';
@@ -9,7 +9,7 @@ import { recordEvent } from './ticket-events.ts';
 // Eric's Nudge button: wake a bot about a ticket row with the ticket, its stage, the current step and how long it has run, why it waits or
 // stalled, and his newest answer on the ticket's cards that the bot has not acted on, verbatim. The bot is the one he picked (any board bot),
 // else the row's server-computed `nudge.bot` (src/planner-glance.ts); with no pick, a row that waits on Eric, product or Linear is refused.
-// One wake path (sendWake -> the bot's own webhook) and a wake target ticket:<id>, so the backstop in src/rewake.ts follows it.
+// An act wake (wakeBot, src/bot-wake.ts) with the item ticket:<id>: src/rewake.ts follows it to proof and re-wakes after 10 minutes.
 // Nothing is posted outside the board. One nudge per ticket and bot per 10 minutes (the row's nudge_ready_at).
 
 type Json = Record<string, any>;
@@ -61,10 +61,10 @@ export async function nudgeTicket(db: DatabaseSync, board: Json, ticket: unknown
   const readyAt = last ? new Date(Date.parse(last) + NUDGE_COOLDOWN_MS) : null;
   if (readyAt && readyAt > now) return { status: 429, body: { error: `You can nudge ${bot} again at ${etTime(readyAt)}`, retry_at: readyAt.toISOString() } };
   const payload = nudgePayload(row, bot, unactedAnswer(board.decisions ?? [], row.id, row.last_bot_touch));
-  const target: WakeTarget = { kind: 'ask', bot, item_key: payload.item_key, label: payload.item, link: row.link };
+  const item = { key: payload.item_key, kind: 'nudge', ref: `${payload.item_key} – Eric nudged you: ${payload.item} is ${row.stage}`, link: row.link ?? null, label: payload.item };
   const at = now.toISOString();
-  const ok = await sendWake({
-    db, send: makeBotSend<NudgePayload>(db, { ...opts, now: () => now }), payload, task: 'board-nudge', bot: bot.toLowerCase(), at, refs: [row.id, payload.kind, bot], targets: [target],
+  const ok = await wakeBot({
+    db, kind: 'act', items: [item], send: makeBotSend<NudgePayload>(db, { ...opts, now: () => now }), payload, task: 'board-nudge', bot: bot.toLowerCase(), at, refs: [row.id, payload.kind, bot],
     okLine: `board-nudge: woke ${bot} on ${row.id}`, failLine: `board-nudge: ${bot}'s webhook did not accept the nudge on ${row.id}`,
   });
   recordEvent(db, { ticket: row.id, bot, kind: 'nudge.requested', at, detail: { ok, kind: payload.kind, picked: pick !== undefined, ...(payload.step ? { step: payload.step.label } : {}) }, source_key: `nudge:${bot}:${at}` });

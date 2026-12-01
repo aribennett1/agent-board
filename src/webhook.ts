@@ -5,7 +5,7 @@ export type Payload = { event: 'task.answered' | 'task.message'; task_id: string
 export type Fetch = (url: string, init: { method: string; headers: Record<string, string>; body: string; signal: AbortSignal }) => Promise<{ ok: boolean; status: number }>;
 export type Notify = (p: Payload) => Promise<'sent' | 'disabled' | 'failed'>;
 
-/** POST a payload to the configured wake webhook. Never throws and never logs the URL or the auth value. */
+/** POST a payload to the configured wake webhook (a task answer or message from Eric: wake 'act', src/wake-kind.ts).  Never throws and never logs the URL or the auth value. */
 export function makeNotify(cfg: WebhookConfig | null, fetchImpl: Fetch = fetch as unknown as Fetch, timeoutMs = 10_000): Notify {
   return async (p) => {
     if (!cfg) return 'disabled';
@@ -13,7 +13,7 @@ export function makeNotify(cfg: WebhookConfig | null, fetchImpl: Fetch = fetch a
     if (cfg.auth) headers.Authorization = cfg.auth;
     const startedAt = Date.now();
     try {
-      const r = await fetchImpl(cfg.url, { method: 'POST', headers, body: JSON.stringify(p), signal: AbortSignal.timeout(timeoutMs) });
+      const r = await fetchImpl(cfg.url, { method: 'POST', headers, body: JSON.stringify({ ...p, wake: 'act' }), signal: AbortSignal.timeout(timeoutMs) });
       webhookDelivery({ kind: `notify.${p.event}`, event: p.event, recipient: 'Grok Bot', via: 'default', http: r.status, ok: r.ok, startedAt, meta: { task_id: p.task_id } });
       return r.ok ? 'sent' : 'failed';
     } catch {

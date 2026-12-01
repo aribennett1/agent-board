@@ -280,8 +280,9 @@ test('a new Bugbot comment wakes Engineer with agent id, file:line, link and rea
   assert.equal(p.agent_id, loadAttentionConfig().engineerAgentId);
   assert.deepEqual(p.prs[0].events.map((x) => [x.path, x.line, x.outdated]), [['app/Services/X.php', 176, false], ['app/Y.php', 90, true]]);
   assert.deepEqual([p.prs[0].number, p.prs[0].title, p.prs[0].draft], [2014, 'Fix totals', true]);
-  assert.equal(p.text.split('\n')[0], `#2014 (draft) Bugbot app/Services/X.php:176 ${URL}#discussion_r123 – Unhandled null here`);
-  assert.match(p.text.split('\n')[1], /^#2014 \(draft\) Bugbot app\/Y\.php:90 \(outdated\) /);
+  const lines = p.text.split('\n\n')[1].split('\n');
+  assert.equal(lines[0], `#2014 (draft) Bugbot app/Services/X.php:176 ${URL}#discussion_r123 – Unhandled null here`);
+  assert.match(lines[1], /^#2014 \(draft\) Bugbot app\/Y\.php:90 \(outdated\) /);
   assert.ok(p.instruction.includes('keep pushing each one toward ready for review'));
   assert.ok(p.instruction.endsWith(NOTICE_TAIL));
   assert.deepEqual(BUGBOT_LOGINS, ['cursor', 'cursor[bot]']);

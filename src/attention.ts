@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import { deliverToBot, type DeliverOpts } from './deliver.ts';
+import type { DeliverOpts } from './deliver.ts';
+import { makeBotSend, wakeBot, withWake, type WakeEntry } from './bot-wake.ts';
+import { commentIdOf, commentKey, placeholderId } from './pr-comment-card.ts';
 import { hydrateRows } from './review-rows.ts';
 import { loadAttentionConfig } from './config.ts';
 import { inShabbos } from './rewake.ts';
@@ -18,6 +20,8 @@ import { isStatement } from './card-lifecycle.ts';
 //   new thread, resolved thread or review change is a new state and one new wake. The row is written only after delivery.
 // - First run after deploy: a pr_attention row already woken at the current coarse sig, with no ledger row for the PR, is
 //   adopted into the ledger without waking (Engineer was already told).
+// - It is an act wake (src/bot-wake.ts) with one item per open human thread comment (`prc:<repo>/<pr>:<comment id>`, the same key pr-watch uses), one for changes
+//   requested and one for failing checks, each with the head SHA at the wake: a new commit on the branch is proof (src/pr-watch.ts settleProof).
 // - Nothing is sent during Shabbos (bookkeeping continues, so the wake goes out after), or with AB_ATTENTION_WAKE=0.
 // - Notifications this watcher wrote before are cleared on its next run.
 
@@ -47,6 +51,8 @@ export type AttentionPayload = {
   instruction: string;
   read_more: 'ab context --bot Engineer';
   to_bot: 'Engineer';
+  wake?: 'act' | 'fyi';
+  items?: { key: string; kind: string; ref: string; link: string | null }[];
 };
 
 /** Why a PR needs work: a stable key (for change detection), notification wording, and compact reasons for the Engineer wake. */
@@ -113,13 +119,29 @@ export function attentionPayload(pr: Json, wakeReasons: string[], agentId = load
   };
 }
 
+/** The items of an attention wake: one per open human thread comment, plus changes requested and failing checks. */
+export function attentionItems(pr: Json, payload: AttentionPayload): WakeEntry[] {
+  const repo = String(pr.repo_full ?? pr.repo ?? '').split('/').pop() ?? '';
+  const prKey = `${repo}#${pr.number}`;
+  const base = { pr: prKey, sha: pr.head_sha ?? null };
+  const out: WakeEntry[] = payload.threads.flatMap((t) => {
+    const id = commentIdOf(t.url);
+    return id ? [{ ...base, key: commentKey(repo, pr.number, id), kind: 'comment', ref: `${prKey} comment ${id.replace(/^r/, '')} by ${t.author} -> card ${placeholderId(pr.number, id)} (re-raise this id)`, label: `#${pr.number} comment ${id.replace(/^r/, '')}`, link: t.url, comment_id: id }] : [];
+  });
+  if (payload.changes_requested_by.length) out.push({ ...base, key: `rev:${repo}/${pr.number}`, kind: 'changes_requested', ref: `${prKey} changes requested by ${payload.changes_requested_by.join(', ')}`, label: `#${pr.number} changes requested`, link: payload.link });
+  if (payload.failing_checks.length) out.push({ ...base, key: `chk:${repo}/${pr.number}:ci`, kind: 'check', ref: `${prKey} failing checks (${payload.failing_checks.join(', ')})`, label: `#${pr.number} failing checks`, link: payload.link });
+  if (!out.length) out.push({ ...base, key: `attn:${repo}/${pr.number}`, kind: 'pr_attention', ref: `${prKey} needs work: ${payload.reasons.join('; ')}`, label: `#${pr.number} needs work`, link: payload.link });
+  return out;
+}
+
 /** Throws if the Engineer webhook did not accept the wake, so the next tick can retry without a second notification. */
-export type AttentionWake = (payload: AttentionPayload) => Promise<void>;
+export type AttentionWake = (payload: AttentionPayload, items?: WakeEntry[], at?: string) => Promise<void>;
 
 export function makeEngineerAttentionWake(db: DatabaseSync, opts: DeliverOpts = {}): AttentionWake {
-  return async (payload) => {
-    const result = await deliverToBot(db, payload, opts);
-    if (result !== 'delivered') throw new Error('engineer webhook did not accept the wake');
+  const send = makeBotSend<AttentionPayload>(db, opts);
+  return async (payload, items = [], at = new Date().toISOString()) => {
+    const ok = await wakeBot({ db, kind: 'act', items, send, payload, task: 'attention', bot: 'engineer', at, refs: [`${payload.repo}#${payload.pr}`], okLine: `attention: woke Engineer for #${payload.pr}`, failLine: `attention: Engineer's webhook did not accept the wake for #${payload.pr}` });
+    if (!ok) throw new Error('engineer webhook did not accept the wake');
   };
 }
 
@@ -208,7 +230,9 @@ export async function watchAttention(db: DatabaseSync, mine: Json[], now: Date, 
       continue;
     }
     try {
-      await wake(attentionPayload(pr, wakeReasons, cfg.engineerAgentId));
+      const payload = attentionPayload(pr, wakeReasons, cfg.engineerAgentId);
+      const items = attentionItems(pr, payload);
+      await wake(withWake(payload, 'act', items), items, at);
     } catch (e) {
       console.error(`attention wake failed: ${errText(e)}`);
       note('wake', 'failed', pr, meta);

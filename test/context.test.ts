@@ -78,7 +78,7 @@ test('webhook payloads keep the answer and the card, drop the rest, and point to
   assert.equal(s.read_more, 'ab context --bot QA');
   const clarify = slimPayload({ event: 'decision.clarify', decision_id: 'd', question: 'Q', context: 'c'.repeat(800), clicked_at: 't' }, 'Planner');
   assert.equal(clarify.context, undefined);
-  assert.deepEqual(slimPayload({ event: 'other', a: 1 }, null), { event: 'other', a: 1 });
+  assert.deepEqual(slimPayload({ event: 'other', a: 1 }, null), { event: 'other', a: 1, wake: 'act' });
 });
 
 const ab = (dbPath: string, ...args: string[]) =>

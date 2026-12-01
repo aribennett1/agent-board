@@ -135,7 +135,9 @@ test('the first wake after grace carries everything Engineer needs; threads are 
   assert.equal(p.threads.length, 10);
   assert.deepEqual([p.threads[0].id, p.threads[0].author, p.threads[0].path], ['T0', 'alex', 'a.php']);
   assert.ok(p.threads[0].body.length <= 300);
-  assert.equal(p.instruction, ENGINEER_INSTRUCTION);
+  assert.ok(p.instruction.startsWith('ACTION REQUIRED: handle each item below\n- '));
+  assert.ok(p.instruction.endsWith(ENGINEER_INSTRUCTION));
+  assert.equal(p.wake, 'act');
   const slim = slimPayload(p as any, 'Engineer');
   for (const k of ['agent_id', 'repo', 'title', 'ticket', 'head_sha', 'review_state', 'changes_requested_by', 'failing_checks', 'threads']) assert.deepEqual(slim[k], (p as any)[k], k);
   assert.ok(JSON.stringify(slim).length < 6000);

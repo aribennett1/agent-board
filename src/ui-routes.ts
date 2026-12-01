@@ -13,6 +13,7 @@ import { nudgeTicket } from './board-nudge.ts';
 import { ericEvent, payloadTickets, readTimeline, recordEvent } from './ticket-events.ts';
 import { routeWebhook } from './routing.ts';
 import { slimPayload } from './context.ts';
+import { itemOfEvent, wakeOf, withWake } from './wake-kind.ts';
 import { hydrateRows } from './review-rows.ts';
 import { deliveryLogEntry } from './deliver.ts';
 import { readFeed, refreshFeed, type FeedDeps } from './feed.ts';
@@ -276,7 +277,9 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (hook.auth) headers.Authorization = hook.auth;
     let status: number | null = null;
-    const sent = JSON.stringify(slimPayload(p, route.bot));
+    // Eric's answer is an act wake: the header, its item line and `items` go out with it (src/wake-kind.ts). The first re-wake of an unanswered item is src/rewake.ts.
+    const item = itemOfEvent(p);
+    const sent = JSON.stringify(slimPayload(withWake(p, wakeOf(p), item ? [item] : []), route.bot));
     try {
       const up = await fetchImpl(hook.url, { method: 'POST', headers, body: sent, signal: AbortSignal.timeout(15000) });
       status = up.status;

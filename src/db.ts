@@ -19,6 +19,7 @@ export function open(path: string): DatabaseSync {
   migrateAttention(db);
   migrateClientWrites(db);
   migratePrWatch(db);
+  migrateWake(db);
   backfillTicketEvents(db);
   repairEventBots(db);
   repairNotifyEvents(db);
@@ -68,4 +69,15 @@ export function migratePrWatch(db: DatabaseSync) {
       AND (sent_at = ?1 OR sent_at = (SELECT seeded_at FROM pr_watch_prs p WHERE p.pr = pr_watch_seen.pr))`).run(seeded);
   }
   db.exec("UPDATE pr_watch_seen SET delivery = 'sent' WHERE delivery IS NULL AND sent_at IS NOT NULL");
+}
+
+/** Existing DBs may have wake_targets without the per-item columns and bot_wake_log without kind (src/wake-kind.ts). Safe to run again; old rows stay fyi. */
+export function migrateWake(db: DatabaseSync) {
+  const add = (table: string, col: string, ddl: string) => {
+    const cols = (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name);
+    if (cols.length && !cols.includes(col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
+  };
+  add('wake_targets', 'wake_kind', "TEXT NOT NULL DEFAULT 'fyi'");
+  for (const c of ['item_kind', 'item_ref', 'comment_id', 'branch_sha_at_wake']) add('wake_targets', c, 'TEXT');
+  add('bot_wake_log', 'kind', 'TEXT');
 }
