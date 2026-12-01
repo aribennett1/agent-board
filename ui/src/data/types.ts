@@ -134,7 +134,10 @@ export type SlackDraft = {
 export type Decision = {
   id: string;
   // slack_draft: a Slack message preview with Send to Slack / Don't send. Missing means an ordinary decision.
-  kind?: "slack_draft";
+  // statement: a bot's update that needs no answer (ab say): `text` and `ref`, no question or options; never his turn.
+  kind?: "slack_draft" | "statement";
+  text?: string;
+  ref?: string;
   slack?: SlackDraft;
   // Where the board posted his Send (via "board"), or where a bot says it posted the message some other way.
   slack_posted?: { channel: string; ts: string; permalink?: string; via?: "board" };
