@@ -14,11 +14,7 @@ export function prRef(link: string | undefined): string | undefined {
   return m ? `${m[1]} #${m[2]}` : undefined;
 }
 
-// "app/209" from a GitHub pull request URL (the item's focus id); undefined for any other link.
-export function prPath(link: string | undefined): string | undefined {
-  const m = link?.match(/github\.com\/[^/]+\/([^/]+)\/pull\/(\d+)/);
-  return m ? `${m[1]}/${m[2]}` : undefined;
-}
+export { prPath } from "./prLink";
 
 /** "rows-backend/2019" from a GitHub URL, repo#2019 group, or pr:rows-backend/2019. */
 export function prIdentity(s?: string | null): string | null {

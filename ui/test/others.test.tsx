@@ -100,7 +100,7 @@ describe("Others' PRs with you panel", () => {
     }
   });
 
-  it("gives each row a Message your assistant button and data-item-section others", async () => {
+  it("gives each row a Message button (QA on a review request, your assistant otherwise) and data-item-section others", async () => {
     await renderApp(base(glance));
     const lines = [...othersPanel().querySelectorAll("li.row")] as HTMLElement[];
     expect(lines).toHaveLength(3);
@@ -108,7 +108,8 @@ describe("Others' PRs with you panel", () => {
       expect(r.getAttribute("data-item-section")).toBe("others");
       expect(r.getAttribute("data-item-id")).toBe(r.querySelector("a.item")!.getAttribute("href"));
       const title = r.querySelector(".title")!.textContent!;
-      expect(within(r).getByRole("button", { name: `Message your assistant about ${title}` })).toBeTruthy();
+      const bot = /review requested/i.test(r.querySelector(".meta")!.textContent!) ? "QA" : "your assistant";
+      expect(within(r).getByRole("button", { name: `Message ${bot} about ${title}` })).toBeTruthy();
     }
   });
 

@@ -127,3 +127,24 @@ test('a note or post on a drafted review (no card) goes to QA, not to Grok Bot',
   assert.equal(e.up[0].url, BOTS.AB_WEBHOOK_URL_QA);
   assert.equal(e.up[0].auth, BOTS.AB_WEBHOOK_SECRET_QA);
 });
+
+test('an item.message on a PR row QA drafted a review for (or a review request) goes to QA even without to_bot; other rows keep the old route', async () => {
+  const e = setup(BOTS);
+  e.put({
+    decisions: [], glance: { waiting: [], tickets: [], others: [] },
+    reviews: [{ repo: 'rows-backend', pr: 2001, verdict: 'v', comments: [{ id: 'c1', severity: 'low', path: 'a.php', line: 1, body: 'Rename?', status: 'pending' }] }],
+  });
+  const msg = (id: string, extra: object) => ({ event: 'item.message', message_id: id, item_id: 'x', item_title: 'PR', text: 'hi', ...extra });
+  const link = (n: number) => `https://github.com/ROWSHR/rows-backend/pull/${n}`;
+  // A row with a QA draft (no to_bot, no review-request status): QA.
+  assert.equal((await e.post(msg('m1', { item_section: 'others', item_link: link(2001), item_who: 'Mentioned' }))).status, 200);
+  // A review request QA has not drafted yet: QA too.
+  assert.equal((await e.post(msg('m2', { item_section: 'others', item_link: link(2002), item_who: 'Your review requested' }))).status, 200);
+  // Someone else's PR with no draft, a waiting row and a ticket row: Grok Bot's webhook as before.
+  assert.equal((await e.post(msg('m3', { item_section: 'others', item_link: link(2003), item_who: 'Mentioned' }))).status, 200);
+  assert.equal((await e.post(msg('m4', { item_section: 'waiting', item_link: link(2001), item_who: 'ops' }))).status, 200);
+  assert.equal((await e.post(msg('m5', { item_section: 'tickets', item_link: link(2001) }))).status, 200);
+  // An explicit to_bot still wins.
+  assert.equal((await e.post(msg('m6', { item_section: 'others', item_link: link(2001), to_bot: 'Planner' }))).status, 200);
+  assert.deepEqual(e.up.map((u) => u.url), [BOTS.AB_WEBHOOK_URL_QA, BOTS.AB_WEBHOOK_URL_QA, DEFAULT_HOOK.url, DEFAULT_HOOK.url, DEFAULT_HOOK.url, BOTS.AB_WEBHOOK_URL_PLANNER]);
+});

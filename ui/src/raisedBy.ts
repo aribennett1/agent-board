@@ -56,3 +56,9 @@ export function raisedByOf(d: { id?: string; group?: string | null; raised_by?: 
   if (isBoardBot(d.agent)) return d.agent;
   return raisedByFromId(d.id) ?? (plannerFiled(d, details) ? "Planner" : undefined);
 }
+
+// A PR row on Home / Others' PRs is QA's review card when QA drafted a review for it (a row in board.reviews[]) or it is a
+// review request. The one rule the UI (button, to_bot) and the server (src/routing.ts, for an item.message with no to_bot) share.
+export function prRowOwner(row: { hasReviewDraft?: boolean; who?: string | null }): BoardBot | undefined {
+  return row.hasReviewDraft || /review requested/i.test(row.who ?? "") ? "QA" : undefined;
+}

@@ -2,7 +2,7 @@ import { qaChipLabel } from "./prStatus";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { board as bundledBoard } from "./data/board";
 import { useStaleBundle } from "./staleBundle";
-import type { Board, Decision, ItemDetail, MyPR, Priority, ReviewDraft } from "./data/types";
+import type { Board, Decision, ItemDetail, MyPR, OtherPR, Priority, ReviewDraft } from "./data/types";
 import { DecisionCard, type ClarifyState, type NotRelevantState } from "./DecisionCard";
 import { CardSvg, CardVideo } from "./DecisionCard";
 import { ContextBody } from "./contextBody";
@@ -73,7 +73,7 @@ import { effectivePriority, groupByPriority, PRIORITY_LABEL, PRIORITY_PATH, sort
 import { headerDate } from "./stamp";
 import { useLiveBoard, useLiveReady } from "./useLiveBoard";
 import { useTurnSounds } from "./useTurnSounds";
-import { raisedByOf } from "./raisedBy";
+import { prRowOwner, raisedByOf, type BoardBot } from "./raisedBy";
 import { SoundControl } from "./SoundControl";
 import { ThemeToggle } from "./ThemeToggle";
 import { useNow } from "./useNow";
@@ -156,6 +156,8 @@ type Entry = {
   num?: number;
   // Facts for the Needs you / In progress split.
   status?: Partial<StatusInput>;
+  // The bot the row belongs to (QA for a review row): who a note on it goes to.
+  owner?: BoardBot;
 };
 const focusOf = (e: Pick<Entry, "kind" | "id">) => `${e.kind}/${e.id}`;
 const detailKey = (kind: Kind, id: string) => `${kind}:${id}`;
@@ -463,10 +465,10 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
     });
   }, []);
   const sendMessage = useCallback(
-    (item: BoardItem, text: string) => {
+    (item: BoardItem, text: string, toBot?: string) => {
       let payload;
       try {
-        payload = buildMessagePayload(item, text, new Date(), newMessageId());
+        payload = buildMessagePayload(item, text, new Date(), newMessageId(), toBot);
       } catch {
         return; // Blank text: Send is disabled, so this only guards against a stray submit.
       }
@@ -476,7 +478,8 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
     [delivery],
   );
 
-  const renderMessage = (item: BoardItem) => (
+  // owner: the bot a PR row belongs to (QA for a review row); the note goes to it, not to the global assistant.
+  const renderMessage = (item: BoardItem, owner?: BoardBot) => (
     <MessageAssistant
       item={item}
       draft={drafts[itemKey(item)]}
@@ -485,9 +488,13 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
       onOpen={openComposer}
       onText={typeDraft}
       onClose={closeComposer}
-      onSend={sendMessage}
+      onSend={(i, t) => sendMessage(i, t, owner)}
+      bot={owner}
     />
   );
+
+  // A PR row is QA's when QA drafted a review for it (a row in board.reviews[], the same record as the QA card) or it asks for his review.
+  const ownerOfPr = (o: OtherPR) => prRowOwner({ hasReviewDraft: (board.reviews ?? []).some((r) => r && prPath(o.link) === `${r.repo}/${r.pr}`), who: o.who });
 
   // High first, then medium, then low; oldest first within a level. Unsaved taps count already.
   // Shown as one section per level that has cards. Dr. Assistant findings have their own tab.
@@ -784,7 +791,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
 
         <main className="shell">
           {renderNeeds(false)}
-          <GlanceStrip glance={board.glance} renderMessage={renderMessage} />
+          <GlanceStrip glance={board.glance} renderMessage={renderMessage} ownerOf={ownerOfPr} />
         </main>
 
         {footer}
@@ -823,6 +830,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
         { label: "Status", value: o.who },
       ],
       draft,
+      owner: ownerOfPr(o),
       author: o.author,
       num: Number(path?.split("/")[1]) || undefined,
       status: {
@@ -991,7 +999,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
             markSeen(dk);
             openFocus(key);
           }}
-          after={renderMessage(e.ref)}
+          after={renderMessage(e.ref, e.owner)}
         >
           {entryDetails(e)}
         </ExpandableRow>
@@ -1161,7 +1169,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
           {e ? (
             <>
               {entryDetails(e)}
-              <div className="focus-message">{renderMessage(e.ref)}</div>
+              <div className="focus-message">{renderMessage(e.ref, e.owner)}</div>
             </>
           ) : (
             <p className="panel-empty">This item is no longer on the board.</p>
@@ -1349,7 +1357,7 @@ function Panel({ title, count, children }: { title: string; count: number; child
   );
 }
 
-type RenderMessage = (item: BoardItem) => ReactNode;
+type RenderMessage = (item: BoardItem, owner?: BoardBot) => ReactNode;
 
 // React keys from item_id, so list items (and their composers) follow the item, not its position.
 // A repeated item_id within one list gets a suffix to keep keys unique.
@@ -1363,17 +1371,17 @@ function keyed<T extends NonNullable<Board["glance"][GlanceSection]>[number]>(se
   });
 }
 
-function Row({ item, link, message, extra, children }: { item: BoardItem; link?: string; message: RenderMessage; extra?: ReactNode; children: ReactNode }) {
+function Row({ item, link, message, owner, extra, children }: { item: BoardItem; link?: string; message: RenderMessage; owner?: BoardBot; extra?: ReactNode; children: ReactNode }) {
   return (
     <li className="row" data-item-id={item.item_id} data-item-section={item.item_section}>
       <Item link={link}>{children}</Item>
       {extra}
-      {message(item)}
+      {message(item, owner)}
     </li>
   );
 }
 
-function GlanceStrip({ glance, renderMessage }: { glance: Board["glance"]; renderMessage: RenderMessage }) {
+function GlanceStrip({ glance, renderMessage, ownerOf }: { glance: Board["glance"]; renderMessage: RenderMessage; ownerOf: (o: OtherPR) => BoardBot | undefined }) {
   // Older files have no others list; treat it as empty.
   const others = sortOthers(glance.others ?? []);
   return (
@@ -1388,7 +1396,7 @@ function GlanceStrip({ glance, renderMessage }: { glance: Board["glance"]; rende
       </Panel>
       <Panel title="Others' PRs with you" count={others.length}>
         {keyed("others", others).map(({ key, item: o, ref }) => (
-          <Row key={key} item={ref} link={o.link} message={renderMessage}>
+          <Row key={key} item={ref} link={o.link} message={renderMessage} owner={ownerOf(o)}>
             <span className="title">{o.title}</span>
             <span className="meta">{`${o.author} · ${o.who}`}</span>
           </Row>

@@ -2,7 +2,8 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import type { WebhookConfig } from './config.ts';
 import { hydrateRows } from './review-rows.ts';
-import { raisedByOf, isBoardBot, type BoardBot } from '../ui/src/raisedBy.ts';
+import { raisedByOf, isBoardBot, prRowOwner, type BoardBot } from '../ui/src/raisedBy.ts';
+import { prPath } from '../ui/src/prLink.ts';
 
 // Answers go straight to the bot that raised the card, or to the bot the person picked, never through Grok Bot.
 // Each bot has its own webhook in .env: AB_WEBHOOK_URL_<BOT> and AB_WEBHOOK_SECRET_<BOT> (sent as the Authorization
@@ -50,6 +51,14 @@ function asWebhook(url: string | undefined, auth: string | undefined): WebhookCo
 
 /** The author of the card an answer or message is about, from the same data the Conversation labels use. */
 export function authorOfPayload(db: DatabaseSync, p: Json, derived: Json[]): BoardBot | undefined {
+  // A note on a PR row (Home "Reviews waiting for your yes", Others' PRs) is for the bot that owns it, whoever sent it (an old open tab sends no to_bot).
+  if (p.event === 'item.message' && p.item_section === 'others') {
+    const path = prPath(typeof p.item_link === 'string' ? p.item_link : undefined);
+    const row = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
+    let reviews: Json[] = [];
+    try { reviews = row ? JSON.parse(row.json).reviews ?? [] : []; } catch { /* no extra data */ }
+    return prRowOwner({ hasReviewDraft: !!path && reviews.some((r) => r && `${r.repo}/${r.pr}` === path), who: typeof p.item_who === 'string' ? p.item_who : undefined });
+  }
   const id = typeof p.decision_id === 'string' && p.decision_id ? p.decision_id
     : p.event === 'item.message' && p.item_section === 'decision' && typeof p.item_id === 'string' ? p.item_id : null;
   if (!id) return undefined;

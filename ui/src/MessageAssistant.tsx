@@ -20,6 +20,8 @@ type Props = {
   onText: (item: BoardItem, text: string) => void;
   onClose: (item: BoardItem) => void;
   onSend: (item: BoardItem, text: string) => void;
+  // The bot the note goes to (the row's owner); the global assistant when the row has none.
+  bot?: string;
 };
 
 function localTime(iso: string): string {
@@ -35,10 +37,11 @@ export function messageStatusText(
   webhookConfigured: boolean,
   offline = false,
   outbox?: Pick<OutboxItem, "state">,
+  bot: string = ASSISTANT_NAME,
 ): string {
   if (outbox?.state === "closed") return OUTBOX_LABEL.closed;
   if (rec.status === "delivered")
-    return `Sent to ${ASSISTANT_NAME} · ${localTime(rec.last_at ?? rec.payload.sent_at)}`;
+    return `Sent to ${bot} · ${localTime(rec.last_at ?? rec.payload.sent_at)}`;
   if (rec.status === "failed") return "Not delivered, will retry";
   if (offline && webhookConfigured) return OUTBOX_LABEL.queued;
   return rec.attempts === 0 && webhookConfigured
@@ -57,6 +60,7 @@ export function MessageAssistant({
   onText,
   onClose,
   onSend,
+  bot = ASSISTANT_NAME,
 }: Props) {
   const fieldId = useId();
   const offline = useOffline().offline;
@@ -75,17 +79,17 @@ export function MessageAssistant({
         type="button"
         className="msg-btn"
         aria-expanded={Boolean(draft)}
-        aria-label={`Message ${ASSISTANT_NAME} about ${item.item_title}`}
+        aria-label={`Message ${bot} about ${item.item_title}`}
         onClick={() => {
           onOpen(item);
           document.getElementById(fieldId)?.focus();
         }}
       >
-        Message {ASSISTANT_NAME}
+        Message {bot}
       </button>
       {latest && (
         <p className={`msg-status ${latest.status}`} aria-live="polite">
-          {messageStatusText(latest, webhookConfigured, offline, latestFor(outboxItems, latest.payload.message_id, ["message"]))}
+          {messageStatusText(latest, webhookConfigured, offline, latestFor(outboxItems, latest.payload.message_id, ["message"]), bot)}
         </p>
       )}
       {draft && (
@@ -104,9 +108,9 @@ export function MessageAssistant({
             readOnly={locked}
             autoFocus
             rows={3}
-            aria-label={`Message to ${ASSISTANT_NAME} about ${item.item_title}`}
+            aria-label={`Message to ${bot} about ${item.item_title}`}
             aria-describedby={`${fieldId}-hint`}
-            placeholder={`What should ${ASSISTANT_NAME} know or do about this?`}
+            placeholder={`What should ${bot} know or do about this?`}
             onChange={(v) => onText(item, v)}
             onSubmit={() => field.current?.form?.requestSubmit()}
             micDisabled={locked}
