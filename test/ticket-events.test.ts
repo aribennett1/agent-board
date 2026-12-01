@@ -153,7 +153,7 @@ test('backfill fills the ledger from what the board kept, once, and a second run
   const first = readTimeline(db, 'ROWS-9001').map((x) => `${x.at} ${x.bot ?? '-'} ${x.kind}`);
   assert.deepEqual(first, [
     '2026-11-24T09:00:00.000Z QA card.raised', '2026-11-25T09:55:00.000Z QA bot.notify', '2026-11-26T09:00:01.000Z Planner card.raised', '2026-11-26T09:30:00.000Z Eric eric.answered',
-    '2026-11-26T09:30:02.000Z - answer.delivered', '2026-11-26T09:40:00.000Z Planner bot.reply', '2026-11-26T09:50:00.000Z Planner plan.written', '2026-11-26T09:55:00.000Z Planner bot.notify',
+    '2026-11-26T09:30:02.000Z Planner answer.delivered', '2026-11-26T09:40:00.000Z Planner bot.reply', '2026-11-26T09:50:00.000Z Planner plan.written', '2026-11-26T09:55:00.000Z Planner bot.notify',
     '2026-11-26T10:00:00.000Z QA wake.sent', '2026-11-26T10:20:00.000Z QA bot.acted', '2026-11-26T11:00:00.000Z Engineer wake.sent', '2026-11-26T11:02:00.000Z Engineer wake.acked',
   ]);
   backfillTicketEvents(db, true);
@@ -162,4 +162,68 @@ test('backfill fills the ledger from what the board kept, once, and a second run
   db.prepare("DELETE FROM ticket_events WHERE kind = 'bot.reply'").run();
   backfillTicketEvents(db);
   assert.equal(readTimeline(db, 'ROWS-9001').filter((x) => x.kind === 'bot.reply').length, 0);
+});
+
+// ---- timeline: a named bot on every event, one row per reply ----
+import { resolveBot, repairEventBots } from '../src/ticket-events.ts';
+import { ticketProgress } from '../src/ticket-progress.ts';
+
+test('resolveBot: AGENT_BOT, then raised_by, then the card id prefix; script stays script; pr and checks stay unknown', () => {
+  assert.equal(resolveBot('bot.reply', 'qa', { raised_by: 'Planner' }), 'QA');
+  assert.equal(resolveBot('card.raised', null, { raised_by: 'Engineer' }, 'planner-rows-9001-q'), 'Engineer');
+  for (const [id, bot] of [['planner-rows-9001-q', 'Planner'], ['qa-x', 'QA'], ['engineer-x', 'Engineer'], ['grok-x', 'Grok Bot'], ['eggbot-x', 'dr eggbot']]) assert.equal(resolveBot('bot.reply', null, `decision:${id}`), bot);
+  assert.equal(resolveBot('bot.notify', 'script'), 'script');
+  assert.equal(resolveBot('bot.reply', null, 'decision:whatever'), null);
+  assert.equal(resolveBot('pr.opened', null, 'planner-rows-9001-q'), null);
+});
+
+test('recordEvent fills a missing bot from the card; backfill names the recipient of an answer.delivered; script notices are script', () => {
+  const db = open(':memory:');
+  recordEvent(db, { ticket: 'ROWS-9001', kind: 'bot.reply', at: '2026-11-26T10:00:00.000Z', detail: { key: 'decision:qa-rows-9001-q' } });
+  recordEvent(db, { ticket: 'ROWS-9001', kind: 'pr.opened', at: '2026-11-26T10:01:00.000Z', detail: { card: 'planner-rows-9001-q' } });
+  assert.deepEqual(kinds(db, 'ROWS-9001'), ['QA:bot.reply', '-:pr.opened']);
+  db.prepare("INSERT INTO ui_delivery_log (json) VALUES (?)").run(JSON.stringify({ at: '2026-11-26T10:02:00.000Z', event: 'decision.answered', http: 200, item_key: 'decision:planner-rows-9002-q' }));
+  db.prepare("INSERT INTO ui_notifications (bot, text, link, created_at) VALUES ('Planner', ?, NULL, ?)").run('ROWS-9002 nightly report (scheduled script, not a bot)', '2026-11-26T10:03:00.000Z');
+  backfillTicketEvents(db, true);
+  assert.deepEqual(kinds(db, 'ROWS-9002'), ['Planner:answer.delivered', 'script:bot.notify']);
+});
+
+test('repairEventBots re-resolves NULL bots once, under its own meta key, and leaves pr rows alone', () => {
+  const db = open(':memory:');
+  const raw = db.prepare('INSERT INTO ticket_events (ticket, bot, kind, at, detail, source_key) VALUES (?, NULL, ?, ?, ?, ?)');
+  raw.run('ROWS-9003', 'bot.reply', '2026-11-26T10:00:00.000Z', JSON.stringify({ key: 'decision:engineer-rows-9003-q' }), null);
+  raw.run('ROWS-9003', 'answer.delivered', '2026-11-26T10:01:00.000Z', '{"http":200}', 'dlog:decision.answered:2026-11-26T10:01:00.000Z:decision:qa-rows-9003-q|ROWS-9003');
+  raw.run('ROWS-9003', 'answer.delivered', '2026-11-26T10:02:00.000Z', '{"ask":"grok-rows-9003-q:1"}', 'deliv:grok-rows-9003-q:1|ROWS-9003');
+  raw.run('ROWS-9003', 'checks.failed', '2026-11-26T10:03:00.000Z', '{}', null);
+  db.prepare("DELETE FROM ticket_events_meta WHERE key = 'bots-resolved'").run();
+  repairEventBots(db);
+  assert.deepEqual((db.prepare('SELECT bot FROM ticket_events ORDER BY id').all() as Json[]).map((r) => r.bot), ['Engineer', 'QA', 'Grok Bot', null]);
+  assert.ok(db.prepare("SELECT 1 FROM ticket_events_meta WHERE key = 'bots-resolved'").get());
+  raw.run('ROWS-9003', 'bot.reply', '2026-11-26T10:04:00.000Z', JSON.stringify({ key: 'decision:qa-x' }), null);
+  repairEventBots(db); // already ran: the new NULL is left to readTimeline's own resolution, not rewritten
+  assert.equal((db.prepare('SELECT bot FROM ticket_events ORDER BY id DESC LIMIT 1').get() as Json).bot, null);
+});
+
+test('readTimeline shows one row for the same reply logged twice, keeping the one with bot and text; nothing is deleted', () => {
+  const db = open(':memory:');
+  const key = 'decision:planner-rows-9004-q';
+  const at = (s: number) => new Date(Date.parse('2026-11-26T10:00:00.000Z') + s * 1000).toISOString();
+  db.prepare('INSERT INTO ticket_events (ticket, bot, kind, at, detail) VALUES (?, NULL, ?, ?, ?)').run('ROWS-9004', 'bot.reply', at(0), JSON.stringify({ key, card: 'planner-rows-9004-q' }));
+  db.prepare('INSERT INTO ticket_events (ticket, bot, kind, at, detail) VALUES (?, ?, ?, ?, ?)').run('ROWS-9004', 'Planner', 'bot.reply', at(0.4), JSON.stringify({ key, text: 'On it' }));
+  db.prepare('INSERT INTO ticket_events (ticket, bot, kind, at, detail) VALUES (?, ?, ?, ?, ?)').run('ROWS-9004', 'Planner', 'bot.reply', at(30), JSON.stringify({ key, text: 'Done' }));
+  db.prepare('INSERT INTO ticket_events (ticket, bot, kind, at, detail) VALUES (?, ?, ?, ?, ?)').run('ROWS-9004', 'Planner', 'bot.reply', at(31), JSON.stringify({ key, text: 'Also done' }));
+  db.prepare('INSERT INTO ticket_events (ticket, bot, kind, at, detail) VALUES (?, ?, ?, ?, ?)').run('ROWS-9004', 'Planner', 'bot.reply', at(32), JSON.stringify({ key, text: 'Different text, 1s later' }));
+  assert.deepEqual(readTimeline(db, 'ROWS-9004').map((e) => [e.bot, e.detail.text]), [['Planner', 'On it'], ['Planner', 'Done'], ['Planner', 'Also done'], ['Planner', 'Different text, 1s later']]);
+  assert.equal((db.prepare('SELECT count(*) AS n FROM ticket_events').get() as Json).n, 5);
+});
+
+test('the step strip and the timeline use the same resolved bot', () => {
+  const db = open(':memory:');
+  const raw = db.prepare('INSERT INTO ticket_events (ticket, bot, kind, at, detail) VALUES (?, NULL, ?, ?, ?)');
+  raw.run('ROWS-9005', 'wake.sent', '2026-11-26T10:00:00.000Z', '{}');
+  raw.run('ROWS-9005', 'bot.notify', '2026-11-26T10:05:00.000Z', JSON.stringify({ key: 'decision:qa-rows-9005-v', text: 'QA approves the plan' }));
+  const events = readTimeline(db, 'ROWS-9005');
+  assert.equal(events[1].bot, 'QA');
+  const marks = ticketProgress(events).steps.flatMap((s) => s.marks.map((m) => m.label));
+  assert.ok(marks.includes('QA verdict'), marks.join());
 });

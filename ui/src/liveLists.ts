@@ -188,10 +188,13 @@ export function nudgeReadyAt(t: Pick<Ticket, "nudge" | "nudged" | "nudged_at">, 
 }
 export const NUDGE_COOLDOWN_MS = 10 * 60_000;
 
+/** Who did an event: its bot, else GitHub for pr.* and checks.* and Board for anything else with no known bot. */
+export const eventBot = (e: Pick<TicketEvent, "bot" | "kind">): string => e.bot ?? (/^(pr|checks)\./.test(e.kind) ? "GitHub" : "Board");
+
 /** One ledger event as a plain sentence for the timeline. */
 export function eventText(e: TicketEvent): string {
   const d = e.detail;
-  const who = e.bot ?? "Someone";
+  const who = eventBot(e);
   const said = (t: unknown) => (t ? `: ${t}` : "");
   switch (e.kind) {
     case "card.raised": return `${who} raised a card${said(d.title ?? d.card)}`;

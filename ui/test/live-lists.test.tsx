@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MyPrs, MyTickets, OthersPrs, PlannerTickets } from "../src/LiveLists";
 import type { Ticket, TicketProgress } from "../src/data/types";
-import { counts, elapsed, eventText, groupPlanner, nudgeNote, nudgeReadyAt, plannerCount, groupMine, groupOthers, groupTickets, linesChanged, mineHasOpenItems, readyToApprove, type FeedPr, type FeedTicket } from "../src/liveLists";
+import { counts, elapsed, eventBot, eventText, groupPlanner, nudgeNote, nudgeReadyAt, plannerCount, groupMine, groupOthers, groupTickets, linesChanged, mineHasOpenItems, readyToApprove, type FeedPr, type FeedTicket } from "../src/liveLists";
 
 afterEach(cleanup);
 
@@ -250,5 +250,17 @@ describe("Progress timeline", () => {
     expect(e("answer.delivered", "Planner", { http: 200 })).toBe("Delivered to Planner (HTTP 200)");
     expect(e("checks.failed", null, { failing: ["lint", "test"] })).toBe("Checks failed: lint, test");
     expect(e("nudge.requested", "Engineer")).toBe("Eric nudged Engineer");
+  });
+});
+
+describe("timeline bot names", () => {
+  it("falls back to Board for an unknown bot, and GitHub only for pr.* and checks.*", () => {
+    const ev = (kind: string, bot: string | null) => ({ id: 1, ticket: "ROWS-1", bot, kind, at: "2026-11-26T21:00:00.000Z", detail: {} });
+    expect(eventBot(ev("bot.reply", null))).toBe("Board");
+    expect(eventBot(ev("pr.opened", null))).toBe("GitHub");
+    expect(eventBot(ev("checks.failed", null))).toBe("GitHub");
+    expect(eventBot(ev("bot.reply", "QA"))).toBe("QA");
+    expect(eventText(ev("bot.reply", null))).toBe("Board replied");
+    expect(eventText(ev("answer.delivered", null))).toBe("Delivered to Board");
   });
 });

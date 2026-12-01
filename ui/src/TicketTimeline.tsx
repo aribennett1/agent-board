@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useNow } from "./useNow";
 import { TICKET_EVENTS_PATH } from "./useLiveBoard";
 import { formatPostedTime } from "./stamp";
-import { elapsed, eventText } from "./liveLists";
+import { elapsed, eventBot, eventText } from "./liveLists";
 import type { ProgressStep, TicketEvent, TicketProgress } from "./data/types";
 
 // The Planner tab's expanded row: a step strip from the ticket's recorded events (never guessed), then every event, newest first.
@@ -72,7 +72,7 @@ export function TicketTimeline({ id, progress }: { id: string; progress?: Ticket
             return (
               <li key={e.id}>
                 <span className="event-at">{formatPostedTime(e.at, now)}</span>
-                <span className="event-bot">{e.bot ?? "GitHub"}</span>
+                <span className="event-bot">{eventBot(e)}</span>
                 <span className="event-text">{eventText(e)}</span>
                 {link && <a href={link} className="pr-link" {...(/^https?:/.test(link) ? { target: "_blank", rel: "noopener noreferrer" } : {})}>link</a>}
               </li>

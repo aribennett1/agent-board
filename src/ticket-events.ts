@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { BOARD_BOTS, raisedByOf } from '../ui/src/raisedBy.ts';
+import { BOARD_BOTS, raisedByFromId, raisedByOf } from '../ui/src/raisedBy.ts';
 
 // The ticket ledger: one append-only table, ticket_events, written by code at every call site that touches a ticket, never by a bot.
 // recordEvent is the only writer. It never throws (a ledger problem must not block the action it describes) and is idempotent through
@@ -28,18 +28,47 @@ export const botName = (b: unknown): string | null => {
   return BOARD_BOTS.find((x) => x.toLowerCase() === s) ?? (s === 'eric' ? 'Eric' : s === 'script' ? 'script' : null);
 };
 
+/** The bot a card id names ("planner-rows-1-q" → Planner), looking through "decision:<id>" keys and "<card>:<suffix>" ask ids. Null when no part of any value has a bot prefix. */
+export const botFromKeys = (...values: unknown[]): string | null => {
+  for (const v of values) for (const tok of typeof v === 'string' ? v.split(/[:|]/) : []) { const b = raisedByFromId(tok); if (b) return b; }
+  return null;
+};
+
+const NOT_A_BOT_KIND = /^(pr|checks)\./;
+
+/** The one resolver for who did an event: the named bot (AGENT_BOT), else raised_by, else the bot in the card id prefix. A script's notice is 'script'. Null when unknowable (the UI then says Board; GitHub only for pr.*, checks.*). */
+export function resolveBot(kind: string, bot: unknown, ...ids: unknown[]): string | null {
+  const named = botName(bot);
+  if (named) return named;
+  if (NOT_A_BOT_KIND.test(kind)) return null;
+  const d = ids.find((x) => x && typeof x === 'object') as Json | undefined;
+  return botName(d?.raised_by) ?? botFromKeys(...ids.filter((x) => typeof x === 'string'), ...(d ? [d.card, d.key, d.item, d.ask] : []));
+}
+
 /** Adds one row per ticket named in `ticket` (a string, or a list of anything that names tickets). Never throws; a repeat source_key is ignored. */
 export function recordEvent(db: DatabaseSync, e: EventIn): void {
   try {
     const add = db.prepare('INSERT OR IGNORE INTO ticket_events (ticket, bot, kind, at, detail, source_key) VALUES (?, ?, ?, ?, ?, ?)');
-    for (const t of ticketsIn(e.ticket)) add.run(t, botName(e.bot), e.kind, e.at, JSON.stringify(e.detail ?? {}), e.source_key ? `${e.source_key}|${t}` : null);
+    for (const t of ticketsIn(e.ticket)) add.run(t, resolveBot(e.kind, e.bot, e.detail), e.kind, e.at, JSON.stringify(e.detail ?? {}), e.source_key ? `${e.source_key}|${t}` : null);
   } catch { /* the ledger never blocks the action it records */ }
 }
 
-/** A ticket's events, oldest first. */
+/** A ticket's events, oldest first. A row with no bot gets the one its card names, and the same reply recorded twice (the ab log line, then the details thread)
+ *  shows once, as the richer row: same kind and card/key within 5 seconds, texts that do not disagree. Nothing is deleted from the table. */
 export function readTimeline(db: DatabaseSync, ticket: string): TicketEvent[] {
-  return (db.prepare('SELECT id, ticket, bot, kind, at, detail FROM ticket_events WHERE ticket = ? ORDER BY at, id').all(ticket.toUpperCase()) as Json[])
-    .map((r) => ({ ...r, detail: JSON.parse(r.detail) }) as TicketEvent);
+  const events = (db.prepare('SELECT id, ticket, bot, kind, at, detail FROM ticket_events WHERE ticket = ? ORDER BY at, id').all(ticket.toUpperCase()) as Json[])
+    .map((r) => { const detail = JSON.parse(r.detail); return { ...r, bot: r.bot ?? resolveBot(r.kind, null, detail), detail } as TicketEvent; });
+  const out: TicketEvent[] = [];
+  const score = (e: TicketEvent) => (e.bot ? 1 : 0) + (e.detail.text ? 1 : 0);
+  for (const e of events) {
+    const who = e.detail.key ?? e.detail.card;
+    const t = Date.parse(e.at);
+    const twin = who && !Number.isNaN(t) ? [...out].reverse().find((o) => o.kind === e.kind && (o.detail.key ?? o.detail.card) === who && Math.abs(Date.parse(o.at) - t) <= 5000) : undefined;
+    if (!twin || (twin.detail.text && e.detail.text && twin.detail.text !== e.detail.text)) { out.push(e); continue; }
+    if (score(e) > score(twin)) out[out.indexOf(twin)] = { ...e, bot: e.bot ?? twin.bot };
+    else if (!twin.bot) twin.bot = e.bot;
+  }
+  return out;
 }
 
 // ---- what each writer knows ----
@@ -79,7 +108,7 @@ export function logEvent(db: DatabaseSync, o: Json, b?: Json): void {
   if (!kind) return;
   const id = o.id ?? /^decision:(.+)$/.exec(String(o.key ?? ''))?.[1];
   const f = cardFacts(db, id, b);
-  const bot = o.op === 'answer' ? 'Eric' : o.bot ?? (o.op === 'raise' || o.op === 'slack-draft' ? f.bot : null);
+  const bot = o.op === 'answer' ? 'Eric' : resolveBot(kind, o.bot, { raised_by: f.bot }, id, o.key);
   recordEvent(db, {
     ticket: [...f.tickets, ...ticketsIn(o.key, o.group, o.by, o.pr, o.comment)], bot, kind, at: o.at,
     detail: { ...(id ? { card: id } : {}), ...(o.key ? { key: o.key } : {}), ...(o.by ? { by: o.by } : {}), ...(o.text ? { text: clip(o.text) } : {}), ...(o.status ? { status: o.status } : {}), ...(o.permalink ? { link: o.permalink } : {}), ...(f.card?.title ? { title: clip(f.card.title, 120) } : {}) },
@@ -129,13 +158,36 @@ export function backfillTicketEvents(db: DatabaseSync, force = false): void {
     for (const r of rows('SELECT task, bot, at, ok, refs FROM bot_wake_log')) recordEvent(db, { ticket: ticketsIn(r.refs), bot: r.bot, kind: 'wake.sent', at: r.at, detail: { task: r.task, ok: r.ok === 1 }, source_key: `wake:${r.task}:${r.bot}:${r.at}` });
     for (const r of rows('SELECT json FROM ui_delivery_log').concat(rows('SELECT json FROM archive_ui_delivery_log'))) {
       const e = json(r);
-      recordEvent(db, { ticket: [e.item_key, ...cardFacts(db, e.decision_id, b).tickets], kind: 'answer.delivered', at: e.at, detail: { event: e.event, http: e.http, status: e.status }, source_key: `dlog:${e.event}:${e.at}:${e.item_key ?? e.decision_id ?? ''}` });
+      const card = e.decision_id ?? /^decision:(.+)$/.exec(String(e.item_key ?? ''))?.[1];
+      recordEvent(db, { ticket: [e.item_key, ...cardFacts(db, e.decision_id, b).tickets], bot: e.bot, kind: 'answer.delivered', at: e.at, detail: { event: e.event, http: e.http, status: e.status, ...(card ? { card } : {}) }, source_key: `dlog:${e.event}:${e.at}:${e.item_key ?? e.decision_id ?? ''}` });
     }
-    for (const r of rows('SELECT ask_id, delivered_at FROM ui_ask_delivered')) recordEvent(db, { ticket: cardFacts(db, r.ask_id.replace(/:[^:]*$/, ''), b).tickets, kind: 'answer.delivered', at: r.delivered_at, detail: { ask: r.ask_id }, source_key: `deliv:${r.ask_id}` });
+    for (const r of rows('SELECT ask_id, delivered_at FROM ui_ask_delivered')) recordEvent(db, { ticket: cardFacts(db, r.ask_id.replace(/:[^:]*$/, ''), b).tickets, kind: 'answer.delivered', at: r.delivered_at, detail: { ask: r.ask_id, card: r.ask_id.replace(/:[^:]*$/, '') }, source_key: `deliv:${r.ask_id}` });
     for (const r of rows('SELECT id FROM wakes')) wakeRowEvents(db, r.id);
     for (const r of rows("SELECT key, bot, item_key, label, link, updated_at FROM wake_targets WHERE state = 'acted'")) recordEvent(db, { ticket: [r.item_key, r.label, r.link], bot: r.bot, kind: 'bot.acted', at: r.updated_at, detail: { item: r.item_key }, source_key: `acted:${r.key}:${r.updated_at}` });
     for (const r of [...rows('SELECT id, bot, text, link, created_at FROM ui_notifications'), ...rows('SELECT id, bot, text, link, created_at FROM archive_ui_notifications')]) notifyEvent(db, r);
     db.prepare('INSERT OR IGNORE INTO ticket_events_meta (key, value) VALUES (?, ?)').run(BACKFILL, new Date().toISOString());
+    db.exec('COMMIT');
+  } catch {
+    try { db.exec('ROLLBACK'); } catch { /* not in a transaction */ }
+  }
+}
+
+const REPAIR = 'bots-resolved';
+
+/** One-time repair of rows written before every writer resolved the bot: where bot is NULL, take it from the card the row names (detail, or its source_key),
+ *  or 'script' for a scheduled script's notice. pr.* and checks.* stay NULL (the UI says GitHub). Runs once under its own meta key. */
+export function repairEventBots(db: DatabaseSync, force = false): void {
+  if (!force && db.prepare('SELECT 1 FROM ticket_events_meta WHERE key = ?').get(REPAIR)) return;
+  try {
+    db.exec('BEGIN');
+    const set = db.prepare('UPDATE ticket_events SET bot = ? WHERE id = ?');
+    for (const r of db.prepare('SELECT id, kind, detail, source_key FROM ticket_events WHERE bot IS NULL').all() as Json[]) {
+      let d: Json = {};
+      try { d = JSON.parse(r.detail); } catch { /* resolve from the key alone */ }
+      const bot = r.kind === 'bot.notify' && /scheduled script, not a bot/.test(String(d.text)) ? 'script' : resolveBot(r.kind, null, d, String(r.source_key ?? '').replace(/^(dlog|deliv|log|ask):/, ''));
+      if (bot) set.run(bot, r.id);
+    }
+    db.prepare('INSERT OR IGNORE INTO ticket_events_meta (key, value) VALUES (?, ?)').run(REPAIR, new Date().toISOString());
     db.exec('COMMIT');
   } catch {
     try { db.exec('ROLLBACK'); } catch { /* not in a transaction */ }
