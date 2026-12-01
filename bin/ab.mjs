@@ -42,9 +42,9 @@
 //     nobody. So do NOT raise "Post as written" / "Edit, then post" / "Don't post" options: no "edit" option, and no skip option either. Raise just
 //     post_text (or options:[{id:"post",label:"Post",post_text:"..."}]); old cards with those options still work. Cards that edit an existing comment
 //     (current_text + post_text) are unchanged. If the post fails the card shows the error and stays open.
-//   ab say --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." [--ref <card id or PR/ticket link>]
+//   ab say --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." [--title "short complete line"] [--ref <card id or PR/ticket link>]
 //                                                      A STATEMENT: a bot's response that needs no answer, stored as a sidebar NOTIFICATION (the same notice
-//                                                      as ab notify, plus a first-sentence title; --ref is kept as its link, https or a card id). Prints the
+//                                                      as ab notify, plus a title: --title (a complete line, 100 visible chars or fewer) or else the first sentence when it fits, else none; --ref is kept as its link, https or a card id). Prints the
 //                                                      new notice id (id). Text lint like raise: required, 800 chars, 280 per paragraph, ticket/PR mentions as
 //                                                      markdown links. --options/--question and other raise-only flags exit 2. Never counts as waiting on Eric;
 //                                                      he dismisses it in the sidebar like any notice. Storage mode only.
@@ -320,7 +320,7 @@ import { writeDecision } from "../src/review-decline.ts";
 import { adoptBot, boardOp, instrumentCli, openTelemetryDb, setRefusalRule, telemetryDbPath, telemetryDisabled } from "../src/telemetry.ts";
 import { logEvent, notifyEvent } from "../src/ticket-events.ts";
 import { confirmPost, postedLine } from "../src/bot-posts.ts";
-import { firstSentence } from "../src/first-sentence.ts";
+import { noticeTitle, noticeTitleError } from "../src/first-sentence.ts";
 import { parseSpikeVerdict, saveSpikeVerdict, SPIKE_VERDICT_USAGE } from "../src/spike-verdict.ts";
 import { parseQaEscape, parseQaRecord, QA_ESCAPE_USAGE, QA_RECORD_USAGE, saveQaEscape, saveQaRecord } from "../src/qa-record.ts";
 import { turnHooks } from "../src/telemetry-turns.ts";
@@ -907,11 +907,11 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     footer: "Also on your Action Board: http://" + HOST + ":" + PORT + (asAssistant ? "/#assistant" : "") + " (" + d.id + ")" } }, null, 2));
 } else if (cmd === "say") {
   // ab say --bot <name> --text "..." [--ref <card id or PR/ticket link>]: a bot's response that needs no answer, stored as a sidebar
-  // NOTIFICATION (the same ui_notifications row and lifecycle as ab notify, plus a first-sentence title). Never a card, never waits on Eric.
-  const NO_QUESTION = ["--options", "--option", "--question", "--multi", "--multiSelect", "--allow-custom", "--priority", "--what-happens-after", "--context", "--title"];
+  // NOTIFICATION (the same ui_notifications row and lifecycle as ab notify, plus a title when one fits). Never a card, never waits on Eric.
+  const NO_QUESTION = ["--options", "--option", "--question", "--multi", "--multiSelect", "--allow-custom", "--priority", "--what-happens-after", "--context"];
   for (const a of args) if (NO_QUESTION.includes(a.split("=")[0])) die(2, "say: " + a.split("=")[0] + " is not allowed: a statement has no options and no question (use ab raise to ask Eric something)", "say_has_question");
-  const sayBot = flag(args, "--bot"), sayText = flag(args, "--text"), sayRef = flag(args, "--ref");
-  if (args.length) die(2, "say: unexpected argument " + args[0] + " (usage: ab say --bot <name> --text \"...\" [--ref <card id or PR/ticket link>])", "say_usage");
+  const sayBot = flag(args, "--bot"), sayText = flag(args, "--text"), sayTitle = flag(args, "--title"), sayRef = flag(args, "--ref");
+  if (args.length) die(2, "say: unexpected argument " + args[0] + " (usage: ab say --bot <name> --text \"...\" [--title \"short complete line\"] [--ref <card id or PR/ticket link>])", "say_usage");
   if (!BOARD_BOTS.has(sayBot)) die(2, "say: --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> is required", sayBot === undefined ? "no_bot" : "bad_bot");
   adoptBot(sayBot);
   if (typeof sayText !== "string" || !sayText.trim()) die(2, "say: --text is required (what you want Eric to know)", "say_no_text");
@@ -920,7 +920,12 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const para = paragraphError(text, "text");
   if (para) die(2, "say: " + para, "long_paragraph");
   if (words(text).length < 3) die(2, "say: text needs at least 3 plain words besides ids", "say_too_short");
-  const linkErr = cardTicketLinkError({ text });
+  if (sayTitle !== undefined) {
+    if (typeof sayTitle !== "string" || !sayTitle.trim()) die(2, "say: --title is blank; pass a short complete line (100 visible chars or fewer) or leave it out", "say_bad_title");
+    const te = noticeTitleError(sayTitle);
+    if (te) die(2, "say: " + te + " (not truncated)", "say_bad_title");
+  }
+  const linkErr = cardTicketLinkError({ text, ...(sayTitle !== undefined ? { title: sayTitle.trim() } : {}) });
   if (linkErr) die(2, "say: " + linkErr, "ticket_link");
   if (sayRef !== undefined && !(isHttp(sayRef) && !/\s/.test(sayRef)) && !ID_RE.test(sayRef)) die(2, "say: --ref must be an https link (PR or ticket) or the id of a card on the board", "bad_ref");
   if (!SQL) die(2, "say: needs the SQLite board (unset AB_FILE)");
@@ -928,7 +933,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const f = load();
   if (sayRef !== undefined && !isHttp(sayRef) && !cardKnown(f.b, sayRef)) die(2, "say: --ref " + sayRef + " is not a card on the board; give its link instead", "bad_ref");
   const at = new Date().toISOString();
-  const title = firstSentence(text);
+  const title = noticeTitle(text, sayTitle) || null;
   let id;
   try {
     id = Number(sql().prepare("INSERT INTO ui_notifications (bot, text, link, title, created_at) VALUES (?, ?, ?, ?, ?)").run(sayBot, text, sayRef ?? null, title, at).lastInsertRowid);

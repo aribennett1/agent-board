@@ -5,13 +5,13 @@
 //
 //   AGENT_BOARD_DB=/path/to/agent-board.db node scripts/migrate-statements-to-notices.mjs [--dry-run]
 //
-// Kept: bot (raised_by), text, ref (as the notice link), created time, and a first-sentence title. A card that was already
+// Kept: bot (raised_by), text, ref (as the notice link), created time, and a title (the first sentence when it fits, else none). A card that was already
 // answered or settled is carried over as a dismissed (cleared) notice. A dismissed statement (ab clear) is already off the
 // board, so there is nothing to migrate. The notice insert and the document update are one transaction, and a notice that
 // already exists (same bot, text and time) is not inserted twice, so a re-run finds nothing left to do.
 import { DatabaseSync } from "node:sqlite";
 import { open } from "../src/db.ts";
-import { firstSentence } from "../src/first-sentence.ts";
+import { noticeTitle } from "../src/first-sentence.ts";
 import { isCleared, isStatement } from "../src/card-lifecycle.ts";
 
 const dry = process.argv.includes("--dry-run");
@@ -61,7 +61,7 @@ const ids = new Set(plan.map((p) => p.id));
 db.exec("BEGIN IMMEDIATE");
 try {
   const ins = db.prepare("INSERT INTO ui_notifications (bot, text, link, title, created_at, cleared_at) VALUES (?, ?, ?, ?, ?, ?)");
-  for (const p of plan) if (!p.dup) ins.run(p.bot, p.text, p.ref, firstSentence(p.text), p.at, p.cleared);
+  for (const p of plan) if (!p.dup) ins.run(p.bot, p.text, p.ref, noticeTitle(p.text) || null, p.at, p.cleared);
   // Re-read inside the transaction so a card raised since the read above is never dropped.
   const cur = JSON.parse(db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get().json);
   cur.decisions = (cur.decisions ?? []).filter((d) => !(isStatement(d) && ids.has(d.id)));

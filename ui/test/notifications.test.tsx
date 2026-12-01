@@ -46,6 +46,26 @@ describe("Notifications feed: statements (ab say)", () => {
   });
 });
 
+describe("Notifications feed: titles are never cut", () => {
+  const sara = "Sara Golub answered the ATS hire question on [#2122](https://github.com/ROWSHR/rows-backend/pull/2122): yes, someone who already holds that position can't be marked hired.";
+  it("hides a legacy cut title and shows the full text with no leading ellipsis", () => {
+    const title = "Sara Golub answered the ATS hire question on [#2122](https://github.com/ROWSHR/rows-backend/pull/2122): yes, someone who already holds that position…";
+    render(<Notifications items={[note(1, { text: sara, title })]} now={now} />);
+    const row = document.querySelector<HTMLElement>("[data-notice-id]")!;
+    expect(row.querySelector(".notice-title")).toBeNull();
+    const body = row.querySelector(".notice-text")!.textContent!;
+    expect(body.startsWith("…")).toBe(false);
+    expect(body).toContain("can't be marked hired.");
+    expect(body).toContain("Sara Golub answered");
+  });
+  it("a notice with no title shows the full text as the body", () => {
+    render(<Notifications items={[note(1, { text: sara })]} now={now} />);
+    const row = document.querySelector<HTMLElement>("[data-notice-id]")!;
+    expect(row.querySelector(".notice-title")).toBeNull();
+    expect(row.querySelector(".notice-text")?.textContent).toContain("can't be marked hired.");
+  });
+});
+
 describe("Notifications feed", () => {
   it("lists oldest first, newest at the bottom, with the bot, ET time, text, next update, and an X on each bubble; nothing is grayed out", () => {
     const items = [

@@ -33,7 +33,7 @@ export function migrateNotifications(db: DatabaseSync) {
   if (!cols.length) return;
   if (cols.includes('read_at') && !cols.includes('cleared_at')) db.exec('ALTER TABLE ui_notifications RENAME COLUMN read_at TO cleared_at');
   else if (!cols.includes('cleared_at')) db.exec('ALTER TABLE ui_notifications ADD COLUMN cleared_at TEXT');
-  // title: the first sentence of a statement (ab say); null for an ab notify note.
+  // title: a complete short line of a statement (ab say; --title or the first sentence when it fits); null for an ab notify note.
   for (const t of ['ui_notifications', 'archive_ui_notifications']) {
     const c = (db.prepare(`PRAGMA table_info(${t})`).all() as { name: string }[]).map((x) => x.name);
     if (c.length && !c.includes('title')) db.exec(`ALTER TABLE ${t} ADD COLUMN title TEXT`);

@@ -168,7 +168,7 @@ CREATE TABLE IF NOT EXISTS ui_item_read (
   read_at TEXT NOT NULL
 );
 
--- Status notes from the bots (ab notify) and statements (ab say, which also sets title: the first sentence, and link: the ref). Clearing one never wakes a bot.
+-- Status notes from the bots (ab notify) and statements (ab say, which also sets title: a complete short line or NULL, and link: the ref). Clearing one never wakes a bot.
 CREATE TABLE IF NOT EXISTS ui_notifications (
   id INTEGER PRIMARY KEY,
   bot TEXT NOT NULL,

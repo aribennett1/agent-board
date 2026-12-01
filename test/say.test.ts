@@ -206,3 +206,47 @@ test('raise: a write that fails exits non-zero with NOT POSTED and no ok:true', 
   assert.match(r.stderr, /NOT POSTED/);
   assert.doesNotMatch(r.stdout, /"ok":\s*true/);
 });
+
+const LONG = 'Sara Golub answered the ATS hire question on [#2122](https://github.com/ROWSHR/rows-backend/pull/2122): yes, someone who already holds that position can\'t be marked hired.';
+
+test('a long first sentence stores no title and keeps the full text', () => {
+  const db = fresh();
+  const r = ab(db, 'say', '--bot', 'Engineer', '--text', LONG);
+  assert.equal(r.code, 0, r.stderr);
+  const [n] = notices(db);
+  assert.equal(n.title, null);
+  assert.equal(n.text, LONG);
+});
+
+test('--title is stored as given, and need not be a prefix of the text', () => {
+  const db = fresh();
+  const r = ab(db, 'say', '--bot', 'Engineer', '--text', LONG, '--title', 'Short complete line');
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(notices(db)[0].title, 'Short complete line');
+  assert.equal(r.out.title, 'Short complete line');
+});
+
+test('--title that is too long, blank or multi-line exits 2 and writes nothing', () => {
+  const db = fresh();
+  for (const t of ['x '.repeat(60).trim(), '   ', 'two\nlines']) {
+    const r = ab(db, 'say', '--bot', 'Engineer', '--text', TEXT, '--title', t);
+    assert.equal(r.code, 2, JSON.stringify(t));
+    assert.match(r.stderr, /title/);
+  }
+  assert.deepEqual(notices(db), []);
+});
+
+test('--title is linted for bare ticket or PR mentions like --text', () => {
+  const db = fresh();
+  const r = ab(db, 'say', '--bot', 'Engineer', '--text', TEXT, '--title', 'Merged ROWS-1234 today.');
+  assert.equal(r.code, 2, r.stderr);
+  assert.deepEqual(notices(db), []);
+});
+
+test('--title is not in the refused set, and the usage mentions it', () => {
+  const db = fresh();
+  const r = ab(db, 'say', '--bot', 'Engineer', '--text', TEXT, '--title', 'Ok', 'extra');
+  assert.equal(r.code, 2);
+  assert.doesNotMatch(r.stderr, /--title is not allowed/);
+  assert.match(r.stderr, /--title/);
+});
