@@ -270,6 +270,13 @@ test('a new comment gets one placeholder card owned by Engineer: id, title, cont
   assert.equal(e.cards().length, 1);
 });
 
+test('a placeholder is still written when the quoted comment mentions a ticket or a timeline word', async () => {
+  const e = await woken(data([thread([c(51, 'vladutdb', 6 * MIN, 'The same-day overlap on ROWS-6037 still lets a new row start after midnight.')])]));
+  assert.equal(e.cards().length, 1);
+  assert.equal(e.cards()[0].id, CARD('51'));
+  assert.ok(e.cards()[0].context.includes('ROWS-6037'));
+});
+
 test('no placeholder for the seeded backlog, Eric\'s own comments, ignored logins, approvals without text or failed checks; drafts and reviews with text get one', async () => {
   const backlog = data([thread([c(1, 'teammate-a', -MIN)])]);
   const e = setup(backlog, ':memory:', ['qa-bot-login']);

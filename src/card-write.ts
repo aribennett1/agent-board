@@ -39,7 +39,7 @@ export function cardEverExisted(db: DatabaseSync, id: string): boolean {
 export function writeCard(db: DatabaseSync, card: NewCard, now: Date, opts: { replace?: boolean } = {}): WriteResult {
   const d: Json = { ...card, title: card.title.trim(), options: card.options ?? [], card_ref: card.card_ref ?? null };
   if (d.kind !== 'statement') delete d.kind;
-  const bad = lintRaise(d, 'raise');
+  const bad = lintRaise(d, 'raise', { statement: d.kind === 'statement' });
   if (bad) return { ok: false, reason: 'invalid', detail: bad.msg };
   const io = sqlBoardIO(db, { now: () => now });
   if (!opts.replace && cardEverExisted(db, card.id)) {

@@ -552,8 +552,9 @@ export const EMPTY_BOARD = () => ({ updated_at: new Date(0).toISOString(), decis
  * Every check and normalisation of a raise that needs no board: id, options, flags, per-field lint, quiet swap, code fences, ticket links. Mutates d
  * (options default, trimmed context, fenced code). `cmd` is "raise", "assistant" or "slack-draft"; it only words the messages.
  */
-export function lintRaise(d: Json, cmd: string): Fail | null {
+export function lintRaise(d: Json, cmd: string, opts: { statement?: boolean } = {}): Fail | null {
   const asAssistant = cmd === 'assistant';
+  const statement = !!opts.statement && d.kind === 'statement';
   if (!ID_RE.test(d.id || '')) return refuse('bad_id', 'id must be lowercase-kebab, 3-81 chars');
   if (d.options !== undefined && !Array.isArray(d.options)) return refuse('bad_options', 'options must be an array when set');
   d.options = Array.isArray(d.options) ? d.options : [];
@@ -570,7 +571,8 @@ export function lintRaise(d: Json, cmd: string): Fail | null {
     for (const k of ['rule', 'seen', 'proposed_fix', 'bot']) if (typeof d[k] === 'string') d[k] = d[k].trim();
     if (d.fixes) d.fixes = d.fixes.map((f: Json) => ({ id: f.id.trim(), seen: f.seen.trim(), proposed: f.proposed.trim() }));
   }
-  const checks = storedChecks(d);
+  // A script statement (a placeholder, a notice) is not a decision for Eric: quoted review text may mention a ticket or a timeline word.
+  const checks = storedChecks(d).filter(([rule]) => !(statement && (rule === 'missing_diagram' || rule === 'raw_ticket_text')));
   if (checks.length) return refuse(checks[0][0] as string, checks.map(([, e]) => e).join('\nab: '));
   // New and re-raised findings must carry the story Eric reads before deciding (never posted).
   for (const [i, c] of (Array.isArray(d.post_comments) ? d.post_comments : []).entries()) { const e = missingContextError(c, `post_comments[${i}]`); if (e) return refuse('no_finding_context', e); }
@@ -578,7 +580,7 @@ export function lintRaise(d: Json, cmd: string): Fail | null {
   if (typeof d.post_text === 'string') d.post_text = quietSwapText(d.post_text);
   for (const o of d.options) if (typeof o.post_text === 'string') o.post_text = quietSwapText(o.post_text);
   applyCodeFences(d);
-  const links = cardTicketLinkError(d);
+  const links = statement ? null : cardTicketLinkError(d);
   if (links) return refuse('ticket_link', links);
   d.context = d.context.trim();
   return null;
