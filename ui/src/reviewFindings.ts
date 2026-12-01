@@ -127,6 +127,7 @@ const POST_FAIL_WORDS: Record<string, string> = {
   network: "the board could not reach GitHub",
   context_in_body: "the comment text still has the private context in it",
   missing_anchor: "the comment has no file, line or text to post",
+  anchor_changed: "the code changed on the PR, so QA is re-raising the comment",
   unknown: "something went wrong",
 };
 export const postFailText = (c: { auto_post?: { reason?: string } }): string =>

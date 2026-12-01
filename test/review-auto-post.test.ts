@@ -24,7 +24,9 @@ let tick = Date.now();
 const nextAt = () => new Date((tick += 1000)).toISOString();
 
 type Call = { args: string[]; input?: string };
-function mockGh(o: { existing?: Json[]; head?: string; fail?: (c: Call) => Error | null } = {}) {
+// Default file: the same text at every commit, so a head that moved changes nothing for the older tests.
+const defaultFile = Array.from({ length: 60 }, (_, i) => `    $value${i} = compute(${i}); // line ${i + 1}`).join('\n');
+function mockGh(o: { existing?: Json[]; head?: string; fail?: (c: Call) => Error | null; file?: (ref: string) => string | null } = {}) {
   const calls: Call[] = [];
   const state = { existing: o.existing ?? [], posts: 0 };
   const gh: GhRunner = async (args, input) => {
@@ -33,6 +35,11 @@ function mockGh(o: { existing?: Json[]; head?: string; fail?: (c: Call) => Error
     const err = o.fail?.(c);
     if (err) throw err;
     if (args[0] === 'api' && args[1] === 'user') return 'eric-gh\n';
+    if (args.includes('Accept: application/vnd.github.raw')) {
+      const text = (o.file ?? (() => defaultFile))(/\?ref=([^&]+)/.exec(args[args.length - 1])![1]);
+      if (text === null) throw new GhApiError('HTTP 404 Not Found', 404);
+      return text;
+    }
     if (args[0] === 'pr') return `${o.head ?? 'abc123def456'}\n`;
     if (args.includes('--paginate')) return JSON.stringify([state.existing]);
     if (args.includes('POST')) {
@@ -285,6 +292,22 @@ test('a same-looking comment by someone else, or on another path, is not adopted
   assert.equal(e.gh.posts().length, 1);
 });
 
+test('a comment with the same text but different indentation or line endings is adopted; a different body still posts', async () => {
+  const at = new Date(Date.parse('2026-11-26T10:00:00.000Z') - 5 * 60_000).toISOString();
+  const answered = { answered: { at, action: 'post' }, auto_post: { state: 'posting', at, attempt: 1 } };
+  const reindented = BODY.replace('        $order', '    $order').replace(/\n/g, '\r\n');
+  const gh = mockGh({ existing: [{ id: 556, html_url: 'https://github.com/ROWSHR/rows-backend/pull/2001#discussion_r556', user: { login: 'eric-gh' }, body: reindented, path: PATH }] });
+  const e = setup(rowBoard([row('c1', answered)]), { gh });
+  assert.equal(await e.app.autoPost.sweep(), 1);
+  assert.equal(e.gh.posts().length, 0);
+  const c = e.rowOf('c1');
+  assert.deepEqual([c.status, c.posted_comment_id], ['posted', '556']);
+  const other = mockGh({ existing: [{ id: 557, html_url: 'u', user: { login: 'eric-gh' }, body: BODY.replace('saveQuietly', 'save'), path: PATH }] });
+  const e2 = setup(rowBoard([row('c1', answered)]), { gh: other });
+  await e2.app.autoPost.sweep();
+  assert.equal(e2.gh.posts().length, 1);
+});
+
 test('the sweep leaves every answer with no state alone (it went to QA)', async () => {
   const t0 = Date.parse('2026-11-26T10:00:00.000Z');
   const old = new Date(t0 - 3 * 3600_000).toISOString();
@@ -501,4 +524,89 @@ test('anchorOf: a start_line set by review-status wins over an older note, and a
   const base = { path: 'a.php', line: 14, body: 'What do you think about x?', note: 'post with start_line=3, line=9' };
   assert.deepEqual(anchorOf({ ...base, start_line: 11 }), { path: 'a.php', line: 14, start_line: 11 });
   assert.deepEqual(commentRequest({ ...base, start_line: 11 }, 'abc'), { body: base.body, commit_id: 'abc', path: 'a.php', line: 14, side: 'RIGHT', start_line: 11, start_side: 'RIGHT' });
+});
+
+// --- relocation when the PR head moved ---
+const CODE = ['    $order->recalculateTotals();', '    $order->applyDiscount($coupon);', '    $order->saveQuietly();'];
+const filler = (n: number) => Array.from({ length: n }, (_, i) => `// filler ${i} of unrelated code`);
+const OLD_FILE = [...filler(9), ...CODE, ...filler(5)].join('\n'); // CODE at lines 10-12
+const fileAtRefs = (newer: string) => (ref: string) => (ref.startsWith('0000') ? OLD_FILE : newer);
+const moveRow = (extra: Json = {}) => row('c1', { line: 12, start_line: 10, head: '0000000aaaa', ...extra });
+
+test('code that shifted is posted once at the new lines with the exact body, the row is updated and a notice is written', async () => {
+  const gh = mockGh({ head: 'feedface1234', file: fileAtRefs([...filler(20), ...CODE, ...filler(2)].join('\n')) });
+  const e = setup(rowBoard([moveRow()]), { gh });
+  await e.tap(e.rowTap('c1'));
+  const posts = gh.posts().map((p) => JSON.parse(p.input!));
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].body, BODY);
+  assert.deepEqual([posts[0].start_line, posts[0].line, posts[0].commit_id], [21, 23, 'feedface1234']);
+  const c = e.rowOf('c1');
+  assert.deepEqual([c.status, c.line, c.start_line], ['posted', 23, 21]);
+  assert.equal(e.qa.length, 0);
+  const [n] = e.db.prepare('SELECT bot, text, link FROM ui_notifications').all() as Json[];
+  assert.equal(n.bot, 'Grok Bot');
+  assert.match(n.text, /Moved a review comment on rows-backend#2001 from lines 10-12 to lines 21-23/);
+  assert.match(n.text, /scheduled script/);
+  assert.equal(n.link, c.url);
+});
+
+test('a single-line anchor that moved clears start_line', async () => {
+  const gh = mockGh({ head: 'feedface1234', file: fileAtRefs([...filler(20), ...CODE].join('\n')) });
+  const e = setup(rowBoard([moveRow({ line: 11, start_line: undefined })]), { gh });
+  await e.tap(e.rowTap('c1'));
+  const [p] = gh.posts().map((x) => JSON.parse(x.input!));
+  assert.deepEqual([p.line, 'start_line' in p], [22, false]);
+  assert.equal('start_line' in e.rowOf('c1'), false);
+});
+
+test('code that changed is not posted: QA is woken with anchor_changed and a notice says so', async () => {
+  const gh = mockGh({ head: 'feedface1234', file: fileAtRefs([...filler(20), '    $order->somethingElse();'].join('\n')) });
+  const e = setup(rowBoard([moveRow()]), { gh });
+  const tapP = e.rowTap('c1');
+  await e.tap(tapP);
+  assert.equal(gh.posts().length, 0);
+  assert.equal(e.qa.length, 1);
+  assert.equal(e.qa[0].auto_post_failed.reason, 'anchor_changed');
+  assert.match(e.qa[0].auto_post_failed.detail, /re-raise a new card/i);
+  assert.equal(e.rowOf('c1').auto_post.state, 'failed');
+  const notes = e.db.prepare("SELECT text FROM ui_notifications WHERE text LIKE 'Did not post%'").all() as Json[];
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].text, /did not post .*code .* changed.*re-raise/i);
+  await e.tap(tapP); // the same answer again adds nothing
+  assert.equal((e.db.prepare("SELECT count(*) n FROM ui_notifications WHERE text LIKE 'Did not post%'").get() as Json).n, 1);
+});
+
+test('a file missing at either commit is not posted', async () => {
+  const gh = mockGh({ head: 'feedface1234', file: (ref) => (ref.startsWith('0000') ? OLD_FILE : null) });
+  const e = setup(rowBoard([moveRow()]), { gh });
+  await e.tap(e.rowTap('c1'));
+  assert.equal(gh.posts().length, 0);
+  assert.equal(e.qa[0].auto_post_failed.reason, 'anchor_changed');
+});
+
+test('never wrong lines: equally near matches and a too-weak block post nothing', async () => {
+  const twice = mockGh({ head: 'feedface1234', file: fileAtRefs([...filler(6), CODE[2], ...filler(9), CODE[2]].join('\n')) }); // saveQuietly at 7 and 17; original 12: both 5 away
+  const e1 = setup(rowBoard([moveRow({ start_line: 12, line: 12, body: BODY2 })]), { gh: twice });
+  await e1.tap(e1.rowTap('c1'));
+  assert.equal(twice.posts().length, 0, 'a single-line block that appears twice at equal distance is not posted');
+  const weakOld = ['x = 1;', ...filler(8), '}', ...filler(3)].join('\n');
+  const weak = mockGh({ head: 'feedface1234', file: (ref) => (ref.startsWith('0000') ? weakOld : ['', 'x = 1;', '}', ...filler(3)].join('\n')) });
+  const e2 = setup(rowBoard([moveRow({ start_line: 10, line: 10 })]), { gh: weak });
+  await e2.tap(e2.rowTap('c1'));
+  assert.equal(weak.posts().length, 0);
+  assert.equal(e2.qa[0].auto_post_failed.reason, 'anchor_changed');
+});
+
+test('identical code at the original range posts at the original lines; without row.head nothing is fetched', async () => {
+  const gh = mockGh({ head: 'feedface1234', file: () => OLD_FILE });
+  const e = setup(rowBoard([moveRow()]), { gh });
+  await e.tap(e.rowTap('c1'));
+  assert.deepEqual(gh.posts().map((p) => [JSON.parse(p.input!).start_line, JSON.parse(p.input!).line]), [[10, 12]]);
+  assert.equal((e.db.prepare('SELECT count(*) n FROM ui_notifications').get() as Json).n, 0);
+  const g2 = mockGh({ head: 'feedface1234', file: () => { throw new Error('not fetched'); } });
+  const e2 = setup(rowBoard([row('c1')]), { gh: g2 });
+  await e2.tap(e2.rowTap('c1'));
+  assert.equal(g2.posts().length, 1);
+  assert.equal(g2.calls.some((c) => c.args.includes('Accept: application/vnd.github.raw')), false);
 });

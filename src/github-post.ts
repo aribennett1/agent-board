@@ -10,7 +10,7 @@
 
 import type { DatabaseSync } from 'node:sqlite';
 import { githubDraftOf } from './card-lifecycle.ts';
-import { classify, type GhRunner, OWNER, realGh } from './review-auto-post.ts';
+import { classify, type GhRunner, OWNER, realGh, sameBody } from './review-auto-post.ts';
 import { cardPr, hydrateRows } from './review-rows.ts';
 import { errText } from './gh.ts';
 
@@ -90,7 +90,7 @@ export function makeGithubSend(deps: GithubSendDeps) {
         const login = await whoami();
         const list = dest.replyTo ? `${base}/pulls/${dest.pr}/comments?per_page=100` : `${base}/issues/${dest.pr}/comments?per_page=100`;
         const existing = flatten(await gh(['api', '--paginate', '--slurp', list]))
-          .find((x) => x.user?.login === login && x.body === body && (!dest.replyTo || String(x.in_reply_to_id) === dest.replyTo));
+          .find((x) => x.user?.login === login && sameBody(x.body, body) && (!dest.replyTo || String(x.in_reply_to_id) === dest.replyTo));
         let id: string, url: string, adopted = false;
         if (existing) {
           id = String(existing.id); url = String(existing.html_url); adopted = true;

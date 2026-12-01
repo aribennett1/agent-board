@@ -1225,53 +1225,53 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     drafted.done = done;
   } else {
     const id = rest[1], status = hasStatus ? rest[2] : undefined;
-    let hit = false;
-    if (drafted) {
-      const c = drafted.comments.find((x) => x.id === id);
-      if (c) {
-        if (hasAnchor) {
-          if (c.status === "posted") die(2, "review-status: " + id + " is already posted; the anchor can't change");
-          const line = lineFlag !== undefined ? Number(lineFlag) : c.line;
-          const start = startFlag === undefined ? c.start_line : clearStart ? undefined : Number(startFlag);
-          if (Number.isInteger(start) && Number.isInteger(line) && start > line) die(2, "review-status: start_line (" + start + ") must be no greater than line (" + line + ")");
-          const before = { ...c };
-          if (lineFlag !== undefined) c.line = line;
-          if (startFlag !== undefined) { if (start === undefined) delete c.start_line; else c.start_line = start; }
-          clearFailedPostOnReanchor(before, c); // a failed post that moves is a fresh pending comment
-        }
-        if (status !== undefined) { c.status = status; clearNote(c); }
-        // A rewrite answers his note: --body replaces the draft, and either flag takes it off QA's plate.
-        if (bodyFlag !== undefined) c.body = quietSwapText(bodyFlag.trim());
-        if (contextFlag !== undefined) { if (contextFlag.trim()) c.context = contextFlag.trim(); else delete c.context; }
-        if (answerQFlag !== undefined) c.answer_to_question = answerQFlag.trim();
-        if (hasRewrite) reaskItem(c, new Date());
-        if (urlFlag !== undefined) c.url = urlFlag;
-        if (noteFlag !== undefined) { if (noteFlag.trim()) c.note = noteFlag.trim(); else delete c.note; }
-        stampAuto(c);
-        hit = true;
-      }
-    }
-    const findings = [];
-    for (const card of cards) {
-      const c = findingOnCard(card, id);
-      if (!c) continue;
-      findings.push({ card, c });
-    }
-    if (!hit && findings.length === 0) die(5, "review-status: " + rest[0] + " has no comment " + id);
-    if (hasAnchor && !hit) die(2, "review-status: --line/--start-line are only for drafted-review rows");
-    if (status === "posted" && !hit && findings.length && urlFlag === undefined) die(2, "review-status: posted needs --url <github comment or review link>");
-    const out = [];
-    for (const { card, c } of findings) {
-      if (status !== undefined || hasRewrite) clearNote(c);
-      if (status !== undefined) c.status = status;
-      if (urlFlag !== undefined) c.posted_url = urlFlag;
-      if (noteFlag !== undefined) { if (noteFlag.trim()) c.note = noteFlag.trim(); else delete c.note; }
-      stampAuto(c);
-      if (answerQFlag !== undefined) c.answer_to_question = answerQFlag.trim();
+    // A card finding and the Reviews row it links to (finding.review === row.id) are one record: every update below goes
+    // to both, each once. applyUpdate is the single per-target update; `row` picks the row's or the finding's field names.
+    const applyUpdate = (c, row) => {
+      if (status !== undefined) { c.status = status; clearNote(c); } else if (hasRewrite) clearNote(c);
+      // A rewrite answers his note: --body replaces the draft, and either flag takes it off QA's plate.
       if (bodyFlag !== undefined) c.body = quietSwapText(bodyFlag.trim());
       if (contextFlag !== undefined) { if (contextFlag.trim()) c.context = contextFlag.trim(); else delete c.context; }
+      if (answerQFlag !== undefined) c.answer_to_question = answerQFlag.trim();
       if (hasRewrite) reaskItem(c, new Date());
-      hit = true;
+      if (urlFlag !== undefined) {
+        c[row ? "url" : "posted_url"] = urlFlag;
+        const rid = /#discussion_r(\d+)/.exec(urlFlag)?.[1]; // the comment id GitHub puts in the link
+        if (rid && commentIdFlag === undefined && status === "posted") c.posted_comment_id = rid;
+      }
+      if (noteFlag !== undefined) { if (noteFlag.trim()) c.note = noteFlag.trim(); else delete c.note; }
+      stampAuto(c);
+    };
+    const rows = new Set(), found = new Set(), out = [];
+    const rowById = (rid) => drafted?.comments.find((x) => x.id === rid);
+    const direct = rowById(id);
+    if (direct) rows.add(direct);
+    for (const card of cards) {
+      const c = findingOnCard(card, id);
+      if (c) found.add({ card, c });
+    }
+    if (!direct && found.size === 0) die(5, "review-status: " + rest[0] + " has no comment " + id);
+    if (hasAnchor && !direct) die(2, "review-status: --line/--start-line are only for drafted-review rows");
+    if (status === "posted" && !direct && urlFlag === undefined) die(2, "review-status: posted needs --url <github comment or review link>");
+    // Link both ways before anything is applied.
+    for (const { c } of found) { const r = typeof c.review === "string" ? rowById(c.review) : undefined; if (r) rows.add(r); }
+    for (const card of cards) for (const c of card.post_comments ?? []) {
+      if (c && typeof c.review === "string" && [...rows].some((r) => r.id === c.review) && ![...found].some((x) => x.c === c)) found.add({ card, c });
+    }
+    if (direct && hasAnchor) {
+      const c = direct;
+      if (c.status === "posted") die(2, "review-status: " + id + " is already posted; the anchor can't change");
+      const line = lineFlag !== undefined ? Number(lineFlag) : c.line;
+      const start = startFlag === undefined ? c.start_line : clearStart ? undefined : Number(startFlag);
+      if (Number.isInteger(start) && Number.isInteger(line) && start > line) die(2, "review-status: start_line (" + start + ") must be no greater than line (" + line + ")");
+      const before = { ...c };
+      if (lineFlag !== undefined) c.line = line;
+      if (startFlag !== undefined) { if (start === undefined) delete c.start_line; else c.start_line = start; }
+      clearFailedPostOnReanchor(before, c); // a failed post that moves is a fresh pending comment
+    }
+    for (const r of rows) applyUpdate(r, true);
+    for (const { card, c } of found) {
+      applyUpdate(c, false);
       out.push({ card: card.id, n: c.n ?? id, ...(c.status ? { status: c.status } : {}), ...(c.posted_url ? { posted_url: c.posted_url } : {}), ...(c.note ? { note: c.note } : {}), ...(c.answer_to_question ? { answer_to_question: c.answer_to_question } : {}) });
     }
     const u = save(f, f.b); const live = await waitServed((b) => b.updated_at === u);

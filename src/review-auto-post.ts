@@ -5,20 +5,24 @@
 //   One post per comment at a time (in-process lock); a posted or skipped row is never posted.
 // - State lives on the row: auto_post {state: posting|posted|failed, at, attempt, for (the answer it handled), reason?}; success also sets status posted,
 //   url and posted_comment_id, so both views settle the way they do when QA posts. Writes go through `ab review-status`.
+// - When the PR head moved since the comment was drafted (row.head), the anchored code is re-found on the current head (src/anchor-relocate.ts):
+//   moved -> the exact text is posted at the new lines and a notice says so; not found or changed -> nothing is posted (reason anchor_changed, QA re-raises).
 // - The body is exactly the stored text. A body that opens a context section is refused (reason context_in_body).
 // - AUTO_POST_REVIEWS=0 turns it off (Post wakes QA as before).
 
 import type { DatabaseSync } from 'node:sqlite';
 import { postFailed } from './card-lifecycle.ts';
 import { contextInBodyError } from './comment-context.ts';
+import { relocateAnchor } from './anchor-relocate.ts';
 import { GhApiError, errText, ghWrite } from './gh.ts';
+import { NOTICE_TAIL, postNotice } from './notices.ts';
 import { answerTargets, hydrateRows, postedAnswers, type AnswerTarget } from './review-rows.ts';
 import { withTelemetryDb } from './telemetry.ts';
 
 type Json = Record<string, any>;
 
 export const OWNER = 'ROWSHR';
-export const REASONS = ['line_not_in_diff', 'unprocessable', 'auth', 'not_found', 'rate_limited', 'network', 'context_in_body', 'missing_anchor', 'unknown'] as const;
+export const REASONS = ['line_not_in_diff', 'unprocessable', 'auth', 'not_found', 'rate_limited', 'network', 'context_in_body', 'missing_anchor', 'anchor_changed', 'unknown'] as const;
 export type Reason = (typeof REASONS)[number];
 export type AutoPostFailure = { reason: Reason; detail: string; http: number | null };
 export type Outcome = { ok: true; id: string; url: string; adopted: boolean } | { ok: false; failure: AutoPostFailure } | { ok: null; skipped: 'inflight' | 'settled' };
@@ -50,6 +54,9 @@ export function classify(e: unknown): AutoPostFailure {
   return is('unknown');
 }
 
+const sameCommit = (a: string, b: string) => { const x = a.toLowerCase(), y = b.toLowerCase(); return x.startsWith(y) || y.startsWith(x); };
+const spanText = (start: number, end: number) => (start < end ? `lines ${start}-${end}` : `line ${start}`);
+
 class Fail extends Error {
   failure: AutoPostFailure;
   constructor(reason: Reason, detail: string, http: number | null = null) {
@@ -71,10 +78,14 @@ export function anchorOf(c: Json): { path: string; line: number; start_line?: nu
 }
 
 /** The JSON body of the inline review comment call: the stored text as is. */
-export function commentRequest(c: Json, commitId: string): Json {
-  const a = anchorOf(c)!;
+export function commentRequest(c: Json, commitId: string, at?: { start: number; end: number }): Json {
+  const a = (at ? anchorOf({ ...c, line: at.end, start_line: at.start, note: undefined }) : anchorOf(c))!;
   return { body: c.body, commit_id: commitId, path: a.path, line: a.line, side: 'RIGHT', ...(a.start_line ? { start_line: a.start_line, start_side: 'RIGHT' } : {}) };
 }
+
+/** A comment body with every run of whitespace (indentation, newlines, CRLF) collapsed to one space, trimmed: how GitHub copies are compared with ours. */
+export const normalizeBody = (s: unknown): string => String(s ?? '').replace(/\s+/g, ' ').trim();
+export const sameBody = (a: unknown, b: unknown): boolean => normalizeBody(a) === normalizeBody(b);
 
 const flatten = (text: string): Json[] => {
   const v = JSON.parse(text || '[]');
@@ -114,6 +125,27 @@ export function makeAutoPost(deps: AutoPostDeps) {
   const setState = (t: AnswerTarget, state: 'posting' | 'posted' | 'failed', attempt: number, flags: string[] = [], status?: 'posted') =>
     deps.runAb(['review-status', `${t.repo}#${t.pr}`, t.ref, ...(status ? [status] : []), '--auto-post', state, '--auto-attempt', String(attempt), ...flags]).then((r) => r.code === 0, () => false);
 
+  /** The file at a commit (raw), or null when GitHub has no such file there. Other errors propagate to classify(). */
+  async function fileAt(repo: string, path: string, sha: string): Promise<string | null> {
+    const enc = path.split('/').map(encodeURIComponent).join('/');
+    try { return await gh(['api', '-H', 'Accept: application/vnd.github.raw', `repos/${OWNER}/${repo}/contents/${enc}?ref=${encodeURIComponent(sha)}`]); } catch (e) { if ((e as any)?.status === 404) return null; throw e; }
+  }
+  const notice = (text: string, link: string | null) => { try { postNotice(deps.db, { bot: 'Grok Bot', text: `${text} ${NOTICE_TAIL}`, link, at: now().toISOString() }); } catch (e) { console.error(`review-auto-post: notice failed: ${errText(e)}`); } };
+
+  /** Where the comment lands on the current head: its own lines, or (the code shifted) the lines the same code is at now. Throws anchor_changed when it can't be found. */
+  async function landing(t: AnswerTarget, c: Json, a: { path: string; line: number; start_line?: number }, head: string) {
+    if (!c.head || !head || sameCommit(c.head, head)) return null;
+    const repo = t.repo.replace(/^ROWSHR\//i, '');
+    const [oldText, newText] = [await fileAt(repo, a.path, c.head), await fileAt(repo, a.path, head)];
+    const start = a.start_line ?? a.line;
+    const r = oldText === null || newText === null ? { kind: 'changed' as const, why: 'the file is not on the PR at one of the two commits' } : relocateAnchor({ oldText, newText, start, end: a.line });
+    if (r.kind === 'same') return null;
+    if (r.kind === 'moved') return { start: r.start, end: r.end, from: spanText(start, a.line), to: spanText(r.start, r.end) };
+    const where = `${a.path} ${spanText(start, a.line)}`;
+    notice(`Did not post a review comment on ${t.repo}#${t.pr} (${where}) because the code it points at changed on the PR (${r.why}). QA was asked to re-raise it at the right place.`, null);
+    throw new Fail('anchor_changed', `The code this comment pointed at (${where}) moved or changed on the PR (${r.why}), so the board did not post it. Re-raise a new card at the right place.`);
+  }
+
   async function whoami(): Promise<string> {
     if (!me) me = (await gh(['api', 'user', '--jq', '.login'])).trim();
     if (!me) throw new Fail('auth', 'gh did not report a login');
@@ -145,19 +177,25 @@ export function makeAutoPost(deps: AutoPostDeps) {
         const base = `repos/${OWNER}/${t.repo.replace(/^ROWSHR\//i, '')}/pulls/${t.pr}`;
         const login = await whoami();
         const existing = flatten(await gh(['api', '--paginate', '--slurp', `${base}/comments?per_page=100`]))
-          .find((x) => x.user?.login === login && x.body === c.body && x.path === a.path);
-        let id: string, url: string, adopted = false;
+          .find((x) => x.user?.login === login && sameBody(x.body, c.body) && x.path === a.path);
+        let id: string, url: string, adopted = false, moveFlags: string[] = [];
         if (existing) {
           id = String(existing.id); url = String(existing.html_url); adopted = true;
         } else {
           let head = '';
           try { head = (await gh(['pr', 'view', String(t.pr), '-R', `${OWNER}/${t.repo.replace(/^ROWSHR\//i, '')}`, '--json', 'headRefOid', '--jq', '.headRefOid'])).trim(); } catch (e) { if (!c.head) throw e; }
-          const res = JSON.parse(await gh(['api', '--method', 'POST', `${base}/comments`, '--input', '-'], JSON.stringify(commentRequest(c, head || c.head))));
+          const moved = await landing(t, c, a, head);
+          const res = JSON.parse(await gh(['api', '--method', 'POST', `${base}/comments`, '--input', '-'], JSON.stringify(commentRequest(c, head || c.head, moved ?? undefined))));
           if (!res?.id || !res?.html_url) throw new Fail('unknown', 'GitHub accepted the comment but returned no id or url');
           id = String(res.id); url = String(res.html_url);
+          if (moved) {
+            // Reviews rows keep the new lines (a card finding's lines are not editable by ab).
+            if (!t.cardId) moveFlags = ['--line', String(moved.end), '--start-line', moved.start < moved.end ? String(moved.start) : 'none'];
+            notice(`Moved a review comment on ${t.repo}#${t.pr} from ${moved.from} to ${moved.to} because the code shifted on the PR, and posted it. ${url}`, url);
+          }
         }
         // The comment is on GitHub from here; a failed board write is picked up by the sweep (it adopts the comment).
-        const saved = await setState(t, 'posted', attempt, ['--url', url, '--comment-id', id], 'posted');
+        const saved = await setState(t, 'posted', attempt, ['--url', url, '--comment-id', id, ...moveFlags], 'posted');
         if (!saved) console.error(`review-auto-post: posted ${key} but the board write failed; the sweep will settle it`);
         rec({ outcome: adopted ? 'adopted_existing' : 'succeeded', bot_wake_avoided: 1, comment_id: id, url });
         return { ok: true, id, url, adopted };
