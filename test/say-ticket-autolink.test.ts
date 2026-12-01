@@ -22,3 +22,15 @@ test('bare PR numbers in a say are linked to the ref repo, else rows-backend', a
   assert.equal(refRepo('engineer-card-1'), null);
   assert.match(linkBarePrs('See PR2015 now', refRepo('pr:rows-api/1') ?? 'rows-backend'), /rows-api\/pull\/2015/);
 });
+
+test('raise links bare PR numbers and tickets in board-only card text to the card repo (Dec 1 2026 Engineer raise refusal)', async () => {
+  const { linkCardRefs, cardTicketLinkError } = await import('../src/ticket-links.ts');
+  const d: any = { group: 'rows-api#7', question: 'Rebase on #2035 for ROWS-3?', options: [{ id: 'a', label: 'Wait for PR 2035' }], post_comments: [{ body: 'see #2036' }] };
+  linkCardRefs(d);
+  assert.equal(d.question, 'Rebase on [#2035](https://github.com/ROWSHR/rows-api/pull/2035) for [ROWS-3](https://linear.app/rows/issue/ROWS-3)?');
+  assert.equal(d.options[0].label, 'Wait for PR [#2035](https://github.com/ROWSHR/rows-api/pull/2035)');
+  assert.match(cardTicketLinkError(d) ?? '', /post_comments\[0\]\.body: link PRs as \[#2036]/);
+  const e: any = { context: 'Stacked on #2035.' };
+  linkCardRefs(e);
+  assert.match(e.context, /rows-backend\/pull\/2035/);
+});

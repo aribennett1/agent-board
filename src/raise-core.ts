@@ -8,7 +8,7 @@ import { applyQuietSwap, quietSwapText } from './quiet-swap.ts';
 import { hydrateRows, storeRows } from './review-rows.ts';
 import { writeDecision } from './review-decline.ts';
 import { isSlackDraft, normalizeSlack, slackDraftError } from './slack-draft.ts';
-import { cardTicketLinkError } from './ticket-links.ts';
+import { cardTicketLinkError, linkCardRefs } from './ticket-links.ts';
 import { logEvent } from './ticket-events.ts';
 import { tx } from './board.ts';
 
@@ -623,6 +623,7 @@ export function lintRaise(d: Json, cmd: string, opts: { statement?: boolean } = 
   if (typeof d.post_text === 'string') d.post_text = quietSwapText(d.post_text);
   for (const o of d.options) if (typeof o.post_text === 'string') o.post_text = quietSwapText(o.post_text);
   applyCodeFences(d);
+  if (!statement) linkCardRefs(d);
   const links = statement ? null : cardTicketLinkError(d);
   if (links) return refuse('ticket_link', links);
   d.context = d.context.trim();

@@ -71,13 +71,12 @@ const valid = (extra: Record<string, unknown> = {}) => ({
   ...extra,
 });
 
-test('ab raise rejects a bare ticket in context and leaves the board untouched', () => {
+test('ab raise links a bare ticket in context instead of refusing it', () => {
   const db = fresh();
   const r = ab(db, 'raise', '--bot', 'Planner', JSON.stringify(valid({ context: 'The checkout page is slow, and it also depends on ROWS-1111 being done first.' })));
-  assert.equal(r.code, 2);
-  assert.match(r.stderr, /link tickets as \[ROWS-1111]\(https:\/\/linear\.app\/rows\/issue\/ROWS-1111\)/);
-  const row = open(db).prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json?: string } | undefined;
-  assert.ok(!row?.json || JSON.parse(row.json).decisions.length === 0);
+  assert.equal(r.code, 0, r.stderr);
+  const row = open(db).prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string };
+  assert.match(JSON.parse(row.json).decisions[0].context, /\[ROWS-1111]\(https:\/\/linear\.app\/rows\/issue\/ROWS-1111\)/);
 });
 
 test('ab raise accepts a ticket mentioned as a markdown link', () => {
