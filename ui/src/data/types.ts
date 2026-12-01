@@ -223,7 +223,12 @@ export type Decision = {
 
 export type WaitingItem = { title: string; who: string; link?: string };
 // A Planner ticket row is made by the server (src/planner-glance.ts): status is its stage, product_link the recorded product Slack thread.
-export type Ticket = { id: string; title: string; status: string; link?: string; product_link?: string };
+export type Ticket = {
+  id: string; title: string; status: string; link?: string; product_link?: string;
+  // Planner view fields (src/planner-glance.ts), absent on other rows.
+  name?: string; stage?: string; received?: boolean; blockers?: string[]; open_cards?: { id: string; title: string }[];
+  last_bot_touch?: string | null; stalled?: boolean; stalled_reason?: string | null; linear_state?: string;
+};
 // Someone else's open PR that involves the user. who says what it waits on ("Your review requested", "Waiting on the author"); link is the PR URL.
 export type OtherPR = { title: string; author: string; who: string; link: string };
 
@@ -375,7 +380,7 @@ export type Board = {
   reset_at?: string;
   // Short summaries of ticket keys, shown next to the first mention of a key in any board text (ab ticket-summaries).
   ticket_summaries?: Record<string, string>;
-  glance: { waiting: WaitingItem[]; tickets: Ticket[]; others?: OtherPR[]; mine?: MyPR[]; parked?: never[] };
+  glance: { waiting: WaitingItem[]; tickets: Ticket[]; planner?: Ticket[]; planner_linear?: boolean; others?: OtherPR[]; mine?: MyPR[]; parked?: never[] };
   // Drafted reviews for PRs in others, matched by repo and number. Optional; missing means none.
   reviews?: ReviewDraft[];
   // Extra detail per item, by item key (see ItemDetail). Optional; missing means none.

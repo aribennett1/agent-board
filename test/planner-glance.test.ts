@@ -19,7 +19,7 @@ function setup(board: Json = { decisions: [], asks: [] }) {
   const dir = mkdtempSync(join(tmpdir(), 'ab-planner-'));
   const plansDir = join(dir, 'plans');
   mkdirSync(plansDir);
-  const cfg = { routedFile: join(dir, 'planner-routed.txt'), plansDir };
+  const cfg = { routedFile: join(dir, 'planner-routed.txt'), plansDir, openTicketsFile: join(dir, 'open-tickets.json') };
   const db = open(join(dir, 'board.db'));
   writeFileSync(cfg.routedFile, 'ROWS-9001\n');
   const plan = (id: string, text: string, ageMin = 24 * 60) => {
@@ -54,8 +54,8 @@ test('tickets: routed file, plus tickets with an open or recent Planner card or 
   e.log({ at: iso(-1440), op: 'raise', id: 'engineer-rows-9010-q', bot: 'Engineer' });
   assert.deepEqual(ids({ decisions: [] }), ['ROWS-9001', 'ROWS-9002', 'ROWS-9008'], 'recent Planner raise rows count; old and other bots do not');
   const r = loadPlannerGlanceConfig({ AGENT_BOARD_DB: '/data/x/agent-board.db' });
-  assert.deepEqual(r, { routedFile: '/data/x/planner-routed.txt', plansDir: '/workspace/plans' });
-  assert.deepEqual(loadPlannerGlanceConfig({ AB_PLANNER_ROUTED_FILE: '/a/r.txt', AB_PLANS_DIR: '/a/p' }, '/d/b.db'), { routedFile: '/a/r.txt', plansDir: '/a/p' });
+  assert.deepEqual(r, { routedFile: '/data/x/planner-routed.txt', openTicketsFile: '/data/x/open-tickets.json', plansDir: '/workspace/plans' });
+  assert.deepEqual(loadPlannerGlanceConfig({ AB_PLANNER_ROUTED_FILE: '/a/r.txt', AB_PLANS_DIR: '/a/p' }, '/d/b.db'), { routedFile: '/a/r.txt', openTicketsFile: '/d/open-tickets.json', plansDir: '/a/p' });
 });
 
 test('title is plan.md\'s first heading, else the ticket id', () => {
@@ -102,7 +102,7 @@ test('stages: first match wins', () => {
   assert.equal(stage({ decisions: [card('planner-ROWS-9001-q1', { group: 'ROWS-9001', raised_by: 'Planner', answer: { answer: 'a', answered_at: iso(-5) } })] }, '# T\nStatus: draft, waiting on product\n'), 'Waiting on product', 'beats Planning');
   const draft = card('planner-ROWS-9001-slack', { group: 'ROWS-9001', raised_by: 'Planner', kind: 'slack_draft', slack: { channel_id: 'C01234567', channel: '#product', text: SLACK_PREFIX }, answer: { action: 'send', answered_at: iso(-60) } });
   assert.equal(stage({ decisions: [draft] }), 'Waiting on product');
-  assert.equal(stage({ decisions: [draft, card('planner-ROWS-9001-next', { group: 'ROWS-9001', raised_by: 'Planner', created_at: iso(-30), answer: { answer: 'a', answered_at: iso(-20) } })] }), 'Planning', 'something newer than the sent draft');
+  assert.equal(stage({ decisions: [draft, card('planner-ROWS-9001-next', { group: 'ROWS-9001', raised_by: 'Planner', created_at: iso(-30), answer: { answer: 'a', answered_at: iso(-20) } })] }), 'Waiting on product', 'a later unrelated card does not mean product answered');
 });
 
 test('last bot touch is the newest of log writes, bot thread entries and plan.md mtime; "ago" reads 2h 10m ago', () => {
@@ -130,7 +130,7 @@ test('stalled: Eric answered more than 30 minutes ago and no bot touch since', (
   e.plan('ROWS-9001', '# Bob checkout\n', 300);
   const r = e.row();
   assert.equal(r.stalled, true);
-  assert.match(r.title, /Eric answered 5:00 PM ET, no bot action since$/);
+  assert.match(r.title, /You answered 5:00 PM ET, no Planner action since$/);
   assert.match(r.status, /· stalled$/);
   e.log({ at: iso(-20), op: 'reply', key: 'decision:planner-ROWS-9001-q1' });
   assert.equal(e.row().stalled, false, 'a bot touch after his answer clears it');
@@ -184,4 +184,84 @@ test('ab slack-posted records channel, ts and permalink on the card and in the l
   const logged = (db.prepare('SELECT json FROM ui_log ORDER BY id').all() as Json[]).map((r) => JSON.parse(r.json)).find((l) => l.op === 'slack-posted');
   assert.equal(logged.ts, '1732650000.123456');
   assert.equal(logged.id, 'planner-rows-9001-slack');
+});
+
+const slackDraft = (extra: Json = {}) => card('planner-ROWS-9001-slack', { group: 'ROWS-9001', raised_by: 'Planner', kind: 'slack_draft', answer: { answer: 'send', answered_at: iso(-60) }, ...extra });
+
+test('open-tickets file: unsent tickets are Not started + Not sent to Planner, Done ones are left out, Linear title and state show', () => {
+  const e = setup();
+  writeFileSync(e.cfg.openTicketsFile, JSON.stringify({ fetched_at: iso(-1), tickets: [
+    { id: 'ROWS-9001', title: 'Linear title', state: 'In Progress', url: 'https://linear.example.test/ROWS-9001' },
+    { id: 'ROWS-9100', title: 'Not routed', state: 'To Do', url: 'https://linear.example.test/ROWS-9100' },
+    { id: 'ROWS-9101', title: 'Finished', state: 'Done' }, { id: 'ROWS-9102', title: 'Dup', state: 'Duplicate' },
+  ] }));
+  const rows = plannerGlance(e.db, e.cfg, e.board, NOW);
+  assert.deepEqual(rows.map((r) => r.id), ['ROWS-9001', 'ROWS-9100']);
+  const r = rows[1];
+  assert.deepEqual([r.received, r.stage, r.blockers, r.linear_state, r.name], [false, 'Not started', ['Not sent to Planner'], 'To Do', 'Not routed']);
+  assert.equal(rows[0].name, 'Linear title');
+  assert.equal(rows[0].link, 'https://linear.example.test/ROWS-9001');
+  writeFileSync(e.cfg.openTicketsFile, JSON.stringify([{ id: 'ROWS-9100', title: 'Bare', state: 'To Do' }]));
+  utimesSync(e.cfg.openTicketsFile, new Date(NOW.getTime() + MIN), new Date(NOW.getTime() + MIN));
+  assert.deepEqual(plannerGlance(e.db, e.cfg, e.board, NOW).map((r) => r.id), ['ROWS-9001', 'ROWS-9100'], 'a bare array works; planner tickets stay');
+  const f = boardFeed(e.db, e.cfg, NOW).glance;
+  assert.deepEqual([f.tickets.map((t: Json) => t.id), f.planner.map((t: Json) => t.id), f.planner_linear], [['ROWS-9001'], ['ROWS-9001', 'ROWS-9100'], true], 'the Home panel keeps only tickets Planner has');
+});
+
+test('without the open-tickets file only Planner tickets are listed', () => {
+  const e = setup();
+  assert.deepEqual(boardFeed(e.db, e.cfg, NOW).glance.planner_linear, false);
+  assert.equal(e.row().received, true);
+});
+
+test('received but nothing yet is Not started', () => {
+  const e = setup();
+  assert.deepEqual([e.row().stage, e.row().blockers], ['Not started', []]);
+});
+
+test('a sent Slack card waits on product: {answer:"send"} counts, a product-answered thread or a seen reply clears it', () => {
+  const e = setup();
+  e.plan('ROWS-9001', '# T\n');
+  const wait = (board: Json) => plannerGlance(e.db, e.cfg, board, NOW)[0];
+  assert.deepEqual([wait({ decisions: [slackDraft()] }).stage, wait({ decisions: [slackDraft()] }).blockers], ['Waiting on product', ['Waiting on product', 'Stalled']], 'sent an hour ago, no Planner action since');
+  const answered = { decisions: [slackDraft()], details: { 'decision:planner-ROWS-9001-slack': { thread: [{ from: 'bot', at: iso(-30), text: 'Product answered: ship it' }] } } };
+  assert.equal(wait(answered).stage, 'Planning');
+  e.db.prepare('INSERT INTO slack_reply_seen (card_id, last_ts, updated_at) VALUES (?, ?, ?)').run('planner-ROWS-9001-slack', '1', iso(0));
+  assert.equal(wait({ decisions: [slackDraft()] }).blockers.includes('Waiting on product'), false);
+});
+
+test('several blockers at once: Waiting on you + Waiting on product + Stalled, with the open cards', () => {
+  const e = setup();
+  e.plan('ROWS-9001', '# T\nStatus: waiting on Linear ticket details\n');
+  const open = card('planner-ROWS-9001-q1', { group: 'ROWS-9001', raised_by: 'Planner', title: 'Pick one' });
+  const answered = card('planner-ROWS-9001-q0', { group: 'ROWS-9001', raised_by: 'Planner', answer: { answer: 'a', answered_at: iso(-300 + 1) } });
+  const r = plannerGlance(e.db, e.cfg, { decisions: [open, slackDraft(), answered] }, NOW)[0];
+  assert.deepEqual(r.blockers, ['Waiting on you', 'Waiting on product', 'Waiting on Linear info', 'Stalled']);
+  assert.deepEqual(r.open_cards, [{ id: 'planner-ROWS-9001-q1', title: 'Pick one' }]);
+  assert.equal(r.stage, 'Waiting on Eric');
+  const s = plannerGlance(e.db, e.cfg, { decisions: [slackDraft({ answer: { answer: 'send', answered_at: iso(-45) } })] }, NOW)[0];
+  assert.deepEqual(s.blockers, ['Waiting on product', 'Waiting on Linear info', 'Stalled'], 'Eric answered 45 minutes ago and the plan file is a day old');
+});
+
+test('stalled when Planner was woken and has not replied', () => {
+  const e = setup();
+  e.plan('ROWS-9001', '# T\n');
+  const wake = (at: string, retries = 0) => e.db.prepare("INSERT OR REPLACE INTO wake_targets (key, kind, bot, item_key, label, woken_at, retries, state, updated_at) VALUES ('ask:Planner:x', 'ask', 'planner', 'decision:planner-ROWS-9001-q1', 'l', ?, ?, 'waiting', ?)").run(at, retries, at);
+  const board = { decisions: [card('planner-ROWS-9001-q1', { group: 'ROWS-9001', raised_by: 'Planner', answer: { answer: 'a', answered_at: iso(-3000) } })] };
+  wake(iso(-10));
+  assert.equal(plannerGlance(e.db, e.cfg, board, NOW)[0].stalled, false, 'woken 10 minutes ago');
+  wake(iso(-60), 2);
+  const r = plannerGlance(e.db, e.cfg, board, NOW)[0];
+  assert.deepEqual([r.stalled, r.stalled_reason], [true, "Planner was woken 5:00 PM ET and hasn't replied (reminder 2)"]);
+});
+
+test('stalled when Planning or Not started with nobody else to wait on for over 24 hours', () => {
+  const e = setup();
+  assert.equal(e.row().stalled, false, 'routed file is new');
+  utimesSync(e.cfg.routedFile, new Date(NOW.getTime() - 30 * 3_600_000), new Date(NOW.getTime() - 30 * 3_600_000));
+  assert.deepEqual([e.row().stage, e.row().stalled_reason], ['Not started', 'No Planner progress for 1d 6h']);
+  e.plan('ROWS-9001', '# T\n', 25 * 60);
+  assert.equal(e.row().stalled_reason, 'No Planner progress for 1d 1h');
+  e.plan('ROWS-9001', '# T\nStatus: waiting on Linear info\n', 26 * 60);
+  assert.equal(e.row().stalled, false, 'it waits on Linear info, not Planner');
 });

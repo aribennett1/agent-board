@@ -88,12 +88,14 @@ export function loadAttentionConfig(env: Env = process.env): AttentionConfig {
   };
 }
 
-export type PlannerGlanceConfig = { routedFile: string; plansDir: string };
+export type PlannerGlanceConfig = { routedFile: string; plansDir: string; openTicketsFile: string };
 
-/** Planner ticket glance: the planner-routed file (default planner-routed.txt next to the db) and the plans dir (default /workspace/plans). */
+/** Planner ticket glance: the planner-routed file and open-tickets.json (defaults next to the db) and the plans dir (default /workspace/plans). */
 export function loadPlannerGlanceConfig(env: Env = process.env, dbPath = loadDbPath(env)): PlannerGlanceConfig {
+  const dir = dirname(resolve(dbPath));
   return {
-    routedFile: env.AB_PLANNER_ROUTED_FILE?.trim() || join(dirname(resolve(dbPath)), 'planner-routed.txt'),
+    routedFile: env.AB_PLANNER_ROUTED_FILE?.trim() || join(dir, 'planner-routed.txt'),
+    openTicketsFile: env.AB_OPEN_TICKETS_FILE?.trim() || join(dir, 'open-tickets.json'),
     plansDir: env.AB_PLANS_DIR?.trim() || '/workspace/plans',
   };
 }

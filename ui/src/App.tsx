@@ -37,8 +37,8 @@ import { hasUnread, loadMyNotes, loadSeen, rememberMyNote, saveSeen } from "./Th
 import { Conversation } from "./Conversation";
 import { Badge } from "./Badge";
 import { Notifications } from "./Notifications";
-import { MyPrs, MyTickets, OthersPrs } from "./LiveLists";
-import { counts as feedCounts, prIdentity, type FeedPr, type FeedTicket } from "./liveLists";
+import { MyPrs, MyTickets, OthersPrs, PlannerTickets } from "./LiveLists";
+import { counts as feedCounts, plannerCount, prIdentity, type FeedPr, type FeedTicket } from "./liveLists";
 import { buildTopics, openCount, type Topic } from "./topics";
 import type { Ask, ReplyQuestion } from "./data/types";
 import {
@@ -95,7 +95,7 @@ const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(r
 const withoutPriority = ({ priority: _priority, ...rest }: Decision) => JSON.stringify(rest);
 
 // The left nav's destinations. #project is the project tab; the rest are board sections.
-export type View = "conversation" | "home" | "tickets" | "mine" | "others" | "project" | "focus";
+export type View = "conversation" | "home" | "tickets" | "planner" | "mine" | "others" | "project" | "focus";
 
 type AppProps = {
   // Which section the main area shows. Missing: the classic one-page board with every section (used by tests).
@@ -1108,9 +1108,11 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
   // Sidebar badges and tab headers show only the Needs-you count. Zero means no badge.
   const needsCount = (entries: Entry[]) => entries.filter((e) => statusOf(e).needs).length;
   const live = feedCounts({ tickets: board.glance.tickets, mine: board.glance.mine as unknown as FeedPr[] ?? [], others: board.glance.others as unknown as FeedPr[] ?? [] });
+  const planner = plannerCount(board.glance.planner ?? []);
   const nav: { id: View; label: ReactNode; count?: number; urgent?: boolean }[] = [
     { id: "home", label: "Home", count: openQs, urgent: openQs > 0 },
     { id: "mine", label: "My PRs", count: live.mineNeeds },
+    { id: "planner", label: "Planner", count: planner.needs, urgent: planner.you > 0 },
     { id: "others", label: "Others' PRs", count: live.othersAsked },
     ...(project ? [{ id: "project" as const, label: projectLabel ?? "Project" }] : []),
   ];
@@ -1279,6 +1281,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
         )}
         {/* My tickets is hidden for now. Re-enable: add it back to the nav and BOARD_VIEWS, and set LINEAR_FEED_ENABLED. */}
         {view === "tickets" && <MyTickets items={(board.glance.tickets ?? []) as unknown as FeedTicket[]} meta={board.feed ?? undefined} />}
+        {view === "planner" && <PlannerTickets items={board.glance.planner ?? []} linear={board.glance.planner_linear} />}
         {view === "mine" && <MyPrs items={(board.glance.mine ?? []) as unknown as FeedPr[]} meta={board.feed ?? undefined} x={{ needsYou: (p) => needsYouPrs.has(`${p.repo}/${p.number}`.toLowerCase()) }} />}
         {view === "others" && <OthersPrs
             items={(board.glance.others ?? []) as unknown as FeedPr[]}
