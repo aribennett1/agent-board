@@ -44,6 +44,20 @@ export function bareRefs(text: string): BareRef[] {
   return out;
 }
 
+/** Turns each bare ticket id (ROWS-1234) outside a markdown link or URL into [ROWS-1234](linear link). Ticket links have one fixed
+ *  shape, so a statement (ab say) is fixed instead of refused (Dec 1 2026: a Grok Bot say was refused for a bare ticket id). */
+export function linkBareTickets(text: string): string {
+  if (typeof text !== 'string' || !text) return text;
+  const masked = maskLinked(text);
+  let out = '', last = 0;
+  for (const m of masked.matchAll(TICKET_RE)) {
+    const i = m.index ?? 0, key = m[0].toUpperCase();
+    out += text.slice(last, i) + `[${key}](${LINEAR_ISSUE}/${key})`;
+    last = i + m[0].length;
+  }
+  return out + text.slice(last);
+}
+
 /** Ticket keys (ROWS-1234) and PR numbers this card already links via group or card_ref. */
 export function ownRefKeys(d: Json): Set<string> {
   const keys = new Set<string>();

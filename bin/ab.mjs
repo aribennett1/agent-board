@@ -308,7 +308,7 @@ import { createRequire } from "node:module";
 import { approvalState, changesFacts, ciReport, myReviewComments, prData, reviewCommentCheck } from "./gh-enrich.mjs";
 import { buildContext } from "../src/context.ts";
 import { applyPrune, boardAfter, countsOf, planPrune } from "../src/prune.ts";
-import { cardTicketLinkError, ticketLinkError } from "../src/ticket-links.ts";
+import { cardTicketLinkError, linkBareTickets, ticketLinkError } from "../src/ticket-links.ts";
 import { applyCodeFences, fenceBareCode } from "../src/code-fences.ts";
 import { isSlackDraft, normalizeSlack, slackDraftError } from "../src/slack-draft.ts";
 import { applyQuietSwap, quietSwapText } from "../src/quiet-swap.ts";
@@ -873,7 +873,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (!BOARD_BOTS.has(sayBot)) dieRefuse(2, sayCmd + ": --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> is required", sayBot === undefined ? "no_bot" : "bad_bot");
   adoptBot(sayBot);
   if (typeof sayText !== "string" || !sayText.trim()) dieRefuse(2, sayCmd + ": --text is required (what you want Eric to know)", "say_no_text");
-  const text = fenceBareCode(sayText.trim());
+  // Bare ticket ids are linked here, not refused: the link has one fixed shape (PR numbers still need their repo, so those are still refused).
+  const text = linkBareTickets(fenceBareCode(sayText.trim()));
   if (text.length > SAY_MAX) dieRefuse(2, sayCmd + ": text is " + text.length + " chars; keep it to " + SAY_MAX + " or fewer, in short paragraphs or bullets", "say_too_long");
   const para = paragraphError(text, "text");
   if (para) dieRefuse(2, sayCmd + ": " + para, "long_paragraph");

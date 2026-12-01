@@ -108,7 +108,6 @@ test('say lints the text like raise: bare #NNNN and ticket refs, length, empty, 
     assert.equal(r.out, null);
   };
   bad(['--bot', 'QA', '--text', 'Fixed it in #2014 and the build is green again.'], /link PRs as \[#2014\]/);
-  bad(['--bot', 'QA', '--text', 'This one is for ROWS-5207 and it is done now.'], /link tickets as \[ROWS-5207\]/);
   bad(['--bot', 'QA', '--text', '   '], /--text is required/);
   bad(['--bot', 'QA'], /--text is required/);
   bad(['--bot', 'QA', '--text', 'word '.repeat(200)], /chars; keep it to 800/);
@@ -117,6 +116,9 @@ test('say lints the text like raise: bare #NNNN and ticket refs, length, empty, 
   bad(['--text', TEXT], /--bot/);
   assert.equal(ab(db, 'say', '--bot', 'QA', '--text', `Fixed it in [#2014](${PR}) and the build is green.`).code, 0);
   assert.equal(notices(db).length, 1, 'refused says write nothing');
+  // A bare ticket id is linked, not refused (its link has one fixed shape).
+  assert.equal(ab(db, 'say', '--bot', 'QA', '--text', 'This one is for ROWS-5207 and it is done now.').code, 0);
+  assert.ok(notices(db).some((n: any) => String(n.text).includes('[ROWS-5207](https://linear.app/rows/issue/ROWS-5207)')));
 });
 
 test('a say refusal exits non-zero with NOT POSTED and no ok:true, including a bare PR link and a long paragraph', () => {
