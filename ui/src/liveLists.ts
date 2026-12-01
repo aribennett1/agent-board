@@ -10,6 +10,9 @@ import { weekdayTimeET } from "./stamp";
 export { elapsed };
 
 export type FeedLabel = { name: string; color?: string };
+/** A comment thread someone else started on one of Eric's PRs; reply is our last comment in it (src/feed.ts threadsOf). */
+export type FeedThread = { id: string; author: string; path: string; url: string; at: string; gist: string; resolved: boolean; reply: { gist: string; at: string; url: string } | null };
+export type FeedChangeRequest = { by: string; gist: string; url?: string; at?: string };
 export type FeedPr = {
   repo: string;
   number: number;
@@ -27,6 +30,10 @@ export type FeedPr = {
   deletions?: number;
   files?: number;
   unresolved_count?: number;
+  /** Compact review facts for My PRs. Absent on rows from an older cached feed. */
+  approved_by?: string[];
+  change_requests?: FeedChangeRequest[];
+  threads?: FeedThread[];
   /** GitHub's merge state: "CONFLICTING" means merge conflicts. */
   mergeable?: string | null;
   /** The viewer's own latest review. stale: the branch moved after it. Absent on rows from an older server. */

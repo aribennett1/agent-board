@@ -17,7 +17,8 @@ import { slimPayload } from './context.ts';
 import { itemOfEvent, wakeOf, withWake } from './wake-kind.ts';
 import { hydrateRows } from './review-rows.ts';
 import { deliveryLogEntry } from './deliver.ts';
-import { readFeed, refreshFeed, type FeedDeps } from './feed.ts';
+import { ghExec, readFeed, refreshFeed, type FeedDeps } from './feed.ts';
+import { makeTimelineFetcher, parsePrLink } from './pr-timeline.ts';
 import { withMyStatus } from './my-pr-inputs.ts';
 import { withTicketLinks } from './ticket-pr-link.ts';
 import { boardDeltas, doneView, liveView, prDetail } from './board-view.ts';
@@ -346,6 +347,19 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
   app.get('/__ab/pr-detail', (c) => {
     const d = prDetail(fullFeed(), c.req.query('link') ?? '');
     return d ? c.json(d, 200, { 'Cache-Control': 'no-store' }) : c.json({ error: 'no such PR row' }, 404);
+  });
+
+  // One of Eric's PRs' timeline (opens, reviews, comments, replies, pushes, CI, labels), fetched when its row's Timeline opens; cached ~60s.
+  const timeline = makeTimelineFetcher(o.feed?.gh ?? ghExec);
+  app.get('/__ab/pr-timeline', async (c) => {
+    const link = c.req.query('link') ?? '';
+    const feed = readFeed(db);
+    if (!parsePrLink(link) || !(feed?.mine ?? []).some((p: Json) => p.link === link)) return c.json({ error: 'no such PR row' }, 404);
+    try {
+      return c.json({ link, events: await timeline(link, String(feed?.github?.login ?? '')) }, 200, { 'Cache-Control': 'no-store' });
+    } catch (e) {
+      return c.json({ error: (e instanceof Error ? e.message : String(e)).slice(0, 200) }, 502, { 'Cache-Control': 'no-store' });
+    }
   });
 
   // Closed cards, asks and details the daily prune moved out of the live board, newest first. Read only.

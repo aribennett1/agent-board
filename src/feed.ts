@@ -5,6 +5,7 @@ import { hydrateRows } from './review-rows.ts';
 import { feedTransitions, subprocessEvent } from './telemetry-board.ts';
 import { recordEvent, ticketsIn } from './ticket-events.ts';
 import { withTelemetryDb } from './telemetry.ts';
+import { gist } from './gist.ts';
 import { classifyPr, type PrFacts, type PrStatus } from './pr-status.ts';
 
 // The data behind My tickets, My PRs and Others' PRs. The board server fetches it itself on a timer: GitHub through
@@ -25,7 +26,7 @@ export const LINEAR_FEED_ENABLED = false;
 const BODY_MAX = 6000;
 const THREAD_BODY_MAX = 400;
 
-const ghExec: Gh = (args) => new Promise((resolve, reject) => {
+export const ghExec: Gh = (args) => new Promise((resolve, reject) => {
   const startedAt = Date.now();
   execFile('gh', args, { timeout: 60_000, maxBuffer: 32 << 20 }, (err, stdout, stderr) => {
     subprocessEvent({ category: 'gh', startedAt, code: err ? (typeof err.code === 'number' ? err.code : null) : 0, outBytes: typeof stdout === 'string' ? Buffer.byteLength(stdout) : null, meta: { caller: 'feed', subcommand: args.slice(0, 2).join(' ') } });
@@ -54,9 +55,9 @@ const PR_FIELDS = `
   labels(first: 12) { nodes { name color } }
   comments { totalCount }
   reviews { totalCount }
-  reviewThreads(first: 40) { nodes { id isResolved isOutdated comments(first: 1) { totalCount nodes { author { login } path body url } } } }
+  reviewThreads(first: 40) { nodes { id isResolved isOutdated comments(first: 1) { totalCount nodes { author { login } path body url createdAt } } last: comments(last: 1) { nodes { author { login } body url createdAt } } } }
   reviewRequests(first: 10) { nodes { requestedReviewer { __typename ... on User { login } ... on Team { name } } } }
-  latestReviews(first: 20) { nodes { state submittedAt commit { oid } author { login } } }
+  latestReviews(first: 20) { nodes { state submittedAt body url commit { oid } author { login } } }
   commits(last: 1) { nodes { commit { oid committedDate statusCheckRollup { state contexts(first: 60) { nodes { __typename ... on CheckRun { name conclusion status } ... on StatusContext { context state } } } } } } }
 `;
 
@@ -97,6 +98,34 @@ function unresolvedOf(pr: Json) {
   return { count: open.length, list };
 }
 
+const MAX_THREADS = 40;
+
+/** The comment threads other people started (Eric's own are skipped): who, the gist, and our reply when the last comment is by `me` (bots post as him). */
+function threadsOf(pr: Json, me: string) {
+  const out: Json[] = [];
+  for (const t of pr.reviewThreads?.nodes ?? []) {
+    const first = t.comments?.nodes?.[0];
+    if (!first || first.author?.login === me) continue;
+    const last = t.last?.nodes?.[0];
+    const replied = last && last.author?.login === me && (t.comments?.totalCount ?? 1) > 1;
+    out.push({
+      id: t.id ?? '', author: first.author?.login ?? 'unknown', path: first.path ?? '', url: first.url ?? '', at: first.createdAt ?? '', gist: gist(first.body), resolved: !!t.isResolved,
+      reply: replied ? { gist: gist(last.body), at: last.createdAt ?? '', url: last.url ?? '' } : null,
+    });
+    if (out.length >= MAX_THREADS) break;
+  }
+  return out;
+}
+
+/** Who asked for changes and what (the review text, else their first open comment). */
+function changeRequestsOf(pr: Json) {
+  return (pr.latestReviews?.nodes ?? []).filter((r: Json) => r.state === 'CHANGES_REQUESTED' && r.author?.login).map((r: Json) => {
+    const open = (pr.reviewThreads?.nodes ?? []).find((t: Json) => !t.isResolved && t.comments?.nodes?.[0]?.author?.login === r.author.login)?.comments?.nodes?.[0];
+    const text = gist(r.body) || gist(open?.body);
+    return { by: r.author.login, gist: text, url: (gist(r.body) ? r.url : open?.url) || r.url || undefined, at: r.submittedAt ?? undefined };
+  });
+}
+
 export function normalizePr(pr: Json, me: string): Json {
   const { ci, checks } = checksOf(pr);
   const threads = pr.reviewThreads?.nodes ?? [];
@@ -124,6 +153,9 @@ export function normalizePr(pr: Json, me: string): Json {
     additions: pr.additions ?? 0, deletions: pr.deletions ?? 0, files: pr.changedFiles ?? 0,
     unresolved_count: unresolved.count, unresolved: unresolved.list,
     head_sha: pr.headRefOid ?? null,
+    approved_by: (pr.latestReviews?.nodes ?? []).filter((r: Json) => r.state === 'APPROVED' && r.author?.login).map((r: Json) => r.author.login),
+    change_requests: changeRequestsOf(pr),
+    threads: threadsOf(pr, me),
     changes_requested_by: (pr.latestReviews?.nodes ?? []).filter((r: Json) => r.state === 'CHANGES_REQUESTED' && r.author?.login).map((r: Json) => r.author.login),
     branch: pr.headRefName ?? '', base: pr.baseRefName ?? '', mergeable: pr.mergeable ?? null,
     body: String(pr.body ?? '').slice(0, BODY_MAX),

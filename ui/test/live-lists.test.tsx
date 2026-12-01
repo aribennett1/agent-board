@@ -88,7 +88,7 @@ describe("rows", () => {
     render(<MyPrs items={[pr(3, { ci: "failing", checks: { passed: 13, failed: 1, pending: 0, failing: ["test"] }, unresolved_count: 1, unresolved: [{ author: "bo", path: "b.php", body: "Fix the null case", url: "" }] })]} meta={ok} />);
     expect(screen.getByRole("region", { name: "Needs someone" })).toBeTruthy();
     const row = document.querySelector<HTMLElement>('[data-pr="rows-backend/3"]')!;
-    expect(within(row).getByText("1 failing")).toBeTruthy();
+    expect(row.querySelector(".ci-chip")).toBeNull();
     fireEvent.click(within(row).getByRole("button", { name: "Expand" }));
     expect(within(row).getByText(/Failing checks: test/)).toBeTruthy();
     expect(within(row).getByText("Comments left for you to address (1)")).toBeTruthy();

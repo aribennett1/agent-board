@@ -7,8 +7,7 @@ import { PR_DETAIL_PATH } from "./useLiveBoard";
 import { sortReviews } from "./reviewSort";
 import { ReviewSortLabels, useReviewSort } from "./ReviewSortControl";
 import { ReviewStatusBadge, WaitingOn } from "./PrStatus";
-import { MyPrWait } from "./MyPrWait";
-import { waitRank } from "../../src/my-pr-status";
+import { MyPrHead, MyPrRow } from "./MyPrRow";
 import type { Ticket } from "./data/types";
 import { SplitButton } from "./sendTo";
 import { TicketTimeline } from "./TicketTimeline";
@@ -47,7 +46,7 @@ function Source({ meta, which }: { meta?: FeedMeta; which: "github" | "linear" }
   );
 }
 
-function Groups<T>({ groups, empty, row }: { groups: Group<T>[]; empty: string; row: (t: T) => ReactNode }) {
+function Groups<T>({ groups, empty, row, head }: { groups: Group<T>[]; empty: string; row: (t: T) => ReactNode; head?: ReactNode }) {
   if (groups.length === 0) return <p className="panel-empty">{empty}</p>;
   return (
     <>
@@ -56,7 +55,7 @@ function Groups<T>({ groups, empty, row }: { groups: Group<T>[]; empty: string; 
           <h3>
             {g.title} <span className="n">{g.items.length}</span>
           </h3>
-          <ul className="live-list">{g.items.map(row)}</ul>
+          <ul className="live-list">{head}{g.items.map(row)}</ul>
         </section>
       ))}
     </>
@@ -97,58 +96,11 @@ function usePrDetail(p: FeedPr, open: boolean): { detail?: PrDetail; failed: boo
   return { detail: prDetails.get(key), failed };
 }
 
-function PrRow({ p: raw, others, x }: { p: FeedPr; others: boolean; x: PrExtras }) {
-  const [open, setOpen] = useState(false);
-  const lazy = usePrDetail(raw, open);
-  const p = withRef(lazy.detail ? { ...raw, ...lazy.detail } : raw);
-  const waiting = !!raw.detail_deferred && !lazy.detail;
+// The opened part of a row: failing checks, comments left to address, the description and the branch.
+function PrBody({ p, waiting, failed, others, x }: { p: FeedPr; waiting: boolean; failed: boolean; others: boolean; x: PrExtras }) {
   const failing = p.checks?.failing ?? [];
   const unresolved = p.unresolved ?? [];
-  const status = others ? p.pr_status : undefined;
   return (
-    <li className={`live-row${open ? " open" : ""}${!others && p.my_status ? ` wait-row-${["eric", "other", "calm"][waitRank(p.my_status)]}` : ""}`} data-pr={`${p.repo}/${p.number}`}>
-      <button type="button" className="chev-btn row-chev" aria-expanded={open} aria-label={open ? "Collapse" : "Expand"} onClick={() => setOpen((o) => !o)}>
-        <span className="chev" aria-hidden="true" />
-      </button>
-      <div className="live-main">
-        <div className="live-line1">
-          <span className="live-ref">{prRef(p.link) ?? `${p.repo} #${p.number}`}</span>
-          {!others && p.ticket && (
-            <span className="ticket-ref">
-              <a href={p.ticket.link} target="_blank" rel="noopener noreferrer">{p.ticket.id}</a>
-              {p.ticket.stage && p.ticket.stage !== "PR open" && <span className="muted"> {p.ticket.stage}</span>}
-            </span>
-          )}
-          <a className="live-title" href={p.link} target="_blank" rel="noopener noreferrer">{p.title}</a>
-          <span className="live-chips">
-            {status && <ReviewStatusBadge status={status} />}
-            {x.badge?.(p)}
-            {!others && (
-              <>
-                <span className={`state-chip state-${String(p.state ?? "ready").replace(/ /g, "-")}`}>{p.state}</span>
-                <span className={`ci-chip ci-${p.ci}`} title={failing.length ? `Failing: ${failing.join(", ")}` : undefined}>
-                  {p.ci === "failing" && p.checks ? `${p.checks.failed} failing` : p.ci === "none" ? "no checks" : p.ci}
-                </span>
-              </>
-            )}
-          </span>
-        </div>
-        <div className={others ? "live-line2 muted" : "live-line2"}>
-          {others && <span>{p.author}</span>}
-          {others && !isReviewRequested(p) && <span className={isReviewRequested(p) || isQaDrafted(p) ? "strong" : undefined}>{p.who}</span>}
-          <Labels labels={p.labels} />
-          <span title="Comments">{p.comments ?? 0} comments</span>
-          {(p.unresolved_count ?? 0) > 0 && <span className="strong">{p.unresolved_count} unresolved</span>}
-          <span className="diff" title={`${p.files ?? 0} files`}>
-            <b className="add">+{p.additions ?? 0}</b> <b className="del">{`\u2212${p.deletions ?? 0}`}</b>
-          </span>
-          <span>{p.files ?? 0} files</span>
-          <span>{p.reviews ?? 0} reviews</span>
-          <span className="when">{ago(p.updated_at)}</span>
-        </div>
-        {status && <WaitingOn status={status} />}
-        {!others && p.my_status && <MyPrWait status={p.my_status} />}
-        {open && (
           <div className="live-body">
             {failing.length > 0 && <p className="live-fail">Failing checks: {failing.join(", ")}</p>}
             {unresolved.length > 0 && (
@@ -166,7 +118,7 @@ function PrRow({ p: raw, others, x }: { p: FeedPr; others: boolean; x: PrExtras 
             )}
             <h4>Description</h4>
             {waiting ? (
-              <p className="live-empty">{lazy.failed ? "Could not load the description." : "Loading…"}</p>
+              <p className="live-empty">{failed ? "Could not load the description." : "Loading…"}</p>
             ) : p.body?.trim() ? (
               <Markdown text={p.body} className="md live-desc" />
             ) : (
@@ -175,13 +127,63 @@ function PrRow({ p: raw, others, x }: { p: FeedPr; others: boolean; x: PrExtras 
             {x.extra?.(p)}
             <p className="live-branch">{p.branch} → {p.base} · {linesChanged(p)}</p>
           </div>
-        )}
+  );
+}
+
+// Others' PRs. (Eric's own rows are MinePr / MyPrRow.)
+function PrRow({ p: raw, x }: { p: FeedPr; x: PrExtras }) {
+  const [open, setOpen] = useState(false);
+  const lazy = usePrDetail(raw, open);
+  const p = withRef(lazy.detail ? { ...raw, ...lazy.detail } : raw);
+  const waiting = !!raw.detail_deferred && !lazy.detail;
+  const status = p.pr_status;
+  return (
+    <li className={`live-row${open ? " open" : ""}`} data-pr={`${p.repo}/${p.number}`}>
+      <button type="button" className="chev-btn row-chev" aria-expanded={open} aria-label={open ? "Collapse" : "Expand"} onClick={() => setOpen((o) => !o)}>
+        <span className="chev" aria-hidden="true" />
+      </button>
+      <div className="live-main">
+        <div className="live-line1">
+          <span className="live-ref">{prRef(p.link) ?? `${p.repo} #${p.number}`}</span>
+          <a className="live-title" href={p.link} target="_blank" rel="noopener noreferrer">{p.title}</a>
+          <span className="live-chips">
+            {status && <ReviewStatusBadge status={status} />}
+            {x.badge?.(p)}
+          </span>
+        </div>
+        <div className="live-line2 muted">
+          <span>{p.author}</span>
+          {!isReviewRequested(p) && <span className={isReviewRequested(p) || isQaDrafted(p) ? "strong" : undefined}>{p.who}</span>}
+          <Labels labels={p.labels} />
+          <span title="Comments">{p.comments ?? 0} comments</span>
+          {(p.unresolved_count ?? 0) > 0 && <span className="strong">{p.unresolved_count} unresolved</span>}
+          <span className="diff" title={`${p.files ?? 0} files`}>
+            <b className="add">+{p.additions ?? 0}</b> <b className="del">{`\u2212${p.deletions ?? 0}`}</b>
+          </span>
+          <span>{p.files ?? 0} files</span>
+          <span>{p.reviews ?? 0} reviews</span>
+          <span className="when">{ago(p.updated_at)}</span>
+        </div>
+        {status && <WaitingOn status={status} />}
+        {open && <PrBody p={p} waiting={waiting} failed={lazy.failed} others x={x} />}
       </div>
     </li>
   );
 }
 
-export function MyPrs({ items, meta, x = {} }: { items: FeedPr[]; meta?: FeedMeta; x?: PrExtras }) {
+// One of Eric's PRs: the column row (src/MyPrRow.tsx) and, when opened, the same description and comments body.
+function MinePr({ p: raw }: { p: FeedPr }) {
+  const [open, setOpen] = useState(false);
+  const lazy = usePrDetail(raw, open);
+  const p = withRef(lazy.detail ? { ...raw, ...lazy.detail } : raw);
+  return (
+    <MyPrRow p={p} open={open} onToggle={() => setOpen((o) => !o)}>
+      {open && <PrBody p={p} waiting={!!raw.detail_deferred && !lazy.detail} failed={lazy.failed} others={false} x={{}} />}
+    </MyPrRow>
+  );
+}
+
+export function MyPrs({ items, meta }: { items: FeedPr[]; meta?: FeedMeta }) {
   return (
     <div className="view live">
       <header className="view-head">
@@ -189,7 +191,7 @@ export function MyPrs({ items, meta, x = {} }: { items: FeedPr[]; meta?: FeedMet
         <p>Your open pull requests, and the comments others left for you to address.</p>
         <Source meta={meta} which="github" />
       </header>
-      <Groups groups={groupMine(items)} empty="No open PRs of yours." row={(p) => <PrRow key={p.link} p={p} others={false} x={x} />} />
+      <Groups groups={groupMine(items)} empty="No open PRs of yours." head={<MyPrHead />} row={(p) => <MinePr key={p.link} p={p} />} />
     </div>
   );
 }
@@ -204,7 +206,7 @@ export function OthersPrs({ items, meta, x = {} }: { items: FeedPr[]; meta?: Fee
         <Source meta={meta} which="github" />
         <ReviewSortLabels sort={sort} onPick={pickSort} />
       </header>
-      <Groups groups={groupOthers(items).map((g) => ({ ...g, items: sortReviews(g.items, sort, (p) => ({ author: p.author, number: p.number })) }))} empty="No open PRs from others involve you." row={(p) => <PrRow key={p.link} p={p} others x={x} />} />
+      <Groups groups={groupOthers(items).map((g) => ({ ...g, items: sortReviews(g.items, sort, (p) => ({ author: p.author, number: p.number })) }))} empty="No open PRs from others involve you." row={(p) => <PrRow key={p.link} p={p} x={x} />} />
     </div>
   );
 }

@@ -3577,27 +3577,46 @@ a.live-title:hover { text-decoration: underline; }
 .waiting-on .waiting-label { font-weight: 700; }
 .waiting-on .waiting-rest { font-size: 11px; font-weight: 400; opacity: 0.8; }
 /* My PRs: stage strip, who it waits on, and the other things holding it up */
-.my-wait { margin-top: 4px; }
-.wait-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.stage-strip { display: inline-flex; list-style: none; margin: 0 4px 0 0; padding: 0; font-size: 11px; font-weight: 600; color: var(--faint); }
-.stage-strip li + li::before { content: "\203A"; margin: 0 5px; font-weight: 400; }
-.stage-strip li.done { color: var(--muted); }
-.stage-strip li.current { color: var(--cobalt); text-decoration: underline; text-underline-offset: 3px; }
-.wait-chip { font-size: 12px; font-weight: 600; color: var(--c-7c2d12); background: var(--c-ffedd5); border-radius: 99px; padding: 1px 8px; }
-.wait-chip small { font-weight: 500; }
-.wait-chip a { color: inherit; text-decoration: underline; }
-.wait-chip.who-eric { color: var(--high-text); background: var(--high-bg); }
-.wait-chip.who-reviewers { color: var(--muted); background: transparent; font-weight: 500; padding: 0; }
 .wait-stalled { font-size: 11.5px; font-weight: 700; color: var(--high-text); }
-.wait-note { display: block; margin-top: 2px; font-size: 11px; color: var(--muted); }
 .live-row.wait-row-eric { border-left: 3px solid var(--high-text); }
-.wait-chip.who-eric { font-weight: 700; }
-.wait-chip.who-eric.held { color: var(--c-7c2d12); background: var(--c-ffedd5); font-weight: 600; }
-.wait-chip.from-note { border: 1px dashed currentColor; }
-.wait-chip.contradicted { font-size: 11px; font-weight: 500; color: var(--muted); background: transparent; }
 .live-row.wait-row-calm { opacity: 0.75; }
 .live-line2.muted { font-size: 11.5px; }
 .live-line2.muted .lbl { font-size: 11px; opacity: 0.85; }
+/* My PRs: one aligned grid per row; the head row shares the same columns. */
+.mypr-head, .mypr-grid { display: grid; grid-template-columns: minmax(110px, 1.3fr) 96px 120px 96px minmax(110px, 1.4fr) minmax(170px, 2.2fr) 96px; gap: 4px 10px; align-items: start; }
+.mypr-head { list-style: none; padding: 6px 10px 4px 32px; font-size: 11px; font-weight: 700; color: var(--muted); border-bottom: 1px solid var(--border); }
+.live-row.mypr { padding-left: 4px; }
+.mypr-grid { font-size: 12px; color: var(--text); overflow-wrap: anywhere; }
+.mypr-grid > div { min-width: 0; overflow-wrap: anywhere; }
+.mypr-head > span { min-width: 0; }
+.mypr-state .state-chip { white-space: nowrap; }
+.mypr-grid, .mypr-head { align-items: start; }
+.mypr-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
+.mypr-name { font-size: 13px; font-weight: 600; color: var(--text); text-decoration: none; }
+.mypr-name:hover { text-decoration: underline; }
+.mypr-labels { display: flex; flex-wrap: wrap; gap: 3px; }
+.mypr-changes, .mypr-threads ul, .mypr-block ol, .mypr-timeline ol { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }
+.mypr-threads + .mypr-threads { margin-top: 6px; }
+.mypr-threads h5 { margin: 0 0 2px; font-size: 11px; font-weight: 700; color: var(--muted); }
+.mypr-threads h5 .n { font-weight: 600; }
+.mypr-threads.unanswered h5 { color: var(--high-text); }
+.mypr-threads .reply { color: var(--muted); }
+.mypr-threads a, .mypr-changes a, .mypr-block a, .mypr-timeline a, .mypr-wait a { color: inherit; text-decoration: none; }
+.mypr-threads a:hover, .mypr-changes a:hover, .mypr-block a:hover, .mypr-timeline a:hover, .mypr-wait a:hover { text-decoration: underline; }
+.mypr-threads .gist, .mypr-changes .gist { color: var(--text); }
+.mypr-threads .reply small { font-size: 11px; }
+.mypr-threads .reply a { color: var(--cobalt); }
+.live-row.mypr { align-items: flex-start; }
+.live-row.mypr .row-chev { align-self: flex-start; padding: 4px 8px; }
+.mypr-more { background: none; border: 0; padding: 0; margin-top: 2px; font-size: 11px; color: var(--cobalt); cursor: pointer; }
+.mypr-wait b { font-weight: 700; }
+.mypr-block, .mypr-timeline { margin-top: 4px; font-size: 12px; overflow-wrap: anywhere; }
+.mypr-sub { display: flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 700; color: var(--muted); }
+.mypr-block ol { list-style: decimal inside; }
+.mypr-block ol li.who-eric { font-weight: 700; color: var(--high-text); }
+.mypr-timeline ol { margin-top: 3px; }
+.mypr-timeline time { color: var(--quiet); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.mypr-timeline p { margin: 3px 0 0; font-size: 11.5px; }
 
 /* Offline banner: fixed; the body is pushed down by its height so it never covers the header marker. */
 body.has-offline-banner { padding-top: 34px; }

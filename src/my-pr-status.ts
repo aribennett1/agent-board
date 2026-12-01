@@ -1,5 +1,5 @@
 // "What is it waiting on" for each of Eric's own open PRs (My PRs). Pure: no I/O, no clock (the caller passes `now`).
-// src/my-pr-inputs.ts gathers the facts on every board read and the UI only draws the result (ui/src/MyPrWait.tsx); nothing
+// src/my-pr-inputs.ts gathers the facts on every board read and the UI only draws the result (ui/src/MyPrRow.tsx); nothing
 // here is stored. Sibling of src/pr-status.ts, which does the same for Others' PRs.
 //
 // A PR has a LIST of blockers: they are not exclusive, and each real one is its own chip. In this order (Eric's first):

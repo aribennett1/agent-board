@@ -313,3 +313,14 @@ test('repeat_of is capture-only: the live and done views never send it, view=all
   assert.equal(all.decisions.find((d: any) => d.id === 'qa-repeat').repeat_of, 'qa-finished');
   assert.ok(doneView(JSON.parse(JSON.stringify({ ...BOARD, decisions: [answered('qa-repeat-done', { repeat_of: 'x' })] })), {}).decisions.every((d: any) => !('repeat_of' in d)));
 });
+
+test('the live board keeps the compact review fields of My PRs rows and still defers body and unresolved', () => {
+  const mine = pr(3, { approved_by: ['cy'], change_requests: [{ by: 'ann', gist: 'rename' }], threads: [{ id: 'T', author: 'bo', path: 'a', url: 'u', at: 'x', gist: 'why', resolved: false, reply: null }] });
+  const row = liveView({ ...BOARD, glance: { ...BOARD.glance, mine: [mine] } }).glance.mine[0];
+  assert.deepEqual(row.approved_by, ['cy']);
+  assert.equal(row.change_requests[0].by, 'ann');
+  assert.equal(row.threads[0].gist, 'why');
+  assert.equal(row.body, undefined);
+  assert.equal(row.unresolved, undefined);
+  assert.equal(row.detail_deferred, true);
+});

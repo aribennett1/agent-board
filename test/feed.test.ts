@@ -310,3 +310,46 @@ test('Others\' PRs get pr_status from the full review history, the commit timeli
   const again = await refreshFeed(e.db, { gh, now: NOW, linearKey: '', qaRecords });
   assert.deepEqual(again.others[0].pr_status, f.others[0].pr_status);
 });
+
+test('normalizePr adds approved_by, change_requests and answered / not answered threads with short plain gists', () => {
+  const t = (id: string, author: string, body: string, extra: Record<string, any> = {}) => ({
+    id, isResolved: false, comments: { totalCount: 1, nodes: [{ author: { login: author }, path: 'a.php', body, url: `https://github.com/c/${id}`, createdAt: '2026-11-26T11:00:00Z' }] },
+    last: { nodes: [{ author: { login: author }, body, url: `https://github.com/c/${id}`, createdAt: '2026-11-26T11:00:00Z' }] }, ...extra,
+  });
+  const long = `**Please** rename [this](https://x.example/y) \`foo\`\n\n\n${'word '.repeat(60)}`;
+  const p = normalizePr(prNode(9, {
+    latestReviews: { nodes: [
+      { state: 'APPROVED', author: { login: 'cy' } },
+      { state: 'CHANGES_REQUESTED', author: { login: 'ann' }, body: '', url: 'https://github.com/r/1' },
+      { state: 'CHANGES_REQUESTED', author: { login: 'dee' }, body: 'Needs a **test**.\nPlease.', url: 'https://github.com/r/2', submittedAt: '2026-11-26T12:00:00Z' },
+    ] },
+    reviewThreads: { nodes: [
+      t('T1', 'ann', long),
+      t('T2', 'bo', 'Why?', { comments: { totalCount: 2, nodes: [{ author: { login: 'bo' }, path: 'b.php', body: 'Why?', url: 'u2', createdAt: '2026-11-26T11:00:00Z' }] }, last: { nodes: [{ author: { login: 'me' }, body: 'Because **speed**', url: 'u3', createdAt: '2026-11-26T11:30:00Z' }] } }),
+      t('T3', 'cy', 'Nit', { isResolved: true }),
+      t('T4', 'me', 'my own thread'),
+    ] },
+  }), 'me');
+  assert.deepEqual(p.approved_by, ['cy']);
+  assert.deepEqual(p.change_requests, [
+    { by: 'ann', gist: p.threads[0].gist, url: 'https://github.com/c/T1', at: undefined },
+    { by: 'dee', gist: 'Needs a test. Please.', url: 'https://github.com/r/2', at: '2026-11-26T12:00:00Z' },
+  ]);
+  assert.deepEqual(p.threads.map((x: any) => x.id), ['T1', 'T2', 'T3'], 'his own thread is skipped');
+  assert.ok(p.threads[0].gist.length <= 120 && p.threads[0].gist.startsWith('Please rename this foo word'));
+  assert.ok(!/[*`\n\[]/.test(p.threads[0].gist));
+  assert.equal(p.threads[0].reply, null);
+  assert.deepEqual(p.threads[1].reply, { gist: 'Because speed', at: '2026-11-26T11:30:00Z', url: 'u3' });
+  assert.equal(p.threads[2].resolved, true);
+  assert.equal(p.threads[2].reply, null);
+  // the old fields stay
+  assert.deepEqual(p.changes_requested_by, ['ann', 'dee']);
+  assert.equal(p.unresolved_count, 3);
+});
+
+test('normalizePr caps threads at 40 and copes with a node that has no last comment', () => {
+  const nodes = Array.from({ length: 50 }, (_, i) => ({ id: `T${i}`, isResolved: false, comments: { totalCount: 1, nodes: [{ author: { login: 'ann' }, body: 'x', url: 'u', createdAt: 'c' }] } }));
+  const p = normalizePr(prNode(10, { reviewThreads: { nodes } }), 'me');
+  assert.equal(p.threads.length, 40);
+  assert.equal(p.threads[0].reply, null);
+});
