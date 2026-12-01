@@ -444,6 +444,13 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
     for (const r of rows) upd.run(at, r.pr, r.kind, r.ext_id);
   };
 
+  const recordActWake = () => {
+    db.prepare("INSERT OR IGNORE INTO tasks (id, title, state) VALUES (?, 'Watch Eric''s open PRs for new feedback', 'building')").run(TASK);
+    const w = db.prepare('INSERT INTO wakes (task_id, bot, reason, event_ids, cycle, sent_at, send_ok, created_at) VALUES (?, ?, ?, ?, 1, ?, 1, ?)')
+      .run(TASK, 'engineer', 'pr_watch', JSON.stringify([...new Set(actRows.map((r) => r.pr))]), at, at);
+    wakeEvent('wake.sent', { id: Number(w.lastInsertRowid), task_id: TASK, bot: 'engineer', reason: 'pr_watch', cycle: 1 }, { outcome: 'delivered', at, reason: 'pr_watch' });
+  };
+
   const sendBunch = async (rows: Row[], kind: 'act' | 'fyi', instruction: string) => {
     if (!rows.length) return false;
     const board = loadBoard(db);
@@ -469,8 +476,9 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
       if (!result.payload) result.payload = withWake(payload, kind, entries);
       return true;
     }
-    const ok = await wakeBot({ db, kind, bot: 'engineer', items: entries, send, payload, task: TASK, at, refs, okLine: `pr-watch: woke Engineer (${kind}) for ${rows.length} event(s) on ${groups.size} PR(s)`, failLine: `pr-watch: Engineer's webhook did not accept the ${kind} wake; ${rows.length} event(s) stay pending` });
-    if (ok) markSent(rows);
+    // markSent (and, for act, the wakes row) run inside the delivery's own transaction, so a crash never leaves a sent wake unmarked.
+    const onDelivered = () => { markSent(rows); if (kind === 'act') recordActWake(); };
+    const ok = await wakeBot({ db, kind, bot: 'engineer', items: entries, send, payload, task: TASK, at, refs, onDelivered, okLine: `pr-watch: woke Engineer (${kind}) for ${rows.length} event(s) on ${groups.size} PR(s)`, failLine: `pr-watch: Engineer's webhook did not accept the ${kind} wake; ${rows.length} event(s) stay pending` });
     return ok;
   };
 
@@ -482,14 +490,6 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
   const actOk = await sendBunch(actRows, 'act', INSTRUCTION);
   const fyiOk = await sendBunch(fyiRows, 'fyi', FYI_INSTRUCTION);
   if (!actOk && !fyiOk) return result;
-  if (actOk) {
-    tx(db, () => {
-      db.prepare("INSERT OR IGNORE INTO tasks (id, title, state) VALUES (?, 'Watch Eric''s open PRs for new feedback', 'building')").run(TASK);
-      const w = db.prepare('INSERT INTO wakes (task_id, bot, reason, event_ids, cycle, sent_at, send_ok, created_at) VALUES (?, ?, ?, ?, 1, ?, 1, ?)')
-        .run(TASK, 'engineer', 'pr_watch', JSON.stringify([...new Set(actRows.map((r) => r.pr))]), at, at);
-      wakeEvent('wake.sent', { id: Number(w.lastInsertRowid), task_id: TASK, bot: 'engineer', reason: 'pr_watch', cycle: 1 }, { outcome: 'delivered', at, reason: 'pr_watch' });
-    });
-  }
   result.woke = actOk || fyiOk;
   return result;
 }

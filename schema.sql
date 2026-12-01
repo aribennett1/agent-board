@@ -377,3 +377,23 @@ CREATE TABLE IF NOT EXISTS pr_notes (
   card TEXT,
   set_at TEXT NOT NULL
 );
+-- Durable outbox for bot wakes (src/bot-wake.ts): the row is written BEFORE the webhook is called, so a crash can never lose or silently repeat a wake.
+-- idem_key: hash of task, bot, kind, refs and target keys; one open row (completed_at NULL) per key. refs / targets: JSON, never the payload (it holds message text).
+-- state: sending (a crash here resends), failed (webhook did not accept), acked (webhook accepted; never resent), completed (log, targets and the caller's follow-up are written).
+CREATE TABLE IF NOT EXISTS wake_outbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  idem_key TEXT NOT NULL,
+  task TEXT NOT NULL,
+  bot TEXT NOT NULL,
+  kind TEXT,
+  refs TEXT NOT NULL,
+  targets TEXT,
+  state TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  acked_at TEXT,
+  completed_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS wake_outbox_open ON wake_outbox(idem_key) WHERE completed_at IS NULL;

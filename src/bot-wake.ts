@@ -1,6 +1,8 @@
+import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { deliverToBot, type DeliverOpts } from './deliver.ts';
 import type { BoardBot } from '../ui/src/raisedBy.ts';
+import { tx } from './board.ts';
 import { recordEvent } from './ticket-events.ts';
 import { withWake, type WakeItem, type WakeKind } from './wake-kind.ts';
 
@@ -9,7 +11,7 @@ export { ACT_HEADER, FYI_HEADER, WAKE_OF, wakeOf, withWake, type WakeItem, type 
 // The ONE wake path. Every wake a script sends a bot (the PR watcher, QA push watcher, Slack replies, Nudge, attention, the re-wakes in
 // src/rewake.ts) goes through wakeBot(); the answer forward in src/ui-routes.ts and the resource alert use the same header and item model
 // (src/wake-kind.ts). Each watcher decides what to send and when it counts as sent; wakeBot does the common part: it sets `wake`, builds the
-// header, sends through the target bot's own webhook only (never throws), logs one console line and one bot_wake_log row per attempt (never
+// header, sends through the target bot's own webhook only (the webhook never throws out; see sendWake for when the DB can), logs one console line and one bot_wake_log row per attempt (never
 // a URL or secret), and registers one wake_target per item so src/rewake.ts can follow each item to proof.
 //
 // Wake kinds (WAKE_OF in src/wake-kind.ts is the table in code; an event that is not listed is act):
@@ -98,32 +100,84 @@ export type WakeAttempt<P> = {
   targets?: WakeTarget[];
   /** act or fyi, written to bot_wake_log. */
   kind?: WakeKind;
+  /** Names this exact wake in the outbox; default: a hash of task, bot, kind, refs and target keys. */
+  idempotencyKey?: string;
+  /** Webhook tries per call, in-process (default 1: every caller re-drives a failed wake on its next tick, and that reuses the same outbox row). */
+  maxAttempts?: number;
+  /** Runs inside the completion transaction, exactly once per delivered wake: the caller's "it was sent" writes. */
+  onDelivered?: (db: DatabaseSync) => void;
 };
 
-/** The low-level send, log and register step wakeBot builds on. Sends one wake. Never throws. Logs the attempt (ok or not) and one console line; returns whether the webhook accepted it. */
+const uniq = (xs: string[]): string[] => [...new Set(xs)].sort();
+const idemKey = (a: Pick<WakeAttempt<unknown>, 'task' | 'bot' | 'kind' | 'refs' | 'targets'>): string =>
+  createHash('sha256').update(JSON.stringify([a.task, a.bot, a.kind ?? null, uniq(a.refs), uniq((a.targets ?? []).map((t) => t.item_key))])).digest('hex').slice(0, 32);
+/** A failure reason for the outbox: no URLs (they can hold secrets), at most 300 characters. */
+const errText = (e: unknown): string => String((e as Error)?.message ?? e).replace(/https?:\/\/\S+/g, '').slice(0, 300);
+
+type Outbox = { id: number; state: string; targets: string | null };
+
+/** Registers the wake's targets, logs it and closes its outbox row; the caller's `extra` runs in the same transaction. */
+function complete(db: DatabaseSync, row: number, at: string, task: string, bot: string, refs: string[], kind: WakeKind | undefined, targets: WakeTarget[] | undefined, extra?: (db: DatabaseSync) => void): void {
+  tx(db, () => {
+    db.prepare('INSERT INTO bot_wake_log (task, bot, at, ok, refs, kind) VALUES (?, ?, ?, 1, ?, ?)').run(task, bot, at, JSON.stringify(refs), kind ?? null);
+    for (const t of targets ?? []) recordWakeTarget(db, t, at);
+    extra?.(db);
+    db.prepare("UPDATE wake_outbox SET state = 'completed', completed_at = ?, updated_at = ? WHERE id = ?").run(at, at, row);
+  });
+}
+
+/**
+ * Finishes wakes the webhook accepted but a crash left in 'acked': re-registers their stored targets and closes them. Returns how many.
+ * The caller's onDelivered cannot be replayed here; the next identical wake takes the 'acked' path in sendWake and runs it then.
+ */
+export function completeAckedWakes(db: DatabaseSync, at: string): number {
+  const rows = db.prepare("SELECT id, task, bot, kind, refs, targets FROM wake_outbox WHERE state = 'acked' AND completed_at IS NULL").all() as { id: number; task: string; bot: string; kind: WakeKind | null; refs: string; targets: string | null }[];
+  for (const r of rows) complete(db, r.id, at, r.task, r.bot, JSON.parse(r.refs), r.kind ?? undefined, r.targets ? JSON.parse(r.targets) : undefined);
+  return rows.length;
+}
+
+/**
+ * The low-level send, log and register step wakeBot builds on. Sends one wake, crash-safe: the wake is written to wake_outbox before the webhook
+ * is called, marked acked the moment the webhook accepts it, and completed (log row, wake targets, onDelivered) in one transaction.
+ * The webhook itself never throws out; a failed send is logged and returns false. It throws only when the board DB cannot record the wake:
+ * before sending (nothing was sent), or after the webhook accepted it (the row stays 'acked' and the next identical wake completes it without resending).
+ */
 export async function sendWake<P>(a: WakeAttempt<P>): Promise<boolean> {
-  let ok = false;
-  try {
-    ok = await a.send(a.payload);
-  } catch {
-    ok = false;
+  const db = a.db;
+  if (!db) {
+    let ok = false;
+    try { ok = await a.send(a.payload); } catch { /* a thrown send is a failed send */ }
+    console[ok ? 'log' : 'error'](ok ? a.okLine : a.failLine);
+    return ok;
   }
-  try {
-    a.db?.prepare('INSERT INTO bot_wake_log (task, bot, at, ok, refs, kind) VALUES (?, ?, ?, ?, ?, ?)').run(a.task, a.bot, a.at, ok ? 1 : 0, JSON.stringify(a.refs), a.kind ?? null);
-  } catch { /* the ledger never blocks a wake */ }
-  // One wake.sent per ticket the wake names: its refs, its targets, and the payload's item_key and link.
-  if (a.db) {
-    const p = a.payload as Record<string, unknown>;
-    recordEvent(a.db, { ticket: [a.refs, a.targets?.flatMap((t) => [t.item_key, t.label, t.link]), p.item_key, p.link], bot: a.bot, kind: 'wake.sent', at: a.at, detail: { ok, task: a.task, refs: a.refs }, source_key: `wake:${a.task}:${a.bot}:${a.at}` });
+  const key = a.idempotencyKey ?? idemKey(a);
+  const refs = JSON.stringify(a.refs), targets = a.targets ? JSON.stringify(a.targets) : null;
+  const open = db.prepare('SELECT id, state, targets FROM wake_outbox WHERE idem_key = ? AND completed_at IS NULL').get(key) as Outbox | undefined;
+  let ok = open?.state === 'acked';
+  let row = open?.id ?? 0;
+  const p = a.payload as Record<string, unknown>;
+  const event = (ok: boolean) => recordEvent(db, { ticket: [a.refs, a.targets?.flatMap((t) => [t.item_key, t.label, t.link]), p.item_key, p.link], bot: a.bot, kind: 'wake.sent', at: a.at, detail: { ok, task: a.task, refs: a.refs }, source_key: `wake:${a.task}:${a.bot}:${a.at}` });
+  if (!ok) {
+    if (open) db.prepare("UPDATE wake_outbox SET state = 'sending', attempts = attempts + 1, refs = ?, targets = ?, updated_at = ? WHERE id = ?").run(refs, targets, a.at, open.id);
+    else row = Number(db.prepare("INSERT INTO wake_outbox (idem_key, task, bot, kind, refs, targets, state, attempts, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'sending', 1, ?, ?)").run(key, a.task, a.bot, a.kind ?? null, refs, targets, a.at, a.at).lastInsertRowid);
+    let err = '';
+    for (let n = 1, max = a.maxAttempts ?? 1; !ok && n <= max; n++) {
+      if (n > 1) db.prepare('UPDATE wake_outbox SET attempts = attempts + 1 WHERE id = ?').run(row);
+      try { ok = await a.send(a.payload); err = ok ? '' : 'webhook did not accept'; } catch (e) { err = errText(e); }
+    }
+    if (!ok) {
+      db.prepare("UPDATE wake_outbox SET state = 'failed', last_error = ?, updated_at = ? WHERE id = ?").run(err, a.at, row);
+      db.prepare('INSERT INTO bot_wake_log (task, bot, at, ok, refs, kind) VALUES (?, ?, ?, 0, ?, ?)').run(a.task, a.bot, a.at, refs, a.kind ?? null);
+      event(false);
+      console.error(a.failLine);
+      return false;
+    }
+    db.prepare("UPDATE wake_outbox SET state = 'acked', acked_at = ?, updated_at = ?, last_error = NULL WHERE id = ?").run(a.at, a.at, row);
   }
-  if (ok && a.db && a.targets?.length) {
-    try {
-      for (const t of a.targets) recordWakeTarget(a.db, t, a.at);
-    } catch { /* the ledger never blocks a wake */ }
-  }
-  if (ok) console.log(a.okLine);
-  else console.error(a.failLine);
-  return ok;
+  complete(db, row, a.at, a.task, a.bot, a.refs, a.kind, a.targets, a.onDelivered);
+  event(true);
+  console.log(a.okLine);
+  return true;
 }
 
 /** An item to hand a bot, with what wakeBot needs to follow it: the PR it is about (a PR item), its comment id and the head SHA at the wake. */
@@ -140,7 +194,7 @@ export type WakeBotArgs<P> = Omit<WakeAttempt<P>, 'targets' | 'kind' | 'payload'
 /**
  * Sends one wake to one bot: the payload gets `wake`, `items` and the header (src/wake-kind.ts), goes out through the bot's own webhook, is logged,
  * and, when the webhook accepted it, every item becomes its own wake target (kind act: re-woken after 10 minutes; fyi: 30).
- * Never throws; returns whether the webhook accepted it.
+ * Throws only when the board DB cannot record the wake (see sendWake); returns whether the webhook accepted it.
  */
 export async function wakeBot<P extends Record<string, any>>(a: WakeBotArgs<P>): Promise<boolean> {
   const payload = withWake(a.payload, a.kind, a.items);

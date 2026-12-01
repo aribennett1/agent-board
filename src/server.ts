@@ -12,6 +12,7 @@ import { boardVersion } from './version.ts';
 import { startFeedTimer } from './feed.ts';
 import { makeEngineerAttentionWake } from './attention.ts';
 import { makeRewakeSend, startRewakeTimer } from './rewake.ts';
+import { completeAckedWakes } from './bot-wake.ts';
 import { makePrWatchSend, startPrWatchTimer } from './pr-watch.ts';
 import { makeReviewPushSend, startReviewPushTimer } from './review-push-watch.ts';
 import { loadSlackToken, makeSlackReplySend, startSlackReplyTimer } from './slack-replies.ts';
@@ -181,6 +182,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   });
   serve({ fetch: app.fetch, port: cfg.port }, (i) => console.log(`agent-board on :${i.port}${cfg.webhook ? ', wake webhook on' : ', wake webhook off'}`));
   startFeedTimer(db, feed);
+  // Wakes a webhook accepted just before a crash: finish their log row and wake targets without resending (src/bot-wake.ts).
+  completeAckedWakes(db, new Date().toISOString());
   // Answers with no bot reply after 30 minutes: one re-wake of that bot, and a notification for Eric (src/rewake.ts).
   startRewakeTimer(db, makeRewakeSend(db, { envFile }));
   // New comments, reviews and failed checks on Eric's open PRs: one batched Engineer wake every 5 minutes (src/pr-watch.ts). Reads GitHub only.
