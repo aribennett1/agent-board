@@ -144,9 +144,10 @@ test('group is required and must be a ticket key or a PR', () => {
 
 test('card_ref must be a Linear or GitHub URL that matches group', () => {
   const db = fresh();
+  // A ticket group with no link gets the Linear link filled in from the group, not a refusal.
   const missing = ab(db, 'raise', '--bot', 'Planner', JSON.stringify(valid({ id: 'planner-nolink', card_ref: undefined })));
-  assert.equal(missing.code, 2);
-  assert.match(missing.stderr, /card_ref/);
+  assert.equal(missing.code, 0, missing.stderr);
+  assert.match(storedCard(db, 'planner-nolink').card_ref, /^https:\/\/linear\.app\/rows\/issue\/ROWS-\d+$/);
   const wrongTicket = ab(db, 'raise', '--bot', 'Planner', JSON.stringify(valid({ id: 'planner-wrong-ticket', card_ref: 'https://linear.app/rows/issue/ROWS-1/x' })));
   assert.equal(wrongTicket.code, 2);
   assert.match(wrongTicket.stderr, /must match group/);
@@ -163,7 +164,7 @@ test('card_ref must be a Linear or GitHub URL that matches group', () => {
   })));
   assert.equal(wrongNum.code, 2);
   assert.match(wrongNum.stderr, /PR number must match/);
-  assert.deepEqual(boardIds(db), []);
+  assert.deepEqual(boardIds(db), ['planner-nolink']);
 });
 
 test('priority is required and must be high, medium or low', () => {
@@ -239,12 +240,12 @@ test('PR and ticket cards still need their group and matching link', () => {
   assert.equal(noLink.code, 2);
   assert.match(noLink.stderr, /card_ref \(or link\) is required/);
   const ticketNoLink = ab(db, 'raise', '--bot', 'Planner', JSON.stringify(setupCard({ id: 'planner-ticket-nolink', group: 'ROWS-123' })));
-  assert.equal(ticketNoLink.code, 2);
-  assert.match(ticketNoLink.stderr, /card_ref \(or link\) is required/);
+  assert.equal(ticketNoLink.code, 0, ticketNoLink.stderr);
+  assert.equal(storedCard(db, 'planner-ticket-nolink').card_ref, 'https://linear.app/rows/issue/ROWS-123');
   const linkNoGroup = ab(db, 'raise', '--bot', 'Engineer', JSON.stringify(setupCard({ id: 'engineer-link-nogroup', card_ref: 'https://github.com/ROWSHR/app/pull/123' })));
   assert.equal(linkNoGroup.code, 2);
   assert.match(linkNoGroup.stderr, /group is required/);
-  assert.deepEqual(boardIds(db), []);
+  assert.deepEqual(boardIds(db), ['planner-ticket-nolink']);
 });
 
 const storedCard = (db: string, id: string) =>
