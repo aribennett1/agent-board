@@ -11,7 +11,7 @@ import { loadAttentionConfig, loadDbPath } from './config.ts';
 import { migratePrWatch, open } from './db.ts';
 import { prDataAsync } from '../bin/gh-enrich.mjs';
 import { prWatchFound, wakeEvent, wakesAboutToClose } from './telemetry-board.ts';
-import { errText, getLastRateRemaining, ghProbe, ghRun, startAdaptivePoller, startPoller } from './gh.ts';
+import { errText, getLastRateRemaining, ghProbe, ghRun, retryTransientRead, startAdaptivePoller, startPoller } from './gh.ts';
 import { reportFailure } from './failure-hook.ts';
 
 // The ONE detector-to-queue path for PR problems on Eric's open PRs (drafts included): changes requested, comments, failing checks. pr_watch_seen is the
@@ -395,7 +395,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
   if (skipped) return { ...result, skipped };
   const at = now.toISOString();
   const ignore = new Set(ignoreList(deps.ignore));
-  const read = deps.prData ?? ((repo: string, n: number) => prDataAsync(repo, n, 'ROWSHR') as Promise<Json>);
+  const read = deps.prData ?? ((repo: string, n: number) => retryTransientRead(() => prDataAsync(repo, n, 'ROWSHR') as Promise<Json>));
   const prs = await (deps.listPrs ?? ghList)();
   result.prs = prs.length;
   const firstRun = !metaGet(db, 'seeded');

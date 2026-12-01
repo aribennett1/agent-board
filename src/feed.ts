@@ -8,6 +8,7 @@ import { withTelemetryDb } from './telemetry.ts';
 import { gist } from './gist.ts';
 import { classifyPr, type PrFacts, type PrStatus } from './pr-status.ts';
 import { reportFailure } from './failure-hook.ts';
+import { retryTransientRead } from './gh.ts';
 
 // The data behind My tickets, My PRs and Others' PRs. The board server fetches it itself on a timer: GitHub through
 // the gh CLI (GraphQL) and Linear through its GraphQL API with LINEAR_API_KEY. No bot, no AI call and no `ab` command
@@ -27,7 +28,8 @@ export const LINEAR_FEED_ENABLED = false;
 const BODY_MAX = 6000;
 const THREAD_BODY_MAX = 400;
 
-export const ghExec: Gh = (args) => new Promise((resolve, reject) => {
+export const ghExec: Gh = (args) => retryTransientRead(() => ghExecOnce(args));
+const ghExecOnce: Gh = (args) => new Promise((resolve, reject) => {
   const startedAt = Date.now();
   execFile('gh', args, { timeout: 60_000, maxBuffer: 32 << 20 }, (err, stdout, stderr) => {
     subprocessEvent({ category: 'gh', startedAt, code: err ? (typeof err.code === 'number' ? err.code : null) : 0, outBytes: typeof stdout === 'string' ? Buffer.byteLength(stdout) : null, meta: { caller: 'feed', subcommand: args.slice(0, 2).join(' ') } });

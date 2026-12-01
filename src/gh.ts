@@ -18,11 +18,25 @@ function execGh(args: string[], caller: string, subcommand: string, input?: stri
   });
 }
 
-/** Runs `gh <args>` and returns stdout. Read-only callers only; rejects with the first line of stderr. */
+/** A network blip on GitHub's side or ours (dropped connection, TLS timeout, DNS hiccup, 502/503/504): safe to retry a read. */
+export const TRANSIENT_NET = /\bEOF\b|TLS handshake timeout|connection reset|connection refused|i\/o timeout|ECONNRESET|ETIMEDOUT|EAI_AGAIN|no such host|stream error|HTTP 50[234]\b/i;
+/** Read-only retry: a transient network error is tried again after 2 s, then 5 s, before it counts as a failure. Anything else throws at once. */
+export async function retryTransientRead<T>(fn: () => Promise<T>, delaysMs: number[] = [2_000, 5_000]): Promise<T> {
+  for (let i = 0; ; i++) {
+    try { return await fn(); } catch (e) {
+      if (i >= delaysMs.length || !TRANSIENT_NET.test(errText(e))) throw e;
+      await new Promise((r) => setTimeout(r, delaysMs[i]));
+    }
+  }
+}
+
+/** Runs `gh <args>` and returns stdout. Read-only callers only; retries transient network errors; rejects with the first line of stderr. */
 export async function ghRun(args: string[], caller: string, subcommand: string): Promise<string> {
-  const r = await execGh(args, caller, subcommand);
-  if (r.err) throw new Error(String(r.stderr || r.err.message).split('\n')[0].slice(0, 200));
-  return r.stdout;
+  return retryTransientRead(async () => {
+    const r = await execGh(args, caller, subcommand);
+    if (r.err) throw new Error(String(r.stderr || r.err.message).split('\n')[0].slice(0, 200));
+    return r.stdout;
+  });
 }
 
 /** A failed gh api call: the HTTP status when gh reported one, and the clipped error text (gh's stderr plus the API's JSON message). */
