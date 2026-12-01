@@ -128,7 +128,7 @@ export function groupPlanner(items: Ticket[]): Group<Ticket>[] {
   const rules: [string, string, (t: Ticket) => boolean][] = [
     ["you", "Waiting on you", (t) => has(t, "Waiting on you")],
     ["stalled", "Stalled", (t) => !!t.stalled],
-    ["unsent", "Not sent to Planner", (t) => t.received === false],
+    ["unsent", "Not sent to Planner", (t) => !!t.blockers?.includes("Not sent to Planner")],
     ["others", "Waiting on others", (t) => OTHERS.some((b) => has(t, b))],
   ];
   let left = items;

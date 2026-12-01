@@ -128,9 +128,10 @@ describe("Planner view", () => {
       row("ROWS-3", { received: false, stage: "Not started", blockers: ["Not sent to Planner"] }),
       row("ROWS-4", { stalled: true, blockers: ["Waiting on product", "Stalled"] }),
       row("ROWS-5", { stalled: true, blockers: ["Waiting on you", "Waiting on product", "Stalled"] }),
+      row("ROWS-6", { received: false, stage: "Outside Planner", status: "Outside Planner" }),
     ];
     expect(groupPlanner(items).map((g) => [g.title, g.items.map((t) => t.id)])).toEqual([
-      ["Waiting on you", ["ROWS-5"]], ["Stalled", ["ROWS-4"]], ["Not sent to Planner", ["ROWS-3"]], ["Waiting on others", ["ROWS-2"]], ["Moving", ["ROWS-1"]],
+      ["Waiting on you", ["ROWS-5"]], ["Stalled", ["ROWS-4"]], ["Not sent to Planner", ["ROWS-3"]], ["Waiting on others", ["ROWS-2"]], ["Moving", ["ROWS-1", "ROWS-6"]],
     ]);
     expect(plannerCount(items)).toEqual({ you: 1, needs: 2 });
   });

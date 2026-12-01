@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { open } from '../src/db.ts';
 import { ago, plannerGlance, plannerTicketIds } from '../src/planner-glance.ts';
+import { etTime } from '../src/bot-wake.ts';
 import { boardFeed } from '../src/ui-routes.ts';
 import { loadPlannerGlanceConfig } from '../src/config.ts';
 import { SLACK_PREFIX } from '../src/slack-draft.ts';
@@ -264,4 +265,53 @@ test('stalled when Planning or Not started with nobody else to wait on for over 
   assert.equal(e.row().stalled_reason, 'No Planner progress for 1d 1h');
   e.plan('ROWS-9001', '# T\nStatus: waiting on Linear info\n', 26 * 60);
   assert.equal(e.row().stalled, false, 'it waits on Linear info, not Planner');
+});
+
+const linearFile = (e: ReturnType<typeof setup>, tickets: Json[]) => writeFileSync(e.cfg.openTicketsFile, JSON.stringify({ fetched_at: iso(-1), tickets }));
+
+test('not received: started in Linear is Outside Planner with no blockers, not started stays Not started + Not sent to Planner', () => {
+  const e = setup();
+  linearFile(e, [
+    { id: 'ROWS-9100', title: 'Typed started', state: 'Eric doing it', state_type: 'started' },
+    { id: 'ROWS-9101', title: 'Review by state', state: 'In Review' },
+    { id: 'ROWS-9102', title: 'Typed unstarted', state: 'In Progress', state_type: 'unstarted' },
+    { id: 'ROWS-9103', title: 'Backlog by state', state: 'Backlog' },
+    { id: 'ROWS-9104', title: 'Todo by state', state: 'Todo' },
+    { id: 'ROWS-9105', title: 'Typed triage', state: 'Incoming', state_type: 'triage' },
+    { id: 'ROWS-9106', title: 'Typed completed', state: 'Shipped', state_type: 'completed' },
+  ]);
+  const rows = Object.fromEntries(plannerGlance(e.db, e.cfg, e.board, NOW).map((r) => [r.id, r]));
+  for (const id of ['ROWS-9100', 'ROWS-9101']) assert.deepEqual([rows[id].received, rows[id].stage, rows[id].blockers, rows[id].stalled], [false, 'Outside Planner', [], false], id);
+  for (const id of ['ROWS-9102', 'ROWS-9103', 'ROWS-9104', 'ROWS-9105']) assert.deepEqual([rows[id].stage, rows[id].blockers], ['Not started', ['Not sent to Planner']], id);
+  assert.equal(rows['ROWS-9106'], undefined, 'a completed state_type is closed');
+});
+
+test('idle stall only fires while the ticket is not started in Linear (or unknown)', () => {
+  const e = setup();
+  const old = new Date(NOW.getTime() - 30 * 3_600_000);
+  utimesSync(e.cfg.routedFile, old, old);
+  assert.equal(e.row().stalled, true, 'no Linear info');
+  linearFile(e, [{ id: 'ROWS-9001', title: 'T', state: 'In Progress', state_type: 'started' }]);
+  assert.deepEqual([e.row().stalled, e.row().stalled_reason], [false, null], 'built in Linear, not stalled in planning');
+  linearFile(e, [{ id: 'ROWS-9001', title: 'T', state: 'To Do', state_type: 'unstarted' }]);
+  utimesSync(e.cfg.openTicketsFile, new Date(NOW.getTime() + MIN), new Date(NOW.getTime() + MIN));
+  assert.equal(e.row().stalled, true, 'still not started in Linear');
+});
+
+test('stalled by a or b: Waiting on QA is dropped, product stays, and both reasons are joined', () => {
+  const e = setup();
+  const approve = card('planner-ROWS-9001-approve', { group: 'ROWS-9001', raised_by: 'Planner', answer: { answer: 'Send to QA', answered_at: iso(-60) } });
+  const wake = (at: string) => e.db.prepare("INSERT OR REPLACE INTO wake_targets (key, kind, bot, item_key, label, woken_at, retries, state, updated_at) VALUES ('ask:Planner:x', 'ask', 'planner', 'decision:planner-ROWS-9001-approve', 'l', ?, 0, 'waiting', ?)").run(at, at);
+  const board = { decisions: [approve, slackDraft({ answer: { answer: 'send', answered_at: iso(-3000) } })] };
+  const row = () => plannerGlance(e.db, e.cfg, board, NOW)[0];
+  e.log({ op: 'raise', at: iso(-3500), id: 'planner-ROWS-9001-slack', bot: 'Planner' });
+  let r = row();
+  assert.deepEqual([r.stage, r.blockers, r.stalled_reason], ['QA plan review', ['Waiting on product', 'Stalled'], `You answered ${etTime(new Date(iso(-60)))}, no Planner action since`], 'rule a drops QA');
+  wake(iso(-45));
+  r = row();
+  assert.deepEqual(r.blockers, ['Waiting on product', 'Stalled']);
+  assert.equal(r.stalled_reason, `You answered ${etTime(new Date(iso(-60)))}, no Planner action since; Planner was woken ${etTime(new Date(iso(-45)))} and hasn't replied`);
+  e.db.prepare('DELETE FROM wake_targets').run();
+  e.log({ op: 'plan', at: iso(-5), id: 'planner-ROWS-9001-approve' });
+  assert.deepEqual(row().blockers, ['Waiting on product', 'Waiting on QA'], 'Planner acted: QA is the wait again');
 });

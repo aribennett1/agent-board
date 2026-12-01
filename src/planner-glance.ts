@@ -24,11 +24,16 @@ import type { PlannerGlanceConfig } from './config.ts';
 //   plan.md's mtime, whichever is newer. Stalled: Eric's newest answer in the group is newer than that and over 30 minutes old.
 // - Open tickets (Linear): optional open-tickets.json next to the db (config openTicketsFile, AB_OPEN_TICKETS_FILE), refreshed by another
 //   bot, shape {"fetched_at": iso, "tickets": [{"id":"ROWS-1","title":"...","state":"To Do","url":"..."}]} or a bare array of tickets
-//   (see openTickets below). Tickets not Done/Canceled/Duplicate are listed even when Planner never got them (stage "Not started",
-//   blocker "Not sent to Planner"). Without the file only Planner tickets are listed.
+//   (see openTickets below). Tickets not Done/Canceled/Duplicate are listed even when Planner never got them. Each ticket may carry
+//   state_type, Linear's workflow type: triage|backlog|unstarted|started|completed|canceled (completed/canceled are left out). Without
+//   it, a state matching /^(to ?do|backlog|triage)/i means not started and any other state means started. Planner never got it and
+//   it is not started in Linear: stage "Not started", blocker "Not sent to Planner". Planner never got it but it is started in Linear
+//   (In Progress / In Review, built outside Planner): stage "Outside Planner", no blockers. Without the file only Planner tickets are listed.
 // - Blockers: every true signal, in order: Waiting on you (open_cards), Waiting on product, Waiting on QA, Waiting on Linear info, Stalled.
 //   The stage stays the one headline. Stalled is derived: Eric answered and nothing followed for 30 min; Planner was woken (wake_targets)
-//   and has not replied for 30 min; or Planning / Not started with nobody else to wait on and no touch for 24 h.
+//   and has not replied for 30 min (both reasons are kept, joined with "; ", and the ball is in Planner's court so Waiting on QA is
+//   dropped; product questions stay); or Planning / Not started with nobody else to wait on and no touch for 24 h, only while the
+//   ticket is not started in Linear (or Linear state unknown).
 // - Plan files are read once per mtime; the ui_log is scanned once, then only the rows added since.
 
 type Json = Record<string, any>;
@@ -81,9 +86,13 @@ function routedIds(file: string): string[] {
   }
 }
 
-type OpenTicket = { id: string; title: string; state: string; url: string };
+type OpenTicket = { id: string; title: string; state: string; state_type: string; url: string };
 const openCache = new Map<string, { mtime: number; list: OpenTicket[] }>();
 const CLOSED = /^(done|canceled|cancelled|duplicate)$/i;
+const CLOSED_TYPE = /^(completed|canceled)$/i;
+const NOT_STARTED = /^(to ?do|backlog|triage)/i;
+/** Started in Linear: state_type says started, or (no state_type) a state that is not To Do / Backlog / Triage. */
+const isStarted = (t?: OpenTicket) => !!t && (t.state_type ? t.state_type.toLowerCase() === 'started' : !NOT_STARTED.test(t.state));
 
 /** The open-tickets file's tickets that are not closed, or null when the file is missing or unreadable. Read once per mtime. */
 export function openTickets(file: string): OpenTicket[] | null {
@@ -93,8 +102,8 @@ export function openTickets(file: string): OpenTicket[] | null {
     if (hit && hit.mtime === mtime) return hit.list;
     const j = JSON.parse(readFileSync(file, 'utf8'));
     const list = (Array.isArray(j) ? j : j?.tickets ?? [])
-      .filter((t: Json) => typeof t?.id === 'string' && !CLOSED.test(String(t.state ?? '')))
-      .map((t: Json) => ({ id: String(t.id).toUpperCase(), title: String(t.title ?? ''), state: String(t.state ?? ''), url: String(t.url ?? '') }));
+      .filter((t: Json) => typeof t?.id === 'string' && !CLOSED.test(String(t.state ?? '')) && !CLOSED_TYPE.test(String(t.state_type ?? '')))
+      .map((t: Json) => ({ id: String(t.id).toUpperCase(), title: String(t.title ?? ''), state: String(t.state ?? ''), state_type: String(t.state_type ?? '').trim(), url: String(t.url ?? '') }));
     openCache.set(file, { mtime, list });
     return list;
   } catch {
@@ -163,7 +172,7 @@ export function plannerTicketIds(db: DatabaseSync, cfg: PlannerGlanceConfig, b: 
   return [...ids].sort((x, y) => Number(x.slice(5)) - Number(y.slice(5)));
 }
 
-export type PlannerStage = 'Not started' | 'PR open' | 'With Engineer' | 'QA plan review' | 'Waiting on Eric' | 'Waiting on product' | 'Planning';
+export type PlannerStage = 'Not started' | 'Outside Planner' | 'PR open' | 'With Engineer' | 'QA plan review' | 'Waiting on Eric' | 'Waiting on product' | 'Planning';
 
 const LINEAR_INFO = /(?:waiting|need|needs|missing)[^.\n]*(?:linear|ticket (?:info|details|description)|acceptance criteria)/i;
 const PRODUCT_ANSWERED = /product (?:answered|replied)|answered:|replied/i;
@@ -207,7 +216,9 @@ export function plannerGlance(db: DatabaseSync, cfg: PlannerGlanceConfig, b: Jso
     const touch = newest([...keys.map((k) => touches.get(k)), ...threads, plan ? new Date(plan.mtime).toISOString() : null]);
 
     let stage: PlannerStage = 'Planning';
-    if (!received || (!plan && !cards.length && !touch)) stage = 'Not started';
+    const started = isStarted(lin);
+    if (!received) stage = started ? 'Outside Planner' : 'Not started';
+    else if (!plan && !cards.length && !touch) stage = 'Not started';
     if (namesPr(status, id) || cards.some((d) => PULL.test(String(d.card_ref ?? '')))) stage = 'PR open';
     else if (engineer || /hand(?:ed|ing)?\s*(?:off\s*)?(?:over\s*)?to\s+engineer/i.test(status)) stage = 'With Engineer';
     else if (sentToQa) stage = 'QA plan review';
@@ -215,7 +226,7 @@ export function plannerGlance(db: DatabaseSync, cfg: PlannerGlanceConfig, b: Jso
     else if (onProduct) stage = 'Waiting on product';
 
     const blockers: string[] = [];
-    if (!received) blockers.push('Not sent to Planner');
+    if (!received && !started) blockers.push('Not sent to Planner');
     if (openCards.length) blockers.push('Waiting on you');
     if (onProduct) blockers.push('Waiting on product');
     if (stage === 'QA plan review') blockers.push('Waiting on QA');
@@ -225,10 +236,13 @@ export function plannerGlance(db: DatabaseSync, cfg: PlannerGlanceConfig, b: Jso
     const over = (at: string | null, ms: number) => !!at && now.getTime() - Date.parse(at) > ms;
     const wake = woken.find((w) => keys.includes(String(w.item_key)) && over(w.woken_at, STALLED_AFTER_MS) && (!touch || touch <= w.woken_at));
     const idleSince = touch ?? routedAt;
-    let reason: string | null = null;
-    if (ericAt && (!touch || ericAt > touch) && over(ericAt, STALLED_AFTER_MS)) reason = `You answered ${etTime(new Date(ericAt))}, no Planner action since`;
-    else if (wake) reason = `Planner was woken ${etTime(new Date(wake.woken_at))} and hasn't replied${wake.retries > 0 ? ` (reminder ${wake.retries})` : ''}`;
-    else if (received && (stage === 'Planning' || stage === 'Not started') && !blockers.length && over(idleSince, PLANNING_IDLE_MS)) reason = `No Planner progress for ${ago(now.getTime() - Date.parse(idleSince!)).replace(/ ago$/, '')}`;
+    const reasons: string[] = [];
+    if (ericAt && (!touch || ericAt > touch) && over(ericAt, STALLED_AFTER_MS)) reasons.push(`You answered ${etTime(new Date(ericAt))}, no Planner action since`);
+    if (wake) reasons.push(`Planner was woken ${etTime(new Date(wake.woken_at))} and hasn't replied${wake.retries > 0 ? ` (reminder ${wake.retries})` : ''}`);
+    // Planner's court: QA is not what the ticket waits on right now (product threads are separate and stay).
+    if (reasons.length) blockers.splice(0, blockers.length, ...blockers.filter((x) => x !== 'Waiting on QA'));
+    else if (received && !started && (stage === 'Planning' || stage === 'Not started') && !blockers.length && over(idleSince, PLANNING_IDLE_MS)) reasons.push(`No Planner progress for ${ago(now.getTime() - Date.parse(idleSince!)).replace(/ ago$/, '')}`);
+    const reason = reasons.join('; ') || null;
     if (reason) blockers.push('Stalled');
     const stalled = !!reason;
 

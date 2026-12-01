@@ -251,7 +251,7 @@ function PlannerRow({ t }: { t: Ticket }) {
           <span className="live-title">{t.name ?? t.title}</span>
           <span className="live-chips">
             {t.linear_state && <span className="muted">{t.linear_state}</span>}
-            <span className={t.received ? "reason-chip" : "reason-chip warn"}>{t.received ? "Planner has it" : "Not sent to Planner"}</span>
+            {(t.received || t.blockers?.includes("Not sent to Planner")) && <span className={t.received ? "reason-chip" : "reason-chip warn"}>{t.received ? "Planner has it" : "Not sent to Planner"}</span>}
             <span className="status-pill">{t.stage}</span>
             {(t.blockers ?? []).filter((b) => b !== "Not sent to Planner").map((b) => (
               <span key={b} className={b === "Waiting on you" ? "reason-chip needs-you" : b === "Stalled" ? "reason-chip warn" : "reason-chip"}>{b}</span>
