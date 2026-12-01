@@ -22,30 +22,36 @@ const five: BotStatus[] = [
   idle("dr eggbot"),
 ];
 
+const rows = () => within(screen.getByRole("table")).getAllByRole("row").slice(1);
+const cells = (r: HTMLElement) => Array.from(r.children).map((c) => c.textContent);
+
 describe("BotStatusStrip", () => {
-  it("shows one line per bot, working or idle", () => {
+  it("has a heading, column headers and one row per bot, working or idle", () => {
     render(<BotStatusStrip items={five} now={NOW} />);
-    const lines = within(screen.getByLabelText("Bot status")).getAllByRole("listitem");
-    expect(lines.map((l) => l.getAttribute("data-state"))).toEqual(["idle", "working", "idle", "idle", "idle"]);
-    expect(lines[0].textContent).toBe("Grok Botidlewoke —wrote —");
+    expect(screen.getByRole("heading", { name: "What each bot is doing" })).toBeTruthy();
+    expect(screen.getAllByRole("columnheader").map((h) => h.textContent)).toEqual(["Bot", "State", "Working on", "Since", "Last woke", "Last wrote"]);
+    expect(rows().map((r) => r.getAttribute("data-state"))).toEqual(["idle", "working", "idle", "idle", "idle"]);
+    expect(cells(rows()[0])).toEqual(["Grok Bot", "Idle", "—", "—", "—", "—"]);
   });
 
-  it("shows the current item, since, last wake and last write compactly", () => {
+  it("shows state, the current item, since, last wake and last write", () => {
     render(<BotStatusStrip items={five} now={NOW} />);
-    const [, eng, qa] = screen.getAllByRole("listitem");
-    expect(eng.textContent).toContain("on Fix cache");
-    expect(eng.textContent).toContain("for 2h");
-    expect(eng.textContent).toContain("woke 10m ago");
-    expect(eng.textContent).toContain("wrote 25m ago");
+    const [, eng, qa] = rows();
+    expect(cells(eng)).toEqual(["Engineer", "Working", "Fix cache", "2h ago", "10m ago", "25m ago"]);
     expect(within(eng).getByRole("link", { name: "Fix cache" }).getAttribute("href")).toBe("#decision/engineer-1");
-    expect(qa.textContent).toContain("idle");
-    expect(qa.textContent).toContain("woke 3h ago");
+    expect(cells(qa)).toEqual(["QA", "Idle", "—", "—", "3h ago", "3h ago"]);
   });
 
-  it("leaves a non-URL link as plain text and labels a PR", () => {
+  it("puts the exact time in a tooltip", () => {
+    render(<BotStatusStrip items={five} now={NOW} />);
+    const c = within(rows()[1]).getAllByRole("cell");
+    for (const i of [2, 3, 4]) expect(c[i].getAttribute("title")).toBeTruthy();
+  });
+
+  it("leaves a non-URL link as plain text", () => {
     render(<BotStatusStrip items={[idle("QA", { state: "working", current: { title: "PR 12", link: "javascript:x", kind: "pr", since: iso(1) } })]} now={NOW} />);
     expect(screen.queryByRole("link")).toBeNull();
-    expect(screen.getAllByRole("listitem")[0].textContent).toContain("on PR 12");
+    expect(cells(rows()[0])[2]).toBe("PR 12");
   });
 
   it("renders nothing without bot_status", () => {
@@ -55,10 +61,11 @@ describe("BotStatusStrip", () => {
     expect(container.innerHTML).toBe("");
   });
 
-  it("clips a long title on one line and keeps the full text as a tooltip", () => {
+  it("shows a long title in full, wrapping rather than clipping", () => {
     const title = "A very long card title ".repeat(20).trim();
     render(<BotStatusStrip items={[idle("Engineer", { state: "working", current: { title, link: null, kind: "card", since: iso(5) } })]} now={NOW} />);
-    const on = screen.getByTitle(title);
-    expect(on.className).toBe("bot-status-on");
+    const td = screen.getByText(title);
+    expect(td.textContent).toBe(title);
+    expect(td.className).toBe("bot-status-on");
   });
 });

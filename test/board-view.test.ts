@@ -251,7 +251,7 @@ test('?since=<rev> sends only what changed, an empty change when nothing did, an
   assert.equal(d.delta, true);
   assert.equal(d.since, first.rev);
   assert.notEqual(d.version, first.rev);
-  assert.deepEqual(Object.keys(d.set).sort(), ['decisions\u0001qa-new', 'decisions\u0001qa-open']);
+  assert.deepEqual(Object.keys(d.set).sort(), ['bot_status', 'decisions\u0001qa-new', 'decisions\u0001qa-open']);
   assert.deepEqual(d.order.decisions, ['qa-open', 'qa-new']);
   const unknown = await e.get('/__ab/board?since=deadbeef');
   assert.equal(unknown.delta, undefined);
