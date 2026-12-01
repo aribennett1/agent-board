@@ -652,7 +652,7 @@ export function instrumentCli(tool: string, argv: string[], hooks?: CliHooks): {
 // ── board mutations ─────────────────────────────────────────────────────
 /** Lifecycle state a board-document op moves a card or item to (history is the ordered events per id). */
 export const OP_TO_STATE: Record<string, string> = {
-  raise: 'open', assistant: 'open', 'slack-draft': 'open', restore: 'open',
+  raise: 'open', say: 'open', assistant: 'open', 'slack-draft': 'open', restore: 'open',
   answer: 'answered', 'already-answered': 'answered', 'note-pending': 'noted', clear: 'cleared', supersede: 'superseded',
   ask: 'asked', reply: 'replied', 'review-status': 'review_status',
 };

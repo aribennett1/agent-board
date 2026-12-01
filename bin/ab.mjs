@@ -36,6 +36,11 @@
 //     shows a highlighted diff of current_text against post_text, not two full copies. "what_happens_after"
 //     must say what actually happens on GitHub (edit, or delete and re-post), not that the answer only goes to ops.
 //     Recommendations are shown, never preselected. Dr. Assistant cards are not required to have triage fields.
+//   ab say --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." [--ref <card id or PR/ticket link>]
+//                                                      A STATEMENT card: a bot's response that needs no answer (kind "statement" in the same card document).
+//                                                      Prints the new card id (card.decision_id). Text lint like raise: required, 800 chars, 280 per paragraph,
+//                                                      ticket/PR mentions as markdown links. --options/--question and other raise-only flags exit 2. Never counts
+//                                                      as waiting on Eric (isOpen/isYourTurn exclude it); Home shows it in the bot's feed and he dismisses it (ab clear).
 //   ab raise --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> '<json>'
 //                                                      --bot (or raised_by in the JSON) is required. The card id must start
 //                                                      with that bot's prefix: planner-, qa-, engineer-, eggbot-, grok-.
@@ -297,7 +302,7 @@ import { applyQuietSwap, quietSwapText } from "../src/quiet-swap.ts";
 import { contextInBodyError, missingContext, missingContextError, recoverBoardContext, splitBoardContext } from "../src/comment-context.ts";
 import { carryDeclined, declinedForPr, declinedOf } from "../src/declined.ts";
 import { healAnswers, recordResponse } from "../src/answered.ts";
-import { clearNote, isRevise, reaskItem, reraise, retireAnswerAsks, reviseAskId, carryItem } from "../src/card-lifecycle.ts";
+import { clearNote, isRevise, isStatement, reaskItem, reraise, retireAnswerAsks, reviseAskId, carryItem } from "../src/card-lifecycle.ts";
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
 import { backfillAnswers, declinedHit, hydrateRows, isDeclinedRow, migrateCards, storeRows } from "../src/review-rows.ts";
 import { writeDecision } from "../src/review-decline.ts";
@@ -443,6 +448,7 @@ function questionError(q) {
   for (const re of VAGUE) { const m = q.match(re); if (m) return "question: \"" + m[0] + "\" is vague. Name the thing in plain words, for example \"" + EXAMPLE + "\"."; }
   return null;
 }
+const SAY_MAX = 800; // a statement is a short update: same ceiling as a card's context
 const TITLE_EXAMPLE = "for example \"Q3 vendor contract renewal\"";
 function titleError(t) {
   if (typeof t !== "string" || !t.trim()) return "title is required: a short bold topic for the top of the card, " + TITLE_EXAMPLE;
@@ -1082,7 +1088,8 @@ function allFindingsSettled(d, b = {}) {
   });
 }
 // Open Home and Dr. Assistant cards: unanswered, not superseded or stale, and not a fully settled review card.
-const isOpen = (d, b = {}) => !d.answer && !cardStale(d, b) && !allFindingsSettled(d, b);
+// A statement (ab say) needs no answer, so it is never open: check, context, prune and read all see it as closed.
+const isOpen = (d, b = {}) => !isStatement(d) && !d.answer && !cardStale(d, b) && !allFindingsSettled(d, b);
 
 
 const [cmd, ...args] = process.argv.slice(2);
@@ -1422,6 +1429,37 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     ...(isSlackDraft(d) ? { kind: "slack_draft", slack: d.slack } : {}),
     ...(asAssistant ? { section: "assistant", bot: d.bot, rule: d.rule, ...(d.seen ? { seen: d.seen } : {}), ...(d.proposed_fix ? { proposed_fix: d.proposed_fix } : {}), ...(d.fixes ? { fixes: d.fixes } : {}) } : {}),
     footer: "Also on your Action Board: http://" + HOST + ":" + PORT + (asAssistant ? "/#assistant" : "") + " (" + d.id + ")" } }, null, 2));
+} else if (cmd === "say") {
+  // ab say --bot <name> --text "..." [--ref <card id or PR/ticket link>]: a STATEMENT card, a bot's response that needs no answer.
+  // Same card document and lifecycle as raise (kind: "statement"); never counted as waiting on Eric; he dismisses it (ab clear).
+  const NO_QUESTION = ["--options", "--option", "--question", "--multi", "--multiSelect", "--allow-custom", "--priority", "--what-happens-after", "--context", "--title"];
+  for (const a of args) if (NO_QUESTION.includes(a.split("=")[0])) die(2, "say: " + a.split("=")[0] + " is not allowed: a statement has no options and no question (use ab raise to ask Eric something)", "say_has_question");
+  const sayBot = flag(args, "--bot"), sayText = flag(args, "--text"), sayRef = flag(args, "--ref");
+  if (args.length) die(2, "say: unexpected argument " + args[0] + " (usage: ab say --bot <name> --text \"...\" [--ref <card id or PR/ticket link>])", "say_usage");
+  if (!BOARD_BOTS.has(sayBot)) die(2, "say: --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> is required", sayBot === undefined ? "no_bot" : "bad_bot");
+  adoptBot(sayBot);
+  if (typeof sayText !== "string" || !sayText.trim()) die(2, "say: --text is required (what you want Eric to know)", "say_no_text");
+  const text = sayText.trim();
+  if (text.length > SAY_MAX) die(2, "say: text is " + text.length + " chars; keep it to " + SAY_MAX + " or fewer, in short paragraphs or bullets", "say_too_long");
+  const para = paragraphError(text, "text");
+  if (para) die(2, "say: " + para, "long_paragraph");
+  if (words(text).length < 3) die(2, "say: text needs at least 3 plain words besides ids", "say_too_short");
+  const linkErr = cardTicketLinkError({ text });
+  if (linkErr) die(2, "say: " + linkErr, "ticket_link");
+  if (sayRef !== undefined && !(isHttp(sayRef) && !/\s/.test(sayRef)) && !ID_RE.test(sayRef)) die(2, "say: --ref must be an https link (PR or ticket) or the id of a card on the board", "bad_ref");
+  lock();
+  const f = load();
+  if (sayRef !== undefined && !isHttp(sayRef) && !cardKnown(f.b, sayRef)) die(2, "say: --ref " + sayRef + " is not a card on the board; give its link instead", "bad_ref");
+  const now = new Date();
+  const stamp = now.toISOString().replace(/\D/g, "").slice(0, 14);
+  const id = prefixesFor(sayBot)[0] + "say-" + stamp + "-" + Math.random().toString(36).slice(2, 6).padEnd(4, "0");
+  const title = text.split(/\n/)[0].replace(/^\s*(?:[-*]|\d+\.)\s+/, "").slice(0, 60).trim();
+  f.b.decisions.push({ id, title: title || "Update", kind: "statement", text, ...(sayRef !== undefined ? { ref: sayRef } : {}), raised_by: sayBot, created_at: now.toISOString(), updated_at: now.toISOString() });
+  save(f, f.b);
+  const live = await waitServed((b) => b.decisions.some((x) => x.id === id));
+  log({ op: "say", id, live, kind: "statement" });
+  if (!live) die(3, "written to the board but the live board at " + URL_ + " does not serve it. Is the board server running (npm start)?");
+  console.log(JSON.stringify({ ok: true, board: "live", card: { decision_id: id, kind: "statement", text, ...(sayRef !== undefined ? { ref: sayRef } : {}) } }, null, 2));
 } else if (cmd === "answer") {
   const by = flag(args, "--by"), at = flag(args, "--at") || new Date().toISOString(), custom = flag(args, "--custom");
   const action = flag(args, "--action");
@@ -2460,5 +2498,5 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   log({ op: "project-refresh", milestones: r.milestones.length });
   console.log(JSON.stringify({ ok: true, milestones: r.milestones.length, totals, updated_at: updated }));
 } else {
-  die(2, "usage: ab raise|assistant|slack-draft|slack-posted|slack-error|answer|heal-answers|read|context|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|backfill-stamps|backfill-titles|project-refresh (see header of " + process.argv[1] + ")");
+  die(2, "usage: ab raise|say|assistant|slack-draft|slack-posted|slack-error|answer|heal-answers|read|context|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|backfill-stamps|backfill-titles|project-refresh (see header of " + process.argv[1] + ")");
 }

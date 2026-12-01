@@ -127,6 +127,20 @@ A drafted PR review is one stored record (`board.reviews[]`): the Reviews tab sh
 
 Ticket and PR mentions in user-visible fields must be markdown links, not bare ids. Write `[ROWS-1234](https://linear.app/rows/issue/ROWS-1234)` and `[#2019](https://github.com/ROWSHR/<repo>/pull/2019)` (or `[PR 2019](…)`). The card's own ticket or PR (its `group` / `card_ref`) may be named without a second link in the title or body. Mentions of any other ticket or PR, the Slack message text, and `ab notify --text` must be links. Existing stored cards are not rewritten; only new writes are checked.
 
+### `ab say`
+
+```
+ab say --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." [--ref <card id or PR/ticket link>]
+```
+
+Every bot response to the dev lives on the board. A question is a card from `ab raise`; anything that needs no answer is a **statement** card from `ab say`. It prints the new card id (`card.decision_id`, like `ab raise`) and logs the same telemetry (`ab.say` and a `card.say` board mutation).
+
+- **Same card model.** A statement is a row in the one card document with `kind: "statement"` (the `decisions` array in `ui_doc`), with `text`, an optional `ref`, `raised_by` and the usual stamps. No new table and no schema migration: the live DB is untouched, and cards that predate it have no `kind: "statement"`, so nothing about them changes.
+- **Same text lint as `ab raise`, where it applies.** `--text` is required, at most 800 characters, no paragraph over about 280 characters, at least three plain words, and any ticket or PR mention must be a markdown link (`[#1234](https://github.com/...)`). `--ref` is an https link or the id of a card already on the board. `--options`, `--question` and the other raise-only flags are refused with exit 2 (a statement has no options and no question; raise a card to ask something). A refused say writes nothing.
+- **Never "needs you".** `isStatement` and `isYourTurn` (`src/card-lifecycle.ts`) keep a statement out of every count of cards waiting on him: the Home badge and bot sections' open counts, the tab badge and favicon dots, `needsYou`, `ab check`/`ab context`/`ab prune` (it is never open), the PR attention wake (a statement naming a PR does not cover it), My PRs blockers and the Planner ticket glance. It asks nobody anything, so it is never in the re-wake ledger or nudges.
+- **Home.** Each bot's section shows its statements as a compact feed ("Updates"), newest first, five at a time. Each one is the shared card shell with its collapse chevron; long ones start folded. **Dismiss** clears the card the same way any card is cleared (`ab clear`: it leaves the board and is kept as a tombstone, so `ab restore` can bring it back). Nobody is told.
+- Statements are not answered, so `ab prune` moves them to the archive after the usual card age like any closed card.
+
 ### `ab slack-draft`
 
 ```sh

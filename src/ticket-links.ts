@@ -86,7 +86,7 @@ function push(out: [string, string][], field: string, v: unknown): void {
 /** User-visible text on a card, for the write-time link check. Skips group, card_ref, ids. */
 export function visibleFields(d: Json): [string, string][] {
   const out: [string, string][] = [];
-  for (const k of ['title', 'context', 'question', 'what_happens_after', 'joke', 'draft', 'post_text', 'current_text'] as const) {
+  for (const k of ['title', 'text', 'context', 'question', 'what_happens_after', 'joke', 'draft', 'post_text', 'current_text'] as const) {
     push(out, k, d[k]);
   }
   const slack = d.slack && typeof d.slack === 'object' && !Array.isArray(d.slack) ? (d.slack as Json) : null;

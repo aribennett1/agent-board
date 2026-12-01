@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { etTime } from './bot-wake.ts';
-import { isCleared } from './card-lifecycle.ts';
+import { isCleared, isStatement } from './card-lifecycle.ts';
 import type { PlannerGlanceConfig } from './config.ts';
 import { BOARD_BOTS, type BoardBot } from '../ui/src/raisedBy.ts';
 import { readTimeline } from './ticket-events.ts';
@@ -149,7 +149,7 @@ const isGroupOf = (g: unknown, id: string) => same(g, id) || same(g, `ticket:${i
 const newest = (xs: (string | undefined | null)[]) => xs.filter((x): x is string => !!x && Number.isFinite(Date.parse(x))).sort().pop() ?? null;
 const isPlanner = (d: Json) => d.raised_by === 'Planner' || /^planner-/i.test(String(d.id));
 /** A ticket's cards: in its group, or a planner-<ticket>-* id. */
-export const ticketCards = (decisions: Json[], id: string): Json[] => decisions.filter((d) => isGroupOf(d.group, id) || new RegExp(`^planner-${id}-`, 'i').test(String(d.id)));
+export const ticketCards = (decisions: Json[], id: string): Json[] => decisions.filter((d) => !isStatement(d) && (isGroupOf(d.group, id) || new RegExp(`^planner-${id}-`, 'i').test(String(d.id))));
 const isEngineer = (d: Json) => d.raised_by === 'Engineer' || /^engineer-/i.test(String(d.id));
 export const answerText = (d: Json) => [d.answer?.answer_label, d.answer?.custom_text, d.answer?.text, d.answer?.answer].flat().filter((x) => typeof x === 'string').join(' ');
 const NO_PR = /\bno\b[^.\n]*\bPRs?\b/i;
@@ -176,7 +176,7 @@ export function plannerTicketIds(db: DatabaseSync, cfg: PlannerGlanceConfig, b: 
   const ids = new Set(routedIds(cfg.routedFile));
   const since = new Date(now.getTime() - RECENT_MS).toISOString();
   for (const d of Array.isArray(b.decisions) ? b.decisions : []) {
-    if (!isPlanner(d)) continue;
+    if (!isPlanner(d) || isStatement(d)) continue;
     const t = ticketOf(d.group, d.id);
     if (t && (!d.answer && !d.superseded_by && !isCleared(d) || (newest([d.created_at, d.updated_at, d.answer?.answered_at]) ?? '') >= since)) ids.add(t);
   }

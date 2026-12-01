@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { isCleared, noteOf } from './card-lifecycle.ts';
+import { isCleared, isStatement, noteOf } from './card-lifecycle.ts';
 import { isSlackDraft } from './slack-draft.ts';
 import { qaRecordsOf } from './feed.ts';
 import { classifyAllMine, PR_STALLED_AFTER_MS, type MyPrCard, type MyPrCtx, type MyPrRow, type MyPrStatus } from './my-pr-status.ts';
@@ -26,6 +26,7 @@ function tiedCards(pr: Json, decisions: Json[], cleared: Set<string>, replyTs: (
   const me = `${pr.repo}/${pr.number}`.toLowerCase();
   const ticket = ticketIn(pr.title, pr.branch);
   const tied = decisions.filter((d) => {
+    if (isStatement(d)) return false; // a statement waits on nobody: it is never a card tied to the PR
     const ids = [d.card_ref, d.group, d.glance?.pr?.link, d.glance?.pr?.number ? `${d.glance.pr.repo ?? ''}#${d.glance.pr.number}` : null].map((s) => prIdentity(s));
     return ids.includes(me) || (!!ticket && ticketIn(d.group, d.id) === ticket);
   });

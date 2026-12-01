@@ -6,6 +6,7 @@ import { loadAttentionConfig } from './config.ts';
 import { inShabbos } from './rewake.ts';
 import { TICKET_RE } from './ticket-links.ts';
 import { emit } from './telemetry.ts';
+import { isStatement } from './card-lifecycle.ts';
 
 // The feed shows Eric's PRs, but nothing used to turn "a PR needs work" into a prompt: that depended on a bot remembering.
 // After each feed refresh, any of his open PRs that has changes requested, failing checks or open human review threads, and
@@ -130,7 +131,7 @@ function coveredBy(db: DatabaseSync): (n: number) => boolean {
     decisions = row ? hydrateRows(JSON.parse(row.json)).decisions ?? [] : [];
   } catch { /* an unreadable board document covers nothing */ }
   const cleared = new Set((db.prepare('SELECT decision_id FROM ui_derived_state WHERE cleared_at IS NOT NULL').all() as Json[]).map((r) => r.decision_id));
-  const open = decisions.filter((d) => !d.answer && !cleared.has(d.id));
+  const open = decisions.filter((d) => !d.answer && !cleared.has(d.id) && !isStatement(d));
   const text = open.map((d) => [d.id, d.group, d.card_ref, d.title, d.question].filter(Boolean).join(' '));
   return (n) => {
     const re = new RegExp(`(?:#|[/:]|\\bPR\\s+)${n}(?!\\d)`, 'i');

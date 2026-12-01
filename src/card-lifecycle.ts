@@ -38,6 +38,13 @@ export const CARD_KINDS = [
 ] as const;
 export type CardKind = (typeof CARD_KINDS)[number];
 
+/**
+ * A statement card (`ab say`): a bot's response to Eric that needs no answer. It lives in the same card document as every
+ * other card (kind: "statement"), is never on his turn, and only leaves the board when he dismisses it (`ab clear`, the
+ * same cleared state as any card). Every count of cards waiting on him goes through isYourTurn / isOpen, which exclude it.
+ */
+export const isStatement = (d: Json | null | undefined): boolean => d?.kind === 'statement';
+
 const str = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
 const ms = (v: unknown) => {
   const t = Date.parse(str(v));
@@ -157,7 +164,7 @@ export function isCleared(d: Json, local?: unknown): boolean {
 }
 
 /** His turn on a card: not cleared, given this browser's local record for it. Staleness (SHA moved, superseded) is the caller's. */
-export const isYourTurn = (d: Json, local?: unknown): boolean => !isCleared(d, local);
+export const isYourTurn = (d: Json, local?: unknown): boolean => !isStatement(d) && !isCleared(d, local);
 
 /** The key a browser remembers "I just answered this" under: a re-asked card, finding or question gets a new key. */
 export const turnKey = (uid: string, rev?: string): string => (rev ? `${uid}@${rev}` : uid);
