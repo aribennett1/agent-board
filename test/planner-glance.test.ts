@@ -73,9 +73,9 @@ test('"no PR" in the Status line is never PR open from plan.md; the base branch\
     e.plan('ROWS-9001', plan);
     return e.row().stage;
   };
-  assert.equal(stage('# T\nStatus: draft, waiting on product and Alice. Read on origin/dev 54e4244d5 and origin/alice/ROWS-9002-fix (PR #2027). No ROWS-9001 branch, no PR.\n'), 'Waiting on product');
-  for (const no of ['no PR', 'No branch, no PR', 'No ROWS-9001 branch, no PR']) assert.equal(stage(`# T\nStatus: draft. Base is PR #2027. ${no}\n`), 'Planning', no);
-  assert.equal(stage('# T\nStatus: base is origin/alice/ROWS-9002-fix (PR #2027)\n'), 'Planning', 'names another ticket\'s PR');
+  assert.equal(stage('# T\nStatus: draft, waiting on product and Alice. Read on origin/dev 0abc1234d and origin/alice/ROWS-9002-fix (PR #9027). No ROWS-9001 branch, no PR.\n'), 'Waiting on product');
+  for (const no of ['no PR', 'No branch, no PR', 'No ROWS-9001 branch, no PR']) assert.equal(stage(`# T\nStatus: draft. Base is PR #9027. ${no}\n`), 'Planning', no);
+  assert.equal(stage('# T\nStatus: base is origin/alice/ROWS-9002-fix (PR #9027)\n'), 'Planning', 'names another ticket\'s PR');
   assert.equal(stage('# T\nStatus: ROWS-9001 opened PR #2030\n'), 'PR open');
   assert.equal(stage('# T\nStatus: no PR yet\n', { decisions: [card('engineer-ROWS-9001-fix', { group: 'ROWS-9001', card_ref: 'https://github.com/example/repo/pull/2030' })] }), 'PR open', 'a pull-link card_ref still counts');
 });

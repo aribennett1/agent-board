@@ -9,7 +9,7 @@ const T0 = Date.parse('2026-11-26T10:00:00.000Z'); // Thursday 5 AM ET
 const MIN = 60_000;
 const iso = (ms: number) => new Date(ms).toISOString();
 const TAIL = '(This action was performed via scheduled script, not a bot.)';
-const LINK = 'https://github.com/ROWSHR/rows-backend/pull/2027';
+const LINK = 'https://github.com/ROWSHR/rows-backend/pull/9027';
 
 function setup(board: Json = { decisions: [], asks: [] }) {
   const db = open(':memory:');
@@ -26,8 +26,8 @@ function setup(board: Json = { decisions: [], asks: [] }) {
     target: () => db.prepare('SELECT * FROM wake_targets').all() as Json[],
     // A watcher wake accepted by the webhook, as pr-watch records it.
     watcherWake: (at: number, bot: 'Engineer' | 'QA' = 'Engineer', ok = true) =>
-      sendWake({ db, send: async () => ok, payload: {}, task: 'pr-watch', bot: bot.toLowerCase(), at: iso(at), refs: ['rows-backend#2027:failed_check:x'], okLine: 'ok', failLine: 'fail',
-        targets: [{ kind: 'pr', bot, item_key: 'pr:rows-backend/2027', pr: 'rows-backend#2027', link: LINK, label: '#2027 failed check test' }] }),
+      sendWake({ db, send: async () => ok, payload: {}, task: 'pr-watch', bot: bot.toLowerCase(), at: iso(at), refs: ['rows-backend#9027:failed_check:x'], okLine: 'ok', failLine: 'fail',
+        targets: [{ kind: 'pr', bot, item_key: 'pr:rows-backend/9027', pr: 'rows-backend#9027', link: LINK, label: '#9027 failed check test' }] }),
   };
 }
 
@@ -82,25 +82,25 @@ test('a PR wake registers through sendWake; no bot write in 30 minutes wakes the
   assert.equal(p.event, 'bot.rewake');
   assert.equal(p.to_bot, 'Engineer');
   assert.equal(p.link, LINK);
-  assert.match(p.instruction, /Reminder 1 of 3.*#2027 failed check test.*ab reply or ab raise/);
+  assert.match(p.instruction, /Reminder 1 of 3.*#9027 failed check test.*ab reply or ab raise/);
   const [n] = e.notes();
   assert.equal(n.link, LINK);
-  assert.match(n.text, /^Engineer did not act 30 minutes after its last wake\. Woke it again on #2027 failed check test: reminder 1 of 3\. Next retry about 6:\d\d AM ET\./);
+  assert.match(n.text, /^Engineer did not act 30 minutes after its last wake\. Woke it again on #9027 failed check test: reminder 1 of 3\. Next retry about 6:\d\d AM ET\./);
   assert.ok(n.text.endsWith(TAIL));
   const rows = e.db.prepare("SELECT task, bot, ok, refs FROM bot_wake_log ORDER BY id").all() as Json[];
   assert.deepEqual(rows.map((r) => [r.task, r.bot, r.ok]), [['pr-watch', 'engineer', 1], ['rewake', 'engineer', 1]]);
-  assert.deepEqual(JSON.parse(rows[1].refs), ['rows-backend#2027', 'reminder 1']);
+  assert.deepEqual(JSON.parse(rows[1].refs), ['rows-backend#9027', 'reminder 1']);
 });
 
 test('a PR target counts only a write by the woken bot that names the PR', async () => {
   const cases: [string, Json, boolean][] = [
-    ['reply on the PR thread', { at: iso(T0 + 5 * MIN), op: 'reply', key: 'pr:rows-backend/2027', bot: 'Engineer' }, true],
-    ['review-status on the PR', { at: iso(T0 + 5 * MIN), op: 'review-status', pr: 'rows-backend#2027', bot: 'Engineer' }, true],
+    ['reply on the PR thread', { at: iso(T0 + 5 * MIN), op: 'reply', key: 'pr:rows-backend/9027', bot: 'Engineer' }, true],
+    ['review-status on the PR', { at: iso(T0 + 5 * MIN), op: 'review-status', pr: 'rows-backend#9027', bot: 'Engineer' }, true],
     ['raise of a card whose card_ref is the PR', { at: iso(T0 + 5 * MIN), op: 'raise', id: 'engineer-fix', bot: 'Engineer' }, true],
-    ['clear of a card whose id names the PR', { at: iso(T0 + 5 * MIN), op: 'clear', id: 'engineer-pr-2027-push', bot: 'Engineer' }, true],
-    ['another bot', { at: iso(T0 + 5 * MIN), op: 'review-status', pr: 'rows-backend#2027', bot: 'QA' }, false],
+    ['clear of a card whose id names the PR', { at: iso(T0 + 5 * MIN), op: 'clear', id: 'engineer-pr-9027-push', bot: 'Engineer' }, true],
+    ['another bot', { at: iso(T0 + 5 * MIN), op: 'review-status', pr: 'rows-backend#9027', bot: 'QA' }, false],
     ['another PR', { at: iso(T0 + 5 * MIN), op: 'review-status', pr: 'rows-backend#2028', bot: 'Engineer' }, false],
-    ['before the wake', { at: iso(T0 - 5 * MIN), op: 'review-status', pr: 'rows-backend#2027', bot: 'Engineer' }, false],
+    ['before the wake', { at: iso(T0 - 5 * MIN), op: 'review-status', pr: 'rows-backend#9027', bot: 'Engineer' }, false],
   ];
   for (const [name, entry, acted] of cases) {
     const e = setup({ decisions: [card('engineer-fix', { card_ref: LINK })], asks: [] });
@@ -135,14 +135,14 @@ test('PR retries: a refused webhook counts, the 3rd retry says last try, the fin
   e.setOk(false);
   const step = REWAKE_AFTER_MS + MIN;
   await e.run(T0 + step);
-  assert.match(e.notes()[0].text, /^QA's webhook did not accept reminder 1 of 3 on #2027 failed check test\. Next retry about/);
+  assert.match(e.notes()[0].text, /^QA's webhook did not accept reminder 1 of 3 on #9027 failed check test\. Next retry about/);
   e.setOk(true);
   await e.run(T0 + 2 * step);
   await e.run(T0 + 3 * step);
   assert.equal(e.sent.length, 3);
   assert.match(e.notes().filter((n) => !n.cleared_at)[0].text, /Last try\./);
   await e.run(T0 + 4 * step);
-  assert.match(e.notes().filter((n) => !n.cleared_at)[0].text, /^QA never acted on #2027 failed check test after 3 reminders\. You may want to message it directly\./);
+  assert.match(e.notes().filter((n) => !n.cleared_at)[0].text, /^QA never acted on #9027 failed check test after 3 reminders\. You may want to message it directly\./);
   await e.run(T0 + 20 * step);
   assert.equal(e.sent.length, 3);
 });
