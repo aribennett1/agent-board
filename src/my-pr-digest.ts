@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { NOTICE_TAIL, shabbosGate } from './bot-wake.ts';
 import type { PlannerGlanceConfig } from './config.ts';
+import { hasEric } from './my-pr-status.ts';
 import { boardFeed } from './ui-routes.ts';
 
 // One morning notice on the board: the PRs of Eric's that are waiting on him (src/my-pr-status.ts). Off unless AB_MY_PR_DIGEST=1.
@@ -16,7 +17,7 @@ const MAX_LINES = 12;
 const et = (d: Date) => Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', weekday: 'short', year: 'numeric', month: '2-digit', day: '2-digit', hour: 'numeric', hourCycle: 'h23' }).formatToParts(d).map((p) => [p.type, p.value]));
 
 export function digestText(waiting: Json[]): string {
-  const line = (p: Json) => `- [${p.repo} #${p.number} ${String(p.title).replace(/[[\]]/g, '')}](${p.link}): ${p.my_status.blockers[0].label}`;
+  const line = (p: Json) => `- [${p.repo} #${p.number} ${String(p.title).replace(/[[\]]/g, '')}](${p.link}): ${p.my_status.blockers.filter((b: Json) => b.who === 'eric').map((b: Json) => b.label).join('; ')}`;
   const more = waiting.length - MAX_LINES;
   return [`${waiting.length === 1 ? '1 PR is' : `${waiting.length} PRs are`} waiting on you:`, ...waiting.slice(0, MAX_LINES).map(line), ...(more > 0 ? [`and ${more} more on the My PRs tab`] : []), NOTICE_TAIL].join('\n');
 }
@@ -29,7 +30,7 @@ export function runMyPrDigest(db: DatabaseSync, now: Date, opts: { enabled?: boo
   const day = `${t.year}-${t.month}-${t.day}`;
   if ((db.prepare('SELECT value FROM pr_watch_meta WHERE key = ?').get(DAY_KEY) as { value: string } | undefined)?.value === day) return null;
   db.prepare('INSERT INTO pr_watch_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(DAY_KEY, day);
-  const waiting = (boardFeed(db, opts.planner, now).glance.mine as Json[]).filter((p) => p.my_status?.waiting_on === 'eric');
+  const waiting = (boardFeed(db, opts.planner, now).glance.mine as Json[]).filter((p) => p.my_status && hasEric(p.my_status.blockers));
   if (!waiting.length) return null;
   return Number(db.prepare('INSERT INTO ui_notifications (bot, text, link, created_at) VALUES (?, ?, NULL, ?)').run('Grok Bot', digestText(waiting), now.toISOString()).lastInsertRowid);
 }

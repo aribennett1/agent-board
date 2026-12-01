@@ -13,7 +13,7 @@ const row = (n: number, over: Record<string, unknown> = {}) => ({
 function seed() {
   const db = open(':memory:');
   // PR 1 has an open card for Eric, PR 2 only waits on reviewers, PR 3 fails CI.
-  const mine = [row(1), row(2), row(3, { ci: 'failing', checks: { passed: 0, failed: 1, pending: 0, failing: ['lint'] } })];
+  const mine = [row(1, { ci: 'failing', checks: { passed: 0, failed: 1, pending: 0, failing: ['lint'] } }), row(2), row(3, { ci: 'failing', checks: { passed: 0, failed: 1, pending: 0, failing: ['lint'] } })];
   db.prepare("INSERT INTO ui_feed (key, json, updated_at) VALUES ('feed', ?, ?)").run(JSON.stringify({ tickets: [], mine, others: [], github: { ok: true } }), MON_9.toISOString());
   db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, ?)").run(JSON.stringify({ updated_at: MON_9.toISOString(), decisions: [{ id: 'q1', title: 'Push it?', card_ref: 'https://github.com/acme/widgets/pull/1' }], glance: {} }), MON_9.toISOString());
   return db;
@@ -31,8 +31,9 @@ test('at 9 AM ET on a weekday it lists only the PRs waiting on Eric, ends with t
   assert.notEqual(runMyPrDigest(db, MON_9, { enabled: true }), null);
   const [n] = notices(db);
   assert.match(n.text, /^1 PR is waiting on you:/);
-  assert.match(n.text, /\[widgets #1 Change 1\]\(https:\/\/github.com\/acme\/widgets\/pull\/1\): Push it\?/);
+  assert.match(n.text, /\[widgets #1 Change 1\]\(https:\/\/github.com\/acme\/widgets\/pull\/1\): Answer: Push it\?\n/);
   assert.doesNotMatch(n.text, /Change 2|Change 3/);
+  assert.doesNotMatch(n.text, /lint/, 'PR 1 also fails CI, but the notice lists only what waits on Eric');
   assert.ok(n.text.endsWith(NOTICE_TAIL));
   assert.equal(runMyPrDigest(db, new Date(MON_9.getTime() + 30 * 60_000), { enabled: true }), null);
   assert.equal(notices(db).length, 1);

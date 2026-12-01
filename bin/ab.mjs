@@ -131,14 +131,16 @@
 //   ab mypr '<json>' | ab mypr [-] < mine.json      replaces My PRs: [{"repo","number","title","link","state":"draft|ready|approved|
 //                                                      changes requested","ci"?:"passing|failing|pending|none","reviews"?:<int>}] -> {"ok","live","count"}
 //                                                      (ab glance keeps My PRs)
-//   ab pr-status <pr> --waiting-on <eric|product|qa|ci|base|engineer|reviewers> --note "..." [--card <id>] [--bot <name>]
+//   ab pr-status <pr> --waiting-on <eric|product|qa|ci|base|engineer|reviewers>[,...] --note "..." [--card <id>] [--bot <name>]
 //                                                   Engineer: run it whenever you act on one of Eric's PRs. One line on who it waits on and why; the
 //                                                      newest note per PR replaces the older one. <pr>: 2114, #2114, owner/repo#2114 or a pull URL
-//                                                      (default repo ROWSHR/rows-backend). --note is 280 characters or fewer; --card (a card id on the
-//                                                      board) links the note to that card. My PRs shows it as "Engineer: <note> . 2h ago" and uses it
-//                                                      for "Waiting on" only when the board sees nothing itself (failing checks, an open card for Eric,
-//                                                      open review comments, merge conflicts, an unmerged base); a note over a day old, or older than
-//                                                      the PR's last update, shows "may be out of date" -> {"ok","pr","waiting_on","note","card","bot","set_at"}
+//                                                      (default repo ROWSHR/rows-backend). --waiting-on may repeat or be comma separated (a PR can wait on several things).
+//                                                      --note is 280 characters or fewer; --card (a card id on the
+//                                                      board) links the note to that card. My PRs shows it as "Engineer: <note> . 2h ago". What the
+//                                                      board sees itself (failing checks, open cards, conflicts, an unmerged base...) always shows; each
+//                                                      kind of yours that nothing backs shows as its own chip marked from the note, and one the board
+//                                                      contradicts shows small as "the board sees something else". A note over a day old, or older than
+//                                                      the PR's last update, shows "may be out of date" -> {"ok","pr","waiting_on":[...],"note","card","bot","set_at"}
 //   ab reviews [--replace] [-] < drafts.json        upserts drafted reviews by repo+pr: [{"repo","pr","verdict","notes"?,"done"?,
 //                                                      "comments":[{"id","severity":"high|medium|low","title"?,"path","line":<int>|null,
 //                                                      "start_line"?:<int below line, multi-line comment>,"head"?:<sha drafted at>,
@@ -303,7 +305,7 @@ import { adoptBot, boardOp, instrumentCli, openTelemetryDb, setRefusalRule, tele
 import { parseSpikeVerdict, saveSpikeVerdict, SPIKE_VERDICT_USAGE } from "../src/spike-verdict.ts";
 import { parseQaEscape, parseQaRecord, QA_ESCAPE_USAGE, QA_RECORD_USAGE, saveQaEscape, saveQaRecord } from "../src/qa-record.ts";
 import { turnHooks } from "../src/telemetry-turns.ts";
-import { parsePrNote, savePrNote } from "../src/pr-note.ts";
+import { migratePrNotes, parsePrNote, savePrNote } from "../src/pr-note.ts";
 
 // Telemetry (observational only: never changes output or exit codes; src/telemetry.ts, docs/telemetry.md).
 // Bot turns (CURSOR_REQUEST_ID + a bot identity) record whether the board changed per turn: src/telemetry-turns.ts, board DB only.
@@ -323,6 +325,7 @@ function sql() {
   sqlDb = new DatabaseSync(DB_PATH, { timeout: 5000 });
   sqlDb.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
   sqlDb.exec(fs.readFileSync(path.join(ROOT, "schema.sql"), "utf8"));
+  migratePrNotes(sqlDb);
   const cols = sqlDb.prepare("PRAGMA table_info(ui_notifications)").all().map((c) => c.name);
   if (cols.includes("read_at") && !cols.includes("cleared_at")) sqlDb.exec("ALTER TABLE ui_notifications RENAME COLUMN read_at TO cleared_at");
   else if (cols.length && !cols.includes("cleared_at")) sqlDb.exec("ALTER TABLE ui_notifications ADD COLUMN cleared_at TEXT");
