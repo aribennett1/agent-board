@@ -254,7 +254,10 @@
 // serve it (raise only), 4 refused (answered, cleared, or already on the board), 5 unknown id or lock timeout.
 // Stamps: a new raise sets created_at (given or now) and updated_at = created_at ("added" on the card). A re-raise replaces
 // the card in place (same slot), keeps its created_at (a given one is ignored) and sets updated_at = now; so does answer.
-// updated_at is set by ab only, so raise refuses it as input.
+// updated_at is set by ab only, so raise refuses it as input. A re-raise also sets reraised_at = updated_at (an answer moves updated_at
+// too, so only reraised_at says "a new copy"): a "someone already answered" claim from before it no longer closes the card.
+// A re-raise that reopens a card he wrote on before the bot read his words prints them: {"unread_answers":[{id,at,text}]} and a stderr line;
+// the retired ask stays NEW in ab context. (A re-raise never drops an answer: a final one refuses it, a written one stays an ask.)
 // Writes are serialized by a lock dir (board.ts.lock: wait up to 10s then exit 5; stale after 30s) and replace board.ts
 // atomically (unique temp file, fsync, rename). A corrupt board (not exactly one START/END marker) is refused, exit 2.
 // project-refresh uses the same lock and atomic replace on project.ts (lock project.ts.lock).
@@ -1333,7 +1336,14 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   // the ask changed (his old answer asks stay as history under a retired id); an unchanged re-raise keeps his note parked.
   const again = reraise(k >= 0 ? f.b.decisions[k] : undefined, d);
   if (!again.ok) die(4, "refusing: " + d.id + " " + again.reason, again.rule);
-  if (again.reopened) retireAnswerAsks(f.b, d.id);
+  // His answer the bot has not read yet must survive the reopen: raise prints it (unread_answers) and it stays NEW in ab context.
+  let unreadAnswers = [];
+  if (again.reopened) {
+    const readAt = SQL ? sql().prepare("SELECT read_at FROM ui_item_read WHERE item_key = ?").get("decision:" + d.id)?.read_at ?? "" : "";
+    const retired = new Set(retireAnswerAsks(f.b, d.id));
+    unreadAnswers = (f.b.asks ?? []).filter((a) => retired.has(a.id) && readAt < a.at).map((a) => ({ id: a.id, at: a.at, text: a.text }));
+    for (const a of unreadAnswers) console.error("raise: " + d.id + " re-raised before you read his answer (" + a.at + "), verbatim: " + a.text);
+  }
   if (Array.isArray(d.post_comments)) carryPendingBot(k >= 0 ? f.b.decisions[k].post_comments : undefined, d.post_comments, findingNumber, new Date(), true);
   // A re-raise updates the finding's existing row: keep each finding's row reference by number (same file).
   if (k >= 0 && Array.isArray(d.post_comments)) d.post_comments.forEach((c, i) => {
@@ -1362,6 +1372,9 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   delete d.created_at;
   if (created) d.created_at = created;
   d.updated_at = k >= 0 ? new Date().toISOString() : created;
+  // reraised_at moves on a re-raise only (updated_at also moves on an answer): a claim from an earlier copy never closes this one.
+  delete d.reraised_at;
+  if (k >= 0) d.reraised_at = d.updated_at;
   // title goes first after id.
   const { id, title: _t, ...rest } = d;
   const stored = { id, title, ...rest };
@@ -1378,7 +1391,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const live = await waitServed((b) => b.decisions.some((x) => x.id === d.id && !x.answer && x.question === d.question));
   log({ op: asSlack ? "slack-draft" : asAssistant ? "assistant" : "raise", id: d.id, live, ...(d.repeat_of ? { repeat_of: d.repeat_of, card_bot: d.raised_by } : {}) });
   if (!live) die(3, "written to the board but the live board at " + URL_ + " does not serve it. Is the board server running (npm start)? Do NOT send the chat card until this passes.");
-  console.log(JSON.stringify({ ok: true, board: "live", card: {
+  console.log(JSON.stringify({ ok: true, board: "live", ...(unreadAnswers.length ? { unread_answers: unreadAnswers } : {}), card: {
     title, context: d.context, question: d.question, ...(d.details ? { details: detailsText(d.details) } : {}), what_happens_after: d.what_happens_after,
     options: d.options.map((o) => o.label), multiSelect: !!d.multiSelect, allowCustom: d.allowCustom !== false,
     link: d.card_ref, decision_id: d.id, priority: priorityOf(d),

@@ -82,7 +82,8 @@ function threadLines(board: Json, key: string, opts: { clip: number; full: boole
 
 function renderThread(lines: Line[], o: ContextOptions, last: number): string[] {
   if (!lines.length) return [];
-  const shown = o.full ? lines : lines.slice(-last);
+  // A message he sent that the bot has not read is never cut off by the "last N" window.
+  const shown = o.full ? lines : lines.filter((l, i) => l.fresh || i >= lines.length - last);
   const out = shown.map((l) => `    ${stamp(l.at, o.now, o.timeZone)} ${l.fresh ? 'NEW ' : ''}${l.who}: ${indentLines(l.text)}`);
   if (shown.length < lines.length) out.unshift(`    (+${lines.length - shown.length} earlier, see --full)`);
   return out;

@@ -14,7 +14,7 @@ import { hydrateRows } from './review-rows.ts';
 import { deliveryLogEntry } from './deliver.ts';
 import { readFeed, refreshFeed, type FeedDeps } from './feed.ts';
 import { boardDeltas, doneView, liveView, prDetail } from './board-view.ts';
-import { isRevise, reviseAskId, storesAnswer } from './card-lifecycle.ts';
+import { claimClosesCard, isRevise, reviseAskId, storesAnswer } from './card-lifecycle.ts';
 import { randomUUID } from 'node:crypto';
 import { subprocessEvent, webhookDelivery } from './telemetry-board.ts';
 import { ENV_CORRELATION, ENV_PARENT } from './telemetry.ts';
@@ -376,9 +376,11 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
   // Why a write must not be applied: the card it is about is closed (answered, archived, cleared, superseded or gone from the
   // task list). A card the board has never heard of is not refused: the write goes through as it always did.
   const closedCard = (id: string, clientId: string | null): boolean => {
-    // Answered by someone else through this route, whose answer the board document may not show yet.
-    if (db.prepare('SELECT 1 FROM client_writes WHERE decision_id = ? AND final = 1 AND client_id != ?').get(id, clientId ?? '')) return true;
     const d = ((doc(db, 'board')?.decisions ?? []) as Json[]).find((x) => x?.id === id);
+    // Answered by someone else through this route, whose answer the board document may not show yet. A claim made on an
+    // earlier copy of the card (before a re-raise) is history, not an answer to this one (claimClosesCard).
+    const claims = db.prepare('SELECT created_at FROM client_writes WHERE decision_id = ? AND final = 1 AND client_id != ?').all(id, clientId ?? '') as { created_at: string }[];
+    if (claims.some((r) => claimClosesCard(r.created_at, d))) return true;
     if (d) return Boolean(d.superseded_by || d.answer);
     if (derivedTarget(db, id)) return !derivedDecisions(db).some((x) => x.id === id);
     return Boolean(db.prepare('SELECT 1 FROM archive_cards WHERE card_id = ?').get(id));

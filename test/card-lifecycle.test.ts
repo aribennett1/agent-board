@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { open } from '../src/db.ts';
-import { CARD_KINDS, cardKindOf, isCleared, isYourTurn, reraise, saidOf, type CardKind } from '../src/card-lifecycle.ts';
+import { CARD_KINDS, cardKindOf, claimClosesCard, isCleared, isYourTurn, reraise, saidOf, type CardKind } from '../src/card-lifecycle.ts';
 import { recordResponse } from '../src/answered.ts';
 import { splitBoard } from '../src/board-view.ts';
 import { SLACK_PREFIX } from '../src/slack-draft.ts';
@@ -249,4 +249,14 @@ test('every answer path goes through the shared lifecycle: one verdict per paylo
   assert.equal(saidOf({ event: 'review.answer', action: 'post' })?.said, 'answer');
   assert.deepEqual(saidOf({ event: 'decision.answered', action: 'revise', text: ' fix it ', answered_at: 't' }), { said: 'note', at: 't', text: 'fix it', revise: true });
   assert.equal(saidOf({ event: 'decision.clarify' }), null);
+});
+
+test('claimClosesCard: a claim from before a re-raise no longer closes the card; same copy or unknown times still do', () => {
+  const card = { id: 'planner-card-9', reraised_at: '2026-11-30T10:00:00.000Z' };
+  assert.equal(claimClosesCard('2026-11-30T09:59:59.999Z', card), false, 'claim on the old copy');
+  assert.equal(claimClosesCard('2026-11-30T10:00:00.000Z', card), true, 'claim on the current copy');
+  assert.equal(claimClosesCard('2026-11-30T10:05:00.000Z', card), true);
+  assert.equal(claimClosesCard('2026-11-30T09:00:00.000Z', { id: 'planner-card-9' }), true, 'never re-raised');
+  assert.equal(claimClosesCard('2026-11-30T09:00:00.000Z', undefined), true, 'card gone');
+  assert.equal(claimClosesCard('not a time', card), true);
 });
