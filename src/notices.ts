@@ -11,3 +11,11 @@ export function postNotice(db: DatabaseSync, n: NoticeIn): { id: number; created
   notifyEvent(db, { id, bot: n.bot, text: n.text, link, created_at });
   return { id, created_at };
 }
+
+/** Sets cleared_at = at on uncleared ui_notifications rows: every one for "all", else the given id(s); null is a no-op. */
+export function clearNotices(db: DatabaseSync, target: number | null | readonly number[] | 'all', at: string): void {
+  if (target === null) return;
+  if (target === 'all') { db.prepare('UPDATE ui_notifications SET cleared_at = ? WHERE cleared_at IS NULL').run(at); return; }
+  const stmt = db.prepare('UPDATE ui_notifications SET cleared_at = ? WHERE id = ? AND cleared_at IS NULL');
+  for (const id of typeof target === 'number' ? [target] : new Set(target)) stmt.run(at, id);
+}

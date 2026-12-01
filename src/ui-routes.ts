@@ -1,3 +1,4 @@
+import { clearNotices } from './notices.ts';
 import { botStatus } from './bot-status.ts';
 import { execFile } from 'node:child_process';
 import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
@@ -403,19 +404,18 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     if (!b || typeof b !== 'object' || Array.isArray(b)) return fail(400);
     const now = clock.now().toISOString();
     if (b.all === true) {
-      db.prepare('UPDATE ui_notifications SET cleared_at = ? WHERE cleared_at IS NULL').run(now);
+      clearNotices(db, 'all', now);
       return c.json({ ok: true }, 200);
     }
     // A list of ids clears exactly those. An id that is unknown or already cleared is fine and keeps its first cleared_at.
     if (b.ids !== undefined) {
       const ids = b.ids as unknown;
       if (!Array.isArray(ids) || ids.length === 0 || ids.length > MAX_CLEAR_IDS || !ids.every((x) => Number.isInteger(x) && x > 0)) return fail(400);
-      const stmt = db.prepare('UPDATE ui_notifications SET cleared_at = ? WHERE id = ? AND cleared_at IS NULL');
-      for (const id of new Set(ids as number[])) stmt.run(now, id);
+      clearNotices(db, ids as number[], now);
       return c.json({ ok: true }, 200);
     }
     if (!Number.isInteger(b.id) || b.id <= 0) return fail(400);
-    db.prepare('UPDATE ui_notifications SET cleared_at = ? WHERE id = ? AND cleared_at IS NULL').run(now, b.id);
+    clearNotices(db, b.id, now);
     return c.json({ ok: true }, 200);
   });
 

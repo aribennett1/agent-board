@@ -11,7 +11,7 @@ import type { BoardBot } from '../ui/src/raisedBy.ts';
 import { rewakeEvent } from './telemetry-board.ts';
 import { ticketCards } from './planner-glance.ts';
 import { recordEvent } from './ticket-events.ts';
-import { postNotice } from './notices.ts';
+import { clearNotices, postNotice } from './notices.ts';
 import { allPosts } from './bot-posts.ts';
 
 // Wake until acted. A bot that was woken (HTTP 200) may still never take a turn, so every wake is followed until the bot writes on the board.
@@ -235,10 +235,6 @@ const notify = (db: DatabaseSync, text: string, link: string | null, at: string)
   return postNotice(db, { bot: 'Grok Bot', text: clip(text, 800), link, at }).id;
 };
 
-const clearNotice = (db: DatabaseSync, id: number | null, at: string) => {
-  if (id != null) db.prepare('UPDATE ui_notifications SET cleared_at = ? WHERE id = ? AND cleared_at IS NULL').run(at, id);
-};
-
 export function rewakePayload(bot: BoardBot, item: string, key: string, link: string | null, asks: Json[], reminder = 1): RewakePayload {
   return {
     event: 'ask.rewake',
@@ -363,7 +359,7 @@ async function attemptMany(db: DatabaseSync, b: Json, now: Date, send: RewakeSen
     : `${bot}'s webhook did not accept reminder ${n} of ${MAX_RETRIES} on ${what}. ${next} Nothing needed from you. ${NOTICE_TAIL}`;
   const noteId = notify(db, text, group[0].t.link, at);
   for (const g of group) {
-    clearNotice(db, g.t.notification_id, at);
+    clearNotices(db, g.t.notification_id, at);
     db.prepare('UPDATE wake_targets SET retries = ?, woken_at = ?, notification_id = ?, updated_at = ? WHERE key = ?').run(g.n, at, noteId, at, g.t.key);
     rewakeEvent(ok ? 'woken' : 'wake-refused', { askId: g.t.key, bot, itemKey: g.t.item_key, link: g.t.link, attempts: g.n, at });
   }
@@ -390,7 +386,7 @@ async function attempt(db: DatabaseSync, b: Json, now: Date, send: RewakeSend, t
   const text = ok
     ? `${t.bot} did not act ${mins} minutes after its last wake. Woke it again on ${what}: reminder ${n} of ${MAX_RETRIES}. ${next} Nothing needed from you. ${NOTICE_TAIL}`
     : `${t.bot}'s webhook did not accept reminder ${n} of ${MAX_RETRIES} on ${what}. ${next} Nothing needed from you. ${NOTICE_TAIL}`;
-  clearNotice(db, t.notification_id, at);
+  clearNotices(db, t.notification_id, at);
   const noteId = notify(db, text, t.link, at);
   db.prepare('UPDATE wake_targets SET retries = ?, woken_at = ?, notification_id = ?, updated_at = ? WHERE key = ?').run(n, at, noteId, at, t.key);
   rewakeEvent(ok ? 'woken' : 'wake-refused', { askId: t.key, bot: t.bot, itemKey: t.item_key, link: t.link, attempts: n, at });
@@ -402,7 +398,7 @@ async function attempt(db: DatabaseSync, b: Json, now: Date, send: RewakeSend, t
 export function endTarget(db: DatabaseSync, t: Pick<Target, 'key' | 'kind' | 'bot' | 'item_key' | 'label' | 'link' | 'ask_ids' | 'notification_id'>, state: 'acted' | 'closed' | 'gave-up', at: string) {
   db.prepare('UPDATE wake_targets SET state = ?, updated_at = ? WHERE key = ?').run(state, at, t.key);
   if (state === 'acted') recordEvent(db, { ticket: [t.item_key, t.label, t.link], bot: t.bot, kind: 'bot.acted', at, detail: { item: t.item_key }, source_key: `acted:${t.key}:${at}` });
-  if (state !== 'gave-up') clearNotice(db, t.notification_id, at);
+  if (state !== 'gave-up') clearNotices(db, t.notification_id, at);
   if (t.kind === 'ask') for (const id of JSON.parse(t.ask_ids) as string[]) db.prepare("UPDATE ask_rewakes SET state = 'woken-answered', updated_at = ? WHERE ask_id = ? AND state = 'woken'").run(at, id);
   rewakeEvent(state === 'gave-up' ? 'failed' : 'woken-answered', { askId: t.key, bot: t.bot, itemKey: t.item_key, at });
 }
@@ -468,7 +464,7 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
     if (acted) { endTarget(db, t, 'acted', at); continue; }
     if (inShabbos(now) || now.getTime() - Date.parse(t.woken_at) < retryMsOf(t.wake_kind)) continue;
     if (t.retries >= MAX_RETRIES) {
-      clearNotice(db, t.notification_id, at);
+      clearNotices(db, t.notification_id, at);
       // A must-act item is raised to Eric as a card; an fyi item only gets the last notice.
       if (t.wake_kind !== 'act' || !raiseStuck(db, t, now)) notify(db, `${t.bot} never acted on ${t.label} after ${MAX_RETRIES} reminders. You may want to message it directly. ${NOTICE_TAIL}`, t.link, at);
       endTarget(db, t, 'gave-up', at);

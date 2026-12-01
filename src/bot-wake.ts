@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { clearNotices } from './notices.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { deliverToBot, type DeliverOpts } from './deliver.ts';
 import type { BoardBot } from '../ui/src/raisedBy.ts';
@@ -75,7 +76,7 @@ export function recordWakeTarget(db: DatabaseSync, t: WakeTarget, at: string, re
   const key = targetKey(t);
   const old = db.prepare('SELECT notification_id, state FROM wake_targets WHERE key = ?').get(key) as { notification_id: number | null; state: string } | undefined;
   if (old?.state === 'acted') return;
-  if (old?.notification_id != null) db.prepare('UPDATE ui_notifications SET cleared_at = ? WHERE id = ? AND cleared_at IS NULL').run(at, old.notification_id);
+  clearNotices(db, old?.notification_id ?? null, at);
   db.prepare(`INSERT INTO wake_targets (key, kind, bot, item_key, pr, label, link, ask_ids, woken_at, retries, state, notification_id, updated_at, wake_kind, item_kind, item_ref, comment_id, branch_sha_at_wake)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', NULL, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(key) DO UPDATE SET pr = excluded.pr, label = excluded.label, link = excluded.link, ask_ids = excluded.ask_ids, woken_at = excluded.woken_at,
