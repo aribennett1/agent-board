@@ -1377,10 +1377,11 @@ function keyed<T extends NonNullable<Board["glance"][GlanceSection]>[number]>(se
   });
 }
 
-function Row({ item, link, message, children }: { item: BoardItem; link?: string; message: RenderMessage; children: ReactNode }) {
+function Row({ item, link, message, extra, children }: { item: BoardItem; link?: string; message: RenderMessage; extra?: ReactNode; children: ReactNode }) {
   return (
     <li className="row" data-item-id={item.item_id} data-item-section={item.item_section}>
       <Item link={link}>{children}</Item>
+      {extra}
       {message(item)}
     </li>
   );
@@ -1407,9 +1408,9 @@ function GlanceStrip({ glance, renderMessage }: { glance: Board["glance"]; rende
           </Row>
         ))}
       </Panel>
-      <Panel title="Tickets with no PR yet" count={glance.tickets.length}>
+      <Panel title="Planner tickets" count={glance.tickets.length}>
         {keyed("tickets", glance.tickets).map(({ key, item: t, ref }) => (
-          <Row key={key} item={ref} link={t.link} message={renderMessage}>
+          <Row key={key} item={ref} link={t.link} message={renderMessage} extra={t.product_link ? <a className="meta" href={t.product_link} target="_blank" rel="noopener noreferrer">Slack thread</a> : undefined}>
             <span className="title">
               <span className="tid">{t.id}</span>
               {t.title}

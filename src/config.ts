@@ -1,3 +1,4 @@
+import { dirname, join, resolve } from 'node:path';
 import { AUTHORS, type Author } from './db.ts';
 
 export type ServerConfig = { dbPath: string; port: number; githubWebhookSecret: string | null; webhook: WebhookConfig | null; timeZone: string };
@@ -84,5 +85,15 @@ export function loadAttentionConfig(env: Env = process.env): AttentionConfig {
   return {
     wakeEnabled: env.AB_ATTENTION_WAKE?.trim() !== '0',
     engineerAgentId: env.AB_ATTENTION_ENGINEER_AGENT_ID?.trim() || '1814d0ca-75e4-437a-82ec-7ca392aa207c',
+  };
+}
+
+export type PlannerGlanceConfig = { routedFile: string; plansDir: string };
+
+/** Planner ticket glance: the planner-routed file (default planner-routed.txt next to the db) and the plans dir (default /workspace/plans). */
+export function loadPlannerGlanceConfig(env: Env = process.env, dbPath = loadDbPath(env)): PlannerGlanceConfig {
+  return {
+    routedFile: env.AB_PLANNER_ROUTED_FILE?.trim() || join(dirname(resolve(dbPath)), 'planner-routed.txt'),
+    plansDir: env.AB_PLANS_DIR?.trim() || '/workspace/plans',
   };
 }

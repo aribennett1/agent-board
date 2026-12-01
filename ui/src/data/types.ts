@@ -218,7 +218,8 @@ export type Decision = {
 };
 
 export type WaitingItem = { title: string; who: string; link?: string };
-export type Ticket = { id: string; title: string; status: string; link?: string };
+// A Planner ticket row is made by the server (src/planner-glance.ts): status is its stage, product_link the recorded product Slack thread.
+export type Ticket = { id: string; title: string; status: string; link?: string; product_link?: string };
 // Someone else's open PR that involves the user. who says what it waits on ("Your review requested", "Waiting on the author"); link is the PR URL.
 export type OtherPR = { title: string; author: string; who: string; link: string };
 

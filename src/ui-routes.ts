@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import type { Hono } from 'hono';
 import { OWNERS, addNote, getTask, type Clock } from './board.ts';
-import type { WebhookConfig } from './config.ts';
+import type { PlannerGlanceConfig, WebhookConfig } from './config.ts';
+import { plannerGlance } from './planner-glance.ts';
 import { routeWebhook } from './routing.ts';
 import { slimPayload } from './context.ts';
 import { hydrateRows } from './review-rows.ts';
@@ -39,6 +40,8 @@ const AB_EXIT_STATUS: Record<number, number> = { 2: 400, 4: 409, 5: 404 };
 const CLEAR_EXIT_STATUS: Record<number, number> = { 2: 400, 5: 404 };
 
 export type UiOptions = {
+  /** Where the Planner ticket glance reads its ticket list and plans (src/planner-glance.ts). Left out: no Planner rows. */
+  planner?: PlannerGlanceConfig;
   dbPath?: string;
   webhook?: WebhookConfig | null;
   fetchImpl?: (url: string, init: { method: string; headers: Record<string, string>; body: string; signal: AbortSignal }) => Promise<{ ok: boolean; status: number }>;
@@ -186,12 +189,15 @@ function asksWithStatus(db: DatabaseSync, asks: Json[]): Json[] {
 }
 
 /** The board the UI renders: the ab-written document plus derived task decisions and the project tab. */
-export function boardFeed(db: DatabaseSync): Json {
+export function boardFeed(db: DatabaseSync, planner?: PlannerGlanceConfig, now: Date = new Date()): Json {
   const b: Json = doc(db, 'board') ?? EMPTY_BOARD();
   const notifications = db.prepare('SELECT id, bot, text, next_update, link, created_at, cleared_at FROM ui_notifications WHERE cleared_at IS NULL ORDER BY created_at DESC, id DESC').all();
   // My tickets, My PRs and Others' PRs come only from the server's own fetch (src/feed.ts), never from the ab document.
   const f = readFeed(db);
-  const glance = { ...(b.glance ?? {}), tickets: f?.tickets ?? [], mine: f?.mine ?? [], others: f?.others ?? [] };
+  // Planner tickets (stage and last bot touch, src/planner-glance.ts) come first; a Linear feed ticket with the same id is left out.
+  const stages = planner ? plannerGlance(db, planner, b, now) : [];
+  const tickets = [...stages, ...(f?.tickets ?? []).filter((t: Json) => !stages.some((s) => s.id === t.id))];
+  const glance = { ...(b.glance ?? {}), tickets, mine: f?.mine ?? [], others: f?.others ?? [] };
   const feed = f ? { fetched_at: f.fetched_at, github: f.github, linear: f.linear } : null;
   return { ...b, ...(Array.isArray(b.reviews) ? { reviews: b.reviews.map(({ card: _card, ...r }: Json) => r) } : {}), glance, feed, ...(Array.isArray(b.asks) ? { asks: asksWithStatus(db, b.asks) } : {}), decisions: [...(Array.isArray(b.decisions) ? b.decisions : []), ...derivedDecisions(db)], project: doc(db, 'project') ?? EMPTY_PROJECT(), notifications };
 }
@@ -284,7 +290,7 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
   // changed since that one. ?view=all is the whole board, unchanged, for bin/ab.mjs and anything else that reads it.
   // Server-Timing says how long the feed, the slim view and the delta took, so a slow request is visible in DevTools.
   const deltas = boardDeltas();
-  const fullFeed = () => ({ ...boardFeed(db), webhook_configured: Boolean(o.webhook) });
+  const fullFeed = () => ({ ...boardFeed(db, o.planner), webhook_configured: Boolean(o.webhook) });
   const boardHeaders = (parts: string[]) => ({
     'Cache-Control': 'no-store',
     'Server-Timing': parts.join(', '),

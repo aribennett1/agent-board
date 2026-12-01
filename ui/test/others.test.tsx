@@ -84,7 +84,7 @@ describe("Others' PRs with you panel", () => {
 
   it("sits between Waiting on others and Tickets, with its count", async () => {
     await renderApp(base(glance));
-    expect(panelHeadings()).toEqual(["Waiting on others 1", "Others' PRs with you 3", "Tickets with no PR yet 1"]);
+    expect(panelHeadings()).toEqual(["Waiting on others 1", "Others' PRs with you 3", "Planner tickets 1"]);
   });
 
   it("lists review requests first, each row a new-tab link with title, author and who", async () => {
@@ -115,7 +115,7 @@ describe("Others' PRs with you panel", () => {
   it("shows count 0 and Nothing here. when the file has no others", async () => {
     const { others: _, ...old } = glance;
     await renderApp(base(old));
-    expect(panelHeadings()).toEqual(["Waiting on others 1", "Others' PRs with you 0", "Tickets with no PR yet 1"]);
+    expect(panelHeadings()).toEqual(["Waiting on others 1", "Others' PRs with you 0", "Planner tickets 1"]);
     expect(within(othersPanel()).getByText("Nothing here.")).toBeTruthy();
     expect(othersPanel().querySelectorAll("li")).toHaveLength(0);
   });

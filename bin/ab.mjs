@@ -69,6 +69,11 @@
 //                                                      A re-post of the same id updates the open card in place.
 //                                                      -> {"ok","board":"live","card":{...,"section":"assistant","bot","rule",
 //                                                      "seen","proposed_fix","decision_id",...}}
+//   ab slack-posted <card-id> --channel C… --ts 1234.5678 [--permalink https://…] [--bot <name>]
+//                                                      after posting an approved slack-draft: records where it went (channel and
+//                                                      thread ts) on the card and in the log. The board shows "Waiting on product"
+//                                                      on the Planner ticket, and the Slack reply checker (src/slack-replies.ts,
+//                                                      off until AB_SLACK_BOT_TOKEN is set) watches the thread. -> {"ok","id","slack_posted"}
 //   ab slack-draft --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --id <id> --channel-id C… --channel "#name"
 //                                                      --text "..." --why "..." --group ROWS-1234 --card-ref <url>
 //                                                      [--thread ts] [--thread-link url] [--title "..."] [--priority high|medium|low]
@@ -1423,6 +1428,20 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   addTomb({ id, reason, at: new Date().toISOString(), card });
   log({ op: "clear", id });
   console.log(JSON.stringify({ ok: true, status: "cleared", id }));
+} else if (cmd === "slack-posted") {
+  const channel = flag(args, "--channel"), ts = flag(args, "--ts"), permalink = flag(args, "--permalink"), by = flag(args, "--bot") ?? process.env.AGENT_BOT;
+  const id = args[0];
+  if (!id || !channel || !ts || args.length !== 1) die(2, "usage: ab slack-posted <card-id> --channel C… --ts 1234.5678 [--permalink https://…] [--bot <name>]");
+  if (!/^[CGD][A-Z0-9]{8,}$/i.test(channel)) die(2, "slack-posted: --channel must be a Slack channel id (starts with C, G or D)");
+  if (!/^\d+\.\d+$/.test(ts)) die(2, "slack-posted: --ts must look like a Slack timestamp (for example 1732650000.123456)");
+  if (permalink !== undefined && !/^https:\/\//.test(permalink)) die(2, "slack-posted: --permalink must be an https URL");
+  lock(); const f = load(); const d = f.b.decisions.find((x) => x.id === id);
+  if (!d) die(5, "no decision " + id + " on the board");
+  if (!isSlackDraft(d)) die(2, "slack-posted: " + id + " is not a slack_draft card");
+  d.slack_posted = { channel, ts, ...(permalink !== undefined ? { permalink } : {}), at: new Date().toISOString(), ...(BOARD_BOTS.has(by) ? { by } : d.raised_by ? { by: d.raised_by } : {}) };
+  save(f, f.b);
+  log({ op: "slack-posted", id, channel, ts, ...(permalink !== undefined ? { permalink } : {}) });
+  console.log(JSON.stringify({ ok: true, id, slack_posted: d.slack_posted }));
 } else if (cmd === "restore") {
   const id = args[0];
   if (!id || args.length !== 1) die(2, "usage: ab restore <id>");
@@ -2380,5 +2399,5 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   log({ op: "project-refresh", milestones: r.milestones.length });
   console.log(JSON.stringify({ ok: true, milestones: r.milestones.length, totals, updated_at: updated }));
 } else {
-  die(2, "usage: ab raise|assistant|slack-draft|answer|heal-answers|read|context|prune|notify|clear|restore|priority|glance|mypr|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|backfill-stamps|backfill-titles|project-refresh (see header of " + process.argv[1] + ")");
+  die(2, "usage: ab raise|assistant|slack-draft|slack-posted|answer|heal-answers|read|context|prune|notify|clear|restore|priority|glance|mypr|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|backfill-stamps|backfill-titles|project-refresh (see header of " + process.argv[1] + ")");
 }

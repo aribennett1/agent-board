@@ -61,7 +61,7 @@ describe("App", () => {
     await renderApp();
     expect(shownIds()).toEqual(["single", "multi", "closed"]);
     expect(screen.getByRole("heading", { name: /Needs you\s*3/ })).toBeTruthy();
-    for (const name of ["Waiting on others", "Tickets with no PR yet"]) expect(screen.getByRole("heading", { name: new RegExp(name) })).toBeTruthy();
+    for (const name of ["Waiting on others", "Planner tickets"]) expect(screen.getByRole("heading", { name: new RegExp(name) })).toBeTruthy();
     expect(screen.queryByRole("heading", { name: /Parked/ })).toBeNull();
     expect(document.body.textContent).not.toMatch(/parked/i);
     expect(within(card("closed")!).getByRole("textbox", { name: "Your own answer" })).toBeTruthy();

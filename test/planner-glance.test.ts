@@ -1,0 +1,152 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { open } from '../src/db.ts';
+import { ago, plannerGlance, plannerTicketIds } from '../src/planner-glance.ts';
+import { boardFeed } from '../src/ui-routes.ts';
+import { loadPlannerGlanceConfig } from '../src/config.ts';
+import { SLACK_PREFIX } from '../src/slack-draft.ts';
+
+type Json = Record<string, any>;
+const NOW = new Date('2026-11-26T23:00:00.000Z'); // 6:00 PM ET
+const MIN = 60_000;
+const iso = (offsetMin: number) => new Date(NOW.getTime() + offsetMin * MIN).toISOString();
+
+function setup(board: Json = { decisions: [], asks: [] }) {
+  const dir = mkdtempSync(join(tmpdir(), 'ab-planner-'));
+  const plansDir = join(dir, 'plans');
+  mkdirSync(plansDir);
+  const cfg = { routedFile: join(dir, 'planner-routed.txt'), plansDir };
+  const db = open(join(dir, 'board.db'));
+  const plan = (id: string, text: string, ageMin = 24 * 60) => {
+    mkdirSync(join(plansDir, id), { recursive: true });
+    const f = join(plansDir, id, 'plan.md');
+    writeFileSync(f, text);
+    const t = new Date(NOW.getTime() - ageMin * MIN);
+    utimesSync(f, t, t);
+  };
+  const log = (e: Json) => db.prepare('INSERT INTO ui_log (json) VALUES (?)').run(JSON.stringify(e));
+  const row = (id = 'ROWS-9001') => plannerGlance(db, cfg, board, NOW).find((r) => r.id === id)!;
+  return { dir, cfg, db, plan, log, row, board };
+}
+
+const card = (id: string, extra: Json = {}): Json => ({ id, title: id, question: 'Go?', options: [], created_at: iso(-600), ...extra });
+
+test('tickets come from the routed file and the plans dir, deduped and in order', () => {
+  const e = setup();
+  writeFileSync(e.cfg.routedFile, 'ROWS-9002\nROWS-9001 routed to Planner\nnot a ticket\nROWS-9002\n');
+  e.plan('ROWS-9003', '# Third\n');
+  mkdirSync(join(e.cfg.plansDir, 'notes'));
+  assert.deepEqual(plannerTicketIds(e.cfg), ['ROWS-9001', 'ROWS-9002', 'ROWS-9003']);
+  const r = loadPlannerGlanceConfig({ AGENT_BOARD_DB: '/data/x/agent-board.db' });
+  assert.deepEqual(r, { routedFile: '/data/x/planner-routed.txt', plansDir: '/workspace/plans' });
+  assert.deepEqual(loadPlannerGlanceConfig({ AB_PLANNER_ROUTED_FILE: '/a/r.txt', AB_PLANS_DIR: '/a/p' }, '/d/b.db'), { routedFile: '/a/r.txt', plansDir: '/a/p' });
+});
+
+test('stages: first match wins', () => {
+  const stage = (board: Json, plan?: string) => {
+    const e = setup(board);
+    e.plan('ROWS-9001', plan ?? '# Fix Alice\'s export\n');
+    return e.row().stage;
+  };
+  assert.equal(stage({ decisions: [] }), 'Planning');
+  assert.equal(stage({ decisions: [], asks: [] }, '# T\n**Status:** PR #4821 open\n'), 'PR open');
+  assert.equal(stage({ decisions: [] }, '# T\nStatus: No branch, no PR yet\n'), 'Planning');
+  assert.equal(stage({ decisions: [card('engineer-ROWS-9001-fix', { group: 'ROWS-9001', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/4821' })] }), 'PR open');
+  assert.equal(stage({ decisions: [card('engineer-ROWS-9001-fix', { group: 'ROWS-9001', raised_by: 'Engineer' })] }), 'With Engineer');
+  assert.equal(stage({ decisions: [] }, '# T\nStatus: handed to Engineer\n'), 'With Engineer');
+  const approve = card('planner-ROWS-9001-approve', { group: 'ROWS-9001', raised_by: 'Planner', answer: { answer: 'send', answer_label: 'Send to QA', answered_at: iso(-90) } });
+  assert.equal(stage({ decisions: [approve] }), 'QA plan review');
+  assert.equal(stage({ decisions: [{ ...approve, answer: { ...approve.answer, answer_label: "Don't send to QA" } }] }), 'Planning');
+  assert.equal(stage({ decisions: [approve, card('engineer-ROWS-9001-x', { group: 'ROWS-9001', raised_by: 'Engineer' })] }), 'With Engineer', 'an Engineer card beats QA plan review');
+  assert.equal(stage({ decisions: [card('planner-ROWS-9001-q1', { group: 'ROWS-9001', raised_by: 'Planner' })] }), 'Waiting on Eric');
+  assert.equal(stage({ decisions: [card('planner-ROWS-9001-q1', { group: 'ROWS-9001', raised_by: 'Planner', answer: { answer: 'a', answered_at: iso(-5) } })] }), 'Planning');
+  assert.equal(stage({ decisions: [] }, '# T\nStatus: pending product answer\n'), 'Waiting on product');
+  const draft = card('planner-ROWS-9001-slack', { group: 'ROWS-9001', raised_by: 'Planner', kind: 'slack_draft', slack: { channel_id: 'C01234567', channel: '#product', text: SLACK_PREFIX }, answer: { action: 'send', answered_at: iso(-60) } });
+  assert.equal(stage({ decisions: [draft] }), 'Waiting on product');
+  assert.equal(stage({ decisions: [draft, card('planner-ROWS-9001-next', { group: 'ROWS-9001', raised_by: 'Planner', created_at: iso(-30), answer: { answer: 'a', answered_at: iso(-20) } })] }), 'Planning', 'something newer than the sent draft');
+});
+
+test('last bot touch is the newest of log writes, bot thread entries and plan.md mtime; "ago" reads 2h 10m ago', () => {
+  const board = { decisions: [card('planner-ROWS-9001-q1', { group: 'ROWS-9001', raised_by: 'Planner' })], details: { 'decision:planner-ROWS-9001-q1': { thread: [{ from: 'bot', at: iso(-300), text: 'hi' }, { from: 'eric', at: iso(-1), text: 'x' }] } } };
+  const e = setup(board);
+  e.plan('ROWS-9001', '# Alice export\n', 400);
+  assert.equal(e.row().last_bot_touch, iso(-300), 'thread beats the older plan file; Eric\'s entry is not a bot touch');
+  e.log({ at: iso(-130), op: 'reply', key: 'decision:planner-ROWS-9001-q1', bot: 'Planner' });
+  e.log({ at: iso(-10), op: 'reply', key: 'decision:someone-else' });
+  e.log({ at: iso(-5), op: 'answer', id: 'planner-ROWS-9001-q1', by: 'app' });
+  const r = e.row();
+  assert.equal(r.last_bot_touch, iso(-130));
+  assert.match(r.title, /^Alice export · last bot touch 2h 10m ago$/);
+  assert.equal(r.link, 'https://linear.app/rows/issue/ROWS-9001');
+  e.plan('ROWS-9001', '# Alice export\n', 20);
+  assert.equal(e.row().last_bot_touch, iso(-20), 'a newer plan.md wins');
+  assert.equal(ago(0), 'just now');
+  assert.equal(ago(12 * MIN), '12m ago');
+  assert.equal(ago(27 * 60 * MIN), '1d 3h ago');
+});
+
+test('stalled: Eric answered more than 30 minutes ago and no bot touch since', () => {
+  const answered = card('planner-ROWS-9001-q1', { group: 'ROWS-9001', raised_by: 'Planner', answer: { answer: 'a', answered_at: iso(-60) } });
+  const e = setup({ decisions: [answered], asks: [] });
+  e.plan('ROWS-9001', '# Bob checkout\n', 300);
+  const r = e.row();
+  assert.equal(r.stalled, true);
+  assert.match(r.title, /Eric answered 5:00 PM ET, no bot action since$/);
+  assert.match(r.status, /· stalled$/);
+  e.log({ at: iso(-20), op: 'reply', key: 'decision:planner-ROWS-9001-q1' });
+  assert.equal(e.row().stalled, false, 'a bot touch after his answer clears it');
+  const fresh = setup({ decisions: [{ ...answered, answer: { answer: 'a', answered_at: iso(-10) } }], asks: [] });
+  fresh.plan('ROWS-9001', '# Bob checkout\n', 300);
+  assert.equal(fresh.row().stalled, false, 'answered 10 minutes ago: not yet');
+});
+
+test('a recorded product post shows "Waiting on product (asked 5:20 PM ET)" with its permalink', () => {
+  const ts = String(Math.floor(Date.parse('2026-11-26T22:20:00Z') / 1000)) + '.000100';
+  const draft = card('planner-ROWS-9001-slack', { group: 'ROWS-9001', raised_by: 'Planner', kind: 'slack_draft', answer: { action: 'send', answered_at: iso(-45) }, slack_posted: { channel: 'C01234567', ts, permalink: 'https://rows.example.test/archives/C01234567/p1', at: iso(-40) } });
+  const e = setup({ decisions: [draft], asks: [] });
+  e.plan('ROWS-9001', '# Carol pricing\n');
+  const r = e.row();
+  assert.equal(r.stage, 'Waiting on product');
+  assert.match(r.status, /^Waiting on product \(asked 5:20 PM ET\)/);
+  assert.equal(r.product_link, 'https://rows.example.test/archives/C01234567/p1');
+});
+
+test('boardFeed puts the rows first in glance.tickets, and nothing when no planner config is given', () => {
+  const e = setup();
+  e.plan('ROWS-9001', '# Dave\n');
+  assert.equal(boardFeed(e.db).glance.tickets.length, 0);
+  const g = boardFeed(e.db, e.cfg, NOW).glance.tickets;
+  assert.deepEqual(g.map((t: Json) => [t.id, t.status]), [['ROWS-9001', 'Planning']]);
+});
+
+test('ab slack-posted records channel, ts and permalink on the card and in the log; bad input is refused', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ab-posted-'));
+  const dbPath = join(dir, 'board.db');
+  open(dbPath).close();
+  const ab = (...args: string[]) => {
+    try {
+      return { code: 0, out: JSON.parse(execFileSync(process.execPath, ['bin/ab.mjs', ...args], { env: { ...process.env, AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '', AGENT_BOT: '' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })) };
+    } catch (err: any) {
+      return { code: typeof err.status === 'number' ? err.status : 1, out: null };
+    }
+  };
+  const raised = ab('slack-draft', '--bot', 'Planner', '--id', 'planner-rows-9001-slack', '--channel-id', 'C01234567', '--channel', '#product', '--text', `${SLACK_PREFIX}\n\nQuestion for product.`, '--why', 'Planner needs the product answer before the plan is final.', '--group', 'ROWS-9001', '--card-ref', 'https://linear.app/rows/issue/ROWS-9001');
+  assert.equal(raised.code, 0);
+  assert.equal(ab('slack-posted', 'nope', '--channel', 'C01234567', '--ts', '1732650000.123456').code, 5);
+  assert.equal(ab('slack-posted', 'planner-rows-9001-slack', '--channel', 'general', '--ts', '1732650000.123456').code, 2);
+  assert.equal(ab('slack-posted', 'planner-rows-9001-slack', '--channel', 'C01234567', '--ts', 'abc').code, 2);
+  assert.equal(ab('slack-posted', 'planner-rows-9001-slack', '--channel', 'C01234567', '--ts', '1732650000.123456', '--permalink', 'http://x').code, 2);
+  const ok = ab('slack-posted', 'planner-rows-9001-slack', '--bot', 'Planner', '--channel', 'C01234567', '--ts', '1732650000.123456', '--permalink', 'https://rows.example.test/archives/C01234567/p1732650000123456');
+  assert.equal(ok.code, 0);
+  assert.equal(ok.out.slack_posted.channel, 'C01234567');
+  const db = open(dbPath);
+  const doc = JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json).json);
+  assert.deepEqual({ ...doc.decisions[0].slack_posted, at: 'x' }, { channel: 'C01234567', ts: '1732650000.123456', permalink: 'https://rows.example.test/archives/C01234567/p1732650000123456', at: 'x', by: 'Planner' });
+  const logged = (db.prepare('SELECT json FROM ui_log ORDER BY id').all() as Json[]).map((r) => JSON.parse(r.json)).find((l) => l.op === 'slack-posted');
+  assert.equal(logged.ts, '1732650000.123456');
+  assert.equal(logged.id, 'planner-rows-9001-slack');
+});
