@@ -316,3 +316,24 @@ test('stalled by a or b: Waiting on QA is dropped, product stays, and both reaso
   e.log({ op: 'plan', at: iso(-5), id: 'planner-ROWS-9001-approve' });
   assert.deepEqual(row().blockers, ['Waiting on product', 'Waiting on QA'], 'Planner acted: QA is the wait again');
 });
+
+test('PR open: a pr.opened event or a live open PR naming the ticket; the last Status line wins; the row carries its newest open PR', () => {
+  const e = setup();
+  e.plan('ROWS-9001', '# T\nStatus: with Engineer\nmore\nStatus: waiting on product\n');
+  assert.equal(e.row().stage, 'Waiting on product', 'the newest (last) Status line wins');
+  const prs = [
+    { repo: 'widgets', number: 7, link: 'https://github.com/acme/widgets/pull/7', title: 'ROWS-9001: old', state: 'ready', ci: 'failing', updated_at: iso(-300) },
+    { repo: 'widgets', number: 9, link: 'https://github.com/acme/widgets/pull/9', title: 'ROWS-9001: newer', state: 'ready', ci: 'passing', updated_at: iso(-10) },
+    { repo: 'widgets', number: 8, link: 'https://github.com/acme/widgets/pull/8', title: 'ROWS-9999: other', branch: 'x', state: 'draft', ci: 'none', updated_at: iso(-1) },
+  ];
+  const r = plannerGlance(e.db, e.cfg, e.board, NOW, prs).find((x) => x.id === 'ROWS-9001')!;
+  assert.equal(r.stage, 'PR open');
+  assert.deepEqual(r.pr, { number: 9, link: 'https://github.com/acme/widgets/pull/9', repo: 'widgets', state: 'ready', ci: 'passing' });
+  assert.equal(e.row().pr, undefined, 'no live PR, no pr field');
+  e.db.prepare("INSERT INTO ticket_events (ticket, bot, kind, at, detail, source_key) VALUES ('ROWS-9001', NULL, 'pr.opened', ?, '{}', 'k1')").run(iso(-20));
+  assert.equal(e.row().stage, 'PR open', 'a pr.opened event alone is enough');
+  e.db.prepare("INSERT INTO ticket_events (ticket, bot, kind, at, detail, source_key) VALUES ('ROWS-9001', NULL, 'pr.merged', ?, '{}', 'k2')").run(iso(-5));
+  assert.equal(e.row().stage, 'Merged', 'merged with no live open PR: Merged');
+  const live = plannerGlance(e.db, e.cfg, e.board, NOW, prs).find((x) => x.id === 'ROWS-9001')!;
+  assert.equal(live.stage, 'PR open', 'a live open PR still naming the ticket keeps it PR open');
+});

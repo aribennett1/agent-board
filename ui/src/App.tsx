@@ -82,6 +82,7 @@ import { useNow } from "./useNow";
 import { needsYou } from "./visibility";
 import { useNeedsYouBadge } from "./needsYouBadge";
 import { sameSha, staleContext } from "./triage";
+import { isHomeQuestion } from "./cardLifecycle";
 import { TriageQueue } from "./TriageQueue";
 import { WEBHOOK_CONFIGURED } from "./config";
 import { useSidebarWidth } from "./useSidebarWidth";
@@ -515,6 +516,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
   };
   const openDecisions = sortByPriority(
     needsYou(board.decisions, localRecords, staleContext(board))
+      .filter(isHomeQuestion) // Home's list, topics and badge all read this: real questions only
       .map((d) => (priorityOverride[d.id] ? { ...d, priority: priorityOverride[d.id] } : d))
       .filter((d) => !isPerFindingReview(d) || !allFindingsAnswered(d, board.asks, answersForCard(d.id, findingLocals))),
   );

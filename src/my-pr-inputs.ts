@@ -5,7 +5,7 @@ import { qaRecordsOf } from './feed.ts';
 import { classifyAllMine, PR_STALLED_AFTER_MS, type MyPrCard, type MyPrCtx, type MyPrRow, type MyPrStatus } from './my-pr-status.ts';
 import { readPrNotes, prKey } from './pr-note.ts';
 import { shaCovers } from './pr-status.ts';
-import { TICKET_RE } from './ticket-links.ts';
+import { ticketIn } from './ticket-pr-link.ts';
 import { prIdentity } from './ui-modules.ts';
 
 // Reads what the board knows about each of Eric's open PRs (cards, Planner glance, Engineer's notes and wakes, the QA ledger) and
@@ -13,8 +13,6 @@ import { prIdentity } from './ui-modules.ts';
 
 type Json = Record<string, any>;
 
-const TICKET = new RegExp(TICKET_RE.source, 'i');
-const ticketIn = (...xs: unknown[]) => xs.map((x) => (typeof x === 'string' ? TICKET.exec(x)?.[0].toUpperCase() : undefined)).find(Boolean);
 const newest = (xs: (string | null | undefined)[]) => xs.filter((x): x is string => !!x && Number.isFinite(Date.parse(x))).sort().pop() ?? null;
 const isEngineer = (d: Json) => d.raised_by === 'Engineer' || /^engineer-/i.test(String(d.id));
 

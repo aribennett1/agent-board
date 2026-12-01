@@ -8,6 +8,7 @@ import { Badge } from "./Badge";
 import { isBoardBot, botPillClass } from "./raisedBy";
 import { dismissedIds, getSharedOutbox, NOTIFICATIONS_CLEAR_PATH } from "./outbox";
 import { useOutboxItems } from "./useOutboxItems";
+import { CollapseChevron } from "./collapse";
 
 // The notifications feed in the bottom of the sidebar: status notes the bots posted with `ab notify`, as chat bubbles,
 // oldest at the top and newest at the bottom, so a new note lands below what he is reading and nothing shifts. The list
@@ -15,6 +16,7 @@ import { useOutboxItems } from "./useOutboxItems";
 // An X on a bubble, or Dismiss all, clears it through /__ab/notifications/clear. With the shared outbox the dismissal is
 // queued and the note hides at once, so it also works offline and stays hidden after a reload until the board shows it cleared.
 // Without an outbox (standalone) it posts directly.
+// A notice is one title line (clipped with an ellipsis) plus a one-line preview of the body; the chevron, or a click on the text, opens the full text.
 // That call never hits the wake webhook; the bots are not notified. Cleared notes leave the feed.
 
 export const CLEAR_PATH = NOTIFICATIONS_CLEAR_PATH;
@@ -56,6 +58,28 @@ async function postClear(body: { id: number } | { all: true } | { ids: number[] 
 
 export const initial = (bot: string) => (bot.trim()[0] ?? "?").toUpperCase();
 export const avatarClass = (bot: string) => (isBoardBot(bot) ? botPillClass(bot).replace("bot-pill ", "") : "bot-pill-grok");
+
+// The title and body of one notice: clipped to a line each until opened. Missing or empty text renders nothing (the helpers are null-safe).
+function NoticeText({ n }: { n: BoardNotification }) {
+  const [open, setOpen] = useState(false);
+  const title = isCompleteTitle(n.title) ? n.title : "";
+  const body = bodyAfterTitle(n.text, n.title);
+  if (!title && !body) return null;
+  const toggle = (e: { target: EventTarget }) => {
+    if (!(e.target as HTMLElement).closest?.("a,button")) setOpen((o) => !o);
+  };
+  return (
+    <div className={`notice-content${open ? " open" : ""}`} onClick={toggle}>
+      <CollapseChevron collapsed={!open} onToggle={() => setOpen((o) => !o)} label="notification" />
+      {title && (
+        <p className="notice-title">
+          <RichText text={title} k={`nt-${n.id}`} className="md md-frag" />
+        </p>
+      )}
+      {body && <Markdown text={body} className="md notice-text" />}
+    </div>
+  );
+}
 
 export function Notifications({ items, now = new Date() }: { items: BoardNotification[]; now?: Date }) {
   const [hidden, setHidden] = useState<Set<number>>(() => new Set());
@@ -136,12 +160,7 @@ export function Notifications({ items, now = new Date() }: { items: BoardNotific
                   <strong className={`notice-bot ${avatarClass(n.bot)}`}>{n.bot}</strong>
                   <time dateTime={n.created_at}>{noticeTime(n.created_at, now)}</time>
                 </p>
-                {isCompleteTitle(n.title) && (
-                  <p className="notice-title">
-                    <RichText text={n.title} k={`nt-${n.id}`} className="md md-frag" />
-                  </p>
-                )}
-                {bodyAfterTitle(n.text, n.title) && <Markdown text={bodyAfterTitle(n.text, n.title)} className="md notice-text" />}
+                <NoticeText n={n} />
                 {n.next_update && <p className="notice-next">Next update by {n.next_update}</p>}
                 {n.link && (
                   <p className="notice-link">

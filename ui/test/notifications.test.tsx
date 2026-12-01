@@ -250,3 +250,26 @@ describe("a live refresh picks up a new notification", () => {
     expect(screen.getByText("On it.")).toBeTruthy();
   });
 });
+
+describe("Notifications feed: one title line and a one-line preview", () => {
+  const long = "Review done. " + "Many words about the review. ".repeat(20);
+  it("the full text stays in the row but is collapsed until the chevron or the text is clicked", () => {
+    render(<Notifications items={[note(1, { text: long, title: "Review done." })]} now={now} />);
+    const row = document.querySelector<HTMLElement>("[data-notice-id]")!;
+    const content = row.querySelector<HTMLElement>(".notice-content")!;
+    expect(content.classList.contains("open")).toBe(false);
+    expect(row.querySelector(".notice-title")?.textContent).toBe("Review done.");
+    fireEvent.click(within(row).getByRole("button", { name: "Expand notification" }));
+    expect(content.classList.contains("open")).toBe(true);
+    fireEvent.click(row.querySelector(".notice-text")!);
+    expect(content.classList.contains("open")).toBe(false);
+  });
+  it("a link inside the text does not toggle; dismiss still works; missing text and title never throw", () => {
+    render(<Notifications items={[note(1, { text: "See [x](https://example.com/x) now." }), { ...note(2, {}), text: undefined as unknown as string, title: undefined }]} now={now} />);
+    const [a, b] = [...document.querySelectorAll<HTMLElement>("[data-notice-id]")];
+    fireEvent.click(a.querySelector(".notice-text a")!);
+    expect(a.querySelector(".notice-content")!.classList.contains("open")).toBe(false);
+    expect(b.querySelector(".notice-content")).toBeNull();
+    expect(within(b).getByRole("button", { name: "Clear notification" })).toBeTruthy();
+  });
+});

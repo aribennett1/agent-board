@@ -45,6 +45,12 @@ export type CardKind = (typeof CARD_KINDS)[number];
  */
 export const isStatement = (d: Json | null | undefined): boolean => d?.kind === 'statement';
 
+/** Engineer's PR-comment placeholder card (src/pr-comment-card.ts, id engineer-prc-<pr>-<comment id>): it belongs on that PR's row, not on Home. */
+export const isPrCommentPlaceholder = (d: Json | null | undefined): boolean => /^engineer-prc-/i.test(String(d?.id ?? ''));
+
+/** Home lists only cards that ask Eric a real question: not a statement / FYI and not a PR-comment placeholder. The data is untouched. */
+export const isHomeQuestion = (d: Json | null | undefined): boolean => !isStatement(d) && !isPrCommentPlaceholder(d);
+
 const str = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
 const ms = (v: unknown) => {
   const t = Date.parse(str(v));

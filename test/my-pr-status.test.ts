@@ -51,10 +51,11 @@ test('merge conflicts and review comments are Engineer\'s to fix', () => {
   assert.equal(run(pr({ unresolved_count: 1 }), ctx()).blockers[0].label, '1 review comment to deal with');
 });
 
-test('an open card for Eric comes first, links to the card, and covers the review comments', () => {
-  const s = run(pr({ unresolved_count: 2, ci: 'failing', checks: { pending: 0, failed: 1, failing: ['lint'] } }), ctx({ cards: [card('push-ok')] }));
-  assert.deepEqual(s.blockers.map((b) => [b.who, b.label]), [['eric', 'Answer: Card push-ok'], ['ci', 'lint failing']]);
+test('an open card for Eric comes first, links to the card, and review blockers still show next to it, linked to the PR', () => {
+  const s = run(pr({ unresolved_count: 2, state: 'changes requested', changes_requested_by: ['sam'], ci: 'failing', checks: { pending: 0, failed: 1, failing: ['lint'] } }), ctx({ cards: [card('push-ok')] }));
+  assert.deepEqual(s.blockers.map((b) => [b.who, b.label]), [['eric', 'Answer: Card push-ok'], ['ci', 'lint failing'], ['engineer', 'Changes requested by sam'], ['engineer', '2 review comments to deal with']]);
   assert.equal(s.blockers[0].link, '#decision/push-ok');
+  assert.deepEqual(s.blockers.slice(2).map((b) => b.link), ['https://github.com/acme/widgets/pull/12', 'https://github.com/acme/widgets/pull/12']);
   assert.equal(waitRank(s), 0);
 });
 
@@ -94,7 +95,7 @@ test('blockers are a list: one PR can wait on Eric, CI, Engineer, Slack, QA and 
   assert.equal(hasEric(s.blockers), false);
   const withCard = classifyMine(p, { ...c, cards: [posted, card('q', { title: 'Push?', at: ago(8) })] }, NOW, { number: 11, link: base.link });
   assert.equal(withCard.blockers[0].label, 'Answer: Push?');
-  assert.equal(withCard.blockers.length, 7, 'every other blocker stays except the review comments the card covers');
+  assert.equal(withCard.blockers.length, 8, 'every other blocker stays, review comments included');
   assert.equal(waitRank(withCard), 0);
   assert.equal(waitRank(s), 1);
 });

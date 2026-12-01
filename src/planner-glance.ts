@@ -5,6 +5,7 @@ import { isCleared, isStatement } from './card-lifecycle.ts';
 import type { PlannerGlanceConfig } from './config.ts';
 import { BOARD_BOTS, type BoardBot } from '../ui/src/raisedBy.ts';
 import { readTimeline } from './ticket-events.ts';
+import { LINEAR, openPrByTicket, prBrief } from './ticket-pr-link.ts';
 import { nudgeEmphasized, reportedHandoff, ticketProgress } from './ticket-progress.ts';
 
 // A board glance per Planner ticket: its stage and how long since a bot last touched it. Built here from board data and the
@@ -12,9 +13,13 @@ import { nudgeEmphasized, reportedHandoff, ticketProgress } from './ticket-progr
 // - Tickets: every ROWS-n in the planner-routed file, plus tickets with a Planner card on the board (id "planner-..." or raised_by
 //   Planner, its group or id naming the ticket): open ones, and answered or cleared ones up to 14 days old, read from the board doc
 //   and the ui_log raise rows. The plans dir (configurable, src/config.ts) is only read for plan.md of a ticket in that set.
-// - Title: plan.md's first heading if there is one, else the ticket id.
+// - Title: plan.md's first heading if there is one, else the ticket id. With several Status lines in plan.md, the last one is the Status.
+// - pr: {number, link, repo, state, ci} of the ticket's newest open PR in the live PR list (the same rows My PRs shows), when there is one.
 // - Stage, first match wins:
-//   1. "PR open": plan.md's Status line names a PR as this ticket's own ("PR #12", "PR 12", repo#12, a pull link) and does not
+//   0. "Merged": no live open PR names the ticket and its newest pr.* timeline event is pr.merged.
+//   1. "PR open": the ticket's timeline has a pr.opened event, or the live
+//      open PR list (the `prs` argument, from boardFeed) has a PR whose title or branch names the ticket (src/ticket-pr-link.ts), or
+//      plan.md's Status line names a PR as this ticket's own ("PR #12", "PR 12", repo#12, a pull link) and does not
 //      say "no PR" in any form (the base branch's PR named next to "no ROWS-n branch, no PR" is not this ticket's), or a card
 //      in the ticket's group has a card_ref that is a pull link.
 //   2. "With Engineer": a card in the group raised by Engineer, or plan.md's Status line says it was handed to Engineer.
@@ -51,7 +56,6 @@ export const STALLED_AFTER_MS = 30 * 60_000;
 /** One nudge per ticket per 10 minutes (src/board-nudge.ts). */
 export const NUDGE_COOLDOWN_MS = 10 * 60_000;
 export const PLANNING_IDLE_MS = 24 * 3_600_000;
-const LINEAR = 'https://linear.app/rows/issue/';
 const TICKET = /\bROWS-\d+\b/g;
 const PULL = /github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/;
 // Log rows that are a bot writing about a card, a ticket or a group (Eric's answers, clears and priorities are not).
@@ -75,7 +79,7 @@ function readPlan(file: string): Plan | null {
     text = readFileSync(file, 'utf8');
   } catch { /* an unreadable plan is treated as no plan */ }
   const title = /^#\s+(.+)$/m.exec(text)?.[1].trim() ?? '';
-  const status = /^[\s>*_#-]*status\b.*$/im.exec(text)?.[0].replace(/[*_]/g, '').trim() ?? '';
+  const status = [...text.matchAll(/^[\s>*_#-]*status\b.*$/gim)].pop()?.[0].replace(/[*_]/g, '').trim() ?? '';
   const plan = { mtime, title, status };
   planCache.set(file, plan);
   return plan;
@@ -184,7 +188,7 @@ export function plannerTicketIds(db: DatabaseSync, cfg: PlannerGlanceConfig, b: 
   return [...ids].sort((x, y) => Number(x.slice(5)) - Number(y.slice(5)));
 }
 
-export type PlannerStage = 'Not started' | 'Outside Planner' | 'PR open' | 'With Engineer' | 'QA plan review' | 'Waiting on Eric' | 'Waiting on product' | 'Planning';
+export type PlannerStage = 'Not started' | 'Outside Planner' | 'Merged' | 'PR open' | 'With Engineer' | 'QA plan review' | 'Waiting on Eric' | 'Waiting on product' | 'Planning';
 
 const LINEAR_INFO = /(?:waiting|need|needs|missing)[^.\n]*(?:linear|ticket (?:info|details|description)|acceptance criteria)/i;
 /** Blockers that only wait on a person outside the bots; a row with nothing else (and not stalled) has no Nudge. */
@@ -198,7 +202,7 @@ export const lastNudges = (db: DatabaseSync): Map<string, string> =>
 
 /** One row per open ticket: the Planner's tickets plus the open-tickets file's. Keeps the Home panel fields ({id, title, link, status},
  *  stage, last_bot_touch, stalled, product_link) and adds name, received, blockers, open_cards, stalled_reason and linear_state. */
-export function plannerGlance(db: DatabaseSync, cfg: PlannerGlanceConfig, b: Json, now: Date): Json[] {
+export function plannerGlance(db: DatabaseSync, cfg: PlannerGlanceConfig, b: Json, now: Date, prs: Json[] = []): Json[] {
   const decisions: Json[] = Array.isArray(b.decisions) ? b.decisions : [];
   const touches = logState(db).touch;
   const planner = new Set(plannerTicketIds(db, cfg, b, now));
@@ -206,6 +210,7 @@ export function plannerGlance(db: DatabaseSync, cfg: PlannerGlanceConfig, b: Jso
   const replySeen = new Set((db.prepare('SELECT card_id FROM slack_reply_seen').all() as { card_id: string }[]).map((r) => r.card_id));
   const woken: Json[] = (db.prepare("SELECT bot, item_key, woken_at, retries FROM wake_targets WHERE state = 'waiting'").all() as Json[]).map((w) => ({ ...w, bot: BOARD_BOTS.find((b) => b.toLowerCase() === String(w.bot).toLowerCase()) ?? w.bot }));
   const nudges = lastNudges(db);
+  const livePr = openPrByTicket(prs);
   let routedAt: string | null = null;
   try {
     routedAt = new Date(statSync(cfg.routedFile).mtimeMs).toISOString();
@@ -234,20 +239,23 @@ export function plannerGlance(db: DatabaseSync, cfg: PlannerGlanceConfig, b: Jso
     const keys = [`ticket:${id}`, `group:${id}`, ...cards.map((d) => `decision:${d.id}`)];
     const touch = newest([...keys.map((k) => touches.get(k)), ...threads, plan ? new Date(plan.mtime).toISOString() : null]);
 
+    const events = readTimeline(db, id);
+    const pr = livePr.get(id);
     let stage: PlannerStage = 'Planning';
     const started = isStarted(lin);
     if (!received) stage = started ? 'Outside Planner' : 'Not started';
     else if (!plan && !cards.length && !touch) stage = 'Not started';
-    if (namesPr(status, id) || cards.some((d) => PULL.test(String(d.card_ref ?? '')))) stage = 'PR open';
+    const merged = !pr && [...events].reverse().find((e) => e.kind.startsWith('pr.'))?.kind === 'pr.merged';
+    if (merged) stage = 'Merged';
+    else if (pr || events.some((e) => e.kind === 'pr.opened') || namesPr(status, id) || cards.some((d) => PULL.test(String(d.card_ref ?? '')))) stage = 'PR open';
     else if (engineer || /hand(?:ed|ing)?\s*(?:off\s*)?(?:over\s*)?to\s+engineer/i.test(status)) stage = 'With Engineer';
     else if (sentToQa) stage = 'QA plan review';
     else if (openCards.length) stage = 'Waiting on Eric';
     else if (onProduct) stage = 'Waiting on product';
 
     // A bot's own handoff notice (ledger bot.notify, src/ticket-progress.ts reportedHandoff) can only move the stage forward.
-    const events = readTimeline(db, id);
     const rep = received ? reportedHandoff(events) : null;
-    const RANK: Record<string, number> = { 'QA plan review': 1, 'With Engineer': 2, 'PR open': 3 };
+    const RANK: Record<string, number> = { 'QA plan review': 1, 'With Engineer': 2, 'PR open': 3, Merged: 4 };
     const repStage: PlannerStage | null = rep ? (rep.handoff === 'qa_review' ? 'QA plan review' : 'With Engineer') : null;
     let stageSource: string | null = null;
     if (rep && repStage && (RANK[repStage] ?? 0) > (RANK[stage] ?? 0)) {
@@ -295,6 +303,7 @@ export function plannerGlance(db: DatabaseSync, cfg: PlannerGlanceConfig, b: Jso
     out.push({
       nudge: nudge && { ...nudge, emphasized: nudgeEmphasized(events, { stalled, nudge }, now) }, progress: ticketProgress(events, { blockers, stalled }, now),
       nudged: Object.fromEntries(BOARD_BOTS.flatMap((b) => (nudges.has(`${id}|${b}`) ? [[b, nudges.get(`${id}|${b}`)]] : []))), nudged_at: nudgedAt, nudge_ready_at: nudgedAt ? new Date(Date.parse(nudgedAt) + NUDGE_COOLDOWN_MS).toISOString() : null, nudge_unanswered: nudgeUnanswered,
+      ...(pr ? { pr: prBrief(pr) } : {}),
       id, name, title: parts.join(' · '), link: lin?.url || `${LINEAR}${id}`, status: stalled ? `${label} · stalled` : label, stage, ...(stageSource ? { stage_source: stageSource } : {}), received, blockers,
       open_cards, last_bot_touch: touch, stalled, stalled_reason: reason,
       ...(lin ? { linear_state: lin.state } : {}), ...(onProduct && posted?.permalink ? { product_link: posted.permalink } : {}),

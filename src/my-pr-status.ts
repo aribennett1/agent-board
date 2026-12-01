@@ -7,7 +7,7 @@
 //              revise note parked on it is the bot's (engineer, "<Bot> owes a rework: <card>"), not Eric's
 //   eric(held) a draft Eric chose to keep a draft on a card ("You chose: <answer>", linked to the card): shown, never counted as waiting on him
 //   ci         a failing check, one blocker per check name
-//   engineer   merge conflicts; open review comments or changes requested (left out when a card for Eric already covers them)
+//   engineer   merge conflicts; changes requested and unresolved review comments (always listed, linked to the PR, next to any "Answer:" chips)
 //   product    a Slack question is out on a tied card (recorded by ab slack-posted, or a Slack draft Eric answered Send, posted at the
 //              answer time) and no reply is recorded after it and no newer non-Slack card followed ("Waiting on product: <question>",
 //              linked to the permalink, since = posted); a base PR's product wait is inherited ("... (via #n): <question>");
@@ -154,12 +154,11 @@ export function classifyMine(pr: MyPrRow, ctx: MyPrCtx, now: Date, base?: { numb
   if (pr.mergeable === 'CONFLICTING') {
     add({ who: 'engineer', label: base ? `Conflicts with ${prLabel(base.number)}` : 'Merge conflicts with the base branch', ...(base && baseIdle ? { idle: true } : {}) });
   }
-  if (!open.length) {
-    const cr = pr.changes_requested_by ?? [];
-    if (pr.state === 'changes requested') add({ who: 'engineer', label: cr.length ? `Changes requested by ${cr.join(', ')}` : 'Changes requested' });
-    const n = pr.unresolved_count ?? 0;
-    if (n > 0) add({ who: 'engineer', label: `${num(n, 'review comment', 'review comments')} to deal with` });
-  }
+  // Review blockers are additive: they show even when a card for Eric is open, linked to the PR.
+  const cr = pr.changes_requested_by ?? [];
+  if (pr.state === 'changes requested') add({ who: 'engineer', label: cr.length ? `Changes requested by ${cr.join(', ')}` : 'Changes requested', link: pr.link });
+  const unresolved = pr.unresolved_count ?? 0;
+  if (unresolved > 0) add({ who: 'engineer', label: `${num(unresolved, 'review comment', 'review comments')} to deal with`, link: pr.link });
 
   // A Slack question is out with no reply recorded after it and no newer card (other than a Slack draft or nudge) since; else the
   // base PR's product wait carries over; else the Planner ticket waits on product.

@@ -286,3 +286,24 @@ describe("timeline bot names", () => {
     expect(eventText(ev("answer.delivered", null))).toBe("Delivered to Board");
   });
 });
+
+describe("ticket and PR links", () => {
+  it("the Planner row shows plan, the PR number as a link, its state and CI, and whether it merged; no PR means no line", () => {
+    const t = { ...ticket("ROWS-7", "x"), name: "Seven", stage: "PR open", received: true, blockers: [], pr: { number: 2124, link: "https://github.com/acme/widgets/pull/2124", repo: "widgets", state: "ready", ci: "passing" } } as unknown as Ticket;
+    render(<PlannerTickets items={[t, { ...t, id: "ROWS-8", pr: undefined } as Ticket]} linear />);
+    const line = document.querySelector<HTMLElement>('[data-ticket="ROWS-7"] .ticket-pr-line')!;
+    expect(line.textContent).toBe("Plan \u2192 #2124 open, CI passing \u2192 not merged");
+    expect(within(line).getByText("#2124").getAttribute("href")).toBe("https://github.com/acme/widgets/pull/2124");
+    expect(document.querySelector('[data-ticket="ROWS-8"] .ticket-pr-line')).toBeNull();
+  });
+  it("the My PRs row shows its ticket id linked to Linear and the Planner stage, leaving out the redundant PR open", () => {
+    render(<MyPrs items={[pr(5, { ticket: { id: "ROWS-7", link: "https://linear.app/rows/issue/ROWS-7", stage: "Waiting on product" } }), pr(6), pr(7, { ticket: { id: "ROWS-9", link: "https://linear.app/rows/issue/ROWS-9", stage: "PR open" } })]} meta={ok} />);
+    const ref = document.querySelectorAll<HTMLElement>(".ticket-ref");
+    expect(ref).toHaveLength(2);
+    const seven = [...ref].find((r) => r.textContent!.includes("ROWS-7"))!;
+    const nine = [...ref].find((r) => r.textContent!.includes("ROWS-9"))!;
+    expect(within(seven).getByText("ROWS-7").getAttribute("href")).toBe("https://linear.app/rows/issue/ROWS-7");
+    expect(seven.textContent).toContain("Waiting on product");
+    expect(nine.textContent).toBe("ROWS-9");
+  });
+});

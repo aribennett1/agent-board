@@ -35,6 +35,8 @@ export type FeedPr = {
   pr_status?: PrStatus;
   /** What one of Eric's own PRs is waiting on, worked out on each board read (src/my-pr-status.ts). My PRs only. */
   my_status?: MyPrStatus;
+  /** The Planner ticket this PR names: id, Linear link and its Planner stage (src/ticket-pr-link.ts). My PRs only. */
+  ticket?: { id: string; link: string; stage?: string };
   /** Other pending requested reviewers (user logins and team names). */
   other_requested?: string[];
   unresolved?: { author: string; path: string; body: string; url: string }[];
@@ -157,6 +159,16 @@ export const counts = (feed: { tickets: unknown[]; mine: FeedPr[]; others: FeedP
   others: feed.others.length,
   othersAsked: feed.others.filter(isReviewRequested).length,
 });
+
+/** The Planner row's plan -> PR -> merge line, e.g. "Plan → #2124 open, CI passing → not merged"; null when the ticket has no open PR. */
+export function ticketPrLine(t: Pick<Ticket, "pr" | "progress">): { text: string; link: string; number: number; before: string; after: string } | null {
+  if (!t.pr) return null;
+  const ci = t.pr.ci === "none" ? "no CI" : `CI ${t.pr.ci ?? "unknown"}`;
+  const merged = t.progress?.steps.find((s) => s.key === "merged")?.state === "done";
+  const before = "Plan \u2192 ";
+  const after = ` ${t.pr.state === "draft" ? "draft" : "open"}, ${ci} \u2192 ${merged ? "merged" : "not merged"}`;
+  return { text: `${before}#${t.pr.number}${after}`, link: t.pr.link, number: t.pr.number, before, after };
+}
 
 /** "+927 −75" */
 export const linesChanged = (p: Pick<FeedPr, "additions" | "deletions">) => `+${p.additions ?? 0} \u2212${p.deletions ?? 0}`;

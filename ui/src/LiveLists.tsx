@@ -13,7 +13,7 @@ import type { Ticket } from "./data/types";
 import { SplitButton } from "./sendTo";
 import { TicketTimeline } from "./TicketTimeline";
 import { isBoardBot, type BoardBot } from "./raisedBy";
-import { ago, elapsed, groupPlanner, groupMine, groupOthers, groupTickets, isQaDrafted, isReviewRequested, linesChanged, nudgeLabel, nudgeNote, nudgeReadyAt, priorityName, showNudge, type FeedLabel, type FeedMeta, type FeedPr, type FeedTicket, type Group } from "./liveLists";
+import { ago, elapsed, groupPlanner, groupMine, groupOthers, groupTickets, isQaDrafted, isReviewRequested, linesChanged, nudgeLabel, nudgeNote, nudgeReadyAt, priorityName, showNudge, ticketPrLine, type FeedLabel, type FeedMeta, type FeedPr, type FeedTicket, type Group } from "./liveLists";
 
 // My tickets, My PRs and Others' PRs: compact rows grouped under plain headings, filled by the server's own timer.
 // A row shows the facts on two lines; the chevron opens the description and anything left to address.
@@ -113,6 +113,12 @@ function PrRow({ p: raw, others, x }: { p: FeedPr; others: boolean; x: PrExtras 
       <div className="live-main">
         <div className="live-line1">
           <span className="live-ref">{prRef(p.link) ?? `${p.repo} #${p.number}`}</span>
+          {!others && p.ticket && (
+            <span className="ticket-ref">
+              <a href={p.ticket.link} target="_blank" rel="noopener noreferrer">{p.ticket.id}</a>
+              {p.ticket.stage && p.ticket.stage !== "PR open" && <span className="muted"> {p.ticket.stage}</span>}
+            </span>
+          )}
           <a className="live-title" href={p.link} target="_blank" rel="noopener noreferrer">{p.title}</a>
           <span className="live-chips">
             {status && <ReviewStatusBadge status={status} />}
@@ -289,6 +295,7 @@ function PlannerRow({ t }: { t: Ticket }) {
   const [open, setOpen] = useState(false);
   const now = useNow();
   const current = t.progress?.steps.find((s) => s.state === "current");
+  const prLine = ticketPrLine(t);
   return (
     <li className={open ? "live-row ticket-row open" : "live-row ticket-row"} data-ticket={t.id}>
       <button type="button" className="chev-btn row-chev" aria-expanded={open} aria-label={open ? "Collapse" : "Expand"} onClick={() => setOpen((o) => !o)}>
@@ -308,6 +315,11 @@ function PlannerRow({ t }: { t: Ticket }) {
             ))}
           </span>
         </div>
+        {prLine && (
+          <div className="live-line2 ticket-pr-line">
+            <span>{prLine.before}<a href={prLine.link} target="_blank" rel="noopener noreferrer">#{prLine.number}</a>{prLine.after}</span>
+          </div>
+        )}
         <div className="live-line2">
           {t.stalled_reason && <span className="strong">{t.stalled_reason}</span>}
           {current?.at && <span className="strong">{current.label} · {elapsed(now.getTime() - Date.parse(current.at))}</span>}
