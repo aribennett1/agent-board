@@ -319,6 +319,7 @@ import { backfillAnswers, declinedHit, hydrateRows, isDeclinedRow, keepsApproved
 import { writeDecision } from "../src/review-decline.ts";
 import { adoptBot, boardOp, instrumentCli, openTelemetryDb, setRefusalRule, telemetryDbPath, telemetryDisabled } from "../src/telemetry.ts";
 import { logEvent, notifyEvent } from "../src/ticket-events.ts";
+import { confirmPost, postedLine } from "../src/bot-posts.ts";
 import { firstSentence } from "../src/first-sentence.ts";
 import { parseSpikeVerdict, saveSpikeVerdict, SPIKE_VERDICT_USAGE } from "../src/spike-verdict.ts";
 import { parseQaEscape, parseQaRecord, QA_ESCAPE_USAGE, QA_RECORD_USAGE, saveQaEscape, saveQaRecord } from "../src/qa-record.ts";
@@ -779,6 +780,16 @@ const detailsText = (v) => v.flatMap((e) => typeof e === "string" ? ["- " + e]
 
 // rule: a short stable id for a refused raise (telemetry meta.rule on the ab.raise event; never the message text).
 const die = (code, msg, rule) => { if (rule) setRefusalRule(rule); console.error("ab: " + msg); process.exit(code); };
+// The board decides whether a bot posted: re-read the row after the write (src/bot-posts.ts). Unreadable: NOT POSTED, non-zero exit.
+// Readable: the object for stdout's "posted" and ONE POSTED line on stderr.
+const BOARD_URL = () => (process.env.AB_PUBLIC_URL || "http://" + HOST + ":" + PORT).replace(/\/+$/, "");
+function confirmed(kind, id, bot, at) {
+  let p = null;
+  try { p = confirmPost(sql(), kind, String(id), bot, at, BOARD_URL()); } catch { /* unreadable */ }
+  if (!p) die(6, "NOT POSTED: " + kind + " " + id + " is not in the board database after the write. Do not tell Eric it was posted.", "not_posted");
+  return p;
+}
+const announce = (p) => console.error(postedLine(p));
 // Writers take LOCK before load() and hold it until save() is done (released before waiting on the server, or at exit).
 const LOCK = (SQL ? DB_PATH + ".ab" : FILE) + ".lock";
 let held = null;
@@ -1436,11 +1447,13 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
       }
     }
   }
-  save(f, f.b);
+  try { save(f, f.b); } catch (e) { die(6, "NOT POSTED: card " + d.id + " could not be written (" + String(e?.message ?? e).slice(0, 200) + ")", "not_posted"); }
+  const posted = SQL ? confirmed("card", d.id, d.raised_by ?? "", d.reraised_at ?? d.created_at ?? new Date().toISOString()) : null;
   const live = await waitServed((b) => b.decisions.some((x) => x.id === d.id && !x.answer && x.question === d.question));
   log({ op: asSlack ? "slack-draft" : asAssistant ? "assistant" : "raise", id: d.id, live, ...(d.repeat_of ? { repeat_of: d.repeat_of, card_bot: d.raised_by } : {}) });
   if (!live) die(3, "written to the board but the live board at " + URL_ + " does not serve it. Is the board server running (npm start)? Do NOT send the chat card until this passes.");
-  console.log(JSON.stringify({ ok: true, board: "live", ...(unreadAnswers.length ? { unread_answers: unreadAnswers } : {}), card: {
+  if (posted) announce(posted);
+  console.log(JSON.stringify({ ok: true, board: "live", ...(posted ? { posted } : {}), ...(unreadAnswers.length ? { unread_answers: unreadAnswers } : {}), card: {
     title, context: d.context, question: d.question, ...(d.details ? { details: detailsText(d.details) } : {}), what_happens_after: d.what_happens_after,
     options: d.options.map((o) => o.label), multiSelect: !!d.multiSelect, allowCustom: d.allowCustom !== false,
     link: d.card_ref, decision_id: d.id, priority: priorityOf(d),
@@ -1472,11 +1485,15 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (sayRef !== undefined && !isHttp(sayRef) && !cardKnown(f.b, sayRef)) die(2, "say: --ref " + sayRef + " is not a card on the board; give its link instead", "bad_ref");
   const at = new Date().toISOString();
   const title = firstSentence(text);
-  const r = sql().prepare("INSERT INTO ui_notifications (bot, text, link, title, created_at) VALUES (?, ?, ?, ?, ?)").run(sayBot, text, sayRef ?? null, title, at);
-  const id = Number(r.lastInsertRowid);
+  let id;
+  try {
+    id = Number(sql().prepare("INSERT INTO ui_notifications (bot, text, link, title, created_at) VALUES (?, ?, ?, ?, ?)").run(sayBot, text, sayRef ?? null, title, at).lastInsertRowid);
+  } catch (e) { die(6, "NOT POSTED: the notice could not be written (" + String(e?.message ?? e).slice(0, 200) + ")", "not_posted"); }
+  const posted = confirmed("notice", id, sayBot, at);
   notifyEvent(sql(), { id, bot: sayBot, text, link: sayRef ?? null, created_at: at });
   log({ op: "say", id, kind: "notice" });
-  console.log(JSON.stringify({ ok: true, id, bot: sayBot, title, text, ref: sayRef ?? null, created_at: at }));
+  announce(posted);
+  console.log(JSON.stringify({ ok: true, posted, id, bot: sayBot, title, text, ref: sayRef ?? null, created_at: at }));
 } else if (cmd === "answer") {
   const by = flag(args, "--by"), at = flag(args, "--at") || new Date().toISOString(), custom = flag(args, "--custom");
   const action = flag(args, "--action");

@@ -174,3 +174,18 @@ test('the re-wake goes to the bot\'s own webhook (Grok Bot to its board webhook)
   assert.doesNotMatch(logged, /secret|example\.test/);
   assert.match(logged, /"event":"ask.rewake","item_key":"pr:rows-backend\/1994"/);
 });
+
+test('an ab say notification linking the card counts as acting; one with no ref does not', async () => {
+  for (const [link, acted] of [['c1', true], [null, false], ['c-other', false]] as const) {
+    const e = setup({ decisions: [card('c1')], asks: [answer('c1', T0)] });
+    e.db.prepare('INSERT INTO ui_notifications (bot, text, link, title, created_at) VALUES (?, ?, ?, ?, ?)').run('Engineer', 'Pushed the change as asked.', link, 'Pushed the change as asked.', iso(T0 + MIN));
+    await e.run(T0 + REWAKE_AFTER_MS + MIN);
+    assert.equal(e.sent.length, acted ? 0 : 1, String(link));
+  }
+  // A say by another bot, or one made before the wake, does not count either.
+  const e = setup({ decisions: [card('c1')], asks: [answer('c1', T0)] });
+  e.db.prepare('INSERT INTO ui_notifications (bot, text, link, created_at) VALUES (?, ?, ?, ?)').run('QA', 'Pushed the change as asked.', 'c1', iso(T0 + MIN));
+  e.db.prepare('INSERT INTO ui_notifications (bot, text, link, created_at) VALUES (?, ?, ?, ?)').run('Engineer', 'Pushed the change as asked.', 'c1', iso(T0 - MIN));
+  await e.run(T0 + REWAKE_AFTER_MS + MIN);
+  assert.equal(e.sent.length, 1);
+});

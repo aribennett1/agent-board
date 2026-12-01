@@ -7,11 +7,12 @@ import type { BoardBot } from '../ui/src/raisedBy.ts';
 import { rewakeEvent } from './telemetry-board.ts';
 import { ticketCards } from './planner-glance.ts';
 import { notifyEvent, recordEvent } from './ticket-events.ts';
+import { allPosts } from './bot-posts.ts';
 
 // Wake until acted. A bot that was woken (HTTP 200) may still never take a turn, so every wake is followed until the bot writes on the board.
 // A wake target is recorded in wake_targets: Eric's answer or note on a board item, or a PR the Engineer / QA watchers woke a bot about.
 // - Acted means a bot write tied to the target after the last wake: for an item, a reply, review-status or rewritten draft, a raise,
-//   clear, supersede or answer on the card (or a follow-up card in the same group), a notify linking it (handledAfter). For a PR, any
+//   clear, supersede or answer on the card (or a follow-up card in the same group), a notify or an `ab say` notification linking it (handledAfter). For a PR, any
 //   raise, reply, notify, review-status or clear by that bot that names the PR by card id, group, card_ref, link or pr.
 // - Not acted 30 minutes after a wake (REWAKE_AFTER_MS): wake the same bot again through its own webhook, up to 3 retries, 30 minutes apart.
 //   Every attempt is a bot_wake_log row (task rewake) and gets one notification for Eric naming the bot, what it was for and the next try in ET.
@@ -188,10 +189,11 @@ function handledAfter(db: DatabaseSync, b: Json, a: Json, it: Item, bot: BoardBo
         break;
     }
   }
-  const notes = db.prepare('SELECT bot, text, link FROM ui_notifications WHERE bot = ? AND created_at > ?').all(bot, after) as Json[];
-  for (const n of notes) {
-    if (String(n.text).endsWith(NOTICE_TAIL)) continue;
+  // ab say / ab notify by this bot after the wake: counts when it links the item's card, one of the ticket's cards, the target link or the PR.
+  for (const n of allPosts(db, { bot, after, kinds: ['notice'] })) {
+    if (n.text?.endsWith(NOTICE_TAIL)) continue;
     if (a.link && n.link === a.link) return true;
+    if (n.link && (n.link === cardId || tCards.has(n.link))) return true;
     if (it.pr && (prOf(n.link) === it.pr || cardNamesPr({ id: n.link ?? '', group: String(n.text) }, it.pr))) return true;
   }
   return false;

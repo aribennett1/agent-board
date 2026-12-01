@@ -150,3 +150,59 @@ test('a say notice is dismissed like an ab notify notice (the same clear route s
   d.close();
   assert.equal(notices(db)[0].cleared_at, '2026-11-26T10:00:00Z');
 });
+
+// The board confirms every post by reading the row back: stdout gains posted{}, stderr has exactly one POSTED line, a failed write is NOT POSTED.
+import { spawnSync } from 'node:child_process';
+const run = (dbPath: string, ...args: string[]) => {
+  const r = spawnSync(process.execPath, ['bin/ab.mjs', ...args], { env: { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '', AB_PUBLIC_URL: 'http://board.example.test:9' }, encoding: 'utf8' });
+  return { code: r.status, stdout: r.stdout, stderr: r.stderr };
+};
+const posted = (s: string) => s.split('\n').filter((l) => l.startsWith('POSTED '));
+
+test('say: posted{} in stdout JSON and exactly one POSTED line on stderr', () => {
+  const db = fresh();
+  const r = run(db, 'say', '--bot', 'Engineer', '--text', TEXT);
+  assert.equal(r.code, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.ok, true);
+  assert.deepEqual(out.posted, { kind: 'notice', id: String(out.id), at: out.created_at, link: 'http://board.example.test:9' });
+  assert.deepEqual(posted(r.stderr), [`POSTED notice ${out.id} ${out.created_at} http://board.example.test:9`]);
+});
+
+test('raise: posted{} with the card link, one POSTED line, existing fields unchanged', () => {
+  const db = fresh();
+  const card = { id: 'planner-posted-1', title: 'Checkout image compression', context: 'The checkout page is slow because it loads every product image at full size before the page can be used.', question: 'Should we compress the images?', what_happens_after: 'The assistant starts compressing them.', options: [{ id: 'a', label: 'Yes' }, { id: 'b', label: 'Hold' }], priority: 'medium', group: 'ROWS-5207', card_ref: 'https://linear.app/rows/issue/ROWS-5207/checkout-images' };
+  const r = run(db, 'raise', '--bot', 'Planner', JSON.stringify(card));
+  assert.equal(r.code, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.ok, true);
+  assert.equal(out.card.decision_id, 'planner-posted-1');
+  assert.equal(out.posted.kind, 'card');
+  assert.equal(out.posted.link, 'http://board.example.test:9/#decision/planner-posted-1');
+  assert.equal(posted(r.stderr).length, 1);
+  assert.equal(posted(r.stderr)[0], `POSTED card planner-posted-1 ${out.posted.at} ${out.posted.link}`);
+});
+
+test('say: a write that fails exits non-zero with NOT POSTED and no ok:true', () => {
+  const db = fresh();
+  const d = open(db);
+  d.exec("CREATE TRIGGER no_notes BEFORE INSERT ON ui_notifications BEGIN SELECT RAISE(ABORT, 'forced failure'); END");
+  d.close();
+  const r = run(db, 'say', '--bot', 'QA', '--text', TEXT);
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr, /NOT POSTED/);
+  assert.doesNotMatch(r.stdout, /"ok":\s*true/);
+  assert.equal(posted(r.stderr).length, 0);
+});
+
+test('raise: a write that fails exits non-zero with NOT POSTED and no ok:true', () => {
+  const db = fresh();
+  const d = open(db);
+  d.exec("CREATE TRIGGER no_doc BEFORE INSERT ON ui_doc BEGIN SELECT RAISE(ABORT, 'forced failure'); END; CREATE TRIGGER no_doc_u BEFORE UPDATE ON ui_doc BEGIN SELECT RAISE(ABORT, 'forced failure'); END");
+  d.close();
+  const card = { id: 'qa-posted-2', title: 'Checkout image compression', context: 'The checkout page is slow because it loads every product image at full size before the page can be used.', question: 'Should we compress the images?', what_happens_after: 'The assistant starts compressing them.', options: [{ id: 'a', label: 'Yes' }, { id: 'b', label: 'Hold' }], priority: 'medium', group: 'ROWS-5207', card_ref: 'https://linear.app/rows/issue/ROWS-5207/checkout-images' };
+  const r = run(db, 'raise', '--bot', 'QA', JSON.stringify(card));
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr, /NOT POSTED/);
+  assert.doesNotMatch(r.stdout, /"ok":\s*true/);
+});
