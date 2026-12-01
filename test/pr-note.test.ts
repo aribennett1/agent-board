@@ -135,14 +135,14 @@ test('boardFeed: a PR stacked on another open PR of Eric\'s', () => {
   const db = seed([feedRow({ number: 14, branch: 'top', base: 'bottom', title: 'Top', link: 'https://github.com/acme/widgets/pull/14' }), feedRow({ number: 13, branch: 'bottom', title: 'Bottom', ci: 'failing', checks: { passed: 0, failed: 1, pending: 0, failing: ['lint'] }, link: 'https://github.com/acme/widgets/pull/13' })]);
   const [top] = mineOf(db);
   assert.deepEqual(top.my_status.blockers.map((x: any) => x.who), ['base']);
-  assert.match(top.my_status.blockers[0].label, /#13 \(not merged\), which is waiting on CI/);
+  assert.match(top.my_status.blockers[0].label, /Behind #13 \(not merged\), which is waiting on CI: lint failing/);
 });
 
 test('boardFeed: a Slack post with no reply is a blocker linked to its permalink; a recorded reply clears it', () => {
   const posted = { id: 'ask-1', title: 'Ask product', group: 'ROWS-77', answer: { answer: 'send' }, created_at: '2026-11-30T12:00:00Z', slack_posted: { channel: 'C0123456789', ts: '1764504000.000100', at: '2026-11-30T12:00:00Z', permalink: 'https://acme.slack.com/archives/C0123456789/p1764504000000100' } };
   const db = seed([feedRow({})], [posted]);
   const chips = () => mineOf(db)[0].my_status.blockers.map((b: any) => [b.who, b.label, b.link]);
-  assert.deepEqual(chips(), [['product', 'Waiting on a Slack reply', posted.slack_posted.permalink]]);
+  assert.deepEqual(chips(), [['product', 'Waiting on product: Ask product', posted.slack_posted.permalink]]);
   db.prepare("INSERT INTO slack_reply_seen (card_id, last_ts, updated_at) VALUES ('ask-1', '1764504000.000100', 'x')").run();
   assert.deepEqual(chips().map((c: any) => c[0]), ['product'], 'the reply seen is the post itself, not a reply');
   db.prepare("UPDATE slack_reply_seen SET last_ts = '1764507600.000200' WHERE card_id = 'ask-1'").run();

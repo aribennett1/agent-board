@@ -1,8 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { isCleared } from './card-lifecycle.ts';
+import { isCleared, noteOf } from './card-lifecycle.ts';
 import { isSlackDraft } from './slack-draft.ts';
 import { qaRecordsOf } from './feed.ts';
-import { classifyAllMine, type MyPrCard, type MyPrCtx, type MyPrRow, type MyPrStatus } from './my-pr-status.ts';
+import { classifyAllMine, PR_STALLED_AFTER_MS, type MyPrCard, type MyPrCtx, type MyPrRow, type MyPrStatus } from './my-pr-status.ts';
 import { readPrNotes, prKey } from './pr-note.ts';
 import { shaCovers } from './pr-status.ts';
 import { TICKET_RE } from './ticket-links.ts';
@@ -18,23 +18,65 @@ const ticketIn = (...xs: unknown[]) => xs.map((x) => (typeof x === 'string' ? TI
 const newest = (xs: (string | null | undefined)[]) => xs.filter((x): x is string => !!x && Number.isFinite(Date.parse(x))).sort().pop() ?? null;
 const isEngineer = (d: Json) => d.raised_by === 'Engineer' || /^engineer-/i.test(String(d.id));
 
+/** A Slack draft Eric answered Send counts as posted even when the bot never ran `ab slack-posted`. */
+const sentWithoutRecord = (d: Json) => isSlackDraft(d) && !d.slack_posted?.at && (d.answer?.action === 'send' || d.answer?.answer === 'send') && !!d.answer?.answered_at;
+
 /** Cards (open or not) tied to the PR: their card_ref, group or glance names it, or their group or id names its ticket (ROWS-n in the PR title or branch). */
 function tiedCards(pr: Json, decisions: Json[], cleared: Set<string>, replyTs: (id: string) => string | undefined): MyPrCard[] {
   const me = `${pr.repo}/${pr.number}`.toLowerCase();
   const ticket = ticketIn(pr.title, pr.branch);
-  return decisions
-    .filter((d) => {
-      const ids = [d.card_ref, d.group, d.glance?.pr?.link, d.glance?.pr?.number ? `${d.glance.pr.repo ?? ''}#${d.glance.pr.number}` : null].map((s) => prIdentity(s));
-      return ids.includes(me) || (!!ticket && ticketIn(d.group, d.id) === ticket);
-    })
-    .map((d) => ({
+  const tied = decisions.filter((d) => {
+    const ids = [d.card_ref, d.group, d.glance?.pr?.link, d.glance?.pr?.number ? `${d.glance.pr.repo ?? ''}#${d.glance.pr.number}` : null].map((s) => prIdentity(s));
+    return ids.includes(me) || (!!ticket && ticketIn(d.group, d.id) === ticket);
+  });
+  // The nudge in the question's thread: another tied Slack card in the same channel with a thread_ts (and maybe a permalink).
+  const followUpOf = (d: Json) => tied.find((x) => x !== d && isSlackDraft(x) && x.slack?.thread_ts && x.slack?.channel_id === d.slack?.channel_id);
+  return tied.map((d) => {
+    const sent = sentWithoutRecord(d);
+    const follow = sent ? followUpOf(d) : undefined;
+    const postedAt = d.slack_posted?.at ? String(d.slack_posted.at) : sent ? String(d.answer.answered_at) : undefined;
+    const link = d.slack_posted?.permalink ?? (sent ? follow?.slack?.permalink : undefined);
+    const ts = d.slack_posted?.ts ?? (sent ? follow?.slack?.thread_ts : undefined);
+    // His revise note is parked with the bot: isCleared is true for it, but the card is still open work (the bot's).
+    const parked = noteOf(d);
+    const live = !d.answer && !d.superseded_by && !d.settled && !cleared.has(d.id);
+    const chosen = d.answer && typeof d.answer.answer === 'string' && !['custom', 'send', 'decline'].includes(d.answer.answer) && d.answer.answered_at;
+    return {
       id: String(d.id), title: String(d.title ?? d.id), raised_by: d.raised_by,
-      open: !d.answer && !d.superseded_by && !isCleared(d) && !cleared.has(d.id),
+      open: live && (!!parked || !isCleared(d)),
+      ...(live && parked ? { parked: { at: parked.at } } : {}),
       at: newest([d.created_at, d.updated_at, d.answer?.answered_at, d.slack_posted?.at]) ?? '',
       ...(isSlackDraft(d) ? { draft: true } : {}),
+      ...(typeof d.question === 'string' ? { question: d.question } : {}),
+      ...(chosen ? { answer: { id: d.answer.answer, label: String(d.answer.answer_label ?? d.answer.answer), at: String(d.answer.answered_at) } } : {}),
       // slack_reply_seen holds the newest human reply handed to the posting bot (src/slack-replies.ts): one after the post means someone answered.
-      ...(d.slack_posted?.at ? { posted: { at: String(d.slack_posted.at), link: d.slack_posted.permalink, replied: Number(replyTs(d.id) ?? 0) > Number(d.slack_posted.ts ?? Infinity) } } : {}),
-    }));
+      ...(postedAt ? { posted: { at: postedAt, link, replied: Number(replyTs(d.id) ?? 0) > Number(ts ?? Infinity) } } : {}),
+    };
+  });
+}
+
+/** A scheduled bot follow-up for the PR: a future notification naming it or its ticket, a pending wake, a pending re-wake on a tied card. */
+function followUpOf(db: DatabaseSync, row: Json, cards: MyPrCard[], now: Date): MyPrCtx['followUp'] {
+  const ref = `${row.repo}#${row.number}`.toLowerCase();
+  const full = `${row.repo_full}#${row.number}`.toLowerCase();
+  const ticket = ticketIn(row.title, row.branch);
+  const names = (...xs: unknown[]) => xs.some((x) => {
+    const t = String(x ?? '').toLowerCase();
+    return [ref, full, String(row.link ?? '').toLowerCase()].some((k) => k && t.includes(k)) || (!!ticket && new RegExp(`\\b${ticket}\\b`, 'i').test(t));
+  });
+  const nowIso = now.toISOString();
+  for (const n of db.prepare('SELECT bot, text, link, next_update FROM ui_notifications WHERE cleared_at IS NULL AND next_update IS NOT NULL').all() as Json[]) {
+    if (Date.parse(n.next_update) > now.getTime() && names(n.link, n.text)) return { at: n.next_update, by: n.bot };
+  }
+  const since = new Date(now.getTime() - PR_STALLED_AFTER_MS).toISOString();
+  const wake = db.prepare("SELECT bot, woken_at FROM wake_targets WHERE kind = 'pr' AND lower(pr) IN (?, ?) AND state IN ('waiting', 'pending', 'woken') AND woken_at > ? AND woken_at <= ? ORDER BY woken_at DESC").get(ref, full, since, nowIso) as Json | undefined;
+  if (wake) return { at: wake.woken_at, by: wake.bot };
+  const ask = db.prepare("SELECT bot, woken_at, updated_at FROM ask_rewakes WHERE item_key = ? AND state IN ('pending', 'woken')");
+  for (const c of cards) {
+    const r = ask.get(c.id) as Json | undefined;
+    if (r) return { at: r.woken_at ?? r.updated_at, by: r.bot };
+  }
+  return null;
 }
 
 /** Every open PR of Eric's with `my_status` (src/my-pr-status.ts). `stages` are the Planner glance rows, `others` the rest of the feed (for stacked PRs). */
@@ -59,6 +101,7 @@ export function withMyStatus(db: DatabaseSync, b: Json, mine: Json[], others: Js
       productStage: stage?.stage === 'Waiting on product' ? { link: stage.product_link } : null,
       touch: newest([...cards.filter(isEngineer).map((c) => c.at), stage?.last_bot_touch, wakes.get(`${row.repo}#${row.number}`.toLowerCase())]),
       note: notes.get(prKey(row.repo_full, row.number)),
+      followUp: followUpOf(db, row, cards, now),
     };
   };
   const status: Map<Json, MyPrStatus> = classifyAllMine(mine as MyPrRow[] as Json[] & MyPrRow[], others as MyPrRow[], ctxOf, now);

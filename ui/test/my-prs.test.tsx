@@ -7,7 +7,7 @@ import type { MyPrStatus } from "../../src/my-pr-status";
 
 afterEach(cleanup);
 
-const status = (extra: Partial<MyPrStatus> = {}): MyPrStatus => ({ stage: "ready", blockers: [{ who: "reviewers", label: "Waiting on reviewers" }], stalled: null, ...extra });
+const status = (extra: Partial<MyPrStatus> = {}): MyPrStatus => ({ stage: "ready", blockers: [{ who: "reviewers", label: "Waiting on reviewers" }], stalled: null, unattended: null, ...extra });
 const pr = (n: number, my_status: MyPrStatus, extra: Partial<FeedPr> = {}): FeedPr => ({
   repo: "widgets", number: n, title: `Change ${n}`, link: `https://github.com/acme/widgets/pull/${n}`, author: "me", who: "Involves you",
   state: "ready", ci: "passing", my_status, updated_at: new Date().toISOString(), ...extra,
@@ -90,5 +90,29 @@ describe("My PRs: who is it waiting on", () => {
     expect(within(row).getByText("backend")).toBeTruthy();
     expect(within(row).getByText("+5")).toBeTruthy();
     expect(within(row).getByRole("button", { name: "Expand" })).toBeTruthy();
+  });
+
+  it("product, held and reviewers chips show their since time in ET; the held chip is not waiting on you", () => {
+    const iso = "2026-11-30T01:28:00Z"; // Sun 8:28 PM ET
+    const draft = pr(10, status({ stage: "draft", blockers: [
+      { who: "product", label: "Waiting on product: Round half up or even?", link: "https://acme.slack.com/p1", since: iso },
+      { who: "eric", label: "You chose: Keep as draft", link: "#decision/rdy", since: iso, held: true },
+    ] }), { repo: "app", state: "draft" });
+    const ready = pr(11, status({ blockers: [{ who: "reviewers", label: "Ready, reviewers asked: alice, bob" }] }), { repo: "app" });
+    expect(counts({ tickets: [], mine: [draft, ready], others: [] })).toMatchObject({ mineEric: 0 });
+    render(<MyPrs items={[draft, ready]} meta={ok} />);
+    const row = document.querySelector<HTMLElement>('[data-pr="app/10"]')!;
+    const chips = Array.from(row.querySelectorAll(".wait-chip")).map((c) => c.textContent);
+    expect(chips).toEqual(["Waiting on product: Round half up or even? · since Sun 8:28 PM ET", "You chose: Keep as draft · since Sun 8:28 PM ET"]);
+    expect(row.className).toContain("wait-row-other");
+    expect(within(row).getByRole("link", { name: "You chose: Keep as draft" }).getAttribute("href")).toBe("#decision/rdy");
+    expect(document.querySelector('[data-pr="app/11"] .wait-chip')?.textContent).toBe("Ready, reviewers asked: alice, bob");
+  });
+
+  it("shows a warn line when nothing will move the PR", () => {
+    const u = pr(12, status({ stage: "draft", blockers: [{ who: "product", label: "Waiting on product" }], unattended: { reason: "only waiting on product's Slack reply and no bot is scheduled to follow up" } }), { repo: "app", state: "draft" });
+    render(<MyPrs items={[u]} meta={ok} />);
+    const warn = document.querySelector<HTMLElement>('[data-pr="app/12"] .wait-stalled')!;
+    expect(warn.textContent).toBe("Nothing will move this: only waiting on product's Slack reply and no bot is scheduled to follow up");
   });
 });

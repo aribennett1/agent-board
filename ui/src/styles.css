@@ -3598,6 +3598,7 @@ a.live-title:hover { text-decoration: underline; }
 .wait-note { display: block; margin-top: 2px; font-size: 11px; color: var(--muted); }
 .live-row.wait-row-eric { border-left: 3px solid var(--high-text); }
 .wait-chip.who-eric { font-weight: 700; }
+.wait-chip.who-eric.held { color: var(--c-7c2d12); background: var(--c-ffedd5); font-weight: 600; }
 .wait-chip.from-note { border: 1px dashed currentColor; }
 .wait-chip.contradicted { font-size: 11px; font-weight: 500; color: var(--muted); background: transparent; }
 .live-row.wait-row-calm { opacity: 0.75; }

@@ -70,7 +70,7 @@ test('product: the Planner stage waits on product, linked to its Slack thread', 
 test('Slack reply: set by a posted message, cleared by a reply recorded after it or by a newer card', () => {
   const posted = (over: Record<string, unknown> = {}) => card('ask', { open: false, posted: { at: ago(5), link: 'https://slack.example/p2', ...over } });
   const waiting = run(pr(), ctx({ cards: [posted()], productStage: {} }));
-  assert.deepEqual(waiting.blockers.map((b) => [b.who, b.label, b.link]), [['product', 'Waiting on a Slack reply', 'https://slack.example/p2']], 'one chip, not one for the Slack post and one for the ticket stage');
+  assert.deepEqual(waiting.blockers.map((b) => [b.who, b.label, b.link]), [['product', 'Waiting on product: Card ask', 'https://slack.example/p2']], 'one chip, not one for the Slack post and one for the ticket stage');
   assert.deepEqual(whos(run(pr(), ctx({ cards: [posted({ replied: true })] }))), ['reviewers'], 'a reply is recorded');
   assert.deepEqual(whos(run(pr(), ctx({ cards: [posted(), card('next', { open: false, at: ago(1) })] }))), ['reviewers'], 'a newer card followed');
 });
@@ -90,7 +90,7 @@ test('blockers are a list: one PR can wait on Eric, CI, Engineer, Slack, QA and 
   const posted = card('ask', { open: false, posted: { at: ago(5) } });
   const c = ctx({ cards: [posted], qaOwed: true, touch: ago(1) });
   const [s] = [...classifyAllMine([p], [base], (x) => (x === p ? c : ctx()), NOW).values()];
-  assert.deepEqual(s.blockers.map((b) => b.label), ['lint failing', 'unit failing', 'Merge conflicts with the base branch', '2 review comments to deal with', 'Waiting on a Slack reply', 'QA checking the latest push', 'Stacked on #11 (not merged)']);
+  assert.deepEqual(s.blockers.map((b) => b.label), ['lint failing', 'unit failing', 'Conflicts with #11', '2 review comments to deal with', 'Waiting on product: Card ask', 'QA checking the latest push', 'Behind #11 (not merged)']);
   assert.equal(hasEric(s.blockers), false);
   const withCard = classifyMine(p, { ...c, cards: [posted, card('q', { title: 'Push?', at: ago(8) })] }, NOW, { number: 11, link: base.link });
   assert.equal(withCard.blockers[0].label, 'Answer: Push?');
@@ -160,14 +160,14 @@ test('stacked PR: a base blocker links the base PR and says what the base waits 
   const top = pr({ number: 13, branch: 'feat-b', base: 'feat-a', link: 'https://github.com/acme/widgets/pull/13' });
   const bottom = pr({ number: 12, branch: 'feat-a', ci: 'failing', checks: { pending: 0, failed: 1, failing: ['lint'] }, link: 'https://github.com/acme/widgets/pull/12' });
   const all = classifyAllMine([top, bottom], [], () => ctx(), NOW);
-  assert.deepEqual(all.get(top)!.blockers, [{ who: 'base', label: 'Stacked on #12 (not merged), which is waiting on CI', link: bottom.link }]);
+  assert.deepEqual(all.get(top)!.blockers, [{ who: 'base', label: 'Behind #12 (not merged), which is waiting on CI: lint failing', link: bottom.link }]);
   assert.deepEqual(whos(all.get(bottom)!), ['ci']);
 });
 
 test('base owned by someone else, a merged base and a default base', () => {
   const top = pr({ number: 13, branch: 'feat-b', base: 'feat-a' });
   const theirs = pr({ number: 9, branch: 'feat-a', link: 'https://github.com/acme/widgets/pull/9' });
-  assert.equal(classifyAllMine([top], [theirs], () => ctx(), NOW).get(top)!.blockers[0].label, 'Stacked on #9 (not merged)');
+  assert.equal(classifyAllMine([top], [theirs], () => ctx(), NOW).get(top)!.blockers[0].label, 'Behind #9 (not merged)');
   assert.deepEqual(whos(classifyAllMine([top], [], () => ctx(), NOW).get(top)!), ['reviewers']);
   assert.deepEqual(whos(classifyAllMine([pr({ base: 'main' })], [pr({ branch: 'main', number: 99 })], () => ctx(), NOW).values().next().value!), ['reviewers']);
   const other = pr({ number: 9, branch: 'feat-a', repo_full: 'acme/gadgets' });
@@ -183,4 +183,94 @@ test('hasEric and waitRank read the same list: any Eric blocker first, reviewers
   const rank = (who: string[]) => waitRank({ blockers: who.map((w) => ({ who: w as 'eric', label: w })) });
   assert.deepEqual([rank(['ci', 'eric']), rank(['ci', 'engineer']), rank(['reviewers'])], [0, 1, 2]);
   assert.equal(waitRank({ blockers: [{ who: 'eric', label: 'x', contradicted: true }, { who: 'reviewers', label: 'y' }] }), 2);
+});
+
+// ---- real blockers on drafts: product question, held, behind base, conflicts, owed rework, reviewers, nothing-will-move ----
+const slackCard = (over: Record<string, unknown> = {}) => card('ask', { open: false, title: 'Ask product: Round half up or even? (#10)', posted: { at: ago(5), link: 'https://slack.example/p1' }, ...over });
+
+test('product chip names the question (no "Ask product:" prefix, no "(#n)"), links the permalink and carries the post time', () => {
+  const s = run(pr({ state: 'draft' }), ctx({ cards: [slackCard()] }));
+  assert.deepEqual(s.blockers.map((b) => [b.who, b.label, b.link, b.since]), [['product', 'Waiting on product: Round half up or even?', 'https://slack.example/p1', ago(5)]]);
+});
+
+test('a newer Slack draft or nudge is not an answer; a newer ordinary card is', () => {
+  const nudge = card('nudge', { open: true, draft: true, at: ago(1), title: 'Nudge product' });
+  assert.deepEqual(whos(run(pr(), ctx({ cards: [slackCard(), nudge] }))), ['eric', 'product']);
+  assert.deepEqual(whos(run(pr(), ctx({ cards: [slackCard(), card('n', { open: false, at: ago(1) })] }))), ['reviewers']);
+});
+
+const stack = () => {
+  const mk = (n: number, base: string, over: Partial<MyPrRow> = {}) => pr({ number: n, branch: `b${n}`, base, state: 'draft', link: `https://github.com/acme/app/pull/${n}`, repo_full: 'acme/app', ...over });
+  const [p10, p11, p12] = [mk(10, 'main'), mk(11, 'b10'), mk(12, 'b11', { mergeable: 'CONFLICTING' })];
+  const ctxs = new Map([[p10, ctx({ cards: [slackCard()] })], [p11, ctx()], [p12, ctx()]]);
+  return { p10, p11, p12, run: (over: (p: MyPrRow) => Partial<MyPrCtx> = () => ({})) => classifyAllMine([p10, p11, p12], [], (p) => ({ ...ctxs.get(p)!, ...over(p) }), NOW) };
+};
+
+test('stacked PRs inherit the product wait (transitively); the base chip names what the base waits on; conflicts name the base', () => {
+  const { p10, p11, p12, run: all } = stack();
+  const r = all();
+  assert.deepEqual(r.get(p11)!.blockers.map((b) => [b.who, b.label, b.link, b.since]), [
+    ['product', 'Waiting on product (via #10): Round half up or even?', 'https://slack.example/p1', ago(5)],
+    ['base', 'Behind #10 (not merged), which is waiting on product: Waiting on product: Round half up or even?', p10.link, undefined],
+  ]);
+  assert.deepEqual(r.get(p12)!.blockers.map((b) => [b.who, b.label]), [
+    ['engineer', 'Conflicts with #11'],
+    ['product', 'Waiting on product (via #11): Round half up or even?'],
+    ['base', 'Behind #11 (not merged), which is waiting on product: Waiting on product (via #10): Round half up or even?'],
+  ]);
+  assert.equal(classifyMine(pr({ mergeable: 'CONFLICTING' }), ctx(), NOW).blockers[0].label, 'Merge conflicts with the base branch');
+  assert.ok(p11);
+});
+
+test('unattended: a stack of drafts waiting only on one Slack question, nothing scheduled, all get the warning; a follow-up clears it', () => {
+  const { p10, p11, p12, run: all } = stack();
+  const r = all();
+  for (const p of [p10, p11, p12]) assert.deepEqual(r.get(p)!.unattended, { reason: "only waiting on product's Slack reply and no bot is scheduled to follow up" }, `#${p.number}`);
+  const scheduled = all((p) => (p === p11 ? { followUp: { at: ago(-2), by: 'Grok Bot' } } : {}));
+  assert.equal(scheduled.get(p11)!.unattended, null);
+  assert.ok(scheduled.get(p10)!.unattended, 'the base has no follow-up of its own');
+});
+
+test('unattended needs a draft with only passive blockers: CI, Engineer, an open card, a ready PR or a real conflict each own it', () => {
+  const d = pr({ state: 'draft' });
+  const asked = ctx({ cards: [slackCard()] });
+  assert.ok(run(d, asked).unattended);
+  assert.equal(run(pr(), asked).unattended, null, 'ready');
+  assert.equal(run(pr({ state: 'draft', ci: 'failing', checks: { pending: 0, failed: 1, failing: ['lint'] } }), asked).unattended, null, 'CI failing');
+  assert.equal(run(pr({ state: 'draft', mergeable: 'CONFLICTING' }), asked).unattended, null, 'conflicts on a default branch are Engineer\'s');
+  assert.equal(run(d, { ...asked, touch: ago(1) }).unattended, null, 'Engineer working');
+  assert.equal(run(d, { ...asked, cards: [...asked.cards, card('q')] }).unattended, null, 'a card waits on Eric');
+  assert.equal(run(d, ctx()).unattended, null, 'the draft fallback is Eric\'s');
+});
+
+const hold = (over: Record<string, unknown> = {}) => card('ready-q', { open: false, title: 'Switch #10 to ready?', question: 'Mark ready for review now?', answer: { id: 'keep-draft', label: 'Keep as draft until both land', at: ago(3) }, ...over });
+
+test('held: "You chose" links the card, shows when, is not waiting on Eric and replaces the draft fallback', () => {
+  const s = run(pr({ state: 'draft' }), ctx({ cards: [hold()] }));
+  assert.deepEqual(s.blockers, [{ who: 'eric', label: 'You chose: Keep as draft until both land', link: '#decision/ready-q', since: ago(3), held: true }]);
+  assert.equal(hasEric(s.blockers), false);
+  assert.equal(waitRank(s), 1);
+  assert.deepEqual(s.unattended, { reason: 'only waiting on your choice to keep it a draft and no bot is scheduled to follow up' });
+  // ready PR, "ready now" choice, an unrelated answer or a newer "now" choice do not hold
+  assert.deepEqual(whos(run(pr(), ctx({ cards: [hold()] }))), ['reviewers']);
+  assert.equal(run(pr({ state: 'draft' }), ctx({ cards: [hold({ answer: { id: 'now', label: 'Switch now', at: ago(3) } })] })).blockers[0].label, "Draft: nothing blocking, mark ready when you're happy");
+  assert.equal(run(pr({ state: 'draft' }), ctx({ cards: [hold(), hold({ id: 'later', answer: { id: 'x', label: 'Ready now', at: ago(1) } })] })).blockers[0].held, undefined);
+  assert.equal(run(pr({ state: 'draft' }), ctx({ cards: [card('o', { open: false, title: 'Push?', answer: { id: 'yes', label: 'Yes', at: ago(1) } })] })).blockers[0].label, "Draft: nothing blocking, mark ready when you're happy");
+  // an option id alone is enough when the question is about something else
+  assert.equal(run(pr({ state: 'draft' }), ctx({ cards: [card('o', { open: false, answer: { id: 'after-both', label: 'Wait', at: ago(1) } })] })).blockers[0].held, true);
+});
+
+test('a card with a parked revise note is the bot\'s: engineer chip, linked, since the note, not counted for Eric', () => {
+  const s = run(pr({ state: 'draft' }), ctx({ cards: [card('d', { title: 'Reword the ask', draft: true, raised_by: 'Planner', parked: { at: ago(1) } })] }));
+  assert.deepEqual(s.blockers, [{ who: 'engineer', label: 'Planner owes a rework: Reword the ask', link: '#decision/d', since: ago(1) }]);
+  assert.equal(hasEric(s.blockers), false);
+  assert.equal(s.unattended, null, 'a bot owns it');
+});
+
+test('ready with reviewers asked: a calm chip next to anything else; none on a draft or an approved PR', () => {
+  assert.deepEqual(run(pr({ other_requested: ['alice', 'bob'] }), ctx()).blockers.map((b) => [b.who, b.label]), [['reviewers', 'Ready, reviewers asked: alice, bob']]);
+  const busy = run(pr({ other_requested: ['alice'], ci: 'failing', checks: { pending: 0, failed: 1, failing: ['lint'] } }), ctx());
+  assert.deepEqual(whos(busy), ['ci', 'reviewers']);
+  assert.deepEqual(whos(run(pr({ state: 'draft', other_requested: ['alice'] }), ctx())), ['eric']);
+  assert.deepEqual(whos(run(pr({ state: 'approved', other_requested: ['alice'] }), ctx())), ['eric']);
 });
