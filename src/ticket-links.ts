@@ -185,8 +185,8 @@ export function visibleFields(d: Json): [string, string][] {
 /** Board-only card text (never text posted to GitHub or Slack) gets bare ticket ids and PR numbers linked instead of refused.
  *  A bare PR number takes the card's own repo (group repo#N or card_ref), else rows-backend (Dec 1 2026: an Engineer raise was refused for a bare #2035). */
 export function linkCardRefs(d: Json): void {
-  const repo = refRepo(typeof d.card_ref === 'string' ? d.card_ref : typeof d.link === 'string' ? d.link : '')
-    ?? (typeof d.group === 'string' ? (/^([A-Za-z0-9._-]+)#\d+$/.exec(d.group.trim())?.[1] ?? null) : null) ?? 'rows-backend';
+  const groupRepo = typeof d.group === 'string' ? /^([A-Za-z0-9._-]+)#\d+$/.exec(d.group.trim())?.[1] : undefined;
+  const repo = refRepo(typeof d.card_ref === 'string' ? d.card_ref : typeof d.link === 'string' ? d.link : '') ?? groupRepo ?? 'rows-backend';
   const set = (o: Json, k: string) => { if (typeof o[k] === 'string') o[k] = fix(o[k]); };
   const fix = (v: unknown) => (typeof v === 'string' && v ? linkBarePrs(linkBareTickets(v), repo) : v);
   const obj = (v: unknown): Json | null => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Json) : null);
