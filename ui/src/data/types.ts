@@ -374,6 +374,14 @@ export type BoardNotification = {
   cleared_at?: string | null;
 };
 
+export type BotStatus = {
+  bot: string;
+  state: "working" | "idle";
+  current: { title: string; link: string | null; kind: "card" | "pr"; since: string } | null;
+  last_wake: string | null;
+  last_write: { kind: "card" | "notice" | "reply"; id: string; title: string; at: string; link: string | null } | null;
+};
+
 export type Board = {
   updated_at: string;
   decisions: Decision[];
@@ -386,6 +394,8 @@ export type Board = {
   webhook_configured?: boolean;
   // Uncleared status notes from the bots (ab notify). Never mixed into Conversation and never part of the red-dot count.
   notifications?: BoardNotification[];
+  // One in-flight line per board bot (src/bot-status.ts). Optional so older payloads still load.
+  bot_status?: BotStatus[];
   // Fetch status of the server's own GitHub / Linear pulls behind My tickets, My PRs and Others' PRs.
   feed?: { fetched_at?: string; github?: { ok: boolean; login?: string | null; error?: string | null }; linear?: { ok: boolean; configured: boolean; error?: string | null } } | null;
   // ab wipe: when the board was emptied. Local history from before it is not shown or re-sent.

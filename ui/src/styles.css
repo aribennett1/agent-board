@@ -3663,3 +3663,8 @@ body.has-offline-banner { padding-top: 34px; }
 
 .item-error, .app-error { margin: 8px 0; padding: 10px 12px; font-size: 13px; color: var(--text, #222); background: var(--warn-bg, #f6f0e8); border-radius: 8px; }
 .app-error { margin: 24px 16px; }
+
+/* Per-bot in-flight line (BotStatusStrip): in the flow at the top of .content, not an overlay. */
+.bot-status { list-style: none; margin: 0; padding: 8px 32px 6px; display: flex; flex-wrap: wrap; gap: 2px 16px; font-size: 12px; color: var(--quiet); border-bottom: 1px solid var(--border); }
+.bot-status li { display: flex; gap: 6px; align-items: baseline; min-width: 0; }
+.bot-status-on { min-width: 0; max-width: 28ch; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

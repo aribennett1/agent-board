@@ -1,0 +1,80 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { botPosts } from './bot-posts.ts';
+import { BOARD_BOTS, raisedByFromId, raisedByOf, type BoardBot } from '../ui/src/raisedBy.ts';
+
+// One in-flight line per board bot, worked out on each read from rows that already exist; nothing is stored.
+// Working = the bot has an open wake_target (waiting, pending, woken) or its latest `ab reply --status` is `working`.
+// Only the most recently woken open target is shown. Since = when that work began: a re-wake moves woken_at, so on the
+// same item as a `working` reply the earlier of the two wins.
+// Last wake = newest of wake_targets.woken_at and bot_wake_log.at. Last write = botPosts() (cards, notices), or a newer bot
+// reply on a decision:<id> thread. Only decision threads are attributed (raised_by, else the id prefix); PR threads have
+// no owner on record, so they are skipped. done, passed:* and waiting:* make a bot idle; no third state.
+
+export type BotCurrent = { title: string; link: string | null; kind: 'card' | 'pr'; since: string };
+export type BotWrite = { kind: 'card' | 'notice' | 'reply'; id: string; title: string; at: string; link: string | null };
+export type BotStatus = { bot: BoardBot; state: 'working' | 'idle'; current: BotCurrent | null; last_wake: string | null; last_write: BotWrite | null };
+
+type Json = Record<string, any>;
+type Entry = { bot: BoardBot; key: string; title: string; link: string; at: string; status?: string };
+
+const ms = (iso: unknown) => (typeof iso === 'string' && !Number.isNaN(Date.parse(iso)) ? Date.parse(iso) : 0);
+const later = (a: string | null | undefined, b: string | null | undefined) => (ms(a) >= ms(b) ? a : b) ?? null;
+
+/** Bot thread replies on decision cards, each attributed to the card's bot. */
+function threadEntries(db: DatabaseSync): Entry[] {
+  const raw = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
+  let board: Json = {};
+  try {
+    board = JSON.parse(raw?.json ?? '{}') ?? {};
+  } catch { /* no board yet */ }
+  const details: Json = board.details ?? {};
+  const cards = new Map<string, Json>((Array.isArray(board.decisions) ? board.decisions : []).map((d: Json) => [String(d.id), d]));
+  const out: Entry[] = [];
+  for (const [key, d] of Object.entries(details)) {
+    if (!key.startsWith('decision:') || !Array.isArray(d?.thread)) continue;
+    const id = key.slice('decision:'.length);
+    const card = cards.get(id);
+    const bot = (card ? raisedByOf(card, details) : undefined) ?? raisedByFromId(id);
+    if (!bot) continue;
+    for (const t of d.thread) {
+      if (t?.from !== 'bot' || typeof t.at !== 'string') continue;
+      out.push({ bot, key, title: String(card?.title ?? id), link: `#decision/${id}`, at: t.at, status: typeof t.status === 'string' ? t.status : undefined });
+    }
+  }
+  return out;
+}
+
+export function botStatus(db: DatabaseSync): BotStatus[] {
+  const entries = threadEntries(db);
+  const posts = new Map(botPosts(db).map((p) => [p.bot, p]));
+  const open = db.prepare("SELECT bot, kind, item_key, label, link, woken_at FROM wake_targets WHERE state IN ('waiting','pending','woken')").all() as Json[];
+  const woken = db.prepare('SELECT bot, MAX(woken_at) AS at FROM wake_targets GROUP BY bot').all() as Json[];
+  const logged = db.prepare('SELECT bot, MAX(at) AS at FROM bot_wake_log GROUP BY bot').all() as Json[];
+
+  return BOARD_BOTS.map((bot) => {
+    const mine = entries.filter((e) => e.bot === bot);
+    const lastStatus = mine.filter((e) => e.status).sort((a, b) => ms(b.at) - ms(a.at))[0];
+    const target = open.filter((t) => t.bot === bot).sort((a, b) => ms(b.woken_at) - ms(a.woken_at))[0];
+    const working = lastStatus?.status === 'working' ? lastStatus : undefined;
+    // A later non-working status on the same item means the bot already signed off; the wake may not have closed yet.
+    const signedOff = !!(target && lastStatus && lastStatus.status !== 'working' && lastStatus.key === target.item_key && ms(lastStatus.at) >= ms(target.woken_at));
+
+    let current: BotCurrent | null = null;
+    if (target && !signedOff && (!working || ms(target.woken_at) >= ms(working.at) || target.item_key === working.key)) {
+      const same = working && target.item_key === working.key;
+      // Earliest open wake on this item, in case a re-wake replaced an older row.
+      const since = open.filter((t) => t.bot === bot && t.item_key === target.item_key).map((t) => t.woken_at).sort((a, b) => ms(a) - ms(b))[0];
+      current = { title: target.label, link: target.link ?? null, kind: target.kind === 'pr' ? 'pr' : 'card', since: same && ms(working.at) < ms(since) ? working.at : since };
+    } else if (working) {
+      current = { title: working.title, link: working.link, kind: 'card', since: working.at };
+    }
+
+    const wakes = [woken, logged].map((rows) => rows.find((r) => r.bot === bot)?.at as string | undefined);
+    const post = posts.get(bot);
+    const reply = mine.sort((a, b) => ms(b.at) - ms(a.at))[0];
+    const last_write: BotWrite | null = reply && (!post || ms(reply.at) > ms(post.at))
+      ? { kind: 'reply', id: reply.key, title: reply.title, at: reply.at, link: reply.link }
+      : post ? { kind: post.kind, id: post.id, title: post.title, at: post.at, link: post.link } : null;
+    return { bot, state: current ? 'working' : 'idle', current, last_wake: later(wakes[0], wakes[1]), last_write };
+  });
+}

@@ -67,6 +67,7 @@ import { recordAsk } from "./delivery";
 import { markReachable, onReconnect, useOffline } from "./offline";
 import { latestFor, setSharedOutbox } from "./outbox";
 import { useOutboxItems } from "./useOutboxItems";
+import { BotStatusStrip } from "./BotStatusStrip";
 import { OutboxChip, OutboxStrip } from "./OutboxStrip";
 import { setTicketSummaries } from "./ticketRefs";
 import { draftSummary, reviewKey, ReviewDrafts, type OnReview, type ReviewLocal, type ReviewLocals } from "./ReviewDrafts";
@@ -1237,6 +1238,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
       </div>
 
       <div className="content">
+        <BotStatusStrip items={board.bot_status} now={now.getTime()} />
         {markerEl && <div className="content-marker">{markerEl}</div>}
         {view === "focus" && focusView}
         {(view === "home" || view === "conversation") && (
