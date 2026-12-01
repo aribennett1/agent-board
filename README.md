@@ -143,6 +143,14 @@ Or pass the same shape as JSON: `ab slack-draft --bot QA '<json>'`, including `k
 
 The card shows a Slack preview. The message is editable. **Send to Slack** delivers `decision.answered` to the raising bot (`to_bot` or the author) with `{ action: "send", text: "<final text, including edits>" }`. **Don't send** delivers `{ action: "decline" }`. The bot posts that exact text once, and only after Send. The text must start with `This is Eric's bot posting on his behalf.`
 
+**After posting, record where it went** so the board can show "Waiting on product" and watch the thread:
+
+```sh
+node --env-file=.env bin/ab.mjs slack-posted <card-id> --channel C01234567 --ts 1732650000.123456 [--permalink https://workspace.slack.com/archives/C01234567/p…]
+```
+
+It stores the channel and thread timestamp on the card (`slack_posted`) and in the log. The Planner ticket row for that card's group then reads "Waiting on product (asked 5:20 PM ET)" with a link to the thread.
+
 You can also record the answer from the CLI:
 
 ```sh
@@ -150,11 +158,20 @@ node --env-file=.env bin/ab.mjs answer <id> --action send --text "This is Eric's
 node --env-file=.env bin/ab.mjs answer <id> --action decline --by app
 ```
 
+### Planner ticket glance
+
+The Home side panel's **Planner tickets** list shows one row per ticket the Planner is on, built by the server from board data and plan files (never written by a bot): the stage (PR open, With Engineer, QA plan review, Waiting on Eric, Waiting on product, Planning), how long since a bot last touched it ("2h 10m ago"), and "stalled" when Eric answered more than 30 minutes ago and no bot has acted since. Tickets are the ids in `planner-routed.txt` (next to the database, or `AB_PLANNER_ROUTED_FILE`) plus every `ROWS-*` directory in `/workspace/plans` (or `AB_PLANS_DIR`). The stage rules are in the header of `src/planner-glance.ts`.
+
+### Product Slack replies (off until a token is set)
+
+The board has no Slack login. `src/slack-replies.ts` can watch the threads recorded with `ab slack-posted` and wake the posting bot (through the same wake path, so a missed wake is retried) when someone replies. It does nothing, and logs that once, until `AB_SLACK_BOT_TOKEN` is set in `.env`. To turn it on: create a Slack app, give its bot token the `channels:history` and `groups:history` scopes, invite the app to the product channels, and set `AB_SLACK_BOT_TOKEN`. It then calls `conversations.replies` for each recorded thread every 10 minutes (threads up to 14 days old, never Friday 1 PM to Saturday 9 PM ET).
+
 ### Other commands
 
 | command | what it does |
 | --- | --- |
 | `slack-draft` | Raise a Slack message draft for Eric to send or decline. |
+| `slack-posted <card-id> --channel C… --ts … [--permalink …]` | Record where an approved slack-draft was posted (see above). |
 | `notify --bot <name> --text "..." [--next "1:15 PM ET"] [--link url]` | Post a short Markdown status note to the sidebar notifications feed. Ticket and PR mentions must be links. Clearing one never wakes a bot. |
 | `answer`, `reply`, `read` | Record an answer or reply, or mark the human's messages on an item as read. |
 | `clear`, `restore`, `priority` | Tombstone a card, put it back, or set high/medium/low. |
@@ -222,4 +239,4 @@ MIT
 
 When Eric answers a card in the browser, the server records the ask and stores the answer on the card in the same write (`ab ask`). It does this whether or not the wake webhook is up, so an answered card stays answered after a refresh, in another browser, and after a bot re-raises it (`ab raise` refuses an answered or archived id; a bot that wants to ask again uses a new id). Nothing depends on browser local storage or on a bot following up. `ab heal-answers` closes any card that has his answer recorded but no stored answer, and is safe to rerun.
 
-Every bot wake is followed until the bot acts. After Eric's answer on a board item, or a wake the PR watchers send (pr-watch to Engineer, review-push-watch to QA), the server waits for a bot write tied to it: a reply, review-status, rewritten draft, raise, clear or linked notify (for a PR: one by the woken bot that names the PR). If none lands within 30 minutes it wakes the same bot again through its own webhook (`ask.rewake` or `pr.rewake`, "reminder N of 3"), up to 3 retries 30 minutes apart, and leaves Eric one notification per miss naming the bot, what it was for and the next try in ET. A webhook that refuses uses up a retry. After the third retry and 30 more quiet minutes a last notice says the bot never acted. The notice clears when the bot acts. Closed items are skipped, nothing fires Friday 1 PM to Saturday 9 PM ET, and only answers after the backstop first ran count. Targets live in `wake_targets` (answers' first outcome in `ask_rewakes`); every attempt is a `bot_wake_log` row with task `rewake` (`src/rewake.ts`, `src/bot-wake.ts`).
+Every bot wake is followed until the bot acts. After Eric's answer on a board item, or a wake the PR watchers send (pr-watch to Engineer, review-push-watch to QA), the server waits for a bot write tied to it: a reply, review-status, rewritten draft, raise, clear or linked notify (for a PR: one by the woken bot that names the PR). If none lands within 30 minutes it wakes the same bot again through its own webhook (`ask.rewake` or `bot.rewake`, "reminder N of 3"), up to 3 retries 30 minutes apart, and leaves Eric one notification per miss naming the bot, what it was for and the next try in ET. A webhook that refuses uses up a retry. After the third retry and 30 more quiet minutes a last notice says the bot never acted. The notice clears when the bot acts. Closed items are skipped, nothing fires Friday 1 PM to Saturday 9 PM ET, and only answers after the backstop first ran count. Targets live in `wake_targets` (answers' first outcome in `ask_rewakes`); every attempt is a `bot_wake_log` row with task `rewake` (`src/rewake.ts`, `src/bot-wake.ts`).

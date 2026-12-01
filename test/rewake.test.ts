@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { open } from '../src/db.ts';
-import { inShabbos, makeRewakeSend, REWAKE_AFTER_MS, runRewakes, type PrRewakePayload, type RewakePayload } from '../src/rewake.ts';
+import { inShabbos, makeRewakeSend, REWAKE_AFTER_MS, runRewakes, type BotRewakePayload, type RewakePayload } from '../src/rewake.ts';
 
 type Json = Record<string, any>;
 const T0 = Date.parse('2026-11-26T10:00:00.000Z'); // Thursday 5 AM ET
@@ -16,9 +16,9 @@ function setup(board: Json, sendOk = true) {
   db.prepare("INSERT INTO ask_rewake_meta (key, value) VALUES ('since', ?)").run(iso(T0 - 60 * MIN));
   const put = (b: Json) => db.prepare("INSERT OR REPLACE INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify(b));
   put(board);
-  const sent: (RewakePayload | PrRewakePayload)[] = [];
+  const sent: (RewakePayload | BotRewakePayload)[] = [];
   let ok = sendOk;
-  const send = async (p: RewakePayload | PrRewakePayload) => (sent.push(p), ok);
+  const send = async (p: RewakePayload | BotRewakePayload) => (sent.push(p), ok);
   const log = (e: Json) => db.prepare('INSERT INTO ui_log (json) VALUES (?)').run(JSON.stringify(e));
   const notes = () => db.prepare('SELECT * FROM ui_notifications ORDER BY id').all() as Json[];
   const run = (ms: number) => runRewakes(db, new Date(ms), send);

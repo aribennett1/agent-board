@@ -5,7 +5,7 @@ import { Hono } from 'hono';
 import { compress } from 'hono/compress';
 import { serve } from '@hono/node-server';
 import { open } from './db.ts';
-import { loadServerConfig, ConfigError } from './config.ts';
+import { loadServerConfig, loadPlannerGlanceConfig, ConfigError } from './config.ts';
 import { makeNotify, type Notify } from './webhook.ts';
 import { OWNERS, addNote, getTask, ingest, printSender, runWake, type Clock } from './board.ts';
 import { boardVersion } from './version.ts';
@@ -14,6 +14,7 @@ import { makeEngineerAttentionWake } from './attention.ts';
 import { makeRewakeSend, startRewakeTimer } from './rewake.ts';
 import { makePrWatchSend, startPrWatchTimer } from './pr-watch.ts';
 import { makeReviewPushSend, startReviewPushTimer } from './review-push-watch.ts';
+import { loadSlackToken, makeSlackReplySend, startSlackReplyTimer } from './slack-replies.ts';
 import { mountUi, uiBuild, type UiOptions } from './ui-routes.ts';
 import { httpTelemetry } from './telemetry-board.ts';
 import { telemetryHealthJson } from './telemetry-reports.ts';
@@ -175,7 +176,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const feed = { attentionWake: makeEngineerAttentionWake(db, { envFile }) };
   const app = createApp(db, clock, {
     notify: makeNotify(cfg.webhook), githubWebhookSecret: cfg.githubWebhookSecret, assistantName,
-    ui: { envFile, dbPath: cfg.dbPath, webhook: cfg.webhook, timeZone: cfg.timeZone, repliesDir: process.env.AGENT_BOARD_REPLIES_DIR?.trim() || undefined, feed },
+    ui: { envFile, dbPath: cfg.dbPath, planner: loadPlannerGlanceConfig(process.env, cfg.dbPath), webhook: cfg.webhook, timeZone: cfg.timeZone, repliesDir: process.env.AGENT_BOARD_REPLIES_DIR?.trim() || undefined, feed },
   });
   serve({ fetch: app.fetch, port: cfg.port }, (i) => console.log(`agent-board on :${i.port}${cfg.webhook ? ', wake webhook on' : ', wake webhook off'}`));
   startFeedTimer(db, feed);
@@ -185,6 +186,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   startPrWatchTimer(db, makePrWatchSend(db, { envFile }));
   // New commits on teammate PRs Eric is asked to review: one batched QA wake per tick, once per head SHA (src/review-push-watch.ts). AB_REVIEW_PUSH_WATCH=0 turns it off.
   startReviewPushTimer(db, makeReviewPushSend(db, { envFile }));
+  // Replies to product Slack threads a bot posted in: wakes that bot. Off until AB_SLACK_BOT_TOKEN is set (src/slack-replies.ts).
+  startSlackReplyTimer(db, { token: loadSlackToken(), send: makeSlackReplySend(db, { envFile }) });
   // Post answers the board could not finish (restart mid-post, a board write that failed): adopt or post, QA only on failure (src/review-auto-post.ts).
   startPoller('review-auto-post', () => app.autoPost.sweep(), 60_000);
   // the save script: settle batches every 10s (shadow mode sender: logs only)

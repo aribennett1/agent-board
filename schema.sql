@@ -329,3 +329,10 @@ CREATE TABLE IF NOT EXISTS review_push_seen (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (repo, pr)
 );
+
+-- Product Slack threads the reply checker has read (src/slack-replies.ts): last_ts is the newest reply already handed to the posting bot.
+CREATE TABLE IF NOT EXISTS slack_reply_seen (
+  card_id TEXT PRIMARY KEY,
+  last_ts TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);

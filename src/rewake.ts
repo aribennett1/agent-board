@@ -40,9 +40,9 @@ export type RewakePayload = {
   read_more: string;
 };
 
-/** The re-wake of a PR a watcher woke a bot about. */
-export type PrRewakePayload = {
-  event: 'pr.rewake';
+/** The re-wake of a wake that was not an answer from Eric: a PR a watcher woke a bot about, or a product reply in Slack. */
+export type BotRewakePayload = {
+  event: 'bot.rewake';
   to_bot: BoardBot;
   item_key: string;
   item: string;
@@ -53,7 +53,7 @@ export type PrRewakePayload = {
   read_more: string;
 };
 
-export type RewakeSend = (payload: RewakePayload | PrRewakePayload) => Promise<boolean>;
+export type RewakeSend = (payload: RewakePayload | BotRewakePayload) => Promise<boolean>;
 
 export { inShabbos };
 
@@ -226,9 +226,9 @@ export function rewakePayload(bot: BoardBot, item: string, key: string, link: st
   };
 }
 
-export function prRewakePayload(bot: BoardBot, item: string, key: string, link: string | null, reminder: number): PrRewakePayload {
+export function botRewakePayload(bot: BoardBot, item: string, key: string, link: string | null, reminder: number): BotRewakePayload {
   return {
-    event: 'pr.rewake',
+    event: 'bot.rewake',
     to_bot: bot,
     item_key: key,
     item,
@@ -249,8 +249,8 @@ const prItem = (t: Target): Item => ({ key: t.item_key, pr: t.pr, strictBot: tru
 async function attempt(db: DatabaseSync, b: Json, now: Date, send: RewakeSend, t: Target, n: number): Promise<boolean> {
   const at = now.toISOString();
   const asks: Json[] = t.kind === 'ask' ? (b.asks ?? []).filter((a: Json) => (JSON.parse(t.ask_ids) as string[]).includes(a?.id)) : [];
-  const payload = t.kind === 'ask' ? rewakePayload(t.bot, t.label, t.item_key, t.link, asks, n) : prRewakePayload(t.bot, t.label, t.item_key, t.link, n);
-  const ok = await sendWake<RewakePayload | PrRewakePayload>({
+  const payload = t.kind === 'ask' && asks.length ? rewakePayload(t.bot, t.label, t.item_key, t.link, asks, n) : botRewakePayload(t.bot, t.label, t.item_key, t.link, n);
+  const ok = await sendWake<RewakePayload | BotRewakePayload>({
     db, send, payload, task: 'rewake', bot: t.bot.toLowerCase(), at, refs: [t.kind === 'pr' ? t.pr! : t.item_key, `reminder ${n}`],
     okLine: `rewake: woke ${t.bot} again on ${t.label} (reminder ${n} of ${MAX_RETRIES})`,
     failLine: `rewake: ${t.bot}'s webhook did not accept reminder ${n} of ${MAX_RETRIES} on ${t.label}`,
@@ -282,7 +282,9 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
   for (const t of db.prepare("SELECT key, kind, bot, item_key, pr, label, link, ask_ids, woken_at, retries, notification_id FROM wake_targets WHERE state = 'waiting' ORDER BY rowid").all() as Target[]) {
     let acted: boolean;
     if (t.kind === 'ask') {
-      const a = (b.asks ?? []).find((x: Json) => (JSON.parse(t.ask_ids) as string[]).includes(x?.id));
+      const ids = JSON.parse(t.ask_ids) as string[];
+      // A wake about an item with no ask of his (a product reply): the item itself is the target.
+      const a = ids.length ? (b.asks ?? []).find((x: Json) => ids.includes(x?.id)) : { item_key: t.item_key, link: t.link };
       const it = a && itemOf(b, a);
       acted = !a || handledAfter(db, b, a, it!, t.bot, t.woken_at) || isClosed(db, b, a, it!);
     } else acted = handledAfter(db, b, { link: t.link }, prItem(t), t.bot, t.woken_at);

@@ -1,0 +1,86 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { open } from '../src/db.ts';
+import { checkSlackReplies, loadSlackToken, type SlackFetch, type SlackReplyPayload } from '../src/slack-replies.ts';
+import { REWAKE_AFTER_MS, runRewakes } from '../src/rewake.ts';
+
+type Json = Record<string, any>;
+const NOW = new Date('2026-11-26T20:00:00.000Z'); // Thursday 3 PM ET
+const POSTED = String(Math.floor(NOW.getTime() / 1000) - 3600) + '.000100';
+const TOKEN = 'xoxb-fake-token-for-tests';
+
+function setup(replies: Json[] = []) {
+  const db = open(':memory:');
+  const card = { id: 'planner-rows-9001-slack', title: 'Slack message to #product', raised_by: 'Planner', kind: 'slack_draft', group: 'ROWS-9001', slack_posted: { channel: 'C01234567', ts: POSTED, permalink: 'https://rows.example.test/archives/C01234567/p1', by: 'Planner' } };
+  db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify({ decisions: [card], asks: [] }));
+  const calls: { url: string; auth: string }[] = [];
+  let thread = replies;
+  let respond: Json | null = null;
+  const fetchImpl: SlackFetch = async (url, init) => (calls.push({ url, auth: init.headers.Authorization }), { ok: true, status: 200, json: async () => respond ?? { ok: true, messages: [{ ts: POSTED, bot_id: 'B1', text: 'posted' }, ...thread] } });
+  const sent: SlackReplyPayload[] = [];
+  let ok = true;
+  const send = async (p: SlackReplyPayload) => (sent.push(p), ok);
+  return {
+    db, calls, sent, setThread: (t: Json[]) => void (thread = t), setOk: (v: boolean) => void (ok = v), setRespond: (r: Json | null) => void (respond = r),
+    check: (now = NOW, token: string | null = TOKEN) => checkSlackReplies(db, now, { token, fetchImpl, send }),
+  };
+}
+
+test('no token: it does nothing, never calls Slack, and loadSlackToken reads only AB_SLACK_BOT_TOKEN', async () => {
+  const e = setup([{ ts: `${Number(POSTED) + 5}`, user: 'UALICE0001', text: 'Yes' }]);
+  assert.deepEqual(await e.check(NOW, null), []);
+  assert.equal(e.calls.length, 0);
+  assert.equal(loadSlackToken({}), null);
+  assert.equal(loadSlackToken({ AB_SLACK_BOT_TOKEN: '  ' }), null);
+  assert.equal(loadSlackToken({ AB_SLACK_BOT_TOKEN: ' tok ' }), 'tok');
+});
+
+test('a new non-bot reply wakes the posting bot once, through sendWake, and is not sent again', async () => {
+  const reply = { ts: `${Number(POSTED) + 600}`, user: 'UALICE0001', text: 'Approved, go ahead.' };
+  const e = setup([{ ts: `${Number(POSTED) + 60}`, bot_id: 'B1', text: 'bot follow-up' }, reply]);
+  assert.deepEqual(await e.check(), ['planner-rows-9001-slack']);
+  assert.match(e.calls[0].url, /^https:\/\/slack\.com\/api\/conversations\.replies\?channel=C01234567&ts=/);
+  assert.equal(e.calls[0].auth, `Bearer ${TOKEN}`);
+  assert.equal(e.sent.length, 1);
+  assert.equal(e.sent[0].to_bot, 'Planner');
+  assert.equal(e.sent[0].item_key, 'decision:planner-rows-9001-slack');
+  assert.deepEqual(e.sent[0].replies, [{ ts: reply.ts, user: 'UALICE0001', text: 'Approved, go ahead.' }]);
+  assert.equal(e.db.prepare("SELECT count(*) AS n FROM bot_wake_log WHERE task = 'slack-replies' AND ok = 1").get()!.n, 1);
+  assert.equal(JSON.stringify(e.db.prepare('SELECT * FROM bot_wake_log').all()).includes(TOKEN), false, 'the token is never stored');
+  assert.deepEqual(await e.check(), [], 'the same reply is not handed over twice');
+  const later = { ts: `${Number(POSTED) + 900}`, user: 'UBOB0000002', text: 'Also, ship Monday.' };
+  e.setThread([reply, later]);
+  assert.deepEqual(await e.check(), ['planner-rows-9001-slack']);
+  assert.deepEqual(e.sent[1].replies.map((r) => r.text), ['Also, ship Monday.']);
+});
+
+test('the wake is followed until the bot acts (wake-until-acted covers it)', async () => {
+  const e = setup([{ ts: `${Number(POSTED) + 600}`, user: 'UALICE0001', text: 'Yes' }]);
+  await e.check();
+  const t = (e.db.prepare('SELECT * FROM wake_targets').all() as Json[])[0];
+  assert.equal(t.bot, 'Planner');
+  assert.equal(t.item_key, 'decision:planner-rows-9001-slack');
+  assert.match(t.label, /a product reply in Slack on "Slack message to #product"/);
+  const resent: Json[] = [];
+  const later = new Date(NOW.getTime() + REWAKE_AFTER_MS + 60_000);
+  e.db.prepare("INSERT INTO ask_rewake_meta (key, value) VALUES ('since', ?)").run(NOW.toISOString());
+  await runRewakes(e.db, later, async (p) => (resent.push(p), true));
+  assert.equal(resent.length, 1);
+  assert.equal(resent[0].event, 'bot.rewake');
+  assert.equal(resent[0].to_bot, 'Planner');
+});
+
+test('a refused wake or a Slack error leaves the reply for the next check; Shabbos checks nothing', async () => {
+  const e = setup([{ ts: `${Number(POSTED) + 600}`, user: 'UALICE0001', text: 'Yes' }]);
+  e.setOk(false);
+  assert.deepEqual(await e.check(), []);
+  e.setOk(true);
+  assert.deepEqual(await e.check(), ['planner-rows-9001-slack'], 'retried after the refusal');
+  const f = setup();
+  f.setRespond({ ok: false, error: 'not_in_channel' });
+  assert.deepEqual(await f.check(), []);
+  assert.equal(f.sent.length, 0);
+  const g = setup([{ ts: `${Number(POSTED) + 600}`, user: 'UALICE0001', text: 'Yes' }]);
+  assert.deepEqual(await g.check(new Date('2026-11-27T19:00:00Z')), []); // Fri 2 PM ET
+  assert.equal(g.calls.length, 0);
+});

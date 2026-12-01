@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { open } from '../src/db.ts';
 import { sendWake } from '../src/bot-wake.ts';
-import { REWAKE_AFTER_MS, runRewakes, type PrRewakePayload, type RewakePayload } from '../src/rewake.ts';
+import { REWAKE_AFTER_MS, runRewakes, type BotRewakePayload, type RewakePayload } from '../src/rewake.ts';
 
 type Json = Record<string, any>;
 const T0 = Date.parse('2026-11-26T10:00:00.000Z'); // Thursday 5 AM ET
@@ -15,9 +15,9 @@ function setup(board: Json = { decisions: [], asks: [] }) {
   const db = open(':memory:');
   db.prepare("INSERT INTO ask_rewake_meta (key, value) VALUES ('since', ?)").run(iso(T0 - 60 * MIN));
   db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify(board));
-  const sent: (RewakePayload | PrRewakePayload)[] = [];
+  const sent: (RewakePayload | BotRewakePayload)[] = [];
   let ok = true;
-  const send = async (p: RewakePayload | PrRewakePayload) => (sent.push(p), ok);
+  const send = async (p: RewakePayload | BotRewakePayload) => (sent.push(p), ok);
   return {
     db, sent, setOk: (v: boolean) => void (ok = v),
     run: (ms: number) => runRewakes(db, new Date(ms), send),
@@ -78,8 +78,8 @@ test('a PR wake registers through sendWake; no bot write in 30 minutes wakes the
   assert.equal(e.sent.length, 0);
   await e.run(T0 + 31 * MIN);
   assert.equal(e.sent.length, 1);
-  const p = e.sent[0] as PrRewakePayload;
-  assert.equal(p.event, 'pr.rewake');
+  const p = e.sent[0] as BotRewakePayload;
+  assert.equal(p.event, 'bot.rewake');
   assert.equal(p.to_bot, 'Engineer');
   assert.equal(p.link, LINK);
   assert.match(p.instruction, /Reminder 1 of 3.*#2027 failed check test.*ab reply or ab raise/);
