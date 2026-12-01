@@ -37,27 +37,28 @@ function setup(initial: Json = pr(), sendOk = true) {
   return { db, sent, send, deps, reads: () => reads, set: (d: Json | null) => void (data = d), setOk: (v: boolean) => void (ok = v), run: (ms: number) => runPrWatch(db, at(ms), send, deps) };
 }
 
-test('the first pass marks the backlog as seen and wakes nobody; only later events wake Engineer', async () => {
+test('the first pass marks the backlog as seen and wakes nobody; later passes reopen uncovered human comments, and a new event is sent once', async () => {
   const e = setup(pr({ comments: [comment(1), comment(2, 'abucurows')], reviews: [{ author: { login: 'abucurows' }, state: 'CHANGES_REQUESTED', body: 'Please fix', url: `${URL}#pullrequestreview-9` }], checks: [check('Tests', 'FAILURE')] }));
   const first = await e.run(0);
   assert.deepEqual([first.found, first.pending, first.woke], [0, 0, false]);
   assert.equal(e.sent.length, 0);
   assert.equal((e.db.prepare('SELECT count(*) AS n FROM pr_watch_seen').get() as Json).n, 4);
-  await e.run(10 * MIN);
-  assert.equal(e.sent.length, 0, 'same backlog, still quiet');
+  const second = await e.run(10 * MIN);
+  assert.equal(second.woke, true, 'uncovered seeded human comments are reopened on a later pass');
+  assert.deepEqual((e.sent[0].prs[0].events.map((x) => x.url)).sort(), [`${URL}#discussion_r2`, `${URL}#pullrequestreview-9`]);
 
   e.set(pr({ comments: [comment(1), comment(2, 'abucurows'), comment(3, 'cursor', 'Unhandled null')], reviews: [{ author: { login: 'abucurows' }, state: 'CHANGES_REQUESTED', body: 'Please fix', url: `${URL}#pullrequestreview-9` }], checks: [check('Tests', 'FAILURE')] }));
-  const r = await e.run(20 * MIN);
+  const r = await e.run(10 * MIN + ABSORB_MS + MIN);
   assert.equal(r.woke, true);
-  assert.equal(e.sent.length, 1);
-  const p = e.sent[0];
+  assert.equal(e.sent.length, 2);
+  const p = e.sent[1];
   assert.equal(p.event, 'pr.watch');
   assert.equal(p.to_bot, 'Engineer');
   assert.deepEqual(p.prs, [{ pr: 'rows-backend#2014', number: 2014, draft: false, link: URL, more: 0, events: [{ author: 'cursor', kind: 'review_comment', url: `${URL}#discussion_r3`, snippet: 'Unhandled null', path: null, line: null, outdated: false }] }]);
   assert.ok(p.instruction.endsWith(NOTICE_TAIL));
   assert.ok(INSTRUCTION.endsWith('(This action was performed via scheduled script, not a bot.)'));
-  await e.run(40 * MIN);
-  assert.equal(e.sent.length, 1, 'an event is sent once, ever');
+  await e.run(10 * MIN + 2 * ABSORB_MS + 2 * MIN);
+  assert.equal(e.sent.length, 2, 'an event is sent once, ever, once it has a card');
 });
 
 test('a PR the first pass could not read is still backlog on the next pass, then only new events count', async () => {
@@ -72,6 +73,7 @@ test('a PR the first pass could not read is still backlog on the next pass, then
   e.set(pr({ comments: [comment(1, 'abucurows'), comment(2)] }));
   await e.run(10 * MIN);
   assert.equal(e.sent.length, 1);
+  assert.deepEqual(e.sent[0].prs[0].events.map((x) => x.url).sort(), [`${URL}#discussion_r1`, `${URL}#discussion_r2`]);
 });
 
 test('review comments, reviews and failed or errored checks count; passing checks, empty comment reviews and ignored authors do not', async () => {
@@ -88,12 +90,15 @@ test('review comments, reviews and failed or errored checks count; passing check
     checks: [check('ok', 'SUCCESS'), check('slow', null), check('cancelled', 'CANCELLED'), check('unit', 'FAILURE'), check('boot', 'TIMED_OUT'), { __typename: 'StatusContext', context: 'legacy', state: 'ERROR', targetUrl: 'https://ci.example/legacy' }, { __typename: 'StatusContext', context: 'fine', state: 'SUCCESS' }],
   }));
   await e.run(5 * MIN);
-  const evs = e.sent[0].prs[0].events;
+  const act = e.sent.find((p) => (p as any).wake === 'act') ?? e.sent[0];
+  const evs = act.prs[0].events;
   assert.deepEqual(evs.map((x) => `${x.kind}:${x.author}`).sort(), [
-    'failed_check:ci', 'failed_check:ci', 'failed_check:ci', 'review:abucurows', 'review:cursor', 'review_comment:abucurows', 'review_comment:unknown',
+    'failed_check:ci', 'failed_check:ci', 'failed_check:ci', 'review:cursor', 'review_comment:abucurows', 'review_comment:unknown',
   ]);
   assert.deepEqual(evs.filter((x) => x.kind === 'failed_check').map((x) => x.snippet).sort(), ['boot: timed_out', 'legacy: error', 'unit: failure']);
-  assert.equal(evs.find((x) => x.snippet === 'APPROVED')?.author, 'abucurows');
+  const fyi = e.sent.find((p) => (p as any).wake === 'fyi');
+  assert.ok(fyi, 'an empty approval is an FYI, not a must-act item');
+  assert.equal(fyi!.prs[0].events.find((x) => x.snippet === 'APPROVED')?.author, 'abucurows');
 });
 
 test('AB_PRWATCH_IGNORE and the ignore dep add logins that never wake Engineer', async () => {
@@ -135,7 +140,7 @@ test('a wake sent in the last 15 minutes absorbs new events: they stay pending a
   assert.deepEqual(e.sent[1].prs[0].events.map((x) => x.url), [`${URL}#discussion_r2`]);
   const w = e.db.prepare('SELECT task_id, bot, reason, send_ok, done_at, outcome FROM wakes ORDER BY id').all() as Json[];
   assert.equal(w.length, 2);
-  assert.deepEqual([w[0].task_id, w[0].bot, w[0].reason, w[0].send_ok, w[0].outcome], ['pr-watch', 'engineer', 'pr_watch', 1, 'nothing']);
+  assert.deepEqual([w[0].task_id, w[0].bot, w[0].reason, w[0].send_ok, w[0].outcome], ['pr-watch', 'engineer', 'pr_watch', 1, 'pass_through']);
   assert.equal(w[1].done_at, null);
 });
 
@@ -245,16 +250,18 @@ const thread = (o: { comments: Json[]; resolved?: boolean; outdated?: boolean; p
 const withThreads = (threads: Json[], extra: Json = {}): Json => ({ ...pr(), reviewThreads: { nodes: threads }, number: 2014, title: 'Fix totals', isDraft: false, ...extra });
 const seededAt = (db: ReturnType<typeof open>) => (db.prepare('SELECT delivery, sent_at FROM pr_watch_seen ORDER BY rowid').all() as Json[]).map((r) => `${r.delivery}/${r.sent_at ? 'y' : 'n'}`);
 
-test('an unresolved, unanswered Bugbot thread present on the first pass is sent once and never again', async () => {
+test('an unresolved, unanswered Bugbot thread present on the first pass is sent once; a later pass reopens the seeded human comment', async () => {
   const e = setup(withThreads([thread({ comments: [comment(1)] }), thread({ comments: [comment(2, 'abucurows', 'human note')] })]));
   const first = await e.run(0);
   assert.deepEqual([first.found, first.woke], [1, true]);
   assert.equal(e.sent.length, 1);
-  assert.deepEqual(e.sent[0].prs[0].events.map((x) => x.url), [`${URL}#discussion_r1`], 'the human comment stays seeded');
+  assert.deepEqual(e.sent[0].prs[0].events.map((x) => x.url), [`${URL}#discussion_r1`], 'the human comment is seeded on the first pass');
   assert.deepEqual(seededAt(e.db), ['sent/y', 'seeded/y']);
-  await e.run(40 * MIN);
-  await e.run(80 * MIN);
-  assert.equal(e.sent.length, 1);
+  await e.run(ABSORB_MS + MIN);
+  assert.equal(e.sent.length, 2);
+  assert.deepEqual(e.sent[1].prs[0].events.map((x) => x.url), [`${URL}#discussion_r2`]);
+  await e.run(2 * ABSORB_MS + 2 * MIN);
+  assert.equal(e.sent.length, 2);
 });
 
 test('a seeded Bugbot row whose thread is still unresolved and unanswered goes back to pending once; answered or resolved ones stay seeded', async () => {
@@ -264,10 +271,10 @@ test('a seeded Bugbot row whose thread is still unresolved and unanswered goes b
   e.db.prepare('INSERT INTO pr_watch_prs (pr, seeded_at) VALUES (?, ?)').run('rows-backend#2014', '2026-11-26T09:00:00.000Z');
   for (const n of [1, 2, 3, 4]) e.db.prepare("INSERT INTO pr_watch_seen (pr, kind, ext_id, author, url, snippet, first_seen, sent_at, delivery) VALUES ('rows-backend#2014', 'review_comment', ?, 'x', ?, 's', '2026-11-26T09:00:00.000Z', '2026-11-26T09:00:00.000Z', 'seeded')").run(`${URL}#discussion_r${n}`, `${URL}#discussion_r${n}`);
   const r = await e.run(0);
-  assert.deepEqual([r.resent, r.woke], [1, true]);
-  assert.deepEqual(e.sent[0].prs[0].events.map((x) => x.url), [`${URL}#discussion_r1`]);
-  assert.deepEqual(seededAt(e.db), ['sent/y', 'seeded/y', 'seeded/y', 'seeded/y']);
-  await e.run(60 * MIN);
+  assert.ok(r.woke);
+  assert.deepEqual(e.sent[0].prs[0].events.map((x) => x.url).sort(), [`${URL}#discussion_r1`, `${URL}#discussion_r3`]);
+  assert.deepEqual(seededAt(e.db), ['sent/y', 'seeded/y', 'sent/y', 'seeded/y']);
+  await e.run(ABSORB_MS + MIN);
   assert.equal(e.sent.length, 1, 'once');
 });
 
@@ -355,4 +362,88 @@ test('dry run reports new, re-sent and already-sent items without sending', asyn
   assert.equal(e.sent.length, 0);
   assert.deepEqual(d.items.map((i) => [i.state, i.where]), [['new', 'app/Services/X.php:176']]);
   assert.ok(d.payload?.text.includes('Bugbot'));
+});
+
+test('a human issue comment wakes Engineer and gets a placeholder; bot issue comments do not', async () => {
+  const e = setup();
+  await e.run(0);
+  e.set({
+    ...pr(),
+    comments: { nodes: [
+      { author: { login: 'abucurows' }, body: 'Can you rebase this?', url: `${URL}#issuecomment-11`, createdAt: 'x' },
+      { author: { login: 'cursor[bot]', __typename: 'Bot' }, body: 'PR Summary', url: `${URL}#issuecomment-12`, createdAt: 'x' },
+      { author: { login: 'linear-code' }, body: 'Linked', url: `${URL}#issuecomment-13`, createdAt: 'x' },
+      { author: { login: 'aribennett1' }, body: 'my note', url: `${URL}#issuecomment-14`, createdAt: 'x' },
+    ] },
+  });
+  const r = await e.run(5 * MIN);
+  assert.equal(r.woke, true);
+  assert.equal(e.sent.length, 1);
+  assert.deepEqual(e.sent[0].prs[0].events.map((x) => `${x.kind}:${x.author}`), ['issue_comment:abucurows']);
+  const cards = JSON.parse((e.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json)?.json ?? '{"decisions":[]}').decisions ?? [];
+  assert.deepEqual(cards.map((d: Json) => d.id), ['engineer-prc-2014-11']);
+});
+
+test('a sent or seeded human comment with no covering card is reopened once; a covering card or an approval is not', async () => {
+  const e = setup();
+  await e.run(0);
+  e.db.prepare("INSERT INTO pr_watch_seen (pr, kind, ext_id, author, url, snippet, first_seen, sent_at, delivery, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    .run('rows-backend#2014', 'review_comment', `${URL}#discussion_r21`, 'vladutdb', `${URL}#discussion_r21`, 'Please fix the null case', '2026-11-29T03:17:15.953Z', '2026-11-29T03:17:15.953Z', 'seeded', '{"body":true}');
+  e.db.prepare("INSERT INTO pr_watch_seen (pr, kind, ext_id, author, url, snippet, first_seen, sent_at, delivery, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    .run('rows-backend#2014', 'review_comment', `${URL}#discussion_r22`, 'abucurows', `${URL}#discussion_r22`, 'Also here', '2026-11-29T03:17:15.953Z', '2026-11-30T16:53:13.589Z', 'sent', '{"body":true}');
+  e.db.prepare("INSERT INTO pr_watch_seen (pr, kind, ext_id, author, url, snippet, first_seen, sent_at, delivery, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    .run('rows-backend#2014', 'review_comment', `${URL}#discussion_r23`, 'zedatrix', `${URL}#discussion_r23`, 'Already carded', '2026-11-29T03:17:15.953Z', '2026-11-30T16:53:13.589Z', 'sent', '{"body":true}');
+  e.db.prepare("INSERT INTO pr_watch_seen (pr, kind, ext_id, author, url, snippet, first_seen, sent_at, delivery, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    .run('rows-backend#2014', 'review', `${URL}#pullrequestreview-24`, 'zedatrix', `${URL}#pullrequestreview-24`, 'APPROVED: Looks good', '2026-11-30T16:53:13.589Z', '2026-11-30T16:53:13.589Z', 'sent', '{"body":true,"state":"APPROVED"}');
+  e.db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now') ON CONFLICT(key) DO UPDATE SET json = excluded.json")
+    .run(JSON.stringify({ decisions: [{ id: 'engineer-prc-2014-23', title: 'Already on it', question: 'Nothing needed.', context: 'Engineer is handling this comment.', raised_by: 'Engineer', priority: 'medium', options: [] }] }));
+  e.set(pr({
+    comments: [comment(21, 'vladutdb', 'Please fix the null case'), comment(22, 'abucurows', 'Also here'), comment(23, 'zedatrix', 'Already carded')],
+    reviews: [{ author: { login: 'zedatrix' }, state: 'APPROVED', body: 'Looks good', url: `${URL}#pullrequestreview-24` }],
+  }));
+  const r = await e.run(5 * MIN);
+  assert.equal(r.woke, true);
+  const act = e.sent.find((p) => (p as any).wake === 'act')!;
+  assert.deepEqual(act.prs[0].events.map((x) => x.url).sort(), [`${URL}#discussion_r21`, `${URL}#discussion_r22`]);
+  const fyi = e.sent.find((p) => (p as any).wake === 'fyi');
+  assert.equal(fyi, undefined, 'a previously sent approval is not reopened');
+  const cards = JSON.parse((e.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json)?.json ?? '{"decisions":[]}').decisions ?? [];
+  assert.ok(cards.some((d: Json) => d.id === 'engineer-prc-2014-21'));
+  assert.ok(cards.some((d: Json) => d.id === 'engineer-prc-2014-22'));
+  assert.equal(cards.filter((d: Json) => d.id === 'engineer-prc-2014-23').length, 1);
+  assert.equal(cards.some((d: Json) => d.id === 'engineer-prc-2014-r24'), false);
+  await e.run(5 * MIN + ABSORB_MS + MIN);
+  assert.equal(e.sent.filter((p) => (p as any).wake === 'act').length, 1, 'an uncovered comment is woken once after the card exists');
+});
+
+test('reconcile: a comment only the paginated list sees is ingested, carded and woken, and not woken again', async () => {
+  const e = setup();
+  const extra = async () => [{
+    kind: 'review_comment' as const, ext_id: `${URL}#discussion_r41`, author: 'vladutdb', url: `${URL}#discussion_r41`,
+    snippet: 'This early return is too broad', path: 'app/X.php', line: 10, outdated: false, body: true, bugbot: false, open: false,
+  }];
+  const run = (ms: number) => runPrWatch(e.db, at(ms), e.send, { ...e.deps, listAllComments: extra });
+  await run(0);
+  assert.equal(e.sent.length, 0, 'first pass still seeds the backlog');
+  const r = await run(5 * MIN);
+  assert.equal(r.woke, true);
+  assert.deepEqual(e.sent[0].prs[0].events.map((x) => x.url), [`${URL}#discussion_r41`]);
+  const cards = JSON.parse((e.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json)?.json ?? '{"decisions":[]}').decisions ?? [];
+  assert.equal(cards[0].id, 'engineer-prc-2014-41');
+  await run(5 * MIN + ABSORB_MS + MIN);
+  assert.equal(e.sent.length, 1);
+});
+
+test('a failed check and a body-less approval are not reopened as must-act after they were sent', async () => {
+  const e = setup();
+  await e.run(0);
+  e.set(pr({ checks: [check('Tests', 'FAILURE')], reviews: [{ author: { login: 'teammate' }, state: 'APPROVED', body: '', url: `${URL}#pullrequestreview-8` }] }));
+  await e.run(5 * MIN);
+  assert.equal(e.sent.length, 2, 'act for the check, fyi for the approval');
+  assert.equal((e.sent[0] as any).wake, 'act');
+  assert.equal((e.sent[1] as any).wake, 'fyi');
+  const cards = JSON.parse((e.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json)?.json ?? '{"decisions":[]}').decisions ?? [];
+  assert.equal(cards.some((d: Json) => String(d.id).includes('r8')), false);
+  await e.run(5 * MIN + ABSORB_MS + MIN);
+  assert.equal(e.sent.length, 2);
 });

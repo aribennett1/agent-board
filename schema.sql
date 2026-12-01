@@ -294,11 +294,11 @@ CREATE TABLE IF NOT EXISTS wake_targets (
   branch_sha_at_wake TEXT
 );
 
--- What the PR watcher (src/pr-watch.ts) has seen on Eric's open PRs: one row per review comment, review or failed check.
+-- What the PR watcher (src/pr-watch.ts) has seen on Eric's open PRs: one row per review comment, review, issue comment or failed check.
 -- sent_at is NULL while the event waits for the next Engineer wake; the first run stamps the backlog as already sent.
 CREATE TABLE IF NOT EXISTS pr_watch_seen (
   pr TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('review_comment','review','failed_check')),
+  kind TEXT NOT NULL CHECK (kind IN ('review_comment','review','issue_comment','failed_check')),
   ext_id TEXT NOT NULL,
   author TEXT NOT NULL,
   url TEXT,

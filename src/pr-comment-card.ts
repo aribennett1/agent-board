@@ -36,20 +36,29 @@ export function cardNamesComment(d: Json, url: string, commentId: string, n: num
 export type CommentRef = { repo: string; number: number; prLink: string; author: string; url: string; snippet: string; path: string | null; line: number | null; review: boolean };
 
 /**
- * Creates the placeholder card for a new comment, once. Nothing is written when the same id exists, was cleared or archived, or when any open card
- * already names the comment (by its URL or id). Returns true when it wrote the card.
+ * True when a card already covers the comment: the placeholder id exists, was cleared or archived, or an open (unanswered, not superseded) card names it.
+ * A comment with no id on GitHub cannot get a placeholder, so it counts as covered.
  */
-export function ensurePlaceholder(db: DatabaseSync, c: CommentRef, now: Date): boolean {
-  const id = commentIdOf(c.url);
-  if (!id) return false;
-  const cardId = placeholderId(c.number, id);
-  if (cardEverExisted(db, cardId)) return false;
+export function commentCovered(db: DatabaseSync, url: string, number: number): boolean {
+  const id = commentIdOf(url);
+  if (!id) return true;
+  if (cardEverExisted(db, placeholderId(number, id))) return true;
   const row = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
   let decisions: Json[] = [];
   try {
     decisions = row ? (JSON.parse(row.json).decisions ?? []) : [];
   } catch { /* an unreadable board covers nothing; writeCard reports it */ }
-  if (decisions.some((d) => !d.answer && !d.superseded_by && cardNamesComment(d, c.url, id, c.number))) return false;
+  return decisions.some((d) => !d.answer && !d.superseded_by && cardNamesComment(d, url, id, number));
+}
+
+/**
+ * Creates the placeholder card for a new comment, once. Nothing is written when the same id exists, was cleared or archived, or when any open card
+ * already names the comment (by its URL or id). Returns true when it wrote the card.
+ */
+export function ensurePlaceholder(db: DatabaseSync, c: CommentRef, now: Date): boolean {
+  const id = commentIdOf(c.url);
+  if (!id || commentCovered(db, c.url, c.number)) return false;
+  const cardId = placeholderId(c.number, id);
   const who = c.author.slice(0, 24);
   const where = c.path ? ` on ${c.path.length > 80 ? `…${c.path.slice(-79)}` : c.path}${c.line ? `:${c.line}` : ''}` : '';
   const card: NewCard = {

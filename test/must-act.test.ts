@@ -274,14 +274,18 @@ test('no placeholder for the seeded backlog, Eric\'s own comments, ignored login
   const backlog = data([thread([c(1, 'teammate-a', -MIN)])]);
   const e = setup(backlog, ':memory:', ['qa-bot-login']);
   await e.watch(0);
-  assert.deepEqual(e.cards(), [], 'seeded');
+  assert.deepEqual(e.cards(), [], 'seeded on the first pass');
   e.set(data([thread([c(1, 'teammate-a', -MIN)]), thread([c(2, 'aribennett1', 6 * MIN)]), thread([c(3, 'qa-bot-login', 6 * MIN)]), thread([c(4, 'teammate-b', 6 * MIN)])],
     { draft: true, checks: [check('Tests')], reviews: [review(9, 'teammate-b', 'COMMENTED', 'Overall this looks risky'), review(10, 'teammate-c', 'APPROVED', '')] }));
   await e.watch(5 * MIN);
-  assert.deepEqual(e.cards().map((d) => d.id).sort(), [CARD('4'), CARD('r9')].sort());
+  assert.deepEqual(e.cards().map((d) => d.id).sort(), [CARD('1'), CARD('4'), CARD('r9')].sort());
   assert.equal(e.cards().find((d) => d.id === CARD('r9'))!.title, 'New review from teammate-b on #2014');
-  assert.equal(e.sent.length, 1, 'the wake still lists the approval and the check');
-  assert.equal((e.sent[0] as any).items.length, 4);
+  const act = e.sent.filter((p) => (p as any).wake === 'act');
+  const fyi = e.sent.filter((p) => (p as any).wake === 'fyi');
+  assert.equal(act.length, 1, 'the act wake lists the comment, the written review and the check');
+  assert.equal((act[0] as any).items.length, 4);
+  assert.equal(fyi.length, 1, 'the empty approval is FYI only');
+  assert.equal(e.cards().some((d) => d.id === CARD('r10')), false);
 });
 
 test('no placeholder when a card for that comment already exists: same id, a tombstone, an archive row, or an open card naming its URL or id', async () => {

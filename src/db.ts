@@ -69,6 +69,17 @@ export function migratePrWatch(db: DatabaseSync) {
       AND (sent_at = ?1 OR sent_at = (SELECT seeded_at FROM pr_watch_prs p WHERE p.pr = pr_watch_seen.pr))`).run(seeded);
   }
   db.exec("UPDATE pr_watch_seen SET delivery = 'sent' WHERE delivery IS NULL AND sent_at IS NOT NULL");
+  const sql = ((db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pr_watch_seen'").get() as { sql: string } | undefined)?.sql ?? '');
+  if (sql && !sql.includes("'issue_comment'")) {
+    db.exec(`CREATE TABLE pr_watch_seen_new (
+      pr TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('review_comment','review','issue_comment','failed_check')),
+      ext_id TEXT NOT NULL, author TEXT NOT NULL, url TEXT, snippet TEXT NOT NULL DEFAULT '',
+      first_seen TEXT NOT NULL, sent_at TEXT, delivery TEXT, detail TEXT, PRIMARY KEY (pr, kind, ext_id));
+      INSERT INTO pr_watch_seen_new SELECT pr, kind, ext_id, author, url, snippet, first_seen, sent_at, delivery, detail FROM pr_watch_seen;
+      DROP TABLE pr_watch_seen;
+      ALTER TABLE pr_watch_seen_new RENAME TO pr_watch_seen;
+      CREATE INDEX IF NOT EXISTS pr_watch_pending ON pr_watch_seen(pr) WHERE sent_at IS NULL;`);
+  }
 }
 
 /** Existing DBs may have wake_targets without the per-item columns and bot_wake_log without kind (src/wake-kind.ts). Safe to run again; old rows stay fyi. */
