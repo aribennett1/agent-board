@@ -88,11 +88,10 @@ test('ab raise accepts a ticket mentioned as a markdown link', () => {
   assert.equal(r.code, 0, r.stderr);
 });
 
-test('ab notify rejects a bare PR and accepts a linked one', () => {
+test('ab notify links a bare PR (rows-backend by default) and accepts a linked one', () => {
   const db = fresh();
-  const bad = ab(db, 'notify', '--bot', 'QA', '--text', 'Approved PR #12 at `abc1234`.');
-  assert.equal(bad.code, 2);
-  assert.match(bad.stderr, /link PRs as \[#12]\(https:\/\/github.com\/ROWSHR\/<repo>\/pull\/12\)/);
+  const bare = ab(db, 'notify', '--bot', 'QA', '--text', 'Approved PR #12 at `abc1234`.');
+  assert.equal(bare.code, 0, bare.stderr);
   const ok = ab(db, 'notify', '--bot', 'QA', '--text', 'Approved [PR #12](https://github.com/ROWSHR/rows-backend/pull/12) at `abc1234`.');
   assert.equal(ok.code, 0, ok.stderr);
 });

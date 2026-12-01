@@ -8,6 +8,17 @@ test('bare ticket ids become Linear links; linked ones and URLs are left alone',
   assert.equal(out, 'Fixed [ROWS-5264](https://linear.app/rows/issue/ROWS-5264) and [ROWS-1](https://linear.app/rows/issue/ROWS-1), see https://linear.app/rows/issue/ROWS-2.');
   assert.equal(ticketLinkError(out), null);
 });
-test('bare PR numbers are still refused', () => {
+test('ticketLinkError still refuses bare PR numbers (say links them first)', () => {
   assert.match(ticketLinkError(linkBareTickets('See PR #2115 for ROWS-9.')) ?? '', /link PRs as/);
+});
+
+test('bare PR numbers in a say are linked to the ref repo, else rows-backend', async () => {
+  const { linkBarePrs, refRepo } = await import('../src/ticket-links.ts');
+  const out = linkBarePrs('Rebuilt #2024 on PR #2015, and rows-frontend#12 too. Fixed finding #123. Already [#9](https://x.y/9).');
+  assert.equal(out, 'Rebuilt [#2024](https://github.com/ROWSHR/rows-backend/pull/2024) on PR [#2015](https://github.com/ROWSHR/rows-backend/pull/2015), and [#12](https://github.com/ROWSHR/rows-frontend/pull/12) too. Fixed finding #123. Already [#9](https://x.y/9).');
+  assert.equal(ticketLinkError(out), null);
+  assert.equal(refRepo('https://github.com/ROWSHR/rows-api/pull/5'), 'rows-api');
+  assert.equal(refRepo('mypr:rows-api/5'), 'rows-api');
+  assert.equal(refRepo('engineer-card-1'), null);
+  assert.match(linkBarePrs('See PR2015 now', refRepo('pr:rows-api/1') ?? 'rows-backend'), /rows-api\/pull\/2015/);
 });

@@ -58,6 +58,38 @@ export function linkBareTickets(text: string): string {
   return out + text.slice(last);
 }
 
+/** Repo named by an `ab say --ref` (a GitHub PR link or a pr:/mypr:/prc:/chk: item key), else null. */
+export function refRepo(ref: unknown): string | null {
+  if (typeof ref !== 'string') return null;
+  const m = /github\.com\/ROWSHR\/([A-Za-z0-9._-]+)\/pull\//i.exec(ref) ?? /^(?:pr|mypr|prc|chk):([A-Za-z0-9._-]+)\//.exec(ref);
+  return m ? m[1] : null;
+}
+
+const ANY_PR_RE = /\b([A-Za-z0-9._-]+)#(\d+)\b|\bPR\s*#?(\d+)\b|#(\d{3,})\b/gi;
+
+/** Turns bare PR mentions (#2015, PR 2015, repo#2015) outside links/URLs into [#2015](https://github.com/ROWSHR/<repo>/pull/2015).
+ *  A bare number uses defaultRepo (the --ref's repo, else rows-backend, the same default raise uses for a repo-less PR group).
+ *  "finding #123"-style numbers are left alone, as bareRefs does (Dec 1 2026: an Engineer say was refused for a bare #2015). */
+export function linkBarePrs(text: string, defaultRepo = 'rows-backend'): string {
+  if (typeof text !== 'string' || !text) return text;
+  const masked = maskLinked(text);
+  const url = (repo: string, n: string) => `[#${n}](https://github.com/ROWSHR/${repo}/pull/${n})`;
+  let out = '', last = 0;
+  for (const m of masked.matchAll(ANY_PR_RE)) {
+    const i = m.index ?? 0;
+    let rep: string;
+    if (m[1] !== undefined) rep = m[1].toLowerCase() === 'pr' ? 'PR ' + url(defaultRepo, m[2]) : url(m[1], m[2]);
+    else if (m[3] !== undefined) rep = 'PR ' + url(defaultRepo, m[3]);
+    else {
+      if (FINDING_BEFORE.test(masked.slice(Math.max(0, i - 24), i))) continue;
+      rep = url(defaultRepo, m[4]);
+    }
+    out += text.slice(last, i) + rep;
+    last = i + m[0].length;
+  }
+  return out + text.slice(last);
+}
+
 /** Ticket keys (ROWS-1234) and PR numbers this card already links via group or card_ref. */
 export function ownRefKeys(d: Json): Set<string> {
   const keys = new Set<string>();

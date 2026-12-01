@@ -107,7 +107,6 @@ test('say lints the text like raise: bare #NNNN and ticket refs, length, empty, 
     assert.match(r.stderr, /NOT POSTED/);
     assert.equal(r.out, null);
   };
-  bad(['--bot', 'QA', '--text', 'Fixed it in #2014 and the build is green again.'], /link PRs as \[#2014\]/);
   bad(['--bot', 'QA', '--text', '   '], /--text is required/);
   bad(['--bot', 'QA'], /--text is required/);
   bad(['--bot', 'QA', '--text', 'word '.repeat(200)], /chars; keep it to 800/);
@@ -119,15 +118,15 @@ test('say lints the text like raise: bare #NNNN and ticket refs, length, empty, 
   // A bare ticket id is linked, not refused (its link has one fixed shape).
   assert.equal(ab(db, 'say', '--bot', 'QA', '--text', 'This one is for ROWS-5207 and it is done now.').code, 0);
   assert.ok(notices(db).some((n: any) => String(n.text).includes('[ROWS-5207](https://linear.app/rows/issue/ROWS-5207)')));
+  // A bare PR number is linked too: to the --ref's repo, else rows-backend (Dec 1 2026 Engineer refusal).
+  assert.equal(ab(db, 'say', '--bot', 'QA', '--text', 'Fixed it in #2014 and the build is green again.').code, 0);
+  assert.ok(notices(db).some((n: any) => String(n.text).includes('[#2014](https://github.com/ROWSHR/rows-backend/pull/2014)')));
+  assert.equal(ab(db, 'say', '--bot', 'QA', '--text', 'Fixed it in #2016 and the build is green again.', '--ref', 'pr:rows-api/2016').code, 0);
+  assert.ok(notices(db).some((n: any) => String(n.text).includes('[#2016](https://github.com/ROWSHR/rows-api/pull/2016)')));
 });
 
-test('a say refusal exits non-zero with NOT POSTED and no ok:true, including a bare PR link and a long paragraph', () => {
+test('a say refusal exits non-zero with NOT POSTED and no ok:true, including a long paragraph', () => {
   const db = fresh();
-  const bare = ab(db, 'say', '--bot', 'QA', '--text', 'Fixed it in #2014 and the build is green again.');
-  assert.notEqual(bare.code, 0);
-  assert.match(bare.stderr, /NOT POSTED/);
-  assert.match(bare.stderr, /link PRs as \[#2014\]/);
-  assert.equal(bare.out, null);
   const para = ab(db, 'say', '--bot', 'QA', '--text', 'word '.repeat(70));
   assert.equal(para.code, 2);
   assert.match(para.stderr, /NOT POSTED/);
