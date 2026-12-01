@@ -38,7 +38,6 @@ import { hasUnread, loadMyNotes, loadSeen, rememberMyNote, saveSeen } from "./Th
 import { Conversation } from "./Conversation";
 import { Badge } from "./Badge";
 import { Notifications } from "./Notifications";
-import { BotPosts } from "./BotPosts";
 import { MyPrs, MyTickets, OthersPrs, PlannerTickets } from "./LiveLists";
 import { counts as feedCounts, plannerCount, type FeedPr, type FeedTicket } from "./liveLists";
 import { buildTopics, openCount, type Topic } from "./topics";
@@ -1213,7 +1212,6 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
             </li>
           ))}
         </ul>
-        <BotPosts items={board.bot_posts ?? []} />
         <Notifications items={board.notifications ?? []} />
         <div className="sidenav-sound"><SoundControl /></div>
         <div className="sidenav-foot">{headerDate(now)} · local</div>

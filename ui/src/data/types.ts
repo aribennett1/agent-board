@@ -1,4 +1,3 @@
-import type { BoardBot } from "../raisedBy";
 export type Option = {
   id: string;
   label: string;
@@ -375,9 +374,6 @@ export type BoardNotification = {
   cleared_at?: string | null;
 };
 
-/** The latest post per bot, worked out by the server from stored rows only (src/bot-posts.ts). Bots that never posted are absent. */
-export type BotPostInfo = { bot: BoardBot; kind: "card" | "notice"; id: string; title: string; at: string; link: string | null };
-
 export type Board = {
   updated_at: string;
   decisions: Decision[];
@@ -390,8 +386,6 @@ export type Board = {
   webhook_configured?: boolean;
   // Uncleared status notes from the bots (ab notify). Never mixed into Conversation and never part of the red-dot count.
   notifications?: BoardNotification[];
-  // Derived "Last post" per bot (see BotPostInfo).
-  bot_posts?: BotPostInfo[];
   // Fetch status of the server's own GitHub / Linear pulls behind My tickets, My PRs and Others' PRs.
   feed?: { fetched_at?: string; github?: { ok: boolean; login?: string | null; error?: string | null }; linear?: { ok: boolean; configured: boolean; error?: string | null } } | null;
   // ab wipe: when the board was emptied. Local history from before it is not shown or re-sent.

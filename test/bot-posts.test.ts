@@ -1,7 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { botPosts, postedSince, postExists, confirmPost } from '../src/bot-posts.ts';
-import { boardFeed } from '../src/ui-routes.ts';
 import { open } from '../src/db.ts';
 
 // The board decides whether a bot posted, from stored rows only. Synthetic data, in-memory DB.
@@ -35,7 +34,6 @@ test('latest post per bot across cards, re-raises, notifications, cleared notice
   assert.equal(by.Engineer.link, 'qa-a');
   assert.equal(by['dr eggbot'].title, 'Archived first line');
   assert.equal(by['Grok Bot'].id, 'grok-c');
-  assert.deepEqual(boardFeed(db).bot_posts, botPosts(db));
 });
 
 test('a bot with no post is absent', () => {
