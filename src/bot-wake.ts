@@ -1,13 +1,33 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { deliverToBot, type DeliverOpts } from './deliver.ts';
-import { inShabbos } from './rewake.ts';
+import type { BoardBot } from '../ui/src/raisedBy.ts';
 
 // The wake path shared by the QA push watcher (src/review-push-watch.ts) and the Engineer PR watcher (src/pr-watch.ts).
 // Each watcher decides what to send and when it counts as sent; this file does the common part:
 // the Shabbos gate, sending through the target bot's own webhook only, a send that never throws,
 // one console line, and one row per attempt in bot_wake_log (never a URL or secret).
+// It also records what each wake was about in wake_targets, so src/rewake.ts can wake the bot again until it writes on the board.
 
 export const NOTICE_TAIL = '(This action was performed via scheduled script, not a bot.)';
+
+const ZONE = 'America/New_York';
+
+/** Friday 1 PM ET through Saturday 9 PM ET. */
+export function inShabbos(d: Date): boolean {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: ZONE, weekday: 'short', hour: 'numeric', hourCycle: 'h23' }).formatToParts(d).map((p) => [p.type, p.value]));
+  const h = Number(parts.hour);
+  return (parts.weekday === 'Fri' && h >= 13) || (parts.weekday === 'Sat' && h < 21);
+}
+
+/** "9:05 PM ET", the way every time is shown to Eric. */
+export const etTime = (d: Date): string => `${new Intl.DateTimeFormat('en-US', { timeZone: ZONE, hour: 'numeric', minute: '2-digit' }).format(d)} ET`;
+
+/** The first moment at or after `d` when nothing is held back by Shabbos. */
+export function afterShabbos(d: Date): Date {
+  let t = d.getTime();
+  while (inShabbos(new Date(t))) t += 15 * 60_000;
+  return new Date(t);
+}
 
 /** 'shabbos' from Friday 1 PM to Saturday 9 PM ET: nothing runs, nothing is read. */
 export const shabbosGate = (now: Date): 'shabbos' | undefined => (inShabbos(now) ? 'shabbos' : undefined);
@@ -15,6 +35,23 @@ export const shabbosGate = (now: Date): 'shabbos' | undefined => (inShabbos(now)
 /** Sends through the bot named in the payload's to_bot, on its own webhook only: with no webhook nothing is sent and it never falls back to Grok Bot's. */
 export function makeBotSend<P extends Record<string, any>>(db: DatabaseSync, opts: DeliverOpts = {}): (payload: P) => Promise<boolean> {
   return async (p) => (await deliverToBot(db, p, opts)) === 'delivered';
+}
+
+/** What a wake was about: an ask Eric sent a bot (kind 'ask', item_key is the card or item) or a PR (kind 'pr', pr is repo#number). */
+export type WakeTarget = { kind: 'ask' | 'pr'; bot: BoardBot; item_key: string; pr?: string; label: string; link?: string | null; ask_ids?: string[] };
+
+export const targetKey = (t: Pick<WakeTarget, 'kind' | 'bot' | 'item_key'>): string => `${t.kind}:${t.bot}:${t.item_key}`;
+
+/** Starts (or restarts) the clock for a wake target. Safe to call again for the same target: the newest wake wins. */
+export function recordWakeTarget(db: DatabaseSync, t: WakeTarget, at: string, retries = 0): void {
+  const key = targetKey(t);
+  const old = db.prepare('SELECT notification_id FROM wake_targets WHERE key = ?').get(key) as { notification_id: number | null } | undefined;
+  if (old?.notification_id != null) db.prepare('UPDATE ui_notifications SET cleared_at = ? WHERE id = ? AND cleared_at IS NULL').run(at, old.notification_id);
+  db.prepare(`INSERT INTO wake_targets (key, kind, bot, item_key, pr, label, link, ask_ids, woken_at, retries, state, notification_id, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', NULL, ?)
+    ON CONFLICT(key) DO UPDATE SET pr = excluded.pr, label = excluded.label, link = excluded.link, ask_ids = excluded.ask_ids, woken_at = excluded.woken_at,
+      retries = excluded.retries, state = 'waiting', notification_id = NULL, updated_at = excluded.updated_at`)
+    .run(key, t.kind, t.bot, t.item_key, t.pr ?? null, t.label, t.link ?? null, JSON.stringify(t.ask_ids ?? []), at, retries, at);
 }
 
 export type WakeAttempt<P> = {
@@ -29,6 +66,8 @@ export type WakeAttempt<P> = {
   refs: string[];
   okLine: string;
   failLine: string;
+  /** What this wake is about; recorded when the webhook accepts it (not for re-wakes, which update their own target). */
+  targets?: WakeTarget[];
 };
 
 /** Sends one wake. Never throws. Logs the attempt (ok or not) and one console line; returns whether the webhook accepted it. */
@@ -42,6 +81,11 @@ export async function sendWake<P>(a: WakeAttempt<P>): Promise<boolean> {
   try {
     a.db?.prepare('INSERT INTO bot_wake_log (task, bot, at, ok, refs) VALUES (?, ?, ?, ?, ?)').run(a.task, a.bot, a.at, ok ? 1 : 0, JSON.stringify(a.refs));
   } catch { /* the ledger never blocks a wake */ }
+  if (ok && a.db && a.targets?.length) {
+    try {
+      for (const t of a.targets) recordWakeTarget(a.db, t, a.at);
+    } catch { /* the ledger never blocks a wake */ }
+  }
   if (ok) console.log(a.okLine);
   else console.error(a.failLine);
   return ok;

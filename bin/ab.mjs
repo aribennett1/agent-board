@@ -985,7 +985,7 @@ function planQuestions(md) {
     return { id, question, body, ...(recommendation ? { recommendation } : {}), ...(context ? { context } : {}) };
   });
 }
-const log = (o) => { const line = JSON.stringify({ at: new Date().toISOString(), ...o }); if (SQL) sql().prepare("INSERT INTO ui_log (json) VALUES (?)").run(line); else fs.appendFileSync(LOG, line + "\n"); boardOp(JSON.parse(line)); };
+const log = (o) => { const line = JSON.stringify({ at: new Date().toISOString(), ...(process.env.AGENT_BOT ? { bot: process.env.AGENT_BOT } : {}), ...o }); if (SQL) sql().prepare("INSERT INTO ui_log (json) VALUES (?)").run(line); else fs.appendFileSync(LOG, line + "\n"); boardOp(JSON.parse(line)); };
 const addTomb = (o) => { const line = JSON.stringify(o); if (SQL) sql().prepare("INSERT INTO ui_tombstones (card_id, json) VALUES (?, ?)").run(o.id, line); else fs.appendFileSync(TOMB, line + "\n"); };
 const logLines = () => SQL ? sql().prepare("SELECT json FROM ui_log ORDER BY id").all().map((r) => r.json) : fs.existsSync(LOG) ? fs.readFileSync(LOG, "utf8").split("\n") : [];
 const tombstones = () => SQL ? sql().prepare("SELECT json FROM ui_tombstones ORDER BY id").all().map((r) => JSON.parse(r.json)) : fs.existsSync(TOMB) ? fs.readFileSync(TOMB, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];

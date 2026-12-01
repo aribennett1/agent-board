@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { DeliverOpts } from './deliver.ts';
-import { makeBotSend, NOTICE_TAIL, sendWake, shabbosGate } from './bot-wake.ts';
+import { makeBotSend, NOTICE_TAIL, sendWake, shabbosGate, type WakeTarget } from './bot-wake.ts';
 import { tx } from './board.ts';
 import { loadAttentionConfig, loadDbPath } from './config.ts';
 import { migratePrWatch, open } from './db.ts';
@@ -23,7 +23,7 @@ import { errText, ghRun, startPoller } from './gh.ts';
 //   and as plain `text` (one line per item). It goes to Engineer's own webhook (never Grok Bot's) and is logged in
 //   `wakes` (task pr-watch) like dev-merge does. A wake sent in the last ABSORB_MS absorbs new events: they stay pending and ride
 //   in the next wake, so nothing is lost and Engineer is not woken twice in a row. A failed send leaves them pending for the next pass.
-//   Every attempt, ok or not, is also a row in bot_wake_log.
+//   Every attempt, ok or not, is also a row in bot_wake_log. An accepted wake is also a wake target per PR: src/rewake.ts wakes Engineer again if nothing from it lands on the board.
 // - Nothing runs from Friday 1 PM to Saturday 9 PM ET (shabbosGate); whatever happened meanwhile goes out in one wake after.
 // - `node --env-file-if-exists=.env src/pr-watch.ts --dry-run` prints what the next pass would send, on a throwaway copy of the DB.
 //   `--once` runs one real pass.
@@ -251,7 +251,8 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
   const list = [...groups.values()];
   const payload: PrWatchPayload = { event: 'pr.watch', to_bot: 'Engineer', agent_id: deps.agentId ?? loadAttentionConfig().engineerAgentId, text: wakeText(list), prs: list, instruction: INSTRUCTION, read_more: 'ab context --bot Engineer' };
   if (deps.dryRun) return { ...result, payload };
-  const ok = await sendWake({ db, send, payload, task: TASK, bot: 'engineer', at, refs, okLine: `pr-watch: woke Engineer for ${pending.length} new event(s) on ${groups.size} PR(s)`, failLine: `pr-watch: Engineer's webhook did not accept the wake; ${pending.length} event(s) stay pending` });
+  const targets: WakeTarget[] = list.map((g) => ({ kind: 'pr', bot: 'Engineer', item_key: `pr:${g.pr.replace('#', '/')}`, pr: g.pr, link: g.link, label: `#${g.number} ${[...new Set(g.events.map((e) => (e.kind === 'failed_check' ? `failed check ${e.check}` : e.kind === 'review' ? 'review' : 'review comment')))].join(', ')}` }));
+  const ok = await sendWake({ db, send, payload, task: TASK, bot: 'engineer', at, refs, targets, okLine: `pr-watch: woke Engineer for ${pending.length} new event(s) on ${groups.size} PR(s)`, failLine: `pr-watch: Engineer's webhook did not accept the wake; ${pending.length} event(s) stay pending` });
   if (!ok) return result;
   tx(db, () => {
     db.prepare("UPDATE pr_watch_seen SET sent_at = ?, delivery = 'sent' WHERE sent_at IS NULL").run(at);

@@ -263,6 +263,25 @@ CREATE TABLE IF NOT EXISTS ask_rewake_meta (
   value TEXT NOT NULL
 );
 
+-- What each bot wake was about, until the bot writes on the board (src/bot-wake.ts records it, src/rewake.ts re-wakes from it).
+-- key: kind:bot:item (one row per target; a newer wake restarts it). woken_at: the last wake, ok or not. retries: re-wakes sent so far (0 to 3).
+-- state: waiting, acted (the bot wrote), closed (the item closed first) or gave-up (3 retries, no action). notification_id: the notice Eric has now.
+CREATE TABLE IF NOT EXISTS wake_targets (
+  key TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('ask','pr')),
+  bot TEXT NOT NULL,
+  item_key TEXT NOT NULL,
+  pr TEXT,
+  label TEXT NOT NULL,
+  link TEXT,
+  ask_ids TEXT NOT NULL DEFAULT '[]',
+  woken_at TEXT NOT NULL,
+  retries INTEGER NOT NULL DEFAULT 0,
+  state TEXT NOT NULL DEFAULT 'waiting',
+  notification_id INTEGER,
+  updated_at TEXT NOT NULL
+);
+
 -- What the PR watcher (src/pr-watch.ts) has seen on Eric's open PRs: one row per review comment, review or failed check.
 -- sent_at is NULL while the event waits for the next Engineer wake; the first run stamps the backlog as already sent.
 CREATE TABLE IF NOT EXISTS pr_watch_seen (

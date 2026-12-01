@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { open } from '../src/db.ts';
-import { inShabbos, makeRewakeSend, REWAKE_AFTER_MS, runRewakes, type RewakePayload } from '../src/rewake.ts';
+import { inShabbos, makeRewakeSend, REWAKE_AFTER_MS, runRewakes, type PrRewakePayload, type RewakePayload } from '../src/rewake.ts';
 
 type Json = Record<string, any>;
 const T0 = Date.parse('2026-11-26T10:00:00.000Z'); // Thursday 5 AM ET
@@ -16,9 +16,9 @@ function setup(board: Json, sendOk = true) {
   db.prepare("INSERT INTO ask_rewake_meta (key, value) VALUES ('since', ?)").run(iso(T0 - 60 * MIN));
   const put = (b: Json) => db.prepare("INSERT OR REPLACE INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify(b));
   put(board);
-  const sent: RewakePayload[] = [];
+  const sent: (RewakePayload | PrRewakePayload)[] = [];
   let ok = sendOk;
-  const send = async (p: RewakePayload) => (sent.push(p), ok);
+  const send = async (p: RewakePayload | PrRewakePayload) => (sent.push(p), ok);
   const log = (e: Json) => db.prepare('INSERT INTO ui_log (json) VALUES (?)').run(JSON.stringify(e));
   const notes = () => db.prepare('SELECT * FROM ui_notifications ORDER BY id').all() as Json[];
   const run = (ms: number) => runRewakes(db, new Date(ms), send);
@@ -30,27 +30,26 @@ const answer = (id: string, at: number, extra: Json = {}) => ({ id: `${id}:answe
 const draftNote = (at: number) => ({ id: `review:rows-backend#1994:c3:note:${iso(at)}`, at: iso(at), item_key: 'pr:rows-backend/1994', label: 'rows-backend #1994', link: 'https://github.com/ROWSHR/rows-backend/pull/1994', kind: 'review', text: 'Note on c3: Nope, we only say updateQuietly(), remember?', ref: 'rows-backend#1994:c3' });
 const draft = (status = 'pending') => ({ repo: 'rows-backend', pr: 1994, verdict: 'v', comments: [{ id: 'c3', severity: 'low', path: 'a.php', line: 1, body: 'x', status }] });
 
-test('no bot write 30 minutes after his answer: that bot is re-woken once, he gets one notification, and a restart never repeats it', async () => {
+test('no bot write 30 minutes after his answer: that bot is re-woken, he gets one notification naming the bot and the next try, and a restart never repeats it', async () => {
   const e = setup({ decisions: [card('engineer-pr-1838-push')], asks: [answer('engineer-pr-1838-push', T0)] });
   assert.deepEqual(await e.run(T0 + REWAKE_AFTER_MS - MIN), []);
   assert.equal(e.sent.length, 0);
   assert.deepEqual(await e.run(T0 + REWAKE_AFTER_MS + MIN), ['engineer-pr-1838-push:answer']);
   assert.equal(e.sent.length, 1);
-  const p = e.sent[0];
+  const p = e.sent[0] as RewakePayload;
   assert.equal(p.event, 'ask.rewake');
   assert.equal(p.to_bot, 'Engineer');
   assert.equal(p.item_key, 'decision:engineer-pr-1838-push');
   assert.deepEqual(p.asks.map((a) => a.text), ['Push 7d4f3f241']);
-  assert.match(p.instruction, /only reminder/);
+  assert.match(p.instruction, /Reminder 1 of 3/);
+  assert.match(p.instruction, /ab reply or ab raise/);
   const n = e.notes();
   assert.equal(n.length, 1);
-  assert.match(n[0].text, /^Re-woke Engineer on Push the cap fix: .*"Push 7d4f3f241"\. Nothing needed from you\. \(This action was performed via scheduled script, not a bot\.\)$/);
-  await e.run(T0 + 3 * REWAKE_AFTER_MS);
+  assert.match(n[0].text, /^Engineer did not act 30 minutes after its last wake\. Woke it again on Push the cap fix \(you said "Push 7d4f3f241"\): reminder 1 of 3\. Next retry about 6:\d\d AM ET\. Nothing needed from you\. \(This action was performed via scheduled script, not a bot\.\)$/);
+  assert.deepEqual(e.db.prepare("SELECT task, bot, ok, refs FROM bot_wake_log").all().map((r: any) => [r.task, r.bot, r.ok, JSON.parse(r.refs)]), [['rewake', 'engineer', 1, ['decision:engineer-pr-1838-push', 'reminder 1']]]);
+  await e.run(T0 + REWAKE_AFTER_MS + 2 * MIN);
   const again = await runRewakes(open(':memory:'), new Date(T0), e.send); // an unrelated board does nothing
   assert.deepEqual(again, []);
-  await runRewakes(e.db, new Date(T0 + 10 * REWAKE_AFTER_MS), e.send);
-  assert.equal(e.sent.length, 1, 'one re-wake per answer, ever');
-  assert.equal(e.notes().length, 1);
 });
 
 test('a reply, a review-status, a rewritten draft, a clear or a follow-up card in the same group counts as handled', async () => {
@@ -107,7 +106,7 @@ test('several answers on one item from him make one re-wake that carries all his
   const e = setup({ decisions: [], reviews: [draft()], asks: [draftNote(T0), { ...draftNote(T0 + MIN), id: 'review:rows-backend#1994:c3:note:2', text: 'Note on c3: and keep the suggestion' }] });
   await e.run(T0 + REWAKE_AFTER_MS + 2 * MIN);
   assert.equal(e.sent.length, 1);
-  assert.equal(e.sent[0].asks.length, 2);
+  assert.equal((e.sent[0] as RewakePayload).asks.length, 2);
   assert.equal(e.notes().length, 1);
 });
 
@@ -133,20 +132,20 @@ test('answers from before the backstop first ran, Not relevant clicks and task c
   assert.deepEqual(await runRewakes(fresh, new Date(T0 + 5 * REWAKE_AFTER_MS), e.send), [], 'the first pass sets the start; older answers are skipped');
 });
 
-test('a refused webhook is retried on the next passes, then gives up with one notification; no second re-wake after success', async () => {
+test('a refused webhook uses up a retry and is tried again 30 minutes later, with one notice per miss', async () => {
   const e = setup({ decisions: [card('c1')], asks: [answer('c1', T0)] }, false);
-  for (let i = 1; i <= 5; i++) await e.run(T0 + REWAKE_AFTER_MS + i * MIN);
-  assert.equal(e.sent.length, 3);
-  const n = e.notes();
-  assert.equal(n.length, 1);
-  assert.match(n[0].text, /^Could not re-wake Engineer/);
-  const f = setup({ decisions: [card('c1')], asks: [answer('c1', T0)] }, false);
-  await f.run(T0 + REWAKE_AFTER_MS + MIN);
-  f.setOk(true);
-  await f.run(T0 + REWAKE_AFTER_MS + 2 * MIN);
-  await f.run(T0 + REWAKE_AFTER_MS + 3 * MIN);
-  assert.equal(f.sent.length, 2);
-  assert.equal(f.notes().length, 1);
+  const t1 = T0 + REWAKE_AFTER_MS + MIN;
+  await e.run(t1);
+  await e.run(t1 + 5 * MIN);
+  assert.equal(e.sent.length, 1, 'no hammering between retries');
+  assert.match(e.notes()[0].text, /^Engineer's webhook did not accept reminder 1 of 3 on Push the cap fix/);
+  e.setOk(true);
+  await e.run(t1 + REWAKE_AFTER_MS);
+  assert.equal(e.sent.length, 2);
+  assert.match((e.sent[1] as RewakePayload).instruction, /Reminder 2 of 3/);
+  const live = e.notes().filter((n) => !n.cleared_at);
+  assert.equal(live.length, 1, 'the notice for the earlier miss is replaced');
+  assert.match(live[0].text, /reminder 2 of 3/);
 });
 
 test('once the re-woken bot writes on the item, the notification clears itself', async () => {
@@ -165,7 +164,7 @@ test('the re-wake goes to the bot\'s own webhook (Grok Bot to its board webhook)
   writeFileSync(envFile, 'AB_WEBHOOK_URL_QA=https://qa.example.test/q-secret\nAB_WEBHOOK_SECRET_QA=Bearer qa-secret\nAGENT_BOARD_WEBHOOK_URL=https://grok.example.test/g-secret\nAGENT_BOARD_WEBHOOK_AUTH=Bearer grok-secret\n');
   const up: Json[] = [];
   const send = makeRewakeSend(db, { envFile, fetchImpl: (async (url: string, init: Json) => (up.push({ url, auth: init.headers.Authorization, body: JSON.parse(init.body) }), { ok: true, status: 200 })) as any });
-  const p = (bot: any) => ({ event: 'ask.rewake' as const, to_bot: bot, item_key: 'pr:rows-backend/1994', item: 'x', link: null, asks: [], instruction: 'i', read_more: 'r' });
+  const p = (bot: any) => ({ event: 'ask.rewake' as const, to_bot: bot, item_key: 'pr:rows-backend/1994', item: 'x', link: null, reminder: 1, of: 3, asks: [], instruction: 'i', read_more: 'r' });
   assert.equal(await send(p('QA')), true);
   assert.equal(await send(p('Grok Bot')), true);
   assert.deepEqual(up.map((u) => [u.url, u.auth]), [['https://qa.example.test/q-secret', 'Bearer qa-secret'], ['https://grok.example.test/g-secret', 'Bearer grok-secret']]);

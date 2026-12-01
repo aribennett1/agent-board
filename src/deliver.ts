@@ -22,9 +22,9 @@ export function deliveryLogEntry(body: unknown): Json | null {
     if (!Number.isInteger(b.pr) || b.pr <= 0) return null;
     return { event: 'pr.attention', pr: b.pr, http, via, attempt, status, at };
   }
-  if (b.event === 'ask.rewake') {
+  if (b.event === 'ask.rewake' || b.event === 'pr.rewake') {
     if (!isId(b.item_key)) return null;
-    return { event: 'ask.rewake', item_key: b.item_key, http, via, attempt, status, at };
+    return { event: b.event, item_key: b.item_key, http, via, attempt, status, at };
   }
   if (b.event === 'pr.watch') return { event: 'pr.watch', http, via, attempt, status, at };
   if (b.event === 'item.message') {
