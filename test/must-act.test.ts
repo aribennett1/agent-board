@@ -11,7 +11,6 @@ import { slimPayload } from '../src/context.ts';
 import { runPrWatch, settleProof, type PrWatchPayload } from '../src/pr-watch.ts';
 import { ACT_RETRY_MS, REWAKE_AFTER_MS, makeRewakeSend, noWakeLinkCardId, runRewakes, stuckCardId, type BotRewakePayload } from '../src/rewake.ts';
 import { cardEverExisted, writeCard } from '../src/card-write.ts';
-import { attentionItems, attentionPayload } from '../src/attention.ts';
 import { abEnv } from './helpers.ts';
 
 // Must-act wakes: act vs fyi tagging and header, per-item targets and proof, 10 minute retries (30 for fyi), the third-miss card to Eric, and the
@@ -97,12 +96,6 @@ test('pr.watch is an act wake: header, one line and one structured item per comm
   assert.match(p.items[1].ref, /^rows-backend#2014 comment 32 by cursor -> card engineer-prc-2014-32 \(re-raise this id\)$/);
   const log = e.db.prepare('SELECT task, kind FROM bot_wake_log').all() as Json[];
   assert.deepEqual(log.map((r) => ({ ...r })), [{ task: 'pr-watch', kind: 'act' }]);
-});
-
-test('attention items name each open thread comment, changes requested and failing checks, with the same keys pr-watch uses', () => {
-  const pr = { number: 2014, repo_full: 'ROWSHR/rows-backend', head_sha: 'sha1', title: 'Fix totals', state: 'changes requested', ci: 'failing', checks: { failing: ['Tests'] }, changes_requested_by: ['teammate-a'], link: URL, unresolved: [{ id: 't1', author: 'teammate-a', path: 'a.php', url: `${URL}#discussion_r41`, body: 'x' }] };
-  const payload = attentionPayload(pr, ['changes requested'], 'agent');
-  assert.deepEqual(attentionItems(pr, payload).map((i) => [i.key, i.kind, i.sha]), [['prc:rows-backend/2014:41', 'comment', 'sha1'], ['rev:rows-backend/2014', 'changes_requested', 'sha1'], ['chk:rows-backend/2014:ci', 'check', 'sha1']]);
 });
 
 test('wakeBot logs the kind, registers one target per item (act or fyi), and registers nothing for an untracked wake', async () => {

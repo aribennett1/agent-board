@@ -459,3 +459,51 @@ test('a failed check and a body-less approval are not reopened as must-act after
   await e.run(5 * MIN + ABSORB_MS + MIN);
   assert.equal(e.sent.length, 2);
 });
+
+// Revalidate before dispatch: the open list is the truth about which PRs may still be woken about.
+const GONE = 'rows-backend#9999';
+const seenRow = (db: DatabaseSync, prKey: string, id: string) =>
+  db.prepare("INSERT INTO pr_watch_seen (pr, kind, ext_id, author, url, snippet, first_seen) VALUES (?, 'review_comment', ?, 'abucurows', ?, 'Please fix', ?)").run(prKey, id, `https://github.com/ROWSHR/rows-backend/pull/9999#discussion_r${id}`, at(0).toISOString());
+const targetRow = (db: DatabaseSync, key: string, prKey: string) =>
+  db.prepare("INSERT INTO wake_targets (key, kind, bot, item_key, pr, label, woken_at, state, updated_at, wake_kind) VALUES (?, 'pr', 'Engineer', ?, ?, 'x', ?, 'waiting', ?, 'act')").run(key, key, prKey, at(0).toISOString(), at(0).toISOString());
+
+test('a pending event on a PR that is no longer open is cancelled, not sent; an open PR in the same pass still goes out', async () => {
+  const e = setup();
+  await e.run(0);
+  seenRow(e.db, GONE, '501');
+  e.set(pr({ comments: [comment(1, 'abucurows')] }));
+  const r = await e.run(5 * MIN);
+  assert.equal(r.cancelled, 1);
+  assert.equal(r.woke, true);
+  assert.deepEqual(e.sent[0].prs.map((p) => p.pr), ['rows-backend#2014']);
+  const gone = e.db.prepare('SELECT sent_at, delivery FROM pr_watch_seen WHERE pr = ?').get(GONE) as Json;
+  assert.equal(gone.delivery, 'cancelled');
+  assert.ok(gone.sent_at);
+});
+
+test('a waiting Engineer PR wake target is ended as closed when its PR is no longer open; one for an open PR, or a QA one, stays waiting', async () => {
+  const e = setup();
+  await e.run(0);
+  targetRow(e.db, 'k-gone', GONE);
+  targetRow(e.db, 'k-open', 'rows-backend#2014');
+  targetRow(e.db, 'k-qa', GONE);
+  e.db.prepare("UPDATE wake_targets SET bot = 'QA' WHERE key = 'k-qa'").run();
+  await e.run(5 * MIN);
+  const state = (k: string) => (e.db.prepare('SELECT state FROM wake_targets WHERE key = ?').get(k) as Json).state;
+  assert.equal(state('k-gone'), 'closed');
+  assert.equal(state('k-open'), 'waiting');
+  assert.equal(state('k-qa'), 'waiting', "QA follows other authors' PRs: never closed by Eric's open list");
+});
+
+test('an empty open list sends nothing and cancels nothing, so a gh glitch loses no events', async () => {
+  const e = setup();
+  await e.run(0);
+  seenRow(e.db, GONE, '502');
+  targetRow(e.db, 'k-gone', GONE);
+  const r = await runPrWatch(e.db, at(5 * MIN), e.send, { ...e.deps, listPrs: async () => [] });
+  assert.equal(r.cancelled, 1);
+  assert.equal(r.woke, false);
+  assert.equal(e.sent.length, 0);
+  assert.equal((e.db.prepare('SELECT delivery FROM pr_watch_seen WHERE pr = ?').get(GONE) as Json).delivery, null);
+  assert.equal((e.db.prepare("SELECT state FROM wake_targets WHERE key = 'k-gone'").get() as Json).state, 'waiting');
+});

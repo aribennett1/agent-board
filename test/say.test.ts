@@ -9,7 +9,6 @@ import { abEnv } from './helpers.ts';
 import { isStatement, isYourTurn } from '../src/card-lifecycle.ts';
 import { liveView } from '../src/board-view.ts';
 import { needsYou } from '../src/ui-modules.ts';
-import { watchAttention, GRACE_MS } from '../src/attention.ts';
 import { boardFeed } from '../src/ui-routes.ts';
 import { ticketCards } from '../src/planner-glance.ts';
 
@@ -124,7 +123,7 @@ test('say rejects options and question flags with a clear error', () => {
   assert.deepEqual(notices(db), []);
 });
 
-test('a legacy statement card (not yet migrated) is never his turn: needsYou, the live board, attention, My PRs and ticket cards all leave it out', async () => {
+test('a legacy statement card (not yet migrated) is never his turn: needsYou, the live board, My PRs and ticket cards all leave it out', async () => {
   const stored = { id: 'planner-say-1', kind: 'statement', title: 'Update', text: TEXT, ref: PR, raised_by: 'Planner', created_at: '2026-11-26T09:00:00Z', updated_at: '2026-11-26T09:00:00Z' };
   assert.equal(isStatement(stored), true);
   assert.equal(isYourTurn(stored), false);
@@ -135,15 +134,7 @@ test('a legacy statement card (not yet migrated) is never his turn: needsYou, th
   assert.deepEqual(view.decisions.map((d: any) => d.id).sort(), ['planner-open']);
   assert.deepEqual(view.done_summary, { total: 0, by_bot: {} });
 
-  // A statement that names a PR does not "cover" it, so the Engineer wake still goes out.
-  const mem = open_(':memory:');
   const naming = { ...stored, id: 'engineer-say-x', raised_by: 'Engineer', card_ref: PR, group: 'pr:rows-backend/2014', title: 'Looking at #2014', text: 'PR #2014' };
-  mem.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'x')").run(JSON.stringify({ decisions: [naming] }));
-  const sent: unknown[] = [];
-  const pr = { repo_full: 'ROWSHR/rows-backend', repo: 'rows-backend', number: 2014, title: 'PR 2014', link: PR, head_sha: 'sha1', branch: 'feat', body: '', state: 'draft', ci: 'failing', checks: { failing: ['test'] }, unresolved: [], changes_requested_by: [] };
-  const T0 = new Date('2026-11-26T20:00:00Z');
-  await watchAttention(mem, [pr], T0, async (p) => void sent.push(p));
-  assert.deepEqual(await watchAttention(mem, [pr], new Date(T0.getTime() + GRACE_MS), async (p) => void sent.push(p)), [2014]);
 
   // My PRs: no blocker or card comes from a statement tied to the PR.
   const feed = open_(':memory:');

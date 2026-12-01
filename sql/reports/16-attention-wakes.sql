@@ -1,4 +1,4 @@
--- PR-attention wakes to Engineer (src/attention.ts). metric/key/n rows:
+-- PR-attention wakes to Engineer (retired src/attention.ts). metric/key/n rows:
 -- wakes_delivered, wake_failures, dedupes, shabbos_skips, disabled_skips, adopted, covered (each key 'all'), wakes_by_pr (key = repo#pr).
 -- Params: :since (ISO).
 SELECT 'wakes_delivered' AS metric, 'all' AS key, count(*) AS n FROM events WHERE kind = 'attention.wake' AND outcome = 'delivered' AND occurred_at >= :since

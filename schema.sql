@@ -227,8 +227,7 @@ CREATE TABLE IF NOT EXISTS archive_ui_notifications (
   title TEXT
 );
 
--- My PRs that need work (changes requested, failing checks, open reviewer threads) while no open card names them.
--- src/attention.ts wakes Engineer once a PR has gone GRACE_MS like that (no notification to Eric; notification_id is legacy).
+-- LEGACY, no longer written: src/attention.ts was retired; pr-watch's pr_watch_seen is the one queue of PR problems. Kept so old rows stay.
 CREATE TABLE IF NOT EXISTS pr_attention (
   pr TEXT PRIMARY KEY,
   sig TEXT NOT NULL,
@@ -237,7 +236,7 @@ CREATE TABLE IF NOT EXISTS pr_attention (
   woken_at TEXT
 );
 
--- One row per (PR, state) Engineer was woken about (or that was adopted at deploy): a state is never woken twice.
+-- LEGACY, no longer written (see pr_attention). One row per (PR, state) Engineer was woken about (or adopted at deploy).
 -- state_key hashes head SHA + review state + failing check names + open human thread ids. outcome: delivered | adopted.
 CREATE TABLE IF NOT EXISTS pr_attention_wakes (
   pr TEXT NOT NULL,
@@ -305,7 +304,7 @@ CREATE TABLE IF NOT EXISTS pr_watch_seen (
   snippet TEXT NOT NULL DEFAULT '',
   first_seen TEXT NOT NULL,
   sent_at TEXT,
-  -- 'seeded': marked sent on the first pass without a wake; 'sent': a wake carried it; NULL: not sent yet.
+  -- 'seeded': marked sent on the first pass without a wake; 'sent': a wake carried it; 'cancelled': the PR was closed or merged before dispatch; NULL: not sent yet.
   delivery TEXT,
   -- JSON: path, line, outdated, check, sha, run (what the wake shows besides the link).
   detail TEXT,

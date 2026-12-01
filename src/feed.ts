@@ -1,6 +1,5 @@
 import { execFile } from 'node:child_process';
 import type { DatabaseSync } from 'node:sqlite';
-import { watchAttention, type AttentionWake } from './attention.ts';
 import { findingOnEricsTurn } from './card-lifecycle.ts';
 import { hydrateRows } from './review-rows.ts';
 import { feedTransitions, subprocessEvent } from './telemetry-board.ts';
@@ -16,7 +15,7 @@ type Json = Record<string, any>;
 
 export type Gh = (args: string[]) => Promise<string>;
 export type LinearFetch = (query: string, key: string) => Promise<Json>;
-export type FeedDeps = { gh?: Gh; linear?: LinearFetch; linearKey?: string | null; now?: () => Date; /** Test hook: override LINEAR_FEED_ENABLED. */ linearEnabled?: boolean; /** QA's recorded reviews of one PR (default: telemetry.db qa_reviews). */ qaRecords?: (repoFull: string, pr: number) => { sha: string; at: string }[]; /** Wake Engineer when a PR is flagged (tests inject a fake). */ attentionWake?: AttentionWake };
+export type FeedDeps = { gh?: Gh; linear?: LinearFetch; linearKey?: string | null; now?: () => Date; /** Test hook: override LINEAR_FEED_ENABLED. */ linearEnabled?: boolean; /** QA's recorded reviews of one PR (default: telemetry.db qa_reviews). */ qaRecords?: (repoFull: string, pr: number) => { sha: string; at: string }[] };
 
 export const FEED_INTERVAL_MS = 120_000;
 /** How often the timer checks the stored QA drafts (a local read, no GitHub call) for a PR it has not fetched yet. */
@@ -388,13 +387,6 @@ export async function refreshFeed(db: DatabaseSync, deps: FeedDeps = {}): Promis
   db.prepare('INSERT INTO ui_feed (key, json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at')
     .run('feed', JSON.stringify(feed), iso);
   feedTransitions(prev, feed, iso, Date.now() - startedAt, feed.github.ok);
-  if (feed.github.ok) {
-    try {
-      await watchAttention(db, feed.mine, now, deps.attentionWake);
-    } catch (e) {
-      console.error(`attention watch failed: ${errText(e)}`);
-    }
-  }
   return feed;
 }
 

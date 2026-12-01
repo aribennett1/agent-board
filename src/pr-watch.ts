@@ -13,7 +13,9 @@ import { prDataAsync } from '../bin/gh-enrich.mjs';
 import { prWatchFound, wakeEvent, wakesAboutToClose } from './telemetry-board.ts';
 import { errText, ghRun, startPoller } from './gh.ts';
 
-// Wakes Engineer when something needs attention on one of Eric's open PRs (drafts included), so a card gets raised without anyone asking.
+// The ONE detector-to-queue path for PR problems on Eric's open PRs (drafts included): changes requested, comments, failing checks. pr_watch_seen is the
+// queue (identity = comment/review URL id, or `${headSha}:${checkName}`), and only this file's dispatch (wakeBot in runPrWatch) wakes Engineer about them
+// (src/attention.ts was retired). A card gets raised without anyone asking.
 // - Reads only: one gh search lists his open PRs, then bin/gh-enrich.mjs makes one read-only GraphQL call per PR (prDataAsync: the same query as prData, without blocking the server).
 //   Nothing here posts, labels, resolves or reruns anything on GitHub.
 // - An event is a review comment (any thread comment), a review (with a body, or approved / changes requested) or a failed
@@ -90,14 +92,14 @@ export type PrWatchDeps = {
   listAllComments?: (repo: string, number: number) => Promise<Found[]>;
   /** GitHub logins whose activity never wakes Engineer, on top of AUTHOR. */
   ignore?: string[];
-  /** Engineer's agent id for the payload; defaults to the one attention.ts uses. */
+  /** Engineer's agent id for the payload; defaults to loadAttentionConfig().engineerAgentId. */
   agentId?: string;
   /** Work out what would be sent and stop before sending (result.payload). Use on a throwaway DB: the pass still writes it. */
   dryRun?: boolean;
 };
 /** state: new, resent (a seeded Bugbot thread coming back), retry (pending from an earlier pass), sent, seeded (marked at the first pass, not sent). */
 export type PlanItem = { pr: string; draft: boolean; kind: Kind; state: 'new' | 'resent' | 'retry' | 'sent' | 'seeded'; where: string; url: string };
-export type PrWatchResult = { skipped?: 'shabbos'; prs: number; failed: number; found: number; resent: number; pending: number; woke: boolean; items: PlanItem[]; payload?: PrWatchPayload };
+export type PrWatchResult = { skipped?: 'shabbos'; prs: number; failed: number; found: number; resent: number; pending: number; cancelled: number; woke: boolean; items: PlanItem[]; payload?: PrWatchPayload };
 
 const FAILED_RUN = new Set(['FAILURE', 'TIMED_OUT', 'STARTUP_FAILURE']);
 const FAILED_STATUS = new Set(['FAILURE', 'ERROR']);
@@ -314,7 +316,7 @@ export function settleProof(db: DatabaseSync, pr: string, data: Json, at: string
 
 /** One pass. Safe to run any number of times and after restarts. */
 export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend, deps: PrWatchDeps = {}): Promise<PrWatchResult> {
-  const result: PrWatchResult = { prs: 0, failed: 0, found: 0, resent: 0, pending: 0, woke: false, items: [] };
+  const result: PrWatchResult = { prs: 0, failed: 0, found: 0, resent: 0, pending: 0, cancelled: 0, woke: false, items: [] };
   const skipped = shabbosGate(now);
   if (skipped) return { ...result, skipped };
   const at = now.toISOString();
@@ -396,7 +398,25 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
   if (firstRun && prs.length && !result.failed) db.prepare("INSERT OR IGNORE INTO pr_watch_meta (key, value) VALUES ('seeded', ?)").run(at);
 
   type Row = { pr: string; kind: Kind; ext_id: string; author: string; url: string | null; snippet: string; detail: string | null };
-  const pending = db.prepare('SELECT pr, kind, ext_id, author, url, snippet, detail FROM pr_watch_seen WHERE sent_at IS NULL ORDER BY first_seen, rowid').all() as Row[];
+  // Revalidate before dispatch: an event on a PR that is no longer in the open list (closed or merged) is never sent.
+  const openPrs = new Set(prs.map((r) => `${r.repo}#${r.number}`));
+  const allPending = db.prepare('SELECT pr, kind, ext_id, author, url, snippet, detail FROM pr_watch_seen WHERE sent_at IS NULL ORDER BY first_seen, rowid').all() as Row[];
+  const pending = allPending.filter((r) => openPrs.has(r.pr));
+  result.cancelled = allPending.length - pending.length;
+  // Only a trustworthy list (not empty, not truncated at MAX_PRS) is allowed to retire rows for good, so a gh glitch never loses events.
+  // Only Engineer's PR targets: QA's follow PRs by other authors, which are never in this list.
+  if (prs.length > 0 && prs.length < MAX_PRS && !deps.dryRun) {
+    const gone = allPending.filter((r) => !openPrs.has(r.pr));
+    const waiting = (db.prepare("SELECT key, kind, bot, item_key, pr, label, link, ask_ids, woken_at, retries, notification_id, wake_kind, item_kind, item_ref, comment_id, branch_sha_at_wake FROM wake_targets WHERE state = 'waiting' AND kind = 'pr' AND bot = 'Engineer'").all() as WakeTargetRow[]).filter((t) => !openPrs.has(t.pr ?? ''));
+    if (gone.length || waiting.length) {
+      tx(db, () => {
+        const upd = db.prepare("UPDATE pr_watch_seen SET sent_at = ?, delivery = 'cancelled' WHERE pr = ? AND kind = ? AND ext_id = ? AND sent_at IS NULL");
+        for (const r of gone) upd.run(at, r.pr, r.kind, r.ext_id);
+        for (const t of waiting) endTarget(db, t, 'closed', at);
+      });
+      console.log(`pr-watch: ${gone.length} pending event(s) cancelled and ${waiting.length} waiting wake target(s) closed (PR no longer open)`);
+    }
+  }
   result.pending = pending.length;
   if (!pending.length) return result;
 
@@ -560,14 +580,14 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   if (dry) {
     const r = await runPrWatch(scratchCopy(loadDbPath()), new Date(), async () => false, { dryRun: true });
     if (r.skipped) console.log(`quiet hours (${r.skipped}): nothing would run`);
-    console.log(`${r.prs} open PR(s) read, ${r.failed} unreadable; ${r.pending} event(s) would go in the next wake`);
+    console.log(`${r.prs} open PR(s) read, ${r.failed} unreadable; ${r.pending} event(s) would go in the next wake, ${r.cancelled} cancelled (PR no longer open)`);
     for (const i of r.items) console.log(show(i));
     if (r.payload) console.log(`--- text sent to Engineer ---\n${r.payload.text}`);
     else console.log('nothing would wake Engineer');
   } else {
     const db = open(loadDbPath());
     const r = await runPrWatch(db, new Date(), makePrWatchSend(db));
-    console.log(`woke=${r.woke} skipped=${r.skipped ?? 'no'} prs=${r.prs} failed=${r.failed} found=${r.found} resent=${r.resent} pending=${r.pending}`);
+    console.log(`woke=${r.woke} skipped=${r.skipped ?? 'no'} prs=${r.prs} failed=${r.failed} found=${r.found} resent=${r.resent} pending=${r.pending} cancelled=${r.cancelled}`);
     for (const i of r.items.filter((x) => x.state === 'new' || x.state === 'resent' || x.state === 'retry')) console.log(show(i));
   }
 }

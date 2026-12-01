@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { open } from '../src/db.ts';
 import { deliveryLogEntry, deliverToBot } from '../src/deliver.ts';
-import { attentionPayload, ENGINEER_INSTRUCTION, makeEngineerAttentionWake } from '../src/attention.ts';
 
 const ENGINEER_URL = 'https://engineer.example.test/e-secret-path';
 const ENGINEER_AUTH = 'Bearer engineer-secret';
@@ -19,7 +18,9 @@ function envFile(vars: Record<string, string>) {
   return path;
 }
 
-const payload = attentionPayload({ number: 2014, link: 'https://github.com/ROWSHR/rows-backend/pull/2014' }, ['failing checks (test)']);
+// A legacy pr.attention-shaped payload (src/attention.ts was retired; old logged wakes still parse).
+const ENGINEER_INSTRUCTION = 'Handle this PR (test instruction).';
+const payload = { event: 'pr.attention', to_bot: 'Engineer', agent_id: 'agent-test', pr: 2014, link: 'https://github.com/ROWSHR/rows-backend/pull/2014', reasons: ['failing checks (test)'], instruction: ENGINEER_INSTRUCTION, read_more: 'ab context --bot Engineer' } as any;
 
 test('deliveryLogEntry keeps only known fields for a pr.attention wake: no URL, auth, instruction or reasons', () => {
   const entry = deliveryLogEntry({
@@ -73,17 +74,4 @@ test('deliverToBot does not fall back to Grok Bot when Engineer has no hook, and
   assert.deepEqual(JSON.parse(rows[0]), { event: 'pr.attention', pr: 2014, http: null, via: null, attempt: 1, status: 'failed', at: '2026-11-26T21:00:00.000Z' });
   assert.deepEqual(JSON.parse(rows[1]), { event: 'pr.attention', pr: 2014, http: null, via: 'direct', attempt: 1, status: 'failed', at: '2026-11-26T21:01:00.000Z' });
   for (const row of rows) for (const secret of SECRETS) assert.ok(!row.includes(secret), row);
-});
-
-test('makeEngineerAttentionWake throws when the webhook does not accept the wake, so the next tick can retry', async () => {
-  const db = open(':memory:');
-  const wake = makeEngineerAttentionWake(db, {
-    envFile: envFile({ AB_WEBHOOK_URL_ENGINEER: ENGINEER_URL, AB_WEBHOOK_SECRET_ENGINEER: ENGINEER_AUTH }),
-    fetchImpl: async () => ({ ok: false, status: 500 }),
-  });
-  await assert.rejects(() => wake(payload), /engineer webhook did not accept the wake/);
-  const row = (db.prepare('SELECT json FROM ui_delivery_log').get() as { json: string }).json;
-  assert.equal(JSON.parse(row).status, 'failed');
-  assert.equal(JSON.parse(row).http, 500);
-  for (const secret of SECRETS) assert.ok(!row.includes(secret), row);
 });

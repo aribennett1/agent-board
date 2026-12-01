@@ -78,12 +78,11 @@ export function loadReviewPushConfig(env: Env = process.env): ReviewPushConfig {
   };
 }
 
-export type AttentionConfig = { wakeEnabled: boolean; engineerAgentId: string };
+export type AttentionConfig = { engineerAgentId: string };
 
-/** PR-attention wake: AB_ATTENTION_WAKE=0 turns it off; the Engineer agent id is overridable. */
+/** The Engineer agent id the PR watcher wakes (src/pr-watch.ts); overridable with AB_ATTENTION_ENGINEER_AGENT_ID. */
 export function loadAttentionConfig(env: Env = process.env): AttentionConfig {
   return {
-    wakeEnabled: env.AB_ATTENTION_WAKE?.trim() !== '0',
     engineerAgentId: env.AB_ATTENTION_ENGINEER_AGENT_ID?.trim() || '1814d0ca-75e4-437a-82ec-7ca392aa207c',
   };
 }

@@ -8,7 +8,7 @@ import { withWake, type WakeItem, type WakeKind } from './wake-kind.ts';
 
 export { ACT_HEADER, FYI_HEADER, WAKE_OF, wakeOf, withWake, type WakeItem, type WakeKind } from './wake-kind.ts';
 
-// The ONE wake path. Every wake a script sends a bot (the PR watcher, QA push watcher, Slack replies, Nudge, attention, the re-wakes in
+// The ONE wake path. Every wake a script sends a bot (the PR watcher, QA push watcher, Slack replies, Nudge, the re-wakes in
 // src/rewake.ts) goes through wakeBot(); the answer forward in src/ui-routes.ts and the resource alert use the same header and item model
 // (src/wake-kind.ts). Each watcher decides what to send and when it counts as sent; wakeBot does the common part: it sets `wake`, builds the
 // header, sends through the target bot's own webhook only (the webhook never throws out; see sendWake for when the DB can), logs one console line and one bot_wake_log row per attempt (never
@@ -18,7 +18,7 @@ export { ACT_HEADER, FYI_HEADER, WAKE_OF, wakeOf, withWake, type WakeItem, type 
 //   act  decision.answered, item.message, decision.clarify, review.answer  Eric's answers and notes on cards, tickets, PRs
 //        ask.rewake, bot.rewake                                              a re-wake of an act item (bot.rewake keeps the target's own kind)
 //        pr.watch                                                           comments and reviews from teammates / Bugbot on Eric's PRs, and failed checks
-//        pr.attention                                                       changes requested, open human threads, failing checks
+//        pr.attention                                                       legacy (src/attention.ts was retired; old logged wakes still read)
 //        pr.review_push                                                     new commits on a PR QA reviews: refresh the draft review
 //        slack.reply                                                        a product reply in a thread the bot posted
 //        board.nudge                                                        Eric pressed Nudge: it asks the bot to act now
