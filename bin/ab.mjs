@@ -680,6 +680,14 @@ const isOpen = (d, b = {}) => !isStatement(d) && !d.answer && !cardStale(d, b) &
 
 
 const [cmd, ...args] = process.argv.slice(2);
+// --help / -h / "ab help [cmd]" prints the usage from this file's header and exits 0: asking for help is never a refusal (no notice, no wake).
+if (cmd === "help" || cmd === "--help" || cmd === "-h" || args.includes("--help") || args.includes("-h")) {
+  const want = cmd === "help" || cmd === "--help" || cmd === "-h" ? (args.find((a) => !a.startsWith("-")) ?? "") : cmd;
+  const head = []; for (const l of fs.readFileSync(new URL(import.meta.url), "utf8").split("\n").slice(1)) { if (!l.startsWith("//")) break; head.push(l.replace(/^\/\/ ?/, "")); }
+  let out = head;
+  if (want) { const start = head.findIndex((l) => new RegExp("^\\s+ab " + want.replace(/[^\w-]/g, "") + "\\b").test(l)); if (start >= 0) { let end = start + 1; while (end < head.length && !/^\s+ab \w/.test(head[end])) end++; out = head.slice(start, end); } }
+  console.log(out.join("\n")); process.exit(0);
+}
 const input = () => (args[0] && args[0].trim().startsWith("{") ? args[0] : fs.readFileSync(0, "utf8"));
 // Input that is not valid JSON is bad input: exit 2, nothing written.
 const parseInput = (text) => { try { return JSON.parse(text); } catch (e) { die(2, cmd + ": input is not valid JSON (" + e.message + ")"); } };
