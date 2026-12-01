@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { AUTHORS, BOTS, type Bot } from './db.ts';
 import { taskEvent, wakeEvent } from './telemetry-board.ts';
+import { wakeRowEvents } from './ticket-events.ts';
 
 export const OWNERS = {
   planning: 'planner',
@@ -156,6 +157,7 @@ export function checkin(db: DatabaseSync, task: string, bot: string, c: Clock): 
     if (!w) return null;
     db.prepare('UPDATE wakes SET checkin_at = ? WHERE id = ?').run(iso(c), w.id);
     wakeEvent('wake.ack', db.prepare('SELECT * FROM wakes WHERE id = ?').get(w.id) as Record<string, unknown>, { outcome: 'ack', at: iso(c) });
+    wakeRowEvents(db, w.id);
     return w.id;
   });
 }
@@ -222,6 +224,7 @@ export function deliver(db: DatabaseSync, w: Wake, send: Sender): void {
     console.error(`send failed for wake #${w.id}:`, e);
   }
   db.prepare('UPDATE wakes SET send_ok = ? WHERE id = ?').run(ok ? 1 : 0, w.id);
+  wakeRowEvents(db, w.id);
   wakeEvent('wake.sent', w, { outcome: ok ? 'delivered' : 'failed', reason: w.reason });
 }
 

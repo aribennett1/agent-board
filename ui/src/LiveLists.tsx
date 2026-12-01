@@ -8,7 +8,10 @@ import { sortReviews } from "./reviewSort";
 import { ReviewSortLabels, useReviewSort } from "./ReviewSortControl";
 import { ReviewStatusBadge, WaitingOn } from "./PrStatus";
 import type { Ticket } from "./data/types";
-import { ago, groupPlanner, groupMine, groupOthers, groupTickets, isQaDrafted, isReviewRequested, linesChanged, mineOpenReasons, nudgeLabel, nudgeNote, nudgeReadyAt, priorityName, type FeedLabel, type FeedMeta, type FeedPr, type FeedTicket, type Group } from "./liveLists";
+import { SplitButton } from "./sendTo";
+import { TicketTimeline } from "./TicketTimeline";
+import { isBoardBot, type BoardBot } from "./raisedBy";
+import { ago, elapsed, groupPlanner, groupMine, groupOthers, groupTickets, isQaDrafted, isReviewRequested, linesChanged, mineOpenReasons, nudgeLabel, nudgeNote, nudgeReadyAt, priorityName, type FeedLabel, type FeedMeta, type FeedPr, type FeedTicket, type Group } from "./liveLists";
 
 // My tickets, My PRs and Others' PRs: compact rows grouped under plain headings, filled by the server's own timer.
 // A row shows the facts on two lines; the chevron opens the description and anything left to address.
@@ -245,22 +248,24 @@ const AGO = (iso?: string | null) => (iso ? ago(iso) : "no touch yet");
 
 const NUDGE_PATH = "/__ab/tickets/nudge";
 
-// Wakes the bot the row waits on (the server picks it). Shows the server's error text when it refuses.
+// Wakes a bot about the ticket: the button and the same bot picker the cards use. The picker starts on the bot the row waits on
+// (the server's nudge.bot), or Planner; the server refuses a row that waits on Eric, product or Linear only when no bot was picked.
 function NudgeButton({ t }: { t: Ticket }) {
   const now = useNow();
   const [state, setState] = useState<"idle" | "busy" | "done">("idle");
   const [sentAt, setSentAt] = useState<string | undefined>();
   const [error, setError] = useState("");
+  const [picked, setPicked] = useState<BoardBot | null>(null);
   const n = t.nudge;
-  if (!n) return null;
-  const ready = nudgeReadyAt(t, now, sentAt);
-  const note = nudgeNote(t, now, sentAt);
+  const bot: BoardBot = picked ?? (isBoardBot(n?.bot) ? n.bot : "Planner");
+  const ready = nudgeReadyAt(t, bot, now, sentAt);
+  const note = nudgeNote(t, bot, now, sentAt);
   const justNow = state === "done" && !!sentAt && now.getTime() - Date.parse(sentAt) < 60_000;
   const click = async () => {
     setState("busy");
     setError("");
     try {
-      const r = await fetch(NUDGE_PATH, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ticket: t.id }), signal: AbortSignal.timeout(20000) });
+      const r = await fetch(NUDGE_PATH, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ticket: t.id, bot }), signal: AbortSignal.timeout(20000) });
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || `Nudge failed (${r.status})`);
       setSentAt(j.nudged_at ?? new Date().toISOString());
@@ -272,9 +277,9 @@ function NudgeButton({ t }: { t: Ticket }) {
   };
   return (
     <span className="nudge">
-      <button type="button" className={n.emphasized ? "btn" : "btn ghost"} disabled={state === "busy" || !!ready} title={ready ? `You can nudge again at ${stamp(ready)}` : undefined} onClick={click}>
-        {state === "busy" ? "Nudging…" : justNow ? "Nudged just now" : nudgeLabel(n)}
-      </button>
+      <SplitButton ghost={!n?.emphasized} bot={bot} onBot={(b) => { setPicked(b); setState("idle"); }} onClick={click} disabled={state === "busy" || !!ready} title={ready ? `You can nudge again at ${stamp(ready)}` : undefined} pickerLabel="Nudge a different bot">
+        {state === "busy" ? "Nudging…" : justNow ? "Nudged just now" : nudgeLabel(n, bot)}
+      </SplitButton>
       {note && !justNow && <span className={note.warn ? "nudge-note warn" : "nudge-note"}>{note.text}</span>}
       {error && <span className="nudge-note warn" role="alert">{error}</span>}
     </span>
@@ -282,8 +287,14 @@ function NudgeButton({ t }: { t: Ticket }) {
 }
 
 function PlannerRow({ t }: { t: Ticket }) {
+  const [open, setOpen] = useState(false);
+  const now = useNow();
+  const current = t.progress?.steps.find((s) => s.state === "current");
   return (
-    <li className="live-row ticket-row" data-ticket={t.id}>
+    <li className={open ? "live-row ticket-row open" : "live-row ticket-row"} data-ticket={t.id}>
+      <button type="button" className="chev-btn row-chev" aria-expanded={open} aria-label={open ? "Collapse" : "Expand"} onClick={() => setOpen((o) => !o)}>
+        <span className="chev" aria-hidden="true" />
+      </button>
       <div className="live-main">
         <div className="live-line1">
           <a className="live-ref" href={t.link} target="_blank" rel="noopener noreferrer">{t.id}</a>
@@ -299,13 +310,15 @@ function PlannerRow({ t }: { t: Ticket }) {
         </div>
         <div className="live-line2">
           {t.stalled_reason && <span className="strong">{t.stalled_reason}</span>}
+          {current?.at && <span className="strong">{current.label} · {elapsed(now.getTime() - Date.parse(current.at))}</span>}
           {t.received && <span>last Planner touch {AGO(t.last_bot_touch)}</span>}
           {(t.open_cards ?? []).map((c) => (
             <a key={c.id} href={`#decision/${c.id}`} className="pr-link">{c.title}</a>
           ))}
           {t.product_link && <a href={t.product_link} target="_blank" rel="noopener noreferrer" className="pr-link">Slack thread</a>}
-          <NudgeButton t={t} />
+          {(t.received || t.nudge) && <NudgeButton t={t} />}
         </div>
+        {open && <TicketTimeline id={t.id} progress={t.progress} />}
       </div>
     </li>
   );

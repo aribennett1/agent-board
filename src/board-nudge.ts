@@ -1,11 +1,14 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { BoardBot } from '../ui/src/raisedBy.ts';
+import { isBoardBot, type BoardBot } from '../ui/src/raisedBy.ts';
+import { elapsed } from '../ui/src/elapsed.ts';
 import { etTime, makeBotSend, sendWake, shabbosGate, type WakeTarget } from './bot-wake.ts';
 import type { DeliverOpts } from './deliver.ts';
-import { answerText, ticketCards } from './planner-glance.ts';
+import { answerText, lastNudges, NUDGE_COOLDOWN_MS, ticketCards } from './planner-glance.ts';
+import { recordEvent } from './ticket-events.ts';
 
-// Eric's Nudge button: wake the bot a ticket row waits on (the row's server-computed `nudge`, src/planner-glance.ts) with the ticket, its
-// stage, why it waits or stalled, and his newest answer on the ticket's cards that the bot has not acted on, verbatim.
+// Eric's Nudge button: wake a bot about a ticket row with the ticket, its stage, the current step and how long it has run, why it waits or
+// stalled, and his newest answer on the ticket's cards that the bot has not acted on, verbatim. The bot is the one he picked (any board bot),
+// else the row's server-computed `nudge.bot` (src/planner-glance.ts); with no pick, a row that waits on Eric, product or Linear is refused.
 // One wake path (sendWake -> the bot's own webhook) and a wake target ticket:<id>, so the backstop in src/rewake.ts follows it.
 // Nothing is posted outside the board. One nudge per ticket and bot per 10 minutes (the row's nudge_ready_at).
 
@@ -18,6 +21,7 @@ export type NudgePayload = {
   item: string;
   link: string | null;
   stage: string;
+  step: { label: string; elapsed: string } | null;
   kind: 'nudge' | 'start';
   reason: string;
   eric_answer: string | null;
@@ -32,31 +36,37 @@ export function unactedAnswer(decisions: Json[], id: string, touch: string | nul
   return a ? answerText(a) || null : null;
 }
 
-export function nudgePayload(row: Json, answer: string | null): NudgePayload {
-  const { bot, kind } = row.nudge;
+export function nudgePayload(row: Json, bot: BoardBot, answer: string | null): NudgePayload {
+  const kind = row.nudge?.kind === 'start' && bot === 'Planner' ? 'start' : 'nudge';
+  const cur = (row.progress?.steps ?? []).find((s: Json) => s.state === 'current');
   const why = row.stalled_reason ?? (kind === 'start' ? 'Not sent to Planner yet' : row.stage);
   return {
-    event: 'board.nudge', to_bot: bot, item_key: `ticket:${row.id}`, item: `${row.id} ${row.name}`, link: row.link, stage: row.stage, kind, reason: why, eric_answer: answer,
+    event: 'board.nudge', to_bot: bot, item_key: `ticket:${row.id}`, item: `${row.id} ${row.name}`, link: row.link, stage: row.stage, step: cur ? { label: cur.label, elapsed: elapsed(cur.elapsed_ms) } : null, kind, reason: why, eric_answer: answer,
     instruction: kind === 'start'
       ? `Eric sent ${row.id} to you from the board. Start planning it the usual way.`
-      : `Eric nudged you from the board: ${row.id} is ${row.stage}${row.stalled_reason ? ` (${row.stalled_reason})` : ''}. Act on it now: act on his answer below if there is one, or post an update or the next card on the board.`,
+      : `Eric nudged you from the board: ${row.id} is ${row.stage}${cur ? `, at "${cur.label}" for ${elapsed(cur.elapsed_ms)}` : ''}${row.stalled_reason ? ` (${row.stalled_reason})` : ''}. Act on it now: act on his answer below if there is one, or post an update or the next card on the board.`,
     read_more: `ab context --bot ${bot}`,
   };
 }
 
-/** Runs one nudge for `ticket` against the glance rows and board. Returns the HTTP status and body. */
-export async function nudgeTicket(db: DatabaseSync, board: Json, ticket: unknown, now: Date, opts: DeliverOpts = {}): Promise<{ status: number; body: Json }> {
+/** Runs one nudge of `ticket` (to `pick`, else the row's nudge bot) against the glance rows and board. Returns the HTTP status and body. */
+export async function nudgeTicket(db: DatabaseSync, board: Json, ticket: unknown, pick: unknown, now: Date, opts: DeliverOpts = {}): Promise<{ status: number; body: Json }> {
   if (shabbosGate(now)) return { status: 423, body: { error: 'Shabbos: nudges resume Saturday 9 PM ET' } };
+  if (pick !== undefined && !isBoardBot(pick)) return { status: 400, body: { error: 'Unknown bot' } };
   const row = typeof ticket === 'string' ? (board.glance?.planner ?? []).find((r: Json) => r.id === ticket.toUpperCase()) : undefined;
   if (!row) return { status: 404, body: { error: 'No such ticket' } };
-  if (!row.nudge) return { status: 409, body: { error: `${row.id} is not waiting on a bot` } };
-  if (row.nudge_ready_at && row.nudge_ready_at > now.toISOString()) return { status: 429, body: { error: `You can nudge ${row.nudge.bot} again at ${etTime(new Date(row.nudge_ready_at))}`, retry_at: row.nudge_ready_at } };
-  const payload = nudgePayload(row, unactedAnswer(board.decisions ?? [], row.id, row.last_bot_touch));
-  const bot: BoardBot = row.nudge.bot;
+  const bot: BoardBot | undefined = pick ?? row.nudge?.bot;
+  if (!bot) return { status: 409, body: { error: `${row.id} is not waiting on a bot` } };
+  const last = lastNudges(db).get(`${row.id}|${bot}`);
+  const readyAt = last ? new Date(Date.parse(last) + NUDGE_COOLDOWN_MS) : null;
+  if (readyAt && readyAt > now) return { status: 429, body: { error: `You can nudge ${bot} again at ${etTime(readyAt)}`, retry_at: readyAt.toISOString() } };
+  const payload = nudgePayload(row, bot, unactedAnswer(board.decisions ?? [], row.id, row.last_bot_touch));
   const target: WakeTarget = { kind: 'ask', bot, item_key: payload.item_key, label: payload.item, link: row.link };
+  const at = now.toISOString();
   const ok = await sendWake({
-    db, send: makeBotSend<NudgePayload>(db, { ...opts, now: () => now }), payload, task: 'board-nudge', bot: bot.toLowerCase(), at: now.toISOString(), refs: [row.id, row.nudge.kind, bot], targets: [target],
+    db, send: makeBotSend<NudgePayload>(db, { ...opts, now: () => now }), payload, task: 'board-nudge', bot: bot.toLowerCase(), at, refs: [row.id, payload.kind, bot], targets: [target],
     okLine: `board-nudge: woke ${bot} on ${row.id}`, failLine: `board-nudge: ${bot}'s webhook did not accept the nudge on ${row.id}`,
   });
-  return ok ? { status: 200, body: { ok: true, bot, kind: row.nudge.kind, nudged_at: now.toISOString() } } : { status: 502, body: { error: `${bot}'s webhook did not accept the nudge` } };
+  recordEvent(db, { ticket: row.id, bot, kind: 'nudge.requested', at, detail: { ok, kind: payload.kind, picked: pick !== undefined, ...(payload.step ? { step: payload.step.label } : {}) }, source_key: `nudge:${bot}:${at}` });
+  return ok ? { status: 200, body: { ok: true, bot, kind: payload.kind, nudged_at: at } } : { status: 502, body: { error: `${bot}'s webhook did not accept the nudge` } };
 }

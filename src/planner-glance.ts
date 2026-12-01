@@ -4,6 +4,8 @@ import { etTime } from './bot-wake.ts';
 import { isCleared } from './card-lifecycle.ts';
 import type { PlannerGlanceConfig } from './config.ts';
 import { BOARD_BOTS, type BoardBot } from '../ui/src/raisedBy.ts';
+import { readTimeline } from './ticket-events.ts';
+import { nudgeEmphasized, ticketProgress } from './ticket-progress.ts';
 
 // A board glance per Planner ticket: its stage and how long since a bot last touched it. Built here from board data and the
 // plan files, never written by a bot. boardFeed puts these rows in glance.tickets, the list the Home side panel already shows.
@@ -187,9 +189,9 @@ const LINEAR_INFO = /(?:waiting|need|needs|missing)[^.\n]*(?:linear|ticket (?:in
 const PRODUCT_ANSWERED = /product (?:answered|replied)|answered:|replied/i;
 const isSent = (d: Json) => (d.kind === 'slack_draft' || d.slack) && (d.answer?.action === 'send' || d.answer?.answer === 'send');
 
-/** When each bot was last nudged about each ticket from the board (an accepted board-nudge wake, refs [ticket, kind, bot]): `${ticket}|${bot}` -> ISO time. */
+/** When each bot was last nudged about each ticket from the board (an accepted nudge.requested in the ledger): `${ticket}|${bot}` -> ISO time. */
 export const lastNudges = (db: DatabaseSync): Map<string, string> =>
-  new Map((db.prepare("SELECT json_extract(refs, '$[0]') AS t, json_extract(refs, '$[2]') AS bot, max(at) AS at FROM bot_wake_log WHERE task = 'board-nudge' AND ok = 1 GROUP BY t, bot").all() as { t: string; bot: string; at: string }[]).map((r) => [`${r.t}|${r.bot}`, r.at]));
+  new Map((db.prepare("SELECT ticket, bot, max(at) AS at FROM ticket_events WHERE kind = 'nudge.requested' AND json_extract(detail, '$.ok') = 1 GROUP BY ticket, bot").all() as { ticket: string; bot: string; at: string }[]).map((r) => [`${r.ticket}|${r.bot}`, r.at]));
 
 /** One row per open ticket: the Planner's tickets plus the open-tickets file's. Keeps the Home panel fields ({id, title, link, status},
  *  stage, last_bot_touch, stalled, product_link) and adds name, received, blockers, open_cards, stalled_reason and linear_state. */
@@ -273,10 +275,13 @@ export function plannerGlance(db: DatabaseSync, cfg: PlannerGlanceConfig, b: Jso
       : blockers.includes('Not sent to Planner') ? { bot: 'Planner', kind: 'start' }
       : blockers.includes('Waiting on QA') ? { bot: 'QA', kind: 'nudge' } : null;
     const nudgedAt = (nudge && nudges.get(`${id}|${nudge.bot}`)) || null;
+    const events = readTimeline(db, id);
+    const open_cards = openCards.map((d) => ({ id: d.id, title: d.title ?? d.question ?? d.id }));
     out.push({
-      nudge: nudge && { ...nudge, emphasized: stalled }, nudged_at: nudgedAt, nudge_ready_at: nudgedAt ? new Date(Date.parse(nudgedAt) + NUDGE_COOLDOWN_MS).toISOString() : null, nudge_unanswered: nudgeUnanswered,
+      nudge: nudge && { ...nudge, emphasized: nudgeEmphasized(events, { stalled, nudge }, now) }, progress: ticketProgress(events, { blockers, stalled }, now),
+      nudged: Object.fromEntries(BOARD_BOTS.flatMap((b) => (nudges.has(`${id}|${b}`) ? [[b, nudges.get(`${id}|${b}`)]] : []))), nudged_at: nudgedAt, nudge_ready_at: nudgedAt ? new Date(Date.parse(nudgedAt) + NUDGE_COOLDOWN_MS).toISOString() : null, nudge_unanswered: nudgeUnanswered,
       id, name, title: parts.join(' · '), link: lin?.url || `${LINEAR}${id}`, status: stalled ? `${label} · stalled` : label, stage, received, blockers,
-      open_cards: openCards.map((d) => ({ id: d.id, title: d.title ?? d.question ?? d.id })), last_bot_touch: touch, stalled, stalled_reason: reason,
+      open_cards, last_bot_touch: touch, stalled, stalled_reason: reason,
       ...(lin ? { linear_state: lin.state } : {}), ...(onProduct && posted?.permalink ? { product_link: posted.permalink } : {}),
     });
   }

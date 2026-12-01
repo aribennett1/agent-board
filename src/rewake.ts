@@ -6,6 +6,7 @@ import { afterShabbos, etTime, inShabbos, NOTICE_TAIL, recordWakeTarget, sendWak
 import type { BoardBot } from '../ui/src/raisedBy.ts';
 import { rewakeEvent } from './telemetry-board.ts';
 import { ticketCards } from './planner-glance.ts';
+import { notifyEvent, recordEvent } from './ticket-events.ts';
 
 // Wake until acted. A bot that was woken (HTTP 200) may still never take a turn, so every wake is followed until the bot writes on the board.
 // A wake target is recorded in wake_targets: Eric's answer or note on a board item, or a PR the Engineer / QA watchers woke a bot about.
@@ -211,8 +212,11 @@ const final = (db: DatabaseSync, id: string, bot: string, key: string, state: st
   (rewakeEvent(state, { askId: id, bot, itemKey: key, at }), db).prepare('INSERT INTO ask_rewakes (ask_id, bot, item_key, state, attempts, updated_at) VALUES (?, ?, ?, ?, 0, ?) ON CONFLICT(ask_id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at').run(id, bot, key, state, at);
 
 /** The script's own notice (shown under Grok Bot, never counted as a bot write: every one ends with NOTICE_TAIL). */
-const notify = (db: DatabaseSync, text: string, link: string | null, at: string) =>
-  Number(db.prepare('INSERT INTO ui_notifications (bot, text, link, created_at) VALUES (?, ?, ?, ?)').run('Grok Bot', clip(text, 800), link, at).lastInsertRowid);
+const notify = (db: DatabaseSync, text: string, link: string | null, at: string) => {
+  const id = Number(db.prepare('INSERT INTO ui_notifications (bot, text, link, created_at) VALUES (?, ?, ?, ?)').run('Grok Bot', clip(text, 800), link, at).lastInsertRowid);
+  notifyEvent(db, { id, bot: 'Grok Bot', text: clip(text, 800), link, created_at: at });
+  return id;
+};
 
 const clearNotice = (db: DatabaseSync, id: number | null, at: string) => {
   if (id != null) db.prepare('UPDATE ui_notifications SET cleared_at = ? WHERE id = ? AND cleared_at IS NULL').run(at, id);
@@ -280,6 +284,7 @@ async function attempt(db: DatabaseSync, b: Json, now: Date, send: RewakeSend, t
 /** Ends a target: its notice is cleared (the bot acted or the item closed) or replaced by the last notice (gave up). */
 function endTarget(db: DatabaseSync, t: Target, state: 'acted' | 'closed' | 'gave-up', at: string) {
   db.prepare('UPDATE wake_targets SET state = ?, updated_at = ? WHERE key = ?').run(state, at, t.key);
+  if (state === 'acted') recordEvent(db, { ticket: [t.item_key, t.label, t.link], bot: t.bot, kind: 'bot.acted', at, detail: { item: t.item_key }, source_key: `acted:${t.key}:${at}` });
   if (state !== 'gave-up') clearNotice(db, t.notification_id, at);
   if (t.kind === 'ask') for (const id of JSON.parse(t.ask_ids) as string[]) db.prepare("UPDATE ask_rewakes SET state = 'woken-answered', updated_at = ? WHERE ask_id = ? AND state = 'woken'").run(at, id);
   rewakeEvent(state === 'gave-up' ? 'failed' : 'woken-answered', { askId: t.key, bot: t.bot, itemKey: t.item_key, at });

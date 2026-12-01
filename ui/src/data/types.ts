@@ -230,6 +230,8 @@ export type Ticket = {
   last_bot_touch?: string | null; stalled?: boolean; stalled_reason?: string | null; linear_state?: string;
   // The Nudge button (src/board-nudge.ts): whom a click wakes, and the last nudge to that bot. nudge is null when nothing waits on a bot.
   nudge?: { bot: string; kind: "nudge" | "start"; emphasized: boolean } | null; nudged_at?: string | null; nudge_ready_at?: string | null; nudge_unanswered?: boolean;
+  // Every bot Eric nudged on this ticket and when (the ledger, src/ticket-events.ts), and its progress strip (src/ticket-progress.ts).
+  nudged?: Record<string, string>; progress?: TicketProgress;
 };
 // Someone else's open PR that involves the user. who says what it waits on ("Your review requested", "Waiting on the author"); link is the PR URL.
 export type OtherPR = { title: string; author: string; who: string; link: string };
@@ -406,3 +408,8 @@ export type Project = {
   parent: { id: string; url: string };
   milestones: ProjectMilestone[];
 };
+
+// A ticket's progress strip (src/ticket-progress.ts) and one event of its ledger (src/ticket-events.ts, GET /__ab/tickets/:id/events).
+export type ProgressStep = { key: string; label: string; state: "done" | "current" | "pending" | "unknown"; at: string | null; elapsed_ms: number | null; marks: { label: string; at: string }[] };
+export type TicketProgress = { steps: ProgressStep[]; current: string | null };
+export type TicketEvent = { id: number; ticket: string; bot: string | null; kind: string; at: string; detail: Record<string, any> };

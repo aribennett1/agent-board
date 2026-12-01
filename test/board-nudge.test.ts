@@ -7,6 +7,7 @@ import { open } from '../src/db.ts';
 import { createApp } from '../src/server.ts';
 import { runRewakes } from '../src/rewake.ts';
 import { boardFeed } from '../src/ui-routes.ts';
+import { readTimeline } from '../src/ticket-events.ts';
 
 type Json = Record<string, any>;
 const MIN = 60_000;
@@ -26,10 +27,10 @@ function setup(status = 200) {
   const up: { url: string; body: Json }[] = [];
   const app = createApp(db, { now: () => now }, { ui: { planner, envFile: env, fetchImpl: async (url, init) => (up.push({ url, body: JSON.parse(init.body) }), { ok: status < 400, status }), runAb: async () => ({ code: 0 }) } });
   const put = (decisions: Json[]) => db.prepare('INSERT OR REPLACE INTO ui_doc (key, json, updated_at) VALUES (?, ?, ?)').run('board', JSON.stringify({ updated_at: 'x', decisions, asks: [] }), 'now');
-  const nudge = async (ticket: string) => { const r = await app.request('/__ab/tickets/nudge', { method: 'POST', body: JSON.stringify({ ticket }), headers: { 'Content-Type': 'application/json', Host: 'board.test' } }); return { status: r.status, body: (await r.json()) as Json }; };
+  const nudge = async (ticket: string, bot?: string) => { const r = await app.request('/__ab/tickets/nudge', { method: 'POST', body: JSON.stringify({ ticket, ...(bot ? { bot } : {}) }), headers: { 'Content-Type': 'application/json', Host: 'board.test' } }); return { status: r.status, body: (await r.json()) as Json }; };
   const row = (id: string) => (boardFeed(db, planner, now).glance.planner as Json[]).find((r) => r.id === id)!;
   const answered = (id: string, text: string, at: string, extra: Json = {}): Json => ({ id, title: id, question: 'Go?', options: [], created_at: iso(-600), raised_by: 'Planner', answer: { custom_text: text, answered_at: at }, ...extra });
-  return { db, up, nudge, row, put, answered, planner };
+  return { db, up, nudge, row, put, answered, planner, app };
 }
 
 test('stalled row: Planner is nudged with Eric\'s verbatim answer, a wake log row and a wake target', async () => {
@@ -137,4 +138,71 @@ test('a nudge ignored for 30 minutes shows Stalled with the bot named, and the b
   now = new Date(now.getTime() + 2 * MIN);
   await runRewakes(e.db, now, async () => true);
   assert.equal((e.db.prepare("SELECT state FROM wake_targets WHERE item_key = 'ticket:ROWS-9003'").get() as Json).state, 'acted');
+  assert.deepEqual(readTimeline(e.db, 'ROWS-9003').filter((x) => x.kind === 'bot.acted').map((x) => x.bot), ['QA']);
+});
+
+test('a picked bot is nudged on any row: a row waiting on Eric is refused only without a pick', async () => {
+  const e = setup();
+  e.put([{ id: 'planner-ROWS-9004-q', title: 'q', question: 'Go?', options: [], created_at: iso(-5), raised_by: 'Planner' }]);
+  assert.equal(e.row('ROWS-9004').nudge, null);
+  assert.equal((await e.nudge('ROWS-9004')).status, 409);
+  assert.equal((await e.nudge('ROWS-9004', 'Robot')).status, 400);
+  const r = await e.nudge('ROWS-9004', 'Engineer');
+  assert.deepEqual([r.status, r.body.bot, r.body.kind], [200, 'Engineer', 'nudge']);
+  assert.match(e.up[0].url, /engineer\.example/);
+  assert.equal(e.up[0].body.to_bot, 'Engineer');
+  assert.equal(e.up[0].body.item_key, 'ticket:ROWS-9004');
+  assert.match(e.up[0].body.instruction, /^Eric nudged you from the board: ROWS-9004 is Waiting on Eric/);
+  assert.deepEqual(readTimeline(e.db, 'ROWS-9004').filter((x) => x.kind === 'nudge.requested').map((x) => [x.bot, x.at, x.detail.ok, x.detail.picked]), [['Engineer', now.toISOString(), true, true]]);
+  assert.deepEqual(e.row('ROWS-9004').nudged, { Engineer: now.toISOString() });
+});
+
+test('the cooldown is per ticket and bot; the picked bot overrides the row bot; Send to Planner keeps kind start', async () => {
+  const e = setup();
+  e.put([e.answered('planner-ROWS-9001-q', 'go', iso(-40))]);
+  assert.equal((await e.nudge('ROWS-9001')).status, 200); // Planner, the row's bot
+  assert.equal((await e.nudge('ROWS-9001', 'Planner')).status, 429);
+  assert.equal((await e.nudge('ROWS-9001', 'QA')).status, 200);
+  assert.equal((await e.nudge('ROWS-9001', 'QA')).status, 429);
+  assert.deepEqual(e.up.map((u) => u.body.to_bot), ['Planner', 'QA']);
+  assert.deepEqual(Object.keys(e.row('ROWS-9001').nudged).sort(), ['Planner', 'QA']);
+  const s = setup();
+  s.put([]);
+  assert.equal((await s.nudge('ROWS-9002', 'Planner')).body.kind, 'start');
+  const q = setup();
+  q.put([]);
+  assert.equal((await q.nudge('ROWS-9002', 'QA')).body.kind, 'nudge');
+});
+
+test('the payload names the stage, the current step with how long it has run, and the reason', async () => {
+  const e = setup();
+  e.put([e.answered('planner-ROWS-9003-approve', 'Send to QA', iso(-5), { group: 'ROWS-9003' })]);
+  e.db.prepare("INSERT INTO ticket_events (ticket, bot, kind, at, detail) VALUES ('ROWS-9003', 'Eric', 'eric.answered', ?, ?)").run(iso(-75), JSON.stringify({ card: 'planner-ROWS-9003-approve', text: 'Send to QA' }));
+  const cur = e.row('ROWS-9003').progress.steps.find((x: Json) => x.state === 'current');
+  assert.equal(cur.key, 'qa');
+  await e.nudge('ROWS-9003');
+  const p = e.up[0].body;
+  assert.deepEqual([p.stage, p.step, p.reason], ['QA plan review', { label: 'QA plan review', elapsed: '1h 15m' }, 'QA plan review']);
+  assert.match(p.instruction, /at "QA plan review" for 1h 15m/);
+});
+
+test('emphasized comes from the ledger: a wake nobody answered for 10 minutes, then calm after a bot event', async () => {
+  const e = setup();
+  e.put([e.answered('planner-ROWS-9003-approve', 'Send to QA', iso(-30))]);
+  const add = (m: number, bot: string, kind: string, detail: Json = {}) => e.db.prepare('INSERT INTO ticket_events (ticket, bot, kind, at, detail) VALUES (?, ?, ?, ?, ?)').run('ROWS-9003', bot, kind, iso(m), JSON.stringify(detail));
+  add(-4, 'QA', 'wake.sent', { ok: true });
+  assert.equal(e.row('ROWS-9003').nudge.emphasized, false);
+  add(-12, 'QA', 'wake.sent', { ok: true });
+  e.db.prepare("DELETE FROM ticket_events WHERE at = ?").run(iso(-4));
+  assert.equal(e.row('ROWS-9003').nudge.emphasized, true);
+  add(-6, 'QA', 'wake.acked');
+  assert.equal(e.row('ROWS-9003').nudge.emphasized, false);
+});
+
+test('GET /__ab/tickets/:id/events returns the ledger oldest first', async () => {
+  const e = setup();
+  e.put([]);
+  e.db.prepare("INSERT INTO ticket_events (ticket, bot, kind, at, detail) VALUES ('ROWS-9001', 'QA', 'wake.acked', ?, '{}'), ('ROWS-9001', 'Planner', 'plan.written', ?, '{}')").run(iso(-1), iso(-9));
+  const j = (await (await e.app.request('/__ab/tickets/rows-9001/events', { headers: { Host: 'board.test' } })).json()) as Json;
+  assert.deepEqual(j.events.map((x: Json) => x.kind), ['plan.written', 'wake.acked']);
 });

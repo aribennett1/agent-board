@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { deliverToBot, type DeliverOpts } from './deliver.ts';
 import type { BoardBot } from '../ui/src/raisedBy.ts';
+import { recordEvent } from './ticket-events.ts';
 
 // The wake path shared by the QA push watcher (src/review-push-watch.ts) and the Engineer PR watcher (src/pr-watch.ts).
 // Each watcher decides what to send and when it counts as sent; this file does the common part:
@@ -81,6 +82,11 @@ export async function sendWake<P>(a: WakeAttempt<P>): Promise<boolean> {
   try {
     a.db?.prepare('INSERT INTO bot_wake_log (task, bot, at, ok, refs) VALUES (?, ?, ?, ?, ?)').run(a.task, a.bot, a.at, ok ? 1 : 0, JSON.stringify(a.refs));
   } catch { /* the ledger never blocks a wake */ }
+  // One wake.sent per ticket the wake names: its refs, its targets, and the payload's item_key and link.
+  if (a.db) {
+    const p = a.payload as Record<string, unknown>;
+    recordEvent(a.db, { ticket: [a.refs, a.targets?.flatMap((t) => [t.item_key, t.label, t.link]), p.item_key, p.link], bot: a.bot, kind: 'wake.sent', at: a.at, detail: { ok, task: a.task, refs: a.refs }, source_key: `wake:${a.task}:${a.bot}:${a.at}` });
+  }
   if (ok && a.db && a.targets?.length) {
     try {
       for (const t of a.targets) recordWakeTarget(a.db, t, a.at);

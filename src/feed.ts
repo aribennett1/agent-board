@@ -4,6 +4,7 @@ import { watchAttention, type AttentionWake } from './attention.ts';
 import { findingOnEricsTurn } from './card-lifecycle.ts';
 import { hydrateRows } from './review-rows.ts';
 import { feedTransitions, subprocessEvent } from './telemetry-board.ts';
+import { recordEvent, ticketsIn } from './ticket-events.ts';
 import { withTelemetryDb } from './telemetry.ts';
 import { classifyPr, type PrFacts, type PrStatus } from './pr-status.ts';
 
@@ -165,6 +166,34 @@ export const QA_DRAFTED_WHO = 'Not requested, QA drafted';
 const PR_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) { state ${PR_FIELDS} } }
 }`;
+
+const MERGED_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) { state mergedAt } }
+}`;
+
+/** PR signals for the ticket ledger, for each of Eric's PRs that names a ticket in its title or branch. Every event has a key, so reading the
+ *  same state again writes nothing: pr.opened (GitHub's created_at), pr.commit (a new head sha since the last read), checks.failed / checks.passed
+ *  (the first time a head sha is seen in that state) and pr.merged (a PR that left the open list and GitHub says merged). */
+async function prEvents(db: DatabaseSync, gh: Gh, prev: Json[], mine: Json[], at: string): Promise<void> {
+  const before = new Map(prev.map((p) => [p.link, p]));
+  for (const p of mine) {
+    const ticket = ticketsIn(p.title, p.branch);
+    const detail = { pr: `${p.repo}#${p.number}`, link: p.link, sha: p.head_sha };
+    const was = before.get(p.link)?.head_sha;
+    recordEvent(db, { ticket, kind: 'pr.opened', at: p.created_at ?? at, detail, source_key: `pr:${p.link}:opened` });
+    if (was && p.head_sha && was !== p.head_sha) recordEvent(db, { ticket, kind: 'pr.commit', at, detail, source_key: `pr:${p.link}:commit:${p.head_sha}` });
+    if (p.ci === 'failing' || p.ci === 'passing') recordEvent(db, { ticket, kind: p.ci === 'failing' ? 'checks.failed' : 'checks.passed', at, detail: { ...detail, failing: (p.checks?.failing ?? []).slice(0, 5) }, source_key: `pr:${p.link}:checks:${p.head_sha}:${p.ci}` });
+  }
+  const open = new Set(mine.map((p) => p.link));
+  for (const p of prev.filter((x) => !open.has(x.link) && ticketsIn(x.title, x.branch).length)) {
+    try {
+      const pr = JSON.parse(await gh(['api', 'graphql', '-f', `query=${MERGED_QUERY}`, '-f', `owner=${String(p.repo_full ?? '').split('/')[0] || 'ROWSHR'}`, '-f', `name=${p.repo}`, '-F', `number=${p.number}`])).data?.repository?.pullRequest;
+      if (pr?.state === 'MERGED') recordEvent(db, { ticket: ticketsIn(p.title, p.branch), kind: 'pr.merged', at: pr.mergedAt ?? at, detail: { pr: `${p.repo}#${p.number}`, link: p.link }, source_key: `pr:${p.link}:merged` });
+    } catch (e) {
+      console.error(`merged check ${p.repo}#${p.number}: ${errText(e)}`);
+    }
+  }
+}
 
 const repoName = (r: unknown) => String(r ?? '').replace(/^ROWSHR\//i, '');
 const comments = (d: Json): Json[] => (Array.isArray(d.comments) ? d.comments : []);
@@ -331,6 +360,7 @@ export async function refreshFeed(db: DatabaseSync, deps: FeedDeps = {}): Promis
   try {
     const g = await fetchGithub(deps.gh ?? ghExec, db, deps, prev.others ?? [], draftedPrKeys(db));
     feed.mine = g.mine; feed.others = g.others;
+    await prEvents(db, deps.gh ?? ghExec, prev.mine ?? [], g.mine, now.toISOString());
     feed.github = { ok: true, login: g.login, error: null, last_ok: iso };
   } catch (e) {
     feed.github.error = errText(e);

@@ -336,3 +336,21 @@ CREATE TABLE IF NOT EXISTS slack_reply_seen (
   last_ts TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+-- One append-only ledger of everything that happens to a ticket, written by code at each call site (src/ticket-events.ts), never by a bot.
+-- ticket: ROWS-n upper case. bot: Planner, QA, Engineer, Grok Bot, Eric, script or NULL. detail: small JSON (card id, text clip, link, pr, http).
+-- source_key makes a write idempotent (the one-time backfill and any replay never double-write).
+CREATE TABLE IF NOT EXISTS ticket_events (
+  id INTEGER PRIMARY KEY,
+  ticket TEXT NOT NULL,
+  bot TEXT,
+  kind TEXT NOT NULL,
+  at TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '{}',
+  source_key TEXT UNIQUE
+);
+CREATE INDEX IF NOT EXISTS ticket_events_ticket ON ticket_events(ticket, at);
+CREATE TABLE IF NOT EXISTS ticket_events_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);

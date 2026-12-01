@@ -9,6 +9,7 @@ import { OWNERS, addNote, getTask, type Clock } from './board.ts';
 import type { PlannerGlanceConfig, WebhookConfig } from './config.ts';
 import { hasOpenTickets, plannerGlance } from './planner-glance.ts';
 import { nudgeTicket } from './board-nudge.ts';
+import { ericEvent, payloadTickets, readTimeline, recordEvent } from './ticket-events.ts';
 import { routeWebhook } from './routing.ts';
 import { slimPayload } from './context.ts';
 import { hydrateRows } from './review-rows.ts';
@@ -269,8 +270,9 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     try {
       const up = await fetchImpl(hook.url, { method: 'POST', headers, body: sent, signal: AbortSignal.timeout(15000) });
       status = up.status;
+      const askId = askIdOf(p);
+      recordEvent(db, { ticket: payloadTickets(db, p).tickets, bot: route.bot, kind: 'answer.delivered', at: clock.now().toISOString(), detail: { http: up.status, ok: up.ok, event: p.event }, source_key: askId ? `deliv:${askId}${up.ok ? '' : `:${up.status}`}` : undefined });
       if (up.ok) {
-        const askId = askIdOf(p);
         if (askId) db.prepare('INSERT OR IGNORE INTO ui_ask_delivered (ask_id, delivered_at) VALUES (?, ?)').run(askId, clock.now().toISOString());
         if (how.msgId) db.prepare('INSERT OR IGNORE INTO ui_delivered (message_id) VALUES (?)').run(how.msgId);
       }
@@ -346,7 +348,7 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     return c.json({ ok: true, github: f.github.ok, linear: f.linear.ok });
   });
 
-  // Nudge the bot a ticket row waits on (src/board-nudge.ts). Takes {ticket}; the server decides whom from its own row, never the client.
+  // Nudge a bot about a ticket (src/board-nudge.ts). Takes {ticket, bot?}: the bot Eric picked, else the one the server's own row waits on.
   app.post('/__ab/tickets/nudge', async (c) => {
     if (!jsonOnly(c.req.header('Content-Type'))) return c.json({ error: 'JSON only' }, 415);
     const raw = await body(c.req.raw, MAX_AB_BODY);
@@ -356,9 +358,12 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     } catch { /* bad JSON */ }
     if (!b || !isStr(b.ticket)) return c.json({ error: 'Send {ticket}' }, 400);
     const now = clock.now();
-    const r = await nudgeTicket(db, boardFeed(db, o.planner, now), b.ticket, now, { envFile: o.envFile, fetchImpl: o.fetchImpl });
+    const r = await nudgeTicket(db, boardFeed(db, o.planner, now), b.ticket, b.bot ?? undefined, now, { envFile: o.envFile, fetchImpl: o.fetchImpl });
     return c.json(r.body, r.status as 200);
   });
+
+  // A ticket's ledger, oldest first (src/ticket-events.ts), loaded when its row is opened.
+  app.get('/__ab/tickets/:id/events', (c) => c.json({ events: readTimeline(db, c.req.param('id')) }));
 
   // Clear a notification. Takes {id}, {ids: [...]} (at most MAX_CLEAR_IDS) or {all: true}. Never forwards to the wake webhook: this is only for the human's feed.
   const MAX_CLEAR_IDS = 500;
@@ -468,6 +473,7 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
       if (closed) return finish(409, { error: 'card_closed' });
     }
 
+    if (!retry && p.event !== 'decision.clarify') ericEvent(db, p, payloadText(p), isStr(p.answered_at) ? p.answered_at : isStr(p.sent_at) ? p.sent_at : clock.now().toISOString(), `ask:${askIdOf(p) ?? msgId ?? randomUUID()}`);
     // Task questions and cards are answered on the board itself: the answer becomes a note that wakes the owner.
     const target = derivedTarget(db, p.decision_id);
     let local = false;
@@ -530,6 +536,8 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     } catch {
       return c.body(null, 400);
     }
+    const a = JSON.parse(raw);
+    if (isStr(a?.id) && isStr(a.at) && isStr(a.text)) ericEvent(db, a, a.text, a.at, `ask:${a.id}`);
     return c.body(null, (await recordAsk(raw)) ? 204 : 400);
   });
 

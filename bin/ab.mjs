@@ -292,6 +292,7 @@ import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.
 import { backfillAnswers, declinedHit, hydrateRows, isDeclinedRow, migrateCards, storeRows } from "../src/review-rows.ts";
 import { writeDecision } from "../src/review-decline.ts";
 import { adoptBot, boardOp, instrumentCli, openTelemetryDb, setRefusalRule, telemetryDbPath, telemetryDisabled } from "../src/telemetry.ts";
+import { logEvent, notifyEvent } from "../src/ticket-events.ts";
 import { parseSpikeVerdict, saveSpikeVerdict, SPIKE_VERDICT_USAGE } from "../src/spike-verdict.ts";
 import { parseQaEscape, parseQaRecord, QA_ESCAPE_USAGE, QA_RECORD_USAGE, saveQaEscape, saveQaRecord } from "../src/qa-record.ts";
 import { turnHooks } from "../src/telemetry-turns.ts";
@@ -1002,7 +1003,8 @@ function planQuestions(md) {
     return { id, question, body, ...(recommendation ? { recommendation } : {}), ...(context ? { context } : {}) };
   });
 }
-const log = (o) => { const line = JSON.stringify({ at: new Date().toISOString(), ...(process.env.AGENT_BOT ? { bot: process.env.AGENT_BOT } : {}), ...o }); if (SQL) sql().prepare("INSERT INTO ui_log (json) VALUES (?)").run(line); else fs.appendFileSync(LOG, line + "\n"); boardOp(JSON.parse(line)); };
+// `ev` is extra detail for the ticket ledger only (src/ticket-events.ts logEvent); it is never written to the log line.
+const log = (o, ev = {}) => { const line = JSON.stringify({ at: new Date().toISOString(), ...(process.env.AGENT_BOT ? { bot: process.env.AGENT_BOT } : {}), ...o }); if (SQL) { sql().prepare("INSERT INTO ui_log (json) VALUES (?)").run(line); logEvent(sql(), { ...JSON.parse(line), ...ev }); } else fs.appendFileSync(LOG, line + "\n"); boardOp(JSON.parse(line)); };
 const addTomb = (o) => { const line = JSON.stringify(o); if (SQL) sql().prepare("INSERT INTO ui_tombstones (card_id, json) VALUES (?, ?)").run(o.id, line); else fs.appendFileSync(TOMB, line + "\n"); };
 const logLines = () => SQL ? sql().prepare("SELECT json FROM ui_log ORDER BY id").all().map((r) => r.json) : fs.existsSync(LOG) ? fs.readFileSync(LOG, "utf8").split("\n") : [];
 const tombstones = () => SQL ? sql().prepare("SELECT json FROM ui_tombstones ORDER BY id").all().map((r) => JSON.parse(r.json)) : fs.existsSync(TOMB) ? fs.readFileSync(TOMB, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
@@ -2003,7 +2005,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   all[key] = { ...(all[key] ?? {}), thread: [...prior, entry], updated_at: at };
   f.b.details = all;
   const u = save(f, f.b); const live = await waitServed((b) => b.updated_at === u);
-  log({ op: "reply", key, image: entry.image, video: entry.video, question: entry.question?.id });
+  log({ op: "reply", key, at, image: entry.image, video: entry.video, question: entry.question?.id }, { text: entry.text });
   console.log(JSON.stringify({ ok: true, live, key, at, replies: all[key].thread.length, image: entry.image, video: entry.video, question: entry.question?.id }));
   }
 } else if (cmd === "show" || cmd === "thread") {
@@ -2039,6 +2041,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (!SQL) die(2, "notify: needs the SQLite board (unset AB_FILE)");
   const at = new Date().toISOString();
   const r = sql().prepare("INSERT INTO ui_notifications (bot, text, next_update, link, created_at) VALUES (?, ?, ?, ?, ?)").run(bot, body, next === undefined ? null : next.trim(), link ?? null, at);
+  notifyEvent(sql(), { id: Number(r.lastInsertRowid), bot, text: body, link: link ?? null, created_at: at });
   console.log(JSON.stringify({ ok: true, id: Number(r.lastInsertRowid), bot, text: body, next_update: next === undefined ? null : next.trim(), link: link ?? null, created_at: at }));
 } else if (cmd === "read") {
   if (!nonBlank(args[0]) || /\s/.test(args[0])) die(2, "usage: ab read <decision id | item key>");

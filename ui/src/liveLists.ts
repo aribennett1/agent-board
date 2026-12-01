@@ -2,7 +2,10 @@
 // (board.feed), never from a bot. Grouping and counts live here so the view and the tests agree.
 
 import type { PrStatus } from "../../src/pr-status";
-import type { Ticket } from "./data/types";
+import type { Ticket, TicketEvent } from "./data/types";
+import { elapsed } from "./elapsed";
+
+export { elapsed };
 
 export type FeedLabel = { name: string; color?: string };
 export type FeedPr = {
@@ -167,20 +170,24 @@ export function ago(iso: string | undefined, now: Date = new Date()): string {
   return m < 60 ? `${m}m ago` : m < 1440 ? `${Math.round(m / 60)}h ago` : `${Math.round(m / 1440)}d ago`;
 }
 
-/** The Nudge button's label: "Send to Planner" for a ticket Planner never got, else "Nudge <bot>". */
-export const nudgeLabel = (n: NonNullable<Ticket["nudge"]>) => (n.kind === "start" ? "Send to Planner" : `Nudge ${n.bot}`);
+/** The Nudge button's label: "Send to Planner" for a ticket Planner never got and Planner picked, else "Nudge". The picker beside it says whom. */
+export const nudgeLabel = (n: Ticket["nudge"], bot: string) => (n?.kind === "start" && bot === "Planner" ? "Send to Planner" : "Nudge");
 
-/** The line under a nudged row: "Nudged 2m ago", or in the warn style "Nudged 40m ago, no reply from QA". `at` is a nudge sent in this tab, newer than the row's. */
-export function nudgeNote(t: Pick<Ticket, "nudge" | "nudged_at" | "nudge_unanswered">, now: Date, at?: string): { text: string; warn: boolean } | null {
-  const when = [t.nudged_at, at].filter((x): x is string => !!x).sort().pop();
-  if (!when || !t.nudge) return null;
-  return t.nudge_unanswered && when === t.nudged_at ? { text: `Nudged ${ago(when, now)}, no reply from ${t.nudge.bot}`, warn: true } : { text: `Nudged ${ago(when, now)}`, warn: false };
+/** When `bot` was last nudged on the row: the ledger's, or one sent from this tab (`at`) if newer. */
+const nudgedAt = (t: Pick<Ticket, "nudged" | "nudged_at" | "nudge">, bot: string, at?: string) =>
+  [t.nudged?.[bot], t.nudge?.bot === bot ? t.nudged_at : undefined, at].filter((x): x is string => !!x).sort().pop();
+
+/** The line under a nudged row: "Nudged 2m ago", or in the warn style "Nudged 40m ago, no reply from QA" (a nudge the server saw ignored). `at` is a nudge sent in this tab. */
+export function nudgeNote(t: Pick<Ticket, "nudge" | "nudged" | "nudged_at" | "nudge_unanswered">, bot: string, now: Date, at?: string): { text: string; warn: boolean } | null {
+  const when = nudgedAt(t, bot, at);
+  if (!when) return null;
+  return t.nudge_unanswered && t.nudge?.bot === bot && when !== at ? { text: `Nudged ${ago(when, now)}, no reply from ${bot}`, warn: true } : { text: `Nudged ${ago(when, now)}`, warn: false };
 }
 
-/** When the button unlocks: 10 minutes after the newest nudge, from the server's row or one sent from this tab; null when it is ready. */
-export function nudgeReadyAt(t: Pick<Ticket, "nudge_ready_at">, now: Date, at?: string): string | null {
-  const local = at ? new Date(Date.parse(at) + NUDGE_COOLDOWN_MS).toISOString() : null;
-  const ready = [t.nudge_ready_at, local].filter((x): x is string => !!x).sort().pop();
+/** When the button unlocks for `bot`: 10 minutes after its newest nudge; null when it is ready. */
+export function nudgeReadyAt(t: Pick<Ticket, "nudge" | "nudged" | "nudged_at">, bot: string, now: Date, at?: string): string | null {
+  const when = nudgedAt(t, bot, at);
+  const ready = when ? new Date(Date.parse(when) + NUDGE_COOLDOWN_MS).toISOString() : null;
   return ready && Date.parse(ready) > now.getTime() ? ready : null;
 }
 export const NUDGE_COOLDOWN_MS = 10 * 60_000;
@@ -195,4 +202,35 @@ export function prIdentity(s?: string | null): string | null {
   const slash = /^(?:pr:)?([A-Za-z0-9._-]+)[/:#](\d+)$/i.exec(s.trim());
   if (slash) return `${slash[1]}/${slash[2]}`.toLowerCase();
   return null;
+}
+
+/** One ledger event as a plain sentence for the timeline. */
+export function eventText(e: TicketEvent): string {
+  const d = e.detail;
+  const who = e.bot ?? "Someone";
+  const said = (t: unknown) => (t ? `: ${t}` : "");
+  switch (e.kind) {
+    case "card.raised": return `${who} raised a card${said(d.title ?? d.card)}`;
+    case "card.cleared": return `${who} cleared card ${d.card ?? ""}`.trim();
+    case "card.superseded": return `Card ${d.card ?? ""} replaced${d.by ? ` by ${d.by}` : ""}`.trim();
+    case "eric.answered": return `Eric answered${said(d.text)}`;
+    case "answer.delivered": return `Delivered to ${who}${d.http ? ` (HTTP ${d.http})` : ""}`;
+    case "bot.reply": return `${who} replied${said(d.text)}`;
+    case "bot.notify": return `${who} notified${said(d.text)}`;
+    case "bot.acted": return `${who} acted on the wake`;
+    case "wake.sent": return d.ok === false ? `Woke ${who}, webhook refused` : `Woke ${who}${d.task ? ` (${d.task})` : ""}`;
+    case "wake.acked": return `${who} checked in`;
+    case "nudge.requested": return `Eric nudged ${who}${d.ok === false ? ", webhook refused" : ""}`;
+    case "plan.written": return `${who} wrote the plan`;
+    case "ticket.written": return `${who} filed the ticket`;
+    case "detail.updated": return `${who} updated the details`;
+    case "slack.drafted": return `${who} drafted a Slack message`;
+    case "slack.posted": return `Slack message posted`;
+    case "pr.opened": return `PR opened${said(d.pr)}`;
+    case "pr.commit": return `New commit on ${d.pr ?? "the PR"}`;
+    case "checks.failed": return `Checks failed${(d.failing ?? []).length ? `: ${d.failing.join(", ")}` : ""}`;
+    case "checks.passed": return "Checks passed";
+    case "pr.merged": return `PR merged${said(d.pr)}`;
+    default: return e.kind;
+  }
 }

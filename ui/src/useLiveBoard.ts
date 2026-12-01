@@ -12,6 +12,7 @@ import { createPoller as createLivePoller, type Poller as LivePoller } from "./u
 export const BOARD_PATH = "/__ab/board";
 export const BOARD_DONE_PATH = "/__ab/board/done";
 export const PR_DETAIL_PATH = "/__ab/pr-detail";
+export const TICKET_EVENTS_PATH = (id: string) => `/__ab/tickets/${encodeURIComponent(id)}/events`;
 export { POLL_MS, VERSION_PATH, VERSION_RE, versionInfo, userBusy } from "./useLiveRefresh";
 
 type Feed = { board: Board; project: Project | null };
