@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MyPrs, MyTickets, OthersPrs, PlannerTickets } from "../src/LiveLists";
 import type { Ticket, TicketProgress } from "../src/data/types";
-import { counts, elapsed, eventBot, eventText, groupPlanner, nudgeNote, nudgeReadyAt, plannerCount, groupMine, groupOthers, groupTickets, linesChanged, mineHasOpenItems, readyToApprove, type FeedPr, type FeedTicket } from "../src/liveLists";
+import { counts, elapsed, eventBot, eventText, groupPlanner, nudgeNote, showNudge, nudgeReadyAt, plannerCount, groupMine, groupOthers, groupTickets, linesChanged, mineHasOpenItems, readyToApprove, type FeedPr, type FeedTicket } from "../src/liveLists";
 
 afterEach(cleanup);
 
@@ -156,9 +156,13 @@ describe("Nudge control", () => {
     expect(within_("ROWS-2").getByRole("button", { name: "Send to Planner" }).className).toBe("btn ghost");
     expect(picker("ROWS-3").value).toBe("QA");
     expect(within_("ROWS-3").getByRole("button", { name: "Nudge" }).className).toBe("btn ghost");
-    expect(picker("ROWS-4").value).toBe("Planner");
-    expect([...picker("ROWS-4").options].map((o) => o.value)).toEqual(["Planner", "QA", "Engineer", "dr eggbot"]);
-    expect(within_("ROWS-4").getByRole("button", { name: "Nudge" }).className).toBe("btn ghost");
+    // Waiting only on you / product / Linear info: no control; stalled keeps it.
+    expect(within_("ROWS-4").queryByRole("button", { name: "Nudge" })).toBeNull();
+    expect(within_("ROWS-4").queryByRole("combobox")).toBeNull();
+    expect(showNudge({ received: true, blockers: ["Waiting on product"], stalled: false, nudge: null })).toBe(false);
+    expect(showNudge({ received: true, blockers: ["Waiting on Linear info"], stalled: false, nudge: null })).toBe(false);
+    expect(showNudge({ received: true, blockers: ["Waiting on you", "Stalled"], stalled: true, nudge: null })).toBe(true);
+    expect([...picker("ROWS-1").options].map((o) => o.value)).toEqual(["Planner", "QA", "Engineer", "dr eggbot"]);
   });
 
   it("sends the picked bot; the lock and the note follow the picked bot, not the row's", async () => {
@@ -169,7 +173,7 @@ describe("Nudge control", () => {
     const b = within_("ROWS-1").getByRole("button", { name: "Nudge" }) as HTMLButtonElement;
     expect(b.disabled).toBe(true);
     expect(b.title).toMatch(/^You can nudge again at \d{1,2}:\d{2} [AP]M ET$/);
-    expect(within_("ROWS-1").getByText("Nudged 2m ago").className).toBe("nudge-note");
+    expect(within_("ROWS-1").getByText(/^Last nudged QA \w{3} \d{1,2}:\d{2} [AP]M ET · 2m ago$/).className).toBe("nudge-note");
     fireEvent.change(picker("ROWS-1"), { target: { value: "Engineer" } });
     expect(b.disabled).toBe(false);
     expect(within_("ROWS-1").queryByText(/Nudged/)).toBeNull();
@@ -185,7 +189,7 @@ describe("Nudge control", () => {
     vi.stubGlobal("fetch", f);
     const n = { bot: "QA", kind: "nudge" as const, emphasized: true };
     render(<PlannerTickets items={[row("ROWS-1", { nudge: n }), row("ROWS-2", { nudge: n, nudged: { QA: ago(40) }, nudged_at: ago(40), nudge_unanswered: true })]} linear />);
-    expect(within_("ROWS-2").getByText("Nudged 40m ago, no reply from QA").className).toContain("warn");
+    expect(within_("ROWS-2").getByText(/^Last nudged QA \w{3} \d{1,2}:\d{2} [AP]M ET, no reply from QA$/).className).toContain("warn");
     fireEvent.click(within_("ROWS-1").getByRole("button", { name: "Nudge" }));
     expect(within_("ROWS-1").getByRole("button", { name: "Nudging…" })).toBeTruthy();
     finish({ ok: false, status: 429, json: async () => ({ error: "You can nudge QA again at 6:10 PM ET" }) });
@@ -195,9 +199,9 @@ describe("Nudge control", () => {
   it("pure helpers: label, the note and the unlock time per bot, elapsed text", () => {
     const now = new Date("2026-11-26T23:00:00.000Z");
     const t = { nudge: { bot: "Engineer", kind: "nudge" as const, emphasized: false }, nudged: { Engineer: "2026-11-26T22:58:00.000Z", QA: "2026-11-26T22:00:00.000Z" } };
-    expect(nudgeNote(t, "Engineer", now)).toEqual({ text: "Nudged 2m ago", warn: false });
+    expect(nudgeNote(t, "Engineer", now)).toEqual({ text: "Last nudged Engineer Thu 5:58 PM ET · 2m ago", warn: false });
     expect(nudgeNote({ ...t, nudge_unanswered: true }, "Engineer", now)?.warn).toBe(true);
-    expect(nudgeNote({ ...t, nudge_unanswered: true }, "QA", now)).toEqual({ text: "Nudged 1h ago", warn: false });
+    expect(nudgeNote({ ...t, nudge_unanswered: true }, "QA", now)).toEqual({ text: "Last nudged QA Thu 5:00 PM ET · 1h ago", warn: false });
     expect(nudgeNote(t, "Planner", now)).toBeNull();
     expect(nudgeReadyAt(t, "Engineer", now)).toBe("2026-11-26T23:08:00.000Z");
     expect(nudgeReadyAt(t, "QA", now)).toBeNull();

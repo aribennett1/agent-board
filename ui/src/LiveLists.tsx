@@ -13,7 +13,7 @@ import type { Ticket } from "./data/types";
 import { SplitButton } from "./sendTo";
 import { TicketTimeline } from "./TicketTimeline";
 import { isBoardBot, type BoardBot } from "./raisedBy";
-import { ago, elapsed, groupPlanner, groupMine, groupOthers, groupTickets, isQaDrafted, isReviewRequested, linesChanged, nudgeLabel, nudgeNote, nudgeReadyAt, priorityName, type FeedLabel, type FeedMeta, type FeedPr, type FeedTicket, type Group } from "./liveLists";
+import { ago, elapsed, groupPlanner, groupMine, groupOthers, groupTickets, isQaDrafted, isReviewRequested, linesChanged, nudgeLabel, nudgeNote, nudgeReadyAt, priorityName, showNudge, type FeedLabel, type FeedMeta, type FeedPr, type FeedTicket, type Group } from "./liveLists";
 
 // My tickets, My PRs and Others' PRs: compact rows grouped under plain headings, filled by the server's own timer.
 // A row shows the facts on two lines; the chevron opens the description and anything left to address.
@@ -302,6 +302,7 @@ function PlannerRow({ t }: { t: Ticket }) {
             {t.linear_state && <span className="muted">{t.linear_state}</span>}
             {(t.received || t.blockers?.includes("Not sent to Planner")) && <span className={t.received ? "reason-chip" : "reason-chip warn"}>{t.received ? "Planner has it" : "Not sent to Planner"}</span>}
             <span className="status-pill">{t.stage}</span>
+            {t.stage_source && <span className="muted stage-source">{t.stage_source}</span>}
             {(t.blockers ?? []).filter((b) => b !== "Not sent to Planner").map((b) => (
               <span key={b} className={b === "Waiting on you" ? "reason-chip needs-you" : b === "Stalled" ? "reason-chip warn" : "reason-chip"}>{b}</span>
             ))}
@@ -315,7 +316,7 @@ function PlannerRow({ t }: { t: Ticket }) {
             <a key={c.id} href={`#decision/${c.id}`} className="pr-link">{c.title}</a>
           ))}
           {t.product_link && <a href={t.product_link} target="_blank" rel="noopener noreferrer" className="pr-link">Slack thread</a>}
-          {(t.received || t.nudge) && <NudgeButton t={t} />}
+          {showNudge(t) && <NudgeButton t={t} />}
         </div>
         {open && <TicketTimeline id={t.id} progress={t.progress} />}
       </div>

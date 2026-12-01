@@ -226,7 +226,7 @@ export type WaitingItem = { title: string; who: string; link?: string };
 export type Ticket = {
   id: string; title: string; status: string; link?: string; product_link?: string;
   // Planner view fields (src/planner-glance.ts), absent on other rows.
-  name?: string; stage?: string; received?: boolean; blockers?: string[]; open_cards?: { id: string; title: string }[];
+  name?: string; stage?: string; stage_source?: string; received?: boolean; blockers?: string[]; open_cards?: { id: string; title: string }[];
   last_bot_touch?: string | null; stalled?: boolean; stalled_reason?: string | null; linear_state?: string;
   // The Nudge button (src/board-nudge.ts): whom a click wakes, and the last nudge to that bot. nudge is null when nothing waits on a bot.
   nudge?: { bot: string; kind: "nudge" | "start"; emphasized: boolean } | null; nudged_at?: string | null; nudge_ready_at?: string | null; nudge_unanswered?: boolean;

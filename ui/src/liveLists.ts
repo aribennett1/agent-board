@@ -5,6 +5,7 @@ import type { PrStatus } from "../../src/pr-status";
 import { waitRank, type MyPrStatus } from "../../src/my-pr-status";
 import type { Ticket, TicketEvent } from "./data/types";
 import { elapsed } from "./elapsed";
+import { weekdayTimeET } from "./stamp";
 
 export { elapsed };
 
@@ -166,6 +167,13 @@ export function ago(iso: string | undefined, now: Date = new Date()): string {
   return m < 60 ? `${m}m ago` : m < 1440 ? `${Math.round(m / 60)}h ago` : `${Math.round(m / 1440)}d ago`;
 }
 
+/** Whether the Planner row shows a Nudge control: not when its blockers are only Waiting on you / product / Linear info (the server sends no nudge then either, and refuses unless a bot is picked). */
+export const showNudge = (t: Pick<Ticket, "nudge" | "received" | "blockers" | "stalled">): boolean => {
+  if (t.nudge) return true;
+  const b = t.blockers ?? [];
+  return !!t.received && !(b.length > 0 && !t.stalled && b.every((x) => ["Waiting on you", "Waiting on product", "Waiting on Linear info"].includes(x)));
+};
+
 /** The Nudge button's label: "Send to Planner" for a ticket Planner never got and Planner picked, else "Nudge". The picker beside it says whom. */
 export const nudgeLabel = (n: Ticket["nudge"], bot: string) => (n?.kind === "start" && bot === "Planner" ? "Send to Planner" : "Nudge");
 
@@ -173,11 +181,12 @@ export const nudgeLabel = (n: Ticket["nudge"], bot: string) => (n?.kind === "sta
 const nudgedAt = (t: Pick<Ticket, "nudged" | "nudged_at" | "nudge">, bot: string, at?: string) =>
   [t.nudged?.[bot], t.nudge?.bot === bot ? t.nudged_at : undefined, at].filter((x): x is string => !!x).sort().pop();
 
-/** The line under a nudged row: "Nudged 2m ago", or in the warn style "Nudged 40m ago, no reply from QA" (a nudge the server saw ignored). `at` is a nudge sent in this tab. */
+/** The line under a nudged row: "Last nudged QA Mon 11:52 PM ET · 2m ago", or in the warn style "Last nudged QA Mon 11:52 PM ET, no reply from QA" (a nudge the server saw ignored). `at` is a nudge sent in this tab. */
 export function nudgeNote(t: Pick<Ticket, "nudge" | "nudged" | "nudged_at" | "nudge_unanswered">, bot: string, now: Date, at?: string): { text: string; warn: boolean } | null {
   const when = nudgedAt(t, bot, at);
   if (!when) return null;
-  return t.nudge_unanswered && t.nudge?.bot === bot && when !== at ? { text: `Nudged ${ago(when, now)}, no reply from ${bot}`, warn: true } : { text: `Nudged ${ago(when, now)}`, warn: false };
+  const abs = `Last nudged ${bot} ${weekdayTimeET(when)}`;
+  return t.nudge_unanswered && t.nudge?.bot === bot && when !== at ? { text: `${abs}, no reply from ${bot}`, warn: true } : { text: `${abs} · ${ago(when, now)}`, warn: false };
 }
 
 /** When the button unlocks for `bot`: 10 minutes after its newest nudge; null when it is ready. */

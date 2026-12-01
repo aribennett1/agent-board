@@ -5,7 +5,7 @@ import { isCleared } from './card-lifecycle.ts';
 import type { PlannerGlanceConfig } from './config.ts';
 import { BOARD_BOTS, type BoardBot } from '../ui/src/raisedBy.ts';
 import { readTimeline } from './ticket-events.ts';
-import { nudgeEmphasized, ticketProgress } from './ticket-progress.ts';
+import { nudgeEmphasized, reportedHandoff, ticketProgress } from './ticket-progress.ts';
 
 // A board glance per Planner ticket: its stage and how long since a bot last touched it. Built here from board data and the
 // plan files, never written by a bot. boardFeed puts these rows in glance.tickets, the list the Home side panel already shows.
@@ -38,8 +38,9 @@ import { nudgeEmphasized, ticketProgress } from './ticket-progress.ts';
 //   dropped; product questions stay); or Planning / Not started with nobody else to wait on and no touch for 24 h, only while the
 //   ticket is not started in Linear (or Linear state unknown).
 // - Nudge (src/board-nudge.ts): `nudge` {bot, kind, emphasized} says whom the row's Nudge button wakes: a stalled row goes to Planner (or the bot
-//   whose wake target stalled it), Waiting on QA to QA, With Engineer + stalled to Engineer, Not sent to Planner is a 'start'. Rows waiting on
-//   you, product or Linear info get none. nudged_at / nudge_ready_at (10 min later) are that bot's newest board-nudge in bot_wake_log. A nudge
+//   whose wake target stalled it), Waiting on QA to QA, With Engineer + stalled to Engineer, Not sent to Planner is a 'start'. Rows whose blockers are only
+//   Waiting on you / product / Linear info (not stalled) get none. A bot's handoff notice (handoffOf, src/ticket-progress.ts) can move the stage
+//   forward (stage_source "reported by <bot>"), never past a later hard event or an Eric answer. nudged_at / nudge_ready_at (10 min later) are that bot's newest board-nudge in bot_wake_log. A nudge
 //   ignored for 30 min is Stalled ("<Bot> was nudged ... and hasn't replied", nudge_unanswered).
 // - Plan files are read once per mtime; the ui_log is scanned once, then only the rows added since.
 
@@ -186,6 +187,8 @@ export function plannerTicketIds(db: DatabaseSync, cfg: PlannerGlanceConfig, b: 
 export type PlannerStage = 'Not started' | 'Outside Planner' | 'PR open' | 'With Engineer' | 'QA plan review' | 'Waiting on Eric' | 'Waiting on product' | 'Planning';
 
 const LINEAR_INFO = /(?:waiting|need|needs|missing)[^.\n]*(?:linear|ticket (?:info|details|description)|acceptance criteria)/i;
+/** Blockers that only wait on a person outside the bots; a row with nothing else (and not stalled) has no Nudge. */
+export const WAIT_ONLY = new Set(['Waiting on you', 'Waiting on product', 'Waiting on Linear info']);
 const PRODUCT_ANSWERED = /product (?:answered|replied)|answered:|replied/i;
 const isSent = (d: Json) => (d.kind === 'slack_draft' || d.slack) && (d.answer?.action === 'send' || d.answer?.answer === 'send');
 
@@ -241,6 +244,17 @@ export function plannerGlance(db: DatabaseSync, cfg: PlannerGlanceConfig, b: Jso
     else if (openCards.length) stage = 'Waiting on Eric';
     else if (onProduct) stage = 'Waiting on product';
 
+    // A bot's own handoff notice (ledger bot.notify, src/ticket-progress.ts reportedHandoff) can only move the stage forward.
+    const events = readTimeline(db, id);
+    const rep = received ? reportedHandoff(events) : null;
+    const RANK: Record<string, number> = { 'QA plan review': 1, 'With Engineer': 2, 'PR open': 3 };
+    const repStage: PlannerStage | null = rep ? (rep.handoff === 'qa_review' ? 'QA plan review' : 'With Engineer') : null;
+    let stageSource: string | null = null;
+    if (rep && repStage && (RANK[repStage] ?? 0) > (RANK[stage] ?? 0)) {
+      stage = repStage;
+      stageSource = `reported by ${rep.bot}`;
+    }
+
     const blockers: string[] = [];
     if (!received && !started) blockers.push('Not sent to Planner');
     if (openCards.length) blockers.push('Waiting on you');
@@ -270,17 +284,18 @@ export function plannerGlance(db: DatabaseSync, cfg: PlannerGlanceConfig, b: Jso
     const parts = [name, touch ? `last bot touch ${ago(now.getTime() - Date.parse(touch))}` : 'no bot touch yet'];
     if (reason) parts.push(reason);
     // Whom the Nudge button wakes (null: waiting on Eric, product or Linear, or nothing to wake).
-    const nudge: { bot: BoardBot; kind: 'nudge' | 'start' } | null = stalled
+    // Rule: no nudge when every blocker is Waiting on you / product / Linear info and the row is not stalled (the endpoint accepts a picked bot anyway).
+    const waitsOnly = blockers.length > 0 && !stalled && blockers.every((x) => WAIT_ONLY.has(x));
+    const nudge: { bot: BoardBot; kind: 'nudge' | 'start' } | null = waitsOnly ? null : stalled
       ? { bot: stage === 'With Engineer' ? 'Engineer' : ((wake?.bot ?? 'Planner') as BoardBot), kind: 'nudge' }
       : blockers.includes('Not sent to Planner') ? { bot: 'Planner', kind: 'start' }
       : blockers.includes('Waiting on QA') ? { bot: 'QA', kind: 'nudge' } : null;
     const nudgedAt = (nudge && nudges.get(`${id}|${nudge.bot}`)) || null;
-    const events = readTimeline(db, id);
     const open_cards = openCards.map((d) => ({ id: d.id, title: d.title ?? d.question ?? d.id }));
     out.push({
       nudge: nudge && { ...nudge, emphasized: nudgeEmphasized(events, { stalled, nudge }, now) }, progress: ticketProgress(events, { blockers, stalled }, now),
       nudged: Object.fromEntries(BOARD_BOTS.flatMap((b) => (nudges.has(`${id}|${b}`) ? [[b, nudges.get(`${id}|${b}`)]] : []))), nudged_at: nudgedAt, nudge_ready_at: nudgedAt ? new Date(Date.parse(nudgedAt) + NUDGE_COOLDOWN_MS).toISOString() : null, nudge_unanswered: nudgeUnanswered,
-      id, name, title: parts.join(' · '), link: lin?.url || `${LINEAR}${id}`, status: stalled ? `${label} · stalled` : label, stage, received, blockers,
+      id, name, title: parts.join(' · '), link: lin?.url || `${LINEAR}${id}`, status: stalled ? `${label} · stalled` : label, stage, ...(stageSource ? { stage_source: stageSource } : {}), received, blockers,
       open_cards, last_bot_touch: touch, stalled, stalled_reason: reason,
       ...(lin ? { linear_state: lin.state } : {}), ...(onProduct && posted?.permalink ? { product_link: posted.permalink } : {}),
     });

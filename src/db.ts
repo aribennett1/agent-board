@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
-import { backfillTicketEvents, repairEventBots } from './ticket-events.ts';
+import { backfillTicketEvents, repairEventBots, repairNotifyEvents } from './ticket-events.ts';
 import { migratePrNotes } from './pr-note.ts';
 
 export const BOTS = ['planner', 'engineer', 'qa', 'ops', 'chief'] as const;
@@ -20,6 +20,7 @@ export function open(path: string): DatabaseSync {
   migratePrWatch(db);
   backfillTicketEvents(db);
   repairEventBots(db);
+  repairNotifyEvents(db);
   migratePrNotes(db);
   return db;
 }

@@ -110,7 +110,7 @@ export function logEvent(db: DatabaseSync, o: Json, b?: Json): void {
   const f = cardFacts(db, id, b);
   const bot = o.op === 'answer' ? 'Eric' : resolveBot(kind, o.bot, { raised_by: f.bot }, id, o.key);
   recordEvent(db, {
-    ticket: [...f.tickets, ...ticketsIn(o.key, o.group, o.by, o.pr, o.comment)], bot, kind, at: o.at,
+    ticket: [...f.tickets, ...ticketsIn(o.key, o.group, o.by, o.pr, o.comment, o.text, o.link)], bot, kind, at: o.at,
     detail: { ...(id ? { card: id } : {}), ...(o.key ? { key: o.key } : {}), ...(o.by ? { by: o.by } : {}), ...(o.text ? { text: clip(o.text) } : {}), ...(o.status ? { status: o.status } : {}), ...(o.permalink ? { link: o.permalink } : {}), ...(f.card?.title ? { title: clip(f.card.title, 120) } : {}) },
     source_key: o.op === 'answer' ? `ask:${id}:answer` : `log:${o.op}:${o.at}:${id ?? o.key ?? ''}`,
   });
@@ -197,4 +197,26 @@ export function repairEventBots(db: DatabaseSync, force = false): void {
 /** A ui_notifications row ({id, bot, text, link, created_at}) as bot.notify on each ticket its text or link names. A script's notice is attributed to script. */
 export function notifyEvent(db: DatabaseSync, r: Json): void {
   recordEvent(db, { ticket: [r.text, r.link], bot: /scheduled script, not a bot/.test(r.text) ? 'script' : r.bot, kind: 'bot.notify', at: r.created_at, detail: { text: clip(r.text), ...(r.link ? { link: r.link } : {}) }, source_key: `notify:${r.id}` });
+}
+
+const NOTIFY_REPAIR = 'notify-events';
+
+/** One-time repair: re-reads ui_notifications and archive_ui_notifications and adds any bot.notify event still missing (INSERT OR IGNORE on source_key), with the bot set,
+ *  and fills the bot of an earlier bot.notify row that has none. Runs once under its own meta key. */
+export function repairNotifyEvents(db: DatabaseSync, force = false): void {
+  if (!force && db.prepare('SELECT 1 FROM ticket_events_meta WHERE key = ?').get(NOTIFY_REPAIR)) return;
+  try {
+    db.exec('BEGIN');
+    const rows = (sql: string) => { try { return db.prepare(sql).all() as Json[]; } catch { return []; } };
+    const fill = db.prepare("UPDATE ticket_events SET bot = ? WHERE kind = 'bot.notify' AND bot IS NULL AND source_key LIKE ?");
+    for (const r of [...rows('SELECT id, bot, text, link, created_at FROM ui_notifications'), ...rows('SELECT id, bot, text, link, created_at FROM archive_ui_notifications')]) {
+      notifyEvent(db, r);
+      const bot = /scheduled script, not a bot/.test(r.text) ? 'script' : botName(r.bot);
+      if (bot) fill.run(bot, `notify:${r.id}|%`);
+    }
+    db.prepare('INSERT OR IGNORE INTO ticket_events_meta (key, value) VALUES (?, ?)').run(NOTIFY_REPAIR, new Date().toISOString());
+    db.exec('COMMIT');
+  } catch {
+    try { db.exec('ROLLBACK'); } catch { /* not in a transaction */ }
+  }
 }

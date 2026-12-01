@@ -9,6 +9,7 @@ const DAY = fmt({ year: "numeric", month: "numeric", day: "numeric" });
 const YEAR = fmt({ year: "numeric" });
 const MONTH_DAY = fmt({ month: "short", day: "numeric" });
 const MONTH_DAY_YEAR = fmt({ month: "short", day: "numeric", year: "numeric" });
+const WEEKDAY_TIME = fmt({ weekday: "short", hour: "numeric", minute: "2-digit" });
 const FULL = fmt({ weekday: "short", year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short" });
 
 // Newer ICU puts a narrow no-break space before AM/PM; show a plain space everywhere.
@@ -71,3 +72,6 @@ export function formatPostedTime(createdAt: string | undefined, now: Date = new 
   const date = plain((POSTED_YEAR.format(t) === POSTED_YEAR.format(now) ? POSTED_MONTH_DAY : POSTED_MONTH_DAY_YEAR).format(t));
   return `${date}, ${time} ET`;
 }
+
+// "Mon 11:52 PM ET": weekday and time in the board's zone (the nudge note's last-nudged stamp).
+export const weekdayTimeET = (iso: string): string => plain(WEEKDAY_TIME.format(Date.parse(iso))).replace(",", "") + " ET";
