@@ -64,6 +64,8 @@ export type FeedTicket = {
 };
 export type FeedMeta = {
   fetched_at?: string;
+  /** When the PR watcher last finished a pass (ISO), null before the first. */
+  watch_synced_at?: string | null;
   github?: { ok: boolean; login?: string | null; error?: string | null };
   linear?: { ok: boolean; configured: boolean; error?: string | null };
 };

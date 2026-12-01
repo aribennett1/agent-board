@@ -184,7 +184,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   completeAckedWakes(db, new Date().toISOString());
   // Answers with no bot reply after 30 minutes: one re-wake of that bot, and a notification for Eric (src/rewake.ts).
   startRewakeTimer(db, makeRewakeSend(db, { envFile }));
-  // New comments, reviews and failed checks on Eric's open PRs: one batched Engineer wake every 5 minutes (src/pr-watch.ts). Reads GitHub only.
+  // New comments, reviews and failed checks on Eric's open PRs: one batched Engineer wake, polled adaptively (about 1 minute with active work, 3 minutes idle) (src/pr-watch.ts). Reads GitHub only.
   startPrWatchTimer(db, makePrWatchSend(db, { envFile }));
   // New commits on teammate PRs Eric is asked to review: one batched QA wake per tick, once per head SHA (src/review-push-watch.ts). AB_REVIEW_PUSH_WATCH=0 turns it off.
   startReviewPushTimer(db, makeReviewPushSend(db, { envFile }));

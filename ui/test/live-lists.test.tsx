@@ -50,6 +50,17 @@ describe("grouping", () => {
   it("formats lines changed", () => expect(linesChanged({ additions: 927, deletions: 75 })).toBe("+927 \u221275"));
 });
 
+describe("source line", () => {
+  it("GitHub lists add when the PR watch last checked; Linear and a missing stamp do not", () => {
+    const { rerender } = render(<MyPrs items={[]} meta={{ ...ok, watch_synced_at: "2026-11-26T17:43:00.000Z" }} />);
+    expect(screen.getByRole("status").textContent).toMatch(/refreshes every 2 minutes · PR watch checked .* ET$/);
+    rerender(<MyPrs items={[]} meta={{ ...ok, watch_synced_at: null }} />);
+    expect(screen.getByRole("status").textContent).not.toMatch(/PR watch/);
+    rerender(<MyTickets items={[]} meta={{ ...ok, watch_synced_at: "2026-11-26T17:43:00.000Z" }} />);
+    expect(screen.getByRole("status").textContent).not.toMatch(/PR watch/);
+  });
+});
+
 describe("rows", () => {
   it("a PR row shows labels, comment count, +/-, files, checks and review state, with the description collapsed under a chevron", () => {
     render(<OthersPrs items={[pr(9, { who: "Your review requested", pr_status: { did: "commented", rereq_at: null, waiting: ["Author to reply or push (2 open threads)", "Merge conflicts"] }, unresolved_count: 2, unresolved: [{ author: "ann", path: "a.php", body: "Rename this", url: "https://github.com/x" }] })]} meta={ok} />);

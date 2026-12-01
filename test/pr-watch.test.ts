@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { migratePrWatch, open } from '../src/db.ts';
 import { BUGBOT_LOGINS } from '../src/pr-watch.ts';
-import { ABSORB_MS, eventsOf, INSTRUCTION, makePrWatchSend, NOTICE_TAIL, runPrWatch, startPrWatchTimer, type PrWatchPayload } from '../src/pr-watch.ts';
+import { ABSORB_MS, FULL_READ_EVERY_MS, makePrGate, nextPrWatchDelay, PR_WATCH_ACTIVE_MS, PR_WATCH_IDLE_MS, PR_WATCH_SLOW_MS, eventsOf, INSTRUCTION, makePrWatchSend, NOTICE_TAIL, runPrWatch, startPrWatchTimer, type PrWatchPayload } from '../src/pr-watch.ts';
 
 type Json = Record<string, any>;
 const T0 = Date.parse('2026-11-26T10:00:00.000Z'); // Thursday 5 AM ET
@@ -96,9 +96,9 @@ test('review comments, reviews and failed or errored checks count; passing check
     'failed_check:ci', 'failed_check:ci', 'failed_check:ci', 'review:cursor', 'review_comment:abucurows', 'review_comment:unknown',
   ]);
   assert.deepEqual(evs.filter((x) => x.kind === 'failed_check').map((x) => x.snippet).sort(), ['boot: timed_out', 'legacy: error', 'unit: failure']);
-  const fyi = e.sent.find((p) => (p as any).wake === 'fyi');
-  assert.ok(fyi, 'an empty approval is an FYI, not a must-act item');
-  assert.equal(fyi!.prs[0].events.find((x) => x.snippet === 'APPROVED')?.author, 'abucurows');
+  assert.equal(e.sent.length, 1, 'an empty approval is an FYI that rides the act wake, not its own wake');
+  assert.equal(act.fyi![0].events.find((x) => x.snippet === 'APPROVED')?.author, 'abucurows');
+  assert.ok(act.text.includes('FYI (no action required):'));
 });
 
 test('AB_PRWATCH_IGNORE and the ignore dep add logins that never wake Engineer', async () => {
@@ -451,13 +451,141 @@ test('a failed check and a body-less approval are not reopened as must-act after
   await e.run(0);
   e.set(pr({ checks: [check('Tests', 'FAILURE')], reviews: [{ author: { login: 'teammate' }, state: 'APPROVED', body: '', url: `${URL}#pullrequestreview-8` }] }));
   await e.run(5 * MIN);
-  assert.equal(e.sent.length, 2, 'act for the check, fyi for the approval');
+  assert.equal(e.sent.length, 1, 'one act wake for the check; the approval rides along as FYI');
   assert.equal((e.sent[0] as any).wake, 'act');
-  assert.equal((e.sent[1] as any).wake, 'fyi');
+  assert.equal(e.sent[0].fyi?.length, 1);
   const cards = JSON.parse((e.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json)?.json ?? '{"decisions":[]}').decisions ?? [];
   assert.equal(cards.some((d: Json) => String(d.id).includes('r8')), false);
   await e.run(5 * MIN + ABSORB_MS + MIN);
-  assert.equal(e.sent.length, 2);
+  assert.equal(e.sent.length, 1);
+});
+
+// ---------- per-PR absorb, FYI, last sync, gate, delay ----------
+
+const two = (initial: Json = pr()) => {
+  const db = open(':memory:');
+  const data: Record<number, Json> = { 1: initial, 2: initial };
+  const sent: PrWatchPayload[] = [];
+  const send = async (p: PrWatchPayload) => (sent.push(p), true);
+  const deps = { listPrs: async () => [{ repo: 'rows-backend', number: 1 }, { repo: 'rows-backend', number: 2 }], prData: (_r: string, n: number) => ({ ...data[n], url: `https://github.com/ROWSHR/rows-backend/pull/${n}` }) };
+  const prc = (n: number, id: number, login = 'abucurows') => ({ author: { login }, body: 'Please look', url: `https://github.com/ROWSHR/rows-backend/pull/${n}#discussion_r${id}`, createdAt: 'x' });
+  return { db, sent, data, prc, run: (ms: number) => runPrWatch(db, at(ms), send, deps) };
+};
+
+test('per-PR absorb: a woken PR holds its new events, another PR goes out at once', async () => {
+  const e = two();
+  await e.run(0);
+  e.data[1] = pr({ comments: [e.prc(1, 1)] });
+  await e.run(MIN);
+  assert.equal(e.sent.length, 1);
+  e.data[2] = pr({ comments: [e.prc(2, 2)] });
+  e.data[1] = pr({ comments: [e.prc(1, 1), e.prc(1, 3)] });
+  const r = await e.run(2 * MIN);
+  assert.equal(e.sent.length, 2, 'PR 2 is not absorbed');
+  assert.deepEqual(e.sent[1].prs.map((g) => g.pr), ['rows-backend#2']);
+  assert.equal(r.pending, 2, 'pending is the total, PR 1 included');
+  await e.run(MIN + ABSORB_MS + MIN);
+  assert.equal(e.sent.length, 3);
+  assert.deepEqual(e.sent[2].prs.map((g) => g.pr), ['rows-backend#1']);
+});
+
+const approval = { author: { login: 'teammate' }, state: 'APPROVED', body: '', url: `${URL}#pullrequestreview-8` };
+
+test('FYI alone sends nothing and stays pending; with an act event it rides one wake and is marked sent', async () => {
+  const e = setup();
+  await e.run(0);
+  e.set(pr({ reviews: [approval] }));
+  const r = await e.run(MIN);
+  assert.deepEqual([e.sent.length, r.woke, r.pending], [0, false, 1]);
+  e.set(pr({ reviews: [approval], checks: [check('Tests', 'FAILURE')] }));
+  await e.run(2 * MIN);
+  assert.equal(e.sent.length, 1);
+  const p = e.sent[0];
+  assert.equal(p.fyi?.length, 1);
+  assert.equal(p.prs[0].events.length, 1);
+  assert.match(p.text, /FYI \(no action required\):\n.*review by teammate/);
+  assert.deepEqual((p as any).items.map((i: Json) => i.kind), ['check']);
+  assert.equal((e.db.prepare('SELECT count(*) AS n FROM pr_watch_seen WHERE sent_at IS NULL').get() as Json).n, 0);
+  assert.equal((e.db.prepare("SELECT count(*) AS n FROM wake_targets WHERE wake_kind = 'fyi'").get() as Json).n, 0);
+});
+
+test('the last sync is stored on every pass, even with nothing pending, and not in a dry run', async () => {
+  const e = setup();
+  await e.run(0);
+  assert.equal((e.db.prepare("SELECT value FROM pr_watch_meta WHERE key = 'last_sync'").get() as Json).value, at(0).toISOString());
+  await e.run(MIN);
+  assert.equal((e.db.prepare("SELECT value FROM pr_watch_meta WHERE key = 'last_sync'").get() as Json).value, at(MIN).toISOString());
+  await runPrWatch(e.db, at(2 * MIN), e.send, { ...e.deps, dryRun: true });
+  assert.equal((e.db.prepare("SELECT value FROM pr_watch_meta WHERE key = 'last_sync'").get() as Json).value, at(MIN).toISOString());
+});
+
+test('the gate: 304s mean no read, a 200, a stale read or a probe failure mean read', async () => {
+  const ref = { repo: 'r', number: 5 };
+  let now = 1_000_000;
+  let mode: 'ok' | 'same' | 'fail' | 'zero' = 'ok';
+  let n = 0;
+  const probed: string[] = [];
+  const probe = async (path: string, etag?: string | null) => {
+    probed.push(path);
+    if (mode === 'fail') return { status: 500, etag: null, remaining: 4000 };
+    if (mode === 'zero') return { status: 0, etag: null, remaining: null };
+    if (mode === 'same' && etag) return { status: 304, etag, remaining: 4000 };
+    return { status: 200, etag: `"e${++n}"`, remaining: 4000 };
+  };
+  const g = makePrGate(probe, () => now);
+  assert.equal(await g(ref), true, 'no full read yet');
+  g.note('r#5', 'sha1');
+  assert.equal(await g(ref), true, 'the new sha endpoints have no etag yet: 200');
+  g.note('r#5', 'sha1');
+  mode = 'same';
+  probed.length = 0;
+  assert.equal(await g(ref), false);
+  assert.deepEqual(probed, ['repos/ROWSHR/r/pulls/5', 'repos/ROWSHR/r/commits/sha1/check-runs', 'repos/ROWSHR/r/commits/sha1/status']);
+  mode = 'ok';
+  assert.equal(await g(ref), true, 'a 200 for an endpoint that had an etag');
+  g.note('r#5', 'sha1');
+  mode = 'same';
+  now += FULL_READ_EVERY_MS;
+  assert.equal(await g(ref), true, 'stale: reconcile');
+  g.note('r#5', 'sha1');
+  assert.equal(await g(ref), false);
+  for (const m of ['fail', 'zero'] as const) { mode = m; assert.equal(await g(ref), true, `${m} fails open`); g.note('r#5', 'sha1'); }
+  g.keep([]);
+  mode = 'same';
+  assert.equal(await g(ref), true, 'pruned: forgotten');
+});
+
+test('runPrWatch with a gate that says unchanged does not read or fail the PR, and still has its info', async () => {
+  const e = setup(pr({ comments: [comment(1, 'abucurows')] }));
+  let changed = true;
+  const deps = { ...e.deps, changed: async () => changed };
+  await runPrWatch(e.db, at(0), e.send, deps);
+  e.set(pr({ comments: [comment(1, 'abucurows'), comment(2, 'abucurows')] }));
+  e.setOk(false);
+  await runPrWatch(e.db, at(MIN), e.send, deps);
+  assert.equal(e.reads(), 2);
+  changed = false;
+  e.setOk(true);
+  const r = await runPrWatch(e.db, at(2 * MIN), e.send, deps);
+  assert.deepEqual([e.reads(), r.failed], [2, 0]);
+  assert.equal(r.woke, true, 'the pending comment goes out from the cached PR info without a read');
+  assert.equal(e.sent.at(-1)!.prs[0].link, URL);
+});
+
+test('nextPrWatchDelay: active work is fast, idle is slow, a low rate limit is slowest', () => {
+  const db = open(':memory:');
+  const now = at(0);
+  assert.equal(nextPrWatchDelay(db, now, 4000), PR_WATCH_IDLE_MS);
+  const seen = (first: string, sent: string | null) => db.prepare("INSERT INTO pr_watch_seen (pr, kind, ext_id, author, url, snippet, first_seen, sent_at) VALUES ('r#1', 'issue_comment', ?, 'x', 'u', 's', ?, ?)").run(first + String(sent), first, sent);
+  seen(new Date(now.getTime() - 3 * 3_600_000).toISOString(), new Date(now.getTime() - 3 * 3_600_000).toISOString());
+  assert.equal(nextPrWatchDelay(db, now, null), PR_WATCH_IDLE_MS, 'old and sent');
+  seen(new Date(now.getTime() - 3_600_000).toISOString(), new Date(now.getTime() - 3_600_000).toISOString());
+  assert.equal(nextPrWatchDelay(db, now, null), PR_WATCH_ACTIVE_MS, 'first seen within 2 hours');
+  assert.equal(nextPrWatchDelay(db, now, 499), PR_WATCH_SLOW_MS);
+  assert.equal(nextPrWatchDelay(db, now, 500), PR_WATCH_ACTIVE_MS);
+  const db2 = open(':memory:');
+  db2.prepare("INSERT INTO wake_targets (kind, bot, item_key, pr, label, state, wake_kind, woken_at, updated_at) VALUES ('pr', 'Engineer', 'k', 'r#1', 'l', 'waiting', 'act', 'x', 'x')").run();
+  assert.equal(nextPrWatchDelay(db2, now, 4000), PR_WATCH_ACTIVE_MS, 'a waiting pr target');
 });
 
 // Revalidate before dispatch: the open list is the truth about which PRs may still be woken about.

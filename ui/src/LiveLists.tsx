@@ -42,7 +42,7 @@ function Source({ meta, which }: { meta?: FeedMeta; which: "github" | "linear" }
     return <p className="live-note warn" role="status">Linear is not connected. Add LINEAR_API_KEY to the board's .env and restart it; tickets then load by themselves.</p>;
   return (
     <p className={src.ok ? "live-note" : "live-note warn"} role="status">
-      {src.ok ? `Updated ${stamp(meta.fetched_at)} · refreshes every 2 minutes` : `${which === "github" ? "GitHub" : "Linear"} fetch failed: ${src.error ?? "unknown error"}. Showing the last good list.`}
+      {src.ok ? `Updated ${stamp(meta.fetched_at)} · refreshes every 2 minutes${which === "github" && meta.watch_synced_at ? ` · PR watch checked ${stamp(meta.watch_synced_at)}` : ""}` : `${which === "github" ? "GitHub" : "Linear"} fetch failed: ${src.error ?? "unknown error"}. Showing the last good list.`}
     </p>
   );
 }

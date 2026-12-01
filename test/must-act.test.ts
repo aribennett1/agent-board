@@ -358,7 +358,8 @@ test('no placeholder for the seeded backlog, Eric\'s own comments, ignored login
   const fyi = e.sent.filter((p) => (p as any).wake === 'fyi');
   assert.equal(act.length, 1, 'the act wake lists the comment, the written review and the check');
   assert.equal((act[0] as any).items.length, 4);
-  assert.equal(fyi.length, 1, 'the empty approval is FYI only');
+  assert.equal(fyi.length, 0, 'the empty approval rides the act wake as FYI, never its own wake');
+  assert.equal((act[0] as any).fyi.length, 1);
   assert.equal(e.cards().some((d) => d.id === CARD('r10')), false);
 });
 

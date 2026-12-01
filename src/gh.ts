@@ -67,3 +67,54 @@ export function startPoller(name: string, tick: () => Promise<unknown>, everyMs:
   void run();
   return () => clearInterval(t);
 }
+
+/** The adaptive twin of startPoller: runs `tick` now, then again after nextDelayMs() once each run finishes (no overlap). Returns a stop function. */
+export function startAdaptivePoller(name: string, tick: () => Promise<unknown>, nextDelayMs: () => number): () => void {
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const run = async () => {
+    try {
+      await tick();
+    } catch (e) {
+      console.error(`${name} pass failed: ${errText(e)}`);
+    }
+    if (stopped) return;
+    let delay = 60_000;
+    try { delay = nextDelayMs(); } catch (e) { console.error(`${name} delay failed: ${errText(e)}`); }
+    timer = setTimeout(run, delay);
+    timer.unref?.();
+  };
+  void run();
+  return () => { stopped = true; if (timer) clearTimeout(timer); };
+}
+
+export type Probe = { status: number; etag: string | null; remaining: number | null };
+
+/** Parses `gh api -i` output: the HTTP status line, ETag and X-Ratelimit-Remaining headers (names case-insensitive). status 0 when unparseable. */
+export function parseProbe(stdout: string): Probe {
+  const head = stdout.split(/\r?\n\r?\n/, 1)[0].split(/\r?\n/);
+  const status = Number(/^HTTP\/\S+\s+(\d{3})\b/.exec(head[0] ?? '')?.[1] ?? 0);
+  if (!status) return { status: 0, etag: null, remaining: null };
+  const header = (name: string) => {
+    for (const l of head.slice(1)) {
+      const i = l.indexOf(':');
+      if (i > 0 && l.slice(0, i).trim().toLowerCase() === name) return l.slice(i + 1).trim();
+    }
+    return null;
+  };
+  const rem = header('x-ratelimit-remaining');
+  return { status, etag: header('etag'), remaining: rem !== null && /^\d+$/.test(rem) ? Number(rem) : null };
+}
+
+let lastRateRemaining: number | null = null;
+/** X-Ratelimit-Remaining from the most recent probe that had one (null before any). */
+export const getLastRateRemaining = () => lastRateRemaining;
+
+/** A conditional GET that costs nothing against the primary rate limit on 304. gh exits 1 for a 304, so a non-zero exit is not an error here. */
+export async function ghProbe(path: string, etag?: string | null): Promise<Probe> {
+  const args = ['api', '-i', ...(etag ? ['-H', `If-None-Match: ${etag}`] : []), path];
+  const r = await execGh(args, 'pr-watch', 'probe');
+  const p = parseProbe(r.stdout);
+  if (p.remaining !== null) lastRateRemaining = p.remaining;
+  return p;
+}

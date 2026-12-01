@@ -11,7 +11,7 @@ import { loadAttentionConfig, loadDbPath } from './config.ts';
 import { migratePrWatch, open } from './db.ts';
 import { prDataAsync } from '../bin/gh-enrich.mjs';
 import { prWatchFound, wakeEvent, wakesAboutToClose } from './telemetry-board.ts';
-import { errText, ghRun, startPoller } from './gh.ts';
+import { errText, getLastRateRemaining, ghProbe, ghRun, startAdaptivePoller, startPoller } from './gh.ts';
 
 // The ONE detector-to-queue path for PR problems on Eric's open PRs (drafts included): changes requested, comments, failing checks. pr_watch_seen is the
 // queue (identity = comment/review URL id, or `${headSha}:${checkName}`), and only this file's dispatch (wakeBot in runPrWatch) wakes Engineer about them
@@ -30,8 +30,8 @@ import { errText, ghRun, startPoller } from './gh.ts';
 //   before placeholder cards existed never got one. A card that already names the comment (including one Engineer raised) is left alone.
 // - One wake carries every pending PR, grouped per PR, with file:line, the comment link, or the check name and run link, as structured `prs`
 //   and as plain `text` (one line per item). It goes to Engineer's own webhook (never Grok Bot's) and is logged in
-//   `wakes` (task pr-watch) like dev-merge does. A wake sent in the last ABSORB_MS absorbs new events: they stay pending and ride
-//   in the next wake, so nothing is lost and Engineer is not woken twice in a row. When that window ends the old wake is closed, but only
+//   `wakes` (task pr-watch) like dev-merge does. A PR named in a still-open wake (sent in the last ABSORB_MS) absorbs its new events: they stay pending and ride
+//   in the next wake, so nothing is lost and Engineer is not woken twice about the same PR. Pending events of every other PR go out at once, in their own wake. When that window ends the old wake is closed, but only
 //   after checking wake_targets: still-waiting act items get outcome 'pass_through' (rewake.ts keeps following them); proved items get 'real_work';
 //   a wake with no act targets gets 'nothing'. A failed send leaves events pending for the next pass.
 //   Every attempt, ok or not, is also a row in bot_wake_log. An accepted wake is also a wake target per PR: src/rewake.ts wakes Engineer again if nothing from it lands on the board.
@@ -48,13 +48,24 @@ import { errText, ghRun, startPoller } from './gh.ts';
 // - Each pass also reads the PR's review comments, reviews and issue comments through the paginated REST API (read-only) and adds what GraphQL's page limits dropped; a failed REST read is logged and skipped.
 // - The first time a check is seen failing, Eric also gets a board notification (one per PR per poll, Grok Bot) in the same transaction as its pr_watch_seen row,
 //   so it never repeats and does not depend on the wake being sent, absorbed or failing. Seeded backlog and --dry-run post nothing.
+// - FYI rows (approvals) never wake alone: they ride an act wake as `fyi` groups plus an "FYI (no action required)" block in `text`, with no item, placeholder or tracking,
+//   and are marked sent with it. With only FYI rows pending nothing is sent and they wait for the next act wake.
+// - A cheap change gate (makePrGate) probes each PR's pulls / check-runs / status endpoints with ETags (a 304 costs no rate limit); a PR with no change
+//   is not read at all, except for a full read every FULL_READ_EVERY_MS. The first (seeding) pass, an injected prData and any probe failure read in full.
+// - Every pass not skipped by shabbos stores pr_watch_meta 'last_sync' (shown on the board). The timer is adaptive (nextPrWatchDelay): about a minute with active work, 3 minutes idle, 5 when GitHub's rate limit is low.
 // - Nothing runs from Friday 1 PM to Saturday 9 PM ET (shabbosGate); whatever happened meanwhile goes out in one wake after.
 // - `node --env-file-if-exists=.env src/pr-watch.ts --dry-run` prints what the next pass would send, on a throwaway copy of the DB.
 //   `--once` runs one real pass.
 
 type Json = Record<string, any>;
 
-export const PR_WATCH_EVERY_MS = 5 * 60_000;
+export const PR_WATCH_ACTIVE_MS = 60_000;
+export const PR_WATCH_IDLE_MS = 3 * 60_000;
+export const PR_WATCH_SLOW_MS = 5 * 60_000;
+export const PR_WATCH_EVERY_MS = PR_WATCH_IDLE_MS;
+export const FULL_READ_EVERY_MS = 5 * 60_000;
+const LOW_RATE = 500;
+const RECENT_MS = 2 * 3_600_000;
 export const ABSORB_MS = 15 * 60_000;
 export const AUTHOR = 'aribennett1';
 export const TASK = 'pr-watch';
@@ -80,6 +91,8 @@ export type PrWatchPayload = {
   agent_id: string;
   text: string;
   prs: WatchGroup[];
+  /** Approvals riding this act wake: no action needed, no item. */
+  fyi?: WatchGroup[];
   instruction: string;
   read_more: 'ab context --bot Engineer';
 };
@@ -90,6 +103,8 @@ export type PrWatchDeps = {
   prData?: (repo: string, number: number) => Json | null | Promise<Json | null>;
   /** Every review comment, review and issue comment of a PR, fully paginated, as the same events eventsOf makes. Defaults to the gh api reader (and to none when prData is injected). */
   listAllComments?: (repo: string, number: number) => Promise<Found[]>;
+  /** True when a PR must be read in full. Default: the ETag gate, only when prData is not injected and not on the seeding pass. */
+  changed?: (ref: PrRef) => Promise<boolean>;
   /** GitHub logins whose activity never wakes Engineer, on top of AUTHOR. */
   ignore?: string[];
   /** Engineer's agent id for the payload; defaults to loadAttentionConfig().engineerAgentId. */
@@ -116,7 +131,7 @@ export function isActEvent(f: { kind: Kind; state?: string; snippet?: string }):
   return state !== 'APPROVED';
 }
 
-export const FYI_INSTRUCTION = `New approval(s) on Eric's open PRs. Nothing is needed from you unless you disagree. ${NOTICE_TAIL}`;
+const FYI_LINE = 'Approval(s) on Eric\'s open PRs are listed under "FYI (no action required)" in text and `fyi`: nothing is needed from you unless you disagree.';
 
 export const INSTRUCTION = `New feedback on Eric's open PRs. Each comment or review above already has a placeholder card (the id after "->"). Handle every item: re-raise that SAME id with ab raise as a push-OK card if you have a fix ready, or as a question card if the comment needs his call. An \`ab say --ref\` with that id, a reply on the thread, or a passing check for a failed check also counts. A new commit alone does not. A failed check is handled by pushing a fix or telling Eric on the board. Check Bugbot against the saved lesson before agreeing with it. For draft PRs, keep pushing each one toward ready for review, raising cards as you go. Never write to GitHub without his OK. Whenever you act on a PR, record who it waits on: ab pr-status <pr> --waiting-on <eric|product|qa|ci|base|engineer|reviewers> --note "one line". ${NOTICE_TAIL}`;
 
@@ -314,6 +329,64 @@ export function settleProof(db: DatabaseSync, pr: string, data: Json, at: string
   return closed;
 }
 
+export type PrGate = ((ref: PrRef) => Promise<boolean>) & { note: (key: string, sha: string | null) => void; keep: (keys: Iterable<string>) => void };
+
+/**
+ * The change gate: true = this PR needs a full read. Probes the PR, and once note() gave its head sha also that commit's check-runs and status,
+ * with the stored ETags every call (a 304 is free against the primary rate limit). Any 200 means changed; a probe failure fails open; a PR with
+ * no full read yet, or none for FULL_READ_EVERY_MS, is read anyway as a reconcile.
+ */
+export function makePrGate(probe: typeof ghProbe = ghProbe, nowMs: () => number = Date.now): PrGate {
+  type St = { etags: Map<string, string>; sha: string | null; lastFull: number | null };
+  const state = new Map<string, St>();
+  const gate = (async (ref: PrRef) => {
+    const key = `${ref.repo}#${ref.number}`;
+    const st = state.get(key) ?? { etags: new Map(), sha: null, lastFull: null };
+    state.set(key, st);
+    const base = `repos/ROWSHR/${ref.repo}`;
+    const paths = [`${base}/pulls/${ref.number}`, ...(st.sha ? [`${base}/commits/${st.sha}/check-runs`, `${base}/commits/${st.sha}/status`] : [])];
+    const res = await Promise.all(paths.map(async (path) => ({ path, p: await probe(path, st.etags.get(path)).catch(() => null) })));
+    let changed = st.lastFull === null || nowMs() - st.lastFull >= FULL_READ_EVERY_MS;
+    for (const { path, p } of res) {
+      if (!p || p.status === 0 || (p.status >= 400 && p.status !== 304)) changed = true;
+      else if (p.status !== 304) { changed = true; if (p.etag) st.etags.set(path, p.etag); }
+    }
+    if (changed) st.lastFull = null; // stays due until a full read is noted
+    return changed;
+  }) as PrGate;
+  gate.note = (key, sha) => {
+    const st = state.get(key) ?? { etags: new Map(), sha: null, lastFull: null };
+    state.set(key, st);
+    if (st.sha !== sha) for (const k of [...st.etags.keys()]) if (!k.includes('/pulls/')) st.etags.delete(k);
+    st.sha = sha;
+    st.lastFull = nowMs();
+  };
+  gate.keep = (keys) => { const k = new Set(keys); for (const x of [...state.keys()]) if (!k.has(x)) state.delete(x); };
+  return gate;
+}
+
+let sharedGate: PrGate | undefined;
+/** PR info (link, title, draft, sha) from the last full read, so a PR the gate skips can still be put in a payload. Per database. */
+const infoCaches = new WeakMap<DatabaseSync, Map<string, { link: string; title?: string; draft: boolean; sha: string | null }>>();
+
+/** The PRs named in still-open sent pr-watch wakes: their pending events are absorbed. */
+function absorbedPrs(db: DatabaseSync): Set<string> {
+  const out = new Set<string>();
+  for (const w of db.prepare("SELECT event_ids FROM wakes WHERE task_id = ? AND bot = 'engineer' AND done_at IS NULL AND send_ok = 1").all(TASK) as { event_ids: string }[]) {
+    try { for (const x of JSON.parse(w.event_ids) as unknown[]) if (typeof x === 'string') out.add(x); } catch { /* ignore */ }
+  }
+  return out;
+}
+
+/** Seconds-to-next-pass policy: slow when the rate limit is low, fast while something is pending, waiting or recent, otherwise idle. */
+export function nextPrWatchDelay(db: DatabaseSync, now: Date, rateRemaining: number | null = getLastRateRemaining()): number {
+  if (typeof rateRemaining === 'number' && rateRemaining < LOW_RATE) return PR_WATCH_SLOW_MS;
+  const recent = new Date(now.getTime() - RECENT_MS).toISOString();
+  const active = db.prepare(`SELECT 1 FROM pr_watch_seen WHERE sent_at IS NULL OR first_seen >= ?
+    UNION ALL SELECT 1 FROM wake_targets WHERE state = 'waiting' AND kind = 'pr' LIMIT 1`).get(recent);
+  return active ? PR_WATCH_ACTIVE_MS : PR_WATCH_IDLE_MS;
+}
+
 /** One pass. Safe to run any number of times and after restarts. */
 export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend, deps: PrWatchDeps = {}): Promise<PrWatchResult> {
   const result: PrWatchResult = { prs: 0, failed: 0, found: 0, resent: 0, pending: 0, cancelled: 0, woke: false, items: [] };
@@ -325,10 +398,16 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
   const prs = await (deps.listPrs ?? ghList)();
   result.prs = prs.length;
   const firstRun = !metaGet(db, 'seeded');
-  const info = new Map<string, { link: string; title?: string; draft: boolean; sha: string | null }>();
+  const info = infoCaches.get(db) ?? new Map<string, { link: string; title?: string; draft: boolean; sha: string | null }>();
+  infoCaches.set(db, info);
+  const keys = prs.map((p) => `${p.repo}#${p.number}`);
+  for (const k of [...info.keys()]) if (!keys.includes(k)) info.delete(k);
+  const changed = deps.changed ?? (deps.prData || firstRun ? undefined : (sharedGate ??= makePrGate()));
+  (changed as Partial<PrGate> | undefined)?.keep?.(keys);
 
   for (const ref of prs) {
     const key = `${ref.repo}#${ref.number}`;
+    if (changed && info.has(key) && !(await changed(ref))) continue; // nothing changed on GitHub: no read, nothing to settle
     let data: Json | null;
     try {
       data = await read(ref.repo, ref.number);
@@ -339,6 +418,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
     }
     if (!data) { result.failed++; continue; }
     const draft = !!data.isDraft;
+    (changed as Partial<PrGate> | undefined)?.note?.(key, data.headRefOid ? String(data.headRefOid) : null);
     info.set(key, { link: String(data.url ?? `https://github.com/ROWSHR/${ref.repo}/pull/${ref.number}`), title: data.title ? String(data.title) : undefined, draft, sha: data.headRefOid ? String(data.headRefOid) : null });
     // What GraphQL's page limits may have dropped; GraphQL's own copy of an event wins.
     const found = eventsOf(data);
@@ -418,15 +498,18 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
     }
   }
   result.pending = pending.length;
-  if (!pending.length) return result;
+  const synced = () => { if (!deps.dryRun) db.prepare("INSERT INTO pr_watch_meta (key, value) VALUES ('last_sync', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(at); };
+  if (!pending.length) { synced(); return result; }
 
   // A wake sent in the last ABSORB_MS absorbs these events; older open wakes are closed so a new wake can go out.
   const cut = new Date(now.getTime() - ABSORB_MS).toISOString();
   closeExpiredWakes(db, cut, at);
-  if (db.prepare("SELECT 1 FROM wakes WHERE task_id = ? AND bot = 'engineer' AND done_at IS NULL AND send_ok = 1").get(TASK)) return result;
+  const absorbed = absorbedPrs(db);
+  const open = pending.filter((r) => !absorbed.has(r.pr));
+  if (!open.length) { synced(); return result; }
 
-  const actRows = pending.filter((r) => isActEvent({ kind: r.kind, snippet: r.snippet, state: (r.detail ? JSON.parse(r.detail) : {}).state }));
-  const fyiRows = pending.filter((r) => !isActEvent({ kind: r.kind, snippet: r.snippet, state: (r.detail ? JSON.parse(r.detail) : {}).state }));
+  const actRows = open.filter((r) => isActEvent({ kind: r.kind, snippet: r.snippet, state: (r.detail ? JSON.parse(r.detail) : {}).state }));
+  const fyiRows = open.filter((r) => !isActEvent({ kind: r.kind, snippet: r.snippet, state: (r.detail ? JSON.parse(r.detail) : {}).state }));
 
   const build = (rows: Row[]) => {
     const groups = new Map<string, WatchGroup>();
@@ -472,12 +555,12 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
     wakeEvent('wake.sent', { id: Number(w.lastInsertRowid), task_id: TASK, bot: 'engineer', reason: 'pr_watch', cycle: 1 }, { outcome: 'delivered', at, reason: 'pr_watch' });
   };
 
-  const sendBunch = async (rows: Row[], kind: 'act' | 'fyi', instruction: string) => {
+  const sendAct = async (rows: Row[]) => {
     if (!rows.length) return false;
     const board = loadBoard(db);
     const keep: Row[] = [];
     for (const r of rows) {
-      if (kind === 'act' && commentAlreadyProven(db, r.url, r.pr, board)) {
+      if (commentAlreadyProven(db, r.url, r.pr, board)) {
         markSent([r]);
         const id = commentIdOf(r.url ?? '');
         if (id) {
@@ -492,26 +575,23 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
     rows = keep;
     if (!rows.length) return false;
     const { groups, refs, list, entries } = build(rows);
-    const payload: PrWatchPayload = { event: 'pr.watch', to_bot: 'Engineer', agent_id: deps.agentId ?? loadAttentionConfig().engineerAgentId, text: wakeText(list), prs: list, instruction, read_more: 'ab context --bot Engineer' };
+    // Approvals ride this wake as an FYI block: not items, so no placeholder and no tracking.
+    const fyi = fyiRows.length ? build(fyiRows).list : [];
+    const text = fyi.length ? `${wakeText(list)}\n\nFYI (no action required):\n${wakeText(fyi)}` : wakeText(list);
+    const payload: PrWatchPayload = { event: 'pr.watch', to_bot: 'Engineer', agent_id: deps.agentId ?? loadAttentionConfig().engineerAgentId, text, prs: list, ...(fyi.length ? { fyi } : {}), instruction: fyi.length ? `${INSTRUCTION} ${FYI_LINE}` : INSTRUCTION, read_more: 'ab context --bot Engineer' };
     if (deps.dryRun) {
-      if (!result.payload) result.payload = withWake(payload, kind, entries);
+      result.payload = withWake(payload, 'act', entries);
       return true;
     }
-    // markSent (and, for act, the wakes row) run inside the delivery's own transaction, so a crash never leaves a sent wake unmarked.
-    const onDelivered = () => { markSent(rows); if (kind === 'act') recordActWake(); };
-    const ok = await wakeBot({ db, kind, bot: 'engineer', items: entries, send, payload, task: TASK, at, refs, onDelivered, okLine: `pr-watch: woke Engineer (${kind}) for ${rows.length} event(s) on ${groups.size} PR(s)`, failLine: `pr-watch: Engineer's webhook did not accept the ${kind} wake; ${rows.length} event(s) stay pending` });
+    // markSent (and the wakes row) run inside the delivery's own transaction, so a crash never leaves a sent wake unmarked.
+    const onDelivered = () => { markSent([...rows, ...fyiRows]); recordActWake(); };
+    const ok = await wakeBot({ db, kind: 'act', bot: 'engineer', items: entries, send, payload, task: TASK, at, refs, onDelivered, okLine: `pr-watch: woke Engineer (act) for ${rows.length} event(s) on ${groups.size} PR(s)${fyi.length ? ` plus ${fyiRows.length} FYI` : ''}`, failLine: `pr-watch: Engineer's webhook did not accept the act wake; ${rows.length} event(s) stay pending` });
     return ok;
   };
 
-  if (deps.dryRun) {
-    if (actRows.length) await sendBunch(actRows, 'act', INSTRUCTION);
-    else if (fyiRows.length) await sendBunch(fyiRows, 'fyi', FYI_INSTRUCTION);
-    return result;
-  }
-  const actOk = await sendBunch(actRows, 'act', INSTRUCTION);
-  const fyiOk = await sendBunch(fyiRows, 'fyi', FYI_INSTRUCTION);
-  if (!actOk && !fyiOk) return result;
-  result.woke = actOk || fyiOk;
+  const actOk = await sendAct(actRows);
+  synced();
+  result.woke = actOk;
   return result;
 }
 
@@ -536,10 +616,12 @@ export function makePrWatchSend(db: DatabaseSync, opts: DeliverOpts = {}): PrWat
   return makeBotSend<PrWatchPayload>(db, opts);
 }
 
-/** Runs every PR_WATCH_EVERY_MS inside the server; overlapping runs are skipped. Returns a stop function. */
-export function startPrWatchTimer(db: DatabaseSync, send: PrWatchSend, deps: PrWatchDeps = {}, now: () => Date = () => new Date(), everyMs = PR_WATCH_EVERY_MS): () => void {
-  console.log(`pr-watch timer on: every ${Math.round(everyMs / 60_000)} min, reads GitHub only, wakes Engineer on new comments, reviews and failed checks`);
-  return startPoller('pr-watch', () => runPrWatch(db, now(), send, deps), everyMs);
+/** Runs inside the server; overlapping runs are skipped. Adaptive (nextPrWatchDelay) unless everyMs is given, which means a fixed interval. Returns a stop function. */
+export function startPrWatchTimer(db: DatabaseSync, send: PrWatchSend, deps: PrWatchDeps = {}, now: () => Date = () => new Date(), everyMs?: number): () => void {
+  const how = everyMs ? `every ${Math.round(everyMs / 60_000)} min` : `adaptive (${PR_WATCH_ACTIVE_MS / 60_000} min with active work, ${PR_WATCH_IDLE_MS / 60_000} min idle, ${PR_WATCH_SLOW_MS / 60_000} min when the rate limit is low)`;
+  console.log(`pr-watch timer on: ${how}, reads GitHub only, wakes Engineer on new comments, reviews and failed checks`);
+  const tick = () => runPrWatch(db, now(), send, deps);
+  return everyMs ? startPoller('pr-watch', tick, everyMs) : startAdaptivePoller('pr-watch', tick, () => nextPrWatchDelay(db, now()));
 }
 
 // ---------- backfill CLI ----------
