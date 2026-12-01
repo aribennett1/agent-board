@@ -3,7 +3,7 @@
 // ab review-status --body / --answer-to-question) or posts or skips it; then pending_bot is gone and he is asked again.
 // A plain bot reply on the card or PR thread (no --status) also hands it back, on read (hydrateRows).
 
-import { carryItem, parkNote, saidOf } from './card-lifecycle.ts';
+import { botRepliedAfter, carryItem, parkNote, saidOf } from './card-lifecycle.ts';
 
 type Json = Record<string, any>;
 
@@ -56,8 +56,7 @@ export function healNotes(board: Json): string[] {
   const lastWord = (prefix: string) => asks.filter((a) => a.id.startsWith(prefix)).pop();
   // A bot reply on the same item after his note means the bot took that batch; drafts rewritten before revision_at
   // existed carry no stamp, and parking them hid a finding that was already his turn again (rows-backend#1994 c3).
-  const repliedAfter = (key: string, at: string) =>
-    (board.details?.[key]?.thread ?? []).some((t: Json) => t?.from === 'bot' && typeof t.at === 'string' && t.at > at);
+  const repliedAfter = (key: string, at: string) => botRepliedAfter(board.details?.[key]?.thread, at);
   const parkFrom = (c: Json, ask: Json | undefined, label: string, key: string) => {
     if (!ask || !/:note:/.test(ask.id) || c.pending_bot || repliedAfter(key, ask.at)) return;
     const tail = String(ask.text).includes(': ') ? String(ask.text).slice(String(ask.text).indexOf(': ') + 2) : String(ask.text);
