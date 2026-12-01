@@ -382,6 +382,8 @@ const PA = "/* PROJECT-JSON-START */", PZ = "/* PROJECT-JSON-END */";
 
 // rule: a short stable id for a refused raise (telemetry meta.rule on the ab.raise event; never the message text).
 const die = (code, msg, rule) => { if (rule) setRefusalRule(rule); console.error("ab: " + msg); process.exit(code); };
+const notPostedMsg = (msg) => /^NOT POSTED\b/.test(msg) ? msg : "NOT POSTED: " + msg;
+const dieRefuse = (code, msg, rule) => die(code, notPostedMsg(msg), rule);
 // The board decides whether a bot posted: re-read the row after the write (src/bot-posts.ts). Unreadable: NOT POSTED, non-zero exit.
 // Readable: the object for stdout's "posted" and ONE POSTED line on stderr.
 const BOARD_URL = () => (process.env.AB_PUBLIC_URL || "http://" + HOST + ":" + PORT).replace(/\/+$/, "");
@@ -837,10 +839,10 @@ function slackDraftFromFlags(rest, bot) {
   const title = take("--title");
   const priority = take("--priority");
   if (textFile !== undefined) {
-    if (text !== undefined) die(2, "slack-draft: use --text or --text-file, not both");
-    try { text = fs.readFileSync(textFile, "utf8"); } catch { die(2, "slack-draft: cannot read --text-file " + textFile); }
+    if (text !== undefined) dieRefuse(2, "slack-draft: use --text or --text-file, not both");
+    try { text = fs.readFileSync(textFile, "utf8"); } catch { dieRefuse(2, "slack-draft: cannot read --text-file " + textFile); }
   }
-  if (!BOARD_BOTS.has(bot) || !id || !channelId || !channel || !text || !why || !group || !cardRef) die(2, "slack-draft: " + usage);
+  if (!BOARD_BOTS.has(bot) || !id || !channelId || !channel || !text || !why || !group || !cardRef) dieRefuse(2, "slack-draft: " + usage);
   const name = String(channel).trim();
   const d = {
     id, raised_by: bot, kind: "slack_draft",
@@ -861,35 +863,35 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const cmdName = asAssistant ? "assistant" : asSlack ? "slack-draft" : "raise";
   const raisedByFlag = flag(args, "--bot");
   const videoFlag = flag(args, "--video");
-  if (raisedByFlag !== undefined && !BOARD_BOTS.has(raisedByFlag)) die(2, cmdName + ": --bot must be Planner, QA, Engineer, dr eggbot or Grok Bot", "bad_bot");
-  if (videoFlag !== undefined && !nonBlank(videoFlag)) die(2, cmdName + ": --video needs a path to an .mp4 file", "bad_video");
+  if (raisedByFlag !== undefined && !BOARD_BOTS.has(raisedByFlag)) dieRefuse(2, cmdName + ": --bot must be Planner, QA, Engineer, dr eggbot or Grok Bot", "bad_bot");
+  if (videoFlag !== undefined && !nonBlank(videoFlag)) dieRefuse(2, cmdName + ": --video needs a path to an .mp4 file", "bad_video");
   const jsonInput = args[0] && String(args[0]).trim().startsWith("{");
   const d = asSlack && !jsonInput ? slackDraftFromFlags(args, raisedByFlag) : parseInput(input());
-  if (!d || typeof d !== "object" || Array.isArray(d)) die(2, cmdName + ": input must be a JSON object", "not_object");
+  if (!d || typeof d !== "object" || Array.isArray(d)) dieRefuse(2, cmdName + ": input must be a JSON object", "not_object");
   const link = d.link; delete d.link;                 // card-only field, not board schema
   if (link && !d.card_ref) d.card_ref = link;
   if (asAssistant) {
-    if (d.section !== undefined && d.section !== "assistant") die(2, 'assistant: section must be "assistant"', "assistant_misuse");
+    if (d.section !== undefined && d.section !== "assistant") dieRefuse(2, 'assistant: section must be "assistant"', "assistant_misuse");
     d.section = "assistant";
   } else if (d.section !== undefined || d.rule !== undefined || d.seen !== undefined || d.proposed_fix !== undefined || d.bot !== undefined || d.fixes !== undefined) {
-    die(2, cmdName + ": Dr. Assistant findings use ab assistant '<json>', not raise", "assistant_misuse");
+    dieRefuse(2, cmdName + ": Dr. Assistant findings use ab assistant '<json>', not raise", "assistant_misuse");
   }
   for (const k of Object.keys(d)) {
-    if (k === "video") die(2, cmdName + ": use --video <path to .mp4> to attach a video (don't put it in the JSON)", "video_in_json");
-    if (!ALLOWED.has(k)) die(2, "unknown field " + k + " (allowed: " + [...ALLOWED].join(", ") + ", link)", "unknown_field");
+    if (k === "video") dieRefuse(2, cmdName + ": use --video <path to .mp4> to attach a video (don't put it in the JSON)", "video_in_json");
+    if (!ALLOWED.has(k)) dieRefuse(2, "unknown field " + k + " (allowed: " + [...ALLOWED].join(", ") + ", link)", "unknown_field");
   }
   if (isSlackDraft(d) || asSlack) {
     d.kind = "slack_draft";
     if (d.slack && typeof d.slack === "object" && !Array.isArray(d.slack)) d.slack = normalizeSlack(d.slack);
   }
   if (raisedByFlag) d.raised_by = raisedByFlag;
-  if (d.raised_by !== undefined && !BOARD_BOTS.has(d.raised_by)) die(2, cmdName + ": --bot / raised_by must be Planner, QA, Engineer, dr eggbot or Grok Bot", "bad_bot");
+  if (d.raised_by !== undefined && !BOARD_BOTS.has(d.raised_by)) dieRefuse(2, cmdName + ": --bot / raised_by must be Planner, QA, Engineer, dr eggbot or Grok Bot", "bad_bot");
   if (!asAssistant) adoptBot(d.raised_by);            // raised_by in the JSON names the bot too: telemetry and children carry it
   const lint = lintRaise(d, cmdName);
-  if (lint) die(2, lint.msg, lint.rule);
+  if (lint) dieRefuse(2, lint.msg, lint.rule);
   lock();
   const wrote = writeRaise(boardIO(), d, { cmd: cmdName, video: videoFlag !== undefined ? (id) => copyReplyVideo(videoFlag, id, cmdName) : undefined });
-  if (!wrote.ok) die(wrote.code, wrote.msg, wrote.rule);
+  if (!wrote.ok) dieRefuse(wrote.code, wrote.msg, wrote.rule);
   for (const a of wrote.unreadAnswers) console.error("raise: " + d.id + " re-raised before you read his answer (" + a.at + "), verbatim: " + a.text);
   const title = wrote.stored.title;
   const posted = SQL ? confirmed("card", d.id, d.raised_by ?? "", d.reraised_at ?? d.created_at ?? new Date().toISOString()) : null;

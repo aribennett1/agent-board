@@ -289,3 +289,41 @@ test('ab already-answered --card tags a repeat without touching the card; the pl
   // plan-question form still validates as before
   assert.match(ab(db, 'already-answered', 'ticket:ROWS-1', 'Q1').stderr, /usage: ab already-answered <item> <Qid>/);
 });
+
+const glanceOf = (ids: string[] = ['a', 'b']) => ({
+  asking: 'Whether to go ahead with this change.',
+  outcomes: ids.map((id) => ({ id, happens: id === 'a' ? 'The change is applied as written.' : 'Nothing is applied yet.' })),
+});
+
+test('glance.ticket may be omitted when the card has no ticket', () => {
+  const db = fresh();
+  const noTicket = (extra: Record<string, unknown>) => {
+    const { group: _g, card_ref: _c, ...card } = valid(extra);
+    return card;
+  };
+  const r = ab(db, 'raise', '--bot', 'Grok Bot', JSON.stringify(noTicket({ id: 'grok-glance-setup', glance: glanceOf() })));
+  assert.equal(r.code, 0, r.stderr);
+  const r2 = ab(db, 'raise', '--bot', 'Grok Bot', JSON.stringify(noTicket({ id: 'grok-glance-empty', glance: { ticket: {}, ...glanceOf() } })));
+  assert.equal(r2.code, 0, r2.stderr);
+  const pr = valid({
+    id: 'engineer-glance-pr',
+    group: 'rows-backend#2019',
+    card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2019',
+    glance: glanceOf(),
+  });
+  const r3 = ab(db, 'raise', '--bot', 'Engineer', JSON.stringify(pr));
+  assert.equal(r3.code, 0, r3.stderr);
+});
+
+test('a raise refusal exits non-zero with NOT POSTED and no ok:true, including a missing glance.ticket on a ticket card', () => {
+  const db = fresh();
+  const missing = ab(db, 'raise', '--bot', 'Planner', JSON.stringify(valid({ id: 'planner-glance-ticket', glance: glanceOf() })));
+  assert.notEqual(missing.code, 0);
+  assert.match(missing.stderr, /NOT POSTED/);
+  assert.match(missing.stderr, /glance\.ticket needs an id/);
+  assert.equal(missing.out, null);
+  const noBot = ab(db, 'raise', JSON.stringify(valid({ id: 'planner-glance-nobot' })));
+  assert.equal(noBot.code, 2);
+  assert.match(noBot.stderr, /NOT POSTED/);
+  assert.deepEqual(boardIds(db), []);
+});

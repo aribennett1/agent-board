@@ -67,3 +67,18 @@ test('a script card and ab raise in its own process never lose each other\'s wri
   for (let i = 0; i < n; i++) assert.ok(ids.has(`engineer-core-s${i}`), `engineer-core-s${i} survived`);
   assert.equal(ids.size, 6 + n);
 });
+
+test('glance.ticket is required only when the card has a ticket', () => {
+  const glance = {
+    asking: 'Whether to go ahead with this change.',
+    outcomes: [{ id: 'a', happens: 'The change is applied as written.' }, { id: 'b', happens: 'Nothing is applied yet.' }],
+  };
+  const setup = { ...base({ id: 'grok-core-glance', raised_by: 'Grok Bot' }), glance };
+  delete (setup as Json).card_ref;
+  assert.equal(lintRaise(setup, 'raise'), null);
+  const ticket = { ...base({ id: 'planner-core-glance', raised_by: 'Planner', group: 'ROWS-5207', card_ref: 'https://linear.app/rows/issue/ROWS-5207/checkout-images' }), glance };
+  const bad = lintRaise(ticket, 'raise');
+  assert.equal(bad?.ok, false);
+  assert.match(bad?.msg ?? '', /glance\.ticket needs an id/);
+  assert.equal(lintRaise({ ...ticket, glance: { ticket: { id: 'ROWS-5207', summary: 'Checkout page loads images at full size.' }, ...glance } }, 'raise'), null);
+});

@@ -213,12 +213,22 @@ export const ID_RE = /^[a-z0-9][a-z0-9-]{2,80}$/;
 export const TIERS = ["blocking", "quick", "decision", "fyi"];
 export const nonBlank = (v: any) => typeof v === "string" && !!v.trim();
 export const isBlank = (v: any) => typeof v !== "string" || !v.trim();
-export function glanceError(g: any, options: any) {
+/** True when the card is tied to a Linear ticket (its group or card_ref). */
+export function cardHasTicket(d: any) {
+  if (parseGroup(d?.group)?.kind === "ticket") return true;
+  return /^https:\/\/linear\.app\/rows\/issue\/ROWS-\d+/i.test(String(d?.card_ref ?? ""));
+}
+export function glanceError(g: any, d: any = {}) {
   if (!g || typeof g !== "object" || Array.isArray(g)) return "glance is required: ticket summary, what is being asked, and what happens on each answer";
   const ticket = g.ticket;
-  if (!ticket || typeof ticket !== "object" || isBlank(ticket.id) || isBlank(ticket.summary)) return "glance.ticket needs an id and a one-line summary (never just the id, never the raw ticket)";
-  if (/\n/.test(ticket.summary) || ticket.summary.trim().length > 160) return "glance.ticket.summary must be one line, 160 characters or fewer";
-  if (words(ticket.summary).length < 4) return "glance.ticket.summary needs at least 4 plain words";
+  const omitted = ticket == null || (typeof ticket === "object" && !Array.isArray(ticket) && isBlank(ticket.id) && isBlank(ticket.summary));
+  if (omitted) {
+    if (cardHasTicket(d)) return "glance.ticket needs an id and a one-line summary (never just the id, never the raw ticket)";
+  } else {
+    if (!ticket || typeof ticket !== "object" || isBlank(ticket.id) || isBlank(ticket.summary)) return "glance.ticket needs an id and a one-line summary (never just the id, never the raw ticket)";
+    if (/\n/.test(ticket.summary) || ticket.summary.trim().length > 160) return "glance.ticket.summary must be one line, 160 characters or fewer";
+    if (words(ticket.summary).length < 4) return "glance.ticket.summary needs at least 4 plain words";
+  }
   if (isBlank(g.asking)) return "glance.asking is required";
   if (!Array.isArray(g.outcomes) || !g.outcomes.length) return "glance.outcomes must list what happens for each option";
   const seen = new Set();
@@ -226,7 +236,7 @@ export function glanceError(g: any, options: any) {
     if (!o || isBlank(o.id) || isBlank(o.happens)) return "each glance.outcome needs id and happens";
     seen.add(o.id);
   }
-  for (const o of options || []) if (!seen.has(o.id)) return "glance.outcomes is missing option " + o.id;
+  for (const o of d.options || []) if (!seen.has(o.id)) return "glance.outcomes is missing option " + o.id;
   if (g.pr) {
     if (typeof g.pr !== "object" || !Number.isInteger(g.pr.number) || isBlank(g.pr.link)) return "glance.pr needs number and link";
   }
@@ -358,7 +368,7 @@ export function triageError(d: any) {
   if (d.unblocks !== undefined && (!Number.isInteger(d.unblocks) || d.unblocks < 0)) return "unblocks must be a non-negative integer";
   if (d.group !== undefined && isBlank(d.group)) return "group must be a non-blank string when set";
   if (d.glance !== undefined) {
-    const g = glanceError(d.glance, d.options);
+    const g = glanceError(d.glance, d);
     if (g) return g;
   }
   if (d.recommendation) {
