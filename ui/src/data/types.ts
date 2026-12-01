@@ -143,6 +143,9 @@ export type Decision = {
   slack_posted?: { channel: string; ts: string; permalink?: string; via?: "board" };
   // The board's last Send failed: the message is shown on the card, which stays open for another tap.
   slack_error?: { message: string; at: string; maybe_posted?: boolean };
+  // A GitHub comment card the board posted itself (via "board"): where it is on GitHub. send_error: the last Post failed; the card stays open.
+  posted?: { url: string; id?: string; at?: string; by?: string; via?: "board"; text?: string };
+  send_error?: { message: string; at: string; maybe_posted?: boolean };
   // His note parked with the bot (a revise note on a draft card): the card is cleared from his turn and the board until
   // the bot re-raises it with a changed ask, which brings it back fresh (src/card-lifecycle.ts). Never an answer or a Send.
   pending_bot?: { at: string; note: string };

@@ -74,6 +74,13 @@ export function declinedHit(rows: Json[], f: Json): Json | undefined {
   return rows.find((r) => declinedMatch(r, f));
 }
 
+/**
+ * A row whose stored body is the text Eric approved (answered.final_text: he edited it and tapped Post). A pass that comes back
+ * with QA's original draft (answered.from) or the same body is the same comment, not a new unanswered one: the row keeps his text and his answer.
+ */
+export const keepsApproved = (row: Json | undefined, incoming: unknown): boolean =>
+  !!row?.answered?.final_text && (norm(incoming) === norm(row.body) || norm(incoming) === norm(row.answered.from));
+
 /** The drafted-review row a card finding is (the same comment), or undefined. */
 export function matchRow(rows: Json[], f: Json, taken: Set<string> = new Set()): Json | undefined {
   const free = rows.filter((r) => !taken.has(r.id) && samePath(r.path, f.path));
@@ -81,7 +88,7 @@ export function matchRow(rows: Json[], f: Json, taken: Set<string> = new Set()):
   const byLabel = labelId(f);
   if (byLabel) { const r = rows.find((x) => x.id === byLabel && !taken.has(x.id)); if (r) return r; }
   const s = suggestion(f.body);
-  return free.find((r) => norm(r.body) === norm(f.body))
+  return free.find((r) => norm(r.body) === norm(f.body) || keepsApproved(r, f.body))
     ?? (s ? free.find((r) => suggestion(r.body) === s) : undefined)
     ?? (Number.isInteger(f.line) ? free.find((r) => Number.isInteger(r.line) && Math.abs(r.line - f.line) <= NEAR_LINES) : undefined);
 }
@@ -140,6 +147,7 @@ function mergeInto(row: Json, f: Json, d: Json) {
     if (k === 'head') continue;
     if (keepSettled && (k === 'status' || k === 'url' || k === 'pending_bot')) continue;
     const v = f[onCard(k)];
+    if (k === 'body' && keepsApproved(row, v)) continue; // his approved text stays
     if (k === 'status') { row.status = settled(v) ? v : keepSettled ? row.status : 'pending'; continue; }
     // A card may leave these out (it has no title, say): an absent one keeps the row's.
     if (['answered', 'note', 'url', 'title', 'severity', 'line', 'answer_to_question', 'start_line', 'auto_post', 'posted_comment_id', 'declined'].includes(k)) { if (v !== undefined) row[k] = v; continue; }
@@ -242,11 +250,16 @@ export function markAnswered(b: Json, p: Json): boolean {
   if (p?.event !== 'review.answer' || (p.action !== 'post' && p.action !== 'skip')) return false;
   const at = Date.parse(p.answered_at);
   if (!Number.isFinite(at)) return false;
-  const answered = { at: new Date(at).toISOString(), action: p.action as 'post' | 'skip', ...(p.action === 'post' && p.edited ? { edited: true } : {}) };
+  const answered = { at: new Date(at).toISOString(), action: p.action as 'post' | 'skip' };
   const note = typeof p.text === 'string' ? p.text.trim() : '';
+  // An edited Post: his text IS the approved comment. It replaces the row's body (QA's draft is kept as answered.from) and
+  // final_text says the stored body is what to post, so the board posts it itself like an unedited Post.
+  const edited = p.action === 'post' && p.edited === true && note !== '';
   const mark = (c: Json | undefined) => {
     if (!c || settled(c.status) || (c.answered && c.answered.at >= answered.at)) return false;
-    c.answered = answered; delete c.pending_bot;
+    c.answered = { ...answered, ...(p.action === 'post' && p.edited ? { edited: true } : {}), ...(edited ? { final_text: true, from: c.body } : {}) };
+    if (edited) c.body = note;
+    delete c.pending_bot;
     // Don't post settles the row as declined right here; nobody has to run review-status for it.
     if (p.action === 'skip') { c.status = 'skipped'; c.declined = { at: answered.at, by: 'Eric', ...(note ? { note } : {}) }; }
     return true;
@@ -315,8 +328,8 @@ const findingN = (c: Json, i: number) => (Number.isInteger(c.n) ? c.n : Number(/
 export function postedAnswers(b: Json): AnswerTarget[] {
   const out: AnswerTarget[] = [];
   const seen = new Set<string>();
-  // An edited Post is QA's to post (the board only posts the stored text).
-  const open = (c: Json | undefined) => !!c && c.answered?.action === 'post' && !c.answered.edited && !settled(c.status);
+  // An edited Post is the board's to post only when its text was saved on the row (final_text); an older edited answer is QA's.
+  const open = (c: Json | undefined) => !!c && c.answered?.action === 'post' && (!c.answered.edited || !!c.answered.final_text) && !settled(c.status);
   for (const d of cards(b)) {
     const p = cardPr(d);
     if (!p || d.superseded_by) continue;

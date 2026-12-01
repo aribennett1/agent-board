@@ -24,6 +24,7 @@ import { subprocessEvent, webhookDelivery } from './telemetry-board.ts';
 import { ENV_CORRELATION, ENV_PARENT } from './telemetry.ts';
 import { handleDecline } from './review-decline.ts';
 import { makeAutoPost, type GhRunner } from './review-auto-post.ts';
+import { makeGithubSend } from './github-post.ts';
 import { makeSlackSend, type SlackCall } from './slack-send.ts';
 
 // The action board UI's server side, ported from the original local board's dev-server routes (/__ab/*):
@@ -64,6 +65,8 @@ export type UiOptions = {
   autoPost?: { gh?: GhRunner; env?: Record<string, string | undefined> };
   /** The board's own Send of approved Slack drafts (src/slack-send.ts): the Slack caller (tests mock it) and the environment read for SLACK_USER_TOKEN. */
   slackSend?: { slack?: SlackCall; env?: Record<string, string | undefined> };
+  /** The board's own Post of approved GitHub comments (src/github-post.ts): the gh runner (tests mock it). */
+  githubSend?: { gh?: GhRunner };
 };
 
 type RunAb = (args: string[], stdin?: string) => Promise<{ code: number | null }>;
@@ -294,7 +297,13 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
 
   // Send on a Slack draft: the board posts Eric's text to Slack itself; the bot only hears that it is done (or nothing when it failed).
   const slackSend = makeSlackSend({ db, runAb, slack: o.slackSend?.slack, env: o.slackSend?.env, now: () => clock.now() });
-
+  const githubSend = makeGithubSend({ db, runAb, gh: o.githubSend?.gh });
+  // Every destination the board posts to itself: its Send / Post is posted before anything is recorded; the bot is told afterwards (notice) or not at all.
+  type Sent = { ok: boolean | null; duplicate?: boolean; error?: string };
+  const senders: { name: string; target: (p: Json) => { cardId: string; text: string } | null; post: (id: string, text: string) => Promise<any>; notice?: (sent: any, p: Json) => Json; declinesQuietly?: (p: Json) => boolean }[] = [
+    { name: 'slack', target: slackSend.target, post: slackSend.post, notice: slackSend.notice },
+    { name: 'github', target: githubSend.target, post: githubSend.post, declinesQuietly: githubSend.declinesQuietly },
+  ];
   const jsonOnly = (ct: string | undefined) => String(ct ?? '').startsWith('application/json');
   async function body(req: Request, limit: number): Promise<string | null> {
     const text = await req.text();
@@ -532,19 +541,27 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     // For a card answer this also stores the answer on the card (ab ask). Same id twice is a no-op.
     // Send on a Slack draft is posted before anything is recorded: a failed post leaves the card open, shows the error on it, and
     // tells the bot nothing. The write is refused (422) so the browser does not count it as delivered; he taps Send again.
-    const slackTarget = slackSend.target(p);
-    if (slackTarget) {
-      const sent = await slackSend.post(slackTarget.cardId, slackTarget.text);
-      const log = (outcome: string) => webhookDelivery({ kind: 'slack.send', event: p.event, recipient: null, via: null, http: null, ok: sent.ok === true, startedAt: Date.now(), outcome, refs: [p.decision_id], meta: { actor: 'human', decision_id: slackTarget.cardId, local } });
+    for (const sender of senders) {
+      const target = sender.target(p);
+      if (!target) continue;
+      const sent: Sent = await sender.post(target.cardId, target.text);
+      const log = (outcome: string) => webhookDelivery({ kind: `${sender.name}.send`, event: p.event, recipient: null, via: null, http: null, ok: sent.ok === true, startedAt: Date.now(), outcome, refs: [p.decision_id], meta: { actor: 'human', decision_id: target.cardId, local } });
       if (sent.ok === null) return reply(200, 200); // another tap for this card is posting
       if (!sent.ok) {
         if (cid) db.prepare('UPDATE client_writes SET final = 0 WHERE client_id = ?').run(cid);
-        log('slack_send_failed');
-        return finish(422, { status: null, error: 'slack_send_failed', message: sent.error });
+        log(`${sender.name}_send_failed`);
+        return finish(422, { status: null, error: `${sender.name}_send_failed`, message: sent.error });
       }
       await recordAsk(raw);
-      log(sent.duplicate ? 'slack_send_duplicate' : 'slack_send');
-      if (!sent.duplicate) await forward(slackSend.notice(sent, p), { local });
+      log(sent.duplicate ? `${sender.name}_send_duplicate` : `${sender.name}_send`);
+      if (!sent.duplicate && sender.notice) await forward(sender.notice(sent, p), { local });
+      return reply(200, 200);
+    }
+
+    // Don't post on a GitHub comment card is saved on the card and wakes nobody.
+    if (senders.some((s) => s.declinesQuietly?.(p))) {
+      await recordAsk(raw);
+      webhookDelivery({ kind: 'github.send', event: p.event, recipient: null, via: null, http: null, ok: null, startedAt: Date.now(), outcome: 'github_declined', refs: [p.decision_id], meta: { actor: 'human', decision_id: p.decision_id, local } });
       return reply(200, 200);
     }
 

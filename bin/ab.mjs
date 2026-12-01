@@ -36,6 +36,12 @@
 //     shows a highlighted diff of current_text against post_text, not two full copies. "what_happens_after"
 //     must say what actually happens on GitHub (edit, or delete and re-post), not that the answer only goes to ops.
 //     Recommendations are shown, never preselected. Dr. Assistant cards are not required to have triage fields.
+//     A card that posts a comment on GitHub (post_text, or one option with post_text, plus answers_comment for a reply) shows that text in an
+//     editable field with ONE Post button and Don't post. When Eric taps Post the BOARD posts exactly the text in the field (a PR comment, or a reply in
+//     the thread when answers_comment.url ends #discussion_r<id>) and nobody is woken; you never post it and never run ab posted for it. Don't post wakes
+//     nobody. So do NOT raise "Post as written" / "Edit, then post" / "Don't post" options: no "edit" option, and no skip option either. Raise just
+//     post_text (or options:[{id:"post",label:"Post",post_text:"..."}]); old cards with those options still work. Cards that edit an existing comment
+//     (current_text + post_text) are unchanged. If the post fails the card shows the error and stays open.
 //   ab say --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." [--ref <card id or PR/ticket link>]
 //                                                      A STATEMENT: a bot's response that needs no answer, stored as a sidebar NOTIFICATION (the same notice
 //                                                      as ab notify, plus a first-sentence title; --ref is kept as its link, https or a card id). Prints the
@@ -81,6 +87,10 @@
 //                                                      on the card and in the log. The board shows "Waiting on product" on the
 //                                                      Planner ticket, and the Slack reply checker (src/slack-replies.ts, off until
 //                                                      SLACK_USER_TOKEN or AB_SLACK_BOT_TOKEN is set) watches the thread. -> {"ok","id","slack_posted"}
+//   ab posted <card-id> --url https://… [--id N] [--bot <name>] [--board] [--text "..."]
+//                                                      the board's own record that a GitHub comment card was posted (src/github-post.ts); bots never run it.
+//   ab send-error <card-id> [--message "..."] [--maybe-posted]
+//                                                      the board's own record of a failed Send / Post (slack-error is the old name); no --message clears it.
 //   ab slack-draft --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --id <id> --channel-id C… --channel "#name"
 //                                                      --text "..." --why "..." --group ROWS-1234 --card-ref <url>
 //                                                      [--thread ts] [--thread-link url] [--title "..."] [--priority high|medium|low]
@@ -303,9 +313,9 @@ import { applyQuietSwap, quietSwapText } from "../src/quiet-swap.ts";
 import { contextInBodyError, missingContext, missingContextError, recoverBoardContext, splitBoardContext } from "../src/comment-context.ts";
 import { carryDeclined, declinedForPr, declinedOf } from "../src/declined.ts";
 import { healAnswers, recordResponse } from "../src/answered.ts";
-import { clearNote, isRevise, isStatement, reaskItem, reraise, retireAnswerAsks, reviseAskId, carryItem } from "../src/card-lifecycle.ts";
+import { clearNote, githubDraftOf, isRevise, isStatement, reaskItem, reraise, retireAnswerAsks, reviseAskId, carryItem } from "../src/card-lifecycle.ts";
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
-import { backfillAnswers, declinedHit, hydrateRows, isDeclinedRow, migrateCards, storeRows } from "../src/review-rows.ts";
+import { backfillAnswers, declinedHit, hydrateRows, isDeclinedRow, keepsApproved, migrateCards, storeRows } from "../src/review-rows.ts";
 import { writeDecision } from "../src/review-decline.ts";
 import { adoptBot, boardOp, instrumentCli, openTelemetryDb, setRefusalRule, telemetryDbPath, telemetryDisabled } from "../src/telemetry.ts";
 import { logEvent, notifyEvent } from "../src/ticket-events.ts";
@@ -1245,6 +1255,8 @@ function optionsShapeError(d) {
   const freeText = d.allowCustom === true && (!Array.isArray(d.options) || d.options.length === 0);
   if (freeText) return null;
   if (isPerFindingReviewCard(d) && (!Array.isArray(d.options) || d.options.length === 0)) return null;
+  // A GitHub comment card posts from its own field (Post / Don't post): it needs no options of its own.
+  if (githubDraftOf(d) !== null && !(Array.isArray(d.options) && d.options.length >= 2)) return null;
   if (!Array.isArray(d.options) || d.options.length < 2) return "need at least two options with unique ids (or a free-text card: allowCustom true and no options)";
   if (d.options.some((o) => o && (o.selected === true || o.preselected === true || o.default === true))) return "options must not be preselected";
   return null;
@@ -1525,19 +1537,36 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   save(f, f.b);
   log({ op: "slack-posted", id, channel, ts, ...(permalink !== undefined ? { permalink } : {}) });
   console.log(JSON.stringify({ ok: true, id, slack_posted: d.slack_posted }));
-} else if (cmd === "slack-error") {
-  // ab slack-error <card-id> [--message "..."] [--maybe-posted]: the board's Send to Slack failed; the card shows the message and stays open.
-  // No --message clears it. --maybe-posted: Slack may have taken the message (a timeout), so the next Send looks for it before posting.
-  const maybe = args.includes("--maybe-posted"); if (maybe) args.splice(args.indexOf("--maybe-posted"), 1);
-  const message = flag(args, "--message"), id = args[0];
-  if (!id || args.length !== 1) die(2, "usage: ab slack-error <card-id> [--message \"...\"] [--maybe-posted]");
+} else if (cmd === "posted") {
+  // ab posted <card-id> --url https://… [--id N] [--bot <name>] [--board] [--text "..."]: records that a github_post card's comment is on GitHub.
+  // The board writes this itself after it posted Eric's text (src/github-post.ts); it also clears any send error. Never run it for a card the board posts.
+  const url = flag(args, "--url"), cid = flag(args, "--id"), by = flag(args, "--bot") ?? process.env.AGENT_BOT, postedText = flag(args, "--text");
+  const viaBoard = args.includes("--board"); if (viaBoard) args.splice(args.indexOf("--board"), 1);
+  const id = args[0];
+  if (!id || !url || args.length !== 1) die(2, "usage: ab posted <card-id> --url https://… [--id N] [--bot <name>] [--board] [--text \"...\"]");
+  if (!/^https:\/\//.test(url)) die(2, "posted: --url must be an https URL");
   lock(); const f = load(); const d = f.b.decisions.find((x) => x.id === id);
   if (!d) die(5, "no decision " + id + " on the board");
-  if (!isSlackDraft(d)) die(2, "slack-error: " + id + " is not a slack_draft card");
-  if (message === undefined) delete d.slack_error; else d.slack_error = { message: message.slice(0, 300), at: new Date().toISOString(), ...(maybe ? { maybe_posted: true } : {}) };
+  if (isSlackDraft(d)) die(2, "posted: " + id + " is a slack_draft card (use slack-posted)");
+  d.posted = { url, ...(cid !== undefined ? { id: cid } : {}), at: new Date().toISOString(), ...(BOARD_BOTS.has(by) ? { by } : d.raised_by ? { by: d.raised_by } : {}), ...(viaBoard ? { via: "board", ...(postedText !== undefined ? { text: postedText } : {}) } : {}) };
+  if (viaBoard) delete d.send_error;
   save(f, f.b);
-  log({ op: "slack-error", id, cleared: message === undefined });
-  console.log(JSON.stringify({ ok: true, id, slack_error: d.slack_error ?? null }));
+  log({ op: "posted", id, url });
+  console.log(JSON.stringify({ ok: true, id, posted: d.posted }));
+} else if (cmd === "slack-error" || cmd === "send-error") {
+  // ab send-error <card-id> [--message "..."] [--maybe-posted]: the board's Send to Slack / Post to GitHub failed; the card shows the message and stays open.
+  // (slack-error is the old name.) No --message clears it. --maybe-posted: the destination may have taken the text (a timeout), so the next tap looks for it before posting.
+  // Stored as slack_error on a Slack draft and send_error on any other card.
+  const maybe = args.includes("--maybe-posted"); if (maybe) args.splice(args.indexOf("--maybe-posted"), 1);
+  const message = flag(args, "--message"), id = args[0];
+  if (!id || args.length !== 1) die(2, "usage: ab send-error <card-id> [--message \"...\"] [--maybe-posted]");
+  lock(); const f = load(); const d = f.b.decisions.find((x) => x.id === id);
+  if (!d) die(5, "no decision " + id + " on the board");
+  const field = isSlackDraft(d) ? "slack_error" : "send_error";
+  if (message === undefined) delete d[field]; else d[field] = { message: message.slice(0, 300), at: new Date().toISOString(), ...(maybe ? { maybe_posted: true } : {}) };
+  save(f, f.b);
+  log({ op: "send-error", id, cleared: message === undefined });
+  console.log(JSON.stringify({ ok: true, id, [field]: d[field] ?? null }));
 } else if (cmd === "restore") {
   const id = args[0];
   if (!id || args.length !== 1) die(2, "usage: ab restore <id>");
@@ -1702,6 +1731,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     // Row-only state (answered on either view, the head it was drafted at, the reply to his question) survives a re-send.
     for (const c of d.comments) {
       const was = (prev?.comments ?? []).find((q) => q.id === c.id); if (!was) continue;
+      // His edited-and-approved text is the row's body: a pass with QA's original draft is the same comment, still answered.
+      if (keepsApproved(was, c.body)) { c.body = was.body; c.answered = was.answered; for (const k of ["auto_post", "posted_comment_id", "url", "status"]) if (was[k] !== undefined) c[k] = was[k]; continue; }
       if (was.answered && was.body === c.body && c.status === "pending") { c.answered = was.answered; if (was.auto_post) c.auto_post = was.auto_post; }
       for (const k of ["head", "answer_to_question", "start_line"]) if (was[k] !== undefined && c[k] === undefined && was.body === c.body) c[k] = was[k];
     }
@@ -2503,5 +2534,5 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   log({ op: "project-refresh", milestones: r.milestones.length });
   console.log(JSON.stringify({ ok: true, milestones: r.milestones.length, totals, updated_at: updated }));
 } else {
-  die(2, "usage: ab raise|say|assistant|slack-draft|slack-posted|slack-error|answer|heal-answers|read|context|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|backfill-stamps|backfill-titles|project-refresh (see header of " + process.argv[1] + ")");
+  die(2, "usage: ab raise|say|assistant|slack-draft|slack-posted|posted|send-error|answer|heal-answers|read|context|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|backfill-stamps|backfill-titles|project-refresh (see header of " + process.argv[1] + ")");
 }

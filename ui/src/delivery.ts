@@ -1,3 +1,5 @@
+import { githubDraftOf } from "./cardLifecycle";
+import { postText } from "./entities";
 import type { Board, Choice, Decision } from "./data/types";
 import type { MessagePayload } from "./messages";
 import { createOutbox, NOTIFICATIONS_CLEAR_PATH, idbStore, type Outbox, type OutboxItem, type OutboxKind, type OutboxStore, type SendOutcome } from "./outbox";
@@ -40,7 +42,7 @@ export type WebhookPayload = {
   answered_at: string;
   // The bot the answer is sent to (the card's author, or the one picked beside the send button).
   to_bot?: string;
-  // Draft cards (Slack today): "send" has the board post this text to Slack once; "decline" means do not post; "revise" means do not post,
+  // Draft cards (Slack and GitHub comments): "send" has the board post this text once; "decline" means do not post; "revise" means do not post,
   // rewrite the draft from his note (text, verbatim) and re-raise the same card. A revise is never a final answer.
   action?: DraftAction;
   text?: string;
@@ -82,7 +84,7 @@ export type ReviewPayload = {
   pr_link?: string;
   comment_id: string;
   action: ReviewAction;
-  // Post: the edited text when the user changed it. Note: the user's note.
+  // Post: the text left in the field (edited: true when it differs from the stored draft). Note: the user's note.
   text?: string;
   edited?: boolean;
   // The drafted comment the action refers to (absent for the per-PR box).
@@ -94,20 +96,24 @@ export type ReviewPayload = {
 };
 
 // What the user picked in the app: one option id, several option ids (multiSelect), their own text,
-// or Send / Don't send / revise on a draft card. Send: the text is whatever they left in the preview. Revise: the text is
+// or Send / Post / Don't send / revise on a draft card. Send: the text is whatever they left in the preview. Revise: the text is
 // their note telling the bot what to change; nothing is posted and the card stays open until the bot redrafts.
 export type DraftAction = "send" | "decline" | "revise";
-export type SlackChoice = { action: "send"; text: string } | { action: "decline" } | { action: "revise"; text: string };
-export type AppChoice = string | string[] | { custom: string } | SlackChoice;
+export type DraftChoice = { action: "send"; text: string } | { action: "decline" } | { action: "revise"; text: string };
+export type AppChoice = string | string[] | { custom: string } | DraftChoice;
 
-export function isSlackChoice(pick: AppChoice): pick is SlackChoice {
+export function isDraftChoice(pick: AppChoice): pick is DraftChoice {
   return typeof pick === "object" && !Array.isArray(pick) && "action" in pick;
 }
 
 /** A revise note on a draft card: delivered to the bot but never stored as an answer (the card stays open). */
 export function isReviseChoice(pick: AppChoice): pick is { action: "revise"; text: string } {
-  return isSlackChoice(pick) && pick.action === "revise";
+  return isDraftChoice(pick) && pick.action === "revise";
 }
+
+// A Post on a review comment carries the text left in its field; it is "edited" when that differs from the stored draft.
+// Both review surfaces (the card's findings and the Reviews tab) decide it here.
+export const isEditedPost = (stored: string, text?: string): boolean => text !== undefined && postText(text) !== postText(stored);
 
 export const REVISE_LABEL = "Revise the draft (don't send)";
 
@@ -116,15 +122,17 @@ const customAllowed = (_d: Decision) => true;
 
 // Turns an app pick into the answer fields, validated against the decision. Throws on anything invalid.
 export function toChoice(decision: Decision, pick: AppChoice): Choice {
-  if (isSlackChoice(pick)) {
-    if (pick.action === "decline") return { answer: "decline", answer_label: "Don't send" };
+  if (isDraftChoice(pick)) {
+    // Which words: a GitHub comment card says Post / Don't post, a Slack draft says Send / Don't send.
+    const github = githubDraftOf(decision) !== null;
+    if (pick.action === "decline") return { answer: "decline", answer_label: github ? "Don't post" : "Don't send" };
     if (pick.action === "revise") {
       if (!pick.text.trim()) throw new Error("Revise note is blank");
       return { answer: "revise", answer_label: REVISE_LABEL };
     }
     const text = pick.text.trim();
-    if (!text) throw new Error("Slack message is blank");
-    return { answer: "send", answer_label: "Send to Slack" };
+    if (!text) throw new Error(github ? "Comment is blank" : "Slack message is blank");
+    return { answer: "send", answer_label: github ? "Post to GitHub" : "Send to Slack" };
   }
   if (typeof pick === "object" && !Array.isArray(pick)) {
     if (!customAllowed(decision)) throw new Error(`Custom answers are off for ${decision.id}`);
@@ -256,7 +264,7 @@ export function buildPayload(decision: Decision, pick: AppChoice, now: Date, toB
     answered_by: "app",
     answered_at: now.toISOString(),
     ...("custom_text" in choice ? { custom_text: choice.custom_text } : {}),
-    ...(isSlackChoice(pick) ? { action: pick.action, ...(pick.action !== "decline" ? { text: pick.text.trim() } : {}) } : {}),
+    ...(isDraftChoice(pick) ? { action: pick.action, ...(pick.action !== "decline" ? { text: pick.text.trim() } : {}) } : {}),
     ...(toBot ? { to_bot: toBot } : {}),
   } as WebhookPayload;
 }

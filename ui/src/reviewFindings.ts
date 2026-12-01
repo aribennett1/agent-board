@@ -1,5 +1,6 @@
 import type { Ask, Decision, PostCommentDraft } from "./data/types";
-import type { ReviewPayload } from "./delivery";
+import { isEditedPost, type ReviewPayload } from "./delivery";
+import { postText } from "./entities";
 import { findingOnEricsTurn } from "./cardLifecycle";
 
 // ops review cards answer one finding at a time: Post, Don't post, or a free-text note.
@@ -173,6 +174,7 @@ export function buildFindingPayload(
     finding,
     action,
     ...(action === "note" && note ? { text: note } : {}),
+    ...(action === "post" && text !== undefined && isEditedPost(c.body, text) ? { text: postText(text), edited: true } : {}),
     ...(c.severity ? { severity: c.severity } : {}),
     path: c.path,
     line: c.line ?? null,

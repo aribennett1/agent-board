@@ -41,9 +41,9 @@ export function answerOfPayload(p: Json, now: Date = new Date()): Json | null {
   if (isRevise(p)) return null;
   if (p.action === 'send') {
     const t = text(p.text ?? p.custom_text);
-    return t ? { answer: 'send', answer_label: 'Send to Slack', answered_by: by, answered_at: at, action: 'send', text: t } : null;
+    return t ? { answer: 'send', answer_label: text(p.answer_label) || 'Send to Slack', answered_by: by, answered_at: at, action: 'send', text: t } : null;
   }
-  if (p.action === 'decline') return { answer: 'decline', answer_label: "Don't send", answered_by: by, answered_at: at, action: 'decline' };
+  if (p.action === 'decline') return { answer: 'decline', answer_label: text(p.answer_label) || "Don't send", answered_by: by, answered_at: at, action: 'decline' };
   const label = Array.isArray(p.answer_label) ? p.answer_label.join(', ') : text(p.answer_label);
   if (p.answer === 'custom' || text(p.custom_text)) {
     const t = text(p.custom_text) || label;

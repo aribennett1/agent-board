@@ -65,6 +65,17 @@ export function cardKindOf(d: Json): CardKind {
   return 'decision';
 }
 
+/**
+ * The text a github_post card posts, when the board can post it for him: the card's post_text, else the first option's.
+ * Null when there is nothing to edit and post (a 👍 with no text, a diff against an existing comment, per-finding review
+ * comments, a Slack draft, or any other kind of card). The Post button always sends the text left in the field, not this.
+ */
+export function githubDraftOf(d: Json): string | null {
+  if (cardKindOf(d) !== 'github_post') return null;
+  const own = str(d.post_text) ? d.post_text : (Array.isArray(d.options) ? d.options : []).map((o: Json) => o?.post_text).find((t: unknown) => str(t));
+  return typeof own === 'string' ? own : null;
+}
+
 // ---- What Eric said -------------------------------------------------------------------------------------------
 
 /** A revise note on a draft card: his words telling the bot what to change. Never an answer and never a Send. */

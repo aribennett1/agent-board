@@ -1,5 +1,5 @@
 // The board posts an approved QA review draft itself. When Eric taps Post (Home card or Reviews-tab row, one record in
-// board.reviews[]), the server posts the stored comment text to GitHub as one inline PR review comment and QA is not woken.
+// board.reviews[]; an edited Post first saves his text as the row's body, answered.final_text), the server posts the stored comment text to GitHub as one inline PR review comment and QA is not woken.
 // Only a failed post wakes QA, with the usual review.answer payload plus auto_post_failed {reason, detail}.
 // - Safe to repeat: before every POST the PR's review comments are listed and an identical one by the same user is adopted.
 //   One post per comment at a time (in-process lock); a posted or skipped row is never posted.
@@ -206,9 +206,10 @@ export function makeAutoPost(deps: AutoPostDeps) {
      * background and the payload is not sent. Taps on a comment already posted, posting or handed to QA are absorbed.
      */
     handle(p: Json): { engaged: boolean; started: number } {
-      // An edited Post is not the stored text: QA posts it as today.
-      if (!autoPostEnabled(deps.env) || p?.event !== 'review.answer' || p.action !== 'post' || p.edited) return { engaged: false, started: 0 };
+      if (!autoPostEnabled(deps.env) || p?.event !== 'review.answer' || p.action !== 'post') return { engaged: false, started: 0 };
       const all = answerTargets(board() ?? {}, p);
+      // An edited Post whose text was not saved on the row (an older answer) is QA's to post.
+      if (all.some((t) => t.c.answered?.edited && !t.c.answered.final_text)) return { engaged: false, started: 0 };
       const settled = (t: AnswerTarget) => t.c.status === 'posted' || t.c.status === 'skipped';
       if (!all.length || all.some((t) => !settled(t) && t.c.answered?.action !== 'post')) return { engaged: false, started: 0 };
       const todo = all.filter((t) => {

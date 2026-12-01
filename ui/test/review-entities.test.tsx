@@ -90,14 +90,14 @@ describe("review comment entities", () => {
     render(<Tabs />);
     fireEvent.click(screen.getAllByRole("button", { name: "Expand" })[0]);
     const comment = document.querySelector<HTMLElement>("[data-comment-id=c1]")!;
-    fireEvent.click(within(comment).getByRole("button", { name: "Edit" }));
-    const box = within(comment).getByLabelText("Edit comment") as HTMLTextAreaElement;
+    const box = within(comment).getByLabelText("Comment to post") as HTMLTextAreaElement;
     expect(box.value).toBe(RAW);
     fireEvent.change(box, { target: { value: "Use `$a-&gt;b()`\n\n```suggestions\n$a-&gt;b();\n```" } });
-    fireEvent.click(within(comment).getByRole("button", { name: /Post edited/ }));
+    fireEvent.click(within(comment).getByRole("button", { name: /Post to GitHub/ }));
     await act(async () => {});
     const e = posted.filter((x) => x.event === "review.answer").at(-1)!;
     expect(e.text).toBe("Use `$a->b()`\n\n```suggestion\n$a->b();\n```");
+    expect(e.edited).toBe(true);
   });
 
   it("ab reviews stores raw characters", () => {

@@ -22,6 +22,7 @@ import {
   type AppAnswers,
   type AppChoice,
   type AppMessages,
+  isEditedPost,
   isReviseChoice,
   type MessageRecord,
   type ReviewAction,
@@ -608,7 +609,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
     }
   }, [outboxItems, reviewLocals, settleReview]);
 
-  // Post, Skip, Edit then Post, or a note on a drafted review comment (comment null: the per-PR box).
+  // Post (the text left in its field), Skip, or a note on a drafted review comment (comment null: the per-PR box).
   const onReview: OnReview = useCallback(
     async (d, c, action, text) => {
       const cid = c?.id ?? "pr";
@@ -624,7 +625,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
         comment_id: cid,
         action,
         ...(text ? { text: postText(text) } : {}),
-        ...(action === "post" && text !== undefined && c && postText(text) !== postText(c.body) ? { edited: true } : {}),
+        ...(action === "post" && c && isEditedPost(c.body, text) ? { edited: true } : {}),
         ...(c ? { severity: c.severity, path: c.path, line: c.line, body: postText(c.body) } : {}),
         answered_at: new Date().toISOString(),
       };

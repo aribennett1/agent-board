@@ -8,6 +8,8 @@ import type { FindingAnswerMap } from "./reviewFindings";
 import { isPerFindingReview } from "./reviewFindings";
 import type { AppChoice } from "./delivery";
 import { isSlackDraft, SlackDraftBlock } from "./SlackDraft";
+import { GithubDraftBlock, isPostOption } from "./GithubDraft";
+import { githubDraftOf } from "./cardLifecycle";
 import { ASSISTANT_NAME } from "./config";
 import { bareUrl, Link, linkify } from "./linkify";
 import { inline, RichText } from "./markdown";
@@ -234,6 +236,9 @@ export function DecisionCard({
   const to: BoardBot = recipient ?? author ?? DEFAULT_BOT;
   const toBot = enableSendTo ? (recipient ?? author) : undefined;
   const sendLabel = enableSendTo ? `Send to ${to}` : "Send to assistant";
+  // A GitHub comment card edits and posts in its field; its Post / Edit / Don't post options give way to it.
+  const githubDraft = githubDraftOf(decision) !== null && !isCommentEdit(decision);
+  const options = githubDraft ? decision.options.filter((o) => !isPostOption(o)) : decision.options;
   const callAnswer = (pick: AppChoice) => (enableSendTo ? onAnswer(decision, pick, toBot) : onAnswer(decision, pick));
 
   return (
@@ -402,12 +407,18 @@ export function DecisionCard({
         <SlackDraftBlock decision={decision} onAnswer={callAnswer} bot={to} />
       ) : (
         <>
-      {!isCommentEdit(decision) && (
+      {githubDraft ? (
+        <>
+          <PostApprovalBlock answersComment={decision.answers_comment} />
+          <GithubDraftBlock decision={decision} onAnswer={callAnswer} />
+        </>
+      ) : !isCommentEdit(decision) && (
       <PostApprovalBlock answersComment={decision.answers_comment} postText={decision.post_text} postComments={decision.post_comments} options={decision.options} />
       )}
 
+      {options.length > 0 && (
       <div className="options" role="group" aria-labelledby={qid}>
-        {decision.options.map((o) =>
+        {options.map((o) =>
           multi ? (
             <button
               key={o.id}
@@ -431,6 +442,7 @@ export function DecisionCard({
           ),
         )}
       </div>
+      )}
 
       {multi && (
         <div className="submit-row">

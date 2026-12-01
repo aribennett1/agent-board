@@ -141,6 +141,10 @@ Every bot response to the dev lives on the board. A question is a card from `ab 
 - **Sidebar.** The title shows as inline markdown (links clickable), then the rest of the text as markdown (the title is not repeated), then the ref link. Dismiss clears it like any notice; nobody is told.
 - **Migrating old statement cards.** Earlier versions stored statements as `kind: "statement"` cards. One-off and idempotent (`--dry-run` first): `AGENT_BOARD_DB=/path/to/agent-board.db node scripts/migrate-statements-to-notices.mjs [--dry-run]` turns them into notices (answered or settled ones become dismissed) and removes only those cards from the board document; nothing else is deleted.
 
+### GitHub comment cards
+
+A card that asks Eric to post a comment on a PR (`post_text`, or one option with `post_text`; `answers_comment` when it answers a review comment) works like a Slack draft: the text sits in an editable field (with the mic), **Post** posts exactly what is in the field, and **Don't post** only saves his decision. The board posts it itself (`src/github-post.ts`, through `gh`): a reply in the review thread when `answers_comment.url` ends `#discussion_r<id>`, otherwise a PR comment. Nobody is woken. Posting is safe to repeat (an identical comment by Eric on the PR is adopted, one post per card at a time) and a failure shows on the card, which stays open. The card records `posted` / `send_error` through `ab posted` / `ab send-error` (the board runs these; bots never do). Bots no longer raise "Edit, then post" or "Don't post" options on these cards; old cards that have them still work. QA review drafts (per-finding cards and the Reviews tab) use the same field: an edited Post saves his text as the row's body (`answered.final_text`, the bot's draft kept as `answered.from`) and the board posts it without waking QA; a QA pass that re-sends its original draft does not reopen it.
+
 ### `ab slack-draft`
 
 ```sh
@@ -207,6 +211,7 @@ The Home side panel's **Planner tickets** list shows one row per ticket the Plan
 | command | what it does |
 | --- | --- |
 | `slack-draft` | Raise a Slack message draft for Eric to send or decline. |
+| `posted`, `send-error` | The board's own record of a posted or failed GitHub comment card (bots never run these). |
 | `slack-posted <card-id> --channel C… --ts … [--permalink …]` | Record where a Slack message was posted some other way (the board records its own Sends; see above). |
 | `notify --bot <name> --text "..." [--next "1:15 PM ET"] [--link url]` | Post a short Markdown status note to the sidebar notifications feed. Ticket and PR mentions must be links. Clearing one never wakes a bot. |
 | `answer`, `reply`, `read` | Record an answer or reply, or mark the human's messages on an item as read. |

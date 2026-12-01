@@ -3,7 +3,10 @@ import { CardShell } from "./CardShell";
 import { CollapseChevron } from "./collapse";
 import type { Decision, ItemDetail, Priority, ReplyQuestion, TicketBrief as Brief } from "./data/types";
 import { TicketBrief } from "./TicketBrief";
-import { isSlackChoice, type AppChoice } from "./delivery";
+import { githubDraftOf } from "./cardLifecycle";
+import { isCommentEdit } from "./commentDiff";
+import { GithubDraftBlock, isPostOption } from "./GithubDraft";
+import { isDraftChoice, type AppChoice } from "./delivery";
 import type { AnsweredQuestion, Topic, TopicQuestion } from "./topics";
 import { sentKey, summaryLine } from "./topics";
 import { clockTime, NoteBox } from "./ItemExpand";
@@ -121,6 +124,9 @@ function OpenQuestionBox({ q, a, onDone }: { q: TopicQuestion; a: Answerers; onD
   const [picked, setPicked] = useState<string[]>([]);
   const [pickError, setPickError] = useState(false);
   const sending = useRef(false);
+  // A GitHub comment card posts from its own editable field; the Post / Edit / Don't post options give way to it.
+  const githubDraft = q.kind === "decision" && q.decision !== undefined && githubDraftOf(q.decision) !== null && !isCommentEdit(q.decision);
+  const options = githubDraft ? q.options.filter((o) => !isPostOption(o)) : q.options;
   const send = async (text: string) => {
     if (sending.current) return false;
     sending.current = true;
@@ -192,7 +198,22 @@ function OpenQuestionBox({ q, a, onDone }: { q: TopicQuestion; a: Answerers; onD
         </p>
       )}
       <AlreadyDecidedBanner decided={q.already_decided} />
-      <PostApprovalBlock answersComment={q.answers_comment} postText={q.post_text} currentText={q.current_text} postComments={q.post_comments} options={q.options} lede={q.decision?.glance?.asking} />
+      {githubDraft && q.decision ? (
+        <>
+          <PostApprovalBlock answersComment={q.answers_comment} lede={q.decision.glance?.asking} />
+          <GithubDraftBlock
+            decision={q.decision}
+            onAnswer={(choice) => {
+              if (sending.current || !q.decision) return;
+              sending.current = true;
+              a.onAnswerDecision(q.decision, choice, toBot);
+              onDone(isDraftChoice(choice) && choice.action === "send" ? choice.text : "Don't post", to);
+            }}
+          />
+        </>
+      ) : (
+        <PostApprovalBlock answersComment={q.answers_comment} postText={q.post_text} currentText={q.current_text} postComments={q.post_comments} options={q.options} lede={q.decision?.glance?.asking} />
+      )}
       {q.decision?.sha && (
         <p className="card-chips">
           <span className="sha-chip" title={q.decision.sha}>
@@ -200,18 +221,18 @@ function OpenQuestionBox({ q, a, onDone }: { q: TopicQuestion; a: Answerers; onD
           </span>
         </p>
       )}
-      {q.options.length > 0 && !q.decision?.multiSelect && (
+      {options.length > 0 && !q.decision?.multiSelect && (
         <div className="tq-options" role="group" aria-label={title}>
-          {q.options.map((o) => (
+          {options.map((o) => (
             <button key={o.id} type="button" className={["btn", "ghost", optionColorClass(o.id)].filter(Boolean).join(" ")} disabled={busy} onClick={() => void pick(o.id, o.label)}>
               {o.label}
             </button>
           ))}
         </div>
       )}
-      {q.options.length > 0 && q.decision?.multiSelect && (
+      {options.length > 0 && q.decision?.multiSelect && (
         <div className="tq-options" role="group" aria-label={title}>
-          {q.options.map((o) => (
+          {options.map((o) => (
             <button
               key={o.id}
               type="button"
@@ -231,7 +252,7 @@ function OpenQuestionBox({ q, a, onDone }: { q: TopicQuestion; a: Answerers; onD
               if (sending.current || !q.decision || picked.length === 0) return;
               sending.current = true;
               setBusy(true);
-              const labels = q.options.filter((o) => picked.includes(o.id)).map((o) => o.label).join(", ");
+              const labels = options.filter((o) => picked.includes(o.id)).map((o) => o.label).join(", ");
               a.onAnswerDecision(q.decision, picked, toBot);
               onDone(labels, to);
               setBusy(false);
@@ -348,7 +369,7 @@ function HomeDecision({ d, a, chrome, onDone, index }: { d: Decision; a: Answere
   const said = (pick: AppChoice) => {
     if (typeof pick === "string") return d.options.find((o) => o.id === pick)?.label ?? pick;
     if (Array.isArray(pick)) return pick.map((id) => d.options.find((o) => o.id === id)?.label ?? id).join(", ");
-    if (isSlackChoice(pick)) return pick.action === "decline" ? "Don't send" : pick.text;
+    if (isDraftChoice(pick)) return pick.action === "decline" ? (githubDraftOf(d) !== null ? "Don't post" : "Don't send") : pick.text;
     return pick.custom;
   };
   const extras = chrome.extras?.(d) ?? {};

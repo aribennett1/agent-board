@@ -1,5 +1,4 @@
-import { useRef, useState } from "react";
-import { GrowingTextarea } from "./GrowingTextarea";
+import { DraftEditor } from "./DraftEditor";
 import { decodeEntities, postText } from "./entities";
 import type { ReviewComment, ReviewDraft } from "./data/types";
 import type { ReviewAction } from "./delivery";
@@ -16,18 +15,12 @@ export type ReviewLocal = {
   at?: string;
 };
 
-// Icons that keep the two destinations apart: a chat bubble for Assistant, the GitHub mark for GitHub.
+// The chat bubble marks a note to the assistant (the GitHub post button is the shared DraftEditor).
 export const ChatIcon = () => (
   <svg className="btn-icon" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="currentColor">
     <path d="M2 3.5A1.5 1.5 0 0 1 3.5 2h9A1.5 1.5 0 0 1 14 3.5v6a1.5 1.5 0 0 1-1.5 1.5H7l-3.2 2.6A.5.5 0 0 1 3 13.2V11h0.5A1.5 1.5 0 0 1 2 9.5z" />
   </svg>
 );
-export const GitHubIcon = () => (
-  <svg className="btn-icon" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="currentColor">
-    <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z" />
-  </svg>
-);
-const POST_TIP = "Posts this comment on the PR on GitHub, where the author and everyone can see it.";
 const BOT_TIP = "A private note to Assistant. Nothing is posted on GitHub.";
 
 // The status line under a comment after an action, e.g. "Posted to GitHub · view" or "Skipped · deleted on GitHub".
@@ -107,20 +100,13 @@ function CommentCard({
   locals: ReviewLocals;
   onReview: OnReview;
 }) {
-  const [editing, setEditing] = useState(false);
   const body = postText(comment.body);
-  const [text, setText] = useState(body);
-  const editField = useRef<HTMLTextAreaElement>(null);
   const local = locals[reviewKey(draft, comment.id)];
   const status = commentStatus(draft, comment, locals);
   const sending = local?.status === "sending";
   // His note is with the assistant: no Post, Skip or note box until the draft is rewritten.
   const waiting = status === "pending" && !findingOnEricsTurn(comment);
   const where = comment.line ? `${comment.path}:${comment.line}` : comment.path;
-  const post = async (edited?: string) => {
-    const ok = await onReview(draft, comment, "post", edited);
-    if (ok) setEditing(false);
-  };
   return (
     <CardShell
       id={`review:${reviewKey(draft, comment.id)}`}
@@ -140,93 +126,34 @@ function CommentCard({
         </>
       }
     >
-      {editing ? (
-        <GrowingTextarea
-          ref={editField}
-          className="composer-input edit-input"
-          aria-label="Edit comment"
-          value={text}
-          rows={10}
-          onChange={setText}
+      {comment.context?.trim() ? (
+        <div className="comment-context-block">
+          <span className="comment-context-label">For you, not posted</span>
+          <Markdown text={comment.context} className="md review-context" />
+        </div>
+      ) : status === "pending" ? (
+        <p className="comment-context-missing" role="status">No context from the bot</p>
+      ) : null}
+      {status === "pending" && !waiting ? (
+        <DraftEditor
+          id={`review-text-${reviewKey(draft, comment.id)}`}
+          draft={body}
+          label="Will post"
+          ariaLabel="Comment to post"
+          sendLabel={sending && local?.action === "post" ? "Posting..." : "Post to GitHub"}
+          declineLabel="Skip"
+          sendClassName="btn-github"
+          busy={sending}
+          error={local?.status === "failed" ? "Could not send, try again" : local?.status === "closed" ? "Not delivered: card closed" : undefined}
+          rows={5}
+          actionsExtra={local?.status === "queued" ? <span className="review-flag">Queued</span> : undefined}
+          onSend={(text) => void onReview(draft, comment, "post", text)}
+          onDecline={() => void onReview(draft, comment, "skip")}
         />
       ) : (
-        <>
-          {comment.context?.trim() ? (
-            <div className="comment-context-block">
-              <span className="comment-context-label">For you, not posted</span>
-              <Markdown text={comment.context} className="md review-context" />
-            </div>
-          ) : status === "pending" ? (
-            <p className="comment-context-missing" role="status">No context from the bot</p>
-          ) : null}
-          <div className="will-post-block">
-            <span className="will-post-label">Will post</span>
-            <Markdown text={body} className="md review-body" />
-          </div>
-        </>
-      )}
-      {status === "pending" && !waiting && (
-        <div className="review-actions">
-          {editing ? (
-            <>
-              <button
-                type="button"
-                className="btn small btn-github"
-                title={POST_TIP}
-                disabled={sending || !text.trim()}
-                onClick={() => void post(text.trim())}
-              >
-                <GitHubIcon />
-                {sending ? "Posting..." : "Post edited to GitHub"}
-              </button>
-              <button
-                type="button"
-                className="btn ghost small"
-                disabled={sending}
-                onClick={() => {
-                  setEditing(false);
-                  setText(body);
-                }}
-              >
-                Cancel
-              </button>
-            </>
-          ) : (
-            <>
-              <button
-                type="button"
-                className="btn small btn-github"
-                title={POST_TIP}
-                disabled={sending}
-                onClick={() => void post()}
-              >
-                <GitHubIcon />
-                {sending && local?.action === "post" ? "Posting..." : "Post to GitHub"}
-              </button>
-              <button
-                type="button"
-                className="btn ghost small"
-                disabled={sending}
-                title="Don't post this comment. Nothing goes to GitHub."
-                onClick={() => void onReview(draft, comment, "skip")}
-              >
-                Skip
-              </button>
-              <button
-                type="button"
-                className="btn ghost small"
-                disabled={sending}
-                onClick={() => setEditing(true)}
-              >
-                Edit
-              </button>
-            </>
-          )}
-          {local?.status === "queued" && <span className="review-flag">Queued</span>}
-          {local?.status === "closed" && <span className="review-flag bad">Not delivered: card closed</span>}
-          {local?.status === "failed" && (
-            <span className="review-flag bad">Could not send, try again</span>
-          )}
+        <div className="will-post-block">
+          <span className="will-post-label">Will post</span>
+          <Markdown text={body} className="md review-body" />
         </div>
       )}
       {status !== "skipped" && !waiting && (

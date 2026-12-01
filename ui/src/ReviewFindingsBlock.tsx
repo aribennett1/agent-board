@@ -41,6 +41,8 @@ export function FindingStatusLine({
 }
 
 import { revisionOf } from "./cardLifecycle";
+import { DraftEditor } from "./DraftEditor";
+import { postText } from "./entities";
 import { Markdown } from "./markdown";
 import { CollapseChevron, useCollapsed } from "./collapse";
 import { NoteBox } from "./ItemExpand";
@@ -169,30 +171,34 @@ export function FindingDraft({
       ) : !closed ? (
         <p className="comment-context-missing" role="status">No context from the bot</p>
       ) : null}
-      <div className="will-post-block">
-        <span className="will-post-label">Will post</span>
-        <div className="post-text-box">
-          <Markdown text={finding.body} className="md" />
+      {closed ? (
+        <div className="will-post-block">
+          <span className="will-post-label">Will post</span>
+          <div className="post-text-box">
+            <Markdown text={finding.body} className="md" />
+          </div>
         </div>
-      </div>
+      ) : (
+        <DraftEditor
+          id={`finding-text-${cardId}-${finding.n}`}
+          draft={postText(finding.body)}
+          label="Will post"
+          ariaLabel={`Comment #${finding.n} to post`}
+          sendLabel={busy === "post" ? "Posting..." : "Post"}
+          declineLabel={busy === "skip" ? "Sending..." : "Don't post"}
+          sendClassName="btn-github"
+          busy={Boolean(busy)}
+          error={error ? "Could not send, try again" : undefined}
+          rows={4}
+          onSend={(t) => void send("post", t)}
+          onDecline={() => void send("skip")}
+        />
+      )}
       {finding.answer_to_question ? (
         <FindingStatusLine status={finding.status} postedUrl={finding.posted_url} note={finding.note} />
       ) : null}
       {!closed && (
         <>
-          <div className="finding-actions" role="group" aria-label={`Finding #${finding.n}`}>
-            <button type="button" className="btn" disabled={Boolean(busy)} onClick={() => void send("post")}>
-              {busy === "post" ? "Sending to assistant..." : "Post"}
-            </button>
-            <button type="button" className="btn" disabled={Boolean(busy)} onClick={() => void send("skip")}>
-              {busy === "skip" ? "Sending to assistant..." : "Don't post"}
-            </button>
-          </div>
-          {error && (
-            <p className="review-flag bad" role="alert">
-              Could not send, try again
-            </p>
-          )}
           <NoteBox
             draftKey={`finding:${cardId}:${finding.n}`}
             label="Or write your own words"

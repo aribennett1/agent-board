@@ -10,7 +10,8 @@ import { GhApiError } from '../src/gh.ts';
 import { anchorOf, autoPostEnabled, classify, commentRequest, type GhRunner } from '../src/review-auto-post.ts';
 import { _resetTelemetryForTests, closeTelemetry } from '../src/telemetry.ts';
 import { runReport, telemetryHealthJson } from '../src/telemetry-reports.ts';
-import { env } from './helpers.ts';
+import { spawnSync } from 'node:child_process';
+import { abEnv, env } from './helpers.ts';
 
 // Synthetic fixtures only; gh and the QA webhook are mocks. Nothing here reaches GitHub or the live databases.
 const HOOK = { url: 'https://hooks.example.test/qa', auth: 'Bearer test' };
@@ -280,18 +281,72 @@ test("Don't post wakes nobody and a note still goes to QA; nothing is posted", a
   assert.equal(e.qa.some((q) => 'auto_post_failed' in q), false);
 });
 
-test('an edited Post goes to QA as today, and the sweep never posts the stored text for it', async () => {
+const EDITED = 'What do you think about my own wording here?\n\n```suggestion\n        $order->save();\n```';
+
+test('an edited Post saves his text on the row and the board posts exactly that text; QA is not woken', async () => {
   const e = setup(rowBoard([row('c1')]));
-  const at = new Date(Date.now() - 5 * 60_000).toISOString();
-  await e.tap({ ...e.rowTap('c1', 'post', at), text: 'What do you think about my edit?', edited: true });
-  assert.equal(e.gh.posts().length, 0);
+  const r = await e.tap({ ...e.rowTap('c1'), text: EDITED, edited: true });
+  assert.equal(r.status, 200);
+  const [post] = e.gh.posts();
+  assert.equal(JSON.parse(post.input!).body, EDITED);
+  const c = e.rowOf('c1');
+  assert.equal(c.body, EDITED, 'the row now holds the approved text');
+  assert.equal(c.status, 'posted');
+  assert.equal(c.answered.action, 'post');
+  assert.equal(c.answered.edited, true);
+  assert.equal(c.answered.final_text, true);
+  assert.equal(c.answered.from, BODY, "QA's draft is kept as the original");
+  assert.equal(e.qa.length, 0);
+});
+
+test('an edited Post on a card finding is the same row and posts the same way', async () => {
+  const e = setup(cardBoard([{}]));
+  await e.tap({ ...e.cardTap(1), text: EDITED, edited: true });
+  assert.equal(JSON.parse(e.gh.posts()[0].input!).body, EDITED);
+  assert.equal(e.rowOf('c1').body, EDITED);
+  assert.equal(e.rowOf('c1').status, 'posted');
+  assert.equal(e.qa.length, 0);
+});
+
+test('a failed edited post wakes QA with the edited text; the saved row keeps it for a retry', async () => {
+  const e = setup(rowBoard([row('c1')]), { gh: mockGh({ fail: (c) => (c.args.includes('POST') ? new GhApiError('HTTP 422 line not in diff', 422) : null) }) });
+  await e.tap({ ...e.rowTap('c1'), text: EDITED, edited: true });
   assert.equal(e.qa.length, 1);
-  assert.equal(e.qa[0].edited, true);
-  assert.equal(e.rowOf('c1').answered?.edited, true);
-  await e.app.autoPost.sweep();
+  assert.equal(e.qa[0].body, EDITED);
+  assert.equal(e.qa[0].auto_post_failed.reason, 'line_not_in_diff');
+});
+
+test('an edited answer from before the row kept his text (no final_text) stays with QA: the sweep never posts the old body', async () => {
+  const old = new Date(Date.now() - 5 * 60_000).toISOString();
+  const e = setup(rowBoard([row('c1', { answered: { at: old, action: 'post', edited: true }, auto_post: { state: 'posting', at: old, attempt: 1 } })]));
+  assert.equal(await e.app.autoPost.sweep(), 0);
   await e.app.autoPost.idle();
   assert.equal(e.gh.posts().length, 0);
-  assert.equal(e.qa.length, 1);
+  assert.equal(e.rowOf('c1').status, 'pending');
+  // A tap payload for such a row (no text saved) is QA's, as before.
+  const legacy = setup(rowBoard([row('c1', { answered: { at: old, action: 'post', edited: true } })]));
+  await legacy.tap({ ...legacy.rowTap('c1', 'post', new Date(Date.parse(old) - 1000).toISOString()), edited: true });
+  assert.equal(legacy.gh.posts().length, 0);
+});
+
+test('after an edited Post, a QA pass that re-sends its original draft is the same answered comment, not a new unanswered one', async () => {
+  const e = setup(rowBoard([row('c1', { body: BODY2 })]));
+  await e.tap({ ...e.rowTap('c1'), text: EDITED, edited: true });
+  const ab = spawnSync(process.execPath, ['bin/ab.mjs', 'reviews', JSON.stringify([{ repo: 'rows-backend', pr: 2001, verdict: 'x', comments: [row('c1', { body: BODY2 })] }]), '--no-gh'], { env: { ...abEnv(), AGENT_BOARD_DB: e.dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1', AB_FILE: '' }, encoding: 'utf8' });
+  assert.equal(ab.status, 0, ab.stderr);
+  const c = e.rowOf('c1');
+  assert.equal(c.body, EDITED);
+  assert.equal(c.status, 'posted');
+  assert.equal(c.answered.final_text, true);
+  assert.equal(e.stored().reviews[0].comments.length, 1);
+  // A re-raised card finding with the original body also lands on that row instead of adding one.
+  const board = e.stored();
+  board.decisions = [{ id: 'qa-2001-drafts', title: 'Drafts', group: '#2001', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2001', question: 'Which?', options: [], post_comments: [{ label: '#1', n: 1, path: PATH, line: 20, severity: 'low', body: BODY2, status: 'pending' }] }];
+  const { storeRows } = await import('../src/review-rows.ts');
+  storeRows(board);
+  assert.equal(board.reviews[0].comments.length, 1);
+  assert.equal(board.reviews[0].comments[0].body, EDITED);
+  assert.equal(board.reviews[0].comments[0].status, 'posted');
 });
 
 test('AUTO_POST_REVIEWS=0 falls back to waking QA with the answer, as before', async () => {

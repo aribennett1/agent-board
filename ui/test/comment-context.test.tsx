@@ -21,16 +21,19 @@ describe("drafted comment context", () => {
     render(<ReviewDrafts draft={draft} locals={{}} onReview={onReview} />);
     const block = document.querySelector(".comment-context-block")!;
     expect(block.textContent).toMatch(/For you, not posted.*STORY-FOR-ERIC/);
-    expect(document.querySelector(".will-post-block")!.textContent).toMatch(/Will post.*ASK-TEXT/);
-    expect(document.querySelector(".will-post-block")!.textContent).not.toMatch(/STORY/);
+    const box = document.querySelector<HTMLTextAreaElement>(".draft-box textarea")!;
+    expect(document.querySelector(".draft-box")!.textContent).toMatch(/Will post/);
+    expect(box.value).toBe("What do you think about ASK-TEXT?");
+    expect(box.value).not.toMatch(/STORY/);
     fireEvent.click(screen.getByRole("button", { name: /Post to GitHub/ }));
-    expect(onReview).toHaveBeenCalledWith(draft, draft.comments[0], "post", undefined);
+    // Post always sends the text in the field (here the draft as it was).
+    expect(onReview).toHaveBeenCalledWith(draft, draft.comments[0], "post", "What do you think about ASK-TEXT?");
   });
 
   it("a finding on a card shows its context apart from Will post", () => {
     render(<FindingDraft cardId="card-1" finding={{ n: 1, label: "#1 Foo", path: "app/A.php", line: 4, context: "CARD-STORY", body: "CARD-ASK" }} onAnswer={vi.fn(async () => true)} />);
     expect(document.querySelector(".comment-context-block")!.textContent).toMatch(/CARD-STORY/);
-    expect(document.querySelector(".will-post-block")!.textContent).not.toMatch(/CARD-STORY/);
+    expect(document.querySelector<HTMLTextAreaElement>(".draft-box textarea")!.value).toBe("CARD-ASK");
   });
 });
 
