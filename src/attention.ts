@@ -23,7 +23,7 @@ import { emit } from './telemetry.ts';
 type Json = Record<string, any>;
 
 export const GRACE_MS = 30 * 60_000;
-export const ENGINEER_INSTRUCTION = 'Eric\'s PR needs work and no card covers it. Do the work yourself: make local fixes, then raise a push-OK card (you never push without Eric\'s OK). If a review comment needs Eric\'s call, raise a question card instead. Do not reply to Eric outside the board.';
+export const ENGINEER_INSTRUCTION = 'Eric\'s PR needs work and no card covers it. Do the work yourself: make local fixes, then raise a push-OK card (you never push without Eric\'s OK). If a review comment needs Eric\'s call, raise a question card instead. Do not reply to Eric outside the board. Whenever you act on a PR, record who it waits on: ab pr-status <pr> --waiting-on <eric|product|qa|ci|base|engineer|reviewers> --note "one line".';
 const BOT_AUTHOR = /^(cursor|claude|copilot|github-actions|linear-code|dev-server-coolify-notfications)$|\[bot\]$/i;
 const THREAD_BODY_CLIP = 300;
 const MAX_THREADS = 10;

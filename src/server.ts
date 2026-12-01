@@ -19,6 +19,7 @@ import { mountUi, uiBuild, type UiOptions } from './ui-routes.ts';
 import { httpTelemetry } from './telemetry-board.ts';
 import { telemetryHealthJson } from './telemetry-reports.ts';
 import { startPoller } from './gh.ts';
+import { DIGEST_EVERY_MS, runMyPrDigest } from './my-pr-digest.ts';
 
 // shortcut: no auth here; run the board behind an auth proxy (e.g. Cloudflare Access) and never expose it directly. Linear signatures are not verified yet; add before exposing.
 
@@ -190,6 +191,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   startSlackReplyTimer(db, { token: loadSlackToken(), send: makeSlackReplySend(db, { envFile }) });
   // Post answers the board could not finish (restart mid-post, a board write that failed): adopt or post, QA only on failure (src/review-auto-post.ts).
   startPoller('review-auto-post', () => app.autoPost.sweep(), 60_000);
+  // One 9 AM ET weekday notice of the PRs waiting on Eric. Off unless AB_MY_PR_DIGEST=1; wakes no bot (src/my-pr-digest.ts).
+  startPoller('my-pr-digest', async () => void runMyPrDigest(db, new Date(), { planner: loadPlannerGlanceConfig(process.env, cfg.dbPath) }), DIGEST_EVERY_MS);
   // the save script: settle batches every 10s (shadow mode sender: logs only)
   setInterval(() => runWake(db, { ...clock, send: printSender }), 10_000);
 }

@@ -38,7 +38,7 @@ import { Conversation } from "./Conversation";
 import { Badge } from "./Badge";
 import { Notifications } from "./Notifications";
 import { MyPrs, MyTickets, OthersPrs, PlannerTickets } from "./LiveLists";
-import { counts as feedCounts, plannerCount, prIdentity, type FeedPr, type FeedTicket } from "./liveLists";
+import { counts as feedCounts, plannerCount, type FeedPr, type FeedTicket } from "./liveLists";
 import { buildTopics, openCount, type Topic } from "./topics";
 import type { Ask, ReplyQuestion } from "./data/types";
 import {
@@ -1038,24 +1038,6 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
   };
   const topics = buildTopics(convoBoard, itemIndex, (d) => openDecisions.some((x) => x.id === d.id));
   const openQs = openCount(topics);
-  const needsYouPrs = new Set<string>();
-  const addPr = (s?: string | null) => { const k = prIdentity(s); if (k) needsYouPrs.add(k); };
-  for (const t of topics) {
-    if (!t.open.length) continue;
-    for (const k of t.keys) addPr(k);
-    for (const q of t.open) {
-      addPr(q.decision?.card_ref);
-      addPr(q.decision?.group);
-      addPr(q.decision?.glance?.pr?.link);
-      if (q.decision?.glance?.pr?.number) addPr(`${q.decision.glance.pr.repo ?? ""}#${q.decision.glance.pr.number}`);
-    }
-  }
-  for (const d of openDecisions) {
-    addPr(d.card_ref);
-    addPr(d.group);
-    addPr(d.glance?.pr?.link);
-    if (d.glance?.pr?.number) addPr(`${d.glance.pr.repo ?? ""}#${d.glance.pr.number}`);
-  }
   // Eric's turn items: every open question on a topic plus every open card. A new one plays its bot's sound.
   const turnItems = [
     ...topics.flatMap((t) => t.open.map((q) => ({ key: q.uid, bot: q.raisedBy ?? t.raisedBy }))),
@@ -1282,7 +1264,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
         {/* My tickets is hidden for now. Re-enable: add it back to the nav and BOARD_VIEWS, and set LINEAR_FEED_ENABLED. */}
         {view === "tickets" && <MyTickets items={(board.glance.tickets ?? []) as unknown as FeedTicket[]} meta={board.feed ?? undefined} />}
         {view === "planner" && <PlannerTickets items={board.glance.planner ?? []} linear={board.glance.planner_linear} />}
-        {view === "mine" && <MyPrs items={(board.glance.mine ?? []) as unknown as FeedPr[]} meta={board.feed ?? undefined} x={{ needsYou: (p) => needsYouPrs.has(`${p.repo}/${p.number}`.toLowerCase()) }} />}
+        {view === "mine" && <MyPrs items={(board.glance.mine ?? []) as unknown as FeedPr[]} meta={board.feed ?? undefined} />}
         {view === "others" && <OthersPrs
             items={(board.glance.others ?? []) as unknown as FeedPr[]}
             meta={board.feed ?? undefined}
