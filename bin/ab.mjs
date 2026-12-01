@@ -880,7 +880,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (args.length) dieRefuse(2, sayCmd + ": unexpected argument " + args[0] + " (usage: ab " + sayCmd + " --bot <name> --text \"...\" [--title \"short complete line\"] [--ref <card id, PR/ticket link, or wake item key>] [--next \"1:15 PM ET\"])", "say_usage");
   if (!BOARD_BOTS.has(sayBot)) dieRefuse(2, sayCmd + ": --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> is required", sayBot === undefined ? "no_bot" : "bad_bot");
   adoptBot(sayBot);
-  if (typeof sayText !== "string" || !sayText.trim()) dieRefuse(2, sayCmd + ": --text is required (what you want Eric to know)", "say_no_text");
+  // An empty --text usually means an unset shell variable (--text "$MSG"): Engineer say refused, argv 77 bytes, Dec 1 2026 6 PM. Say so, so the retry fixes the cause.
+  if (typeof sayText !== "string" || !sayText.trim()) dieRefuse(2, sayCmd + ": --text is required (what you want Eric to know)" + (typeof sayText === "string" ? "; it arrived empty, likely an unset or empty shell variable: write the text inline in single quotes in the same command" : ""), "say_no_text");
   // Bare ticket ids and PR numbers are linked here, not refused: a PR number takes the --ref's repo, else rows-backend (Dec 1 2026 Engineer refusal).
   // An over-long prose paragraph is split at sentence ends, not refused (Engineer say refused for 294 chars, Dec 1 2026), same as raise context.
   const text = splitLongParagraphs(linkBarePrs(linkBareTickets(fenceBareCode(sayText.trim())), refRepo(sayRef ?? sayLink) ?? "rows-backend"));
