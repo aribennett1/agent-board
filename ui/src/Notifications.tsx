@@ -50,8 +50,8 @@ async function postClear(body: { id: number } | { all: true } | { ids: number[] 
   }
 }
 
-const initial = (bot: string) => (bot.trim()[0] ?? "?").toUpperCase();
-const avatarClass = (bot: string) => (isBoardBot(bot) ? botPillClass(bot).replace("bot-pill ", "") : "bot-pill-grok");
+export const initial = (bot: string) => (bot.trim()[0] ?? "?").toUpperCase();
+export const avatarClass = (bot: string) => (isBoardBot(bot) ? botPillClass(bot).replace("bot-pill ", "") : "bot-pill-grok");
 
 /** The text left to show under a title line: the title is the text's own first sentence, so it is not repeated. A cut title
  *  (ends with an ellipsis) continues the body with one. Text that does not start with the title is shown whole. */

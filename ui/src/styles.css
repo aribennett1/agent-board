@@ -3380,6 +3380,18 @@ mark { background: var(--c-fff1a8); padding: 0 2px; border-radius: 3px; }
 .notice-next, .notice-link, .notice-link a { margin: 3px 0 0; font-size: 11px; color: var(--muted); overflow-wrap: anywhere; min-width: 0; max-width: 100%; }
 .feed, .feed-list { min-width: 0; max-width: 100%; overflow-x: hidden; }
 
+/* Last post: one compact row per bot, derived by the server from stored rows. Colors come from variables, so dark mode follows. */
+.last-posts { flex: none; border-top: 1px solid var(--border); padding: 8px 0 6px; margin: 0 -4px; min-width: 0; }
+.last-posts-title { margin: 0; padding: 0 6px 5px; font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+.last-posts-list { list-style: none; margin: 0; padding: 0 4px; display: flex; flex-direction: column; gap: 4px; }
+.last-post { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.last-post-avatar { width: 20px; height: 20px; font-size: 10px; }
+.last-post-body { flex: 1; min-width: 0; line-height: 1.25; }
+.last-post-meta { display: flex; gap: 6px; align-items: baseline; margin: 0; font-size: 11px; color: var(--muted); white-space: nowrap; }
+.last-post-title { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: inherit; }
+a.last-post-title { color: var(--cobalt); text-decoration: none; }
+a.last-post-title:hover, a.last-post-title:focus-visible { text-decoration: underline; }
+
 
 /* Who raised a Conversation card or thread. One color per bot, small pill, top left. */
 .topic-head-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
