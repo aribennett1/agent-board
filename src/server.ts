@@ -186,7 +186,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   startPrWatchTimer(db, makePrWatchSend(db, { envFile }));
   // New commits on teammate PRs Eric is asked to review: one batched QA wake per tick, once per head SHA (src/review-push-watch.ts). AB_REVIEW_PUSH_WATCH=0 turns it off.
   startReviewPushTimer(db, makeReviewPushSend(db, { envFile }));
-  // Replies to product Slack threads a bot posted in: wakes that bot. Off until AB_SLACK_BOT_TOKEN is set (src/slack-replies.ts).
+  // Replies to product Slack threads a bot posted in: wakes that bot. Reads with SLACK_USER_TOKEN, else AB_SLACK_BOT_TOKEN; off with neither, and Eric's own messages never wake a bot (src/slack-replies.ts).
   startSlackReplyTimer(db, { token: loadSlackToken(), send: makeSlackReplySend(db, { envFile }) });
   // Post answers the board could not finish (restart mid-post, a board write that failed): adopt or post, QA only on failure (src/review-auto-post.ts).
   startPoller('review-auto-post', () => app.autoPost.sweep(), 60_000);

@@ -31,6 +31,7 @@ export function SlackDraftBlock({
   }
   if (!slack) return null;
   const channel = slack.channel;
+  const sent = decision.slack_posted?.via === "board" ? decision.slack_posted : undefined;
   // His note clears the card like any answer (src/card-lifecycle.ts); the bot's re-raise brings it back fresh.
   const sendNote = () => {
     if (!note.trim()) return;
@@ -61,14 +62,33 @@ export function SlackDraftBlock({
           aria-label="Slack message"
         />
       </div>
-      <div className="slack-actions">
-        <button type="button" className="btn" disabled={!text.trim()} onClick={() => onAnswer({ action: "send", text })}>
-          Send to Slack
-        </button>
-        <button type="button" className="btn ghost" onClick={() => onAnswer({ action: "decline" })}>
-          Don't send
-        </button>
-      </div>
+      {sent ? (
+        <p className="slack-sent">
+          Sent to Slack
+          {sent.permalink && (
+            <>
+              {" · "}
+              <Link href={sent.permalink}>Open message</Link>
+            </>
+          )}
+        </p>
+      ) : (
+        <>
+          {decision.slack_error && (
+            <p className="slack-error" role="alert">
+              {decision.slack_error.message}
+            </p>
+          )}
+          <div className="slack-actions">
+            <button type="button" className="btn" disabled={!text.trim()} onClick={() => onAnswer({ action: "send", text })}>
+              Send to Slack
+            </button>
+            <button type="button" className="btn ghost" onClick={() => onAnswer({ action: "decline" })}>
+              Don't send
+            </button>
+          </div>
+        </>
+      )}
       {/* Tell the bot what to change: delivered as a revise request, never posted to Slack. */}
       <form
         className="custom slack-revise"

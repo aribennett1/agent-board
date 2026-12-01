@@ -6,8 +6,9 @@ import { isBoardBot, type BoardBot } from '../ui/src/raisedBy.ts';
 import { startPoller } from './gh.ts';
 
 // Wakes the bot that posted a product Slack message when someone replies in its thread.
-// - The board has no Slack login. This is off unless AB_SLACK_BOT_TOKEN (a Slack app bot token) is set; with no token it does nothing
-//   and says so once. The token is only sent to slack.com and never logged.
+// - It reads with SLACK_USER_TOKEN (Eric's user token, the one Slack Send posts with) when set, else AB_SLACK_BOT_TOKEN (a Slack app bot token);
+//   with neither it is off, does nothing and says so once. The token is only sent to slack.com and never logged.
+//   With a user token the messages Eric sent himself (auth.test says who the token is) are not replies: only other people's wake the bot.
 // - Threads come from cards with slack_posted (ab slack-posted <card-id> --channel C… --ts …). Every 10 minutes each one posted in
 //   the last 14 days is read with conversations.replies; a reply that is not from a bot and is newer than the last one handed over
 //   wakes the posting bot through sendWake (so wake-until-acted in src/rewake.ts follows it). slack_reply_seen holds the newest ts handed over.
@@ -36,7 +37,21 @@ export type SlackReplyPayload = {
 };
 export type SlackReplyDeps = { token: string | null; fetchImpl?: SlackFetch; send: (p: SlackReplyPayload) => Promise<boolean> };
 
-export const loadSlackToken = (env: Record<string, string | undefined> = process.env): string | null => env.AB_SLACK_BOT_TOKEN?.trim() || null;
+export const loadSlackToken = (env: Record<string, string | undefined> = process.env): string | null => env.SLACK_USER_TOKEN?.trim() || env.AB_SLACK_BOT_TOKEN?.trim() || null;
+
+const selfIds = new Map<string, string>();
+/** The Slack user a user token belongs to (cached); null for a bot token, whose own messages carry bot_id, or when Slack cannot say. */
+async function selfOf(token: string, fetchImpl: SlackFetch): Promise<string | null | undefined> {
+  if (token.startsWith('xoxb-')) return null;
+  const known = selfIds.get(token);
+  if (known) return known;
+  try {
+    const r = await fetchImpl('https://slack.com/api/auth.test', { method: 'GET', headers: { Authorization: `Bearer ${token}` } });
+    const j = r.ok ? await r.json() : null;
+    if (j?.ok && typeof j.user_id === 'string' && j.user_id) return selfIds.set(token, j.user_id).get(token);
+  } catch { /* undefined below */ }
+  return undefined;
+}
 
 let saidOff = false;
 
@@ -48,7 +63,7 @@ const clip = (s: unknown) => {
 /** One check of every recorded thread. Returns the card ids whose bot was woken. Never throws. */
 export async function checkSlackReplies(db: DatabaseSync, now: Date, deps: SlackReplyDeps): Promise<string[]> {
   if (!deps.token) {
-    if (!saidOff) console.log('slack-replies: off (AB_SLACK_BOT_TOKEN is not set); product thread replies are not watched');
+    if (!saidOff) console.log('slack-replies: off (SLACK_USER_TOKEN and AB_SLACK_BOT_TOKEN are not set); product thread replies are not watched');
     saidOff = true;
     return [];
   }
@@ -60,6 +75,11 @@ export async function checkSlackReplies(db: DatabaseSync, now: Date, deps: Slack
     cards = row ? (hydrateRows(JSON.parse(row.json)).decisions ?? []) : [];
   } catch { /* an unreadable board means nothing to check */ }
   const woke: string[] = [];
+  const self = cards.some((d) => d?.slack_posted?.ts) ? await selfOf(deps.token, fetchImpl) : null;
+  if (self === undefined) {
+    console.error('slack-replies: could not tell whose token this is; checking again next time');
+    return [];
+  }
   for (const d of cards) {
     const p = d?.slack_posted;
     const bot = p?.by ?? d?.raised_by;
@@ -79,7 +99,7 @@ export async function checkSlackReplies(db: DatabaseSync, now: Date, deps: Slack
       console.error(`slack-replies: could not read the thread for ${d.id}`);
       continue;
     }
-    const fresh = msgs.filter((m) => typeof m?.ts === 'string' && Number(m.ts) > Number(seen) && m.ts !== p.ts && !m.bot_id && m.subtype !== 'bot_message');
+    const fresh = msgs.filter((m) => typeof m?.ts === 'string' && Number(m.ts) > Number(seen) && m.ts !== p.ts && !m.bot_id && m.subtype !== 'bot_message' && !(self && m.user === self));
     if (!fresh.length) continue;
     const payload: SlackReplyPayload = {
       event: 'slack.reply', to_bot: bot, item_key: `decision:${d.id}`, card_id: d.id, channel: p.channel, thread_ts: p.ts, permalink: p.permalink ?? null,

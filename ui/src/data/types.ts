@@ -122,7 +122,7 @@ export type Answer = Choice & {
   answered_at: string;
 };
 
-// A Slack message waiting for Eric to send or decline. A bot must not post it until he taps Send.
+// A Slack message waiting for Eric to send or decline. The board posts it when he taps Send; a bot never does.
 export type SlackDraft = {
   channel_id: string;
   channel: string;
@@ -136,6 +136,10 @@ export type Decision = {
   // slack_draft: a Slack message preview with Send to Slack / Don't send. Missing means an ordinary decision.
   kind?: "slack_draft";
   slack?: SlackDraft;
+  // Where the board posted his Send (via "board"), or where a bot says it posted the message some other way.
+  slack_posted?: { channel: string; ts: string; permalink?: string; via?: "board" };
+  // The board's last Send failed: the message is shown on the card, which stays open for another tap.
+  slack_error?: { message: string; at: string; maybe_posted?: boolean };
   // His note parked with the bot (a revise note on a draft card): the card is cleared from his turn and the board until
   // the bot re-raises it with a changed ask, which brings it back fresh (src/card-lifecycle.ts). Never an answer or a Send.
   pending_bot?: { at: string; note: string };

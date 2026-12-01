@@ -97,6 +97,7 @@ function isClosed(db: DatabaseSync, b: Json, a: Json, it: Item): boolean {
   if (it.key.startsWith('decision:')) {
     const id = it.key.slice('decision:'.length);
     if (!it.card || it.card.superseded_by) return true;
+    if (it.card.slack_posted?.via === 'board') return true; // the board posted his Send itself; there is nothing for the bot to act on
     const t = db.prepare('SELECT json FROM ui_tombstones WHERE card_id = ? ORDER BY id DESC LIMIT 1').get(id) as { json: string } | undefined;
     if (t && !JSON.parse(t.json).restored) return true;
     const ref = typeof a.ref === 'string' ? a.ref : '';

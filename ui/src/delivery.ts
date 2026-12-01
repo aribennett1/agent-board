@@ -40,7 +40,7 @@ export type WebhookPayload = {
   answered_at: string;
   // The bot the answer is sent to (the card's author, or the one picked beside the send button).
   to_bot?: string;
-  // Draft cards (Slack today): "send" posts this exact text once; "decline" means do not post; "revise" means do not post,
+  // Draft cards (Slack today): "send" has the board post this text to Slack once; "decline" means do not post; "revise" means do not post,
   // rewrite the draft from his note (text, verbatim) and re-raise the same card. A revise is never a final answer.
   action?: DraftAction;
   text?: string;

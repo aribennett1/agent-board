@@ -3276,6 +3276,8 @@ mark { background: var(--c-fff1a8); padding: 0 2px; border-radius: 3px; }
 .slack-thread-link:hover { color: #f3e8ff; }
 .slack-text-label { display: block; padding: 8px 12px 0; font-size: 12px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); }
 .slack-text { display: block; width: 100%; border: 0; padding: 8px 12px 12px; font-family: inherit; font-size: 14.5px; line-height: 1.45; background: var(--surface); color: var(--text); outline: none; }
+.slack-sent { margin: 0; font-size: 13.5px; font-weight: 600; }
+.slack-error { margin: 0; padding: 8px 12px; border: 1px solid var(--warn-line); border-radius: 8px; background: var(--warn-bg); color: var(--warn-text); font-size: 13.5px; }
 .slack-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .sha-chip { display: inline-block; margin-right: 0.4rem; padding: 0.1rem 0.45rem; border-radius: 999px; font-size: 0.75rem; background: var(--accent-soft); color: var(--c-334155); }
 .sha-chip code { font-family: var(--code); }

@@ -70,18 +70,22 @@
 //                                                      -> {"ok","board":"live","card":{...,"section":"assistant","bot","rule",
 //                                                      "seen","proposed_fix","decision_id",...}}
 //   ab slack-posted <card-id> --channel C… --ts 1234.5678 [--permalink https://…] [--bot <name>]
-//                                                      after posting an approved slack-draft: records where it went (channel and
-//                                                      thread ts) on the card and in the log. The board shows "Waiting on product"
-//                                                      on the Planner ticket, and the Slack reply checker (src/slack-replies.ts,
-//                                                      off until AB_SLACK_BOT_TOKEN is set) watches the thread. -> {"ok","id","slack_posted"}
+//                                                      only for a message that went to Slack some other way (the board posts a Send
+//                                                      itself, so after a slack-draft card you never run this). Records where it went
+//                                                      on the card and in the log. The board shows "Waiting on product" on the
+//                                                      Planner ticket, and the Slack reply checker (src/slack-replies.ts, off until
+//                                                      SLACK_USER_TOKEN or AB_SLACK_BOT_TOKEN is set) watches the thread. -> {"ok","id","slack_posted"}
 //   ab slack-draft --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --id <id> --channel-id C… --channel "#name"
 //                                                      --text "..." --why "..." --group ROWS-1234 --card-ref <url>
 //                                                      [--thread ts] [--thread-link url] [--title "..."] [--priority high|medium|low]
 //                                                      [--text-file f]  or  ab slack-draft --bot QA '<json>'
 //                                                      raises a Slack draft card. Eric sees a preview, can edit the text, and
-//                                                      taps Send to Slack or Don't send. The answer payload is
-//                                                      {event:"decision.answered", action:"send"|"decline", text?, ...} and goes
-//                                                      to the raising bot, which posts that exact text once, and only after Send.
+//                                                      taps Send to Slack or Don't send. NEVER POST A SLACK DRAFT YOURSELF: when he taps
+//                                                      Send the board posts his text (edited or not) to Slack as him, and you then get
+//                                                      {event:"slack.sent", permalink, ts, text, ...}: it is already posted, do not post
+//                                                      it again and do not run ab slack-posted. If Slack fails, the card shows the error,
+//                                                      stays open for another tap, and you hear nothing. Don't send arrives as
+//                                                      {event:"decision.answered", action:"decline"}: post nothing.
 //                                                      action:"revise" (text = Eric's note, verbatim) means REVISE THE DRAFT,
 //                                                      DON'T SEND: post nothing, then re-raise the same id with a new slack.text.
 //                                                      His note clears the card from his turn and the board (pending_bot) until
@@ -90,7 +94,7 @@
 //                                                      (ab reply decision:<id> "...") without rewriting the draft hands the finding
 //                                                      back to Eric, so use --status working to keep it parked.
 //                                                      slack.text must start with "This is Eric's bot posting on his behalf."
-//                                                      A bot must never post to Slack without this card's Send answer.
+//                                                      A bot must never post a Slack draft; only the board posts it, after his Send.
 //                                                      Same group/card_ref/id-prefix rules as raise. -> {"ok","board":"live","card":{...}}
 //   ab notify --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." [--next "1:15 PM ET"] [--link url]
 //                                                      posts a short Markdown status note to the Notifications tab (starting work, a next-update time, a QA approval).
@@ -1264,7 +1268,7 @@ function slackDraftFromFlags(rest, bot) {
     title: title?.trim() || ("Slack message to " + name).slice(0, 60),
     context: why,
     question: "Send this message to " + name + "?",
-    what_happens_after: "If you send, " + bot + " posts this exact text to Slack once. If you don't, nothing is posted.",
+    what_happens_after: "If you send, the board posts this text (with your edits) to Slack as you, once, and tells " + bot + ". If you don't, nothing is posted.",
     priority: priority ?? "medium",
     group, card_ref: cardRef, options: [],
     slack: { channel_id: channelId, channel: name, text, ...(thread !== undefined ? { thread_ts: thread } : {}), ...(threadLink !== undefined ? { permalink: threadLink } : {}) },
@@ -1447,7 +1451,10 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   log({ op: "clear", id });
   console.log(JSON.stringify({ ok: true, status: "cleared", id }));
 } else if (cmd === "slack-posted") {
+  // --board is the board's own record after it posted a Send itself (src/slack-send.ts): it also clears any send error and stores the posted text.
   const channel = flag(args, "--channel"), ts = flag(args, "--ts"), permalink = flag(args, "--permalink"), by = flag(args, "--bot") ?? process.env.AGENT_BOT;
+  const viaBoard = args.includes("--board"); if (viaBoard) args.splice(args.indexOf("--board"), 1);
+  const postedText = flag(args, "--text");
   const id = args[0];
   if (!id || !channel || !ts || args.length !== 1) die(2, "usage: ab slack-posted <card-id> --channel C… --ts 1234.5678 [--permalink https://…] [--bot <name>]");
   if (!/^[CGD][A-Z0-9]{8,}$/i.test(channel)) die(2, "slack-posted: --channel must be a Slack channel id (starts with C, G or D)");
@@ -1456,10 +1463,24 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   lock(); const f = load(); const d = f.b.decisions.find((x) => x.id === id);
   if (!d) die(5, "no decision " + id + " on the board");
   if (!isSlackDraft(d)) die(2, "slack-posted: " + id + " is not a slack_draft card");
-  d.slack_posted = { channel, ts, ...(permalink !== undefined ? { permalink } : {}), at: new Date().toISOString(), ...(BOARD_BOTS.has(by) ? { by } : d.raised_by ? { by: d.raised_by } : {}) };
+  d.slack_posted = { channel, ts, ...(permalink !== undefined ? { permalink } : {}), at: new Date().toISOString(), ...(BOARD_BOTS.has(by) ? { by } : d.raised_by ? { by: d.raised_by } : {}), ...(viaBoard ? { via: "board", ...(postedText !== undefined ? { text: postedText } : {}) } : {}) };
+  if (viaBoard) delete d.slack_error;
   save(f, f.b);
   log({ op: "slack-posted", id, channel, ts, ...(permalink !== undefined ? { permalink } : {}) });
   console.log(JSON.stringify({ ok: true, id, slack_posted: d.slack_posted }));
+} else if (cmd === "slack-error") {
+  // ab slack-error <card-id> [--message "..."] [--maybe-posted]: the board's Send to Slack failed; the card shows the message and stays open.
+  // No --message clears it. --maybe-posted: Slack may have taken the message (a timeout), so the next Send looks for it before posting.
+  const maybe = args.includes("--maybe-posted"); if (maybe) args.splice(args.indexOf("--maybe-posted"), 1);
+  const message = flag(args, "--message"), id = args[0];
+  if (!id || args.length !== 1) die(2, "usage: ab slack-error <card-id> [--message \"...\"] [--maybe-posted]");
+  lock(); const f = load(); const d = f.b.decisions.find((x) => x.id === id);
+  if (!d) die(5, "no decision " + id + " on the board");
+  if (!isSlackDraft(d)) die(2, "slack-error: " + id + " is not a slack_draft card");
+  if (message === undefined) delete d.slack_error; else d.slack_error = { message: message.slice(0, 300), at: new Date().toISOString(), ...(maybe ? { maybe_posted: true } : {}) };
+  save(f, f.b);
+  log({ op: "slack-error", id, cleared: message === undefined });
+  console.log(JSON.stringify({ ok: true, id, slack_error: d.slack_error ?? null }));
 } else if (cmd === "restore") {
   const id = args[0];
   if (!id || args.length !== 1) die(2, "usage: ab restore <id>");
@@ -2417,5 +2438,5 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   log({ op: "project-refresh", milestones: r.milestones.length });
   console.log(JSON.stringify({ ok: true, milestones: r.milestones.length, totals, updated_at: updated }));
 } else {
-  die(2, "usage: ab raise|assistant|slack-draft|slack-posted|answer|heal-answers|read|context|prune|notify|clear|restore|priority|glance|mypr|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|backfill-stamps|backfill-titles|project-refresh (see header of " + process.argv[1] + ")");
+  die(2, "usage: ab raise|assistant|slack-draft|slack-posted|slack-error|answer|heal-answers|read|context|prune|notify|clear|restore|priority|glance|mypr|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|backfill-stamps|backfill-titles|project-refresh (see header of " + process.argv[1] + ")");
 }

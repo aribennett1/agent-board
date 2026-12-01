@@ -16,7 +16,7 @@ const decision: Decision = {
   card_ref: "https://linear.app/rows/issue/ROWS-5207/checkout-images",
   context: "QA finished the review and wants to post the result in the thread.",
   question: "Send this message to #qa-reviews?",
-  what_happens_after: "If you send, QA posts this exact text to Slack once. If you don't, nothing is posted.",
+  what_happens_after: "If you send, the board posts this text to Slack as you, once, and tells QA. If you don't, nothing is posted.",
   options: [],
   raised_by: "QA",
   created_at: "2026-11-26T20:00:00.000Z",
@@ -197,5 +197,23 @@ describe("Slack draft card: tell the bot what to change", () => {
     } finally {
       delete w.webkitSpeechRecognition;
     }
+  });
+});
+
+describe("Slack draft card: board Send states", () => {
+  it("shows the board's send error and keeps Send available", () => {
+    const d = { ...decision, slack_error: { message: "Slack refused it: channel_not_found", at: "2026-11-26T20:05:00.000Z" } };
+    render(<DecisionCard decision={d} index={1} onAnswer={vi.fn()} />);
+    expect(screen.getByRole("alert").textContent).toBe("Slack refused it: channel_not_found");
+    expect(screen.getByRole("button", { name: "Send to Slack" })).toBeTruthy();
+  });
+
+  it("shows Sent to Slack with the permalink once the board posted it", () => {
+    const d = { ...decision, slack_posted: { channel: "C01234567", ts: "1732650100.000100", permalink: "https://rows.example.test/archives/C01234567/p1732650100000100", via: "board" as const } };
+    render(<DecisionCard decision={d} index={1} onAnswer={vi.fn()} />);
+    expect(screen.getByText(/Sent to Slack/)).toBeTruthy();
+    expect((screen.getByRole("link", { name: "Open message" }) as HTMLAnchorElement).href).toBe(d.slack_posted.permalink);
+    expect(screen.queryByRole("button", { name: "Send to Slack" })).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

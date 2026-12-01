@@ -84,3 +84,31 @@ test('a refused wake or a Slack error leaves the reply for the next check; Shabb
   assert.deepEqual(await g.check(new Date('2026-11-27T19:00:00Z')), []); // Fri 2 PM ET
   assert.equal(g.calls.length, 0);
 });
+
+test('SLACK_USER_TOKEN is preferred over AB_SLACK_BOT_TOKEN, and neither means off', () => {
+  assert.equal(loadSlackToken({ SLACK_USER_TOKEN: ' xoxp-u ', AB_SLACK_BOT_TOKEN: 'xoxb-b' }), 'xoxp-u');
+  assert.equal(loadSlackToken({ SLACK_USER_TOKEN: '  ', AB_SLACK_BOT_TOKEN: 'xoxb-b' }), 'xoxb-b');
+  assert.equal(loadSlackToken({ SLACK_USER_TOKEN: '' }), null);
+});
+
+test('with a user token Eric\'s own messages do not wake the bot, other people\'s do', async () => {
+  const USER = 'xoxp-fake-user-token-for-tests';
+  const own = { ts: `${Number(POSTED) + 60}`, user: 'UERIC0001', text: 'Following up myself.' };
+  const e = setup([own]);
+  const calls: string[] = [];
+  const fetchImpl: SlackFetch = async (url, init) => {
+    calls.push(url);
+    assert.equal(init.headers.Authorization, `Bearer ${USER}`);
+    if (url.includes('auth.test')) return { ok: true, status: 200, json: async () => ({ ok: true, user_id: 'UERIC0001' }) };
+    return { ok: true, status: 200, json: async () => ({ ok: true, messages: [{ ts: POSTED, user: 'UERIC0001', text: 'posted' }, ...thread()] }) };
+  };
+  let thread = () => [own];
+  const check = () => checkSlackReplies(e.db, NOW, { token: USER, fetchImpl, send: async (p) => (e.sent.push(p), true) });
+  assert.deepEqual(await check(), []);
+  assert.equal(e.sent.length, 0);
+  const other = { ts: `${Number(POSTED) + 120}`, user: 'UALICE0001', text: 'Looks good.' };
+  thread = () => [own, other];
+  assert.deepEqual(await check(), ['planner-rows-9001-slack']);
+  assert.deepEqual(e.sent[0].replies, [{ ts: other.ts, user: 'UALICE0001', text: 'Looks good.' }]);
+  assert.equal(calls.filter((u) => u.includes('auth.test')).length, 1, 'whose token it is is looked up once');
+});

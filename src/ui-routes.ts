@@ -20,6 +20,7 @@ import { subprocessEvent, webhookDelivery } from './telemetry-board.ts';
 import { ENV_CORRELATION, ENV_PARENT } from './telemetry.ts';
 import { handleDecline } from './review-decline.ts';
 import { makeAutoPost, type GhRunner } from './review-auto-post.ts';
+import { makeSlackSend, type SlackCall } from './slack-send.ts';
 
 // The action board UI's server side, ported from the original local board's dev-server routes (/__ab/*):
 // the live board feed, the webhook forwarder, the conversation record, delivery log, priority and "Not relevant".
@@ -57,6 +58,8 @@ export type UiOptions = {
   feed?: FeedDeps;
   /** The board's own Post of approved review drafts (src/review-auto-post.ts): the gh runner (tests mock it) and the environment read for AUTO_POST_REVIEWS. */
   autoPost?: { gh?: GhRunner; env?: Record<string, string | undefined> };
+  /** The board's own Send of approved Slack drafts (src/slack-send.ts): the Slack caller (tests mock it) and the environment read for SLACK_USER_TOKEN. */
+  slackSend?: { slack?: SlackCall; env?: Record<string, string | undefined> };
 };
 
 type RunAb = (args: string[], stdin?: string) => Promise<{ code: number | null }>;
@@ -280,6 +283,9 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
   // Post on a QA review draft: the board posts the stored comment itself and wakes QA only when that fails.
   const autoPost = makeAutoPost({ db, runAb, gh: o.autoPost?.gh, env: o.autoPost?.env, now: () => clock.now(), wake: (p) => forward(p) });
 
+  // Send on a Slack draft: the board posts Eric's text to Slack itself; the bot only hears that it is done (or nothing when it failed).
+  const slackSend = makeSlackSend({ db, runAb, slack: o.slackSend?.slack, env: o.slackSend?.env, now: () => clock.now() });
+
   const jsonOnly = (ct: string | undefined) => String(ct ?? '').startsWith('application/json');
   async function body(req: Request, limit: number): Promise<string | null> {
     const text = await req.text();
@@ -465,6 +471,24 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     // The board keeps what he said the moment it arrives, whether or not the wake webhook is up: an answer sitting only in
     // the browser would show as open again in another browser, after a refresh, or after a bot re-raises the card.
     // For a card answer this also stores the answer on the card (ab ask). Same id twice is a no-op.
+    // Send on a Slack draft is posted before anything is recorded: a failed post leaves the card open, shows the error on it, and
+    // tells the bot nothing. The write is refused (422) so the browser does not count it as delivered; he taps Send again.
+    const slackTarget = slackSend.target(p);
+    if (slackTarget) {
+      const sent = await slackSend.post(slackTarget.cardId, slackTarget.text);
+      const log = (outcome: string) => webhookDelivery({ kind: 'slack.send', event: p.event, recipient: null, via: null, http: null, ok: sent.ok === true, startedAt: Date.now(), outcome, refs: [p.decision_id], meta: { actor: 'human', decision_id: slackTarget.cardId, local } });
+      if (sent.ok === null) return reply(200, 200); // another tap for this card is posting
+      if (!sent.ok) {
+        if (cid) db.prepare('UPDATE client_writes SET final = 0 WHERE client_id = ?').run(cid);
+        log('slack_send_failed');
+        return finish(422, { status: null, error: 'slack_send_failed', message: sent.error });
+      }
+      await recordAsk(raw);
+      log(sent.duplicate ? 'slack_send_duplicate' : 'slack_send');
+      if (!sent.duplicate) await forward(slackSend.notice(sent, p), { local });
+      return reply(200, 200);
+    }
+
     await recordAsk(raw);
 
     // Don't post is saved on the row and wakes nobody; a note sent with it is forwarded below.

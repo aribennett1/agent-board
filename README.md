@@ -141,9 +141,19 @@ node --env-file=.env bin/ab.mjs slack-draft --bot <Planner|QA|Engineer|dr eggbot
 
 Or pass the same shape as JSON: `ab slack-draft --bot QA '<json>'`, including `kind: "slack_draft"` and a `slack` object (`channel_id`, `channel`, `text`, optional `thread_ts` and `permalink`). `ab raise` accepts that shape too.
 
-The card shows a Slack preview. The message is editable. **Send to Slack** delivers `decision.answered` to the raising bot (`to_bot` or the author) with `{ action: "send", text: "<final text, including edits>" }`. **Don't send** delivers `{ action: "decline" }`. The bot posts that exact text once, and only after Send. The text must start with `This is Eric's bot posting on his behalf.`
+The card shows a Slack preview. The message is editable. **Send to Slack** makes the board post Eric's text (edits included) to Slack as him; **Don't send** delivers `{ action: "decline" }` to the raising bot and nothing is posted. The text must start with `This is Eric's bot posting on his behalf.`
 
-**After posting, record where it went** so the board can show "Waiting on product" and watch the thread:
+**Bots never post a Slack draft themselves.** The board does it when Eric taps Send, and afterwards the raising bot gets a `slack.sent` notice with the permalink, the timestamp and Eric's text word for word, saying it is already posted and must not be posted again. If Slack fails, the bot hears nothing.
+
+#### How Send works (`src/slack-send.ts`)
+
+- Needs `SLACK_USER_TOKEN` in `.env`: Eric's Slack user token (`xoxp-…`) with `chat:write`, `channels:history` and `groups:history`. The message shows as Eric. The token is only sent to slack.com and is never logged or stored. Without it Send shows "Slack Send is off: SLACK_USER_TOKEN is not set" on the card and nothing is relayed.
+- It calls `chat.postMessage` with `markdown_text` (standard Markdown: `**bold**`, `[links](url)`) to `slack.channel_id`, in the thread when the card has `thread_ts`. The text is what Eric submitted (the bot's original draft is used only if a Send carries no text), and the `This is Eric's bot posting on his behalf.` line is added at the top if he removed it. Then `chat.getPermalink` gives the link.
+- On success the card records `slack_posted` (`channel`, `ts`, `permalink`, `via: "board"`), closes like any answered card and shows "Sent to Slack" with the link. The reply watcher below then watches that thread.
+- It never posts twice. A card with `slack_posted` via the board is not posted again, only one send per card runs at a time, and a second tap changes nothing. After a failure where Slack may have taken the message (timeout, network error, HTTP 5xx), the card stores `slack_error.maybe_posted`, and the next Send first looks at the thread (`conversations.replies`) or channel (`conversations.history`) for a message from the token's user in the last 15 minutes with the same text, and adopts it instead of posting again.
+- On any failure (Slack `ok: false`, HTTP error, missing token) the card shows the error (`slack_error`) and stays open, Eric can tap Send again, and the bot is not told to post anything.
+
+**Only for a message posted some other way**, record where it went so the board can show "Waiting on product" and watch the thread:
 
 ```sh
 node --env-file=.env bin/ab.mjs slack-posted <card-id> --channel C01234567 --ts 1732650000.123456 [--permalink https://workspace.slack.com/archives/C01234567/p…]
@@ -164,14 +174,14 @@ The Home side panel's **Planner tickets** list shows one row per ticket the Plan
 
 ### Product Slack replies (off until a token is set)
 
-The board has no Slack login. `src/slack-replies.ts` can watch the threads recorded with `ab slack-posted` and wake the posting bot (through the same wake path, so a missed wake is retried) when someone replies. It does nothing, and logs that once, until `AB_SLACK_BOT_TOKEN` is set in `.env`. To turn it on: create a Slack app, give its bot token the `channels:history` and `groups:history` scopes, invite the app to the product channels, and set `AB_SLACK_BOT_TOKEN`. It then calls `conversations.replies` for each recorded thread every 10 minutes (threads up to 14 days old, never Friday 1 PM to Saturday 9 PM ET).
+`src/slack-replies.ts` watches the threads recorded in `slack_posted` (by Slack Send, or by `ab slack-posted`) and wakes the posting bot (through the same wake path, so a missed wake is retried) when someone replies. It reads with `SLACK_USER_TOKEN` when set, else `AB_SLACK_BOT_TOKEN` (a Slack app bot token with the `channels:history` and `groups:history` scopes, invited to the channels); with neither it does nothing and logs that once. With a user token, Eric's own messages are not replies (`auth.test` says who the token is), so only other people's wake the bot. It calls `conversations.replies` for each recorded thread every 10 minutes (threads up to 14 days old, never Friday 1 PM to Saturday 9 PM ET).
 
 ### Other commands
 
 | command | what it does |
 | --- | --- |
 | `slack-draft` | Raise a Slack message draft for Eric to send or decline. |
-| `slack-posted <card-id> --channel C… --ts … [--permalink …]` | Record where an approved slack-draft was posted (see above). |
+| `slack-posted <card-id> --channel C… --ts … [--permalink …]` | Record where a Slack message was posted some other way (the board records its own Sends; see above). |
 | `notify --bot <name> --text "..." [--next "1:15 PM ET"] [--link url]` | Post a short Markdown status note to the sidebar notifications feed. Ticket and PR mentions must be links. Clearing one never wakes a bot. |
 | `answer`, `reply`, `read` | Record an answer or reply, or mark the human's messages on an item as read. |
 | `clear`, `restore`, `priority` | Tombstone a card, put it back, or set high/medium/low. |
