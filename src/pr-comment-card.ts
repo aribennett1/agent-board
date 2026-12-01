@@ -56,7 +56,7 @@ export function ensurePlaceholder(db: DatabaseSync, c: CommentRef, now: Date): b
     id: cardId, raised_by: 'Engineer', priority: 'medium', kind: 'statement', card_ref: c.prLink, group: `${c.repo}#${c.number}`,
     title: `New ${c.review ? 'review' : 'comment'} from ${who} on #${c.number}`,
     context: `${who} wrote${where}:\n\n"${clip(c.snippet, 200)}"\n\n[#${c.number}](${c.prLink}) and [the comment on GitHub](${c.url})\n\nEngineer is on it and will replace this card with what it did.\n\n${NOTICE_TAIL}`,
-    question: `Engineer is working on ${who}'s ${c.review ? 'review' : 'comment'} on #${c.number}. Nothing is needed from you yet.`,
+    question: `Engineer is handling a new ${c.review ? 'review' : 'note'} on #${c.number}. Nothing is needed from you yet.`,
     what_happens_after: 'Engineer replaces this card with its fix or with a question for you.',
   };
   const r = writeCard(db, card, now);

@@ -1,0 +1,713 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { githubDraftOf, reraise, retireAnswerAsks } from './card-lifecycle.ts';
+import { applyCodeFences } from './code-fences.ts';
+import { contextInBodyError, missingContextError } from './comment-context.ts';
+import { carryDeclined, declinedForPr } from './declined.ts';
+import { carryPendingBot, findingNumber } from './finding-notes.ts';
+import { applyQuietSwap, quietSwapText } from './quiet-swap.ts';
+import { hydrateRows, storeRows } from './review-rows.ts';
+import { writeDecision } from './review-decline.ts';
+import { isSlackDraft, normalizeSlack, slackDraftError } from './slack-draft.ts';
+import { cardTicketLinkError } from './ticket-links.ts';
+import { logEvent } from './ticket-events.ts';
+import { tx } from './board.ts';
+
+// ONE implementation of a card raise: the field rules, the normalisation and the board-document write. `ab raise` / `ab assistant` /
+// `ab slack-draft` (bin/ab.mjs) and the cards the SCRIPT writes (the stuck-item card in src/rewake.ts, the placeholder card in
+// src/pr-comment-card.ts, through src/card-write.ts) all go through lintRaise() + writeRaise(), so a script card passes exactly the lint a bot's
+// card does: title / context / question / what_happens_after shape, ticket and PR links, code fences, quiet swap, id prefix, group + link rules,
+// tombstone / archive refusal, the shared reraise() lifecycle, created_at / updated_at / reraised_at stamps, then one ui_log row (writeLog).
+//
+// Concurrency: writeRaise reads the board document, changes it and writes it back inside ONE `BEGIN IMMEDIATE` transaction (tx in src/board.ts) on SQL
+// storage, so a script card from the server and an `ab raise` in its own process queue on SQLite's write lock and never overwrite each other. (File
+// mode, kept for the UI's own tests, has no transaction: the CLI's lock file covers it.)
+// What stays CLI-only: parsing argv / JSON, --video, the file lock, the NOT POSTED read-back and the wait for the live server.
+
+type Json = Record<string, any>;
+
+/** A refused raise: the exit code `ab` uses, a stable rule id (telemetry meta.rule) and the message (without the "ab: " prefix). */
+export type Fail = { ok: false; code: number; rule?: string; msg: string };
+export type RaiseOk = { ok: true; d: Json; stored: Json; created: boolean; unreadAnswers: { id: string; at: string; text: string }[]; updated_at: string };
+
+/** Where the board document lives. SQL mode: sqlBoardIO(db). File mode: built by bin/ab.mjs. */
+export type BoardIO = {
+  /** Runs fn as one atomic read-modify-write; a result with ok:false (or a throw) rolls it back. */
+  tx<T extends { ok: boolean }>(fn: () => T): T;
+  load(): { b: Json } | { error: string };
+  /** Stores the board (stamps updated_at, folds review rows); returns updated_at. Throws when it cannot write. */
+  save(b: Json): string;
+  isCleared(id: string): boolean;
+  archived(id: string): boolean;
+  itemReadAt(itemKey: string): string;
+  cardKnown(b: Json, id: string): boolean;
+};
+
+const refuse = (rule: string | undefined, msg: string, code = 2): Fail => ({ ok: false, code, ...(rule ? { rule } : {}), msg });
+
+// ---- field rules (moved verbatim from bin/ab.mjs; ab lint / check use them too) ----
+export const BOARD_BOTS = new Set(["Planner", "QA", "Engineer", "dr eggbot", "Grok Bot"]);
+export const ALLOWED = new Set(["id", "title", "card_ref", "context", "question", "what_happens_after", "details", "options", "multiSelect", "allowCustom", "priority", "pinned", "created_at", "section", "rule", "seen", "proposed_fix", "bot", "fixes", "svg", "tier", "estimate", "unblocks", "sha", "group", "glance", "joke", "recommendation", "draft", "superseded_by", "stale_reason", "severity", "answers_comment", "post_text", "current_text", "post_comments", "already_decided", "raised_by", "kind", "slack", "repeat_of"]);
+// Priority: missing (or anything else in a hand-edited file) means medium.
+export const PRIORITIES = ["high", "medium", "low"];
+export const isPriority = (v: any) => typeof v === "string" && PRIORITIES.includes(v);
+export const priorityOf = (d: any) => (isPriority(d.priority) ? d.priority : "medium");
+
+// Plain-words rules, shared by raise and lint. Each check returns an error that names the field, or null.
+// Ids say nothing on their own: URLs, ABC-1234, #123.
+export const IDS = /https?:\/\/\S+|\b[A-Za-z]+-\d+\b|#\d+/g;
+export const words = (s: any) => s.replace(IDS, " ").match(/\p{L}+/gu) || [];
+export const EXAMPLE = "the Q3 vendor contract";
+export const THING = "ticket|tickets|pr|prs|pull\\s+request|issue|card|bug|fix|change|branch|item|one";
+export const NEXT = "is|are|was|were|be|been|should|will|would|can|could|go|get|stay|need|needs|has|have|do|does";
+export const VAGUE = [
+  // "the ticket?", "Should the PR be merged?"
+  new RegExp(`\\b(?:the|this|that|these|those)\\s+(?:${THING})(?=\\s*$|\\s*[?.!,;:]|\\s+(?:${NEXT})\\b)`, "i"),
+  /\bit\b/i,                                    // "Send it back to the vendor?"
+  /\b(?:this|that)(?=\s*$|\s*[?.!,;:])/i,       // "Ship that?"
+];
+// A paragraph is a blank-line-separated block, or one bullet in a list. ~3 lines at card width.
+export const PARA_MAX = 280;
+export function paragraphsOf(text: any) {
+  const chunks = [];
+  for (const block of String(text).split(/\n\s*\n/)) {
+    const lines = block.split(/\n/);
+    const items = [];
+    let allList = true;
+    for (const line of lines) {
+      const m = line.match(/^\s*(?:[-*]|\d+\.)\s+(.+)$/);
+      if (m) items.push(m[1].trim());
+      else if (line.trim()) allList = false;
+    }
+    if (allList && items.length) chunks.push(...items);
+    else if (block.trim()) chunks.push(block.trim());
+  }
+  return chunks;
+}
+export function paragraphError(text: any, field: any) {
+  if (text === undefined || text === null || text === "") return null;
+  if (typeof text !== "string") return null;
+  for (const p of paragraphsOf(text)) {
+    if (p.length > PARA_MAX) return field + " has a paragraph of " + p.length + " characters; keep each paragraph to 3 lines or fewer (about " + PARA_MAX + " characters)";
+  }
+  return null;
+}
+export function textBlockProblems(d: any) {
+  const out: string[] = [];
+  const add = (v: any, f: any) => { const e = paragraphError(v, f); if (e) out.push(e); };
+  add(d.question, "question");
+  add(d.what_happens_after, "what_happens_after");
+  add(d.recommendation?.reason, "recommendation.reason");
+  add(d.glance?.asking, "glance.asking");
+  for (const o of d.glance?.outcomes ?? []) add(o.happens, "glance.outcomes." + o.id);
+  if (Array.isArray(d.details)) {
+    d.details.forEach((x: any, i: any) => {
+      if (typeof x === "string") add(x, "details[" + i + "]");
+      else if (x && Array.isArray(x.items)) x.items.forEach((it: any, j: any) => add(it, "details[" + i + "].items[" + j + "]"));
+    });
+  }
+  for (const o of d.options ?? []) add(o.label, "option " + (o.id ?? ""));
+  return out;
+}
+export function isReviewOrEditCard(d: any) {
+  return Boolean(d.post_comments || d.answers_comment || d.current_text);
+}
+export function diagramError(d: any) {
+  if (d.section === "assistant" || isReviewOrEditCard(d) || isSlackDraft(d)) return null;
+  if (d.tier && d.tier !== "decision") return null;
+  if (typeof d.svg === "string" && d.svg.trim()) return null;
+  const t = [d.title, d.question, d.context].filter(Boolean).join(" ");
+  if (!/\b(timeline|end dates?|start dates?|same-day|reopen|ssn|overlap|midnight|merg(?:e|ing)|match(?:es|ing)?|lookups?|badge|lock(?:ing)?|concurrent|race)\b/i.test(t)) return null;
+  return "add an svg diagram: this decision is about a relationship, flow or timeline (a small chart, comic panels, or both)";
+}
+export function contextError(c: any) {
+  if (typeof c !== "string" || !c.trim()) return "context is required: short plain words saying what the item is (the feature or screen, not just an id) and what happened that needs the user's call; break it into short paragraphs or bullets";
+  const t = c.trim();
+  if (t.length > 800) return "context is " + t.length + " chars; keep it to 800 or fewer, in short paragraphs or bullets";
+  const e = paragraphError(t, "context");
+  if (e) return e;
+  if (words(t).length < 6) return "context needs at least 6 plain words besides ids: say what the item is (feature or screen) and what happened";
+  return null;
+}
+export function questionError(q: any) {
+  if (typeof q !== "string" || !q.trim()) return "question is required";
+  for (const re of VAGUE) { const m = q.match(re); if (m) return "question: \"" + m[0] + "\" is vague. Name the thing in plain words, for example \"" + EXAMPLE + "\"."; }
+  return null;
+}
+export const SAY_MAX = 800; // a statement is a short update: same ceiling as a card's context
+export const TITLE_EXAMPLE = "for example \"Q3 vendor contract renewal\"";
+export function titleError(t: any) {
+  if (typeof t !== "string" || !t.trim()) return "title is required: a short bold topic for the top of the card, " + TITLE_EXAMPLE;
+  const s = t.trim();
+  if (/[\r\n]/.test(t)) return "title must be one line (no line breaks), " + TITLE_EXAMPLE;
+  if (s.length > 60) return "title is " + s.length + " chars; keep it to 60 or fewer, a short topic " + TITLE_EXAMPLE;
+  if (words(s).filter((w: any) => !/^(pr|ticket|issue)$/i.test(w)).length >= 2) return null;
+  return "title: \"" + s + "\" is only an id. Add plain words saying what it is, for example \"ABC-1234 Checkout button color\".";
+}
+// The stored-field rules, shared by raise and lint.
+// Standing rule (t103u): the owner answers every Assistant question himself. No option may accept several picks at once
+// ("Accept all 7 of Assistant's picks", "take the recommendations"), and no label is marked "(pick)": the pick is a hint.
+export const BULK_RE = /\b(?:accept|take|go with|approve|use|apply)\s+(?:all|every|both)\b|\ball\s+(?:\d+\s+)?(?:of\s+)?(?:assistant'?s\s+|the\s+)?(?:picks|recommendations|suggestions)\b|\btake\s+the\s+(?:picks|recommendations|suggestions)\b|\(pick\)/i;
+export const bulkProblems = (opts: any) => (Array.isArray(opts) ? opts : []).filter((o: any) => BULK_RE.test(String(o?.label ?? ""))).map((o: any) => `option "${o.label}" is a bulk accept or marks a pick; each question is answered on its own (show the pick as "Assistant suggests: ..." instead)`);
+// t111u/t112u: every question the owner gets carries a short plain-words context paragraph (what the ticket is for, what
+// this part does, what exactly is asked and why). Short: at most 700 chars, so no walls of text.
+export function contextParaError(c: any) {
+  if (!nonBlank(c)) return "needs --context: 2 to 4 plain sentences (or a tiny table) on what the ticket is for, what this part does, and what exactly you're asking and why";
+  if (c.trim().length > 700) return "context is " + c.trim().length + " chars; keep it to 700 or fewer (short and fun, no walls of text)";
+  return null;
+}
+// An SVG for a reply, made safe to show: no scripts, event handlers, foreign content or outside links.
+export function sanitizeSvg(src: any) {
+  if (!/<svg[\s>]/i.test(src)) return null;
+  let s = src.replace(/<\?xml[^>]*>/gi, "").replace(/<!DOCTYPE[^>]*>/gi, "").replace(/<!--[\s\S]*?-->/g, "");
+  s = s.replace(/<(script|foreignObject|iframe|object|embed|audio|video|style)\b[\s\S]*?<\/\1\s*>/gi, "").replace(/<(script|foreignObject|iframe|object|embed|audio|video|style)\b[^>]*\/?>/gi, "");
+  s = s.replace(/\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+  s = s.replace(/\s+(?:xlink:)?href\s*=\s*("|')(?!#)[^"']*\1/gi, "");
+  s = s.replace(/javascript:/gi, "");
+  return s.trim();
+}
+export function assistantFixesError(fixes: any) {
+  if (fixes === undefined) return null;
+  if (!Array.isArray(fixes) || !fixes.length) return "fixes must be a non-empty array of {id, seen, proposed}";
+  const ids = new Set();
+  for (const [i, f] of fixes.entries()) {
+    if (!f || typeof f !== "object" || Array.isArray(f)) return "fixes[" + i + "] must be an object {id, seen, proposed}";
+    for (const k of Object.keys(f)) if (!["id", "seen", "proposed"].includes(k)) return "fixes[" + i + "] has unknown key " + k;
+    for (const k of ["id", "seen", "proposed"]) {
+      if (typeof f[k] !== "string" || !nonBlank(f[k])) return "fixes[" + i + "]." + k + " is required";
+      if (f[k].trim().length > 2000) return "fixes[" + i + "]." + k + " is too long (2000 or fewer)";
+    }
+    const fid = f.id.trim();
+    if (ids.has(fid)) return "fixes id " + fid + " is repeated";
+    ids.add(fid);
+  }
+  return null;
+}
+export function assistantFieldError(d: any) {
+  if (d.section !== undefined && d.section !== "assistant") return 'section must be "assistant"';
+  const fe = assistantFixesError(d.fixes);
+  if (fe) return fe;
+  const hasFixes = Array.isArray(d.fixes) && d.fixes.length;
+  for (const [k, label, max, oneLine, required] of ([
+    ["rule", "rule", 2000, false, true],
+    ["seen", "seen (what was seen)", 2000, false, !hasFixes],
+    ["proposed_fix", "proposed_fix", 2000, false, !hasFixes],
+    ["bot", "bot (which bot this is for)", 200, true, true],
+  ] as [string, string, number, boolean, boolean][])) {
+    if (!required && d[k] === undefined) continue;
+    if (typeof d[k] !== "string" || !nonBlank(d[k])) return label + " is required";
+    const t = d[k].trim();
+    if (t.length > max) return label + " is too long (" + max + " or fewer)";
+    if (oneLine && /\n/.test(t)) return "bot must be one line";
+  }
+  return null;
+}
+export function svgError(v: any) {
+  if (v === undefined) return null;
+  if (typeof v !== "string" || !v.trim()) return "svg must be an SVG document (leave it out when there is none)";
+  if (v.length > 20000) return "svg is too long (20000 or fewer)";
+  if (!sanitizeSvg(v)) return "svg is not a safe SVG (no scripts, handlers or outside links)";
+  return null;
+}
+
+export const ID_RE = /^[a-z0-9][a-z0-9-]{2,80}$/;
+export const TIERS = ["blocking", "quick", "decision", "fyi"];
+export const nonBlank = (v: any) => typeof v === "string" && !!v.trim();
+export const isBlank = (v: any) => typeof v !== "string" || !v.trim();
+export function glanceError(g: any, options: any) {
+  if (!g || typeof g !== "object" || Array.isArray(g)) return "glance is required: ticket summary, what is being asked, and what happens on each answer";
+  const ticket = g.ticket;
+  if (!ticket || typeof ticket !== "object" || isBlank(ticket.id) || isBlank(ticket.summary)) return "glance.ticket needs an id and a one-line summary (never just the id, never the raw ticket)";
+  if (/\n/.test(ticket.summary) || ticket.summary.trim().length > 160) return "glance.ticket.summary must be one line, 160 characters or fewer";
+  if (words(ticket.summary).length < 4) return "glance.ticket.summary needs at least 4 plain words";
+  if (isBlank(g.asking)) return "glance.asking is required";
+  if (!Array.isArray(g.outcomes) || !g.outcomes.length) return "glance.outcomes must list what happens for each option";
+  const seen = new Set();
+  for (const o of g.outcomes) {
+    if (!o || isBlank(o.id) || isBlank(o.happens)) return "each glance.outcome needs id and happens";
+    seen.add(o.id);
+  }
+  for (const o of options || []) if (!seen.has(o.id)) return "glance.outcomes is missing option " + o.id;
+  if (g.pr) {
+    if (typeof g.pr !== "object" || !Number.isInteger(g.pr.number) || isBlank(g.pr.link)) return "glance.pr needs number and link";
+  }
+  if (g.done !== undefined && (!Array.isArray(g.done) || g.done.some((x: any) => isBlank(x)))) return "glance.done must be an array of non-blank strings";
+  return null;
+}
+export function answersCommentError(c: any) {
+  if (!c || typeof c !== "object" || Array.isArray(c)) return "answers_comment must be an object {author, pr, path?, line?, severity?, url, body}";
+  for (const k of Object.keys(c)) if (!["author", "pr", "repo", "path", "line", "severity", "url", "body"].includes(k)) return "answers_comment has unknown key " + k;
+  if (isBlank(c.author)) return "answers_comment.author is required";
+  if (!Number.isInteger(c.pr) || c.pr <= 0) return "answers_comment.pr must be a positive PR number";
+  if (c.repo !== undefined && isBlank(c.repo)) return "answers_comment.repo must be non-blank when set";
+  if (c.path !== undefined && isBlank(c.path)) return "answers_comment.path must be non-blank when set";
+  if (c.line !== undefined && c.line !== null && (!Number.isInteger(c.line) || c.line <= 0)) return "answers_comment.line must be a positive integer or null";
+  if (c.severity !== undefined && isBlank(c.severity)) return "answers_comment.severity must be non-blank when set";
+  if (typeof c.url !== "string" || !/^https?:\/\//.test(c.url)) return "answers_comment.url must be an http(s) URL";
+  if (isBlank(c.body)) return "answers_comment.body is required (the comment text being answered)";
+  return null;
+}
+export const RAW_TICKET_RE = /^#{1,3}\s+[A-Z]+-\d+:|^\s*-\s*\*\*Ticket:\*\*|^\s*\*\*Priority:\*\*|^\s*\*\*Labels:\*\*|^\s*#{1,3}\s+Description\b/m;
+export function rawTicketError(v: any, where: any) {
+  if (typeof v !== "string") return null;
+  if (RAW_TICKET_RE.test(v)) return where + " contains raw ticket markdown inline (put raw ticket in details.ticket behind Full ticket toggle, use a plain summary instead)";
+  return null;
+}
+export function isSkipOption(o: any) {
+  const id = String(o?.id ?? "").trim().toLowerCase();
+  const label = String(o?.label ?? "").trim().toLowerCase();
+  return /^(none|skip|no|hold|wait|cancel|post_none|post-none)$/.test(id) || /^(post none|skip|no|don't post|do not post|none|hold|wait)/.test(label);
+}
+export function postCommentsError(v: any) {
+  if (v === undefined) return null;
+  if (!Array.isArray(v) || v.length === 0) return "post_comments must be a non-empty array of {label, path, line?, severity?, url?, body, n?}";
+  for (const [i, c] of v.entries()) {
+    if (!c || typeof c !== "object" || Array.isArray(c)) return `post_comments[${i}] must be an object`;
+    if (isBlank(c.label) || isBlank(c.path) || isBlank(c.body)) return `post_comments[${i}] needs label, path, and body`;
+    if (c.line !== undefined && (!Number.isInteger(c.line) || c.line <= 0)) return `post_comments[${i}].line must be a positive integer`;
+    if (c.n !== undefined && (!Number.isInteger(c.n) || c.n <= 0)) return `post_comments[${i}].n must be a positive integer`;
+    if (c.start_line !== undefined && (!Number.isInteger(c.start_line) || c.start_line <= 0 || (Number.isInteger(c.line) && c.start_line > c.line))) return `post_comments[${i}].start_line must be a positive integer no greater than line`;
+    if (c.status !== undefined && !["pending", "posted", "skipped"].includes(c.status)) return `post_comments[${i}].status must be pending, posted or skipped`;
+    if (c.posted_url !== undefined && (typeof c.posted_url !== "string" || !/^https?:\/\//.test(c.posted_url))) return `post_comments[${i}].posted_url must be an http(s) URL`;
+    if (c.note !== undefined && typeof c.note !== "string") return `post_comments[${i}].note must be a string`;
+    if (c.answer_to_question !== undefined && (typeof c.answer_to_question !== "string" || isBlank(c.answer_to_question))) return `post_comments[${i}].answer_to_question must be a non-blank string when set`;
+    if (c.revision_at !== undefined && (typeof c.revision_at !== "string" || Number.isNaN(Date.parse(c.revision_at)))) return `post_comments[${i}].revision_at must be an ISO timestamp when set`;
+    if (c.context !== undefined && typeof c.context !== "string") return `post_comments[${i}].context must be a string (the story for Eric, never posted)`;
+    if (c.status !== "posted" && c.status !== "skipped") { const e = contextInBodyError(c.body, `post_comments[${i}].body`); if (e) return e; }
+  }
+  return null;
+}
+export function findingNumberOf(c: any, fallback: any) {
+  if (Number.isInteger(c?.n) && c.n > 0) return c.n;
+  const m = /#(\d+)\b/.exec(String(c?.label ?? c?.id ?? ""));
+  if (m) return Number(m[1]);
+  if (Number.isInteger(fallback) && fallback > 0) return fallback;
+  return null;
+}
+export function isPerFindingReviewCard(d: any) {
+  if (Array.isArray(d.post_comments) && d.post_comments.length > 0) return true;
+  const text = [d.id, d.title, d.question, d.context].filter(Boolean).join(" ");
+  if (!/\breview\b/i.test(text)) return false;
+  const commentOpts = (d.options || []).filter((o: any) => !isBlank(o?.post_text) || !isBlank(o?.path));
+  return commentOpts.length > 0 || /\b(?:which comments|ops post|post(?:s|ing)? (?:these |the )?comments)\b/i.test(text);
+}
+export function perFindingReviewError(d: any) {
+  if (!isPerFindingReviewCard(d)) return null;
+  if (d.multiSelect) return "review cards must use per-finding answers, not multiSelect (each finding gets Post / Don't post and its own free-text box)";
+  const skipAll = (d.options || []).filter((o: any) => isSkipOption(o) || /post none/i.test(String(o?.label ?? "")));
+  if (skipAll.length) return "review cards cannot include a 'Post none' option; use a separate Don't post any button, and put comments in post_comments";
+  const comments = d.post_comments;
+  if (!Array.isArray(comments) || comments.length === 0) {
+    return "review cards require post_comments (each finding: label with #N or n, path, and body) and no card-level comment options";
+  }
+  const nums = new Set();
+  for (const [i, c] of comments.entries()) {
+    const n = findingNumberOf(c, i + 1);
+    if (!n) return `post_comments[${i}] needs a finding number (label starting with #N, or n)`;
+    if (nums.has(n)) return `post_comments finding #${n} is duplicated`;
+    nums.add(n);
+  }
+  if (Array.isArray(d.options) && d.options.length > 0) {
+    return "review cards must not list comments as options; put each finding in post_comments (Post / Don't post are shown automatically)";
+  }
+  return null;
+}
+export function postApprovalError(d: any) {
+  if (isSlackDraft(d)) return null;
+  if (d.answers_comment !== undefined) {
+    const e = answersCommentError(d.answers_comment);
+    if (e) return e;
+  }
+  if (d.post_comments !== undefined) {
+    const e = postCommentsError(d.post_comments);
+    if (e) return e;
+  }
+  if (d.post_text !== undefined && d.post_text !== null && isBlank(d.post_text)) {
+    return "post_text must be a non-blank string (the exact text to post) or null for a thumbs-up with no text";
+  }
+  if (d.already_decided !== undefined) {
+    if (!d.already_decided || typeof d.already_decided !== "object" || Array.isArray(d.already_decided) || isBlank(d.already_decided.answer)) {
+      return "already_decided must be {answer, source?, at?}";
+    }
+  }
+  const qAndOpts = [d.question ?? d.text ?? "", ...(d.options || []).map((o: any) => o.label ?? "")].join(" ");
+  const allText = [d.title, d.context, d.question ?? d.text, d.what_happens_after, d.card_ref, d.group, d.glance?.pr?.link, ...(d.options || []).map((o: any) => o.label)].filter(Boolean).join(" ");
+  const hasThumb = /👍|\bthumbs?\s*up\b/i.test(qAndOpts);
+  const isPrItem = /^(?:pr|mypr):/i.test(String(d.group ?? "")) || Boolean(d.glance?.pr) || /github\.com\/[^/]+\/[^/]+\/pull\/\d+/i.test(allText);
+  const isGithub = isPrItem || /github\.com|\b(?:pr|bugbot|github|reviewer|thread|lgtm)\b|#\d+/i.test(allText);
+  const asksPost =
+    /\bpost\s+(?:it|this|that|the\s+(?:reply|comment|message|pushback)|as\s+written|to\s+github|on\s+github|on\s+(?:the|bugbot'?s)\s+thread)\b/i.test(qAndOpts) ||
+    (isGithub && /\b(?:post|reply|replies|comment)\b/i.test(qAndOpts)) ||
+    /\b(?:approve\s+(?:this\s+pr|the\s+pr|pr\s*#?\d+|#\d+|with\s+lgtm|on\s+github|the\s+review)|lgtm)\b/i.test(qAndOpts) ||
+    (isPrItem && /\bapprove\b/i.test(qAndOpts));
+  const perFindingErr = perFindingReviewError(d);
+  if (perFindingErr) return perFindingErr;
+  if (!hasThumb && !asksPost) return null;
+  if (Array.isArray(d.post_comments) && d.post_comments.length > 0 && !hasThumb) return null;
+  if (Array.isArray(d.options) && d.options.some((o: any) => !isBlank(o?.post_text)) && !hasThumb) return null;
+  if (!d.answers_comment) return "cards that ask to post, reply, approve, or 👍 on GitHub require answers_comment {author, pr, path?, line?, severity?, url, body} (or post_comments for new PR review comments)";
+  if (d.post_text === undefined) return "cards that ask to post, reply, approve, or 👍 on GitHub require post_text (exact text to post, or null for 👍 with no text)";
+  if (d.post_text === null && !/👍|\bthumbs?\s*up\b|\bapprove\b|\blgtm\b|\bno\s+text\b/i.test(qAndOpts)) {
+    return "post_text cannot be null unless this is a 👍 or no-text approval";
+  }
+  return null;
+}
+export function triageError(d: any) {
+  if (d.section === "assistant") return null;
+  if (d.tier !== undefined && !TIERS.includes(d.tier)) return "tier must be blocking, quick, decision, or fyi";
+  if (d.estimate !== undefined && isBlank(d.estimate)) return "estimate must be a non-blank string when set";
+  if (d.unblocks !== undefined && (!Number.isInteger(d.unblocks) || d.unblocks < 0)) return "unblocks must be a non-negative integer";
+  if (d.group !== undefined && isBlank(d.group)) return "group must be a non-blank string when set";
+  if (d.glance !== undefined) {
+    const g = glanceError(d.glance, d.options);
+    if (g) return g;
+  }
+  if (d.recommendation) {
+    if (typeof d.recommendation !== "object" || isBlank(d.recommendation.id) || isBlank(d.recommendation.reason)) return "recommendation needs id and reason (shown, never preselected)";
+    if (!(d.options || []).some((o: any) => o.id === d.recommendation.id)) return "recommendation.id must be one of the options";
+    if (d.recommendation.who !== undefined && isBlank(d.recommendation.who)) return "recommendation.who must be a non-blank string when set";
+  }
+  if (d.severity !== undefined && !["high", "medium", "low"].includes(d.severity)) return "severity must be high, medium or low";
+  if (isPushCard(d) && (isBlank(d.sha) || !/^[0-9a-f]{7,40}$/i.test(d.sha.trim()))) return "push cards must include sha (7-40 hex commit SHA)";
+  if (d.sha !== undefined && (isBlank(d.sha) || !/^[0-9a-f]{7,40}$/i.test(d.sha.trim()))) return "sha must be a 7-40 hex commit prefix when set";
+  if (d.joke !== undefined && isBlank(d.joke)) return "joke must be a non-blank string when set";
+  if (d.draft !== undefined && typeof d.draft !== "string") return "draft must be a string";
+  if (d.superseded_by !== undefined && isBlank(d.superseded_by)) return "superseded_by must be a decision id";
+  if (d.stale_reason !== undefined && isBlank(d.stale_reason)) return "stale_reason must be a non-blank string when set";
+  if (d.repeat_of !== undefined && (isBlank(d.repeat_of) || !ID_RE.test(d.repeat_of.trim()) || d.repeat_of.trim() === d.id)) return "repeat_of must be the id of a different, earlier card";
+  return null;
+}
+export function isPostedCommentEditCard(d: any) {
+  if (typeof d.current_text === "string" && d.current_text.trim()) return true;
+  const opts = d.options || [];
+  const hasReplacement = (typeof d.post_text === "string" && !isBlank(d.post_text)) || opts.some((o: any) => !isBlank(o?.post_text));
+  if (!d.answers_comment || !hasReplacement) return false;
+  const optText = opts.map((o: any) => `${o?.id ?? ""} ${o?.label ?? ""}`).join(" ");
+  const q = [d.id, d.title, d.question, d.context, d.what_happens_after, optText].filter(Boolean).join(" ");
+  if (opts.some((o: any) => /^(edit|repost|replace|swap)$/i.test(String(o?.id ?? "")))) return true;
+  if (/\bleave (as )?posted\b/i.test(optText)) return true;
+  if (/\b(delete and re-?post|re-?post the corrected)\b/i.test(q)) return true;
+  if (/\b(edit|swap|replace|fix|correct|update)\b[\s\S]{0,80}\b(posted|comment|suggestion|code box)\b/i.test(q)) return true;
+  if (/\b(posted|already posted)\b[\s\S]{0,80}\b(edit|swap|replace|fix|correct|update)\b/i.test(q)) return true;
+  return false;
+}
+export function editCardError(d: any) {
+  if (!isPostedCommentEditCard(d)) return null;
+  const fromOpts = (d.options || []).map((o: any) => o?.current_text).find((t: any) => typeof t === "string" && t.trim());
+  if (isBlank(d.current_text) && !fromOpts) return "cards that edit an already-posted comment need current_text (the text that's on GitHub now)";
+  if (d.current_text !== undefined && (typeof d.current_text !== "string" || (isBlank(d.current_text) && !fromOpts))) {
+    return "current_text must be a non-blank string (the text that's on GitHub now)";
+  }
+  const after = String(d.what_happens_after ?? "");
+  const mutatesGithub = (d.options || []).some((o: any) => {
+    const id = String(o?.id ?? "");
+    const label = String(o?.label ?? "");
+    return /^(edit|repost|replace|swap)$/i.test(id) || /\b(edit|swap|re-?post|replace|delete and)\b/i.test(label);
+  });
+  if (!mutatesGithub) return null;
+  const claimsNoGithub = /nothing changes on github|nothing (?:on github )?changes until|goes to ops(?:\s+word for word)?(?:,|\s+and)\s+nothing changes/i.test(after);
+  const mentionsGithubEdit = /\b(edit|update|replace|swap|delete|re-?post)\b[\s\S]{0,80}\b(github|comment)\b|\b(github|comment)\b[\s\S]{0,80}\b(edit|update|replace|swap|delete|re-?post)\b/i.test(after);
+  if (claimsNoGithub || !mentionsGithubEdit) {
+    return "what_happens_after must say what actually happens on GitHub (edit, or delete and re-post) and must not say nothing changes on GitHub";
+  }
+  return null;
+}
+// Each check is [rule id, error]. The ids are stable (raise telemetry meta.rule); messages can be reworded freely.
+export const storedChecks = (d: any) => [
+  [/^context is required/.test(contextError(d.context) ?? "") ? "no_context" : "bad_context", contextError(d.context)],
+  [!isBlank(d.question) ? "vague_question" : "no_question", questionError(d.question)],
+  ["bad_title", titleError(d.title)],
+  ["bad_svg", svgError(d.svg)],
+  ["missing_diagram", diagramError(d)],
+  ["raw_ticket_text", rawTicketError(d.title, "title")], ["raw_ticket_text", rawTicketError(d.context, "context")], ["raw_ticket_text", rawTicketError(d.question, "question")],
+  ["raw_ticket_text", rawTicketError(d.what_happens_after, "what_happens_after")], ["raw_ticket_text", rawTicketError(d.glance?.ticket?.summary, "glance.ticket.summary")],
+  ...(Array.isArray(d.details) ? d.details.flatMap((x: any, i: any) => typeof x === "string" ? [["raw_ticket_text", rawTicketError(x, "details[" + i + "]")]] : []) : []),
+  ...textBlockProblems(d).map((e: any) => ["long_paragraph", e]),
+  ...bulkProblems(d.options).map((e: any) => ["bulk_options", e]),
+  ...(d.section === "assistant" ? [["assistant_fields", assistantFieldError(d)]] : [["bad_triage", triageError(d)]]),
+  ["post_approval_fields", postApprovalError(d)],
+  ["edit_card_fields", editCardError(d)],
+].filter(([, e]) => e);
+export const storedProblems = (d: any) => storedChecks(d).map(([, e]) => e);
+// details: a non-empty array of non-blank strings or {label, items, ordered?} objects. Returns an error or null.
+export function detailsError(v: any) {
+  if (!Array.isArray(v) || !v.length) return "details must be a non-empty array (leave it out when there is nothing)";
+  for (let n = 0; n < v.length; n++) {
+    const e = v[n], at = "details[" + n + "]";
+    if (typeof e === "string") { if (!e.trim()) return at + " is a blank string"; continue; }
+    if (!e || typeof e !== "object" || Array.isArray(e)) return at + " must be a string or {\"label\",\"items\",\"ordered\"?}";
+    for (const k of Object.keys(e)) if (!["label", "items", "ordered"].includes(k)) return at + " has unknown key " + k + " (allowed: label, items, ordered)";
+    if (typeof e.label !== "string" || !e.label.trim()) return at + ".label must be a non-empty string";
+    if (!Array.isArray(e.items) || !e.items.length || e.items.some((x: any) => typeof x !== "string" || !x.trim())) return at + ".items must be a non-empty array of non-empty strings";
+    if ("ordered" in e && typeof e.ordered !== "boolean") return at + ".ordered must be true or false";
+  }
+  return null;
+}
+// details as plain text lines for the chat card: "- item", "Label:", "1. item".
+export const detailsText = (v: any) => v.flatMap((e: any) => typeof e === "string" ? ["- " + e]
+  : [e.label + ":", ...e.items.map((x: any, i: any) => (e.ordered ? i + 1 + ". " : "- ") + x)]).join("\n");
+export const sameSha = (a: any, b: any) => {
+  if (!a || !b) return false;
+  const x = String(a).toLowerCase(), y = String(b).toLowerCase();
+  const n = Math.min(x.length, y.length);
+  return n >= 7 && x.slice(0, n) === y.slice(0, n);
+};
+export const isPushCard = (d: any) => {
+  const text = [d.id, d.title, d.question].filter(Boolean).join(" ");
+  if (/\bpush[\s-]+hold\b/i.test(text)) return false;
+  return /\bpush(?:ed)?\b/i.test(text) && (/^(?:pr|mypr):/i.test(d.group ?? "") || /#\d+|\bpr\b|\bbranch\b|\bcommit\b|\bpush\s+(?:it|now|this|the|fixes|to)\b/i.test(text));
+};
+export const BOT_ID_PREFIX: Record<string, string> = { Planner: "planner-", QA: "qa-", Engineer: "engineer-", "dr eggbot": "eggbot-", "Grok Bot": "grok-" };
+export function prefixesFor(bot: any) {
+  if (bot === "dr eggbot") return ["eggbot-", "dr-eggbot-"];
+  const p = BOT_ID_PREFIX[bot];
+  return p ? [p] : [];
+}
+export function parseGroup(g: any) {
+  const s = String(g ?? "").trim();
+  let m = /^(?:ticket:)?(ROWS-\d+)$/i.exec(s);
+  if (m) return { kind: "ticket", key: m[1].toUpperCase() };
+  m = /^#(\d+)$/.exec(s);
+  if (m) return { kind: "pr", number: m[1], repo: null };
+  m = /^([A-Za-z0-9._-]+)#(\d+)$/.exec(s);
+  if (m) return { kind: "pr", repo: m[1], number: m[2] };
+  return null;
+}
+// Bot-setup cards (about the bots themselves, not a ticket or PR) may leave group out, or use one of these, and may have no link.
+export const SETUP_GROUPS = new Set(["bots", "setup"]);
+export const TICKET_OR_PR_URL = /^https:\/\/(?:linear\.app\/|github\.com\/[^/]+\/[^/]+\/pull\/)/i;
+export function groupLinkError(d: any) {
+  const url = typeof d.card_ref === "string" ? d.card_ref.trim() : "";
+  if (d.group === undefined || SETUP_GROUPS.has(d.group)) {
+    // A ticket or PR link still needs its matching group; only a setup card goes without either.
+    if (url && TICKET_OR_PR_URL.test(url)) return { rule: "missing_group", msg: "group is required and must be a ticket key (ROWS-1234) or a PR (#1234 or repo#1234) when card_ref is a ticket or PR link" };
+    if (url && !/^https?:\/\/\S+$/i.test(url)) return { rule: "bad_link", msg: "card_ref must be an http(s) URL when set" };
+    return null;
+  }
+  const g = parseGroup(d.group);
+  if (!g) return { rule: "missing_group", msg: "group is required and must be a ticket key (ROWS-1234) or a PR (#1234 or repo#1234), or bots/setup (or left out) for a bot-setup card" };
+  if (!url) return { rule: "missing_link", msg: "card_ref (or link) is required: a Linear URL for a ticket group, or a GitHub URL for a PR group" };
+  if (g.kind === "ticket") {
+    const m = /^https:\/\/linear\.app\/rows\/issue\/(ROWS-\d+)(?:\/|$|\?)/i.exec(url);
+    if (!m) return { rule: "bad_link", msg: "card_ref must be a Linear URL starting with https://linear.app/rows/issue/" + g.key };
+    if (m[1].toUpperCase() !== g.key) return { rule: "link_mismatch", msg: "card_ref ticket key must match group " + g.key };
+    return null;
+  }
+  const m = /^https:\/\/github\.com\/ROWSHR\/([^/]+)\/pull\/(\d+)(?:\/|$|\?)/i.exec(url);
+  if (!m) return { rule: "bad_link", msg: "card_ref must be a GitHub URL of the form https://github.com/ROWSHR/<repo>/pull/<number>" };
+  if (m[2] !== g.number) return { rule: "link_mismatch", msg: "card_ref PR number must match group" };
+  if (g.repo && g.repo.toLowerCase() !== m[1].toLowerCase()) return { rule: "link_mismatch", msg: "card_ref repo must match group " + g.repo };
+  return null;
+}
+export function afterError(t: any) {
+  if (typeof t !== "string" || !t.trim()) return "what_happens_after is required, in plain words";
+  if (words(t).length < 4) return "what_happens_after needs at least 4 plain words";
+  return null;
+}
+export function optionsShapeError(d: any) {
+  if (isSlackDraft(d)) return Array.isArray(d.options) && d.options.length ? "slack_draft cards use Send to Slack / Don't send, not options" : null;
+  const freeText = d.allowCustom === true && (!Array.isArray(d.options) || d.options.length === 0);
+  if (freeText) return null;
+  if (isPerFindingReviewCard(d) && (!Array.isArray(d.options) || d.options.length === 0)) return null;
+  // A GitHub comment card posts from its own field (Post / Don't post): it needs no options of its own.
+  if (githubDraftOf(d) !== null && !(Array.isArray(d.options) && d.options.length >= 2)) return null;
+  if (!Array.isArray(d.options) || d.options.length < 2) return "need at least two options with unique ids (or a free-text card: allowCustom true and no options)";
+  if (d.options.some((o: any) => o && (o.selected === true || o.preselected === true || o.default === true))) return "options must not be preselected";
+  return null;
+}
+export const fail = (rule: any, msg: any) => ({ rule, msg });
+/** New-write / re-raise checks. Does not infer the author from the id prefix. */
+export function raiseShapeError(d: any, cmd: any, scriptStatement = false) {
+  if (!BOARD_BOTS.has(d.raised_by)) return fail("no_bot", cmd + ": --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> is required (or set raised_by in the JSON). A re-raise may omit it only when the card already has a stored author.");
+  const prefixes = prefixesFor(d.raised_by);
+  if (!prefixes.some((p: any) => String(d.id || "").startsWith(p))) return fail("bad_id_prefix", cmd + ": id must start with " + BOT_ID_PREFIX[d.raised_by] + " when the author is " + d.raised_by);
+  const statement = scriptStatement && d.kind === 'statement';   // only a script's card: `ab raise` never accepts a statement kind
+  const slack = statement ? null : slackDraftError(d);
+  if (slack) return fail("bad_slack_draft", cmd + ": " + slack);
+  const after = afterError(d.what_happens_after);
+  if (after) return fail("no_after", cmd + ": " + after);
+  const opts = statement ? null : optionsShapeError(d);
+  if (opts) return fail("bad_options", cmd + ": " + opts);
+  const gl = groupLinkError(d);
+  if (gl) return fail(gl.rule, cmd + ": " + gl.msg);
+  if (Array.isArray(d.post_comments) && d.post_comments.length && (parseGroup(d.group)?.kind !== "pr" || !/^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/\d+/i.test(String(d.card_ref ?? ""))))
+    return fail("review_card_needs_pr", cmd + ": a review card (post_comments) needs a PR group (#1234 or repo#1234) and the matching GitHub PR link in card_ref; a re-raise that leaves them out keeps the stored ones");
+  if (!isPriority(d.priority)) return fail("no_priority", cmd + ": priority is required and must be high, medium or low");
+  return null;
+}
+export const EMPTY_BOARD = () => ({ updated_at: new Date(0).toISOString(), decisions: [] as Json[], glance: { waiting: [], tickets: [], others: [], mine: [] } });
+
+// ---- the raise pipeline ----
+
+/**
+ * Every check and normalisation of a raise that needs no board: id, options, flags, per-field lint, quiet swap, code fences, ticket links. Mutates d
+ * (options default, trimmed context, fenced code). `cmd` is "raise", "assistant" or "slack-draft"; it only words the messages.
+ */
+export function lintRaise(d: Json, cmd: string): Fail | null {
+  const asAssistant = cmd === 'assistant';
+  if (!ID_RE.test(d.id || '')) return refuse('bad_id', 'id must be lowercase-kebab, 3-81 chars');
+  if (d.options !== undefined && !Array.isArray(d.options)) return refuse('bad_options', 'options must be an array when set');
+  d.options = Array.isArray(d.options) ? d.options : [];
+  const freeText = d.allowCustom === true && d.options.length === 0;
+  if (asAssistant && !freeText && !isPerFindingReviewCard(d) && d.options.length < 2) return refuse('bad_options', "assistant: need at least two options (usual set: Apply it, Don't apply, Change it)");
+  const ids = d.options.map((o: Json) => o.id);
+  if (d.options.length && (d.options.some((o: Json) => !o.id || !o.label || ('post_text' in o && typeof o.post_text !== 'string')) || new Set(ids).size !== ids.length || ids.includes('custom'))) return refuse('bad_options', "options need unique id+label (and string post_text when set); 'custom' is reserved");
+  for (const k of ['multiSelect', 'allowCustom', 'pinned']) if (k in d && typeof d[k] !== 'boolean') return refuse('bad_flag', k + ' must be true or false');
+  if ('details' in d) { const e = detailsError(d.details); if (e) return refuse('bad_details', e); }
+  if ('priority' in d && !isPriority(d.priority)) return refuse('bad_priority', 'priority must be high, medium or low');
+  if (asAssistant) {
+    const e = assistantFieldError(d);
+    if (e) return refuse('assistant_fields', 'assistant: ' + e);
+    for (const k of ['rule', 'seen', 'proposed_fix', 'bot']) if (typeof d[k] === 'string') d[k] = d[k].trim();
+    if (d.fixes) d.fixes = d.fixes.map((f: Json) => ({ id: f.id.trim(), seen: f.seen.trim(), proposed: f.proposed.trim() }));
+  }
+  const checks = storedChecks(d);
+  if (checks.length) return refuse(checks[0][0] as string, checks.map(([, e]) => e).join('\nab: '));
+  // New and re-raised findings must carry the story Eric reads before deciding (never posted).
+  for (const [i, c] of (Array.isArray(d.post_comments) ? d.post_comments : []).entries()) { const e = missingContextError(c, `post_comments[${i}]`); if (e) return refuse('no_finding_context', e); }
+  for (const c of Array.isArray(d.post_comments) ? d.post_comments : []) applyQuietSwap(c);
+  if (typeof d.post_text === 'string') d.post_text = quietSwapText(d.post_text);
+  for (const o of d.options) if (typeof o.post_text === 'string') o.post_text = quietSwapText(o.post_text);
+  applyCodeFences(d);
+  const links = cardTicketLinkError(d);
+  if (links) return refuse('ticket_link', links);
+  d.context = d.context.trim();
+  return null;
+}
+
+export type RaiseOpts = {
+  cmd: string;
+  now?: Date;
+  /** Script cards only: a `kind: 'statement'` card needs no options and no answer from Eric. `ab raise` never sets it. */
+  statement?: boolean;
+  /** CLI --video: copies the file and returns the stored path (may exit the process itself on a bad file). */
+  video?: (id: string) => string;
+  /** A re-raise of a draft Eric declined is dropped: the CLI says so on stderr and logs it. */
+  onDeclined?: (x: { repo: string; pr: number; row: Json; cardId: string | null }) => void;
+};
+
+/**
+ * The board part of a raise, atomic (see the header): refuses a cleared or archived id, applies the shared reraise() lifecycle, the shape rules that
+ * need the stored card (author, group, link kept on a re-raise), stamps created_at / updated_at / reraised_at and stores the board. d must have
+ * passed lintRaise. Returns the stored card, or the refusal with the exit code `ab` gives it (board untouched).
+ */
+export function writeRaise(io: BoardIO, d: Json, o: RaiseOpts): RaiseOk | Fail {
+  const now = () => (o.now ?? new Date()).toISOString();
+  const title = d.title.trim();
+  return io.tx((): RaiseOk | Fail => {
+    if (io.isCleared(d.id)) return refuse('cleared', 'refusing: ' + d.id + ' was cleared before; use a new id only for a genuinely new decision', 4);
+    const f = io.load();
+    if ('error' in f) return refuse(undefined, f.error);
+    const b = f.b;
+    b.decisions = Array.isArray(b.decisions) ? b.decisions : [];
+    const prGroup = /^pr:([^/]+)\/(\d+)$/.exec(d.group || '');
+    if (prGroup && Array.isArray(d.post_comments)) d.post_comments = carryDeclined(declinedForPr(b, prGroup[1], Number(prGroup[2])), d.post_comments).comments;
+    const k = b.decisions.findIndex((x: Json) => x.id === d.id);
+    if (k < 0 && io.archived(d.id)) return refuse('archived', 'refusing: ' + d.id + ' was answered and archived; use a new id only for a genuinely new decision', 4);
+    // The shared card lifecycle decides: a final answer is never restored; a card his note cleared comes back fresh when
+    // the ask changed (his old answer asks stay as history under a retired id); an unchanged re-raise keeps his note parked.
+    const again = reraise(k >= 0 ? b.decisions[k] : undefined, d);
+    if (!again.ok) return refuse(again.rule, 'refusing: ' + d.id + ' ' + again.reason, 4);
+    // His answer the bot has not read yet must survive the reopen: it is returned (unread_answers) and stays NEW in ab context.
+    let unreadAnswers: RaiseOk['unreadAnswers'] = [];
+    if (again.reopened) {
+      const readAt = io.itemReadAt('decision:' + d.id);
+      const retired = new Set(retireAnswerAsks(b, d.id));
+      unreadAnswers = (b.asks ?? []).filter((a: Json) => retired.has(a.id) && readAt < a.at).map((a: Json) => ({ id: a.id, at: a.at, text: a.text }));
+    }
+    if (Array.isArray(d.post_comments)) carryPendingBot(k >= 0 ? b.decisions[k].post_comments : undefined, d.post_comments, findingNumber, new Date(), true);
+    // A re-raise updates the finding's existing row: keep each finding's row reference by number (same file).
+    if (k >= 0 && Array.isArray(d.post_comments)) d.post_comments.forEach((c: Json, i: number) => {
+      const was = (b.decisions[k].post_comments ?? []).find((q: Json, j: number) => findingNumber(q, j) === findingNumber(c, i));
+      if (was && typeof was.review === 'string' && !c.review && was.path === c.path) c.review = was.review;
+    });
+    if (k >= 0 && o.cmd !== 'assistant' && b.decisions[k].section === 'assistant') return refuse('assistant_misuse', 'raise: ' + d.id + ' is a Dr. Assistant card; use ab assistant');
+    if (k >= 0 && o.cmd === 'assistant' && b.decisions[k].section !== 'assistant') return refuse('assistant_misuse', 'assistant: ' + d.id + ' is already a Home decision; use a new id');
+    if (d.repeat_of !== undefined) {
+      d.repeat_of = d.repeat_of.trim();
+      if (!io.cardKnown(b, d.repeat_of)) return refuse('unknown_repeat_of', 'repeat_of: no open, answered or archived card ' + d.repeat_of);
+    } else if (k >= 0 && b.decisions[k].repeat_of) d.repeat_of = b.decisions[k].repeat_of;
+    d.card_ref = d.card_ref ?? null;
+    // A re-raise that leaves out group / card_ref keeps the stored ones (like raised_by and priority); an explicit value wins.
+    if (k >= 0) {
+      if (d.group === undefined && b.decisions[k].group !== undefined) d.group = b.decisions[k].group;
+      if (d.card_ref === null && b.decisions[k].card_ref) d.card_ref = b.decisions[k].card_ref;
+    }
+    if (typeof d.svg === 'string') d.svg = sanitizeSvg(d.svg);
+    if (!('raised_by' in d) && k >= 0 && b.decisions[k].raised_by) d.raised_by = b.decisions[k].raised_by;
+    const shape = raiseShapeError(d, o.cmd, o.statement);
+    if (shape) return refuse(shape.rule, shape.msg);
+    if (o.video) d.video = o.video(d.id);
+    else if (k >= 0 && typeof b.decisions[k].video === 'string') d.video = b.decisions[k].video;
+    // created_at and updated_at go last, side by side. New: updated_at = created_at. Re-raise: updated_at = now,
+    // and the stored created_at wins over a passed one (a passed one only fills a card that has none).
+    const created = (k >= 0 && b.decisions[k].created_at) || d.created_at || (k >= 0 ? undefined : now());
+    delete d.created_at;
+    if (created) d.created_at = created;
+    d.updated_at = k >= 0 ? now() : created;
+    // reraised_at moves on a re-raise only (updated_at also moves on an answer): a claim from an earlier copy never closes this one.
+    delete d.reraised_at;
+    if (k >= 0) d.reraised_at = d.updated_at;
+    // title goes first after id.
+    const { id, title: _t, ...rest } = d;
+    const stored: Json = { id, title, ...rest };
+    if (k >= 0) b.decisions[k] = stored;
+    else b.decisions.push(stored);
+    if (isPushCard(stored) && stored.group && stored.sha) {
+      for (const prev of b.decisions) {
+        if (prev.id !== stored.id && !prev.answer && !prev.superseded_by && isPushCard(prev) && prev.group === stored.group && (!prev.sha || !sameSha(prev.sha, stored.sha))) {
+          prev.superseded_by = stored.id;
+          if (!prev.stale_reason) prev.stale_reason = 'SHA moved to ' + stored.sha.slice(0, 9);
+        }
+      }
+    }
+    let updated_at: string;
+    try { updated_at = io.save(b); } catch (e: any) { return refuse('not_posted', 'NOT POSTED: card ' + d.id + ' could not be written (' + String(e?.message ?? e).slice(0, 200) + ')', 6); }
+    return { ok: true, d, stored, created: k < 0, unreadAnswers, updated_at };
+  });
+}
+
+/** The ui_log row (and ticket event) of a board operation: `ab` logs raise after it knows whether the live server serves the card. */
+export function writeLog(db: DatabaseSync, line: Json, ev: Json = {}): string {
+  const json = JSON.stringify(line);
+  db.prepare('INSERT INTO ui_log (json) VALUES (?)').run(json);
+  logEvent(db, { ...line, ...ev });
+  return json;
+}
+
+/** SQL storage: the board document in ui_doc, tombstones, the archive and the read marks, with the transaction a raise needs. */
+export function sqlBoardIO(db: DatabaseSync, o: { onDeclined?: RaiseOpts['onDeclined']; now?: () => Date; where?: string } = {}): BoardIO {
+  return {
+    tx: (fn) => {
+      let r: ReturnType<typeof fn> | undefined;
+      try {
+        tx(db, () => {
+          r = fn();
+          if (!r.ok) throw rollback;
+        });
+      } catch (e) { if (e !== rollback) throw e; }
+      return r!;
+    },
+    load() {
+      const row = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
+      if (!row) return { b: EMPTY_BOARD() };
+      try { return { b: hydrateRows(JSON.parse(row.json)) }; } catch { return { error: 'board is corrupt in ' + (o.where ?? 'the database') + '; refusing to read or write it' }; }
+    },
+    save(b) {
+      b.updated_at = (o.now?.() ?? new Date()).toISOString();
+      // One record per drafted review: its Home card is folded into it and card findings are references to its rows (src/review-rows.ts).
+      storeRows(b, o.onDeclined);
+      try {
+        db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at").run(JSON.stringify(b), b.updated_at);
+        return b.updated_at;
+      } finally { hydrateRows(b); }
+    },
+    isCleared(id) {
+      const row = db.prepare('SELECT json FROM ui_tombstones WHERE card_id = ? ORDER BY id DESC LIMIT 1').get(id) as { json: string } | undefined;
+      return !!row && !JSON.parse(row.json).restored;
+    },
+    archived: (id) => !!db.prepare('SELECT 1 FROM archive_cards WHERE card_id = ?').get(id),
+    itemReadAt: (key) => (db.prepare('SELECT read_at FROM ui_item_read WHERE item_key = ?').get(key) as { read_at?: string } | undefined)?.read_at ?? '',
+    cardKnown: (b, id) => b.decisions.some((x: Json) => x.id === id) || !!db.prepare('SELECT 1 FROM archive_cards WHERE card_id = ?').get(id),
+  };
+}
+const rollback = Symbol('rollback');

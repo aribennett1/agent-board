@@ -347,13 +347,18 @@ const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(
 /** The id of the card Eric gets when a bot never acts on an item: one per bot and item, so raising it again is a no-op. */
 export const stuckCardId = (bot: string, itemKey: string): string => `grok-stuck-${slug(bot)}-${createHash('sha256').update(`${bot}\u0000${itemKey}`).digest('hex').slice(0, 10)}`;
 
-/** After the 3rd miss of a must-act item: one card to Eric from Grok Bot, through the shared card model (src/card-write.ts). False when the card could not be written. */
+/** After the 3rd miss of a must-act item: one card to Eric from Grok Bot, through the shared raise core (src/raise-core.ts, via src/card-write.ts). False when the card could not be written. */
 function raiseStuck(db: DatabaseSync, t: Target, now: Date): boolean {
   const what = clip(t.label, 90);
   const mins = Math.round(retryMsOf(t.wake_kind) / 60_000);
   const link = t.link && /^https?:\/\/\S+$/.test(t.link) ? t.link : null;
+  // The same group + link rule a raise has: a PR or Linear link needs its matching group; any other link is kept as a plain link.
+  const pr = /^https:\/\/github\.com\/ROWSHR\/([^/]+)\/pull\/(\d+)/i.exec(link ?? '');
+  const ticket = /^https:\/\/linear\.app\/rows\/issue\/(ROWS-\d+)(?:\/|$|\?)/i.exec(link ?? '');
+  const group = pr ? `${pr[1]}#${pr[2]}` : ticket ? ticket[1].toUpperCase() : undefined;
+  const plain = link && (group || !/^https:\/\/(?:linear\.app\/|github\.com\/[^/]+\/[^/]+\/pull\/)/i.test(link)) ? link : null;
   const r = writeCard(db, {
-    id: stuckCardId(t.bot, t.item_key), raised_by: 'Grok Bot', priority: 'high', card_ref: link,
+    id: stuckCardId(t.bot, t.item_key), raised_by: 'Grok Bot', priority: 'high', card_ref: plain && group ? plain.replace(/[#?].*$/, '') : plain, ...(group ? { group } : {}),
     title: clip(`${t.bot} has not acted: ${what}`, 60),
     context: `${t.bot} was woken ${MAX_RETRIES + 1} times about ${what} and nothing from it on the board covers that item.\n\n${link ? `[Open the item](${link})\n\n` : ''}The last wake was ${mins} minutes ago, at ${etTime(new Date(t.woken_at))}.\n\n${NOTICE_TAIL}`,
     question: `How should ${t.bot}'s stuck item be handled?`,

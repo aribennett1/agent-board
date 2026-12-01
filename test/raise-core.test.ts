@@ -1,0 +1,69 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { open } from '../src/db.ts';
+import { lintRaise, raiseShapeError } from '../src/raise-core.ts';
+import { writeCard, type NewCard } from '../src/card-write.ts';
+import { abEnv } from './helpers.ts';
+
+// The one raise implementation (src/raise-core.ts): `ab raise` and the script cards use the same rules and the same atomic board write.
+
+type Json = Record<string, any>;
+const base = (o: Json = {}): NewCard => ({
+  id: 'engineer-core-1', raised_by: 'Engineer', priority: 'medium', title: 'A fine card title', card_ref: null,
+  context: 'A new note arrived on the totals code and Engineer is looking into it.', question: 'Which way should totals round?',
+  what_happens_after: 'Engineer applies the choice and updates the code.', options: [{ id: 'a', label: 'Round up' }, { id: 'b', label: 'Round down' }], ...o,
+}) as NewCard;
+const boardIds = (db: DatabaseSync): string[] => (JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as any).json).decisions as Json[]).map((d) => d.id);
+
+test('a script card is refused by the rules ab raise has, not a weaker copy', () => {
+  const db = open(':memory:');
+  const bad = (o: Json) => writeCard(db, base({ id: 'engineer-core-bad', ...o }), new Date());
+  // each of these passes the old hand-written script check and fails `ab raise`
+  assert.equal(bad({ question: 'Should the PR go in?' }).ok, false, 'vague question');
+  assert.equal(bad({ context: 'A note arrived.\n\n' + 'x'.repeat(300) }).ok, false, 'paragraph over 280');
+  assert.equal(bad({ group: 'rows-backend#12', card_ref: 'https://example.com/x' }).ok, false, 'PR group needs a GitHub PR link');
+  assert.equal(bad({ card_ref: 'https://github.com/ROWSHR/rows-backend/pull/12' }).ok, false, 'a PR link needs its group');
+  assert.equal(bad({ group: 'rows-backend#12', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/12' }).ok, true);
+  assert.equal(boardIds(db).length, 1, 'refused cards write nothing');
+  // the same function ab raise calls says so
+  assert.equal(lintRaise({ ...base({ id: 'engineer-core-2', question: 'Should the PR go in?' }) }, 'raise')?.rule, 'vague_question');
+  assert.equal(raiseShapeError({ ...base(), raised_by: 'QA' }, 'raise')?.rule, 'bad_id_prefix');
+});
+
+test('only a script may write a statement card; ab raise still refuses kind statement', () => {
+  const d = { ...base({ id: 'engineer-core-3', kind: 'statement', options: [] }) };
+  assert.equal(raiseShapeError({ ...d }, 'raise')?.rule, 'bad_slack_draft');
+  assert.equal(raiseShapeError({ ...d }, 'raise', true), null);
+});
+
+test('a script card and ab raise in its own process never lose each other\'s write', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ab-core-'));
+  const path = join(dir, 'board.db');
+  open(path).close();
+  const env = abEnv({ AGENT_BOARD_DB: path, AB_NO_SERVER: '1', AB_FILE: '', AGENT_BOT: 'QA' });
+  const cli = (n: number) => new Promise<number | null>((done) => {
+    const card = base({ id: `qa-core-${n}`, raised_by: 'QA' });
+    const p = spawn(process.execPath, ['bin/ab.mjs', 'raise', '--bot', 'QA', JSON.stringify(card)], { env, stdio: 'ignore' });
+    p.on('close', done);
+  });
+  const db = open(path);
+  const running = Promise.all([1, 2, 3, 4, 5, 6].map(cli));
+  let n = 0;
+  let live = true;
+  running.then(() => { live = false; });
+  while (live || n < 6) {
+    assert.equal(writeCard(db, base({ id: `engineer-core-s${n}` }), new Date()).ok, true);
+    n++;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.deepEqual(await running, [0, 0, 0, 0, 0, 0]);
+  const ids = new Set(boardIds(db));
+  for (let i = 1; i <= 6; i++) assert.ok(ids.has(`qa-core-${i}`), `qa-core-${i} survived`);
+  for (let i = 0; i < n; i++) assert.ok(ids.has(`engineer-core-s${i}`), `engineer-core-s${i} survived`);
+  assert.equal(ids.size, 6 + n);
+});

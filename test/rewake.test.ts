@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { open } from '../src/db.ts';
-import { inShabbos, makeRewakeSend, ACT_RETRY_MS, runRewakes, type BotRewakePayload, type RewakePayload } from '../src/rewake.ts';
+import { inShabbos, makeRewakeSend, ACT_RETRY_MS, REWAKE_AFTER_MS, runRewakes, type BotRewakePayload, type RewakePayload } from '../src/rewake.ts';
 
 type Json = Record<string, any>;
 const T0 = Date.parse('2026-11-26T10:00:00.000Z'); // Thursday 5 AM ET

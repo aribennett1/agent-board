@@ -325,6 +325,7 @@ import { parseSpikeVerdict, saveSpikeVerdict, SPIKE_VERDICT_USAGE } from "../src
 import { parseQaEscape, parseQaRecord, QA_ESCAPE_USAGE, QA_RECORD_USAGE, saveQaEscape, saveQaRecord } from "../src/qa-record.ts";
 import { turnHooks } from "../src/telemetry-turns.ts";
 import { migratePrNotes, parsePrNote, savePrNote } from "../src/pr-note.ts";
+import { lintRaise, sqlBoardIO, writeLog, writeRaise, ALLOWED, BOARD_BOTS, BULK_RE, EMPTY_BOARD, ID_RE, PRIORITIES, SAY_MAX, assistantFieldError, bulkProblems, contextParaError, detailsError, detailsText, findingNumberOf, isBlank, isPerFindingReviewCard, isPriority, isPushCard, nonBlank, paragraphError, postApprovalError, priorityOf, raiseShapeError, rawTicketError, sameSha, sanitizeSvg, storedChecks, storedProblems, svgError, titleError, words } from "../src/raise-core.ts";
 
 // Telemetry (observational only: never changes output or exit codes; src/telemetry.ts, docs/telemetry.md).
 // Bot turns (CURSOR_REQUEST_ID + a bot identity) record whether the board changed per turn: src/telemetry-turns.ts, board DB only.
@@ -359,7 +360,7 @@ const docGet = (key) => sql().prepare("SELECT json FROM ui_doc WHERE key = ?").g
 const docPut = (key, json) => sql().prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at").run(key, json, new Date().toISOString());
 // The assistant has seen the human's messages on this item: the board shows their checks as read. Storage mode only.
 const markRead = (key) => { if (SQL && key) sql().prepare("INSERT INTO ui_item_read (item_key, read_at) VALUES (?, ?) ON CONFLICT(item_key) DO UPDATE SET read_at = excluded.read_at").run(key, new Date().toISOString()); };
-export const EMPTY_BOARD = () => ({ updated_at: new Date(0).toISOString(), decisions: [], glance: { waiting: [], tickets: [], others: [], mine: [] } });
+export { EMPTY_BOARD };
 export const EMPTY_PROJECT = () => ({ title: "", updated_at: new Date(0).toISOString(), parent: { id: "", url: "" }, milestones: [] });
 // A setting from the shell, else from app/.env.local (plain KEY=value lines), else undefined.
 function setting(key) {
@@ -378,405 +379,6 @@ const LOG = path.join(APP_DIR, ".ab-log.jsonl");
 const A = "/* BOARD-JSON-START */", Z = "/* BOARD-JSON-END */";
 const PROJECT_FILE = process.env.AB_PROJECT_FILE || path.join(path.dirname(FILE), "project.ts");
 const PA = "/* PROJECT-JSON-START */", PZ = "/* PROJECT-JSON-END */";
-const BOARD_BOTS = new Set(["Planner", "QA", "Engineer", "dr eggbot", "Grok Bot"]);
-const ALLOWED = new Set(["id", "title", "card_ref", "context", "question", "what_happens_after", "details", "options", "multiSelect", "allowCustom", "priority", "pinned", "created_at", "section", "rule", "seen", "proposed_fix", "bot", "fixes", "svg", "tier", "estimate", "unblocks", "sha", "group", "glance", "joke", "recommendation", "draft", "superseded_by", "stale_reason", "severity", "answers_comment", "post_text", "current_text", "post_comments", "already_decided", "raised_by", "kind", "slack", "repeat_of"]);
-// Priority: missing (or anything else in a hand-edited file) means medium.
-const PRIORITIES = ["high", "medium", "low"];
-const isPriority = (v) => typeof v === "string" && PRIORITIES.includes(v);
-const priorityOf = (d) => (isPriority(d.priority) ? d.priority : "medium");
-
-// Plain-words rules, shared by raise and lint. Each check returns an error that names the field, or null.
-// Ids say nothing on their own: URLs, ABC-1234, #123.
-const IDS = /https?:\/\/\S+|\b[A-Za-z]+-\d+\b|#\d+/g;
-const words = (s) => s.replace(IDS, " ").match(/\p{L}+/gu) || [];
-const EXAMPLE = "the Q3 vendor contract";
-const THING = "ticket|tickets|pr|prs|pull\\s+request|issue|card|bug|fix|change|branch|item|one";
-const NEXT = "is|are|was|were|be|been|should|will|would|can|could|go|get|stay|need|needs|has|have|do|does";
-const VAGUE = [
-  // "the ticket?", "Should the PR be merged?"
-  new RegExp(`\\b(?:the|this|that|these|those)\\s+(?:${THING})(?=\\s*$|\\s*[?.!,;:]|\\s+(?:${NEXT})\\b)`, "i"),
-  /\bit\b/i,                                    // "Send it back to the vendor?"
-  /\b(?:this|that)(?=\s*$|\s*[?.!,;:])/i,       // "Ship that?"
-];
-// A paragraph is a blank-line-separated block, or one bullet in a list. ~3 lines at card width.
-const PARA_MAX = 280;
-function paragraphsOf(text) {
-  const chunks = [];
-  for (const block of String(text).split(/\n\s*\n/)) {
-    const lines = block.split(/\n/);
-    const items = [];
-    let allList = true;
-    for (const line of lines) {
-      const m = line.match(/^\s*(?:[-*]|\d+\.)\s+(.+)$/);
-      if (m) items.push(m[1].trim());
-      else if (line.trim()) allList = false;
-    }
-    if (allList && items.length) chunks.push(...items);
-    else if (block.trim()) chunks.push(block.trim());
-  }
-  return chunks;
-}
-function paragraphError(text, field) {
-  if (text === undefined || text === null || text === "") return null;
-  if (typeof text !== "string") return null;
-  for (const p of paragraphsOf(text)) {
-    if (p.length > PARA_MAX) return field + " has a paragraph of " + p.length + " characters; keep each paragraph to 3 lines or fewer (about " + PARA_MAX + " characters)";
-  }
-  return null;
-}
-function textBlockProblems(d) {
-  const out = [];
-  const add = (v, f) => { const e = paragraphError(v, f); if (e) out.push(e); };
-  add(d.question, "question");
-  add(d.what_happens_after, "what_happens_after");
-  add(d.recommendation?.reason, "recommendation.reason");
-  add(d.glance?.asking, "glance.asking");
-  for (const o of d.glance?.outcomes ?? []) add(o.happens, "glance.outcomes." + o.id);
-  if (Array.isArray(d.details)) {
-    d.details.forEach((x, i) => {
-      if (typeof x === "string") add(x, "details[" + i + "]");
-      else if (x && Array.isArray(x.items)) x.items.forEach((it, j) => add(it, "details[" + i + "].items[" + j + "]"));
-    });
-  }
-  for (const o of d.options ?? []) add(o.label, "option " + (o.id ?? ""));
-  return out;
-}
-function isReviewOrEditCard(d) {
-  return Boolean(d.post_comments || d.answers_comment || d.current_text);
-}
-function diagramError(d) {
-  if (d.section === "assistant" || isReviewOrEditCard(d) || isSlackDraft(d)) return null;
-  if (d.tier && d.tier !== "decision") return null;
-  if (typeof d.svg === "string" && d.svg.trim()) return null;
-  const t = [d.title, d.question, d.context].filter(Boolean).join(" ");
-  if (!/\b(timeline|end dates?|start dates?|same-day|reopen|ssn|overlap|midnight|merg(?:e|ing)|match(?:es|ing)?|lookups?|badge|lock(?:ing)?|concurrent|race)\b/i.test(t)) return null;
-  return "add an svg diagram: this decision is about a relationship, flow or timeline (a small chart, comic panels, or both)";
-}
-function contextError(c) {
-  if (typeof c !== "string" || !c.trim()) return "context is required: short plain words saying what the item is (the feature or screen, not just an id) and what happened that needs the user's call; break it into short paragraphs or bullets";
-  const t = c.trim();
-  if (t.length > 800) return "context is " + t.length + " chars; keep it to 800 or fewer, in short paragraphs or bullets";
-  const e = paragraphError(t, "context");
-  if (e) return e;
-  if (words(t).length < 6) return "context needs at least 6 plain words besides ids: say what the item is (feature or screen) and what happened";
-  return null;
-}
-function questionError(q) {
-  if (typeof q !== "string" || !q.trim()) return "question is required";
-  for (const re of VAGUE) { const m = q.match(re); if (m) return "question: \"" + m[0] + "\" is vague. Name the thing in plain words, for example \"" + EXAMPLE + "\"."; }
-  return null;
-}
-const SAY_MAX = 800; // a statement is a short update: same ceiling as a card's context
-const TITLE_EXAMPLE = "for example \"Q3 vendor contract renewal\"";
-function titleError(t) {
-  if (typeof t !== "string" || !t.trim()) return "title is required: a short bold topic for the top of the card, " + TITLE_EXAMPLE;
-  const s = t.trim();
-  if (/[\r\n]/.test(t)) return "title must be one line (no line breaks), " + TITLE_EXAMPLE;
-  if (s.length > 60) return "title is " + s.length + " chars; keep it to 60 or fewer, a short topic " + TITLE_EXAMPLE;
-  if (words(s).filter((w) => !/^(pr|ticket|issue)$/i.test(w)).length >= 2) return null;
-  return "title: \"" + s + "\" is only an id. Add plain words saying what it is, for example \"ABC-1234 Checkout button color\".";
-}
-// The stored-field rules, shared by raise and lint.
-// Standing rule (t103u): the owner answers every Assistant question himself. No option may accept several picks at once
-// ("Accept all 7 of Assistant's picks", "take the recommendations"), and no label is marked "(pick)": the pick is a hint.
-const BULK_RE = /\b(?:accept|take|go with|approve|use|apply)\s+(?:all|every|both)\b|\ball\s+(?:\d+\s+)?(?:of\s+)?(?:assistant'?s\s+|the\s+)?(?:picks|recommendations|suggestions)\b|\btake\s+the\s+(?:picks|recommendations|suggestions)\b|\(pick\)/i;
-const bulkProblems = (opts) => (Array.isArray(opts) ? opts : []).filter((o) => BULK_RE.test(String(o?.label ?? ""))).map((o) => `option "${o.label}" is a bulk accept or marks a pick; each question is answered on its own (show the pick as "Assistant suggests: ..." instead)`);
-// t111u/t112u: every question the owner gets carries a short plain-words context paragraph (what the ticket is for, what
-// this part does, what exactly is asked and why). Short: at most 700 chars, so no walls of text.
-function contextParaError(c) {
-  if (!nonBlank(c)) return "needs --context: 2 to 4 plain sentences (or a tiny table) on what the ticket is for, what this part does, and what exactly you're asking and why";
-  if (c.trim().length > 700) return "context is " + c.trim().length + " chars; keep it to 700 or fewer (short and fun, no walls of text)";
-  return null;
-}
-// An SVG for a reply, made safe to show: no scripts, event handlers, foreign content or outside links.
-function sanitizeSvg(src) {
-  if (!/<svg[\s>]/i.test(src)) return null;
-  let s = src.replace(/<\?xml[^>]*>/gi, "").replace(/<!DOCTYPE[^>]*>/gi, "").replace(/<!--[\s\S]*?-->/g, "");
-  s = s.replace(/<(script|foreignObject|iframe|object|embed|audio|video|style)\b[\s\S]*?<\/\1\s*>/gi, "").replace(/<(script|foreignObject|iframe|object|embed|audio|video|style)\b[^>]*\/?>/gi, "");
-  s = s.replace(/\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "");
-  s = s.replace(/\s+(?:xlink:)?href\s*=\s*("|')(?!#)[^"']*\1/gi, "");
-  s = s.replace(/javascript:/gi, "");
-  return s.trim();
-}
-function assistantFixesError(fixes) {
-  if (fixes === undefined) return null;
-  if (!Array.isArray(fixes) || !fixes.length) return "fixes must be a non-empty array of {id, seen, proposed}";
-  const ids = new Set();
-  for (const [i, f] of fixes.entries()) {
-    if (!f || typeof f !== "object" || Array.isArray(f)) return "fixes[" + i + "] must be an object {id, seen, proposed}";
-    for (const k of Object.keys(f)) if (!["id", "seen", "proposed"].includes(k)) return "fixes[" + i + "] has unknown key " + k;
-    for (const k of ["id", "seen", "proposed"]) {
-      if (typeof f[k] !== "string" || !nonBlank(f[k])) return "fixes[" + i + "]." + k + " is required";
-      if (f[k].trim().length > 2000) return "fixes[" + i + "]." + k + " is too long (2000 or fewer)";
-    }
-    const fid = f.id.trim();
-    if (ids.has(fid)) return "fixes id " + fid + " is repeated";
-    ids.add(fid);
-  }
-  return null;
-}
-function assistantFieldError(d) {
-  if (d.section !== undefined && d.section !== "assistant") return 'section must be "assistant"';
-  const fe = assistantFixesError(d.fixes);
-  if (fe) return fe;
-  const hasFixes = Array.isArray(d.fixes) && d.fixes.length;
-  for (const [k, label, max, oneLine, required] of [
-    ["rule", "rule", 2000, false, true],
-    ["seen", "seen (what was seen)", 2000, false, !hasFixes],
-    ["proposed_fix", "proposed_fix", 2000, false, !hasFixes],
-    ["bot", "bot (which bot this is for)", 200, true, true],
-  ]) {
-    if (!required && d[k] === undefined) continue;
-    if (typeof d[k] !== "string" || !nonBlank(d[k])) return label + " is required";
-    const t = d[k].trim();
-    if (t.length > max) return label + " is too long (" + max + " or fewer)";
-    if (oneLine && /\n/.test(t)) return "bot must be one line";
-  }
-  return null;
-}
-function svgError(v) {
-  if (v === undefined) return null;
-  if (typeof v !== "string" || !v.trim()) return "svg must be an SVG document (leave it out when there is none)";
-  if (v.length > 20000) return "svg is too long (20000 or fewer)";
-  if (!sanitizeSvg(v)) return "svg is not a safe SVG (no scripts, handlers or outside links)";
-  return null;
-}
-
-const ID_RE = /^[a-z0-9][a-z0-9-]{2,80}$/;
-const TIERS = ["blocking", "quick", "decision", "fyi"];
-const isBlank = (v) => typeof v !== "string" || !v.trim();
-function glanceError(g, options) {
-  if (!g || typeof g !== "object" || Array.isArray(g)) return "glance is required: ticket summary, what is being asked, and what happens on each answer";
-  const ticket = g.ticket;
-  if (!ticket || typeof ticket !== "object" || isBlank(ticket.id) || isBlank(ticket.summary)) return "glance.ticket needs an id and a one-line summary (never just the id, never the raw ticket)";
-  if (/\n/.test(ticket.summary) || ticket.summary.trim().length > 160) return "glance.ticket.summary must be one line, 160 characters or fewer";
-  if (words(ticket.summary).length < 4) return "glance.ticket.summary needs at least 4 plain words";
-  if (isBlank(g.asking)) return "glance.asking is required";
-  if (!Array.isArray(g.outcomes) || !g.outcomes.length) return "glance.outcomes must list what happens for each option";
-  const seen = new Set();
-  for (const o of g.outcomes) {
-    if (!o || isBlank(o.id) || isBlank(o.happens)) return "each glance.outcome needs id and happens";
-    seen.add(o.id);
-  }
-  for (const o of options || []) if (!seen.has(o.id)) return "glance.outcomes is missing option " + o.id;
-  if (g.pr) {
-    if (typeof g.pr !== "object" || !Number.isInteger(g.pr.number) || isBlank(g.pr.link)) return "glance.pr needs number and link";
-  }
-  if (g.done !== undefined && (!Array.isArray(g.done) || g.done.some((x) => isBlank(x)))) return "glance.done must be an array of non-blank strings";
-  return null;
-}
-function answersCommentError(c) {
-  if (!c || typeof c !== "object" || Array.isArray(c)) return "answers_comment must be an object {author, pr, path?, line?, severity?, url, body}";
-  for (const k of Object.keys(c)) if (!["author", "pr", "repo", "path", "line", "severity", "url", "body"].includes(k)) return "answers_comment has unknown key " + k;
-  if (isBlank(c.author)) return "answers_comment.author is required";
-  if (!Number.isInteger(c.pr) || c.pr <= 0) return "answers_comment.pr must be a positive PR number";
-  if (c.repo !== undefined && isBlank(c.repo)) return "answers_comment.repo must be non-blank when set";
-  if (c.path !== undefined && isBlank(c.path)) return "answers_comment.path must be non-blank when set";
-  if (c.line !== undefined && c.line !== null && (!Number.isInteger(c.line) || c.line <= 0)) return "answers_comment.line must be a positive integer or null";
-  if (c.severity !== undefined && isBlank(c.severity)) return "answers_comment.severity must be non-blank when set";
-  if (typeof c.url !== "string" || !/^https?:\/\//.test(c.url)) return "answers_comment.url must be an http(s) URL";
-  if (isBlank(c.body)) return "answers_comment.body is required (the comment text being answered)";
-  return null;
-}
-const RAW_TICKET_RE = /^#{1,3}\s+[A-Z]+-\d+:|^\s*-\s*\*\*Ticket:\*\*|^\s*\*\*Priority:\*\*|^\s*\*\*Labels:\*\*|^\s*#{1,3}\s+Description\b/m;
-function rawTicketError(v, where) {
-  if (typeof v !== "string") return null;
-  if (RAW_TICKET_RE.test(v)) return where + " contains raw ticket markdown inline (put raw ticket in details.ticket behind Full ticket toggle, use a plain summary instead)";
-  return null;
-}
-function isSkipOption(o) {
-  const id = String(o?.id ?? "").trim().toLowerCase();
-  const label = String(o?.label ?? "").trim().toLowerCase();
-  return /^(none|skip|no|hold|wait|cancel|post_none|post-none)$/.test(id) || /^(post none|skip|no|don't post|do not post|none|hold|wait)/.test(label);
-}
-function postCommentsError(v) {
-  if (v === undefined) return null;
-  if (!Array.isArray(v) || v.length === 0) return "post_comments must be a non-empty array of {label, path, line?, severity?, url?, body, n?}";
-  for (const [i, c] of v.entries()) {
-    if (!c || typeof c !== "object" || Array.isArray(c)) return `post_comments[${i}] must be an object`;
-    if (isBlank(c.label) || isBlank(c.path) || isBlank(c.body)) return `post_comments[${i}] needs label, path, and body`;
-    if (c.line !== undefined && (!Number.isInteger(c.line) || c.line <= 0)) return `post_comments[${i}].line must be a positive integer`;
-    if (c.n !== undefined && (!Number.isInteger(c.n) || c.n <= 0)) return `post_comments[${i}].n must be a positive integer`;
-    if (c.start_line !== undefined && (!Number.isInteger(c.start_line) || c.start_line <= 0 || (Number.isInteger(c.line) && c.start_line > c.line))) return `post_comments[${i}].start_line must be a positive integer no greater than line`;
-    if (c.status !== undefined && !["pending", "posted", "skipped"].includes(c.status)) return `post_comments[${i}].status must be pending, posted or skipped`;
-    if (c.posted_url !== undefined && (typeof c.posted_url !== "string" || !/^https?:\/\//.test(c.posted_url))) return `post_comments[${i}].posted_url must be an http(s) URL`;
-    if (c.note !== undefined && typeof c.note !== "string") return `post_comments[${i}].note must be a string`;
-    if (c.answer_to_question !== undefined && (typeof c.answer_to_question !== "string" || isBlank(c.answer_to_question))) return `post_comments[${i}].answer_to_question must be a non-blank string when set`;
-    if (c.revision_at !== undefined && (typeof c.revision_at !== "string" || Number.isNaN(Date.parse(c.revision_at)))) return `post_comments[${i}].revision_at must be an ISO timestamp when set`;
-    if (c.context !== undefined && typeof c.context !== "string") return `post_comments[${i}].context must be a string (the story for Eric, never posted)`;
-    if (c.status !== "posted" && c.status !== "skipped") { const e = contextInBodyError(c.body, `post_comments[${i}].body`); if (e) return e; }
-  }
-  return null;
-}
-function findingNumberOf(c, fallback) {
-  if (Number.isInteger(c?.n) && c.n > 0) return c.n;
-  const m = /#(\d+)\b/.exec(String(c?.label ?? c?.id ?? ""));
-  if (m) return Number(m[1]);
-  if (Number.isInteger(fallback) && fallback > 0) return fallback;
-  return null;
-}
-function isPerFindingReviewCard(d) {
-  if (Array.isArray(d.post_comments) && d.post_comments.length > 0) return true;
-  const text = [d.id, d.title, d.question, d.context].filter(Boolean).join(" ");
-  if (!/\breview\b/i.test(text)) return false;
-  const commentOpts = (d.options || []).filter((o) => !isBlank(o?.post_text) || !isBlank(o?.path));
-  return commentOpts.length > 0 || /\b(?:which comments|ops post|post(?:s|ing)? (?:these |the )?comments)\b/i.test(text);
-}
-function perFindingReviewError(d) {
-  if (!isPerFindingReviewCard(d)) return null;
-  if (d.multiSelect) return "review cards must use per-finding answers, not multiSelect (each finding gets Post / Don't post and its own free-text box)";
-  const skipAll = (d.options || []).filter((o) => isSkipOption(o) || /post none/i.test(String(o?.label ?? "")));
-  if (skipAll.length) return "review cards cannot include a 'Post none' option; use a separate Don't post any button, and put comments in post_comments";
-  const comments = d.post_comments;
-  if (!Array.isArray(comments) || comments.length === 0) {
-    return "review cards require post_comments (each finding: label with #N or n, path, and body) and no card-level comment options";
-  }
-  const nums = new Set();
-  for (const [i, c] of comments.entries()) {
-    const n = findingNumberOf(c, i + 1);
-    if (!n) return `post_comments[${i}] needs a finding number (label starting with #N, or n)`;
-    if (nums.has(n)) return `post_comments finding #${n} is duplicated`;
-    nums.add(n);
-  }
-  if (Array.isArray(d.options) && d.options.length > 0) {
-    return "review cards must not list comments as options; put each finding in post_comments (Post / Don't post are shown automatically)";
-  }
-  return null;
-}
-function postApprovalError(d) {
-  if (isSlackDraft(d)) return null;
-  if (d.answers_comment !== undefined) {
-    const e = answersCommentError(d.answers_comment);
-    if (e) return e;
-  }
-  if (d.post_comments !== undefined) {
-    const e = postCommentsError(d.post_comments);
-    if (e) return e;
-  }
-  if (d.post_text !== undefined && d.post_text !== null && isBlank(d.post_text)) {
-    return "post_text must be a non-blank string (the exact text to post) or null for a thumbs-up with no text";
-  }
-  if (d.already_decided !== undefined) {
-    if (!d.already_decided || typeof d.already_decided !== "object" || Array.isArray(d.already_decided) || isBlank(d.already_decided.answer)) {
-      return "already_decided must be {answer, source?, at?}";
-    }
-  }
-  const qAndOpts = [d.question ?? d.text ?? "", ...(d.options || []).map((o) => o.label ?? "")].join(" ");
-  const allText = [d.title, d.context, d.question ?? d.text, d.what_happens_after, d.card_ref, d.group, d.glance?.pr?.link, ...(d.options || []).map((o) => o.label)].filter(Boolean).join(" ");
-  const hasThumb = /👍|\bthumbs?\s*up\b/i.test(qAndOpts);
-  const isPrItem = /^(?:pr|mypr):/i.test(String(d.group ?? "")) || Boolean(d.glance?.pr) || /github\.com\/[^/]+\/[^/]+\/pull\/\d+/i.test(allText);
-  const isGithub = isPrItem || /github\.com|\b(?:pr|bugbot|github|reviewer|thread|lgtm)\b|#\d+/i.test(allText);
-  const asksPost =
-    /\bpost\s+(?:it|this|that|the\s+(?:reply|comment|message|pushback)|as\s+written|to\s+github|on\s+github|on\s+(?:the|bugbot'?s)\s+thread)\b/i.test(qAndOpts) ||
-    (isGithub && /\b(?:post|reply|replies|comment)\b/i.test(qAndOpts)) ||
-    /\b(?:approve\s+(?:this\s+pr|the\s+pr|pr\s*#?\d+|#\d+|with\s+lgtm|on\s+github|the\s+review)|lgtm)\b/i.test(qAndOpts) ||
-    (isPrItem && /\bapprove\b/i.test(qAndOpts));
-  const perFindingErr = perFindingReviewError(d);
-  if (perFindingErr) return perFindingErr;
-  if (!hasThumb && !asksPost) return null;
-  if (Array.isArray(d.post_comments) && d.post_comments.length > 0 && !hasThumb) return null;
-  if (Array.isArray(d.options) && d.options.some((o) => !isBlank(o?.post_text)) && !hasThumb) return null;
-  if (!d.answers_comment) return "cards that ask to post, reply, approve, or 👍 on GitHub require answers_comment {author, pr, path?, line?, severity?, url, body} (or post_comments for new PR review comments)";
-  if (d.post_text === undefined) return "cards that ask to post, reply, approve, or 👍 on GitHub require post_text (exact text to post, or null for 👍 with no text)";
-  if (d.post_text === null && !/👍|\bthumbs?\s*up\b|\bapprove\b|\blgtm\b|\bno\s+text\b/i.test(qAndOpts)) {
-    return "post_text cannot be null unless this is a 👍 or no-text approval";
-  }
-  return null;
-}
-function triageError(d) {
-  if (d.section === "assistant") return null;
-  if (d.tier !== undefined && !TIERS.includes(d.tier)) return "tier must be blocking, quick, decision, or fyi";
-  if (d.estimate !== undefined && isBlank(d.estimate)) return "estimate must be a non-blank string when set";
-  if (d.unblocks !== undefined && (!Number.isInteger(d.unblocks) || d.unblocks < 0)) return "unblocks must be a non-negative integer";
-  if (d.group !== undefined && isBlank(d.group)) return "group must be a non-blank string when set";
-  if (d.glance !== undefined) {
-    const g = glanceError(d.glance, d.options);
-    if (g) return g;
-  }
-  if (d.recommendation) {
-    if (typeof d.recommendation !== "object" || isBlank(d.recommendation.id) || isBlank(d.recommendation.reason)) return "recommendation needs id and reason (shown, never preselected)";
-    if (!(d.options || []).some((o) => o.id === d.recommendation.id)) return "recommendation.id must be one of the options";
-    if (d.recommendation.who !== undefined && isBlank(d.recommendation.who)) return "recommendation.who must be a non-blank string when set";
-  }
-  if (d.severity !== undefined && !["high", "medium", "low"].includes(d.severity)) return "severity must be high, medium or low";
-  if (isPushCard(d) && (isBlank(d.sha) || !/^[0-9a-f]{7,40}$/i.test(d.sha.trim()))) return "push cards must include sha (7-40 hex commit SHA)";
-  if (d.sha !== undefined && (isBlank(d.sha) || !/^[0-9a-f]{7,40}$/i.test(d.sha.trim()))) return "sha must be a 7-40 hex commit prefix when set";
-  if (d.joke !== undefined && isBlank(d.joke)) return "joke must be a non-blank string when set";
-  if (d.draft !== undefined && typeof d.draft !== "string") return "draft must be a string";
-  if (d.superseded_by !== undefined && isBlank(d.superseded_by)) return "superseded_by must be a decision id";
-  if (d.stale_reason !== undefined && isBlank(d.stale_reason)) return "stale_reason must be a non-blank string when set";
-  if (d.repeat_of !== undefined && (isBlank(d.repeat_of) || !ID_RE.test(d.repeat_of.trim()) || d.repeat_of.trim() === d.id)) return "repeat_of must be the id of a different, earlier card";
-  return null;
-}
-function isPostedCommentEditCard(d) {
-  if (typeof d.current_text === "string" && d.current_text.trim()) return true;
-  const opts = d.options || [];
-  const hasReplacement = (typeof d.post_text === "string" && !isBlank(d.post_text)) || opts.some((o) => !isBlank(o?.post_text));
-  if (!d.answers_comment || !hasReplacement) return false;
-  const optText = opts.map((o) => `${o?.id ?? ""} ${o?.label ?? ""}`).join(" ");
-  const q = [d.id, d.title, d.question, d.context, d.what_happens_after, optText].filter(Boolean).join(" ");
-  if (opts.some((o) => /^(edit|repost|replace|swap)$/i.test(String(o?.id ?? "")))) return true;
-  if (/\bleave (as )?posted\b/i.test(optText)) return true;
-  if (/\b(delete and re-?post|re-?post the corrected)\b/i.test(q)) return true;
-  if (/\b(edit|swap|replace|fix|correct|update)\b[\s\S]{0,80}\b(posted|comment|suggestion|code box)\b/i.test(q)) return true;
-  if (/\b(posted|already posted)\b[\s\S]{0,80}\b(edit|swap|replace|fix|correct|update)\b/i.test(q)) return true;
-  return false;
-}
-function editCardError(d) {
-  if (!isPostedCommentEditCard(d)) return null;
-  const fromOpts = (d.options || []).map((o) => o?.current_text).find((t) => typeof t === "string" && t.trim());
-  if (isBlank(d.current_text) && !fromOpts) return "cards that edit an already-posted comment need current_text (the text that's on GitHub now)";
-  if (d.current_text !== undefined && (typeof d.current_text !== "string" || (isBlank(d.current_text) && !fromOpts))) {
-    return "current_text must be a non-blank string (the text that's on GitHub now)";
-  }
-  const after = String(d.what_happens_after ?? "");
-  const mutatesGithub = (d.options || []).some((o) => {
-    const id = String(o?.id ?? "");
-    const label = String(o?.label ?? "");
-    return /^(edit|repost|replace|swap)$/i.test(id) || /\b(edit|swap|re-?post|replace|delete and)\b/i.test(label);
-  });
-  if (!mutatesGithub) return null;
-  const claimsNoGithub = /nothing changes on github|nothing (?:on github )?changes until|goes to ops(?:\s+word for word)?(?:,|\s+and)\s+nothing changes/i.test(after);
-  const mentionsGithubEdit = /\b(edit|update|replace|swap|delete|re-?post)\b[\s\S]{0,80}\b(github|comment)\b|\b(github|comment)\b[\s\S]{0,80}\b(edit|update|replace|swap|delete|re-?post)\b/i.test(after);
-  if (claimsNoGithub || !mentionsGithubEdit) {
-    return "what_happens_after must say what actually happens on GitHub (edit, or delete and re-post) and must not say nothing changes on GitHub";
-  }
-  return null;
-}
-// Each check is [rule id, error]. The ids are stable (raise telemetry meta.rule); messages can be reworded freely.
-const storedChecks = (d) => [
-  [/^context is required/.test(contextError(d.context) ?? "") ? "no_context" : "bad_context", contextError(d.context)],
-  [!isBlank(d.question) ? "vague_question" : "no_question", questionError(d.question)],
-  ["bad_title", titleError(d.title)],
-  ["bad_svg", svgError(d.svg)],
-  ["missing_diagram", diagramError(d)],
-  ["raw_ticket_text", rawTicketError(d.title, "title")], ["raw_ticket_text", rawTicketError(d.context, "context")], ["raw_ticket_text", rawTicketError(d.question, "question")],
-  ["raw_ticket_text", rawTicketError(d.what_happens_after, "what_happens_after")], ["raw_ticket_text", rawTicketError(d.glance?.ticket?.summary, "glance.ticket.summary")],
-  ...(Array.isArray(d.details) ? d.details.flatMap((x, i) => typeof x === "string" ? [["raw_ticket_text", rawTicketError(x, "details[" + i + "]")]] : []) : []),
-  ...textBlockProblems(d).map((e) => ["long_paragraph", e]),
-  ...bulkProblems(d.options).map((e) => ["bulk_options", e]),
-  ...(d.section === "assistant" ? [["assistant_fields", assistantFieldError(d)]] : [["bad_triage", triageError(d)]]),
-  ["post_approval_fields", postApprovalError(d)],
-  ["edit_card_fields", editCardError(d)],
-].filter(([, e]) => e);
-const storedProblems = (d) => storedChecks(d).map(([, e]) => e);
-// details: a non-empty array of non-blank strings or {label, items, ordered?} objects. Returns an error or null.
-function detailsError(v) {
-  if (!Array.isArray(v) || !v.length) return "details must be a non-empty array (leave it out when there is nothing)";
-  for (let n = 0; n < v.length; n++) {
-    const e = v[n], at = "details[" + n + "]";
-    if (typeof e === "string") { if (!e.trim()) return at + " is a blank string"; continue; }
-    if (!e || typeof e !== "object" || Array.isArray(e)) return at + " must be a string or {\"label\",\"items\",\"ordered\"?}";
-    for (const k of Object.keys(e)) if (!["label", "items", "ordered"].includes(k)) return at + " has unknown key " + k + " (allowed: label, items, ordered)";
-    if (typeof e.label !== "string" || !e.label.trim()) return at + ".label must be a non-empty string";
-    if (!Array.isArray(e.items) || !e.items.length || e.items.some((x) => typeof x !== "string" || !x.trim())) return at + ".items must be a non-empty array of non-empty strings";
-    if ("ordered" in e && typeof e.ordered !== "boolean") return at + ".ordered must be true or false";
-  }
-  return null;
-}
-// details as plain text lines for the chat card: "- item", "Label:", "1. item".
-const detailsText = (v) => v.flatMap((e) => typeof e === "string" ? ["- " + e]
-  : [e.label + ":", ...e.items.map((x, i) => (e.ordered ? i + 1 + ". " : "- ") + x)]).join("\n");
 
 // rule: a short stable id for a refused raise (telemetry meta.rule on the ab.raise event; never the message text).
 const die = (code, msg, rule) => { if (rule) setRefusalRule(rule); console.error("ab: " + msg); process.exit(code); };
@@ -835,15 +437,30 @@ function declinedNotice(repo, pr, rowId, cardId = null) {
   log({ op: "reraise_suppressed", pr: repo + "#" + pr, comment: rowId });
   writeDecision({ repo, pr, row_id: rowId, card_id: cardId, decision: "reraise_suppressed", has_note: 0, bot_wake_avoided: 0 });
 }
+const onDeclined = (x) => declinedNotice(x.repo, x.pr, x.row.id, x.cardId);
 function save({ s, i, j }, b) {
   b.updated_at = new Date().toISOString();
   // One record per drafted review: its Home card is folded into it and card findings are references to its rows (src/review-rows.ts).
-  storeRows(b, (x) => declinedNotice(x.repo, x.pr, x.row.id, x.cardId));
+  if (SQL) return sqlBoardIO(sql(), { onDeclined: onDeclined }).save(b);
+  storeRows(b, onDeclined);
   try {
-    if (SQL) { docPut("board", JSON.stringify(b)); return b.updated_at; }
     writeAtomic(FILE, s.slice(0, i) + "\n" + JSON.stringify(b, null, 2) + "\n" + s.slice(j));
     return b.updated_at;
   } finally { hydrateRows(b); }
+}
+// The board document for the shared raise core (src/raise-core.ts): SQL storage uses its transaction, file mode the lock the CLI already holds.
+function boardIO() {
+  if (SQL) return sqlBoardIO(sql(), { onDeclined, where: DB_PATH });
+  let f;
+  return {
+    tx: (fn) => fn(),
+    load() { f = load(true); return f.error ? { error: f.error + "; refusing to read or write it" } : f; },
+    save: (b) => save(f, b),
+    isCleared,
+    archived: () => false,
+    itemReadAt: () => "",
+    cardKnown: (b, id) => b.decisions.some((x) => x.id === id),
+  };
 }
 // project.ts: the JSON between the PROJECT markers. Missing file, bad markers or bad JSON: exit 2.
 function loadProject() {
@@ -859,7 +476,6 @@ function loadProject() {
   return { s, i, j, p };
 }
 const COUNTS = ["done", "in_progress", "left", "total"];
-const nonBlank = (v) => typeof v === "string" && !!v.trim();
 const VIDEO_MAX_BYTES = 200 * 1024 * 1024;
 // Copies an .mp4 into the replies dir and returns the /replies/<name>.mp4 URL the board stores and serves.
 function copyReplyVideo(src, key, cmd) {
@@ -1050,7 +666,7 @@ function planQuestions(md) {
   });
 }
 // `ev` is extra detail for the ticket ledger only (src/ticket-events.ts logEvent); it is never written to the log line.
-const log = (o, ev = {}) => { const line = JSON.stringify({ at: new Date().toISOString(), ...(process.env.AGENT_BOT ? { bot: process.env.AGENT_BOT } : {}), ...o }); if (SQL) { sql().prepare("INSERT INTO ui_log (json) VALUES (?)").run(line); logEvent(sql(), { ...JSON.parse(line), ...ev }); } else fs.appendFileSync(LOG, line + "\n"); boardOp(JSON.parse(line)); };
+const log = (o, ev = {}) => { const line = JSON.stringify({ at: new Date().toISOString(), ...(process.env.AGENT_BOT ? { bot: process.env.AGENT_BOT } : {}), ...o }); if (SQL) writeLog(sql(), JSON.parse(line), ev); else fs.appendFileSync(LOG, line + "\n"); boardOp(JSON.parse(line)); };
 const addTomb = (o) => { const line = JSON.stringify(o); if (SQL) sql().prepare("INSERT INTO ui_tombstones (card_id, json) VALUES (?, ?)").run(o.id, line); else fs.appendFileSync(TOMB, line + "\n"); };
 const logLines = () => SQL ? sql().prepare("SELECT json FROM ui_log ORDER BY id").all().map((r) => r.json) : fs.existsSync(LOG) ? fs.readFileSync(LOG, "utf8").split("\n") : [];
 const tombstones = () => SQL ? sql().prepare("SELECT json FROM ui_tombstones ORDER BY id").all().map((r) => JSON.parse(r.json)) : fs.existsSync(TOMB) ? fs.readFileSync(TOMB, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
@@ -1072,17 +688,6 @@ async function waitServed(pred, ms = 4000) {
   return false;
 }
 function flag(args, name) { const k = args.indexOf(name); if (k < 0) return undefined; const v = args[k + 1]; args.splice(k, 2); return v; }
-const sameSha = (a, b) => {
-  if (!a || !b) return false;
-  const x = String(a).toLowerCase(), y = String(b).toLowerCase();
-  const n = Math.min(x.length, y.length);
-  return n >= 7 && x.slice(0, n) === y.slice(0, n);
-};
-const isPushCard = (d) => {
-  const text = [d.id, d.title, d.question].filter(Boolean).join(" ");
-  if (/\bpush[\s-]+hold\b/i.test(text)) return false;
-  return /\bpush(?:ed)?\b/i.test(text) && (/^(?:pr|mypr):/i.test(d.group ?? "") || /#\d+|\bpr\b|\bbranch\b|\bcommit\b|\bpush\s+(?:it|now|this|the|fixes|to)\b/i.test(text));
-};
 function cardStale(d, b) {
   if (d.superseded_by) return true;
   const group = d.group;
@@ -1214,83 +819,6 @@ function findingOnCard(d, id) {
 
 
 // Required shape for ab raise / ab assistant. Existing open cards are not rewritten to this shape; they still render.
-const BOT_ID_PREFIX = { Planner: "planner-", QA: "qa-", Engineer: "engineer-", "dr eggbot": "eggbot-", "Grok Bot": "grok-" };
-function prefixesFor(bot) {
-  if (bot === "dr eggbot") return ["eggbot-", "dr-eggbot-"];
-  const p = BOT_ID_PREFIX[bot];
-  return p ? [p] : [];
-}
-function parseGroup(g) {
-  const s = String(g ?? "").trim();
-  let m = /^(?:ticket:)?(ROWS-\d+)$/i.exec(s);
-  if (m) return { kind: "ticket", key: m[1].toUpperCase() };
-  m = /^#(\d+)$/.exec(s);
-  if (m) return { kind: "pr", number: m[1], repo: null };
-  m = /^([A-Za-z0-9._-]+)#(\d+)$/.exec(s);
-  if (m) return { kind: "pr", repo: m[1], number: m[2] };
-  return null;
-}
-// Bot-setup cards (about the bots themselves, not a ticket or PR) may leave group out, or use one of these, and may have no link.
-const SETUP_GROUPS = new Set(["bots", "setup"]);
-const TICKET_OR_PR_URL = /^https:\/\/(?:linear\.app\/|github\.com\/[^/]+\/[^/]+\/pull\/)/i;
-function groupLinkError(d) {
-  const url = typeof d.card_ref === "string" ? d.card_ref.trim() : "";
-  if (d.group === undefined || SETUP_GROUPS.has(d.group)) {
-    // A ticket or PR link still needs its matching group; only a setup card goes without either.
-    if (url && TICKET_OR_PR_URL.test(url)) return { rule: "missing_group", msg: "group is required and must be a ticket key (ROWS-1234) or a PR (#1234 or repo#1234) when card_ref is a ticket or PR link" };
-    if (url && !/^https?:\/\/\S+$/i.test(url)) return { rule: "bad_link", msg: "card_ref must be an http(s) URL when set" };
-    return null;
-  }
-  const g = parseGroup(d.group);
-  if (!g) return { rule: "missing_group", msg: "group is required and must be a ticket key (ROWS-1234) or a PR (#1234 or repo#1234), or bots/setup (or left out) for a bot-setup card" };
-  if (!url) return { rule: "missing_link", msg: "card_ref (or link) is required: a Linear URL for a ticket group, or a GitHub URL for a PR group" };
-  if (g.kind === "ticket") {
-    const m = /^https:\/\/linear\.app\/rows\/issue\/(ROWS-\d+)(?:\/|$|\?)/i.exec(url);
-    if (!m) return { rule: "bad_link", msg: "card_ref must be a Linear URL starting with https://linear.app/rows/issue/" + g.key };
-    if (m[1].toUpperCase() !== g.key) return { rule: "link_mismatch", msg: "card_ref ticket key must match group " + g.key };
-    return null;
-  }
-  const m = /^https:\/\/github\.com\/ROWSHR\/([^/]+)\/pull\/(\d+)(?:\/|$|\?)/i.exec(url);
-  if (!m) return { rule: "bad_link", msg: "card_ref must be a GitHub URL of the form https://github.com/ROWSHR/<repo>/pull/<number>" };
-  if (m[2] !== g.number) return { rule: "link_mismatch", msg: "card_ref PR number must match group" };
-  if (g.repo && g.repo.toLowerCase() !== m[1].toLowerCase()) return { rule: "link_mismatch", msg: "card_ref repo must match group " + g.repo };
-  return null;
-}
-function afterError(t) {
-  if (typeof t !== "string" || !t.trim()) return "what_happens_after is required, in plain words";
-  if (words(t).length < 4) return "what_happens_after needs at least 4 plain words";
-  return null;
-}
-function optionsShapeError(d) {
-  if (isSlackDraft(d)) return Array.isArray(d.options) && d.options.length ? "slack_draft cards use Send to Slack / Don't send, not options" : null;
-  const freeText = d.allowCustom === true && (!Array.isArray(d.options) || d.options.length === 0);
-  if (freeText) return null;
-  if (isPerFindingReviewCard(d) && (!Array.isArray(d.options) || d.options.length === 0)) return null;
-  // A GitHub comment card posts from its own field (Post / Don't post): it needs no options of its own.
-  if (githubDraftOf(d) !== null && !(Array.isArray(d.options) && d.options.length >= 2)) return null;
-  if (!Array.isArray(d.options) || d.options.length < 2) return "need at least two options with unique ids (or a free-text card: allowCustom true and no options)";
-  if (d.options.some((o) => o && (o.selected === true || o.preselected === true || o.default === true))) return "options must not be preselected";
-  return null;
-}
-const fail = (rule, msg) => ({ rule, msg });
-/** New-write / re-raise checks. Does not infer the author from the id prefix. */
-function raiseShapeError(d, cmd) {
-  if (!BOARD_BOTS.has(d.raised_by)) return fail("no_bot", cmd + ": --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> is required (or set raised_by in the JSON). A re-raise may omit it only when the card already has a stored author.");
-  const prefixes = prefixesFor(d.raised_by);
-  if (!prefixes.some((p) => String(d.id || "").startsWith(p))) return fail("bad_id_prefix", cmd + ": id must start with " + BOT_ID_PREFIX[d.raised_by] + " when the author is " + d.raised_by);
-  const slack = slackDraftError(d);
-  if (slack) return fail("bad_slack_draft", cmd + ": " + slack);
-  const after = afterError(d.what_happens_after);
-  if (after) return fail("no_after", cmd + ": " + after);
-  const opts = optionsShapeError(d);
-  if (opts) return fail("bad_options", cmd + ": " + opts);
-  const gl = groupLinkError(d);
-  if (gl) return fail(gl.rule, cmd + ": " + gl.msg);
-  if (Array.isArray(d.post_comments) && d.post_comments.length && (parseGroup(d.group)?.kind !== "pr" || !/^https:\/\/github\.com\/[^/]+\/[^/]+\/pull\/\d+/i.test(String(d.card_ref ?? ""))))
-    return fail("review_card_needs_pr", cmd + ": a review card (post_comments) needs a PR group (#1234 or repo#1234) and the matching GitHub PR link in card_ref; a re-raise that leaves them out keeps the stored ones");
-  if (!isPriority(d.priority)) return fail("no_priority", cmd + ": priority is required and must be high, medium or low");
-  return null;
-}
 
 function slackDraftFromFlags(rest, bot) {
   const usage = "usage: ab slack-draft --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --id <id> --channel-id C… --channel \"#name\" --text \"...\" --why \"...\" --group ROWS-1234 --card-ref <url> [--thread ts] [--thread-link url] [--title \"...\"] [--priority high|medium|low] [--text-file f]";
@@ -1357,103 +885,19 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (raisedByFlag) d.raised_by = raisedByFlag;
   if (d.raised_by !== undefined && !BOARD_BOTS.has(d.raised_by)) die(2, cmdName + ": --bot / raised_by must be Planner, QA, Engineer, dr eggbot or Grok Bot", "bad_bot");
   if (!asAssistant) adoptBot(d.raised_by);            // raised_by in the JSON names the bot too: telemetry and children carry it
-  if (!ID_RE.test(d.id || "")) die(2, "id must be lowercase-kebab, 3-81 chars", "bad_id");
-  if (d.options !== undefined && !Array.isArray(d.options)) die(2, "options must be an array when set", "bad_options");
-  d.options = Array.isArray(d.options) ? d.options : [];
-  const freeText = d.allowCustom === true && d.options.length === 0;
-  if (asAssistant && !freeText && !isPerFindingReviewCard(d) && d.options.length < 2) die(2, "assistant: need at least two options (usual set: Apply it, Don't apply, Change it)", "bad_options");
-  const ids = d.options.map((o) => o.id);
-  if (d.options.length && (d.options.some((o) => !o.id || !o.label || ("post_text" in o && typeof o.post_text !== "string")) || new Set(ids).size !== ids.length || ids.includes("custom"))) die(2, "options need unique id+label (and string post_text when set); 'custom' is reserved", "bad_options");
-  for (const k of ["multiSelect", "allowCustom", "pinned"]) if (k in d && typeof d[k] !== "boolean") die(2, k + " must be true or false", "bad_flag");
-  if ("details" in d) { const e = detailsError(d.details); if (e) die(2, e, "bad_details"); }
-  if ("priority" in d && !isPriority(d.priority)) die(2, "priority must be high, medium or low", "bad_priority");
-  if (asAssistant) {
-    const e = assistantFieldError(d);
-    if (e) die(2, "assistant: " + e, "assistant_fields");
-    for (const k of ["rule", "seen", "proposed_fix", "bot"]) if (typeof d[k] === "string") d[k] = d[k].trim();
-    if (d.fixes) d.fixes = d.fixes.map((f) => ({ id: f.id.trim(), seen: f.seen.trim(), proposed: f.proposed.trim() }));
-  }
-  const checks = storedChecks(d);
-  if (checks.length) die(2, checks.map(([, e]) => e).join("\nab: "), checks[0][0]);
-  // New and re-raised findings must carry the story Eric reads before deciding (never posted).
-  for (const [i, c] of (Array.isArray(d.post_comments) ? d.post_comments : []).entries()) { const e = missingContextError(c, `post_comments[${i}]`); if (e) die(2, e, "no_finding_context"); }
-  for (const c of Array.isArray(d.post_comments) ? d.post_comments : []) applyQuietSwap(c);
-  if (typeof d.post_text === "string") d.post_text = quietSwapText(d.post_text);
-  for (const o of d.options) if (typeof o.post_text === "string") o.post_text = quietSwapText(o.post_text);
-  applyCodeFences(d);
-  const links = cardTicketLinkError(d);
-  if (links) die(2, links, "ticket_link");
-  d.context = d.context.trim();
-  const title = d.title.trim();
+  const lint = lintRaise(d, cmdName);
+  if (lint) die(2, lint.msg, lint.rule);
   lock();
-  if (isCleared(d.id)) die(4, "refusing: " + d.id + " was cleared before; use a new id only for a genuinely new decision", "cleared");
-  const f = load();
-  const prGroup = /^pr:([^/]+)\/(\d+)$/.exec(d.group || "");
-  if (prGroup && Array.isArray(d.post_comments)) d.post_comments = carryDeclined(declinedForPr(f.b, prGroup[1], Number(prGroup[2])), d.post_comments).comments;
-  const k = f.b.decisions.findIndex((x) => x.id === d.id);
-  if (k < 0 && SQL && sql().prepare("SELECT 1 FROM archive_cards WHERE card_id = ?").get(d.id)) die(4, "refusing: " + d.id + " was answered and archived; use a new id only for a genuinely new decision", "archived");
-  // The shared card lifecycle decides: a final answer is never restored; a card his note cleared comes back fresh when
-  // the ask changed (his old answer asks stay as history under a retired id); an unchanged re-raise keeps his note parked.
-  const again = reraise(k >= 0 ? f.b.decisions[k] : undefined, d);
-  if (!again.ok) die(4, "refusing: " + d.id + " " + again.reason, again.rule);
-  // His answer the bot has not read yet must survive the reopen: raise prints it (unread_answers) and it stays NEW in ab context.
-  let unreadAnswers = [];
-  if (again.reopened) {
-    const readAt = SQL ? sql().prepare("SELECT read_at FROM ui_item_read WHERE item_key = ?").get("decision:" + d.id)?.read_at ?? "" : "";
-    const retired = new Set(retireAnswerAsks(f.b, d.id));
-    unreadAnswers = (f.b.asks ?? []).filter((a) => retired.has(a.id) && readAt < a.at).map((a) => ({ id: a.id, at: a.at, text: a.text }));
-    for (const a of unreadAnswers) console.error("raise: " + d.id + " re-raised before you read his answer (" + a.at + "), verbatim: " + a.text);
-  }
-  if (Array.isArray(d.post_comments)) carryPendingBot(k >= 0 ? f.b.decisions[k].post_comments : undefined, d.post_comments, findingNumber, new Date(), true);
-  // A re-raise updates the finding's existing row: keep each finding's row reference by number (same file).
-  if (k >= 0 && Array.isArray(d.post_comments)) d.post_comments.forEach((c, i) => {
-    const was = (f.b.decisions[k].post_comments ?? []).find((q, j) => findingNumber(q, j) === findingNumber(c, i));
-    if (was && typeof was.review === "string" && !c.review && was.path === c.path) c.review = was.review;
-  });
-  if (k >= 0 && !asAssistant && f.b.decisions[k].section === "assistant") die(2, "raise: " + d.id + " is a Dr. Assistant card; use ab assistant", "assistant_misuse");
-  if (k >= 0 && asAssistant && f.b.decisions[k].section !== "assistant") die(2, "assistant: " + d.id + " is already a Home decision; use a new id", "assistant_misuse");
-  if (d.repeat_of !== undefined) { d.repeat_of = d.repeat_of.trim(); if (!cardKnown(f.b, d.repeat_of)) die(2, "repeat_of: no open, answered or archived card " + d.repeat_of, "unknown_repeat_of"); }
-  else if (k >= 0 && f.b.decisions[k].repeat_of) d.repeat_of = f.b.decisions[k].repeat_of;
-  d.card_ref = d.card_ref ?? null;
-  // A re-raise that leaves out group / card_ref keeps the stored ones (like raised_by and priority); an explicit value wins.
-  if (k >= 0) {
-    if (d.group === undefined && f.b.decisions[k].group !== undefined) d.group = f.b.decisions[k].group;
-    if (d.card_ref === null && f.b.decisions[k].card_ref) d.card_ref = f.b.decisions[k].card_ref;
-  }
-  if (typeof d.svg === "string") d.svg = sanitizeSvg(d.svg);
-  if (!("raised_by" in d) && k >= 0 && f.b.decisions[k].raised_by) d.raised_by = f.b.decisions[k].raised_by;
-  const shape = raiseShapeError(d, cmdName);
-  if (shape) die(2, shape.msg, shape.rule);
-  if (videoFlag !== undefined) d.video = copyReplyVideo(videoFlag, d.id, cmdName);
-  else if (k >= 0 && typeof f.b.decisions[k].video === "string") d.video = f.b.decisions[k].video;
-  // created_at and updated_at go last, side by side. New: updated_at = created_at. Re-raise: updated_at = now,
-  // and the stored created_at wins over a passed one (a passed one only fills a card that has none).
-  const created = (k >= 0 && f.b.decisions[k].created_at) || d.created_at || (k >= 0 ? undefined : new Date().toISOString());
-  delete d.created_at;
-  if (created) d.created_at = created;
-  d.updated_at = k >= 0 ? new Date().toISOString() : created;
-  // reraised_at moves on a re-raise only (updated_at also moves on an answer): a claim from an earlier copy never closes this one.
-  delete d.reraised_at;
-  if (k >= 0) d.reraised_at = d.updated_at;
-  // title goes first after id.
-  const { id, title: _t, ...rest } = d;
-  const stored = { id, title, ...rest };
-  k >= 0 ? (f.b.decisions[k] = stored) : f.b.decisions.push(stored);
-  if (isPushCard(stored) && stored.group && stored.sha) {
-    for (const prev of f.b.decisions) {
-      if (prev.id !== stored.id && !prev.answer && !prev.superseded_by && isPushCard(prev) && prev.group === stored.group && (!prev.sha || !sameSha(prev.sha, stored.sha))) {
-        prev.superseded_by = stored.id;
-        if (!prev.stale_reason) prev.stale_reason = "SHA moved to " + stored.sha.slice(0, 9);
-      }
-    }
-  }
-  try { save(f, f.b); } catch (e) { die(6, "NOT POSTED: card " + d.id + " could not be written (" + String(e?.message ?? e).slice(0, 200) + ")", "not_posted"); }
+  const wrote = writeRaise(boardIO(), d, { cmd: cmdName, video: videoFlag !== undefined ? (id) => copyReplyVideo(videoFlag, id, cmdName) : undefined });
+  if (!wrote.ok) die(wrote.code, wrote.msg, wrote.rule);
+  for (const a of wrote.unreadAnswers) console.error("raise: " + d.id + " re-raised before you read his answer (" + a.at + "), verbatim: " + a.text);
+  const title = wrote.stored.title;
   const posted = SQL ? confirmed("card", d.id, d.raised_by ?? "", d.reraised_at ?? d.created_at ?? new Date().toISOString()) : null;
   const live = await waitServed((b) => b.decisions.some((x) => x.id === d.id && !x.answer && x.question === d.question));
   log({ op: asSlack ? "slack-draft" : asAssistant ? "assistant" : "raise", id: d.id, live, ...(d.repeat_of ? { repeat_of: d.repeat_of, card_bot: d.raised_by } : {}) });
   if (!live) die(3, "written to the board but the live board at " + URL_ + " does not serve it. Is the board server running (npm start)? Do NOT send the chat card until this passes.");
   if (posted) announce(posted);
-  console.log(JSON.stringify({ ok: true, board: "live", ...(posted ? { posted } : {}), ...(unreadAnswers.length ? { unread_answers: unreadAnswers } : {}), card: {
+  console.log(JSON.stringify({ ok: true, board: "live", ...(posted ? { posted } : {}), ...(wrote.unreadAnswers.length ? { unread_answers: wrote.unreadAnswers } : {}), card: {
     title, context: d.context, question: d.question, ...(d.details ? { details: detailsText(d.details) } : {}), what_happens_after: d.what_happens_after,
     options: d.options.map((o) => o.label), multiSelect: !!d.multiSelect, allowCustom: d.allowCustom !== false,
     link: d.card_ref, decision_id: d.id, priority: priorityOf(d),
