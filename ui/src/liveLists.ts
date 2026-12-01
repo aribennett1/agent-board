@@ -138,10 +138,13 @@ export function groupPlanner(items: Ticket[]): Group<Ticket>[] {
   return [...out, ...keep("moving", "Moving", left)];
 }
 
-export const plannerCount = (items: Ticket[]) => ({
-  you: items.filter((t) => t.blockers?.includes("Waiting on you")).length,
-  needs: items.filter((t) => t.blockers?.includes("Waiting on you") || t.stalled).length,
-});
+/** The Planner tab badge, read off the same groups the view shows: waiting on you, stalled and not sent to Planner are outstanding. */
+const OUTSTANDING = new Set(["you", "stalled", "unsent"]);
+export function plannerCount(items: Ticket[]) {
+  const groups = groupPlanner(items);
+  const size = (keys: (k: string) => boolean) => groups.filter((g) => keys(g.key)).reduce((n, g) => n + g.items.length, 0);
+  return { you: size((k) => k === "you"), needs: size((k) => OUTSTANDING.has(k)) };
+}
 
 export const counts = (feed: { tickets: unknown[]; mine: FeedPr[]; others: FeedPr[] }) => ({
   tickets: feed.tickets.length,

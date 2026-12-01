@@ -120,7 +120,14 @@ describe("Planner view", () => {
     expect(groupPlanner(items).map((g) => [g.title, g.items.map((t) => t.id)])).toEqual([
       ["Waiting on you", ["ROWS-5"]], ["Stalled", ["ROWS-4"]], ["Not sent to Planner", ["ROWS-3"]], ["Waiting on others", ["ROWS-2"]], ["Moving", ["ROWS-1", "ROWS-6"]],
     ]);
-    expect(plannerCount(items)).toEqual({ you: 1, needs: 2 });
+    expect(plannerCount(items)).toEqual({ you: 1, needs: 3 });
+  });
+
+  it("badge counts waiting on you, stalled and not sent to Planner, each ticket once", () => {
+    const unsent = (id: string) => row(id, { received: false, stage: "Not started", blockers: ["Not sent to Planner"] });
+    expect(plannerCount([unsent("ROWS-7"), unsent("ROWS-8")])).toEqual({ you: 0, needs: 2 });
+    expect(plannerCount([row("ROWS-9", { blockers: ["Waiting on product"] }), row("ROWS-10", { stage: "Outside Planner", received: false })])).toEqual({ you: 0, needs: 0 });
+    expect(plannerCount([row("ROWS-11", { stalled: true, blockers: ["Waiting on you", "Stalled"] }), unsent("ROWS-12")])).toEqual({ you: 1, needs: 2 });
   });
 
   it("renders chips, the stalled reason, card links and the missing-file note", () => {
