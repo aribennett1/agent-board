@@ -131,13 +131,13 @@ Ticket and PR mentions in user-visible fields must be markdown links, not bare i
 ### `ab say`
 
 ```
-ab say --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." [--title "short complete line"] [--ref <card id or PR/ticket link>]
+ab say --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." [--title "short complete line"] [--ref <card id, PR/ticket link, or wake item key>] [--next "1:15 PM ET"]
 ```
 
 Every bot response to the dev lives on the board. A question is a card from `ab raise`; anything that needs no answer is a **statement** from `ab say`, which appears as a **sidebar notification**. It prints the new notice id (`id`) and logs `ab.say` telemetry.
 
 - **Same model as `ab notify` (which is now an alias of `ab say`).** A statement is a `ui_notifications` row (same lifecycle, dismiss, Dismiss all and count badge) with `bot`, markdown `text`, an optional `link` (the `--ref`) and an optional `title`: a complete short line, never cut. Pass `--title` (100 visible characters or fewer, one line; longer, multi-line or blank exits 2, never truncated, same ticket/PR link lint as `--text`). Without it the title is the text's first sentence when that fits in about 100 visible characters (`src/first-sentence.ts`; links count by their label and are never split), otherwise there is no title and the full text is the body. Bots should pass a short `--title`. Old stored titles ending in `…` are hidden and the full text shown. The `title` column is added on open to existing DBs (idempotent, in `src/db.ts` and `bin/ab.mjs`); `ab notify` rows have no title and render as before. `ab say` needs the SQLite board.
-- **Same text lint as `ab raise`, where it applies.** `--text` is required, at most 800 characters, no paragraph over about 280 characters, at least three plain words, and any ticket or PR mention must be a markdown link (`[#1234](https://github.com/...)`). `--ref` is an https link or the id of a card already on the board. `--options`, `--question` and the other raise-only flags are refused with exit 2. A refused say writes nothing.
+- **Same text lint as `ab raise`, where it applies.** `--text` is required, at most 800 characters, no paragraph over about 280 characters, at least three plain words, and any ticket or PR mention must be a markdown link (`[#1234](https://github.com/...)`). `--ref` is an https link, the id of a card already on the board, or a wake item key (`decision:<id>`, `pr:<repo>/<n>`, `prc:<repo>/<n>:<comment>`, and the other kinds listed in `ab rules`). `decision:<id>` is stored as the bare card id. `--options`, `--question` and the other raise-only flags are refused with exit 2. A refused say writes nothing.
 - **Never "needs you".** A statement is a notification, not a card: it is never on Home's needs-you counts, the tab badge or favicon dots. Only the sidebar notifications badge counts it.
 - **Sidebar.** The title shows as inline markdown (links clickable), then the rest of the text as markdown (the title is not repeated), then the ref link. Dismiss clears it like any notice; nobody is told.
 - **Migrating old statement cards.** Earlier versions stored statements as `kind: "statement"` cards. One-off and idempotent (`--dry-run` first): `AGENT_BOARD_DB=/path/to/agent-board.db node scripts/migrate-statements-to-notices.mjs [--dry-run]` turns them into notices (answered or settled ones become dismissed) and removes only those cards from the board document; nothing else is deleted.
@@ -220,7 +220,7 @@ The Home side panel's **Planner tickets** list shows one row per ticket the Plan
 | `project-refresh` | Fill the Project tab. |
 | `assistant` | Post a Dr. Assistant finding. |
 
-Also: `glance`, `mypr`, `reviews`, `review-status`, `gh-refresh`, `detail`, `ticket`, `ticket-summaries`, `plan`, `supersede`, `already-answered`, `wipe`, `drop-bulk-options`, `ask`, `open`, `check`, `lint`, `backfill-stamps`, `backfill-titles`. QA sets a multi-line range on a drafted row with `ab review-status repo#N c1 --start-line 11 [--line 14]` (`--start-line none` clears it). Run `ab` with no arguments for usage. The PR tabs are no longer filled by `ab glance`, `ab mypr`, or `ab gh-refresh`.
+Also: `glance`, `mypr`, `reviews`, `review-status`, `gh-refresh`, `detail`, `ticket`, `ticket-summaries`, `plan`, `supersede`, `already-answered`, `wipe`, `drop-bulk-options`, `ask`, `open`, `check`, `lint`, `rules`, `backfill-stamps`, `backfill-titles`. `ab rules` prints the shared board-usage note ([docs/BOT-RULES.md](docs/BOT-RULES.md)), generated from the same constants the CLI lints with. QA sets a multi-line range on a drafted row with `ab review-status repo#N c1 --start-line 11 [--line 14]` (`--start-line none` clears it). Run `ab` with no arguments for usage. The PR tabs are no longer filled by `ab glance`, `ab mypr`, or `ab gh-refresh`.
 
 `bin/board.ts` still has the older task, note, wake, tick, report, and `dev-merge` commands.
 

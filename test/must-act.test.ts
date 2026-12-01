@@ -75,7 +75,7 @@ test('an act wake starts with the ACTION REQUIRED header and one line per item; 
   const items = [{ key: 'decision:a', kind: 'answer', ref: 'decision:a – answer', link: 'https://example.test/a' }, { key: 'decision:b', kind: 'answer', ref: 'decision:b – answer', link: null }];
   const act = withWake({ event: 'ask.rewake', instruction: 'Do it.' }, 'act', items);
   assert.equal(act.instruction, 'ACTION REQUIRED: handle each item below\n- decision:a – answer https://example.test/a\n- decision:b – answer\n\nDo it.');
-  assert.deepEqual((act as any).items, items);
+  assert.deepEqual((act as any).items, items.map((i) => ({ ...i, proof: `ab say --ref ${i.key}` })));
   assert.deepEqual(withWake(act, 'act', items), act);
   const fyi = withWake({ event: 'slack.sent', instruction: 'Already posted.' }, 'fyi');
   assert.equal(fyi.wake, 'fyi');

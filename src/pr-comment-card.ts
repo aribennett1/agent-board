@@ -26,7 +26,7 @@ export const placeholderId = (n: number, commentId: string): string => `engineer
 /** The key of the wake item for a comment (a review is `r<id>`). */
 export const commentKey = (repo: string, n: number, commentId: string): string => `prc:${repo}/${n}:${commentId}`;
 
-/** True when a string names this comment: its GitHub URL, a discussion/review/issue fragment, or the placeholder card id. */
+/** True when a string names this comment: its GitHub URL, a discussion/review/issue fragment, the placeholder card id, or the wake item key (`prc:<repo>/<n>:<comment>`). */
 export function namesComment(text: string | null | undefined, url: string, commentId: string, n?: number): boolean {
   if (typeof text !== 'string' || !text) return false;
   const bare = commentId.replace(/^r/, '');
@@ -34,6 +34,7 @@ export function namesComment(text: string | null | undefined, url: string, comme
   if (n != null) {
     const ph = placeholderId(n, commentId);
     if (text === ph || text.includes(ph)) return true;
+    if (new RegExp(`(?:^|[^\\w])prc:[\\w.-]+/${n}:${commentId}(?:$|[^\\w-])`).test(text)) return true;
   }
   return new RegExp(`(?:discussion_r|issuecomment-|pullrequestreview-)${bare}(?!\\d)`).test(text);
 }

@@ -1,0 +1,49 @@
+import { ID_RE } from './raise-core.ts';
+
+// Shared item-key and `ab say --ref` parsing, used by the CLI and by docs/BOT-RULES.md (via src/bot-rules.ts).
+// A wake names each item with one of these keys; bots paste that same key as `ab say --ref` or `ab reply`.
+
+export const ITEM_KEY_KINDS = ['decision', 'ticket', 'pr', 'mypr', 'waiting', 'page', 'prc', 'chk', 'rev', 'attn'] as const;
+export type ItemKeyKind = (typeof ITEM_KEY_KINDS)[number];
+
+/** `decision:<id>`, `pr:<repo>/<n>`, `prc:<repo>/<n>:<comment>`, `chk:<repo>/<n>:<name>`, and the other kinds in ITEM_KEY_KINDS. */
+export const ITEM_KEY_RE = new RegExp(`^(${ITEM_KEY_KINDS.join('|')}):.+$`);
+
+export const isHttpRef = (v: string) => /^https?:\/\//.test(v) && !/\s/.test(v);
+
+export function isItemKey(k: string): boolean {
+  return typeof k === 'string' && !/\s/.test(k) && ITEM_KEY_RE.test(k);
+}
+
+/**
+ * The stored thread key for an `ab reply` / `ab read` / `ab plan` target.
+ * A bare ABC-123 is a ticket; any other bare id is a decision. PR shorthand (`repo#N` or `#N`) is left to the caller.
+ * Null when the string is empty, has spaces, or uses an unknown `kind:` prefix.
+ */
+export function detailKeyOf(k: string): string | null {
+  if (typeof k !== 'string' || !k.trim() || /\s/.test(k)) return null;
+  if (ITEM_KEY_RE.test(k)) return k;
+  if (k.includes(':')) return null;
+  return /^[A-Z][A-Z0-9]*-\d+$/.test(k) ? 'ticket:' + k : 'decision:' + k;
+}
+
+export type ParsedSayRef =
+  | { kind: 'url'; stored: string }
+  | { kind: 'card'; id: string; fromKey: boolean }
+  | { kind: 'item'; key: string }
+  | { kind: 'bad' };
+
+/** Classify `ab say --ref`. A `decision:<card-id>` is stored as the bare card id so proof can match it. */
+export function parseSayRef(raw: string): ParsedSayRef {
+  if (typeof raw !== 'string' || !raw) return { kind: 'bad' };
+  if (isHttpRef(raw)) return { kind: 'url', stored: raw };
+  const decision = /^decision:(.+)$/.exec(raw);
+  if (decision && ID_RE.test(decision[1]) && !/\s/.test(raw)) return { kind: 'card', id: decision[1], fromKey: true };
+  if (isItemKey(raw)) return { kind: 'item', key: raw };
+  if (ID_RE.test(raw)) return { kind: 'card', id: raw, fromKey: false };
+  return { kind: 'bad' };
+}
+
+/** The command that proves a wake item was handled, using its exact key. */
+export const proofCommand = (key: string): string => `ab say --ref ${key}`;
+export const replyCommand = (key: string): string => `ab reply ${key} "..."`;

@@ -8,8 +8,8 @@
 type Json = Record<string, any>;
 
 export type WakeKind = 'act' | 'fyi';
-/** One thing a wake asks a bot to handle. key: card id (decision:<id>), ticket:<id>, or prc:<repo>/<pr>:<comment id>. ref: the plain line the bot reads. */
-export type WakeItem = { key: string; kind: string; ref: string; link: string | null };
+/** One thing a wake asks a bot to handle. key: card id (decision:<id>), ticket:<id>, or prc:<repo>/<pr>:<comment id>. ref: the plain line the bot reads. proof: the exact `ab say --ref` that counts. */
+export type WakeItem = { key: string; kind: string; ref: string; link: string | null; proof?: string };
 
 export const ACT_HEADER = 'ACTION REQUIRED: handle each item below';
 export const FYI_HEADER = 'FYI (no action required):';
@@ -75,7 +75,7 @@ export function withWake<P extends Json>(p: P, kind: WakeKind = wakeOf(p), items
   if (typeof p.instruction === 'string' && (p.instruction.startsWith(ACT_HEADER) || p.instruction.startsWith(FYI_HEADER))) return { ...p, wake: kind };
   const header = wakeHeader(kind, items);
   const out: Json = { ...p, wake: kind };
-  if (items.length || kind === 'act') out.items = items.map(({ key, kind: k, ref, link }) => ({ key, kind: k, ref, link }));
+  if (items.length || kind === 'act') out.items = items.map(({ key, kind: k, ref, link }) => ({ key, kind: k, ref, link, proof: `ab say --ref ${key}` }));
   out.instruction = typeof p.instruction === 'string' && p.instruction ? `${header}\n\n${p.instruction}` : header;
   if (typeof p.text === 'string' && TEXT_WAKES.has(String(p.event))) out.text = `${header}\n\n${p.text}`;
   return out as P & { wake: WakeKind };

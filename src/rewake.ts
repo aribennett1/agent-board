@@ -210,7 +210,7 @@ function handledAfter(db: DatabaseSync, b: Json, a: Json, it: Item, bot: BoardBo
   for (const n of allPosts(db, { bot, after, kinds: ['notice'] })) {
     if (n.text?.endsWith(NOTICE_TAIL)) continue;
     if (a.link && n.link === a.link) return true;
-    if (n.link && (n.link === cardId || tCards.has(n.link))) return true;
+    if (n.link && (n.link === it.key || n.link === cardId || tCards.has(n.link))) return true;
     if (it.pr && (prOf(n.link) === it.pr || cardNamesPr({ id: n.link ?? '', group: String(n.text) }, it.pr))) return true;
   }
   return false;
@@ -315,6 +315,7 @@ export function commentHasProof(db: DatabaseSync, b: Json, t: { bot: string; pr?
     if (e.by === 'script' || (typeof e.bot === 'string' && e.bot.toLowerCase() !== t.bot.toLowerCase())) continue;
     const card = e.op === 'reply' || e.op === 'ticket' ? String(e.key ?? '').replace(/^decision:/, '') : e.id;
     if (['reply', 'raise', 'assistant', 'slack-draft', 'clear', 'supersede', 'priority'].includes(e.op) && mine.has(card)) return true;
+    if (e.op === 'reply' && namesComment(String(e.key ?? ''), t.link!, id, n)) return true;
     if (e.op === 'say' && (namesComment(e.ref ?? e.link, t.link!, id, n) || namesComment(e.text, t.link!, id, n))) return true;
   }
   for (const nt of db.prepare('SELECT text, link FROM ui_notifications WHERE bot = ? AND created_at > ?').all(t.bot, after) as Json[]) {

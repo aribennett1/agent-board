@@ -67,6 +67,15 @@ export const VAGUE = [
 ];
 // A paragraph is a blank-line-separated block, or one bullet in a list. ~3 lines at card width.
 export const PARA_MAX = 280;
+export const CONTEXT_MAX = 800; // same ceiling as SAY_MAX
+export const TITLE_MAX = 60;
+export const CONTEXT_MIN_WORDS = 6;
+export const SAY_MIN_WORDS = 3;
+export const AFTER_MIN_WORDS = 4;
+export const GLANCE_SUMMARY_MAX = 160;
+export const GLANCE_SUMMARY_MIN_WORDS = 4;
+export const QUESTION_CONTEXT_MAX = 700;
+export const VIDEO_MAX_MB = 200;
 export function paragraphsOf(text: any) {
   const chunks = [];
   for (const block of String(text).split(/\n\s*\n/)) {
@@ -122,10 +131,10 @@ export function diagramError(d: any) {
 export function contextError(c: any) {
   if (typeof c !== "string" || !c.trim()) return "context is required: short plain words saying what the item is (the feature or screen, not just an id) and what happened that needs the user's call; break it into short paragraphs or bullets";
   const t = c.trim();
-  if (t.length > 800) return "context is " + t.length + " chars; keep it to 800 or fewer, in short paragraphs or bullets";
+  if (t.length > CONTEXT_MAX) return "context is " + t.length + " chars; keep it to " + CONTEXT_MAX + " or fewer, in short paragraphs or bullets";
   const e = paragraphError(t, "context");
   if (e) return e;
-  if (words(t).length < 6) return "context needs at least 6 plain words besides ids: say what the item is (feature or screen) and what happened";
+  if (words(t).length < CONTEXT_MIN_WORDS) return "context needs at least " + CONTEXT_MIN_WORDS + " plain words besides ids: say what the item is (feature or screen) and what happened";
   return null;
 }
 export function questionError(q: any) {
@@ -133,13 +142,13 @@ export function questionError(q: any) {
   for (const re of VAGUE) { const m = q.match(re); if (m) return "question: \"" + m[0] + "\" is vague. Name the thing in plain words, for example \"" + EXAMPLE + "\"."; }
   return null;
 }
-export const SAY_MAX = 800; // a statement is a short update: same ceiling as a card's context
+export const SAY_MAX = CONTEXT_MAX; // a statement is a short update: same ceiling as a card's context
 export const TITLE_EXAMPLE = "for example \"Q3 vendor contract renewal\"";
 export function titleError(t: any) {
   if (typeof t !== "string" || !t.trim()) return "title is required: a short bold topic for the top of the card, " + TITLE_EXAMPLE;
   const s = t.trim();
   if (/[\r\n]/.test(t)) return "title must be one line (no line breaks), " + TITLE_EXAMPLE;
-  if (s.length > 60) return "title is " + s.length + " chars; keep it to 60 or fewer, a short topic " + TITLE_EXAMPLE;
+  if (s.length > TITLE_MAX) return "title is " + s.length + " chars; keep it to " + TITLE_MAX + " or fewer, a short topic " + TITLE_EXAMPLE;
   if (words(s).filter((w: any) => !/^(pr|ticket|issue)$/i.test(w)).length >= 2) return null;
   return "title: \"" + s + "\" is only an id. Add plain words saying what it is, for example \"ABC-1234 Checkout button color\".";
 }
@@ -149,10 +158,10 @@ export function titleError(t: any) {
 export const BULK_RE = /\b(?:accept|take|go with|approve|use|apply)\s+(?:all|every|both)\b|\ball\s+(?:\d+\s+)?(?:of\s+)?(?:assistant'?s\s+|the\s+)?(?:picks|recommendations|suggestions)\b|\btake\s+the\s+(?:picks|recommendations|suggestions)\b|\(pick\)/i;
 export const bulkProblems = (opts: any) => (Array.isArray(opts) ? opts : []).filter((o: any) => BULK_RE.test(String(o?.label ?? ""))).map((o: any) => `option "${o.label}" is a bulk accept or marks a pick; each question is answered on its own (show the pick as "Assistant suggests: ..." instead)`);
 // t111u/t112u: every question the owner gets carries a short plain-words context paragraph (what the ticket is for, what
-// this part does, what exactly is asked and why). Short: at most 700 chars, so no walls of text.
+// this part does, what exactly is asked and why). Short: at most QUESTION_CONTEXT_MAX chars, so no walls of text.
 export function contextParaError(c: any) {
   if (!nonBlank(c)) return "needs --context: 2 to 4 plain sentences (or a tiny table) on what the ticket is for, what this part does, and what exactly you're asking and why";
-  if (c.trim().length > 700) return "context is " + c.trim().length + " chars; keep it to 700 or fewer (short and fun, no walls of text)";
+  if (c.trim().length > QUESTION_CONTEXT_MAX) return "context is " + c.trim().length + " chars; keep it to " + QUESTION_CONTEXT_MAX + " or fewer (short and fun, no walls of text)";
   return null;
 }
 // An SVG for a reply, made safe to show: no scripts, event handlers, foreign content or outside links.
@@ -231,8 +240,8 @@ export function glanceError(g: any, d: any = {}) {
     if (cardHasTicket(d)) return "glance.ticket needs an id and a one-line summary (never just the id, never the raw ticket)";
   } else {
     if (!ticket || typeof ticket !== "object" || isBlank(ticket.id) || isBlank(ticket.summary)) return "glance.ticket needs an id and a one-line summary (never just the id, never the raw ticket)";
-    if (/\n/.test(ticket.summary) || ticket.summary.trim().length > 160) return "glance.ticket.summary must be one line, 160 characters or fewer";
-    if (words(ticket.summary).length < 4) return "glance.ticket.summary needs at least 4 plain words";
+    if (/\n/.test(ticket.summary) || ticket.summary.trim().length > GLANCE_SUMMARY_MAX) return "glance.ticket.summary must be one line, " + GLANCE_SUMMARY_MAX + " characters or fewer";
+    if (words(ticket.summary).length < GLANCE_SUMMARY_MIN_WORDS) return "glance.ticket.summary needs at least " + GLANCE_SUMMARY_MIN_WORDS + " plain words";
   }
   if (isBlank(g.asking)) return "glance.asking is required";
   if (!Array.isArray(g.outcomes) || !g.outcomes.length) return "glance.outcomes must list what happens for each option";
@@ -515,7 +524,7 @@ export function groupLinkError(d: any) {
 }
 export function afterError(t: any) {
   if (typeof t !== "string" || !t.trim()) return "what_happens_after is required, in plain words";
-  if (words(t).length < 4) return "what_happens_after needs at least 4 plain words";
+  if (words(t).length < AFTER_MIN_WORDS) return "what_happens_after needs at least " + AFTER_MIN_WORDS + " plain words";
   return null;
 }
 export function optionsShapeError(d: any) {

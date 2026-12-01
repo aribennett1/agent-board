@@ -42,9 +42,9 @@
 //     nobody. So do NOT raise "Post as written" / "Edit, then post" / "Don't post" options: no "edit" option, and no skip option either. Raise just
 //     post_text (or options:[{id:"post",label:"Post",post_text:"..."}]); old cards with those options still work. Cards that edit an existing comment
 //     (current_text + post_text) are unchanged. If the post fails the card shows the error and stays open.
-//   ab say --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." [--title "short complete line"] [--ref <card id or PR/ticket link>] [--next "1:15 PM ET"]
+//   ab say --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." [--title "short complete line"] [--ref <card id, PR/ticket link, or wake item key>] [--next "1:15 PM ET"]
 //                                                      A STATEMENT: a bot's response that needs no answer, stored as a sidebar NOTIFICATION (the same notice
-//                                                      as ab notify, plus a title: --title (a complete line, 100 visible chars or fewer) or else the first sentence when it fits, else none; --ref is kept as its link, https or a card id). Prints the
+//                                                      as ab notify, plus a title: --title (a complete line, 100 visible chars or fewer) or else the first sentence when it fits, else none; --ref is kept as its link: https, a card id, or a wake item key such as decision:<id>, pr:<repo>/<n>, prc:<repo>/<n>:<comment>; decision:<id> is stored as the bare id). Prints the
 //                                                      new notice id (id). Text lint like raise: required, 800 chars, 280 per paragraph, ticket/PR mentions as
 //                                                      markdown links. --options/--question and other raise-only flags exit 2. Never counts as waiting on Eric;
 //                                                      he dismisses it in the sidebar like any notice. Storage mode only.
@@ -262,6 +262,8 @@
 //                                                      the title/context/question rules above, including the 3-line paragraph
 //                                                      cap and a missing diagram on relationship/flow/timeline decisions; exit 1 if any (fix with ab raise, ab reply --at, or ab plan,
 //                                                      or ab backfill-titles for cards raised before titles were stored)
+//   ab rules                                        prints the shared board-usage note (docs/BOT-RULES.md), generated from the same
+//                                                      constants the CLI lints with
 //   ab backfill-titles < map.json                   one-shot: {"<decision id>":"<title>"} sets the title on open cards that have
 //                                                      none (same title rules; any invalid title: exit 2, nothing written;
 //                                                      card stamps unchanged) -> {"ok","wrote","set","unknown","skipped_answered",
@@ -287,7 +289,7 @@
 // a command (src/telemetry-turns.ts, docs/telemetry.md).
 // ab.raise telemetry event's meta.rule (never the message text); the full list is in docs/telemetry.md.
 // Exit codes: 0 ok, 1 check/lint found problems, 2 bad input (including input that is not JSON) or a corrupt file, 3 written but the live server does not
-// serve it (raise only), 4 refused (answered, cleared, or already on the board), 5 unknown id or lock timeout.
+// serve it (raise only), 4 refused (answered, cleared, or already on the board), 5 unknown id or lock timeout, 6 written but the row could not be read back (NOT POSTED).
 // Stamps: a new raise sets created_at (given or now) and updated_at = created_at ("added" on the card). A re-raise replaces
 // the card in place (same slot), keeps its created_at (a given one is ignored) and sets updated_at = now; so does answer.
 // updated_at is set by ab only, so raise refuses it as input. A re-raise also sets reraised_at = updated_at (an answer moves updated_at
@@ -327,7 +329,9 @@ import { parseSpikeVerdict, saveSpikeVerdict, SPIKE_VERDICT_USAGE } from "../src
 import { parseQaEscape, parseQaRecord, QA_ESCAPE_USAGE, QA_RECORD_USAGE, saveQaEscape, saveQaRecord } from "../src/qa-record.ts";
 import { turnHooks } from "../src/telemetry-turns.ts";
 import { migratePrNotes, parsePrNote, savePrNote } from "../src/pr-note.ts";
-import { lintRaise, sqlBoardIO, writeLog, writeRaise, ALLOWED, BOARD_BOTS, BULK_RE, EMPTY_BOARD, ID_RE, PRIORITIES, SAY_MAX, assistantFieldError, bulkProblems, contextParaError, detailsError, detailsText, findingNumberOf, isBlank, isPerFindingReviewCard, isPriority, isPushCard, nonBlank, paragraphError, postApprovalError, priorityOf, raiseShapeError, rawTicketError, sameSha, sanitizeSvg, storedChecks, storedProblems, svgError, titleError, words } from "../src/raise-core.ts";
+import { lintRaise, sqlBoardIO, writeLog, writeRaise, ALLOWED, BOARD_BOTS, BULK_RE, EMPTY_BOARD, ID_RE, PRIORITIES, SAY_MAX, SAY_MIN_WORDS, assistantFieldError, bulkProblems, contextParaError, detailsError, detailsText, findingNumberOf, isBlank, isPerFindingReviewCard, isPriority, isPushCard, nonBlank, paragraphError, postApprovalError, priorityOf, raiseShapeError, rawTicketError, sameSha, sanitizeSvg, storedChecks, storedProblems, svgError, titleError, words } from "../src/raise-core.ts";
+import { detailKeyOf, parseSayRef } from "../src/item-keys.ts";
+import { rulesMarkdown } from "../src/bot-rules.ts";
 
 // Telemetry (observational only: never changes output or exit codes; src/telemetry.ts, docs/telemetry.md).
 // Bot turns (CURSOR_REQUEST_ID + a bot identity) record whether the board changed per turn: src/telemetry-turns.ts, board DB only.
@@ -536,13 +540,7 @@ function decodeEntities(text) {
 
 const REVIEW_SEVERITIES = ["high", "medium", "low"];
 const REVIEW_STATUSES = ["pending", "posted", "skipped"];
-// An item key: kind:id. A bare ABC-123 is a ticket; any other bare id is a decision.
-function detailKeyOf(k) {
-  if (!nonBlank(k) || /\s/.test(k)) return null;
-  if (/^(ticket|pr|mypr|waiting|decision|page):.+/.test(k)) return k;
-  if (k.includes(":")) return null;
-  return /^[A-Z][A-Z0-9]*-\d+$/.test(k) ? "ticket:" + k : "decision:" + k;
-}
+// An item key (src/item-keys.ts): kind:id, including prc:/chk:/rev:/attn:. A bare ABC-123 is a ticket; any other bare id is a decision.
 function detailError(d) {
   if (!d || typeof d !== "object" || Array.isArray(d)) return "input must be a JSON object {ticket?, plain?, summary?, plan?, discussion?, actions?, questions?}";
   for (const k of Object.keys(d)) if (!["ticket", "plain", "summary", "plan", "discussion", "actions", "questions", "review_plain", "review_questions", "review_brief_sig"].includes(k)) return "unknown key " + k;
@@ -911,7 +909,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     footer: "Also on your Action Board: http://" + HOST + ":" + PORT + (asAssistant ? "/#assistant" : "") + " (" + d.id + ")" } }, null, 2));
 } else if (cmd === "say" || cmd === "notify") {
   const sayCmd = cmd; // notify is an alias of say: one code path
-  // ab say|notify --bot <name> --text "..." [--ref <card id or PR/ticket link>] [--next "1:15 PM ET"]: a bot's response that needs no answer, stored as a sidebar
+  // ab say|notify --bot <name> --text "..." [--ref <card id, PR/ticket link, or wake item key>] [--next "1:15 PM ET"]: a bot's response that needs no answer, stored as a sidebar
   // NOTIFICATION (the same ui_notifications row and lifecycle as ab notify, plus a title when one fits). Never a card, never waits on Eric.
   const NO_QUESTION = ["--options", "--option", "--question", "--multi", "--multiSelect", "--allow-custom", "--priority", "--what-happens-after", "--context"];
   for (const a of args) if (NO_QUESTION.includes(a.split("=")[0])) dieRefuse(2, sayCmd + ": " + a.split("=")[0] + " is not allowed: a statement has no options and no question (use ab raise to ask Eric something)", "say_has_question");
@@ -919,7 +917,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   let sayRef = flag(args, "--ref");
   const sayLink = flag(args, "--link");
   if (sayLink !== undefined) { if (sayRef !== undefined) dieRefuse(2, sayCmd + ": give --ref or --link, not both", "say_usage"); sayRef = sayLink; }
-  if (args.length) dieRefuse(2, sayCmd + ": unexpected argument " + args[0] + " (usage: ab " + sayCmd + " --bot <name> --text \"...\" [--title \"short complete line\"] [--ref <card id or PR/ticket link>] [--next \"1:15 PM ET\"])", "say_usage");
+  if (args.length) dieRefuse(2, sayCmd + ": unexpected argument " + args[0] + " (usage: ab " + sayCmd + " --bot <name> --text \"...\" [--title \"short complete line\"] [--ref <card id, PR/ticket link, or wake item key>] [--next \"1:15 PM ET\"])", "say_usage");
   if (!BOARD_BOTS.has(sayBot)) dieRefuse(2, sayCmd + ": --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> is required", sayBot === undefined ? "no_bot" : "bad_bot");
   adoptBot(sayBot);
   if (typeof sayText !== "string" || !sayText.trim()) dieRefuse(2, sayCmd + ": --text is required (what you want Eric to know)", "say_no_text");
@@ -927,7 +925,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (text.length > SAY_MAX) dieRefuse(2, sayCmd + ": text is " + text.length + " chars; keep it to " + SAY_MAX + " or fewer, in short paragraphs or bullets", "say_too_long");
   const para = paragraphError(text, "text");
   if (para) dieRefuse(2, sayCmd + ": " + para, "long_paragraph");
-  if (words(text).length < 3) dieRefuse(2, sayCmd + ": text needs at least 3 plain words besides ids", "say_too_short");
+  if (words(text).length < SAY_MIN_WORDS) dieRefuse(2, sayCmd + ": text needs at least " + SAY_MIN_WORDS + " plain words besides ids", "say_too_short");
   if (sayTitle !== undefined) {
     if (typeof sayTitle !== "string" || !sayTitle.trim()) dieRefuse(2, sayCmd + ": --title is blank; pass a short complete line (100 visible chars or fewer) or leave it out", "say_bad_title");
     const te = noticeTitleError(sayTitle);
@@ -936,21 +934,31 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (sayNext !== undefined && !nonBlank(sayNext)) dieRefuse(2, sayCmd + ": --next, if given, cannot be blank", "say_bad_next");
   const linkErr = cardTicketLinkError({ text, ...(sayTitle !== undefined ? { title: sayTitle.trim() } : {}) });
   if (linkErr) dieRefuse(2, sayCmd + ": " + linkErr, "ticket_link");
-  if (sayRef !== undefined && !(isHttp(sayRef) && !/\s/.test(sayRef)) && !ID_RE.test(sayRef)) dieRefuse(2, sayCmd + ": --ref must be an https link (PR or ticket) or the id of a card on the board", "bad_ref");
+  let storedRef = sayRef ?? null;
+  if (sayRef !== undefined) {
+    const parsed = parseSayRef(sayRef);
+    if (parsed.kind === "bad") dieRefuse(2, sayCmd + ": --ref must be an https link (PR or ticket), the id of a card on the board, or a wake item key (decision:<id>, ticket:<id>, pr:<repo>/<n>, mypr:<repo>/<n>, prc:<repo>/<n>:<comment>, chk:<repo>/<n>:<name>, …)", "bad_ref");
+    if (parsed.kind === "card") storedRef = parsed.id;
+    else if (parsed.kind === "item") storedRef = parsed.key;
+    else storedRef = parsed.stored;
+  }
   if (!SQL) dieRefuse(2, sayCmd + ": needs the SQLite board (unset AB_FILE)");
   lock();
   const f = load();
-  if (sayRef !== undefined && !isHttp(sayRef) && !cardKnown(f.b, sayRef)) dieRefuse(2, sayCmd + ": --ref " + sayRef + " is not a card on the board; give its link instead", "bad_ref");
+  if (sayRef !== undefined) {
+    const parsed = parseSayRef(sayRef);
+    if (parsed.kind === "card" && !parsed.fromKey && !cardKnown(f.b, parsed.id)) dieRefuse(2, sayCmd + ": --ref " + sayRef + " is not a card on the board; give its link instead", "bad_ref");
+  }
   const at = new Date().toISOString();
   const title = noticeTitle(text, sayTitle) || null;
   let id;
   try {
-    id = postNotice(sql(), { bot: sayBot, text, link: sayRef ?? null, title, next_update: sayNext === undefined ? null : sayNext.trim(), at }).id;
+    id = postNotice(sql(), { bot: sayBot, text, link: storedRef, title, next_update: sayNext === undefined ? null : sayNext.trim(), at }).id;
   } catch (e) { die(6, "NOT POSTED: the notice could not be written (" + String(e?.message ?? e).slice(0, 200) + ")", "not_posted"); }
   const posted = confirmed("notice", id, sayBot, at);
   log({ op: "say", as: sayCmd, id, kind: "notice" });
   announce(posted);
-  console.log(JSON.stringify({ ok: true, posted, id, bot: sayBot, title, text, ref: sayRef ?? null, link: sayRef ?? null, next_update: sayNext === undefined ? null : sayNext.trim(), created_at: at }));
+  console.log(JSON.stringify({ ok: true, posted, id, bot: sayBot, title, text, ref: storedRef, link: storedRef, next_update: sayNext === undefined ? null : sayNext.trim(), created_at: at }));
 } else if (cmd === "answer") {
   const by = flag(args, "--by"), at = flag(args, "--at") || new Date().toISOString(), custom = flag(args, "--custom");
   const action = flag(args, "--action");
@@ -1446,7 +1454,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   // (Markdown, links) to the item's thread with a timestamp. This is how to answer the owner on the board. The image is copied
   // into app/public/replies/. A question shows its options as one-click answers that go to the webhook as item.message.
   // The item moves to Needs you with an unread dot until the owner opens it. <item> is a detail key (pr:app/203,
-  // mypr:app/209, ticket:PROJ-2512, decision:<id>), a bare ticket key, or repo#N / #N for a PR.
+  // mypr:app/209, ticket:PROJ-2512, decision:<id>, prc:<repo>/<n>:<comment>, chk:<repo>/<n>:<name>, and other wake keys),
+  // a bare ticket key, or repo#N / #N for a PR.
   // ab reply <item> --at <iso> "text": replaces the text of the existing reply with that timestamp (other fields stay).
   const image = flag(args, "--image"); const video = flag(args, "--video"); const alt = flag(args, "--alt"); const question = flag(args, "--question"); const status = flag(args, "--status");
   const qContext = flag(args, "--context"); const svg = flag(args, "--svg"); const suggestion = flag(args, "--suggestion");
@@ -1986,6 +1995,9 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const totals = Object.fromEntries(COUNTS.map((k) => [k, r.milestones.reduce((n, m) => n + m[k], 0)]));
   log({ op: "project-refresh", milestones: r.milestones.length });
   console.log(JSON.stringify({ ok: true, milestones: r.milestones.length, totals, updated_at: updated }));
+} else if (cmd === "rules") {
+  if (args.length) die(2, "usage: ab rules");
+  process.stdout.write(rulesMarkdown());
 } else {
-  die(2, "usage: ab raise|say|assistant|slack-draft|slack-posted|posted|send-error|answer|heal-answers|read|context|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|backfill-stamps|backfill-titles|project-refresh (see header of " + process.argv[1] + ")");
+  die(2, "usage: ab raise|say|assistant|slack-draft|slack-posted|posted|send-error|answer|heal-answers|read|context|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh (see header of " + process.argv[1] + ")");
 }

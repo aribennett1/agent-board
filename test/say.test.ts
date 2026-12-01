@@ -75,6 +75,27 @@ test('say keeps a PR link or a known card id as --ref, and refuses anything else
   assert.equal(notices(db).length, 2);
 });
 
+test('say --ref accepts a wake item key, and stores decision:<id> as the bare card id', () => {
+  const db = fresh();
+  const card = { id: 'qa-known', title: 't', created_at: '2026-11-26T09:00:00Z' };
+  const d = open(db);
+  d.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'x')").run(JSON.stringify({ decisions: [card] }));
+  d.close();
+  const byKey = ab(db, 'say', '--bot', 'QA', '--text', 'Followed up on the earlier update as promised.', '--ref', 'decision:qa-known');
+  assert.equal(byKey.code, 0, byKey.stderr);
+  assert.equal(notices(db)[0].link, 'qa-known');
+  assert.equal(byKey.out.ref, 'qa-known');
+  const prKey = ab(db, 'say', '--bot', 'QA', '--text', 'Left a note on the pull request as asked.', '--ref', 'pr:rows-backend/1917');
+  assert.equal(prKey.code, 0, prKey.stderr);
+  assert.equal(notices(db)[1].link, 'pr:rows-backend/1917');
+  const comment = ab(db, 'say', '--bot', 'Engineer', '--text', 'Handling this review comment on the branch now.', '--ref', 'prc:rows-backend/1917:31');
+  assert.equal(comment.code, 0, comment.stderr);
+  assert.equal(notices(db)[2].link, 'prc:rows-backend/1917:31');
+  const check = ab(db, 'say', '--bot', 'Engineer', '--text', 'The failing Tests check is being fixed now.', '--ref', 'chk:rows-backend/1917:Tests');
+  assert.equal(check.code, 0, check.stderr);
+  assert.equal(notices(db)[3].link, 'chk:rows-backend/1917:Tests');
+});
+
 test('say lints the text like raise: bare #NNNN and ticket refs, length, empty, paragraph size', () => {
   const db = fresh();
   const bad = (args: string[], re: RegExp) => {
