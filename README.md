@@ -68,7 +68,7 @@ The screenshots below use example data, not live work.
 - The board refreshes every 10 seconds and when the tab is focused again, swapping in only what changed, and it waits if the dev is typing or the mic is on.
 - My PRs groups the dev's open pull requests and shows reason chips (changes requested, failing checks, unresolved comments), labels, comment count, lines changed, and a chevron that opens the description and open comments.
 - Others' PRs lists open PRs the dev was asked to review or is involved in, with the same chips and chevron.
-- The sidebar is Home, My PRs, and Others' PRs, plus a Project tab once it has data. My tickets is hidden while Linear is off. `#conversation` and `#tickets` open Home; `#reviews` opens Others' PRs.
+- The sidebar is Home, PRs, and Planner, plus a Project tab once it has data. PRs holds both lists behind a wide My PRs (n) | Others' PRs (n) toggle; its sidebar badge adds up the needs-you items of both, and the board remembers the last toggle choice. The URL is `#prs`; old `#mine`, `#my-prs`, `#others`, `#others-prs` and `#reviews` links open the PRs tab on the matching side. My tickets is hidden while Linear is off. `#conversation` and `#tickets` open Home.
 
 ## Stack
 

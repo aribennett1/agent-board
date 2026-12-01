@@ -39,6 +39,8 @@ import { Badge } from "./Badge";
 import { Notifications } from "./Notifications";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { MyPrs, MyTickets, OthersPrs, PlannerTickets } from "./LiveLists";
+import { loadPrsToggle, type PrsSide } from "./prsTab";
+import { PrsToggle } from "./PrsToggle";
 import { counts as feedCounts, plannerCount, type FeedPr, type FeedTicket } from "./liveLists";
 import { buildTopics, openCount, type Topic } from "./topics";
 import type { Ask, ReplyQuestion } from "./data/types";
@@ -98,7 +100,8 @@ const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(r
 const withoutPriority = ({ priority: _priority, ...rest }: Decision) => JSON.stringify(rest);
 
 // The left nav's destinations. #project is the project tab; the rest are board sections.
-export type View = "conversation" | "home" | "tickets" | "planner" | "mine" | "others" | "project" | "focus";
+// "prs" is the one PRs sidebar entry; it opens "mine" or "others" (whichever the toggle last showed).
+export type View = "conversation" | "home" | "tickets" | "planner" | "prs" | "mine" | "others" | "project" | "focus";
 
 type AppProps = {
   // Which section the main area shows. Missing: the classic one-page board with every section (used by tests).
@@ -1030,9 +1033,9 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
   const planner = plannerCount(board.glance.planner ?? []);
   const nav: { id: View; label: ReactNode; count?: number; urgent?: boolean }[] = [
     { id: "home", label: "Home", count: openQs, urgent: openQs > 0 },
-    { id: "mine", label: "My PRs", count: live.mineNeeds },
+    // One PRs entry for both lists; its badge adds up the needs-you items of each.
+    { id: "prs", label: "PRs", count: live.mineNeeds + live.othersAsked },
     { id: "planner", label: "Planner", count: planner.needs, urgent: planner.you > 0 },
-    { id: "others", label: "Others' PRs", count: live.othersAsked },
     ...(project ? [{ id: "project" as const, label: projectLabel ?? "Project" }] : []),
   ];
 
@@ -1108,7 +1111,20 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
       );
     }
   }
-  const navCurrent: View = view === "focus" ? (KIND_BACK[(focus ?? "").split("/")[0] as Kind]?.view ?? "home") : (view === "conversation" ? "home" : (view ?? "home"));
+  const navRaw: View = view === "focus" ? (KIND_BACK[(focus ?? "").split("/")[0] as Kind]?.view ?? "home") : (view === "conversation" ? "home" : (view ?? "home"));
+  const navCurrent: View = navRaw === "mine" || navRaw === "others" ? "prs" : navRaw;
+  // The PRs tab's main panel: which list shows, and the wide My PRs | Others' PRs toggle above it.
+  const prsSide: PrsSide | null = view === "mine" || view === "others" ? view : view === "prs" ? loadPrsToggle() : null;
+  const prsToggle = prsSide && (
+    <PrsToggle
+      side={prsSide}
+      mine={(board.glance.mine ?? []).length}
+      others={(board.glance.others ?? []).length}
+      mineYou={live.mineEric}
+      othersAsked={live.othersAsked}
+      onPick={(s) => go(s)}
+    />
+  );
 
   return (
     <div className={sidebar.dragging ? "layout is-resizing" : "layout"} style={{ "--sidebar-width": `${sidebar.width}px` } as CSSProperties}>
@@ -1200,8 +1216,9 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
         {/* My tickets is hidden for now. Re-enable: add it back to the nav and BOARD_VIEWS, and set LINEAR_FEED_ENABLED. */}
         {view === "tickets" && <MyTickets items={(board.glance.tickets ?? []) as unknown as FeedTicket[]} meta={board.feed ?? undefined} />}
         {view === "planner" && <PlannerTickets items={board.glance.planner ?? []} linear={board.glance.planner_linear} note={{ onSend: sendPlannerNote, latest, webhookConfigured }} />}
-        {view === "mine" && <MyPrs items={(board.glance.mine ?? []) as unknown as FeedPr[]} meta={board.feed ?? undefined} />}
-        {view === "others" && <OthersPrs
+        {prsSide === "mine" && <MyPrs items={(board.glance.mine ?? []) as unknown as FeedPr[]} meta={board.feed ?? undefined} toggle={prsToggle} />}
+        {prsSide === "others" && <OthersPrs
+            toggle={prsToggle}
             items={(board.glance.others ?? []) as unknown as FeedPr[]}
             meta={board.feed ?? undefined}
             x={{

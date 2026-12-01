@@ -191,11 +191,13 @@ function MinePr({ p: raw }: { p: FeedPr }) {
   );
 }
 
-export function MyPrs({ items, meta }: { items: FeedPr[]; meta?: FeedMeta }) {
+// On the PRs tab, `toggle` is the My PRs | Others' PRs switch: the heading becomes "PRs" and the toggle sits under it.
+export function MyPrs({ items, meta, toggle }: { items: FeedPr[]; meta?: FeedMeta; toggle?: ReactNode }) {
   return (
     <div className="view live">
       <header className="view-head">
-        <h1>My PRs</h1>
+        <h1>{toggle ? "PRs" : "My PRs"}</h1>
+        {toggle}
         <p>Your open pull requests, and the comments others left for you to address.</p>
         <Source meta={meta} which="github" />
       </header>
@@ -204,12 +206,13 @@ export function MyPrs({ items, meta }: { items: FeedPr[]; meta?: FeedMeta }) {
   );
 }
 
-export function OthersPrs({ items, meta, x = {} }: { items: FeedPr[]; meta?: FeedMeta; x?: PrExtras }) {
+export function OthersPrs({ items, meta, x = {}, toggle }: { items: FeedPr[]; meta?: FeedMeta; x?: PrExtras; toggle?: ReactNode }) {
   const [sort, pickSort] = useReviewSort();
   return (
     <div className="view live">
       <header className="view-head">
-        <h1>Others' PRs</h1>
+        <h1>{toggle ? "PRs" : "Others' PRs"}</h1>
+        {toggle}
         <p>Other people's open PRs waiting on your review, that QA drafted a review for, or that you are part of.</p>
         <Source meta={meta} which="github" />
         <ReviewSortLabels sort={sort} onPick={pickSort} />
