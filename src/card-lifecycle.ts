@@ -286,3 +286,15 @@ export function retireAnswerAsks(board: Json, id: string): string[] {
   }
   return out;
 }
+
+/**
+ * Does a final claim made at `claimAt` (another client already answered this card id) still close the card as it is now?
+ * A re-raise replaces the card (ab stamps reraised_at = now, and only a re-raise does: updated_at also moves on an
+ * answer), so a claim made on an earlier copy never closes the new one. Two clients answering the same current copy
+ * still race: the later claim is at or after the stamp. Unknown times keep the claim.
+ */
+export function claimClosesCard(claimAt: unknown, card: Json | null | undefined): boolean {
+  const t = ms(claimAt);
+  const re = ms(card?.reraised_at);
+  return !(Number.isFinite(t) && Number.isFinite(re) && t < re);
+}
