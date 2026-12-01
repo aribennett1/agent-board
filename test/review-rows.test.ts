@@ -295,3 +295,66 @@ test('clearFailedPostOnReanchor clears answered and auto_post only when a failed
   assert.equal(clearFailedPostOnReanchor(stale, { ...stale, line: 9 }), false, 'a failure for an older answer is not a failed post');
   assert.equal(clearFailedPostOnReanchor(failed({ status: 'posted' }), failed({ line: 9, status: 'posted' })), false);
 });
+
+// A review with unsettled comments and no card of its own still reaches Eric as a QA card.
+const cardless = (comments: any[], extra: any = {}) => ({
+  updated_at: 'x', asks: [], glance: { waiting: [], tickets: [], others: [], mine: [] }, decisions: [],
+  reviews: [{ repo: 'rows-backend', pr: 2084, comments, ...extra }],
+}) as Record<string, any>;
+const c1 = { id: 'c1', severity: 'low', title: 'Pasted docblock', path: 'app/A.php', line: 10, body: 'misplaced', status: 'pending', url: 'https://github.com/ROWSHR/rows-backend/pull/2084#discussion_r9' };
+const c2 = { id: 'c2', severity: 'low', title: 'Other', path: 'app/A.php', line: 20, body: 'other', status: 'posted', url: 'https://github.com/ROWSHR/rows-backend/pull/2084#discussion_r8' };
+
+test('a review with a pending comment and no card hydrates into a QA card, idempotently across store and hydrate', () => {
+  const b = cardless([c1, c2]);
+  hydrateRows(b);
+  assert.equal(b.decisions.length, 1);
+  const d = b.decisions[0];
+  assert.equal(d.id, 'qa-2084-drafts');
+  assert.equal(d.card_ref, 'https://github.com/ROWSHR/rows-backend/pull/2084');
+  assert.equal(d.raised_by, 'QA');
+  assert.deepEqual(d.post_comments.map((f: any) => [f.review, f.status, f.title]), [['c1', 'pending', 'Pasted docblock'], ['c2', 'posted', 'Other']]);
+  assert.equal(b.reviews[0].card, undefined, 'hydrate does not write the record');
+  hydrateRows(b);
+  assert.equal(b.decisions.length, 1);
+  storeRows(b);
+  assert.equal(b.decisions.length, 0);
+  assert.equal(b.reviews[0].card.id, 'qa-2084-drafts');
+  assert.equal(b.reviews[0].comments.length, 2);
+  hydrateRows(b);
+  assert.equal(b.decisions.length, 1);
+  assert.equal(b.decisions[0].post_comments.length, 2);
+  assert.equal(b.reviews[0].comments.length, 2);
+});
+
+test('a synthesized QA card has a stable created_at from the comments, or none; never the clock', () => {
+  const stamped = [{ ...c1, revision_at: '2026-11-20T10:00:00.000Z' }, { ...c2, revision_at: '2026-11-19T09:00:00.000Z' }];
+  const a = hydrateRows(cardless(stamped)).decisions[0];
+  const b = hydrateRows(cardless(stamped)).decisions[0];
+  assert.equal(a.created_at, '2026-11-19T09:00:00.000Z');
+  assert.equal(a.updated_at, a.created_at);
+  assert.deepEqual(b, a);
+  const bare1 = hydrateRows(cardless([c1, c2])).decisions[0];
+  const bare2 = hydrateRows(cardless([c1, c2])).decisions[0];
+  for (const d of [bare1, bare2]) assert.ok(!('created_at' in d) && !('updated_at' in d));
+});
+
+test('an existing card that omits a pending comment gets a reference, not a second card', () => {
+  const b = cardless([c1, c2], { card: { id: 'qa-2084-x', title: 't', question: 'q', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2084', options: [], post_comments: [{ label: '#2 c2', n: 2, review: 'c2' }] } });
+  hydrateRows(b);
+  assert.equal(b.decisions.length, 1);
+  assert.deepEqual(b.decisions[0].post_comments.map((f: any) => f.review), ['c2', 'c1']);
+  assert.equal(b.decisions[0].post_comments[1].status, 'pending');
+});
+
+test('a review whose comments are all settled gets no synthesized card', () => {
+  const b = cardless([c2, { ...c1, status: 'skipped' }]);
+  hydrateRows(b);
+  assert.equal(b.decisions.length, 0);
+});
+
+test('a parked comment (pending with pending_bot) still gets a card', () => {
+  const b = cardless([{ ...c1, pending_bot: { at: '2026-11-27T19:15:30.218Z', note: 'still relevant?' } }]);
+  hydrateRows(b);
+  assert.equal(b.decisions.length, 1);
+  assert.equal(b.decisions[0].post_comments[0].pending_bot.note, 'still relevant?');
+});

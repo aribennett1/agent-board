@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Board, ReviewDraft } from "../src/data/types";
 import { draftSummary } from "../src/ReviewDrafts";
@@ -60,16 +60,9 @@ describe("a review draft he sent a note on waits on QA, not on him", () => {
     expect(itemStatus({ kind: "pr", reviewRequested: true, pendingDrafts: 1, waitingDrafts: 1 })).toEqual({ needs: true, reason: "1 draft comment to post" });
   });
 
-  it("Home's review list shows the row as Waiting on QA under In progress, with no Needs-you count", async () => {
+  it("Home no longer has the Reviews waiting for your yes table", async () => {
     const { default: Tabs } = await import("../src/Tabs");
     render(<Tabs />);
-    expect(screen.getByRole("heading", { name: "Reviews waiting for your yes" })).toBeTruthy();
-    expect(screen.queryByRole("heading", { name: /Reviews waiting for your yes\s+\d/ })).toBeNull();
-    expect(screen.getByText("Nothing needs you here")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /In progress, not ready yet \(1\)/ }));
-    const row = screen.getByText("Make Slack log alerts useful").closest("li")!;
-    expect(row.textContent).toContain("Waiting on QA");
-    expect(row.textContent).toContain("With QA");
-    expect(row.textContent).not.toMatch(/to post|to answer/);
+    expect(screen.queryByRole("heading", { name: "Reviews waiting for your yes" })).toBeNull();
   });
 });

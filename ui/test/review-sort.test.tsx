@@ -46,7 +46,6 @@ const nums = (root: Element, rowSel: string, rowRe: RegExp) =>
 const qaSection = () => document.querySelector('[data-bot-section="QA"]')!;
 const qaCards = () => nums(qaSection(), ".qa-item", /QA question (\d+)/);
 const rowCells = (n: number) => [...[...qaSection().querySelectorAll(".qa-row")].find((r) => r.textContent?.includes(`QA question ${n}`))!.children].map((c) => c.textContent);
-const table = () => nums(screen.getByRole("heading", { name: /Reviews waiting for your yes/ }).closest("section")!, "li", /Add feature (\d+)/);
 const sortBtn = (key: "Developer" | "PR") => within(qaSection().querySelector(".qa-head")!).getByRole("button", { name: key === "PR" ? /Sort by PR number/ : /Sort by developer/ });
 const stored = () => JSON.parse(window.localStorage.getItem(REVIEW_SORT_KEY)!);
 const others = () => {
@@ -80,7 +79,6 @@ describe("review sort labels", () => {
   it("is one panel: header cells QA, Developer, PR, N open, and rows with title, developer, #PR, status in the same columns", async () => {
     await home();
     expect(qaCards()).toEqual(["12", "21", "30", "99"]);
-    expect(table()).toEqual(["12", "21", "30"]);
     const head = qaSection().querySelector(".qa-head")!;
     expect([...head.children].map((c) => c.textContent)).toEqual(["QA", "Developer", "PR▲", "4 open"]);
     expect(sortBtn("PR").getAttribute("aria-pressed")).toBe("true");
@@ -111,19 +109,16 @@ describe("review sort labels", () => {
     fireEvent.click(sortBtn("Developer"));
     expect(stored()).toEqual({ key: "dev", dir: "asc" });
     expect(qaCards()).toEqual(["12", "21", "30", "99"]);
-    expect(table()).toEqual(["12", "21", "30"]);
     expect(sortBtn("Developer").textContent).toBe("Developer▲");
     expect(sortBtn("PR").textContent).toBe("PR");
     fireEvent.click(sortBtn("Developer"));
     expect(stored()).toEqual({ key: "dev", dir: "desc" });
     expect(qaCards()).toEqual(["99", "30", "12", "21"]);
-    expect(table()).toEqual(["30", "12", "21"]);
     expect(sortBtn("Developer").textContent).toBe("Developer▼");
     fireEvent.click(sortBtn("PR"));
     fireEvent.click(sortBtn("PR"));
     expect(stored()).toEqual({ key: "pr", dir: "desc" });
     expect(qaCards()).toEqual(["99", "30", "21", "12"]);
-    expect(table()).toEqual(["30", "21", "12"]);
   });
 
   it("does not collapse the section when a label is clicked", async () => {

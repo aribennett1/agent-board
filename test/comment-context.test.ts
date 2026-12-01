@@ -133,9 +133,11 @@ test('ab split-context migrates stored drafts that predate the rule', () => {
   conn.prepare("UPDATE ui_doc SET json = ? WHERE key = 'board'").run(JSON.stringify(b));
   conn.close();
   const dry = ab(db, 'split-context', '--dry-run');
-  assert.deepEqual(dry.out.moved, ['review:rows-backend#2004:c1']);
+  // The draft has an unsettled comment, so its QA card is derived on read and the same row is listed from the card too.
+  const both = ['review:rows-backend#2004:c1', 'qa-2004-drafts:1'];
+  assert.deepEqual(dry.out.moved, both);
   assert.equal(boardOf(db).reviews[0].comments[0].body, FULL);
-  assert.deepEqual(ab(db, 'split-context').out.moved, ['review:rows-backend#2004:c1']);
+  assert.deepEqual(ab(db, 'split-context').out.moved, both);
   assert.equal(boardOf(db).reviews[0].comments[0].body, ASK);
   assert.deepEqual(ab(db, 'split-context').out.moved, []);
 });

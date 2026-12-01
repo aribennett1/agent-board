@@ -31,10 +31,9 @@ import {
 import { buildMessagePayload, decisionItem, glanceItem, itemKey, newMessageId, slug, type BoardItem, type GlanceSection } from "./messages";
 import { MessageAssistant, type Draft } from "./MessageAssistant";
 import { isReviewRequest, prRef, prPath, sortOthers } from "./others";
-import { sortReviews, type ReviewKey } from "./reviewSort";
-import { ReviewSortLabels, useReviewSort } from "./ReviewSortControl";
-import { ExpandableRow, FocusView, ItemDetails } from "./ItemExpand";
-import { hasUnread, loadMyNotes, loadSeen, rememberMyNote, saveSeen } from "./Thread";
+import { type ReviewKey } from "./reviewSort";
+import { FocusView, ItemDetails } from "./ItemExpand";
+import { loadMyNotes, loadSeen, rememberMyNote, saveSeen } from "./Thread";
 import { Conversation } from "./Conversation";
 import { Badge } from "./Badge";
 import { Notifications } from "./Notifications";
@@ -61,7 +60,7 @@ import {
   type FindingAnswerMap,
   type FindingPick,
 } from "./reviewFindings";
-import { itemStatus, type StatusInput } from "./itemStatus";
+import { type StatusInput } from "./itemStatus";
 import { postText } from "./entities";
 import { recordAsk } from "./delivery";
 import { markReachable, onReconnect, useOffline } from "./offline";
@@ -162,23 +161,8 @@ type Entry = {
   // The bot the row belongs to (QA for a review row): who a note on it goes to.
   owner?: BoardBot;
 };
-const focusOf = (e: Pick<Entry, "kind" | "id">) => `${e.kind}/${e.id}`;
 const detailKey = (kind: Kind, id: string) => `${kind}:${id}`;
 
-
-// One chip for the real approve-ready / approved case. A conflicting green "Ready to approve"
-// next to "Review running" (or a second chip next to the status reason) is never shown.
-function approvalChipOf(e: Entry, st: { needs: boolean; reason: string }, detail: ItemDetail | undefined) {
-  if (e.kind !== "pr") return null;
-  if (st.reason !== "Ready to approve" && st.reason !== "Approved") return null;
-  const approval = detail?.approval;
-  if (!approval) return null;
-  return (
-    <span className={`approval-chip ${approval}`} title={approval === "approved" ? "Approved on GitHub" : "All checks passed and nothing is open: ready to approve"}>
-      {approval === "approved" ? "Approved" : "Ready to approve"}
-    </span>
-  );
-}
 
 export default function App({ view, onSelect, project, projectLabel, focus, onFocus }: AppProps = {}) {
   const sidebar = useSidebarWidth();
@@ -527,7 +511,6 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
   // New layout: open chevrons by item key, and review answers that went through from this browser.
   const [expanded, setExpanded] = useState<Record<string, true>>({});
   const [reviewLocals, setReviewLocals] = useState<ReviewLocals>(loadReviewLocals);
-  const [reviewSort, pickReviewSort] = useReviewSort();
 
   // When the owner last opened each item (detail key -> ISO time), so a new Assistant reply shows an unread dot.
   // Once per load: send this browser's delivered notes and answers to the board, so Home has
@@ -537,7 +520,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
     for (const r of Object.values(loadMessages(window.localStorage))) if (r.status === "delivered") recordAsk(JSON.stringify(r.payload));
     for (const r of Object.values(loadAnswers(window.localStorage))) if (r.status === "delivered") recordAsk(JSON.stringify(r.payload));
   }, []);
-  const [seen, setSeen] = useState<Record<string, string>>(() => loadSeen());
+  const [, setSeen] = useState<Record<string, string>>(() => loadSeen());
   const markSeen = useCallback((dk: string) => {
     setSeen((x) => {
       const next = { ...x, [dk]: new Date().toISOString() };
@@ -811,7 +794,6 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
   const details: Record<string, ItemDetail> = board.details && typeof board.details === "object" ? board.details : {};
   const reviewDrafts = new Map((board.reviews ?? []).filter((r) => r && typeof r === "object").map((r): [string, ReviewDraft] => [`${r.repo}/${r.pr}`, r]));
   const others = sortOthers(board.glance.others ?? []);
-  const reviews = others.filter(isReviewRequest);
   const mine: MyPR[] = Array.isArray(board.glance.mine) ? board.glance.mine : [];
 
   const prEntry = (o: (typeof others)[number]): Entry => {
@@ -907,7 +889,6 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
     meta: [{ label: "Waiting on", value: w.who }],
   }));
   const otherEntries = others.map(prEntry);
-  const reviewEntries = reviews.map(prEntry);
 
   const go = (v: View) => onSelect?.(v);
   const openFocus = (f: string) => onFocus?.(f);
@@ -941,79 +922,6 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
   const localAnswers: Ask[] = Object.entries(myNotes).flatMap(([k, ns]) =>
     ns.flatMap((n, i) => (n.reply ? [{ id: `local-${k}-${i}`, at: n.at, item_key: k, label: k, kind: "answer" as const, text: n.text, reply_to: n.reply }] : [])),
   );
-  const statusOf = (e: Entry) => {
-    const dk = detailKey(e.kind, e.id);
-    const answered = new Set([...(board.asks ?? []), ...localAnswers].flatMap((n) => (n.item_key === dk && n.reply_to ? [n.reply_to] : [])));
-    return itemStatus({ kind: e.kind, detail: details[dk], seenAt: seen[dk], answered, ...e.status });
-  };
-  // Every tab: "Needs you" first, then "In progress, not ready yet" collapsed, each row with a short reason.
-  // Review rows follow the shared sort; other tables keep their order.
-  const ordered = (list: { e: Entry; st: { needs: boolean; reason: string } }[], sort: boolean) =>
-    (sort ? sortReviews(list, reviewSort, (x) => ({ author: x.e.author, number: x.e.num })) : list).map((x) => row(x.e, x.st));
-  const rows = (entries: Entry[], sort = false) => {
-    const tagged = entries.map((e) => ({ e, st: statusOf(e) }));
-    const needs = tagged.filter((x) => x.st.needs);
-    const later = tagged.filter((x) => !x.st.needs);
-    const section = entries[0]?.section ?? "none";
-    const groupKey = `group|${section}|${view}`;
-    const open = Boolean(expanded[groupKey]);
-    return (
-      <>
-        {needs.length > 0 ? (
-          <li className="group-head needs-head">Needs you ({needs.length})</li>
-        ) : (
-          <li className="group-head needs-empty">Nothing needs you here</li>
-        )}
-        {ordered(needs, sort)}
-        {later.length > 0 && (
-          <li className="group-head">
-            <button type="button" aria-expanded={open} onClick={() => toggle(groupKey)}>
-              <span aria-hidden="true">{open ? "▾" : "▸"}</span> In progress, not ready yet ({later.length})
-            </button>
-          </li>
-        )}
-        {open && ordered(later, sort)}
-      </>
-    );
-  };
-  const row = (e: Entry, st: { needs: boolean; reason: string }) => {
-      const key = focusOf(e);
-      const dk = detailKey(e.kind, e.id);
-      const unread = hasUnread(details[dk]?.thread, seen[dk]);
-      return (
-        <ExpandableRow
-          key={`${e.section}|${key}`}
-          itemId={e.ref.item_id}
-          section={e.section}
-          title={e.title}
-          sub={e.kind === "ticket" ? undefined : e.sub}
-          link={e.link}
-          cells={e.kind === "ticket" ? <>{e.cells}</> : e.cells}
-          badge={
-            <>
-              {unread && <span className="unread-dot" role="img" aria-label="New reply" title="New reply from Assistant" />}
-              {approvalChipOf(e, st, details[dk]) ?? (
-                <span className={st.needs ? "status-chip needs" : "status-chip"}>{st.reason}</span>
-              )}
-              {e.badge}
-            </>
-          }
-          expanded={Boolean(expanded[`${e.section}|${key}`])}
-          onToggle={() => {
-            if (!expanded[`${e.section}|${key}`]) markSeen(dk);
-            toggle(`${e.section}|${key}`);
-          }}
-          onFocus={() => {
-            markSeen(dk);
-            openFocus(key);
-          }}
-          after={renderMessage(e.ref, e.owner)}
-        >
-          {entryDetails(e)}
-        </ExpandableRow>
-      );
-  };
-
   // Home (formerly Conversation too): names and refs of every item by detail key, the exchanges, and the open questions.
   const itemIndex: Record<string, { label: string; link?: string; ref: BoardItem }> = {};
   for (const e of [...ticketEntries, ...myEntries, ...waitingEntries, ...otherEntries])
@@ -1105,7 +1013,6 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
   };
 
   // Sidebar badges and tab headers show only the Needs-you count. Zero means no badge.
-  const needsCount = (entries: Entry[]) => entries.filter((e) => statusOf(e).needs).length;
   const live = feedCounts({ tickets: board.glance.tickets, mine: board.glance.mine as unknown as FeedPr[] ?? [], others: board.glance.others as unknown as FeedPr[] ?? [] });
   const planner = plannerCount(board.glance.planner ?? []);
   const nav: { id: View; label: ReactNode; count?: number; urgent?: boolean }[] = [
@@ -1275,10 +1182,6 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
                 extras: decisionExtras,
               }}
             />
-            <div className="review-sort-row"><ReviewSortLabels sort={reviewSort} onPick={pickReviewSort} /></div>
-            <PrTable title="Reviews waiting for your yes" count={needsCount(reviewEntries)} total={reviewEntries.length}>
-              {rows(reviewEntries, true)}
-            </PrTable>
           </div>
         )}
         {/* My tickets is hidden for now. Re-enable: add it back to the nav and BOARD_VIEWS, and set LINEAR_FEED_ENABLED. */}
@@ -1306,45 +1209,6 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
       </div>
       {toastList}
     </div>
-  );
-}
-
-// A full-width list: a panel with column headings over table-like rows.
-function WidePanel({ title, count, total, head, children }: { title: string; count: number; total?: number; head: string[]; children: ReactNode }) {
-  const n = total ?? count;
-  return (
-    <section className={`panel wide cols-${head.length}`}>
-      <h3>
-        {title}
-        {count > 0 && (
-          <>
-            {" "}
-            <span className="n">{count}</span>
-          </>
-        )}
-      </h3>
-      {n === 0 ? (
-        <p className="panel-empty">Nothing here.</p>
-      ) : (
-        <>
-          <div className="list-head" aria-hidden="true">
-            {head.map((h, i) => (
-              <span key={i}>{h}</span>
-            ))}
-          </div>
-          <ul>{children}</ul>
-        </>
-      )}
-    </section>
-  );
-}
-
-// Pull requests as a table: repo and number above the title, then author and what it waits on.
-function PrTable({ title, count, total, children }: { title: string; count: number; total?: number; children: ReactNode }) {
-  return (
-    <WidePanel title={title} count={count} total={total} head={["Pull request", "Author", "Status"]}>
-      {children}
-    </WidePanel>
   );
 }
 

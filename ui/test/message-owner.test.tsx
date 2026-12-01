@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ASSISTANT_NAME } from "../src/config";
 import { MessageAssistant } from "../src/MessageAssistant";
@@ -67,22 +67,7 @@ describe("MessageAssistant bot prop", () => {
   });
 });
 
-describe("Reviews waiting for your yes", () => {
-  const table = () => screen.getByRole("heading", { name: /Reviews waiting for your yes/ }).closest("section")!;
-  const home = async () => {
-    const { default: Tabs } = await import("../src/Tabs");
-    return render(<Tabs />);
-  };
-
-  it("says Message QA on every review row, with or without a QA draft", async () => {
-    await home();
-    // Rows that are not ready yet sit folded under "In progress, not ready yet": open them all.
-    for (const b of screen.queryAllByRole("button", { name: /In progress, not ready yet/ })) if (b.getAttribute("aria-expanded") === "false") fireEvent.click(b);
-    const rows = [...table().querySelectorAll<HTMLElement>("[data-item-id]")];
-    expect(rows).toHaveLength(2); // 30 has a QA draft, 31 is a review request without one
-    for (const r of rows) expect(within(r).getByRole("button", { name: /^Message QA about/ }).textContent).toBe("Message QA");
-  });
-
+describe("Message owner on glance rows", () => {
   it("the glance lists say Message QA on review PRs and the global assistant on waiting, ticket and other PR rows", async () => {
     const { default: App } = await import("../src/App");
     render(<App />);
@@ -93,18 +78,5 @@ describe("Reviews waiting for your yes", () => {
     expect(label(root("others", pr(40)))).toBe(`Message ${ASSISTANT_NAME}`);
     expect(label(root("waiting", "waiting:vendor-reply-on-the-banner"))).toBe(`Message ${ASSISTANT_NAME}`);
     expect(label(root("tickets", "PROJ-5067"))).toBe(`Message ${ASSISTANT_NAME}`);
-  });
-
-  it("sends the note to QA (to_bot) and the status line says Sent to QA", async () => {
-    await home();
-    const row = table().querySelector<HTMLElement>("[data-item-id]")!;
-    fireEvent.click(within(row).getByRole("button", { name: /^Message QA about/ }));
-    fireEvent.change(within(row).getByRole("textbox", { name: /^Message to QA about/ }), { target: { value: "Looks fine to me" } });
-    await act(async () => fireEvent.click(within(row).getByRole("button", { name: "Send to assistant" })));
-    await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
-    const m = posted.find((p) => p.event === "item.message")!;
-    expect(m.to_bot).toBe("QA");
-    expect(m.text).toBe("Looks fine to me");
-    expect(within(row).getByText(/^Sent to QA/)).toBeTruthy();
   });
 });

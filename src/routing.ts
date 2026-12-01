@@ -51,7 +51,7 @@ function asWebhook(url: string | undefined, auth: string | undefined): WebhookCo
 
 /** The author of the card an answer or message is about, from the same data the Conversation labels use. */
 export function authorOfPayload(db: DatabaseSync, p: Json, derived: Json[]): BoardBot | undefined {
-  // A note on a PR row (Home "Reviews waiting for your yes", Others' PRs) is for the bot that owns it, whoever sent it (an old open tab sends no to_bot).
+  // A note on a PR row (Others' PRs) is for the bot that owns it, whoever sent it (an old open tab sends no to_bot).
   if (p.event === 'item.message' && p.item_section === 'others') {
     const path = prPath(typeof p.item_link === 'string' ? p.item_link : undefined);
     const row = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;

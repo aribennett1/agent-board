@@ -49,10 +49,6 @@ const item = (view: string) => nav().querySelector<HTMLButtonElement>(`[data-vie
 const current = () => [...nav().querySelectorAll('[aria-current="page"]')].map((b) => b.getAttribute("data-view"));
 
 
-// Items not needing the owner sit in a collapsed "In progress, not ready yet" group: open every one.
-const openInProgress = () => {
-  for (const b of screen.queryAllByRole("button", { name: /In progress, not ready yet/ })) if (b.getAttribute("aria-expanded") === "false") fireEvent.click(b);
-};
 
 describe("Left nav", () => {
   it("opens on Home, with every remaining section in the nav and counts", async () => {
@@ -83,15 +79,9 @@ describe("Left nav", () => {
     expect(item("waiting")).toBeNull();
     expect(current()).toEqual(["home"]);
     expect(document.querySelector('[data-decision-id="single"]')).not.toBeNull();
-    // Home also lists the PRs waiting on a review. None of them need the owner, so the header has no count.
-    expect(screen.getByRole("heading", { name: "Reviews waiting for your yes" })).toBeTruthy();
-    expect(screen.queryByRole("heading", { name: /Reviews waiting for your yes\s+\d/ })).toBeNull();
-    expect(screen.getByText("Nothing needs you here")).toBeTruthy();
-    expect(screen.queryByText(/Needs you \(0\)/)).toBeNull();
-    openInProgress();
-    expect(screen.getByRole("button", { name: /In progress, not ready yet \(1\)/ })).toBeTruthy();
-    expect(screen.getByText("api #12")).toBeTruthy();
-    expect(screen.queryByText("Docs pass")).toBeNull();
+    // The old Reviews table is gone: review PRs are QA cards on Home, and only Others' PRs lists them as rows.
+    expect(screen.queryByRole("heading", { name: "Reviews waiting for your yes" })).toBeNull();
+    expect(screen.queryByText("api #12")).toBeNull();
   });
 
   it("shows only the picked section, keeps it in the hash, and goes back to Home", async () => {

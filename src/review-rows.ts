@@ -1,9 +1,11 @@
-// One stored record per drafted review. The Home card ("Which ... should be posted on #N?") and the Reviews tab
-// ("Reviews waiting for your yes") are both read from board.reviews[]: the comments are the rows, and `review.card`
-// holds the card-only fields (title, question, priority, ..., and post_comments as {label, n, review} references).
+// One stored record per drafted review. Its comments are the rows, and `review.card` holds the card-only fields (title,
+// question, priority, ..., and post_comments as {label, n, review} references). Eric answers Post / Don't post on the QA
+// card; there is no second table of the same work.
 //
 // - hydrateRows(board): on every read (ab, the board server, the backstop), derives the Home card from each review that
-//   has a `card` (same id, same shape as any decision card) and copies each row's fields onto its findings.
+//   has a `card` (same id, same shape as any decision card) and copies each row's fields onto its findings. A review with
+//   an unsettled comment and no card yet gets a card derived here (qa-<pr>-drafts), and a card that omits one of the review's
+//   comments gets a reference to it, so every comment he has to answer is on a QA card.
 // - storeRows(board): on every write (ab save), folds a card with findings on a PR that has a drafted review into that
 //   review's `card` (an inline copy is linked to its row: same PR and path, and the cN in the label, the same or a near
 //   line, or the same body or suggestion), writes what a writer changed on a hydrated finding back to the row, and
@@ -98,6 +100,56 @@ function set(o: Json, k: string, v: unknown) {
   else o[k] = v;
 }
 
+/** The https PR link of a drafted review: a comment's own url, else a link on any card or glance row for the same repo and PR; null when the board has none (no invented org). */
+function prLink(b: Json, r: Json): string | null {
+  const at = new RegExp(`https://github\\.com/[^/]+/${r.repo}/pull/${r.pr}(?![\\d])`);
+  const seen = JSON.stringify([r.comments, b.decisions, b.glance]);
+  return at.exec(seen)?.[0] ?? null;
+}
+
+/**
+ * Every review with an unsettled comment is on a QA card Eric can answer. The card already there (its own, or any card on the PR)
+ * gets a bare reference to each unsettled comment it lacks; with none, one is derived with every comment (never written to r.card: storeRows folds it in on the next write).
+ */
+function ensureCards(b: Json) {
+  for (const r of Array.isArray(b.reviews) ? b.reviews : []) {
+    const rows: Json[] = Array.isArray(r?.comments) ? r.comments.filter((c: Json) => c?.id) : [];
+    if (!rows.some((c) => !settled(c.status))) continue;
+    const pr = { repo: r.repo, pr: r.pr };
+    const mine = cards(b).filter((d) => !d.superseded_by && (d.id === r.card?.id || draftFor(b, d) === r));
+    let d = mine.find((x) => x.id === r.card?.id) ?? mine[0];
+    const label = (c: Json) => `#${rows.indexOf(c) + 1} ${c.id}: ${c.title ?? norm(c.body).slice(0, 60)}`;
+    const fresh = !d;
+    if (!d) {
+      const taken = new Set((Array.isArray(b.decisions) ? b.decisions : []).map((x: Json) => x?.id));
+      let id = `qa-${r.pr}-drafts`;
+      for (let n = 2; taken.has(id); n++) id = `qa-${r.pr}-drafts-${n}`;
+      const link = prLink(b, r);
+      // A stable stamp from the review itself (never the clock): the earliest ISO time on its comments, else none.
+      const iso = (v: unknown) => typeof v === 'string' && /^\d{4}-\d\d-\d\dT/.test(v) && !Number.isNaN(Date.parse(v)) ? v : null;
+      const at = rows.flatMap((c) => [c.revision_at, c.pending_bot?.at, c.answered_at].map(iso)).filter((v): v is string => !!v)
+        .sort((a, z) => Date.parse(a) - Date.parse(z))[0];
+      d = {
+        id, title: `Review comments: ${rows[0].title ?? 'unreviewed draft'}`,
+        question: rows.length === 1 ? `Should the #${r.pr} ${rows[0].title ?? 'review'} comment be posted inline on GitHub?` : `Which #${r.pr} review comments should be posted inline on GitHub?`,
+        what_happens_after: 'Each comment you mark Post is posted once, inline on the PR. A comment you mark Don\'t post is closed.',
+        priority: 'medium', group: link ? `#${r.pr}` : `pr:${pr.repo}/${pr.pr}`, raised_by: 'QA', options: [], post_comments: [],
+        ...(link ? { card_ref: link } : {}), ...(at ? { created_at: at, updated_at: at } : {}),
+      };
+      derived.add(d); derivedFrom.add(r);
+      b.decisions = [...(Array.isArray(b.decisions) ? b.decisions : []), d];
+    }
+    // Covered: referenced by id, or an inline finding storeRows will link to it.
+    const covered = new Set<string>();
+    for (const x of mine) for (const f of x.post_comments) {
+      if (typeof f?.review === 'string') covered.add(f.review);
+      else if (f?.path && f.body) { const m = matchRow(rows, f, covered); if (m) covered.add(m.id); }
+    }
+    for (const c of rows) if (!covered.has(c.id) && (fresh || !settled(c.status)))
+      d.post_comments.push({ label: label(c), n: rows.indexOf(c) + 1, review: c.id });
+  }
+}
+
 /** The Home card of every drafted review that has one, added to board.decisions; each row copied onto the findings that point at it. Idempotent; returns the board. */
 export function hydrateRows(b: Json): Json {
   const thread = (k: string) => b.details?.[k]?.thread;
@@ -111,6 +163,7 @@ export function hydrateRows(b: Json): Json {
     derived.add(d); derivedFrom.add(r); all.push(d);
   }
   if (Array.isArray(b.decisions) || all.length) b.decisions = all;
+  ensureCards(b);
   for (const d of cards(b)) {
     const p = cardPr(d);
     for (const f of d.post_comments) releaseHandedBack(f, thread(`decision:${d.id}`), p && thread(`pr:${p.repo}/${p.pr}`));

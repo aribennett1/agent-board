@@ -3551,7 +3551,6 @@ a.live-title:hover { text-decoration: underline; }
   .qa-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); row-gap: 4px; }
   .qa-title-cell, .qa-head .bot-section-head { grid-column: 1 / -1; }
 }
-.review-sort-row { margin: 0 0 8px; }
 
 /* Others' PRs: a "what we did" pill and a "Waiting on" line. */
 .review-status {
