@@ -300,3 +300,13 @@ test('notify is an alias of say: same row via --link or --ref, --next stored, PO
   assert.equal(run('say', '--bot', 'Planner', '--text', TEXT, '--link', PR, '--ref', PR).status, 2);
   assert.equal(run('say', '--bot', 'Planner', '--text', TEXT, '--next', '  ').status, 2);
 });
+
+test('say splits an over-long prose paragraph at sentence ends instead of refusing it (Engineer say refused for 294 chars, Dec 1 2026)', () => {
+  const db = fresh();
+  const long = 'The time off screen shows each accrual policy with its balance. '.repeat(5).trim();
+  const r = ab(db, 'say', '--bot', 'Engineer', '--text', long);
+  assert.equal(r.code, 0, r.stderr);
+  const [n] = notices(db);
+  assert.ok(String(n.text).includes('\n\n'));
+  assert.equal(String(n.text).replace(/\n\n/g, ' '), long);
+});
