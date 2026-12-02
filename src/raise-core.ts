@@ -450,7 +450,8 @@ export function triageError(d: any) {
   }
   if (d.recommendation) {
     if (typeof d.recommendation !== "object" || isBlank(d.recommendation.id) || isBlank(d.recommendation.reason)) return "recommendation needs id and reason (shown, never preselected)";
-    if (!(d.options || []).some((o: any) => o.id === d.recommendation.id)) return "recommendation.id must be one of the options";
+    if (!(d.options || []).length) return "recommendation needs options to point at; a Post card (post_text) posts from its own field, so leave recommendation out";
+    if (!(d.options || []).some((o: any) => o.id === d.recommendation.id)) return "recommendation.id must be one of the options (" + d.options.map((o: any) => o.id).join(", ") + ")";
     if (d.recommendation.who !== undefined && isBlank(d.recommendation.who)) return "recommendation.who must be a non-blank string when set";
   }
   if (d.severity !== undefined && !["high", "medium", "low"].includes(d.severity)) return "severity must be high, medium or low";
@@ -667,8 +668,12 @@ export function lintRaise(d: Json, cmd: string, opts: { statement?: boolean } = 
     if (d.fixes) d.fixes = d.fixes.map((f: Json) => ({ id: f.id.trim(), seen: f.seen.trim(), proposed: f.proposed.trim() }));
   }
   // A script statement (a placeholder, a notice) is not a decision for Eric: quoted review text may mention a ticket or a timeline word.
+  // A PR number given as "1838" or "#1838" is the PR number (Engineer raise refused, Dec 2 2026 10:15 AM ET).
+  if (d.answers_comment && typeof d.answers_comment === 'object' && typeof d.answers_comment.pr === 'string' && /^#?\d+$/.test(d.answers_comment.pr.trim())) d.answers_comment.pr = Number(d.answers_comment.pr.trim().replace('#', ''));
   const checks = storedChecks(d).filter(([rule]) => !(statement && (rule === 'missing_diagram' || rule === 'raw_ticket_text')));
-  if (checks.length) return refuse(checks[0][0] as string, checks.map(([, e]) => e).join('\nab: '));
+  // Name a missing what_happens_after in the same refusal, so one retry fixes everything (Engineer needed 4 tries, Dec 2 2026 10:15 AM ET).
+  const after = statement ? null : afterError(d.what_happens_after);
+  if (checks.length) return refuse(checks[0][0] as string, [...checks.map(([, e]) => e), ...(after ? [after] : [])].join('\nab: '));
   // New and re-raised findings must carry the story Eric reads before deciding (never posted).
   for (const [i, c] of (Array.isArray(d.post_comments) ? d.post_comments : []).entries()) { const e = missingContextError(c, `post_comments[${i}]`); if (e) return refuse('no_finding_context', e); }
   for (const c of Array.isArray(d.post_comments) ? d.post_comments : []) applyQuietSwap(c);
