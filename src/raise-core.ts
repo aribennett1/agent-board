@@ -135,6 +135,18 @@ export function splitLongParagraphs(text: string): string {
     }).join('\n\n');
   }).join('\n\n');
 }
+function splitDetailText(t: any): any[] {
+  if (typeof t !== 'string' || t.trim().length <= PARA_MAX || t.includes('```') || /\n/.test(t.trim())) return [t];
+  const chunks = sentenceChunks(t.trim());
+  return chunks.length > 1 ? chunks : [t];
+}
+export function splitLongDetails(details: any[]): any[] {
+  return details.flatMap((x: any) => {
+    if (typeof x === 'string') return splitDetailText(x);
+    if (x && Array.isArray(x.items)) return [{ ...x, items: x.items.flatMap(splitDetailText) }];
+    return [x];
+  });
+}
 export function paragraphError(text: any, field: any) {
   if (text === undefined || text === null || text === "") return null;
   if (typeof text !== "string") return null;
@@ -632,6 +644,9 @@ export function lintRaise(d: Json, cmd: string, opts: { statement?: boolean } = 
     return refuse('bad_id', 'id must be lowercase-kebab, 3-81 chars (got ' + JSON.stringify(String(d.id ?? '').slice(0, 100)) + ')' + (ID_RE.test(fixed) ? '; use "' + fixed + '"' : ''));
   }
   if (typeof d.context === 'string') d.context = splitLongParagraphs(d.context);
+  // Same for details: an over-long detail entry or list item becomes several at sentence ends
+  // (Engineer raise refused for 295- and 314-char details items, Dec 1 2026 8:22 PM ET).
+  if (Array.isArray(d.details)) d.details = splitLongDetails(d.details);
   if (d.options !== undefined && !Array.isArray(d.options)) return refuse('bad_options', 'options must be an array when set');
   d.options = Array.isArray(d.options) ? d.options : [];
   const freeText = d.allowCustom === true && d.options.length === 0;
