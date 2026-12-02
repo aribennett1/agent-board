@@ -4,6 +4,7 @@ import { prRef } from "./others";
 import { weekdayTimeET } from "./stamp";
 import { ago, isQaDrafted, isReviewRequested, type FeedLabel, type FeedPr, type FeedThread } from "./liveLists";
 import { reviewerFaces, reviewerTitle, type ReviewerFace as ReviewerFaceData } from "./reviewerRings";
+import { HelpKey } from "./HelpKey";
 import { waitRank } from "../../src/my-pr-status";
 import { waitPhrase } from "./waitPhrase";
 import { ReviewStatusBadge } from "./PrStatus";
@@ -54,24 +55,36 @@ function Face({ login, title, cls }: { login: string; title: string; cls?: strin
 const CHECK = "M9.54 3.2a.75.75 0 0 1 .06 1.06L5.6 8.7a.75.75 0 0 1-1.08.02L2.4 6.66a.75.75 0 0 1 1.06-1.06l1.52 1.52 3.5-3.86a.75.75 0 0 1 1.06-.06Z";
 const XMARK = "M3.2 2.7a.75.75 0 0 0-1.06 1.06L4.94 6.5 2.14 9.3A.75.75 0 1 0 3.2 10.36L6 7.56l2.8 2.8A.75.75 0 0 0 9.86 9.3L7.06 6.5l2.8-2.74A.75.75 0 0 0 8.8 2.7L6 5.44 3.2 2.7Z";
 
-function ReviewerFace({ face }: { face: ReviewerFaceData }) {
-  const title = reviewerTitle(face);
+function ReviewerBadge({ review }: { review: "approved" | "changes" }) {
+  const ok = review === "approved";
   return (
-    <span className={`rev-face${face.ring ? ` ring-${face.ring}` : ""}`} data-ring={face.ring ?? undefined} data-review={face.review ?? undefined} title={title}>
-      <img className="rev-av" src={avatar(face.login)} alt={face.login} loading="lazy" width={24} height={24} />
-      {face.review === "approved" && (
-        <i className="rev-badge check" aria-label="approved">
-          <svg viewBox="0 0 12 12" width="8" height="8" aria-hidden="true"><path fill="#fff" d={CHECK} /></svg>
-        </i>
-      )}
-      {face.review === "changes" && (
-        <i className="rev-badge x" aria-label="requested changes">
-          <svg viewBox="0 0 12 12" width="8" height="8" aria-hidden="true"><path fill="#fff" d={XMARK} /></svg>
-        </i>
-      )}
+    <i className={`rev-badge ${ok ? "check" : "x"}`} aria-hidden="true">
+      <svg viewBox="0 0 12 12" width="8" height="8"><path fill="#fff" d={ok ? CHECK : XMARK} /></svg>
+    </i>
+  );
+}
+
+function ReviewerMark({ ring, review, login, title }: { ring?: "need" | "wait" | null; review?: "approved" | "changes" | null; login?: string; title?: string }) {
+  return (
+    <span className={`rev-face${ring ? ` ring-${ring}` : ""}`} data-ring={ring ?? undefined} data-review={review ?? undefined} title={title}>
+      {login
+        ? <img className="rev-av" src={avatar(login)} alt={login} loading="lazy" width={24} height={24} />
+        : <span className="rev-av rev-av-blank" />}
+      {review && <ReviewerBadge review={review} />}
     </span>
   );
 }
+
+function ReviewerFace({ face }: { face: ReviewerFaceData }) {
+  return <ReviewerMark ring={face.ring} review={face.review} login={face.login} title={reviewerTitle(face)} />;
+}
+
+const RING_KEY = [
+  { ring: "need" as const, review: null, text: "Comments you haven't answered (pulses)" },
+  { ring: "wait" as const, review: null, text: "Waiting on them" },
+  { ring: null, review: "approved" as const, text: "They approved" },
+  { ring: null, review: "changes" as const, text: "They requested changes" },
+];
 
 const OPEN_ICON = "M1.5 3.25a2.25 2.25 0 1 1 3 2.122v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.25 2.25 0 0 1 1.5 3.25Zm5.677-.177L9.573.677A.25.25 0 0 1 10 .854V2.5h1A2.5 2.5 0 0 1 13.5 5v5.628a2.251 2.251 0 1 1-1.5 0V5a1 1 0 0 0-1-1h-1v1.646a.25.25 0 0 1-.427.177L7.177 3.427a.25.25 0 0 1 0-.354ZM3.75 6.5a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Zm0 8a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Zm8.25.75a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Z";
 const DRAFT_ICON = "M3.25 1A2.25 2.25 0 0 1 4 5.372v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.251 2.251 0 0 1 3.25 1Zm9.5 5.5a.75.75 0 0 1 .75.75v3.378a2.251 2.251 0 1 1-1.5 0V7.25a.75.75 0 0 1 .75-.75Zm-2.03-5.273a.75.75 0 0 1 1.06 0l.97.97.97-.97a.748.748 0 0 1 1.265.332.75.75 0 0 1-.205.729l-.97.97.97.97a.751.751 0 0 1-.018 1.042.751.751 0 0 1-1.042.018l-.97-.97-.97.97a.749.749 0 0 1-1.275-.326.749.749 0 0 1 .215-.734l.97-.97-.97-.97a.75.75 0 0 1 0-1.06ZM2.5 3.25a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0ZM3.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm9.5 0a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Z";
@@ -165,8 +178,18 @@ function Timeline({ p }: { p: FeedPr }) {
 
 export function GhPrHead() {
   return (
-    <li className="ghpr-head" aria-hidden="true">
-      <span /><span /><span>PR</span><span>Comments</span><span>Approved</span><span>Waiting on</span><span className="r">Updated</span>
+    <li className="ghpr-head">
+      <span /><span /><span>PR</span><span>Comments</span>
+      <span className="ghpr-h-appr">Approved
+        <HelpKey label="What do the reviewer rings mean?" align="end">
+          <ul>
+            {RING_KEY.map((k) => (
+              <li key={k.text}><ReviewerMark ring={k.ring} review={k.review} /> {k.text}</li>
+            ))}
+          </ul>
+        </HelpKey>
+      </span>
+      <span>Waiting on</span><span className="r">Updated</span>
     </li>
   );
 }

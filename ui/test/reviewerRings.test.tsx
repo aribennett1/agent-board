@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { MyPrs } from "../src/LiveLists";
 import { type FeedPr, type FeedThread } from "../src/liveLists";
@@ -81,5 +81,45 @@ describe("My PRs Approved column", () => {
     expect(faces[0].querySelector(".rev-badge.x")).toBeTruthy();
     expect(faces[1].querySelector(".rev-badge.check")).toBeTruthy();
     expect(col.querySelector("[data-col=changes]")).toBeNull();
+  });
+});
+
+describe("reviewer rings help key", () => {
+  const status: MyPrStatus = { stage: "ready", blockers: [{ who: "eric", label: "Answer: a card" }], stalled: null, unattended: null };
+  const pr: FeedPr = {
+    repo: "widgets", number: 42, title: "Change 42", link: "https://github.com/acme/widgets/pull/42",
+    author: "me", who: "Involves you", state: "ready", ci: "passing", my_status: status, updated_at: new Date().toISOString(),
+    approved_by: ["vladutdb"], comments: 2,
+  };
+
+  it("starts closed; the ? by Approved opens a legend with the same ring marks, and Got it or Escape closes it", () => {
+    render(<MyPrs items={[pr]} meta={{ fetched_at: "2026-12-02T18:00:00.000Z", github: { ok: true } }} />);
+    const btn = screen.getByRole("button", { name: "What do the reviewer rings mean?" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(btn.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(btn);
+    const dlg = screen.getByRole("dialog", { name: "What do the reviewer rings mean?" });
+    expect(btn.getAttribute("aria-expanded")).toBe("true");
+    const items = Array.from(dlg.querySelectorAll("li")).map((li) => [
+      li.querySelector(".rev-face")?.getAttribute("data-ring"),
+      li.querySelector(".rev-face")?.getAttribute("data-review"),
+      li.textContent?.replace(/\s+/g, " ").trim(),
+    ]);
+    expect(items).toEqual([
+      ["need", null, "Comments you haven't answered (pulses)"],
+      ["wait", null, "Waiting on them"],
+      [null, "approved", "They approved"],
+      [null, "changes", "They requested changes"],
+    ]);
+    expect(dlg.querySelector(".ring-need")).toBeTruthy();
+    expect(dlg.querySelector(".ring-wait")).toBeTruthy();
+    expect(dlg.querySelector(".rev-badge.check")).toBeTruthy();
+    expect(dlg.querySelector(".rev-badge.x")).toBeTruthy();
+    fireEvent.click(within(dlg).getByRole("button", { name: "Got it" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(btn);
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 });

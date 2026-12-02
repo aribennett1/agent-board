@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { Fragment, useId, useRef, useState, type ReactNode } from "react";
 import { elapsed } from "./elapsed";
 import { GrowingTextarea } from "./GrowingTextarea";
 import type { BoardBot } from "./raisedBy";
@@ -6,6 +6,7 @@ import { botPillClass } from "./raisedBy";
 import { weekdayTimeET } from "./stamp";
 import type { TaskRow, TaskState } from "./data/types";
 import { useInflightHeight } from "./useInflightHeight";
+import { HelpKey } from "./HelpKey";
 import { STATE_LABEL, STATE_ORDER, TaskStateIcon } from "./TaskStateIcon";
 
 // The pinned bot task table at the top of Home: one row per task, worked out by the server (src/task-table.ts). Times are
@@ -78,27 +79,7 @@ function NudgeBox({ r, now, onClose, onSent }: { r: TaskRow; now: number; onClos
   );
 }
 
-function Key({ onClose }: { onClose: () => void }) {
-  useEffect(() => {
-    const esc = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    // Outside click closes; the popover and the ? button are exempt so the button's own toggle isn't undone.
-    const away = (e: MouseEvent) => { if (!(e.target as Element).closest(".task-key, .task-key-btn")) onClose(); };
-    document.addEventListener("keydown", esc);
-    document.addEventListener("mousedown", away);
-    return () => { document.removeEventListener("keydown", esc); document.removeEventListener("mousedown", away); };
-  }, [onClose]);
-  return (
-    <div className="task-key" role="dialog" aria-label="What the state icons mean" id="task-key">
-      <ul>
-        {STATE_ORDER.map((s) => <li key={s}><TaskStateIcon state={s} label={STATE_LABEL[s]} /> {STATE_LABEL[s]}</li>)}
-      </ul>
-      <button type="button" className="task-key-ok" onClick={onClose}>Got it</button>
-    </div>
-  );
-}
-
 export function TaskTable({ rows = [], idle = [], now = Date.now() }: { rows?: readonly TaskRow[]; idle?: readonly BoardBot[]; now?: number }) {
-  const [keyOpen, setKeyOpen] = useState(false); // closed on every load; deliberately not persisted
   const h = useId();
   const section = useRef<HTMLElement>(null);
   const rz = useInflightHeight(section);
@@ -109,10 +90,13 @@ export function TaskTable({ rows = [], idle = [], now = Date.now() }: { rows?: r
     <section ref={section} className={rz.dragging ? "inflight is-resizing" : "inflight"} aria-labelledby={h}>
       <div className="inflight-top">
         <h2 id={h} className="inflight-h">In flight</h2>
-        <button type="button" className="task-key-btn" aria-label="What do the state icons mean?" aria-expanded={keyOpen} aria-controls="task-key" onClick={() => setKeyOpen((o) => !o)}>?</button>
+        <HelpKey label="What do the state icons mean?">
+          <ul>
+            {STATE_ORDER.map((s) => <li key={s}><TaskStateIcon state={s} label={STATE_LABEL[s]} /> {STATE_LABEL[s]}</li>)}
+          </ul>
+        </HelpKey>
         <span className="inflight-sub">{rows.length ? `${active} active · ${rows.length - active} just finished` : "Nothing in flight"}</span>
       </div>
-      {keyOpen && <Key onClose={() => setKeyOpen(false)} />}
       {rows.length > 0 && rz.height > 0 && (
         <div className="tasks-scroll" style={{ height: rz.height }}>
           <table className="tasks">
