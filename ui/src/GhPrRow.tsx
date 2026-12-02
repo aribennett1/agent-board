@@ -48,7 +48,7 @@ export function Labels({ labels }: { labels?: FeedLabel[] }) {
 }
 
 const avatar = (login: string) => `https://github.com/${login}.png?size=40`;
-function Face({ login, title, cls }: { login: string; title: string; cls?: string }) {
+export function Face({ login, title, cls }: { login: string; title: string; cls?: string }) {
   return <img className={`ghpr-av${cls ? ` ${cls}` : ""}`} src={avatar(login)} alt={login} title={title} loading="lazy" width={20} height={20} />;
 }
 
@@ -75,7 +75,7 @@ function ReviewerMark({ ring, review, login, title }: { ring?: "need" | "wait" |
   );
 }
 
-function ReviewerFace({ face }: { face: ReviewerFaceData }) {
+export function ReviewerFace({ face }: { face: ReviewerFaceData }) {
   return <ReviewerMark ring={face.ring} review={face.review} login={face.login} title={reviewerTitle(face)} />;
 }
 
@@ -86,14 +86,14 @@ const RING_KEY = [
   { ring: null, review: "changes" as const, text: "They requested changes" },
 ];
 
-const OPEN_ICON = "M1.5 3.25a2.25 2.25 0 1 1 3 2.122v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.25 2.25 0 0 1 1.5 3.25Zm5.677-.177L9.573.677A.25.25 0 0 1 10 .854V2.5h1A2.5 2.5 0 0 1 13.5 5v5.628a2.251 2.251 0 1 1-1.5 0V5a1 1 0 0 0-1-1h-1v1.646a.25.25 0 0 1-.427.177L7.177 3.427a.25.25 0 0 1 0-.354ZM3.75 6.5a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Zm0 8a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Zm8.25.75a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Z";
-const DRAFT_ICON = "M3.25 1A2.25 2.25 0 0 1 4 5.372v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.251 2.251 0 0 1 3.25 1Zm9.5 5.5a.75.75 0 0 1 .75.75v3.378a2.251 2.251 0 1 1-1.5 0V7.25a.75.75 0 0 1 .75-.75Zm-2.03-5.273a.75.75 0 0 1 1.06 0l.97.97.97-.97a.748.748 0 0 1 1.265.332.75.75 0 0 1-.205.729l-.97.97.97.97a.751.751 0 0 1-.018 1.042.751.751 0 0 1-1.042.018l-.97-.97-.97.97a.749.749 0 0 1-1.275-.326.749.749 0 0 1 .215-.734l.97-.97-.97-.97a.75.75 0 0 1 0-1.06ZM2.5 3.25a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0ZM3.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm9.5 0a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Z";
-const BUBBLE = "M1 2.75C1 1.784 1.784 1 2.75 1h10.5C14.216 1 15 1.784 15 2.75v7.5A1.75 1.75 0 0 1 13.25 12H9.06l-2.573 2.573A1.458 1.458 0 0 1 4 13.543V12H2.75A1.75 1.75 0 0 1 1 10.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h2a.75.75 0 0 1 .75.75v2.19l2.72-2.72a.749.749 0 0 1 .53-.22h4.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z";
-const Icon = ({ d, cls, title }: { d: string; cls: string; title?: string }) => (
+export const OPEN_ICON = "M1.5 3.25a2.25 2.25 0 1 1 3 2.122v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.25 2.25 0 0 1 1.5 3.25Zm5.677-.177L9.573.677A.25.25 0 0 1 10 .854V2.5h1A2.5 2.5 0 0 1 13.5 5v5.628a2.251 2.251 0 1 1-1.5 0V5a1 1 0 0 0-1-1h-1v1.646a.25.25 0 0 1-.427.177L7.177 3.427a.25.25 0 0 1 0-.354ZM3.75 6.5a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Zm0 8a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Zm8.25.75a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Z";
+export const DRAFT_ICON = "M3.25 1A2.25 2.25 0 0 1 4 5.372v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.251 2.251 0 0 1 3.25 1Zm9.5 5.5a.75.75 0 0 1 .75.75v3.378a2.251 2.251 0 1 1-1.5 0V7.25a.75.75 0 0 1 .75-.75Zm-2.03-5.273a.75.75 0 0 1 1.06 0l.97.97.97-.97a.748.748 0 0 1 1.265.332.75.75 0 0 1-.205.729l-.97.97.97.97a.751.751 0 0 1-.018 1.042.751.751 0 0 1-1.042.018l-.97-.97-.97.97a.749.749 0 0 1-1.275-.326.749.749 0 0 1 .215-.734l.97-.97-.97-.97a.75.75 0 0 1 0-1.06ZM2.5 3.25a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0ZM3.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Zm9.5 0a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Z";
+export const BUBBLE = "M1 2.75C1 1.784 1.784 1 2.75 1h10.5C14.216 1 15 1.784 15 2.75v7.5A1.75 1.75 0 0 1 13.25 12H9.06l-2.573 2.573A1.458 1.458 0 0 1 4 13.543V12H2.75A1.75 1.75 0 0 1 1 10.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h2a.75.75 0 0 1 .75.75v2.19l2.72-2.72a.749.749 0 0 1 .53-.22h4.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z";
+export const Icon = ({ d, cls, title }: { d: string; cls: string; title?: string }) => (
   <svg className={cls} viewBox="0 0 16 16" width="16" height="16" aria-hidden={title ? undefined : true} role={title ? "img" : undefined}>{title && <title>{title}</title>}<path fill="currentColor" d={d} /></svg>
 );
 
-function Ci({ p }: { p: FeedPr }) {
+export function Ci({ p }: { p: FeedPr }) {
   const c = p.checks;
   if (c) {
     const total = c.passed + c.failed + c.pending;
@@ -195,7 +195,7 @@ export function GhPrHead() {
 }
 
 /** One PR row, shared by My PRs (mine) and Others' PRs. `badge` is the extra chip an Others' row carries (QA). */
-export function GhPrRow({ p, open, onToggle, mine, badge, children }: { p: FeedPr; open: boolean; onToggle: () => void; mine: boolean; badge?: ReactNode; children?: ReactNode }) {
+export function GhPrRow({ p, open, onToggle, mine, badge, gate, children }: { p: FeedPr; open: boolean; onToggle: () => void; mine: boolean; badge?: ReactNode; gate?: ReactNode; children?: ReactNode }) {
   const s = mine ? p.my_status : undefined;
   const live = (s?.blockers ?? []).filter((b) => !b.contradicted);
   const first = live[0];
@@ -226,6 +226,7 @@ export function GhPrRow({ p, open, onToggle, mine, badge, children }: { p: FeedP
             {!mine && p.pr_status && <ReviewStatusBadge status={p.pr_status} />}
             {badge}
           </div>
+          {gate}
         </div>
         <div className="ghpr-cmts" data-col="comments" title={`${p.comments ?? 0} comments`}>
           <Icon d={BUBBLE} cls="ghpr-cmt" />{p.comments ?? 0}

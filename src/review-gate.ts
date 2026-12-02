@@ -1,0 +1,85 @@
+// Parses the rows-backend "Review gate" comment (github-actions, marker `<!-- review-gate -->`, edited in place on every push or
+// review) into facts the board can draw. Pure: no I/O. The board reads the comment body from the PR it already fetches
+// (see docs: GraphQL `comments(last: N)` or one REST read per open PR of Eric's); this only turns the markdown into data.
+//
+// Observed shapes (rows-backend, Dec 2 2026):
+//   ### Review gate: Tier 1 — 1 human approval            ("Tier 3 — 3 human approvals, including `zedatrix`")
+//   **Waiting on:**  or  **Requirements met.**
+//   - [ ] Changes requested by `abucurows`, `alexmglover`
+//   - [ ] 0/1 human approvals on the current commit  (`vladutdb`)
+//   - [ ] Approval from `zedatrix`
+//   - [ ] Cally review of the current commit (the last one was for an older commit)   /   - [x] Cally approved the current commit
+//   - [x] Bot review `Cursor Bugbot` passed
+// Any other checklist line is kept as kind "other" with its text, so a new rule shows up instead of vanishing.
+
+export type GateItemKind = 'changes' | 'approvals' | 'required' | 'qa' | 'bot' | 'other';
+export type GateItem = {
+  ok: boolean;
+  kind: GateItemKind;
+  /** The line as the gate wrote it (backticks and all stripped of the checkbox). */
+  text: string;
+  /** changes: who asked; approvals: who approved; required: the person; qa: the reviewer (Cally); bot: the check name. */
+  who?: string[];
+  have?: number;
+  need?: number;
+};
+export type ReviewGate = {
+  tier: number;
+  /** Human approvals the tier needs. */
+  need: number;
+  /** A person who must be among the approvers ("including `zedatrix`"). */
+  including?: string;
+  /** Shadow mode: the gate only reports. */
+  shadow: boolean;
+  /** True when the gate says "Requirements met." */
+  met: boolean;
+  items: GateItem[];
+  /** The short commit the gate was evaluated at; compare with the PR head to tell a stale comment. */
+  sha?: string;
+};
+
+export const GATE_MARKER = '<!-- review-gate -->';
+const ticks = (s: string) => [...s.matchAll(/`([^`]+)`/g)].map((m) => m[1]);
+
+function itemOf(ok: boolean, text: string): GateItem {
+  let m: RegExpExecArray | null;
+  if ((m = /^Changes requested by (.+)$/.exec(text))) return { ok, kind: 'changes', text, who: ticks(m[1]) };
+  if ((m = /^(\d+)\/(\d+) human approvals? on the current commit(?: \((.+)\))?$/.exec(text))) return { ok, kind: 'approvals', text, have: Number(m[1]), need: Number(m[2]), who: m[3] ? ticks(m[3]) : [] };
+  if ((m = /^Approval from `([^`]+)`/.exec(text))) return { ok, kind: 'required', text, who: [m[1]] };
+  if ((m = /^Bot review `([^`]+)`/.exec(text))) return { ok, kind: 'bot', text, who: [m[1]] };
+  if ((m = /^(\w+) (?:approved the current commit|review of the current commit)/.exec(text))) return { ok, kind: 'qa', text, who: [m[1]] };
+  return { ok, kind: 'other', text };
+}
+
+/** The gate in one comment body, or null when the body is not the gate comment. */
+export function parseReviewGate(body: string | null | undefined): ReviewGate | null {
+  const b = String(body ?? '');
+  if (!b.includes(GATE_MARKER)) return null;
+  const head = /Review gate: Tier (\d+) — (\d+) human approvals?(?:, including `([^`]+)`)?/.exec(b);
+  if (!head) return null;
+  const items: GateItem[] = [];
+  for (const line of b.split('\n')) {
+    const m = /^- \[( |x)\] (.+?)\s*$/.exec(line);
+    if (m) items.push(itemOf(m[1] === 'x', m[2]));
+    if (/^\*\*Why this tier\*\*/.test(line)) break; // the reasons use plain bullets, never checkboxes
+  }
+  return {
+    tier: Number(head[1]),
+    need: Number(head[2]),
+    ...(head[3] ? { including: head[3] } : {}),
+    shadow: /Shadow mode/.test(b),
+    met: /\*\*Requirements met\.\*\*/.test(b),
+    items,
+    ...(/Evaluated at `([0-9a-f]{7,40})`/.exec(b) ? { sha: /Evaluated at `([0-9a-f]{7,40})`/.exec(b)![1] } : {}),
+  };
+}
+
+/** The newest gate comment among a PR's comments (the one github-actions edits in place is the only one, but take the last to be safe). */
+export function gateOf(comments: { author?: { login?: string } | null; body?: string }[]): ReviewGate | null {
+  for (const c of [...comments].reverse()) {
+    if (c.author?.login && !/^github-actions(\[bot\])?$/.test(c.author.login)) continue;
+    const g = parseReviewGate(c.body);
+    if (g) return g;
+  }
+  return null;
+}

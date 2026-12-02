@@ -3,6 +3,7 @@
 
 import type { PrStatus } from "../../src/pr-status";
 import { waitRank, type MyPrStatus } from "../../src/my-pr-status";
+import type { ReviewGate } from "../../src/review-gate";
 import type { Ticket, TicketEvent } from "./data/types";
 import { elapsed } from "./elapsed";
 import { weekdayTimeET } from "./stamp";
@@ -44,6 +45,8 @@ export type FeedPr = {
   my_status?: MyPrStatus;
   /** The Planner ticket this PR names: id, Linear link and its Planner stage (src/ticket-pr-link.ts). My PRs only. */
   ticket?: { id: string; link: string; stage?: string };
+  /** The rows-backend "Review gate" comment, parsed (src/review-gate.ts). My PRs only; absent when the PR has no gate comment yet (a draft). */
+  gate?: ReviewGate;
   /** Other pending requested reviewers (user logins and team names). */
   other_requested?: string[];
   unresolved?: { author: string; path: string; body: string; url: string }[];
