@@ -36,13 +36,32 @@ The board is private. It is not a hosted product, and it is not on GitHub Pages.
 
 ## What it looks like
 
-The screenshots below use example data, not live work.
+The screenshots below use example data, not live work. Each view is shown in light or dark to match your GitHub theme.
 
-![Home, with decision cards and the notifications feed in the sidebar](docs/screenshots/home.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/home-dark.png">
+  <img alt="Home, with the In flight table, a decision card, and the notifications feed" src="docs/screenshots/home-light.png">
+</picture>
 
-![A card with the split send button, aimed at the bot that raised it](docs/screenshots/send.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/send-dark.png">
+  <img alt="A card with the split send button, aimed at the bot that raised it" src="docs/screenshots/send-light.png">
+</picture>
 
-![My PRs, with labels, comments, and lines changed](docs/screenshots/my-prs.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/prs-mine-dark.png">
+  <img alt="The PRs tab on My PRs, in GitHub's PR-list style, with the My PRs / Others' PRs toggle" src="docs/screenshots/prs-mine-light.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/prs-others-dark.png">
+  <img alt="The PRs tab on Others' PRs, with review status and waiting-on chips" src="docs/screenshots/prs-others-light.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/planner-dark.png">
+  <img alt="The Planner tab, with ticket stages, blockers, and a note box on each row" src="docs/screenshots/planner-light.png">
+</picture>
 
 ## Features
 
