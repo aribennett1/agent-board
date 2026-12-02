@@ -22,6 +22,7 @@ import { join } from 'node:path';
 import { httpTelemetry } from './telemetry-board.ts';
 import { telemetryHealthJson } from './telemetry-reports.ts';
 import { startPoller } from './gh.ts';
+import { reconcilePosts } from './post-reconcile.ts';
 import { alertMissingWakeLinks } from './wake-alert.ts';
 import { DIGEST_EVERY_MS, runMyPrDigest } from './my-pr-digest.ts';
 import { reportFailure, wireFailureHook } from './failure-hook.ts';
@@ -232,7 +233,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   // Replies to product Slack threads a bot posted in: wakes that bot. Reads with SLACK_USER_TOKEN, else AB_SLACK_BOT_TOKEN; off with neither, and Eric's own messages never wake a bot (src/slack-replies.ts).
   startSlackReplyTimer(db, { token: loadSlackToken(), send: makeSlackReplySend(db, { envFile }) });
   // Post answers the board could not finish (restart mid-post, a board write that failed): adopt or post, QA only on failure (src/review-auto-post.ts).
-  startPoller('review-auto-post', () => app.autoPost.sweep(), 60_000);
+  startPoller('review-auto-post', async () => { reconcilePosts(db); await app.autoPost.sweep(); }, 60_000);
+  // The same minute: log (only) answers that Post never reached GitHub for: review.post_unconfirmed / review.answer_swallowed (src/post-reconcile.ts).
   // One 9 AM ET weekday notice of the PRs waiting on Eric. Off unless AB_MY_PR_DIGEST=1; wakes no bot (src/my-pr-digest.ts).
   startPoller('my-pr-digest', async () => void runMyPrDigest(db, new Date(), { planner: loadPlannerGlanceConfig(process.env, cfg.dbPath) }), DIGEST_EVERY_MS);
   // the save script: settle batches every 10s (shadow mode sender: logs only)
