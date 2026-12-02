@@ -3,7 +3,7 @@ import { CardShell } from "./CardShell";
 import { CollapseChevron } from "./collapse";
 import type { Decision, ItemDetail, Priority, ReplyQuestion, TicketBrief as Brief } from "./data/types";
 import { TicketBrief } from "./TicketBrief";
-import { githubDraftOf } from "./cardLifecycle";
+import { botRepliedAfter, githubDraftOf } from "./cardLifecycle";
 import { isCommentEdit } from "./commentDiff";
 import { GithubDraftBlock, isPostOption } from "./GithubDraft";
 import { isDraftChoice, type AppChoice } from "./delivery";
@@ -98,6 +98,22 @@ export type DecisionChrome = {
   findingAnswered?: (d: Decision) => import("./reviewFindings").FindingAnswerMap;
   extras?: (d: Decision) => { onFocus?: () => void; extra?: ReactNode; expanded?: boolean; onToggle?: () => void };
 };
+
+/** Optimistic hide of a just-sent question, until the shared your-turn rule hands it back.
+ *  A later plain bot reply on the topic thread (no --status) means his controls must show again,
+ *  even when the finding's revision_at did not change. */
+export function sentHolds(
+  q: Pick<TopicQuestion, "uid" | "rev">,
+  sent: Record<string, string>,
+  sentAt: Record<string, string>,
+  threads: unknown[] | undefined,
+): boolean {
+  const k = sentKey(q);
+  if (!(k in sent)) return false;
+  const at = sentAt[k];
+  if (at && (threads ?? []).some((th) => botRepliedAfter(th, at))) return false;
+  return true;
+}
 
 function Context({ text }: { text: string }) {
   const [more, setMore] = useState(false);
@@ -403,11 +419,11 @@ function HomeDecision({ d, a, chrome, onDone, index }: { d: Decision; a: Answere
   );
 }
 
-function TopicCard({ t, a, onOpen, sent, sentTo, markSent, brief, detail, chrome, qa }: { qa?: { dev: string; pr: string }; t: Topic; a: Answerers; onOpen: (key: string) => void; sent: Record<string, string>; sentTo: Record<string, string>; markSent: (uid: string, text: string, to?: string) => void; brief?: Brief; detail?: ItemDetail; chrome?: DecisionChrome }) {
+function TopicCard({ t, a, onOpen, sent, sentTo, markSent, holds, brief, detail, chrome, qa }: { qa?: { dev: string; pr: string }; t: Topic; a: Answerers; onOpen: (key: string) => void; sent: Record<string, string>; sentTo: Record<string, string>; markSent: (uid: string, text: string, to?: string) => void; holds: (q: TopicQuestion) => boolean; brief?: Brief; detail?: ItemDetail; chrome?: DecisionChrome }) {
   const [history, setHistory] = useState(t.group !== "done");
   const [expanded, setExpanded] = useState(false);
-  const open = t.open.filter((q) => !(sentKey(q) in sent));
-  const justSent: AnsweredQuestion[] = t.open.filter((q) => sentKey(q) in sent).map((q) => ({
+  const open = t.open.filter((q) => !holds(q));
+  const justSent: AnsweredQuestion[] = t.open.filter((q) => holds(q)).map((q) => ({
     uid: q.uid,
     label: q.label,
     text: q.text,
@@ -655,13 +671,17 @@ function BotSection({ name, open, collapsed, onToggle, topics, card, reviewKey }
 
 export function Conversation({ topics, onOpen, briefs, details, chrome, reviewKey, ...a }: { reviewKey?: (t: Topic) => ReviewKey | undefined; topics: Topic[]; onOpen: (itemKey: string) => void; briefs?: Record<string, Brief>; details?: Record<string, ItemDetail>; chrome?: DecisionChrome } & Answerers) {
   const [sent, setSent] = useState<Record<string, string>>({});
+  const [sentAt, setSentAt] = useState<Record<string, string>>({});
   const [sentTo, setSentTo] = useState<Record<string, string>>({});
   const [collapsed, setCollapsed] = useState<string[]>(loadCollapsed);
   const markSent = (uid: string, text: string, to?: string) => {
     setSent((s) => ({ ...s, [uid]: text }));
+    setSentAt((s) => ({ ...s, [uid]: new Date().toISOString() }));
     if (to) setSentTo((s) => ({ ...s, [uid]: to }));
     scrollToTop();
   };
+  const threadsOf = (t: Topic) => t.keys.map((k) => details?.[k]?.thread).filter(Boolean);
+  const holds = (t: Topic) => (q: TopicQuestion) => sentHolds(q, sent, sentAt, threadsOf(t));
   const toggle = (name: string) =>
     setCollapsed((c) => {
       const next = c.includes(name) ? c.filter((x) => x !== name) : [...c, name];
@@ -672,11 +692,11 @@ export function Conversation({ topics, onOpen, briefs, details, chrome, reviewKe
       }
       return next;
     });
-  const live = topics.map((t) => ({ ...t, open: t.open.filter((q) => !(sentKey(q) in sent)) }));
+  const live = topics.map((t) => ({ ...t, open: t.open.filter((q) => !holds(t)(q)) }));
   const card = (t: Topic, row?: boolean) => {
     const k = row ? reviewKey?.(t) : undefined;
     const qa = row ? { dev: k ? authorOf(k) : "–", pr: k?.number !== undefined ? `#${k.number}` : "–" } : undefined;
-    return <TopicCard key={t.key} qa={qa} t={t} a={a} onOpen={onOpen} sent={sent} sentTo={sentTo} markSent={markSent} brief={briefs?.[t.key]} detail={details?.[t.key] ?? t.keys.map((k) => details?.[k]).find(Boolean)} chrome={chrome} />;
+    return <TopicCard key={t.key} qa={qa} t={t} a={a} onOpen={onOpen} sent={sent} sentTo={sentTo} markSent={markSent} holds={holds(t)} brief={briefs?.[t.key]} detail={details?.[t.key] ?? t.keys.map((k) => details?.[k]).find(Boolean)} chrome={chrome} />;
   };
   const nameOf = (t: Topic) => t.raisedBy ?? UNKNOWN;
   const doneInfo = useDoneInfo();
