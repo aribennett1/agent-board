@@ -8,7 +8,7 @@ import { carryPendingBot, findingNumber } from './finding-notes.ts';
 import { applyQuietSwap, quietSwapText } from './quiet-swap.ts';
 import { hydrateRows, storeRows } from './review-rows.ts';
 import { writeDecision } from './review-decline.ts';
-import { isSlackDraft, normalizeSlack, slackDraftError } from './slack-draft.ts';
+import { isSlackDraft, misplacedSlackDraftError, normalizeSlack, slackDraftError } from './slack-draft.ts';
 import { cardTicketLinkError, linkCardRefs } from './ticket-links.ts';
 import { logEvent } from './ticket-events.ts';
 import { tx } from './board.ts';
@@ -691,6 +691,10 @@ export function lintRaise(d: Json, cmd: string, opts: { statement?: boolean } = 
   if (!statement) linkCardRefs(d);
   const links = statement ? null : cardTicketLinkError(d);
   if (links) return refuse('ticket_link', links);
+  if (!statement) {
+    const slackMisuse = misplacedSlackDraftError(d);
+    if (slackMisuse) return refuse('use_slack_draft', cmd + ': ' + slackMisuse);
+  }
   d.context = d.context.trim();
   return null;
 }

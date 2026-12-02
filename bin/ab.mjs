@@ -316,7 +316,7 @@ import { buildContext } from "../src/context.ts";
 import { applyPrune, boardAfter, countsOf, planPrune } from "../src/prune.ts";
 import { cardTicketLinkError, linkBarePrs, linkBareTickets, refRepo, ticketLinkError } from "../src/ticket-links.ts";
 import { applyCodeFences, fenceBareCode } from "../src/code-fences.ts";
-import { isSlackDraft, normalizeSlack, slackDraftError } from "../src/slack-draft.ts";
+import { isSlackDraft, misplacedSlackDraftError, normalizeSlack, slackDraftError } from "../src/slack-draft.ts";
 import { applyQuietSwap, quietSwapText } from "../src/quiet-swap.ts";
 import { contextInBodyError, missingContext, missingContextError, recoverBoardContext, splitBoardContext } from "../src/comment-context.ts";
 import { carryDeclined, declinedForPr, declinedOf } from "../src/declined.ts";
@@ -397,8 +397,8 @@ function refusalNotice(msg, rule) {
 const refusalWake = (msg, rule) => { reportFailureDetached({ kind: "refusal", ref: (process.env.AGENT_BOT?.trim() || "unknown") + ":" + cmd, error: "rule " + rule + ": " + msg }, DB_PATH); };
 // ab raise --check: lint only, no write, no failure wake, no refusal notice. A bot runs it before the real raise so a
 // card shape mistake never reaches Eric's feed or wakes triage (Engineer raise refused 3 times on Dec 2 2026, 10:15 AM ET).
-// say/notify take --check too (Grok Bot say refused for "unexpected argument --check", Dec 2 2026 11:50 AM ET).
-const CHECK_ONLY = ["raise", "assistant", "slack-draft", "say", "notify"].includes(process.argv[2]) && process.argv.slice(3).includes("--check");
+// say/notify/reply take --check too (Grok Bot say refused for "unexpected argument --check", Dec 2 2026 11:50 AM ET).
+const CHECK_ONLY = ["raise", "assistant", "slack-draft", "say", "notify", "reply"].includes(process.argv[2]) && process.argv.slice(3).includes("--check");
 const die = (code, msg, rule) => { if (CHECK_ONLY) { console.error("ab: " + msg); console.log(JSON.stringify({ ok: false, check: true, rule: rule ?? null, error: msg })); process.exit(code === 0 ? 0 : 1); } if (rule) { setRefusalRule(rule); refusalWake(msg, rule); } console.error("ab: " + msg); if (rule && code === 2) refusalNotice(msg, rule); process.exit(code); };
 const notPostedMsg = (msg) => /^NOT POSTED\b/.test(msg) ? msg : "NOT POSTED: " + msg;
 const dieRefuse = (code, msg, rule) => die(code, notPostedMsg(msg), rule);
@@ -1467,7 +1467,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   log({ op: "heal-answers", count: healed.length, parked: parked.length });
   console.log(JSON.stringify({ ok: true, healed, parked }));
 } else if (cmd === "reply") {
-  // ab reply <item> "text" [--image path] [--alt "text"] [--question "q" --option "Label" ...]: appends a Assistant reply
+  // ab reply [--check] <item> "text" [--image path] [--alt "text"] [--question "q" --option "Label" ...]: appends a Assistant reply
   // (Markdown, links) to the item's thread with a timestamp. This is how to answer the owner on the board. The image is copied
   // into app/public/replies/. A question shows its options as one-click answers that go to the webhook as item.message.
   // The item moves to Needs you with an unread dot until the owner opens it. <item> is a detail key (pr:app/203,
@@ -1475,6 +1475,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   // a bare ticket key, or repo#N / #N for a PR.
   // ab reply <item> --progress "one short line" (max 90 chars): what the Where it's up to column on Home shows; alone, or with text / --status.
   // ab reply <item> --at <iso> "text": replaces the text of the existing reply with that timestamp (other fields stay).
+  // ab reply --check ... : lint only, including the Slack-draft rule; writes nothing, no refusal notice.
+  if (CHECK_ONLY) args.splice(args.indexOf("--check"), 1);
   const image = flag(args, "--image"); const video = flag(args, "--video"); const alt = flag(args, "--alt"); const question = flag(args, "--question"); const status = flag(args, "--status"); const progress = flag(args, "--progress");
   const qContext = flag(args, "--context"); const svg = flag(args, "--svg"); const suggestion = flag(args, "--suggestion");
   const answersCommentFlag = flag(args, "--answers-comment"); const postTextFlag = flag(args, "--post-text");
@@ -1512,6 +1514,24 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (bulk.length) die(2, "reply: " + bulk[0]);
   if (image !== undefined && !fs.existsSync(image)) die(2, "reply: image not found: " + image);
   if (image !== undefined && !/\.(png|jpe?g|gif|webp|svg)$/i.test(image)) die(2, "reply: image must be png, jpg, gif, webp or svg");
+  const peek = load(true).b;
+  let peekKey = detailKeyOf(target);
+  const peekPr = /^(?:([\w.-]+)#|#)(\d+)$/.exec(target);
+  if (peekPr) {
+    const n = Number(peekPr[2]); const repo = peekPr[1];
+    const mine = (peek.glance?.mine ?? []).find((m) => m.number === n && (!repo || m.repo === repo));
+    const other = (peek.glance?.others ?? []).find((o) => new RegExp(`/${repo ? repo.replace(/[.]/g, "\\.") : "[\\w.-]+"}/pull/${n}(?:$|[/?#])`).test(o.link ?? ""));
+    if (mine) peekKey = `mypr:${mine.repo}/${n}`;
+    else if (other) peekKey = `pr:${/\/([\w.-]+)\/pull\//.exec(other.link)[1]}/${n}`;
+    else die(2, "reply: no PR " + target + " on the board");
+  }
+  if (!peekKey) die(2, "reply: bad item " + target);
+  const peekCard = peekKey.startsWith("decision:") ? (peek.decisions ?? []).find((x) => x.id === peekKey.slice(9)) : undefined;
+  const slackMisuse = (peekCard && isSlackDraft(peekCard)) ? null : misplacedSlackDraftError({ text, question, context: qContext, options: options.map((label) => ({ label })) });
+  if (slackMisuse) dieRefuse(2, "reply: " + slackMisuse, "use_slack_draft");
+  const needsStatusPeek = atFlag === undefined && replyStatusError(peekCard, status, question);
+  if (needsStatusPeek) dieRefuse(2, "reply: " + needsStatusPeek, "reply_needs_status");
+  if (CHECK_ONLY) { console.log(JSON.stringify({ ok: true, check: true, note: "passes the reply rules; nothing written. Run the same command without --check to post." })); process.exit(0); }
   await requireSameLiveDb(load(true).b);
   lock(); const f = load();
   let key = detailKeyOf(target);

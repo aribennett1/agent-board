@@ -65,6 +65,8 @@ Required fields and limits (the linter enforces these; a refusal exits 2 with \`
 
 Ticket and PR mentions in visible text must be markdown links, except the card's own group. No bulk-accept options. A re-raise of the same id replaces the card in place.
 
+A Slack message for the owner to send belongs on \`ab slack-draft\`, not a regular decision card. \`ab raise\` refuses a draft on a regular card (the standing "This is Eric's bot posting on his behalf." line used as the message, or a Send / Post to Slack option) and points you to \`ab slack-draft\`.
+
 ## \`ab say\`
 
 \`ab say --bot <name> --text "..." [--title "short complete line"] [--ref <ref>] [--next "when"]\` posts a statement: a sidebar notice, not a card, and never waiting on the owner. Use this for updates that need no answer. \`ab notify\` is an alias of \`ab say\` (\`--link\` means \`--ref\`).
@@ -85,6 +87,8 @@ Ticket and PR mentions in visible text must be markdown links, except the card's
 Optional: \`--image\`, \`--video\`, \`--svg\`, \`--question\` with at least two \`--option\`s and \`--context\` (${QUESTION_CONTEXT_MAX} characters or fewer), \`--status working|done|passed:assistant|passed:ops|waiting:<who>\`, or \`--at <iso>\` to replace an existing reply's text. \`--progress "one short line"\` (90 characters or fewer) sets what the Where it's up to column shows.
 
 On a card Eric already answered, a reply must carry \`--status\` (else refused, rule \`reply_needs_status\`) unless it asks a \`--question\`. \`--status waiting:eric\` puts that card back on his turn (Home and In flight) until he answers again.
+
+The same Slack-draft rule applies: \`ab reply\` refuses a Slack message draft on a regular decision card; use \`ab slack-draft\`. \`ab reply --check\` runs the reply rules, writes nothing and leaves no refusal notice.
 
 ## Wake item keys
 

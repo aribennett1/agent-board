@@ -53,3 +53,101 @@ export function normalizeSlack(s: SlackDraftFields): SlackDraftFields {
   if (str(s.permalink)) out.permalink = str(s.permalink);
   return out;
 }
+
+/** Options or a question that treat this card as the Slack Send step. */
+const SLACK_SEND_PROMPT =
+  /\b(?:ok[,.]?\s+)?(?:please\s+)?(?:send|post)(?:\s+(?:it|this(?:\s+(?:message|question|draft|text))?))?\s+to\s+(?:slack|#)/i;
+
+const QUOTE = /["'`“”‘’]/;
+
+export type SlackDraftScan = {
+  kind?: unknown;
+  slack?: unknown;
+  title?: unknown;
+  context?: unknown;
+  question?: unknown;
+  what_happens_after?: unknown;
+  draft?: unknown;
+  text?: unknown;
+  details?: unknown;
+  options?: unknown;
+  recommendation?: unknown;
+};
+
+function takeStrings(d: SlackDraftScan): { bodies: string[]; prompts: string[] } {
+  const bodies: string[] = [];
+  const prompts: string[] = [];
+  const body = (v: unknown) => {
+    if (typeof v === 'string' && v.trim()) bodies.push(v);
+  };
+  const prompt = (v: unknown) => {
+    if (typeof v === 'string' && v.trim()) prompts.push(v);
+  };
+  body(d.title);
+  body(d.context);
+  body(d.what_happens_after);
+  body(d.draft);
+  body(d.text);
+  prompt(d.question);
+  body(d.question);
+  if (d.recommendation && typeof d.recommendation === 'object' && !Array.isArray(d.recommendation)) {
+    body((d.recommendation as { reason?: unknown }).reason);
+  }
+  const walk = (v: unknown) => {
+    if (typeof v === 'string') body(v);
+    else if (Array.isArray(v)) v.forEach(walk);
+    else if (v && typeof v === 'object') {
+      const o = v as Record<string, unknown>;
+      body(o.label);
+      if (Array.isArray(o.items)) o.items.forEach(walk);
+    }
+  };
+  if (Array.isArray(d.details)) d.details.forEach(walk);
+  if (Array.isArray(d.options)) {
+    for (const o of d.options) {
+      if (typeof o === 'string') prompt(o);
+      else if (o && typeof o === 'object') {
+        prompt((o as { label?: unknown }).label);
+        body((o as { post_text?: unknown }).post_text);
+      }
+    }
+  }
+  return { bodies, prompts };
+}
+
+/** The standing line is a message body, not a short quoted citation of the line itself. */
+export function slackPrefixUsedAsDraft(text: string): boolean {
+  let from = 0;
+  while (true) {
+    const i = text.indexOf(SLACK_PREFIX, from);
+    if (i < 0) return false;
+    let start = i;
+    while (start > 0 && QUOTE.test(text[start - 1]!)) start--;
+    let end = i + SLACK_PREFIX.length;
+    while (end < text.length && QUOTE.test(text[end]!)) end++;
+    const quoted = start < i && end > i + SLACK_PREFIX.length;
+    if (quoted) {
+      const inner = text.slice(start, end).replace(/^["'`“”‘’]+|["'`“”‘’]+$/g, '');
+      if (inner === SLACK_PREFIX || inner === SLACK_PREFIX.slice(0, -1)) {
+        from = end;
+        continue;
+      }
+    }
+    return true;
+  }
+}
+
+export function isSlackSendPrompt(s: string): boolean {
+  return SLACK_SEND_PROMPT.test(s);
+}
+
+const MISPLACED =
+  'this looks like a Slack message draft (the standing "This is Eric\'s bot posting on his behalf." line used as the message, or a Send / Post to Slack option). Use ab slack-draft instead.';
+
+/** Refuse a Slack message draft on a regular decision card or reply. slack_draft cards are allowed. */
+export function misplacedSlackDraftError(d: SlackDraftScan): string | null {
+  if (isSlackDraft(d)) return null;
+  const { bodies, prompts } = takeStrings(d);
+  if (bodies.some(slackPrefixUsedAsDraft) || prompts.some(isSlackSendPrompt)) return MISPLACED;
+  return null;
+}

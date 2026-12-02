@@ -123,3 +123,111 @@ test('slimPayload keeps action and the unclipped Slack text; payloadText uses it
   assert.equal(payloadText(full), text);
   assert.equal(payloadText({ event: 'decision.answered', action: 'decline', answer: 'decline', answer_label: "Don't send" }), "Don't send");
 });
+
+import { lintRaise } from '../src/raise-core.ts';
+import { isSlackSendPrompt, misplacedSlackDraftError, slackPrefixUsedAsDraft } from '../src/slack-draft.ts';
+
+const CITATION = 'It always starts with "This is Eric\'s bot posting on his behalf." and replies in the thread when there is one.';
+const DRAFT_BODY = PREFIX + '\n\nSay Jane works 9 AM to 5 PM and at 1 PM asks for paid time off from 3 PM to 5 PM.';
+const QUOTED_DRAFT = 'Draft for #policies-accruals-pod, not posted: "' + DRAFT_BODY + '"';
+
+test('slackPrefixUsedAsDraft treats a short quoted mention as a citation, not a draft', () => {
+  assert.equal(slackPrefixUsedAsDraft(CITATION), false);
+  assert.equal(slackPrefixUsedAsDraft('The line is “' + PREFIX + '” and must stay first.'), false);
+  assert.equal(slackPrefixUsedAsDraft(DRAFT_BODY), true);
+  assert.equal(slackPrefixUsedAsDraft(QUOTED_DRAFT), true);
+});
+
+test('isSlackSendPrompt matches Send / Post to Slack or a #channel, not a product-ask option', () => {
+  assert.equal(isSlackSendPrompt('OK, send it to #policies-accruals-pod'), true);
+  assert.equal(isSlackSendPrompt('Send to Slack'), true);
+  assert.equal(isSlackSendPrompt('Post to Slack'), true);
+  assert.equal(isSlackSendPrompt('Send this message to #qa-reviews'), true);
+  assert.equal(isSlackSendPrompt('Ask product in policies-accruals-pod (recommended)'), false);
+  assert.equal(isSlackSendPrompt('Send the question to product'), false);
+  assert.equal(isSlackSendPrompt('Keep refusing, no change'), false);
+});
+
+test('misplacedSlackDraftError allows slack_draft cards and citations, and refuses a draft on a regular card', () => {
+  const slack = { channel_id: 'C01234567', channel: '#qa', text: TEXT };
+  assert.equal(misplacedSlackDraftError({ kind: 'slack_draft', slack, question: 'Send this message to #qa?', options: [] }), null);
+  assert.equal(misplacedSlackDraftError({ context: CITATION, question: 'Push Slack Send?', options: [{ id: 'a', label: 'Push' }, { id: 'b', label: "Don't push" }] }), null);
+  assert.equal(misplacedSlackDraftError({ context: 'Should we ask product whether the cap is per date?', question: 'Ask product in #policies-accruals-pod?', options: [{ id: 'a', label: 'Ask product' }, { id: 'b', label: 'Decide here' }] }), null);
+  assert.match(misplacedSlackDraftError({ draft: DRAFT_BODY, question: 'Should the same-day sick day question go to product?', options: [{ id: 'a', label: 'Send the question to product' }] }) ?? '', /ab slack-draft/);
+  assert.match(misplacedSlackDraftError({ text: QUOTED_DRAFT, question: 'Ask product about the rest of Jane\'s shift, or keep refusing?', options: [{ label: 'Ask product in policies-accruals-pod (recommended)' }, { label: 'Keep refusing, push back on Bugbot' }] }) ?? '', /ab slack-draft/);
+  assert.match(misplacedSlackDraftError({ text: 'Here is the draft. Nothing is sent yet:\n\n' + DRAFT_BODY, question: 'Send this question to product in policies-accruals-pod?', options: [{ label: 'OK, send it to #policies-accruals-pod' }, { label: 'Change the wording first' }] }) ?? '', /ab slack-draft/);
+  assert.match(misplacedSlackDraftError({ question: 'Send this message to #qa-reviews?', options: [{ label: 'Send to Slack' }, { label: "Don't send" }] }) ?? '', /ab slack-draft/);
+});
+
+const card = (extra: Record<string, unknown> = {}) => ({
+  id: 'engineer-shape-ok',
+  title: 'Time off on a started shift',
+  context: 'Bugbot asked whether an employee can request the rest of a shift that has already started.',
+  question: 'Keep refusing time off on a started shift?',
+  what_happens_after: 'A yes means a pushback note comes back; a no means we change the validation.',
+  options: [{ id: 'a', label: 'Keep refusing' }, { id: 'b', label: 'Change the validation' }],
+  priority: 'medium',
+  group: 'ROWS-5088',
+  card_ref: 'https://linear.app/rows/issue/ROWS-5088/time-off',
+  raised_by: 'Engineer',
+  ...extra,
+});
+
+test('lintRaise and ab raise --check refuse a Slack draft on a regular card and write nothing', () => {
+  const bad = card({ id: 'engineer-slack-misuse', context: 'Here is the draft, not posted:\n\n' + DRAFT_BODY });
+  const lint = lintRaise(structuredClone(bad), 'raise');
+  assert.equal(lint?.rule, 'use_slack_draft');
+  assert.match(lint?.msg ?? '', /ab slack-draft/);
+  const db = fresh();
+  const check = ab(db, 'raise', '--check', '--bot', 'Engineer', JSON.stringify(bad));
+  assert.equal(check.code, 1, check.stderr);
+  assert.match(check.stderr, /ab slack-draft/);
+  const row = open(db).prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json?: string } | undefined;
+  assert.ok(!row?.json || JSON.parse(row.json).decisions.length === 0);
+  const real = ab(db, 'raise', '--bot', 'Engineer', JSON.stringify(bad));
+  assert.equal(real.code, 2, real.stderr);
+  assert.match(real.stderr, /ab slack-draft/);
+  const after = open(db).prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json?: string } | undefined;
+  assert.ok(!after?.json || JSON.parse(after.json).decisions.length === 0);
+});
+
+test('ab raise --check still accepts a real slack_draft and a regular card that only cites the prefix', () => {
+  const db = fresh();
+  const cite = card({ id: 'engineer-cite-prefix', context: 'Tapping Send posts your text. ' + CITATION + ' Nothing has been posted yet, so check the first Send.' });
+  const ok = ab(db, 'raise', '--check', '--bot', 'Engineer', JSON.stringify(cite));
+  assert.equal(ok.code, 0, ok.stderr);
+  assert.equal(ok.out.check, true);
+  const draft = ab(db, 'raise', '--check', '--bot', 'QA', JSON.stringify({
+    id: 'qa-slack-json-check',
+    kind: 'slack_draft',
+    title: 'Slack message to #qa-reviews',
+    context: 'QA finished the review and wants to post the result in the thread.',
+    question: 'Send this message to #qa-reviews?',
+    what_happens_after: 'If you send, QA posts this exact text to Slack once.',
+    priority: 'medium',
+    group: 'ROWS-5207',
+    card_ref: 'https://linear.app/rows/issue/ROWS-5207/checkout-images',
+    slack: { channel_id: 'C01234567', channel: '#qa-reviews', text: TEXT },
+  }));
+  assert.equal(draft.code, 0, draft.stderr);
+});
+
+test('ab reply and ab reply --check refuse a Slack draft on a regular card and write nothing', () => {
+  const db = fresh();
+  const raised = ab(db, 'raise', '--bot', 'Engineer', JSON.stringify(card({ id: 'engineer-reply-host' })));
+  assert.equal(raised.code, 0, raised.stderr);
+  const args = ['reply', 'engineer-reply-host', 'Here is the draft for #policies-accruals-pod. Nothing is sent yet:\n\n' + DRAFT_BODY, '--question', 'Send this question to product in policies-accruals-pod?', '--context', 'You chose to ask product. Nothing goes to Slack until you OK this draft on a Slack Send card.', '--option', 'OK, send it to #policies-accruals-pod', '--option', 'Change the wording first'];
+  const check2 = ab(db, 'reply', '--check', ...args.slice(1));
+  assert.equal(check2.code, 1, check2.stderr);
+  assert.match(check2.stderr, /ab slack-draft/);
+  const real = ab(db, ...args);
+  assert.equal(real.code, 2, real.stderr);
+  assert.match(real.stderr, /ab slack-draft/);
+  const row = JSON.parse((open(db).prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string }).json);
+  const thread = row.details?.['decision:engineer-reply-host']?.thread ?? [];
+  assert.equal(thread.length, 0);
+  const ok = ab(db, 'reply', 'engineer-reply-host', 'Product only answered about time that already started, not the part of the shift still ahead.');
+  assert.equal(ok.code, 0, ok.stderr);
+  const after = JSON.parse((open(db).prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string }).json);
+  assert.equal(after.details['decision:engineer-reply-host'].thread.length, 1);
+});
