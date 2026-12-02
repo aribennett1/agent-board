@@ -936,7 +936,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (text.length > SAY_MAX) dieRefuse(2, sayCmd + ": text is " + text.length + " chars; keep it to " + SAY_MAX + " or fewer, in short paragraphs or bullets", "say_too_long");
   const para = paragraphError(text, "text");
   if (para) dieRefuse(2, sayCmd + ": " + para, "long_paragraph");
-  if (words(text).length < SAY_MIN_WORDS) dieRefuse(2, sayCmd + ": text needs at least " + SAY_MIN_WORDS + " plain words besides ids", "say_too_short");
+  if (words(text).length < SAY_MIN_WORDS) dieRefuse(2, sayCmd + ": text needs at least " + SAY_MIN_WORDS + " plain words besides ids (got " + JSON.stringify(sayText.trim().slice(0, 40)) + "); write a full sentence about what happened, not a bare id, link or \"Done.\", and run with --check first", "say_too_short");
+  // The got/--check hint: QA say refused with a 5-byte --text, retried with a full sentence 7 s later (Dec 2 2026 2:54 PM ET).
   // Bare ticket ids and PR numbers in --title are linked like the text, not refused (Engineer say refused ticket_link for a bare #2016 in the title, Dec 1 2026 8 PM).
   if (typeof sayTitle === "string" && sayTitle.trim()) sayTitle = linkBarePrs(linkBareTickets(sayTitle.trim()), refRepo(sayRef ?? sayLink) ?? "rows-backend");
   if (sayTitle !== undefined) {

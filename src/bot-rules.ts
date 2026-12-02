@@ -69,6 +69,8 @@ Ticket and PR mentions in visible text must be markdown links, except the card's
 
 \`ab say --bot <name> --text "..." [--title "short complete line"] [--ref <ref>] [--next "when"]\` posts a statement: a sidebar notice, not a card, and never waiting on the owner. Use this for updates that need no answer. \`ab notify\` is an alias of \`ab say\` (\`--link\` means \`--ref\`).
 
+- Run the same command with \`--check\` first (\`ab say --check --bot <name> --text ...\`): it runs every say rule, posts nothing and wakes nobody. Fix what it prints, then send for real
+- \`--text\` is a full sentence about what happened, never a bare id, link or one-word ack like "Done."
 - \`--text\`: required, ${SAY_MAX} characters or fewer, each paragraph ${PARA_MAX} or fewer, at least ${SAY_MIN_WORDS} plain words besides ids; ticket and PR mentions must be markdown links
 - \`--title\`: optional, one complete line of ${MAX_VISIBLE} visible characters or fewer (never truncated). Omit it and the first sentence is used when it fits
 - \`--ref\` (optional) is one of:
