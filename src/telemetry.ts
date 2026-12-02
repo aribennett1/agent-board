@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { TICKET_RE } from './ticket-links.ts';
 
-export const SCHEMA_VERSION = 6; // v3 to v6 only add tables (v3: bot_turns, qa_reviews, qa_escapes; v4: review_auto_posts; v5: spike_verdicts; v6: review_decisions): the idempotent schema file is the migration
+export const SCHEMA_VERSION = 7; // v3 to v7 only add tables (v3: bot_turns, qa_reviews, qa_escapes; v4: review_auto_posts; v5: spike_verdicts; v6: review_decisions; v7: qa_findings): the idempotent schema file is the migration
 export const DEFAULT_TELEMETRY_DB = '/workspace/agent-board-data/telemetry.db';
 export const ENV_CORRELATION = 'AB_TELEMETRY_CORRELATION_ID';
 export const ENV_PARENT = 'AB_TELEMETRY_PARENT';

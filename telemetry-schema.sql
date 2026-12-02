@@ -296,6 +296,29 @@ CREATE TABLE IF NOT EXISTS qa_escapes (
 );
 CREATE INDEX IF NOT EXISTS qa_escapes_recorded ON qa_escapes(recorded_at);
 
+-- QA finding survival ledger (ab qa-finding): one row per finding, upserted from stage events (found, missed, kept, dropped,
+-- omitted, drafted, board, posted, lost, fixed, dismissed). Short ids and one-line reasons only (200 characters max), never comment bodies.
+CREATE TABLE IF NOT EXISTS qa_findings (
+  fid TEXT NOT NULL PRIMARY KEY,               -- rows-backend#2112:985f1a2:1
+  repo TEXT NOT NULL, pr INTEGER NOT NULL, sha7 TEXT NOT NULL, n INTEGER NOT NULL,
+  source TEXT NOT NULL CHECK (source IN ('live','replay')),
+  truth TEXT CHECK (truth IS NULL OR truth IN ('known_bug','control')),
+  where_at TEXT,                               -- path:line
+  found_at TEXT,                               -- stage found
+  missed_at TEXT, missed_reason TEXT, missed_by TEXT, missed_ref TEXT,   -- stage missed (clean pass never had it)
+  verify TEXT CHECK (verify IS NULL OR verify IN ('kept','dropped')), verify_at TEXT, drop_reason TEXT,
+  omitted_at TEXT, omit_reason TEXT,
+  drafted_at TEXT, row_id TEXT,                -- c1
+  board_at TEXT, card_id TEXT,
+  posted_at TEXT, posted_url TEXT,
+  lost_at TEXT, lost_reason TEXT,
+  outcome TEXT CHECK (outcome IS NULL OR outcome IN ('fixed','dismissed')), outcome_at TEXT, outcome_by TEXT, outcome_ref TEXT, outcome_reason TEXT,
+  rules_sha TEXT, rules_dirty INTEGER,         -- eric-skills commit on the newest event
+  bot TEXT, recorded_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS qa_findings_pr ON qa_findings(repo, pr);
+CREATE INDEX IF NOT EXISTS qa_findings_recorded ON qa_findings(recorded_at);
+
 -- Box resource-alert verdicts (ab spike-verdict): temporary spike vs real problem, one row per (resource, alert_at).
 -- top_procs_json holds short labels and percentages only, never command lines. The (resource, cause) index serves spikeHistory().
 CREATE TABLE IF NOT EXISTS spike_verdicts (
@@ -359,3 +382,4 @@ INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (3, 'bot turns (s
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (4, 'board auto-posts of approved QA review drafts');
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (5, 'box resource-alert verdicts (spike_verdicts)');
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (6, 'review decisions: Don''t post declines and suppressed re-raises (review_decisions)');
+INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (7, 'QA finding survival ledger (qa_findings)');

@@ -238,6 +238,19 @@
 //                                                      Idempotent per (repo, pr, ref). Same exit codes. -> {"ok","repo","pr","ref","created"}
 //                                                      Report counts (per-criterion pass rate, reviews, escapes) are the qa-criteria and qa-escapes telemetry
 //                                                      reports and qa_criteria_7d / qa_escapes_7d in GET /api/telemetry/health.
+//   ab qa-finding --bot QA '<json>' | ab qa-finding --bot QA < event.json
+//                                                      finding survival log: one stage event for one finding, upserted into one row per finding (table qa_findings), not the board.
+//                                                      {"fid":"rows-backend#2112:985f1a2:1","stage":"found|missed|kept|dropped|omitted|drafted|board|posted|lost|fixed|dismissed",
+//                                                       "source"?:"live|replay","truth"?:"known_bug|control" (replay only),"where"?:"path:line","reason"?:"one line, 200 chars or fewer",
+//                                                       "row"?:"c1","url"?:"<posted comment url>","ref"?:"<card id, commit sha or comment url>","by"?:"eric|author|bugbot|reviewer|qa",
+//                                                       "rules_sha"?:"<eric-skills commit>","rules_dirty"?:false,"ts"?:"<ISO time of the event>"}
+//                                                      reason is required for missed, dropped, omitted, lost, dismissed; url for posted. fid is <repo>#<pr>:<sha7>:<n>; repo, pr, sha7, n, v=1
+//                                                      and bot (QA's own log fields) are accepted if they agree with the fid. A stage sets only its own columns (never clears earlier ones);
+//                                                      a re-sent identical event changes nothing. Same exit codes as qa-record. -> {"ok","fid","stage","created"}
+//   ab qa-finding --bot QA --import <finding-log.jsonl>
+//                                                      one-shot: replays a JSONL file of those events in ts order. Blank lines skipped, a bad line is reported (never fatal),
+//                                                      safe to run twice. Unreadable file: exit 2. -> {"ok","rows","applied","duplicates","bad":[line numbers]}
+//                                                      Report: telemetry report qa-survival (GET /api/telemetry/health: qa_survival_7d).
 //   ab supersede <id> --by <id> [--force]           marks a Home decision as superseded (not an open ask). A live
 //                                                      unanswered question can only be closed by a card about the same
 //                                                      PR and comment; pass --force to close it against an unrelated card.
@@ -333,7 +346,7 @@ import { reportFailureDetached } from "../src/failure-hook.ts";
 import { confirmPost, postedLine } from "../src/bot-posts.ts";
 import { noticeTitle, noticeTitleError } from "../src/first-sentence.ts";
 import { parseSpikeVerdict, saveSpikeVerdict, SPIKE_VERDICT_USAGE } from "../src/spike-verdict.ts";
-import { parseQaEscape, parseQaRecord, QA_ESCAPE_USAGE, QA_RECORD_USAGE, saveQaEscape, saveQaRecord } from "../src/qa-record.ts";
+import { importQaFindings, parseQaEscape, parseQaFinding, parseQaRecord, QA_ESCAPE_USAGE, QA_FINDING_USAGE, QA_RECORD_USAGE, saveQaEscape, saveQaFinding, saveQaRecord } from "../src/qa-record.ts";
 import { turnHooks } from "../src/telemetry-turns.ts";
 import { migratePrNotes, parsePrNote, savePrNote } from "../src/pr-note.ts";
 import { lintRaise, sqlBoardIO, writeLog, writeRaise, ALLOWED, BOARD_BOTS, BULK_RE, EMPTY_BOARD, ID_RE, PRIORITIES, SAY_MAX, SAY_MIN_WORDS, assistantFieldError, bulkProblems, contextParaError, detailsError, detailsText, findingNumberOf, isBlank, isPerFindingReviewCard, isPriority, isPushCard, nonBlank, paragraphError, postApprovalError, priorityOf, raiseShapeError, rawTicketError, sameSha, sanitizeSvg, splitLongParagraphs, storedChecks, visibleLen, storedProblems, svgError, titleError, words } from "../src/raise-core.ts";
@@ -1658,20 +1671,27 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const u = save(f, f.b); const live = await waitServed((b) => b.updated_at === u);
   log({ op: "wipe", at });
   console.log(JSON.stringify({ ok: true, live, reset_at: at }));
-} else if (cmd === "qa-record" || cmd === "qa-escape") {
-  // QA's review record, kept in telemetry.db (not the board): per-criterion results per review, and escapes. Strict input, idempotent upserts.
+} else if (cmd === "qa-record" || cmd === "qa-escape" || cmd === "qa-finding") {
+  // QA's review record, kept in telemetry.db (not the board): per-criterion results per review, escapes, and the finding survival log. Strict input, idempotent upserts.
   const bot = flag(args, "--bot") ?? process.env.AGENT_BOT;
-  const record = cmd === "qa-record";
-  if (!BOARD_BOTS.has(bot)) die(2, cmd + ": usage: ab " + cmd + " --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> '" + (record ? QA_RECORD_USAGE : QA_ESCAPE_USAGE) + "' (or the JSON on stdin)");
-  const text = args[0] && args[0].trim().startsWith("{") ? args[0] : fs.readFileSync(0, "utf8");
-  let json; try { json = JSON.parse(text); } catch (e) { die(2, cmd + ": input is not valid JSON (" + e.message + "); expected " + (record ? QA_RECORD_USAGE : QA_ESCAPE_USAGE)); }
-  const parsed = record ? parseQaRecord(json) : parseQaEscape(json);
-  if (!parsed.ok) die(2, parsed.error + "; expected " + (record ? QA_RECORD_USAGE : QA_ESCAPE_USAGE));
+  const importFile = cmd === "qa-finding" ? flag(args, "--import") : undefined;
+  const [parse, USAGE] = { "qa-record": [parseQaRecord, QA_RECORD_USAGE], "qa-escape": [parseQaEscape, QA_ESCAPE_USAGE], "qa-finding": [parseQaFinding, QA_FINDING_USAGE] }[cmd];
+  if (!BOARD_BOTS.has(bot)) die(2, cmd + ": usage: ab " + cmd + " --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> '" + USAGE + "' (or the JSON on stdin)" + (importFile === undefined && cmd === "qa-finding" ? " or --import <finding-log.jsonl>" : ""));
+  let lines = ""; let parsed;
+  if (importFile !== undefined) { try { lines = fs.readFileSync(importFile, "utf8"); } catch (e) { die(2, cmd + ": cannot read --import file " + importFile + " (" + String(e.code ?? e.message).slice(0, 60) + ")"); } }
+  else {
+    const text = args[0] && args[0].trim().startsWith("{") ? args[0] : fs.readFileSync(0, "utf8");
+    let json; try { json = JSON.parse(text); } catch (e) { die(2, cmd + ": input is not valid JSON (" + e.message + "); expected " + USAGE); }
+    parsed = parse(json);
+    if (!parsed.ok) die(2, parsed.error + "; expected " + USAGE);
+  }
   if (telemetryDisabled()) die(1, cmd + ": telemetry is off here (AB_TELEMETRY_DISABLE or a test run without TELEMETRY_DB); nothing was recorded");
   let db; try { db = openTelemetryDb(telemetryDbPath()); } catch (e) { die(1, cmd + ": cannot open the telemetry store (" + String(e.message ?? e).split("\n")[0].slice(0, 120) + "); nothing was recorded"); }
   try {
-    const v = parsed.value;
-    if (record) { const r = saveQaRecord(db, v, bot); console.log(JSON.stringify({ ok: true, repo: v.repo, pr: v.pr, sha: v.sha, verdict: v.verdict, criteria: v.criteria.length, ...r })); }
+    const v = parsed?.value;
+    if (importFile !== undefined) console.log(JSON.stringify({ ok: true, ...importQaFindings(db, lines, bot) }));
+    else if (cmd === "qa-finding") console.log(JSON.stringify({ ok: true, fid: v.fid, stage: v.stage, created: saveQaFinding(db, v, bot).created }));
+    else if (cmd === "qa-record") { const r = saveQaRecord(db, v, bot); console.log(JSON.stringify({ ok: true, repo: v.repo, pr: v.pr, sha: v.sha, verdict: v.verdict, criteria: v.criteria.length, ...r })); }
     else console.log(JSON.stringify({ ok: true, repo: v.repo, pr: v.pr, ref: v.ref, created: saveQaEscape(db, v, bot) }));
   } catch (e) { die(1, cmd + ": could not write the telemetry store (" + String(e.message ?? e).split("\n")[0].slice(0, 120) + ")"); }
   finally { try { db.close(); } catch { /* ignore */ } }

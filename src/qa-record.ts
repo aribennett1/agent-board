@@ -1,6 +1,6 @@
-// QA review record (ab qa-record, ab qa-escape): per-criterion pass/fail per review, and escapes ("QA approved at SHA X, later
-// Bugbot or a reviewer found Y"). Stored in telemetry.db (tables qa_reviews, qa_escapes in telemetry-schema.sql): short ids,
-// booleans and one-line notes only, never comment bodies. Input is validated strictly; both writes are idempotent upserts.
+// QA review record (ab qa-record, ab qa-escape, ab qa-finding): per-criterion pass/fail per review, and escapes ("QA approved at SHA X, later
+// Bugbot or a reviewer found Y"). Stored in telemetry.db (tables qa_reviews, qa_escapes, qa_findings in telemetry-schema.sql): short ids,
+// booleans and one-line notes only, never comment bodies. Input is validated strictly; all writes are idempotent upserts.
 import type { DatabaseSync } from 'node:sqlite';
 
 type Json = Record<string, unknown>;
@@ -24,13 +24,20 @@ const CRITERIA_MAX = 50;
 const isObj = (v: unknown): v is Json => !!v && typeof v === 'object' && !Array.isArray(v);
 const text = (v: unknown, max: number) => (typeof v === 'string' && v.trim() && v.trim().length <= max && !/[\r\n]/.test(v.trim()) ? v.trim() : null);
 
-function head(v: unknown, allowed: string[], what: string): Parsed<{ repo: string; pr: number; o: Json }> {
+function strict(v: unknown, allowed: string[], what: string): Parsed<Json> {
   if (!isObj(v)) return { ok: false, error: `${what}: input must be a JSON object` };
   const extra = Object.keys(v).filter((k) => !allowed.includes(k));
   if (extra.length) return { ok: false, error: `${what}: unknown field ${extra[0]} (allowed: ${allowed.join(', ')})` };
-  if (typeof v.repo !== 'string' || !REPO.test(v.repo)) return { ok: false, error: `${what}: repo must be a name like acme/app` };
-  if (!Number.isInteger(v.pr) || (v.pr as number) <= 0) return { ok: false, error: `${what}: pr must be a positive integer` };
-  return { ok: true, value: { repo: v.repo, pr: v.pr as number, o: v } };
+  return { ok: true, value: v };
+}
+
+function head(v: unknown, allowed: string[], what: string): Parsed<{ repo: string; pr: number; o: Json }> {
+  const s = strict(v, allowed, what);
+  if (!s.ok) return s;
+  const o = s.value;
+  if (typeof o.repo !== 'string' || !REPO.test(o.repo)) return { ok: false, error: `${what}: repo must be a name like acme/app` };
+  if (!Number.isInteger(o.pr) || (o.pr as number) <= 0) return { ok: false, error: `${what}: pr must be a positive integer` };
+  return { ok: true, value: { repo: o.repo, pr: o.pr as number, o } };
 }
 
 export function parseQaRecord(v: unknown): Parsed<QaRecord> {
@@ -102,4 +109,130 @@ export function saveQaEscape(db: DatabaseSync, e: QaEscape, bot: string | null, 
       criterion = excluded.criterion, bot = excluded.bot, updated_at = excluded.updated_at`)
     .run(e.repo, e.pr, e.ref, e.approved_sha, e.found_by, e.found_sha, e.summary, e.criterion, bot, at, at);
   return isNew;
+}
+
+// ---- Finding survival ledger (ab qa-finding): one row per finding (qa_findings), upserted from QA's stage events. ----
+export const STAGES = ['found', 'missed', 'kept', 'dropped', 'omitted', 'drafted', 'board', 'posted', 'lost', 'fixed', 'dismissed'] as const;
+const REASON_STAGES: string[] = ['missed', 'dropped', 'omitted', 'lost', 'dismissed'];
+export type QaFinding = { fid: string; repo: string; pr: number; sha7: string; n: number; stage: (typeof STAGES)[number]; source: 'live' | 'replay' | null; truth: 'known_bug' | 'control' | null;
+  where: string | null; reason: string | null; row: string | null; url: string | null; ref: string | null; by: string | null; rules_sha: string | null; rules_dirty: boolean | null; ts: string | null; bot: string | null };
+export const QA_FINDING_USAGE = `{"fid":"rows-backend#2112:985f1a2:1","stage":"found|missed|kept|dropped|omitted|drafted|board|posted|lost|fixed|dismissed","source":"live|replay","truth":"known_bug|control (replay only)","where":"path:line","reason":"one line, required for missed|dropped|omitted|lost|dismissed","row":"c1","url":"required for posted","ref":"card id, commit sha or comment url","by":"eric|author|bugbot|reviewer|qa","rules_sha":"<eric-skills commit>","rules_dirty":false,"ts":"<ISO time of the event>"}`;
+const FID = /^([\w.-]+)#(\d+):([0-9a-f]{7}):(\d+)$/;
+const FINDING_FIELDS = ['fid', 'stage', 'source', 'truth', 'where', 'reason', 'row', 'url', 'ref', 'by', 'rules_sha', 'rules_dirty', 'ts', 'v', 'repo', 'pr', 'sha7', 'n', 'bot'];
+
+export function parseQaFinding(v: unknown): Parsed<QaFinding> {
+  const w = 'qa-finding';
+  const s = strict(v, FINDING_FIELDS, w);
+  if (!s.ok) return s;
+  const o = s.value;
+  const bad = (m: string): Parsed<QaFinding> => ({ ok: false, error: `${w}: ${m}` });
+  const m = typeof o.fid === 'string' ? FID.exec(o.fid) : null;
+  if (!m) return bad('fid must look like rows-backend#2112:985f1a2:1 (<repo>#<pr>:<sha7>:<n>)');
+  const [, repo, pr, sha7, n] = m;
+  if (o.repo !== undefined && o.repo !== repo) return bad('repo does not match fid');
+  if (o.pr !== undefined && o.pr !== Number(pr)) return bad('pr does not match fid');
+  if (o.sha7 !== undefined && o.sha7 !== sha7) return bad('sha7 does not match fid');
+  if (o.n !== undefined && o.n !== Number(n)) return bad('n does not match fid');
+  if (o.v !== undefined && o.v !== 1) return bad('v must be 1 when set');
+  if (!STAGES.includes(o.stage as never)) return bad(`stage must be ${STAGES.join(', ')}`);
+  const stage = o.stage as QaFinding['stage'];
+  if (o.source !== undefined && o.source !== 'live' && o.source !== 'replay') return bad('source must be live or replay');
+  if (o.truth !== undefined && o.truth !== 'known_bug' && o.truth !== 'control') return bad('truth must be known_bug or control');
+  if (o.truth !== undefined && o.source !== 'replay') return bad('truth is only allowed with source=replay');
+  const opt = (k: string, max: number): string | null | undefined => {
+    if (o[k] === undefined) return null;
+    const t = text(o[k], max);
+    return t ?? undefined;
+  };
+  const f: Record<string, string | null> = {};
+  for (const [k, max] of [['where', 200], ['reason', NOTE_MAX], ['row', 60], ['url', REF_MAX], ['ref', REF_MAX], ['by', 60], ['bot', 60]] as const) {
+    const t = opt(k, max);
+    if (t === undefined) return bad(`${k} must be one short line (${max} characters or fewer)`);
+    f[k] = t;
+  }
+  if (REASON_STAGES.includes(stage) && !f.reason) return bad(`reason (one line, ${NOTE_MAX} characters or fewer) is required for ${stage}`);
+  if (stage === 'posted' && !f.url) return bad('url is required for posted');
+  if (o.rules_sha !== undefined && (typeof o.rules_sha !== 'string' || !SHA.test(o.rules_sha))) return bad('rules_sha must be the 7-40 hex eric-skills commit');
+  if (o.rules_dirty !== undefined && typeof o.rules_dirty !== 'boolean') return bad('rules_dirty must be true or false');
+  let ts: string | null = null;
+  if (o.ts !== undefined) {
+    const d = typeof o.ts === 'string' ? new Date(o.ts) : null;
+    if (!d || Number.isNaN(d.getTime())) return bad('ts must be an ISO 8601 time');
+    ts = d.toISOString();
+  }
+  return { ok: true, value: { fid: o.fid as string, repo, pr: Number(pr), sha7, n: Number(n), stage, source: (o.source as QaFinding['source']) ?? null, truth: (o.truth as QaFinding['truth']) ?? null,
+    where: f.where, reason: f.reason, row: f.row, url: f.url, ref: f.ref, by: f.by, rules_sha: typeof o.rules_sha === 'string' ? o.rules_sha.toLowerCase() : null, rules_dirty: typeof o.rules_dirty === 'boolean' ? o.rules_dirty : null, ts, bot: f.bot } };
+}
+
+/** The stage's own columns (the *_at one first); null values are never written, so a later event never clears an earlier column. */
+function stageColumns(f: QaFinding): [string, string | null][] {
+  switch (f.stage) {
+    case 'found': return [['found_at', ''], ['where_at', f.where]];
+    case 'missed': return [['missed_at', ''], ['missed_reason', f.reason], ['missed_by', f.by], ['missed_ref', f.ref]];
+    case 'kept': return [['verify_at', ''], ['verify', 'kept']];
+    case 'dropped': return [['verify_at', ''], ['verify', 'dropped'], ['drop_reason', f.reason]];
+    case 'omitted': return [['omitted_at', ''], ['omit_reason', f.reason]];
+    case 'drafted': return [['drafted_at', ''], ['row_id', f.row]];
+    case 'board': return [['board_at', ''], ['card_id', f.ref]];
+    case 'posted': return [['posted_at', ''], ['posted_url', f.url]];
+    case 'lost': return [['lost_at', ''], ['lost_reason', f.reason]];
+    default: return [['outcome_at', ''], ['outcome', f.stage], ['outcome_by', f.by], ['outcome_ref', f.ref], ['outcome_reason', f.reason]];
+  }
+}
+
+/**
+ * Apply one stage event to its finding row. created: the fid row was new. changed: anything was written; a re-sent identical event
+ * (same values in the stage's columns, same source/truth when carried) writes nothing, so replays and a second --import are safe.
+ * The stage's *_at is the event's ts (or now); recorded_at and updated_at are `at`.
+ */
+export function saveQaFinding(db: DatabaseSync, f: QaFinding, bot: string | null, at = new Date().toISOString()): { created: boolean; changed: boolean } {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const cur = db.prepare('SELECT * FROM qa_findings WHERE fid = ?').get(f.fid) as Record<string, unknown> | undefined;
+    const set: Record<string, unknown> = {};
+    const [[stageAt], ...cols] = stageColumns(f);
+    for (const [col, val] of cols) {
+      if (val === null || (col === 'where_at' && cur?.where_at)) continue; // never clear; where_at keeps the first value
+      if (cur?.[col] !== val) set[col] = val;
+    }
+    if (!cur?.[stageAt] || Object.keys(set).length) set[stageAt] = f.ts ?? at; // a re-send that changes nothing must not move the time
+    if (f.source && cur?.source !== f.source) set.source = f.source;
+    if (f.truth && cur?.truth !== f.truth) set.truth = f.truth;
+    const changed = !cur || Object.keys(set).length > 0;
+    if (!cur) {
+      const row = { fid: f.fid, repo: f.repo, pr: f.pr, sha7: f.sha7, n: f.n, source: 'live', ...set, rules_sha: f.rules_sha, rules_dirty: f.rules_dirty === null ? null : +f.rules_dirty, bot: f.bot ?? bot, recorded_at: at, updated_at: at };
+      const cols = Object.keys(row);
+      db.prepare(`INSERT INTO qa_findings (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`).run(...(Object.values(row) as never[]));
+    } else if (changed) {
+      if (f.rules_sha) set.rules_sha = f.rules_sha;
+      if (f.rules_dirty !== null) set.rules_dirty = +f.rules_dirty;
+      if (f.bot ?? bot) set.bot = f.bot ?? bot;
+      set.updated_at = at;
+      const cols = Object.keys(set);
+      db.prepare(`UPDATE qa_findings SET ${cols.map((c) => `${c} = ?`).join(', ')} WHERE fid = ?`).run(...(Object.values(set) as never[]), f.fid);
+    }
+    db.exec('COMMIT');
+    return { created: !cur, changed };
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+    throw e;
+  }
+}
+
+/** One-shot import of QA's finding-log.jsonl: ts order (stable), blank lines skipped, a bad line is reported (1-based line number) and never fatal. */
+export function importQaFindings(db: DatabaseSync, jsonl: string, bot: string | null): { rows: number; applied: number; duplicates: number; bad: number[] } {
+  const good: { f: QaFinding; i: number }[] = [];
+  const bad: number[] = [];
+  let rows = 0;
+  jsonl.split(/\r?\n/).forEach((line, i) => {
+    if (!line.trim()) return;
+    rows++;
+    let p: Parsed<QaFinding>;
+    try { p = parseQaFinding(JSON.parse(line)); } catch { p = { ok: false, error: 'not JSON' }; }
+    if (p.ok) good.push({ f: p.value, i }); else bad.push(i + 1);
+  });
+  good.sort((a, b) => (a.f.ts ?? '\uffff').localeCompare(b.f.ts ?? '\uffff') || a.i - b.i);
+  let applied = 0;
+  for (const { f } of good) { if (saveQaFinding(db, f, bot).changed) applied++; }
+  return { rows, applied, duplicates: good.length - applied, bad };
 }

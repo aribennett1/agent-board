@@ -316,9 +316,9 @@ test('schema is idempotent and versioned', () => {
   const m = db.prepare('SELECT version FROM schema_migrations').all();
   const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((t) => t.name);
   db.close();
-  assert.equal(v, 6);
-  assert.equal(m.length, 6);
-  for (const t of ['events', 'provider_revisions', 'provider_quota_snapshots', 'provider_usage_breakdown', 'provider_usage_events', 'provider_aggregated_usage', 'provider_period_usage', 'collector_runs', 'collector_state', 'telemetry_health', 'bot_turns', 'qa_reviews', 'qa_escapes', 'review_auto_posts']) assert.ok(tables.includes(t), t);
+  assert.equal(v, 7);
+  assert.equal(m.length, 7);
+  for (const t of ['events', 'provider_revisions', 'provider_quota_snapshots', 'provider_usage_breakdown', 'provider_usage_events', 'provider_aggregated_usage', 'provider_period_usage', 'collector_runs', 'collector_state', 'telemetry_health', 'bot_turns', 'qa_reviews', 'qa_escapes', 'review_auto_posts', 'qa_findings']) assert.ok(tables.includes(t), t);
 });
 
 test('ab --bot sets AGENT_BOT before telemetry: CLI and board events carry the bot without per-bot env', () => {
@@ -381,15 +381,15 @@ test('repeat cards: counted once per card, total and per bot, in the repeat-card
 test('a v2 telemetry DB migrates to the current version in place and keeps its events', () => {
   const old = new DatabaseSync(dbPath);
   old.exec(readFileSync(new URL('../telemetry-schema.sql', import.meta.url), 'utf8'));
-  old.exec('DROP TABLE bot_turns; DROP TABLE qa_reviews; DROP TABLE qa_escapes; DROP TABLE review_auto_posts; DROP TABLE spike_verdicts; DROP TABLE review_decisions; DELETE FROM schema_migrations WHERE version >= 3; PRAGMA user_version = 2');
+  old.exec('DROP TABLE bot_turns; DROP TABLE qa_reviews; DROP TABLE qa_escapes; DROP TABLE review_auto_posts; DROP TABLE spike_verdicts; DROP TABLE review_decisions; DROP TABLE qa_findings; DELETE FROM schema_migrations WHERE version >= 3; PRAGMA user_version = 2');
   old.prepare("INSERT INTO events (event_uid, source, kind) VALUES ('keep-1', 'collector', 'x')").run();
   old.close();
   const db = openTelemetryDb(dbPath);
   const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((t) => t.name);
   const v = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
   db.close();
-  assert.equal(v, 6);
-  for (const t of ['bot_turns', 'qa_reviews', 'qa_escapes', 'review_auto_posts', 'review_decisions']) assert.ok(tables.includes(t), t);
+  assert.equal(v, 7);
+  for (const t of ['bot_turns', 'qa_reviews', 'qa_escapes', 'review_auto_posts', 'review_decisions', 'qa_findings']) assert.ok(tables.includes(t), t);
   assert.equal(rows("event_uid = 'keep-1'").length, 1);
 });
 
