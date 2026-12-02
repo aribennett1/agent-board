@@ -5,6 +5,8 @@ import { isHomeQuestion, isYourTurn } from './card-lifecycle.ts';
 import { lastTaskNudges } from './board-nudge.ts';
 import { lastNudges } from './planner-glance.ts';
 import { latestStatus, ms, openTargets, signedOff, threadEntries, type Entry, type Json } from './bot-status.ts';
+import { afterShabbos, etTime } from './bot-wake.ts';
+import { MAX_RETRIES, retryMsOf } from './rewake.ts';
 
 // The pinned bot task table on Home: one row per task, worked out on each read from rows that already exist; nothing is stored.
 // Sources: (1) open cards on Eric's turn, (2) My PRs (my_status), (3) open wake_targets and a bot's latest `working` reply,
@@ -31,6 +33,12 @@ export type TaskTableInput = {
 
 export const DONE_VISIBLE_MS = 60 * 60_000;
 export const STUCK_GAVE_UP_MS = 24 * 3_600_000;
+
+/** Next / blocked on text while automatic must-act re-wakes are still left. */
+export function autoNudgeLabel(retries: number, nextAt: Date, now: Date): string {
+  const when = nextAt.getTime() <= now.getTime() ? 'next due now' : `next at ${etTime(nextAt).replace(/ ET$/, '')}`;
+  return `auto-nudged ${retries}×, ${when}`;
+}
 const WORKING_REPLY_MS = 24 * 3_600_000;
 const STRENGTH: TaskState[] = ['stuck', 'you', 'ci', 'reviewer', 'working', 'done'];
 const ORDER: TaskState[] = ['stuck', 'you', 'working', 'ci', 'reviewer', 'done'];
@@ -130,15 +138,22 @@ export function taskTable(i: TaskTableInput): TaskRow[] {
     if (!bot) continue;
     const open = t.state !== 'gave-up';
     if (signedOff(t, latestStatus(byBot(bot)))) continue;
-    const stuck = open ? t.retries >= 1 : now - ms(t.woken_at) <= STUCK_GAVE_UP_MS;
+    const retries = Number(t.retries ?? 0);
+    // Red "You — Nudge or check" only after the 3 automatic re-wakes are used up (src/rewake.ts).
+    const stuck = open ? retries >= MAX_RETRIES : now - ms(t.woken_at) <= STUCK_GAVE_UP_MS;
+    const auto = open && retries < MAX_RETRIES;
     if (!stuck && !open) continue;
     if (open) openKeys.add(`${bot}|${t.item_key}`);
     const ref = ticketRef(t.item_key) ?? (t.kind === 'pr' ? prRef(t.link) : null);
     const link = typeof t.link === 'string' ? t.link : null;
+    const wakeId = `wake:${t.key ?? `${bot}:${t.item_key}`}`;
+    const nextAt = auto ? afterShabbos(new Date(ms(t.woken_at) + retryMsOf(t.wake_kind))) : null;
     add({
-      id: `wake:${t.key ?? `${bot}:${t.item_key}`}`, state: stuck ? 'stuck' : 'working', bot, ref, title: String(t.label), link,
-      progress: stuck ? 'No reply since the wake' : null, next: stuck ? { who: 'You', label: 'Nudge or check' } : null,
-      keys: keysOf(link, ref, ...(String(t.item_key).startsWith('decision:') ? [`link:#decision/${String(t.item_key).slice(9)}`] : [])),
+      id: wakeId, state: stuck ? 'stuck' : 'working', bot, ref, title: String(t.label), link,
+      progress: stuck || auto ? 'No reply since the wake' : null,
+      next: stuck ? { who: 'You', label: 'Nudge or check' } : auto && nextAt ? { who: '', label: autoNudgeLabel(retries, nextAt, i.now) } : null,
+      // A unique wake key keeps this follow-through row visible next to the PR or ticket row, so the auto-nudge line and Nudge button are not merged away.
+      keys: [wakeId, ...(String(t.item_key).startsWith('decision:') ? [`link:#decision/${String(t.item_key).slice(9)}`] : [])],
       at: [t.woken_at],
     }, progress(String(t.item_key)));
   }
@@ -197,7 +212,7 @@ export function taskTable(i: TaskTableInput): TaskRow[] {
 
 /** Reads the rows taskTable needs: `board` is the live board (decisions already include the derived ones). */
 export function taskTableOf(db: DatabaseSync, board: Json, glance: Json, now: Date): TaskRow[] {
-  const gaveUp = db.prepare("SELECT key, bot, kind, item_key, label, link, woken_at, retries, state FROM wake_targets WHERE state = 'gave-up' AND woken_at > ?").all(new Date(now.getTime() - STUCK_GAVE_UP_MS).toISOString()) as Json[];
+  const gaveUp = db.prepare("SELECT key, bot, kind, item_key, label, link, woken_at, retries, state, wake_kind FROM wake_targets WHERE state = 'gave-up' AND woken_at > ?").all(new Date(now.getTime() - STUCK_GAVE_UP_MS).toISOString()) as Json[];
   const outbox = db.prepare("SELECT id, bot, state, last_error, updated_at, completed_at FROM wake_outbox WHERE completed_at IS NULL AND state = 'failed'").all() as Json[];
   const targets = [...openTargets(db), ...gaveUp];
   const rows = taskTable({ now, decisions: board.decisions ?? [], details: board.details ?? {}, mine: glance.mine ?? [], planner: glance.planner ?? [], targets, outbox, entries: threadEntries(db) });

@@ -4,7 +4,9 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { taskTableOf, type TaskRow } from '../src/task-table.ts';
+import { autoNudgeLabel, taskTableOf, type TaskRow } from '../src/task-table.ts';
+import { afterShabbos } from '../src/bot-wake.ts';
+import { REWAKE_AFTER_MS } from '../src/rewake.ts';
 import { open } from '../src/db.ts';
 import { abEnv } from './helpers.ts';
 
@@ -12,6 +14,8 @@ import { abEnv } from './helpers.ts';
 
 const NOW = new Date('2026-11-26T12:00:00.000Z');
 const ago = (min: number) => new Date(NOW.getTime() - min * 60_000).toISOString();
+const autoNext = (minAgo: number, retries: number) =>
+  autoNudgeLabel(retries, afterShabbos(new Date(NOW.getTime() - minAgo * 60_000 + REWAKE_AFTER_MS)), NOW);
 const card = (id: string, extra: Record<string, unknown> = {}) => ({ id, title: `Title ${id}`, question: 'Q?', options: [], created_at: ago(300), ...extra });
 const mk = (decisions: unknown[] = [], details: Record<string, unknown> = {}) => {
   const db = open(':memory:');
@@ -103,9 +107,9 @@ test('working: an open wake target and a bot\'s latest working reply; signed-off
   assert.ok(!rows.some((r) => r.title === 'Signed off'));
 });
 
-test('stuck: retries >= 1 on an open target, gave-up within 24h, a failed wake_outbox row; stale ones are not shown', () => {
+test('stuck: open target after 3 auto re-wakes, gave-up within 24h, a failed wake_outbox row; stale ones are not shown', () => {
   const m = mk();
-  target(m.db, 'QA', { label: 'Retried', retries: 1, at: ago(40) });
+  target(m.db, 'QA', { label: 'Exhausted', retries: 3, at: ago(40) });
   target(m.db, 'Planner', { label: 'Gave up', state: 'gave-up', retries: 3, at: ago(600) });
   target(m.db, 'Engineer', { label: 'Gave up long ago', state: 'gave-up', retries: 3, at: ago(60 * 30) });
   target(m.db, 'Grok Bot', { label: 'Fresh', retries: 0 });
@@ -113,9 +117,23 @@ test('stuck: retries >= 1 on an open target, gave-up within 24h, a failed wake_o
   m.db.prepare("INSERT INTO wake_outbox (idem_key, task, bot, kind, refs, state, created_at, updated_at) VALUES ('i2', 't', 'QA', NULL, '[]', 'acked', ?, ?)").run(ago(30), ago(30));
   const rows = table(m);
   assert.deepEqual(rows.map((r) => [r.state, r.title]), [
-    ['stuck', 'Wake not delivered'], ['stuck', 'Retried'], ['stuck', 'Gave up'], ['working', 'Fresh'],
+    ['stuck', 'Wake not delivered'], ['stuck', 'Exhausted'], ['stuck', 'Gave up'], ['working', 'Fresh'],
   ]);
   assert.equal(rows[0].progress, 'HTTP 500');
+  assert.deepEqual(rows[1].next, { who: 'You', label: 'Nudge or check' });
+  assert.deepEqual(rows[3].next, { who: '', label: autoNext(10, 0) });
+  assert.equal(rows[3].progress, 'No reply since the wake');
+});
+
+test('open target with retries left is working, auto-nudged N× with the next re-wake time, not You — Nudge or check', () => {
+  const m = mk();
+  target(m.db, 'Engineer', { label: 'First reminder', retries: 1, at: ago(40) });
+  target(m.db, 'QA', { label: 'Second reminder', retries: 2, at: ago(20) });
+  const rows = table(m);
+  assert.deepEqual(rows.map((r) => [r.state, r.title, r.next, r.progress]), [
+    ['working', 'Second reminder', { who: '', label: autoNext(20, 2) }, 'No reply since the wake'],
+    ['working', 'First reminder', { who: '', label: autoNext(40, 1) }, 'No reply since the wake'],
+  ]);
 });
 
 test('done: done / passed:* in the last 60 minutes shows, then expires; an open turn card outranks it', () => {
@@ -156,7 +174,13 @@ test('dedupe: one row per task by link or ref; the stronger state wins', () => {
   target(m.db, 'Engineer', { kind: 'pr', label: 'PR 9', link: 'https://github.com/acme/widgets/pull/9', at: ago(3) });
   target(m.db, 'Planner', { item_key: 'ticket:ROWS-9201', label: 'Plan ROWS-9201', link: 'https://linear.example/ROWS-9201', at: ago(2) });
   const rows = table(m, { mine: [pr(9, { blockers: [{ who: 'ci', label: 'CI' }] })] });
-  assert.deepEqual(rows.map((r) => [r.state, r.ref]), [['you', 'ROWS-9201'], ['ci', '#9']]);
+  // Wake follow-through rows stay distinct from the card and PR rows so the auto-nudge line is visible.
+  assert.deepEqual(rows.map((r) => [r.state, r.ref, r.title]), [
+    ['you', 'ROWS-9201', 'Title planner-e1'],
+    ['working', 'ROWS-9201', 'Plan ROWS-9201'],
+    ['working', '#9', 'PR 9'],
+    ['ci', '#9', 'PR 9'],
+  ]);
 });
 
 test('progress comes only from --progress entries, never reply text; newest wins; null when none', () => {
@@ -176,7 +200,7 @@ test('sorting: stuck, you, working, ci, reviewer, done; newest first within a st
   const m = mk([card('qa-s1', { updated_at: ago(90) }), card('planner-s2', { group: 'g2', updated_at: ago(20) })]);
   target(m.db, 'Engineer', { label: 'Older work', at: ago(50) });
   target(m.db, 'Engineer', { label: 'Newer work', at: ago(5) });
-  target(m.db, 'QA', { label: 'Stuck one', retries: 2, at: ago(100) });
+  target(m.db, 'QA', { label: 'Stuck one', retries: 3, at: ago(100) });
   const rows = table(m, { mine: [pr(21, { blockers: [{ who: 'ci', label: 'CI' }] }), pr(22, { blockers: [{ who: 'reviewers', label: 'R' }] }), pr(23, {})] });
   assert.deepEqual(rows.map((r) => r.title), ['Stuck one', 'Title planner-s2', 'Title qa-s1', 'Newer work', 'Older work', 'PR 21', 'PR 22', 'PR 23']);
 });

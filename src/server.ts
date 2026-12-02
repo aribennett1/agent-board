@@ -8,7 +8,7 @@ import { serve } from '@hono/node-server';
 import { open } from './db.ts';
 import { loadServerConfig, loadPlannerGlanceConfig, ConfigError } from './config.ts';
 import { makeNotify, type Notify } from './webhook.ts';
-import { OWNERS, addNote, getTask, ingest, printSender, runWake, type Clock } from './board.ts';
+import { OWNERS, addNote, expireStaleOpenWakes, getTask, ingest, printSender, runWake, type Clock } from './board.ts';
 import { boardVersion } from './version.ts';
 import { startFeedTimer } from './feed.ts';
 import { makeRewakeSend, startRewakeTimer } from './rewake.ts';
@@ -17,6 +17,8 @@ import { makePrWatchSend, startPrWatchTimer } from './pr-watch.ts';
 import { makeReviewPushSend, startReviewPushTimer } from './review-push-watch.ts';
 import { loadSlackToken, makeSlackReplySend, startSlackReplyTimer } from './slack-replies.ts';
 import { mountUi, uiBuild, type UiOptions } from './ui-routes.ts';
+import { assertUiBuildFresh } from './ui-build-stamp.ts';
+import { join } from 'node:path';
 import { httpTelemetry } from './telemetry-board.ts';
 import { telemetryHealthJson } from './telemetry-reports.ts';
 import { startPoller } from './gh.ts';
@@ -182,6 +184,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   }
   const db = open(cfg.dbPath);
   const clock = { now: () => new Date() };
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const uiCheck = assertUiBuildFresh({ distDir: join(root, 'ui', 'dist'), uiRoot: join(root, 'ui') });
+  if (!uiCheck.ok) {
+    console.error(uiCheck.reason);
+    process.exit(1);
+  }
   const assistantName = process.env.AGENT_BOARD_ASSISTANT_NAME?.trim() || undefined;
   const envFile = fileURLToPath(new URL('../.env', import.meta.url));
   wireFailureHook(db, { envFile });
@@ -204,6 +212,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   startFeedTimer(db);
   // Wakes a webhook accepted just before a crash: finish their log row and wake targets without resending (src/bot-wake.ts).
   completeAckedWakes(db, new Date().toISOString());
+  {
+    const n = expireStaleOpenWakes(db, clock);
+    if (n) console.log(`expired ${n} stale open wake(s) so they cannot absorb a later wake`);
+  }
   // Failed outbox rows: retry with backoff, or immediately when that bot's wake keys reappear; expire stale or already-resolved ones (src/bot-wake.ts).
   const outboxMissing = new Set<string>();
   startPoller('wake-outbox-retry', async () => {

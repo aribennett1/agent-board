@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { addNote, addTask, ingest, runWake, setState } from '../src/board.ts';
+import { addNote, addTask, ingest, runWake, setState, STALE_OPEN_WAKE_MS } from '../src/board.ts';
 import { env } from './helpers.ts';
 
 test('1. human answer on a building task wakes engineer exactly once', () => {
@@ -116,4 +116,17 @@ test('12. The human overrides the cap after a hop-limit card', () => {
   e.settle();
   setState(e.db, { task: 'T1', by: 'human', to: 'building' }, e.clock);
   assert.deepEqual(e.settle(), ['engineer']);
+});
+
+test('a stale open wake is closed and does not absorb a later wake', () => {
+  const e = env();
+  addTask(e.db, { id: 'T1', title: 't', state: 'building' }, e.clock);
+  addNote(e.db, { task: 'T1', author: 'human', kind: 'answer', body: 'use option B' }, e.clock);
+  assert.deepEqual(e.settle(), ['engineer']);
+  e.advance(STALE_OPEN_WAKE_MS + 1000);
+  addNote(e.db, { task: 'T1', author: 'human', kind: 'answer', body: 'and also this' }, e.clock);
+  assert.deepEqual(e.settle(), ['engineer']);
+  const rows = e.wakes();
+  assert.equal(rows.filter((w) => w.done_at).length, 1);
+  assert.equal(rows.filter((w) => !w.done_at).length, 1);
 });

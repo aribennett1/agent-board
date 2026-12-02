@@ -27,8 +27,8 @@ const NUDGE_PATH = "/__ab/tasks/nudge";
 const NUDGE_COOLDOWN_MS = 10 * 60_000; // one nudge per row per 10 minutes (src/board-nudge.ts)
 const ago = (iso: string, now: number) => { const e = elapsed(Math.max(0, now - Date.parse(iso))); return e === "just now" ? e : `${e} ago`; };
 
-/** A stuck row whose bot can be woken from here (not a webhook that failed to deliver). */
-export const canNudge = (r: TaskRow) => r.state === "stuck" && !r.id.startsWith("outbox:");
+/** A wake follow-through row whose bot can be woken from here (stuck, or still in automatic re-wakes). Not a failed webhook delivery. */
+export const canNudge = (r: TaskRow) => !r.id.startsWith("outbox:") && (r.state === "stuck" || r.id.startsWith("wake:"));
 
 /** The Nudge box's starting text: the bot, the PR or ticket, what is stuck and when the last wake was. */
 export function nudgePrompt(r: TaskRow, now: number): string {
@@ -36,7 +36,7 @@ export function nudgePrompt(r: TaskRow, now: number): string {
   const task = [r.ref, rest].filter(Boolean).join(" ") || r.title;
   const ago = valid(r.at) ? elapsed(now - Date.parse(r.at)) : null;
   const when = ago ? (ago === "just now" ? ", just now" : `, ${ago} ago`) : "";
-  const what = r.progress === "No reply since the wake" || !r.next?.label || r.next.label === "Nudge or check"
+  const what = r.progress === "No reply since the wake" || !r.next?.label || r.next.label === "Nudge or check" || r.next.label.startsWith("auto-nudged")
     ? `has had no reply since the wake${when}`
     : `is stuck (${r.next.label}), last update${when ? when.slice(1) : " unknown"}`;
   return `${r.bot}: ${task} ${what}. Continue from where you left off, or post an update on the board.`;

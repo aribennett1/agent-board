@@ -7,7 +7,7 @@
   },
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "build": "vite build && node ../scripts/stamp-ui-build.ts",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview",
     "test": "vitest run"

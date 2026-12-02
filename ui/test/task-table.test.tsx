@@ -236,10 +236,12 @@ describe("TaskTable", () => {
       expect(nudgePrompt(planner, NOW)).toBe("Planner: ROWS-9001 Bank activity is stuck (Planner was woken 9:05 AM and hasn't replied), last update 30m ago. Continue from where you left off, or post an update on the board.");
     });
 
-    it("shows Nudge only on stuck rows a bot can be woken for", () => {
-      render(<TaskTable rows={[stuck, row("o", "stuck", { id: "outbox:3" }), row("c", "working")]} now={NOW} />);
-      expect(screen.getAllByRole("button", { name: "Nudge" })).toHaveLength(1);
+    it("shows Nudge on stuck rows and on wake rows still in automatic re-wakes, not on a failed delivery or a plain working row", () => {
+      const auto = row("a", "working", { id: "wake:pr:Engineer:prc:rows-backend/2024:1", ref: "#2024", title: "#2024 comment", progress: "No reply since the wake", next: { who: "", label: "auto-nudged 1×, next at 1:15 PM" } });
+      render(<TaskTable rows={[stuck, auto, row("o", "stuck", { id: "outbox:3" }), row("c", "working")]} now={NOW} />);
+      expect(screen.getAllByRole("button", { name: "Nudge" })).toHaveLength(2);
       expect(within(screen.getAllByRole("row")[1]).getByRole("button", { name: "Nudge" })).toBeTruthy();
+      expect(within(screen.getAllByRole("row")[2]).getByRole("button", { name: "Nudge" })).toBeTruthy();
     });
 
     it("opens a prefilled box under the row; Cancel closes it; Send posts exactly the edited text and shows the nudge time", async () => {

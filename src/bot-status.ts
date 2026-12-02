@@ -46,7 +46,7 @@ export function threadEntries(db: DatabaseSync): Entry[] {
 
 /** Wake targets that still count as work in progress (the re-wake backstop has not closed them). */
 export const openTargets = (db: DatabaseSync): Json[] =>
-  db.prepare("SELECT key, bot, kind, item_key, label, link, woken_at, retries, state FROM wake_targets WHERE state IN ('waiting','pending','woken')").all() as Json[];
+  db.prepare("SELECT key, bot, kind, item_key, label, link, woken_at, retries, state, wake_kind FROM wake_targets WHERE state IN ('waiting','pending','woken')").all() as Json[];
 
 /** A later non-working status on the same item means the bot already signed off; the wake may not have closed yet. */
 export const signedOff = (target: Json, lastStatus: Entry | undefined): boolean =>

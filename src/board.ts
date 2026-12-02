@@ -21,6 +21,8 @@ export const BATCH_MS = 30_000;
 export const CHECKIN_MS = 2 * 60_000;
 export const STUCK_MS = 20 * 60_000;
 export const HOP_ROUNDS = 2;
+/** An open liveness wake older than this is closed without a re-wake, so it cannot absorb a later wake for the same task. */
+export const STALE_OPEN_WAKE_MS = 24 * 3_600_000;
 
 export type Clock = { now: () => Date };
 export type Wake = { id: number; task_id: string; bot: Bot; reason: string; cycle: number; rewake_of: number | null };
@@ -182,7 +184,21 @@ function isRealWork(db: DatabaseSync, e: Event): boolean {
   return !!before;
 }
 
+/**
+ * Closes open liveness wakes that have been sitting longer than STALE_OPEN_WAKE_MS, without sending a late re-wake.
+ * planWake absorbs a new wake when an open send_ok wake exists for that task+bot; a days-old leftover would swallow every later wake.
+ * Returns how many it closed.
+ */
+export function expireStaleOpenWakes(db: DatabaseSync, c: Clock): number {
+  const cutoff = ago(c, STALE_OPEN_WAKE_MS);
+  const rows = db.prepare(`SELECT id FROM wakes WHERE done_at IS NULL AND sent_at <= ?`).all(cutoff) as { id: number }[];
+  const now = iso(c);
+  for (const r of rows) giveUp(db, r.id, now);
+  return rows.length;
+}
+
 function planWake(db: DatabaseSync, taskId: string, c: Clock): Wake | null {
+  expireStaleOpenWakes(db, c);
   const now = iso(c);
   const task = mustTask(db, taskId);
   const events = db.prepare('SELECT * FROM events WHERE task_id = ? AND processed_at IS NULL ORDER BY id').all(taskId) as Event[];
