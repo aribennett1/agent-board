@@ -1,13 +1,13 @@
 import { createHash } from 'node:crypto';
-import { clearNotices } from './notices.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { deliverToBot, type DeliverOpts } from './deliver.ts';
-import type { BoardBot } from '../ui/src/raisedBy.ts';
+import { BOARD_BOTS, type BoardBot } from '../ui/src/raisedBy.ts';
 import { tx } from './board.ts';
 import { recordEvent } from './ticket-events.ts';
-import { NOTICE_TAIL } from './notices.ts';
+import { clearNotices, postNotice, NOTICE_TAIL } from './notices.ts';
 import { reportWakeFailure } from './failure-hook.ts';
 import { withWake, type WakeItem, type WakeKind } from './wake-kind.ts';
+import { hasWakeLink } from './routing.ts';
 
 export { ACT_HEADER, FYI_HEADER, WAKE_OF, wakeOf, withWake, type WakeItem, type WakeKind } from './wake-kind.ts';
 
@@ -125,7 +125,7 @@ function complete(db: DatabaseSync, row: number, at: string, task: string, bot: 
     db.prepare('INSERT INTO bot_wake_log (task, bot, at, ok, refs, kind) VALUES (?, ?, ?, 1, ?, ?)').run(task, bot, at, JSON.stringify(refs), kind ?? null);
     for (const t of targets ?? []) recordWakeTarget(db, t, at);
     extra?.(db);
-    db.prepare("UPDATE wake_outbox SET state = 'completed', completed_at = ?, updated_at = ? WHERE id = ?").run(at, at, row);
+    db.prepare("UPDATE wake_outbox SET state = 'completed', completed_at = ?, updated_at = ?, payload = NULL WHERE id = ?").run(at, at, row);
   });
 }
 
@@ -154,15 +154,15 @@ export async function sendWake<P>(a: WakeAttempt<P>): Promise<boolean> {
     return ok;
   }
   const key = a.idempotencyKey ?? idemKey(a);
-  const refs = JSON.stringify(a.refs), targets = a.targets ? JSON.stringify(a.targets) : null;
+  const refs = JSON.stringify(a.refs), targets = a.targets ? JSON.stringify(a.targets) : null, body = JSON.stringify(a.payload);
   const open = db.prepare('SELECT id, state, targets FROM wake_outbox WHERE idem_key = ? AND completed_at IS NULL').get(key) as Outbox | undefined;
   let ok = open?.state === 'acked';
   let row = open?.id ?? 0;
   const p = a.payload as Record<string, unknown>;
   const event = (ok: boolean) => recordEvent(db, { ticket: [a.refs, a.targets?.flatMap((t) => [t.item_key, t.label, t.link]), p.item_key, p.link], bot: a.bot, kind: 'wake.sent', at: a.at, detail: { ok, task: a.task, refs: a.refs }, source_key: `wake:${a.task}:${a.bot}:${a.at}` });
   if (!ok) {
-    if (open) db.prepare("UPDATE wake_outbox SET state = 'sending', attempts = attempts + 1, refs = ?, targets = ?, updated_at = ? WHERE id = ?").run(refs, targets, a.at, open.id);
-    else row = Number(db.prepare("INSERT INTO wake_outbox (idem_key, task, bot, kind, refs, targets, state, attempts, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'sending', 1, ?, ?)").run(key, a.task, a.bot, a.kind ?? null, refs, targets, a.at, a.at).lastInsertRowid);
+    if (open) db.prepare("UPDATE wake_outbox SET state = 'sending', attempts = attempts + 1, refs = ?, targets = ?, payload = ?, updated_at = ? WHERE id = ?").run(refs, targets, body, a.at, open.id);
+    else row = Number(db.prepare("INSERT INTO wake_outbox (idem_key, task, bot, kind, refs, targets, payload, state, attempts, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'sending', 1, ?, ?)").run(key, a.task, a.bot, a.kind ?? null, refs, targets, body, a.at, a.at).lastInsertRowid);
     let err = '';
     for (let n = 1, max = a.maxAttempts ?? 1; !ok && n <= max; n++) {
       if (n > 1) db.prepare('UPDATE wake_outbox SET attempts = attempts + 1 WHERE id = ?').run(row);
@@ -207,4 +207,118 @@ export async function wakeBot<P extends Record<string, any>>(a: WakeBotArgs<P>):
     wake_kind: a.kind, item_kind: e.kind, item_ref: e.ref, comment_id: e.comment_id, sha: e.sha,
   }));
   return sendWake({ ...a, payload, targets, kind: a.kind });
+}
+
+/** Backoff after a failed send: 1, 5, 15, then 60 minutes. A fifth failure expires the row and posts a notice. */
+export const OUTBOX_BACKOFF_MS = [60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000];
+/** Failed rows older than this are expired, not retried. */
+export const OUTBOX_EXPIRE_AFTER_MS = 24 * 60 * 60_000;
+
+export type RetryFailedWakesOpts = {
+  send?: (payload: Record<string, unknown>) => Promise<boolean>;
+  envFile?: string;
+  hasLink?: (bot: string) => boolean;
+  /** Bots whose wake keys were missing on the previous pass. Mutated so a key that reappears is retried immediately. */
+  missing?: Set<string>;
+};
+
+export type RetryFailedWakesResult = { retried: number; expired: number; givenUp: number };
+
+const BOT_BY_LOWER = new Map(BOARD_BOTS.map((b) => [b.toLowerCase(), b]));
+const boardBotOf = (name: string): BoardBot | undefined => BOT_BY_LOWER.get(name.toLowerCase());
+
+type FailedRow = {
+  id: number; idem_key: string; task: string; bot: string; kind: WakeKind | null;
+  refs: string; targets: string | null; payload: string | null; attempts: number;
+  last_error: string | null; created_at: string; updated_at: string;
+};
+
+const expireRow = (db: DatabaseSync, id: number, at: string, reason: string): void => {
+  db.prepare("UPDATE wake_outbox SET state = 'expired', completed_at = ?, updated_at = ?, payload = NULL, last_error = ? WHERE id = ?").run(at, at, reason, id);
+};
+
+/** Why this failed row should be dropped rather than resent, or null if it may still be retried. */
+function expireReason(db: DatabaseSync, r: FailedRow, nowMs: number): string | null {
+  if (nowMs - Date.parse(r.created_at) > OUTBOX_EXPIRE_AFTER_MS) return 'expired: older than 24h';
+  if (!r.payload) return 'expired: no payload';
+  try {
+    const p = JSON.parse(r.payload);
+    if (!p || typeof p !== 'object' || Array.isArray(p)) return 'expired: no payload';
+  } catch {
+    return 'expired: no payload';
+  }
+  if (r.targets) {
+    let targets: WakeTarget[] = [];
+    try { targets = JSON.parse(r.targets); } catch { /* treat as no targets */ }
+    if (Array.isArray(targets) && targets.length && targets.every((t) => {
+      const row = db.prepare('SELECT state FROM wake_targets WHERE key = ?').get(targetKey(t)) as { state: string } | undefined;
+      return row?.state === 'acted';
+    })) return 'expired: already acted';
+  }
+  if (db.prepare("SELECT 1 FROM wake_outbox WHERE id != ? AND task = ? AND bot = ? AND refs = ? AND state = 'completed' AND created_at > ?").get(r.id, r.task, r.bot, r.refs, r.created_at)) {
+    return 'expired: already delivered';
+  }
+  return null;
+}
+
+/**
+ * Retries failed wake_outbox rows: same row, never a duplicate wake. Backoff is 1/5/15/60 minutes; a row is retried
+ * immediately when its bot's wake keys go from missing to present (keys are re-read from .env on each forward).
+ * Rows older than 24 hours, with no stored payload, or whose purpose is already resolved are marked expired.
+ * After the fourth retry still fails, the row is expired and a notice is posted (no new wake, so a down hook cannot loop).
+ * The caller's onDelivered cannot be replayed here (same as completeAckedWakes).
+ */
+export async function retryFailedWakes(db: DatabaseSync, at: string, opts: RetryFailedWakesOpts = {}): Promise<RetryFailedWakesResult> {
+  const nowMs = Date.parse(at);
+  const missing = opts.missing ?? new Set<string>();
+  const hasLink = opts.hasLink ?? ((bot: string) => {
+    const name = boardBotOf(bot);
+    return !!name && hasWakeLink(db, name, opts.envFile);
+  });
+  const send = opts.send ?? makeBotSend(db, { envFile: opts.envFile, allowDefaultFor: 'Grok Bot' });
+  const rows = db.prepare("SELECT id, idem_key, task, bot, kind, refs, targets, payload, attempts, last_error, created_at, updated_at FROM wake_outbox WHERE state = 'failed' AND completed_at IS NULL ORDER BY id").all() as FailedRow[];
+  const result: RetryFailedWakesResult = { retried: 0, expired: 0, givenUp: 0 };
+  const open: FailedRow[] = [];
+  for (const r of rows) {
+    const reason = expireReason(db, r, nowMs);
+    if (reason) {
+      expireRow(db, r.id, at, reason);
+      result.expired++;
+      continue;
+    }
+    if ((r.attempts - 1) >= OUTBOX_BACKOFF_MS.length) {
+      expireRow(db, r.id, at, 'expired: retries exhausted');
+      result.givenUp++;
+      result.expired++;
+      const err = (r.last_error || 'webhook did not accept').slice(0, 200);
+      postNotice(db, { bot: 'Grok Bot', text: `A wake to ${r.bot} (${r.task}) was retried 4 times and still failed, so it was dropped. Last error: ${err}.`, at });
+      continue;
+    }
+    open.push(r);
+  }
+  const appeared = new Set<string>();
+  for (const r of open) {
+    if (!hasLink(r.bot)) missing.add(r.bot);
+    else if (missing.has(r.bot)) appeared.add(r.bot);
+  }
+  for (const r of open) {
+    const linked = hasLink(r.bot);
+    if (!linked) continue;
+    const wait = OUTBOX_BACKOFF_MS[Math.max(0, r.attempts - 1)];
+    if (!appeared.has(r.bot) && nowMs < Date.parse(r.updated_at) + wait) continue;
+    let payload: Record<string, unknown>;
+    try { payload = JSON.parse(r.payload!); } catch { expireRow(db, r.id, at, 'expired: no payload'); result.expired++; continue; }
+    await sendWake({
+      db, send, payload, task: r.task, bot: r.bot, at, kind: r.kind ?? undefined,
+      refs: JSON.parse(r.refs), targets: r.targets ? JSON.parse(r.targets) : undefined,
+      idempotencyKey: r.idem_key,
+      okLine: `wake-outbox: retried ${r.task} -> ${r.bot} (#${r.id})`,
+      failLine: `wake-outbox: retry failed ${r.task} -> ${r.bot} (#${r.id})`,
+    });
+    result.retried++;
+  }
+  for (const bot of appeared) missing.delete(bot);
+  const stillFailed = new Set((db.prepare("SELECT DISTINCT bot FROM wake_outbox WHERE state = 'failed' AND completed_at IS NULL").all() as { bot: string }[]).map((x) => x.bot));
+  for (const bot of [...missing]) if (!stillFailed.has(bot)) missing.delete(bot);
+  return result;
 }

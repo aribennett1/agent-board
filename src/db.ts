@@ -91,4 +91,5 @@ export function migrateWake(db: DatabaseSync) {
   add('wake_targets', 'wake_kind', "TEXT NOT NULL DEFAULT 'fyi'");
   for (const c of ['item_kind', 'item_ref', 'comment_id', 'branch_sha_at_wake']) add('wake_targets', c, 'TEXT');
   add('bot_wake_log', 'kind', 'TEXT');
+  add('wake_outbox', 'payload', 'TEXT');
 }

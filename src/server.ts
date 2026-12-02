@@ -12,7 +12,7 @@ import { OWNERS, addNote, getTask, ingest, printSender, runWake, type Clock } fr
 import { boardVersion } from './version.ts';
 import { startFeedTimer } from './feed.ts';
 import { makeRewakeSend, startRewakeTimer } from './rewake.ts';
-import { completeAckedWakes } from './bot-wake.ts';
+import { completeAckedWakes, retryFailedWakes, shabbosGate } from './bot-wake.ts';
 import { makePrWatchSend, startPrWatchTimer } from './pr-watch.ts';
 import { makeReviewPushSend, startReviewPushTimer } from './review-push-watch.ts';
 import { loadSlackToken, makeSlackReplySend, startSlackReplyTimer } from './slack-replies.ts';
@@ -204,6 +204,13 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   startFeedTimer(db);
   // Wakes a webhook accepted just before a crash: finish their log row and wake targets without resending (src/bot-wake.ts).
   completeAckedWakes(db, new Date().toISOString());
+  // Failed outbox rows: retry with backoff, or immediately when that bot's wake keys reappear; expire stale or already-resolved ones (src/bot-wake.ts).
+  const outboxMissing = new Set<string>();
+  startPoller('wake-outbox-retry', async () => {
+    const now = new Date();
+    if (shabbosGate(now)) return;
+    await retryFailedWakes(db, now.toISOString(), { envFile, missing: outboxMissing });
+  }, 15_000);
   // Answers with no bot reply after 30 minutes: one re-wake of that bot, and a notification for Eric (src/rewake.ts).
   startRewakeTimer(db, makeRewakeSend(db, { envFile }));
   // New comments, reviews and failed checks on Eric's open PRs: one batched Engineer wake, polled adaptively (about 1 minute with active work, 3 minutes idle) (src/pr-watch.ts). Reads GitHub only.
