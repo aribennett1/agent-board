@@ -589,6 +589,10 @@ export function groupLinkError(d: any) {
     return null;
   }
   if (g.kind === "ticket") {
+    // A ticket group with a PR link is a card about that PR: regroup it under the PR instead of refusing
+    // (Engineer slack-draft group ROWS-5266 + PR 2025 link was refused as bad_link, Dec 2 2026 2:47 PM ET).
+    const pr = /^https:\/\/github\.com\/ROWSHR\/([^/]+)\/pull\/(\d+)(?:\/|$|\?|#)/i.exec(url);
+    if (pr) { d.group = pr[1].toLowerCase() === "rows-backend" ? "#" + pr[2] : pr[1] + "#" + pr[2]; return null; }
     const m = /^https:\/\/linear\.app\/rows\/issue\/(ROWS-\d+)(?:\/|$|\?)/i.exec(url);
     if (!m) return { rule: "bad_link", msg: "card_ref must be a Linear URL starting with https://linear.app/rows/issue/" + g.key };
     if (m[1].toUpperCase() !== g.key) return { rule: "link_mismatch", msg: "card_ref ticket key must match group " + g.key };

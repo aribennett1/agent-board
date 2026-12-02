@@ -151,7 +151,11 @@ test('card_ref must be a Linear or GitHub URL that matches group', () => {
   const wrongTicket = ab(db, 'raise', '--bot', 'Planner', JSON.stringify(valid({ id: 'planner-wrong-ticket', card_ref: 'https://linear.app/rows/issue/ROWS-1/x' })));
   assert.equal(wrongTicket.code, 2);
   assert.match(wrongTicket.stderr, /must match group/);
-  const notLinear = ab(db, 'raise', '--bot', 'Planner', JSON.stringify(valid({ id: 'planner-not-linear', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/1' })));
+  // A ticket group with a PR link is regrouped under that PR, not refused.
+  const prLink = ab(db, 'raise', '--bot', 'Planner', JSON.stringify(valid({ id: 'planner-pr-link', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/1' })));
+  assert.equal(prLink.code, 0, prLink.stderr);
+  assert.equal(storedCard(db, 'planner-pr-link').group, '#1');
+  const notLinear = ab(db, 'raise', '--bot', 'Planner', JSON.stringify(valid({ id: 'planner-not-linear', card_ref: 'https://example.com/x' })));
   assert.equal(notLinear.code, 2);
   assert.match(notLinear.stderr, /Linear URL/);
   const badPr = ab(db, 'raise', '--bot', 'Engineer', JSON.stringify(valid({
@@ -164,7 +168,7 @@ test('card_ref must be a Linear or GitHub URL that matches group', () => {
   })));
   assert.equal(wrongNum.code, 2);
   assert.match(wrongNum.stderr, /PR number must match/);
-  assert.deepEqual(boardIds(db), ['planner-nolink']);
+  assert.deepEqual(boardIds(db).sort(), ['planner-nolink', 'planner-pr-link']);
 });
 
 test('priority is required and must be high, medium or low', () => {
