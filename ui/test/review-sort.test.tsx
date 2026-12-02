@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadReviewSort, REVIEW_SORT_KEY, sortReviews } from "../src/reviewSort";
 
@@ -48,10 +48,6 @@ const qaCards = () => nums(qaSection(), ".qa-item", /QA question (\d+)/);
 const rowCells = (n: number) => [...[...qaSection().querySelectorAll(".qa-row")].find((r) => r.textContent?.includes(`QA question ${n}`))!.children].map((c) => c.textContent);
 const sortBtn = (key: "Developer" | "PR") => within(qaSection().querySelector(".qa-head")!).getByRole("button", { name: key === "PR" ? /Sort by PR number/ : /Sort by developer/ });
 const stored = () => JSON.parse(window.localStorage.getItem(REVIEW_SORT_KEY)!);
-const others = () => {
-  const root = document.querySelector(".view.live")!;
-  return [...root.querySelectorAll("section.live-group")].map((g) => [g.getAttribute("aria-label"), ...[...g.querySelectorAll("li.live-row")].map((li) => li.querySelector("a")?.getAttribute("href")?.match(/pull\/(\d+)/)?.[1])]);
-};
 const home = async () => {
   const { default: Tabs } = await import("../src/Tabs");
   return render(<Tabs />);
@@ -104,7 +100,7 @@ describe("review sort labels", () => {
     expect(item().querySelector(".your-turn")).toBeNull();
   });
 
-  it("sorts Home QA cards and the Reviews table by developer and PR, asc then desc", async () => {
+  it("sorts Home QA cards by developer and PR, asc then desc", async () => {
     await home();
     fireEvent.click(sortBtn("Developer"));
     expect(stored()).toEqual({ key: "dev", dir: "asc" });
@@ -137,18 +133,5 @@ describe("review sort labels", () => {
     await home();
     expect(qaCards()).toEqual(["99", "30", "21", "12"]);
     expect(sortBtn("PR").textContent).toBe("PR▼");
-  });
-
-  it("sorts the Others' PRs tab inside its categories with the same shared choice", async () => {
-    window.history.replaceState(null, "", "/#reviews");
-    await home();
-    expect(others()).toEqual([["Your review requested", "12", "21", "30"], ["You're involved", "3", "5", "8"]]);
-    const label = (n: RegExp) => screen.getByRole("button", { name: n });
-    fireEvent.click(label(/Sort by PR number/));
-    expect(others()).toEqual([["Your review requested", "30", "21", "12"], ["You're involved", "8", "5", "3"]]);
-    fireEvent.click(label(/Sort by developer/));
-    expect(others()).toEqual([["Your review requested", "12", "21", "30"], ["You're involved", "8", "5", "3"]]);
-    fireEvent.click(label(/Sort by developer/));
-    expect(others()).toEqual([["Your review requested", "30", "12", "21"], ["You're involved", "3", "5", "8"]]);
   });
 });

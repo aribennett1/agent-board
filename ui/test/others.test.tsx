@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { isBoard, parseBoardSource } from "../src/data/parse";
 import type { Board, OtherPR } from "../src/data/types";
@@ -36,7 +36,6 @@ async function renderApp(board: unknown) {
 }
 
 const panelHeadings = () => [...document.querySelectorAll(".glance .panel h3")].map((h) => h.textContent?.replace(/\s+/g, " ").trim());
-const othersPanel = () => screen.getByRole("heading", { name: /^Others' PRs with you/ }).closest("section")!;
 
 describe("sortOthers", () => {
   it("puts review requested first, case-insensitive, and keeps the order within each group", () => {
@@ -74,50 +73,13 @@ describe("isBoard and others", () => {
   });
 });
 
-describe("Others' PRs with you panel", () => {
-  const others = [pr("Billing banner", "Blake's fixes", "Riley"), pr("Tax tiers", "Your review requested", "Blake"), pr("chat alerts", "review requested", "Kai")];
-  const glance: Board["glance"] = {
-    waiting: [{ title: "My PR", who: "Sam", link: "https://github.com/o/r/pull/9" }],
-    tickets: [{ id: "PROJ-1", title: "A ticket", status: "To Do" }],
-    others,
-  };
-
-  it("sits between Waiting on others and Tickets, with its count", async () => {
-    await renderApp(base(glance));
-    expect(panelHeadings()).toEqual(["Waiting on others 1", "Others' PRs with you 3", "Planner tickets 1"]);
-  });
-
-  it("lists review requests first, each row a new-tab link with title, author and who", async () => {
-    await renderApp(base(glance));
-    const lines = [...othersPanel().querySelectorAll("li.row")];
-    expect(lines.map((r) => r.querySelector(".title")?.textContent)).toEqual(["Tax tiers", "chat alerts", "Billing banner"]);
-    expect(lines.map((r) => r.querySelector(".meta")?.textContent)).toEqual(["Blake · Your review requested", "Kai · review requested", "Riley · Blake's fixes"]);
-    for (const [i, r] of lines.entries()) {
-      const a = r.querySelector("a.item")!;
-      expect(a.getAttribute("href")).toBe([others[1], others[2], others[0]][i].link);
-      expect(a.getAttribute("target")).toBe("_blank");
-      expect(a.getAttribute("rel")).toBe("noopener noreferrer");
-    }
-  });
-
-  it("gives each row a Message button (QA on a review request, your assistant otherwise) and data-item-section others", async () => {
-    await renderApp(base(glance));
-    const lines = [...othersPanel().querySelectorAll("li.row")] as HTMLElement[];
-    expect(lines).toHaveLength(3);
-    for (const r of lines) {
-      expect(r.getAttribute("data-item-section")).toBe("others");
-      expect(r.getAttribute("data-item-id")).toBe(r.querySelector("a.item")!.getAttribute("href"));
-      const title = r.querySelector(".title")!.textContent!;
-      const bot = /review requested/i.test(r.querySelector(".meta")!.textContent!) ? "QA" : "your assistant";
-      expect(within(r).getByRole("button", { name: `Message ${bot} about ${title}` })).toBeTruthy();
-    }
-  });
-
-  it("shows count 0 and Nothing here. when the file has no others", async () => {
-    const { others: _, ...old } = glance;
-    await renderApp(base(old));
-    expect(panelHeadings()).toEqual(["Waiting on others 1", "Others' PRs with you 0", "Planner tickets 1"]);
-    expect(within(othersPanel()).getByText("Nothing here.")).toBeTruthy();
-    expect(othersPanel().querySelectorAll("li")).toHaveLength(0);
+describe("classic one-page board", () => {
+  it("has no Others' PRs panel, even when the file has others (Home uses them for QA cards)", async () => {
+    await renderApp(base({
+      waiting: [{ title: "My PR", who: "Sam", link: "https://github.com/o/r/pull/9" }],
+      tickets: [{ id: "PROJ-1", title: "A ticket", status: "To Do" }],
+      others: [pr("Tax tiers", "Your review requested", "Blake")],
+    }));
+    expect(panelHeadings()).toEqual(["Waiting on others 1", "Planner tickets 1"]);
   });
 });

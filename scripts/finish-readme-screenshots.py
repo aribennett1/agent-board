@@ -65,7 +65,7 @@ def main() -> None:
         if (d / f"send-{theme}-full.png").exists() and (d / f"send-{theme}-box.json").exists():
             crop_send(d, theme)
         crop_home(d, theme)
-    for name in ("prs-mine-light", "prs-mine-dark", "prs-others-light", "prs-others-dark"):
+    for name in ("prs-mine-light", "prs-mine-dark"):
         if (d / f"{name}.png").exists():
             crop_prs(d, name)
     for theme in ("light", "dark"):

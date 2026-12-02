@@ -1921,54 +1921,6 @@ a.item:hover {
   color: var(--quiet);
 }
 
-/* PRs tab: the wide My PRs | Others' PRs toggle under the heading, and a one-line summary under it. */
-.prs-toggle {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  width: 100%;
-  height: 48px;
-  margin-top: 12px;
-  padding: 4px;
-  background: var(--side);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-}
-.prs-seg {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  font: inherit;
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--quiet);
-  cursor: pointer;
-}
-.prs-seg:hover { color: var(--text); }
-.prs-seg.on {
-  background: var(--accent-soft);
-  color: var(--text);
-  box-shadow: inset 0 0 0 1px var(--grad);
-  cursor: default;
-}
-.prs-seg .n {
-  font-variant-numeric: tabular-nums;
-  font-size: 13px;
-  font-weight: 700;
-  background: var(--border);
-  color: var(--muted);
-  border-radius: 99px;
-  padding: 1px 9px;
-  min-width: 28px;
-  text-align: center;
-}
-.prs-seg.on .n { background: var(--grad); color: #fff; }
-.view-head .prs-sub { margin-top: 8px; font-size: 12px; color: var(--quiet); }
-.prs-sub strong { color: var(--warn-text); font-weight: 600; }
-
 /* Full-width lists: column headings, then hairline rows. */
 .panel.wide h3 {
   background: var(--surface);
@@ -3611,29 +3563,6 @@ a.live-title:hover { text-decoration: underline; }
   .qa-title-cell, .qa-head .bot-section-head { grid-column: 1 / -1; }
 }
 
-/* Others' PRs: a "what we did" pill and a "Waiting on" line. */
-.review-status {
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: baseline;
-  gap: 6px;
-  font-size: 13px;
-  font-weight: 700;
-  border-radius: 99px;
-  padding: 3px 12px;
-  white-space: nowrap;
-  color: var(--on-color);
-}
-.review-status small { font-size: 11px; font-weight: 500; opacity: 0.9; }
-.review-status.review-green { background: var(--fill-ok); }
-.review-status.review-red { background: var(--fill-bad); }
-.review-status.review-blue { background: var(--fill-blue); }
-.review-status.review-purple { background: var(--fill-purple); }
-.review-status.review-yellow { background: var(--fill-yellow); }
-.review-status.review-gray { background: var(--fill-none); }
-.waiting-on { font-size: 12.5px; font-weight: 500; }
-.waiting-on .waiting-label { font-weight: 700; }
-.waiting-on .waiting-rest { font-size: 11px; font-weight: 400; opacity: 0.8; }
 /* My PRs: stage strip, who it waits on, and the other things holding it up */
 .wait-stalled { font-size: 11.5px; font-weight: 700; color: var(--high-text); }
 .live-row.wait-row-eric { border-left: 3px solid var(--high-text); }

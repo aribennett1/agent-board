@@ -81,17 +81,10 @@ export type FeedMeta = {
 };
 export type Group<T> = { key: string; title: string; items: T[] };
 
-export const isReviewRequested = (p: Pick<FeedPr, "who">) => /review requested/i.test(p.who);
-/** A PR on the list only because QA drafted a review for it; GitHub does not ask for Eric's review. */
-export const isQaDrafted = (p: Pick<FeedPr, "who" | "qa_drafted">) => p.qa_drafted === true || /QA drafted/i.test(p.who);
-
 /** My PR that has work still open on GitHub (not a board "needs you" signal). */
 export const mineHasOpenItems = (p: FeedPr) => !isDraft(p) && (p.state === "changes requested" || p.ci === "failing" || (p.unresolved_count ?? 0) > 0);
 
 const isDraft = (p: FeedPr) => p.state === "draft";
-
-/** Checks passed, nothing open, not a draft: safe to approve (the old Reviews "Ready to approve" signal). */
-export const readyToApprove = (p: FeedPr) => !isDraft(p) && p.ci === "passing" && (p.unresolved_count ?? 0) === 0 && p.state !== "changes requested";
 
 const keep = <T,>(key: string, title: string, items: T[]): Group<T>[] => (items.length ? [{ key, title, items }] : []);
 
@@ -105,18 +98,6 @@ export function groupMine(items: FeedPr[]): Group<FeedPr>[] {
     ...keep("eric", "Waiting on you", at(0)),
     ...keep("needs", "Needs someone", at(1)),
     ...keep("reviewers", "Waiting on reviewers", at(2)),
-  ];
-}
-
-export function groupOthers(items: FeedPr[]): Group<FeedPr>[] {
-  const asked = items.filter(isReviewRequested);
-  const drafted = items.filter((p) => !isReviewRequested(p) && isQaDrafted(p));
-  const rest = items.filter((p) => !isReviewRequested(p) && !isQaDrafted(p));
-  return [
-    ...keep("asked", "Your review requested", asked),
-    ...keep("qa", "Not requested, QA drafted", drafted),
-    ...keep("involved", "You're involved", rest.filter((p) => !isDraft(p))),
-    ...keep("draft", "Drafts", rest.filter(isDraft)),
   ];
 }
 
@@ -158,14 +139,12 @@ export function plannerCount(items: Ticket[]) {
   return { you: size((k) => k === "you"), needs: size((k) => OUTSTANDING.has(k)) };
 }
 
-export const counts = (feed: { tickets: unknown[]; mine: FeedPr[]; others: FeedPr[] }) => ({
+export const counts = (feed: { tickets: unknown[]; mine: FeedPr[] }) => ({
   tickets: feed.tickets.length,
   mine: feed.mine.length,
   /** The My PRs tab count: waiting on you plus everything that needs someone (not the reviewers-only ones). */
   mineNeeds: feed.mine.filter((p) => mineRank(p) < 2).length,
   mineEric: feed.mine.filter((p) => mineRank(p) === 0).length,
-  others: feed.others.length,
-  othersAsked: feed.others.filter(isReviewRequested).length,
 });
 
 /** The Planner row's plan -> PR -> merge line, e.g. "Plan → #2124 open, CI passing → not merged"; null when the ticket has no open PR. */

@@ -46,7 +46,6 @@ async function renderTabs() {
 }
 const nav = () => screen.getByRole("navigation", { name: "Views" });
 const item = (view: string) => nav().querySelector<HTMLButtonElement>(`[data-view="${view}"]`)!;
-const side = (s: "mine" | "others") => document.querySelector<HTMLButtonElement>(`[data-prs-side="${s}"]`)!;
 const current = () => [...nav().querySelectorAll('[aria-current="page"]')].map((b) => b.getAttribute("data-view"));
 
 
@@ -61,11 +60,12 @@ describe("Left nav", () => {
     expect(window.location.hash).toBe("#home");
     expect([...nav().querySelectorAll(".nav-item")].map((b) => b.getAttribute("data-view"))).toEqual([
       "home",
-      "prs",
+      "mine",
       "planner",
     ]);
-    expect(item("mine")).toBeNull();
+    expect(item("prs")).toBeNull();
     expect(item("others")).toBeNull();
+    expect(screen.queryByRole("tab", { name: /Others' PRs/ })).toBeNull();
     expect(item("notifications")).toBeNull();
     expect(item("reviews")).toBeNull();
     expect(item("tickets")).toBeNull();
@@ -73,36 +73,32 @@ describe("Left nav", () => {
     expect(item("project")).toBeNull();
     expect(item("home").querySelector(".nav-count")?.textContent).toBe("1");
     // Sidebar badges and tab headers show only the Needs-you count; none when it's 0.
-    // The PRs entry badges the needs-you items of both lists: one review request here, no PRs of mine.
-    expect(item("prs").querySelector(".nav-count")?.textContent).toBe("1");
+    // The My PRs entry badges only my PRs that wait on me: none here, so no badge.
+    expect(item("mine").textContent).toBe("My PRs");
+    expect(item("mine").querySelector(".nav-count")).toBeNull();
     // Dr. Assistant is folded into Home; My tickets is hidden for now; the old tabs are gone from the nav.
     expect(item("assistant")).toBeNull();
     expect(item("waiting")).toBeNull();
     expect(current()).toEqual(["home"]);
     expect(document.querySelector('[data-decision-id="single"]')).not.toBeNull();
-    // The old Reviews table is gone: review PRs are QA cards on Home, and only Others' PRs lists them as rows.
+    // The old Reviews table is gone: review PRs are QA cards on Home, and there is no PR list for other people's PRs.
     expect(screen.queryByRole("heading", { name: "Reviews waiting for your yes" })).toBeNull();
     expect(screen.queryByText("api #12")).toBeNull();
   });
 
   it("shows only the picked section, keeps it in the hash, and goes back to Home", async () => {
     await renderTabs();
-    fireEvent.click(item("prs"));
-    expect(current()).toEqual(["prs"]);
-    expect(window.location.hash).toBe("#prs");
-    expect(screen.getByRole("heading", { name: "PRs" })).toBeTruthy();
-    expect(side("mine").getAttribute("aria-selected")).toBe("true");
+    fireEvent.click(item("mine"));
+    expect(current()).toEqual(["mine"]);
+    expect(window.location.hash).toBe("#mine");
+    expect(screen.getByRole("heading", { name: "My PRs" })).toBeTruthy();
+    expect(screen.queryByRole("tab")).toBeNull();
+    expect(screen.queryByText("Docs pass")).toBeNull();
     expect(screen.queryByRole("heading", { name: /Needs you/ })).toBeNull();
-
-    fireEvent.click(side("others"));
-    expect(window.location.hash).toBe("#prs");
-    expect(current()).toEqual(["prs"]);
-    expect(screen.getByText("Docs pass")).toBeTruthy();
 
     fireEvent.click(item("home"));
     expect(window.location.hash).toBe("#home");
     expect(window.location.pathname).toBe("/");
-    expect(screen.queryByText("Docs pass")).toBeNull();
   });
 
   it("keeps old #assistant, #conversation, #tickets and #waiting links opening Home", async () => {
@@ -132,32 +128,14 @@ describe("Left nav", () => {
     expect(current()).toEqual(["planner"]);
   });
 
-  it("redirects old My PRs / Others' PRs links to the PRs tab with the right toggle", async () => {
-    for (const [hash, want] of [["#others", "others"], ["#others-prs", "others"], ["#mine", "mine"], ["#my-prs", "mine"], ["#reviews", "others"]] as const) {
+  it("sends old My PRs links to My PRs and old Others' PRs / Reviews links to Home, rewriting the URL", async () => {
+    for (const [hash, view, want] of [["#prs", "mine", "#mine"], ["#mine", "mine", "#mine"], ["#my-prs", "mine", "#mine"], ["#others", "home", "#home"], ["#others-prs", "home", "#home"], ["#reviews", "home", "#home"]] as const) {
       window.history.replaceState(null, "", `/${hash}`);
       await renderTabs();
-      expect(current()).toEqual(["prs"]);
-      expect(side(want).getAttribute("aria-selected")).toBe("true");
-      expect(window.location.hash).toBe("#prs");
+      expect(current()).toEqual([view]);
+      expect(window.location.hash).toBe(want);
       cleanup();
     }
-  });
-
-  it("remembers the last toggle choice for the PRs entry and #prs", async () => {
-    await renderTabs();
-    fireEvent.click(item("prs"));
-    expect(side("mine").getAttribute("aria-selected")).toBe("true");
-    fireEvent.click(side("others"));
-    expect(screen.getByText("Docs pass")).toBeTruthy();
-    fireEvent.click(item("home"));
-    fireEvent.click(item("prs"));
-    expect(side("others").getAttribute("aria-selected")).toBe("true");
-    cleanup();
-    window.history.replaceState(null, "", "/#prs");
-    await renderTabs();
-    expect(side("others").getAttribute("aria-selected")).toBe("true");
-    expect(screen.getByRole("tab", { name: /Others' PRs/ }).textContent).toContain("2");
-    expect(screen.getByRole("tab", { name: /My PRs/ }).textContent).toContain("0");
   });
 
   it("follows a hash change, and an unknown hash means Home", async () => {
@@ -173,23 +151,6 @@ describe("Left nav", () => {
       window.dispatchEvent(new HashChangeEvent("hashchange"));
     });
     expect(current()).toEqual(["home"]);
-  });
-
-  it("Reviews and Others' PRs are one list: Others' PRs on the PRs tab, with the review requests grouped first", async () => {
-    await renderTabs();
-    fireEvent.click(item("prs"));
-    fireEvent.click(side("others"));
-    expect(window.location.hash).toBe("#prs");
-    expect(screen.getByRole("heading", { name: "PRs" })).toBeTruthy();
-    expect(screen.getByRole("region", { name: "Your review requested" })).toBeTruthy();
-    expect(screen.getByText("api #12")).toBeTruthy();
-    // The old #reviews link lands on the merged tab.
-    await act(async () => {
-      window.location.hash = "#reviews";
-      window.dispatchEvent(new HashChangeEvent("hashchange"));
-    });
-    expect(current()).toEqual(["prs"]);
-    expect(side("others").getAttribute("aria-selected")).toBe("true");
   });
 
   it("lets the sidebar width be restored from storage and exposes a drag handle", async () => {

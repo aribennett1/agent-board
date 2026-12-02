@@ -73,7 +73,7 @@ let posted: Record<string, unknown>[];
 beforeEach(() => {
   vi.resetModules();
   window.localStorage.clear();
-  window.location.hash = "#reviews";
+  window.location.hash = "";
   posted = [];
   (window as unknown as { webkitSpeechRecognition?: unknown }).webkitSpeechRecognition = FakeRecognition;
   vi.stubEnv("ACTION_BOARD_WEBHOOK_CONFIGURED", "1");
@@ -97,19 +97,11 @@ afterEach(() => {
   window.location.hash = "";
 });
 
-const rowOf = (title: string | RegExp) => screen.getByText(title).closest("li")!;
 
 describe("reply thread", () => {
-  it("lists the PR on Others' PRs and puts its open reply question on Home, never in the tab", async () => {
+  it("shows the teammate PR's open reply question on Home", async () => {
     const { default: Tabs } = await import("../src/Tabs");
     render(<Tabs />);
-    expect(screen.getByRole("region", { name: "Your review requested" })).toBeTruthy();
-    expect(within(rowOf("Standard hours fix")).getByText("app #203")).toBeTruthy();
-    expect(within(rowOf("Docs pass")).getByText("Waiting on author")).toBeTruthy();
-    window.location.hash = "";
-    await act(async () => {
-      window.dispatchEvent(new HashChangeEvent("hashchange"));
-    });
     expect(screen.getAllByText("What do you want to do?")[0]).toBeTruthy();
   });
 
@@ -129,7 +121,7 @@ describe("reply thread", () => {
 });
 
 describe("free text with a mic on every option set", () => {
-  it("decision cards (even allowCustom false), plan questions and review comments all take typed or spoken text", async () => {
+  it("decision cards (even allowCustom false) take typed or spoken text", async () => {
     window.location.hash = "#home";
     const { default: Tabs } = await import("../src/Tabs");
     render(<Tabs />);
@@ -142,15 +134,6 @@ describe("free text with a mic on every option set", () => {
     const d = posted.find((p) => p.event === "decision.answered")!;
     expect(d).toMatchObject({ answer: "custom", custom_text: "Neither, ask Sam" });
 
-    window.location.hash = "#reviews";
-    await act(async () => {
-      window.dispatchEvent(new HashChangeEvent("hashchange"));
-    });
-    const pr = rowOf("Standard hours fix");
-    fireEvent.click(within(pr).getByRole("button", { name: "Expand" }));
-    const comment = pr.querySelector<HTMLElement>("[data-comment-id=c1]")!;
-    expect(within(comment).getAllByRole("textbox").length).toBeGreaterThan(0);
-    expect(within(comment).getAllByRole("button", { name: "Voice typing" }).length).toBeGreaterThan(0);
   });
 });
 

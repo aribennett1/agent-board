@@ -3,8 +3,6 @@ import { useNow } from "./useNow";
 import { Markdown } from "./markdown";
 import { TIME_ZONE } from "./config";
 import { PR_DETAIL_PATH } from "./useLiveBoard";
-import { sortReviews } from "./reviewSort";
-import { ReviewSortLabels, useReviewSort } from "./ReviewSortControl";
 import { GhPrHead, GhPrRow, Labels } from "./GhPrRow";
 import type { Ticket } from "./data/types";
 import { SplitButton } from "./sendTo";
@@ -18,7 +16,7 @@ import type { MessageRecord } from "./delivery";
 import type { BoardItem } from "./messages";
 import { TicketTimeline } from "./TicketTimeline";
 import { isBoardBot, type BoardBot } from "./raisedBy";
-import { ago, elapsed, groupPlanner, groupMine, groupOthers, groupTickets, linesChanged, nudgeLabel, nudgeNote, nudgeReadyAt, priorityName, showNudge, ticketPrLine, type FeedMeta, type FeedPr, type FeedTicket, type Group } from "./liveLists";
+import { ago, elapsed, groupPlanner, groupMine, groupTickets, linesChanged, nudgeLabel, nudgeNote, nudgeReadyAt, priorityName, showNudge, ticketPrLine, type FeedMeta, type FeedPr, type FeedTicket, type Group } from "./liveLists";
 
 // My tickets, My PRs and Others' PRs: compact rows grouped under plain headings, filled by the server's own timer.
 // A row shows the facts on two lines; the chevron opens the description and anything left to address.
@@ -55,8 +53,6 @@ function Groups<T>({ groups, empty, row, head }: { groups: Group<T>[]; empty: st
   );
 }
 
-type PrExtras = { badge?: (p: FeedPr) => ReactNode; extra?: (p: FeedPr) => ReactNode };
-
 // A row from an older feed may carry only title, author, who and link: fill the repo and number from the link.
 const withRef = (p: FeedPr): FeedPr => {
   if (p.repo && p.number) return p;
@@ -90,7 +86,7 @@ function usePrDetail(p: FeedPr, open: boolean): { detail?: PrDetail; failed: boo
 }
 
 // The opened part of a row: failing checks, comments left to address, the description and the branch.
-function PrBody({ p, waiting, failed, others, x }: { p: FeedPr; waiting: boolean; failed: boolean; others: boolean; x: PrExtras }) {
+function PrBody({ p, waiting, failed }: { p: FeedPr; waiting: boolean; failed: boolean }) {
   const failing = p.checks?.failing ?? [];
   const unresolved = p.unresolved ?? [];
   return (
@@ -98,7 +94,7 @@ function PrBody({ p, waiting, failed, others, x }: { p: FeedPr; waiting: boolean
             {failing.length > 0 && <p className="live-fail">Failing checks: {failing.join(", ")}</p>}
             {unresolved.length > 0 && (
               <div className="live-threads">
-                <h4>{others ? "Open review comments" : "Comments left for you to address"} ({p.unresolved_count})</h4>
+                <h4>Comments left for you to address ({p.unresolved_count})</h4>
                 <ul>
                   {unresolved.map((u, i) => (
                     <li key={i}>
@@ -117,51 +113,32 @@ function PrBody({ p, waiting, failed, others, x }: { p: FeedPr; waiting: boolean
             ) : (
               <p className="live-empty">No description.</p>
             )}
-            {x.extra?.(p)}
             <p className="live-branch">{p.branch} → {p.base} · {linesChanged(p)}</p>
           </div>
   );
 }
 
-// One PR row for both tabs: the shared GitHub-style row (src/GhPrRow.tsx) and, when opened, the description and comments body.
-function PrRow({ p: raw, x, mine }: { p: FeedPr; x: PrExtras; mine: boolean }) {
+// One My PRs row: the shared GitHub-style row (src/GhPrRow.tsx) and, when opened, the description and comments body.
+function PrRow({ p: raw }: { p: FeedPr }) {
   const [open, setOpen] = useState(false);
   const lazy = usePrDetail(raw, open);
   const p = withRef(lazy.detail ? { ...raw, ...lazy.detail } : raw);
   return (
-    <GhPrRow p={p} open={open} onToggle={() => setOpen((o) => !o)} mine={mine} badge={x.badge?.(p)}>
-      <PrBody p={p} waiting={!!raw.detail_deferred && !lazy.detail} failed={lazy.failed} others={!mine} x={x} />
+    <GhPrRow p={p} open={open} onToggle={() => setOpen((o) => !o)}>
+      <PrBody p={p} waiting={!!raw.detail_deferred && !lazy.detail} failed={lazy.failed} />
     </GhPrRow>
   );
 }
 
-// On the PRs tab, `toggle` is the My PRs | Others' PRs switch: the heading becomes "PRs" and the toggle sits under it.
-export function MyPrs({ items, meta, toggle }: { items: FeedPr[]; meta?: FeedMeta; toggle?: ReactNode }) {
+export function MyPrs({ items, meta }: { items: FeedPr[]; meta?: FeedMeta }) {
   return (
     <div className="view live">
       <header className="view-head">
-        <h1>{toggle ? "PRs" : "My PRs"}</h1>
-        {toggle}
+        <h1>My PRs</h1>
         <p>Your open pull requests, and the comments others left for you to address.</p>
         <Source meta={meta} which="github" />
       </header>
-      <Groups groups={groupMine(items)} empty="No open PRs of yours." head={<GhPrHead />} row={(p) => <PrRow key={p.link} p={p} x={{}} mine />} />
-    </div>
-  );
-}
-
-export function OthersPrs({ items, meta, x = {}, toggle }: { items: FeedPr[]; meta?: FeedMeta; x?: PrExtras; toggle?: ReactNode }) {
-  const [sort, pickSort] = useReviewSort();
-  return (
-    <div className="view live">
-      <header className="view-head">
-        <h1>{toggle ? "PRs" : "Others' PRs"}</h1>
-        {toggle}
-        <p>Other people's open PRs waiting on your review, that QA drafted a review for, or that you are part of.</p>
-        <Source meta={meta} which="github" />
-        <ReviewSortLabels sort={sort} onPick={pickSort} />
-      </header>
-      <Groups groups={groupOthers(items).map((g) => ({ ...g, items: sortReviews(g.items, sort, (p) => ({ author: p.author, number: p.number })) }))} empty="No open PRs from others involve you." head={<GhPrHead />} row={(p) => <PrRow key={p.link} p={p} x={x} mine={false} />} />
+      <Groups groups={groupMine(items)} empty="No open PRs of yours." head={<GhPrHead />} row={(p) => <PrRow key={p.link} p={p} />} />
     </div>
   );
 }

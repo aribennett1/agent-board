@@ -26,7 +26,7 @@ describe("My PRs: who is it waiting on", () => {
   });
 
   it("the tab count is waiting on you plus needs someone, not the reviewers-only ones", () => {
-    expect(counts({ tickets: [], mine: [reviewers, ci, eric], others: [] })).toMatchObject({ mine: 3, mineNeeds: 2, mineEric: 1 });
+    expect(counts({ tickets: [], mine: [reviewers, ci, eric] })).toMatchObject({ mine: 3, mineNeeds: 2, mineEric: 1 });
   });
 
   it("a PR waiting on you is highlighted and links its card; blockers are an ordered list, no chips, stepper or counts", () => {

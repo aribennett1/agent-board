@@ -44,11 +44,3 @@ export function SortLabel({ k, sort, onPick }: { k: SortKey; sort: ReviewSort; o
     </button>
   );
 }
-
-export function ReviewSortLabels({ sort, onPick }: { sort: ReviewSort; onPick: (key: SortKey) => void }) {
-  return (
-    <span className="review-sort" role="group" aria-label="Sort review questions">
-      {LABELS.map((o) => <SortLabel key={o.key} k={o.key} sort={sort} onPick={onPick} />)}
-    </span>
-  );
-}

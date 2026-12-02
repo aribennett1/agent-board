@@ -302,17 +302,9 @@ try {
     await shot(s, `send-${theme}-full.png`);
     writeFileSync(resolve(outDir, `send-${theme}-box.json`), JSON.stringify(box));
 
-    await go(s, '#prs', theme);
-    // Default toggle may be "mine" or whatever was last stored in this profile.
-    await evalJs(s, `document.querySelector('[data-prs-side="mine"]')?.click(); true`);
-    await delay(200);
+    await go(s, '#mine', theme);
     await ready(s);
     await shot(s, `prs-mine-${theme}.png`);
-
-    await evalJs(s, `document.querySelector('[data-prs-side="others"]')?.click(); true`);
-    await delay(200);
-    await ready(s);
-    await shot(s, `prs-others-${theme}.png`);
 
     await go(s, '#planner', theme);
     await shot(s, `planner-${theme}.png`);

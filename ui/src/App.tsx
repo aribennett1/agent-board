@@ -1,4 +1,3 @@
-import { qaChipLabel } from "./prStatus";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { board as bundledBoard } from "./data/board";
 import { useStaleBundle } from "./staleBundle";
@@ -38,9 +37,7 @@ import { Conversation } from "./Conversation";
 import { Badge } from "./Badge";
 import { Notifications } from "./Notifications";
 import { ErrorBoundary } from "./ErrorBoundary";
-import { MyPrs, MyTickets, OthersPrs, PlannerTickets } from "./LiveLists";
-import { loadPrsToggle, type PrsSide } from "./prsTab";
-import { PrsToggle } from "./PrsToggle";
+import { MyPrs, MyTickets, PlannerTickets } from "./LiveLists";
 import { counts as feedCounts, plannerCount, type FeedPr, type FeedTicket } from "./liveLists";
 import { buildTopics, openCount, type Topic } from "./topics";
 import type { Ask, ReplyQuestion } from "./data/types";
@@ -100,8 +97,7 @@ const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(r
 const withoutPriority = ({ priority: _priority, ...rest }: Decision) => JSON.stringify(rest);
 
 // The left nav's destinations. #project is the project tab; the rest are board sections.
-// "prs" is the one PRs sidebar entry; it opens "mine" or "others" (whichever the toggle last showed).
-export type View = "conversation" | "home" | "tickets" | "planner" | "prs" | "mine" | "others" | "project" | "focus";
+export type View = "conversation" | "home" | "tickets" | "planner" | "mine" | "project" | "focus";
 
 type AppProps = {
   // Which section the main area shows. Missing: the classic one-page board with every section (used by tests).
@@ -130,7 +126,7 @@ const KIND_LABEL: Record<Kind, string> = { ticket: "Ticket", mypr: "My PR", pr: 
 const KIND_BACK: Record<Kind, { view: View; label: string }> = {
   ticket: { view: "home", label: "Home" },
   mypr: { view: "mine", label: "My PRs" },
-  pr: { view: "others", label: "Others' PRs" },
+  pr: { view: "home", label: "Home" },
   waiting: { view: "home", label: "Home" },
   decision: { view: "home", label: "Home" },
 };
@@ -798,7 +794,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
 
         <main className="shell">
           {renderNeeds(false)}
-          <GlanceStrip glance={board.glance} renderMessage={renderMessage} ownerOf={ownerOfPr} />
+          <GlanceStrip glance={board.glance} renderMessage={renderMessage} />
         </main>
 
         {footer}
@@ -1029,12 +1025,11 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
   };
 
   // Sidebar badges and tab headers show only the Needs-you count. Zero means no badge.
-  const live = feedCounts({ tickets: board.glance.tickets, mine: board.glance.mine as unknown as FeedPr[] ?? [], others: board.glance.others as unknown as FeedPr[] ?? [] });
+  const live = feedCounts({ tickets: board.glance.tickets, mine: board.glance.mine as unknown as FeedPr[] ?? [] });
   const planner = plannerCount(board.glance.planner ?? []);
   const nav: { id: View; label: ReactNode; count?: number; urgent?: boolean }[] = [
     { id: "home", label: "Home", count: openQs, urgent: openQs > 0 },
-    // One PRs entry for both lists; its badge adds up the needs-you items of each.
-    { id: "prs", label: "PRs", count: live.mineNeeds + live.othersAsked },
+    { id: "mine", label: "My PRs", count: live.mineNeeds },
     { id: "planner", label: "Planner", count: planner.needs, urgent: planner.you > 0 },
     ...(project ? [{ id: "project" as const, label: projectLabel ?? "Project" }] : []),
   ];
@@ -1111,20 +1106,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
       );
     }
   }
-  const navRaw: View = view === "focus" ? (KIND_BACK[(focus ?? "").split("/")[0] as Kind]?.view ?? "home") : (view === "conversation" ? "home" : (view ?? "home"));
-  const navCurrent: View = navRaw === "mine" || navRaw === "others" ? "prs" : navRaw;
-  // The PRs tab's main panel: which list shows, and the wide My PRs | Others' PRs toggle above it.
-  const prsSide: PrsSide | null = view === "mine" || view === "others" ? view : view === "prs" ? loadPrsToggle() : null;
-  const prsToggle = prsSide && (
-    <PrsToggle
-      side={prsSide}
-      mine={(board.glance.mine ?? []).length}
-      others={(board.glance.others ?? []).length}
-      mineYou={live.mineEric}
-      othersAsked={live.othersAsked}
-      onPick={(s) => go(s)}
-    />
-  );
+  const navCurrent: View = view === "focus" ? (KIND_BACK[(focus ?? "").split("/")[0] as Kind]?.view ?? "home") : (view === "conversation" ? "home" : (view ?? "home"));
 
   return (
     <div className={sidebar.dragging ? "layout is-resizing" : "layout"} style={{ "--sidebar-width": `${sidebar.width}px` } as CSSProperties}>
@@ -1216,24 +1198,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
         {/* My tickets is hidden for now. Re-enable: add it back to the nav and BOARD_VIEWS, and set LINEAR_FEED_ENABLED. */}
         {view === "tickets" && <MyTickets items={(board.glance.tickets ?? []) as unknown as FeedTicket[]} meta={board.feed ?? undefined} />}
         {view === "planner" && <PlannerTickets items={board.glance.planner ?? []} linear={board.glance.planner_linear} note={{ onSend: sendPlannerNote, latest, webhookConfigured }} />}
-        {prsSide === "mine" && <MyPrs items={(board.glance.mine ?? []) as unknown as FeedPr[]} meta={board.feed ?? undefined} toggle={prsToggle} />}
-        {prsSide === "others" && <OthersPrs
-            toggle={prsToggle}
-            items={(board.glance.others ?? []) as unknown as FeedPr[]}
-            meta={board.feed ?? undefined}
-            x={{
-              badge: (p) => {
-                const d = reviewDrafts.get(`${p.repo}/${p.number}`);
-                const sum = d && draftSummary(d, reviewLocals);
-                const qa = qaChipLabel(sum || undefined);
-                return qa ? <span className="draft-chip">{qa}</span> : null;
-              },
-              extra: (p) => {
-                const d = reviewDrafts.get(`${p.repo}/${p.number}`);
-                return d ? <ReviewDrafts draft={d} locals={reviewLocals} onReview={onReview} /> : null;
-              },
-            }}
-          />}
+        {view === "mine" && <MyPrs items={(board.glance.mine ?? []) as unknown as FeedPr[]} meta={board.feed ?? undefined} />}
         {view === "project" && <div className="view">{project}</div>}
         {footer}
       </div>
@@ -1286,9 +1251,7 @@ function Row({ item, link, message, owner, extra, children }: { item: BoardItem;
   );
 }
 
-function GlanceStrip({ glance, renderMessage, ownerOf }: { glance: Board["glance"]; renderMessage: RenderMessage; ownerOf: (o: OtherPR) => BoardBot | undefined }) {
-  // Older files have no others list; treat it as empty.
-  const others = sortOthers(glance.others ?? []);
+function GlanceStrip({ glance, renderMessage }: { glance: Board["glance"]; renderMessage: RenderMessage }) {
   return (
     <aside className="glance">
       <Panel title="Waiting on others" count={glance.waiting.length}>
@@ -1296,14 +1259,6 @@ function GlanceStrip({ glance, renderMessage, ownerOf }: { glance: Board["glance
           <Row key={key} item={ref} link={w.link} message={renderMessage}>
             <span className="title">{w.title}</span>
             <span className="meta">{w.who}</span>
-          </Row>
-        ))}
-      </Panel>
-      <Panel title="Others' PRs with you" count={others.length}>
-        {keyed("others", others).map(({ key, item: o, ref }) => (
-          <Row key={key} item={ref} link={o.link} message={renderMessage} owner={ownerOf(o)}>
-            <span className="title">{o.title}</span>
-            <span className="meta">{`${o.author} · ${o.who}`}</span>
           </Row>
         ))}
       </Panel>

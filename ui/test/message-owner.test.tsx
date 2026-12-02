@@ -68,14 +68,12 @@ describe("MessageAssistant bot prop", () => {
 });
 
 describe("Message owner on glance rows", () => {
-  it("the glance lists say Message QA on review PRs and the global assistant on waiting, ticket and other PR rows", async () => {
+  it("the glance lists say the global assistant on waiting and ticket rows, and have no teammate PR rows", async () => {
     const { default: App } = await import("../src/App");
     render(<App />);
     const root = (section: string, id: string) => [...document.querySelectorAll<HTMLElement>(`[data-item-section="${section}"]`)].find((e) => e.dataset.itemId === id)!;
     const label = (el: HTMLElement) => within(el).getByRole("button", { name: /^Message / }).textContent;
-    expect(label(root("others", pr(30)))).toBe("Message QA");
-    expect(label(root("others", pr(31)))).toBe("Message QA");
-    expect(label(root("others", pr(40)))).toBe(`Message ${ASSISTANT_NAME}`);
+    expect(document.querySelector('[data-item-section="others"]')).toBeNull();
     expect(label(root("waiting", "waiting:vendor-reply-on-the-banner"))).toBe(`Message ${ASSISTANT_NAME}`);
     expect(label(root("tickets", "PROJ-5067"))).toBe(`Message ${ASSISTANT_NAME}`);
   });

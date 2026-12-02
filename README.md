@@ -50,12 +50,7 @@ The screenshots below use example data, not live work. Each view is shown in lig
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/prs-mine-dark.png">
-  <img alt="The PRs tab on My PRs, in GitHub's PR-list style, with the My PRs / Others' PRs toggle" src="docs/screenshots/prs-mine-light.png">
-</picture>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/prs-others-dark.png">
-  <img alt="The PRs tab on Others' PRs, with review status and waiting-on chips" src="docs/screenshots/prs-others-light.png">
+  <img alt="The My PRs tab, in GitHub's PR-list style" src="docs/screenshots/prs-mine-light.png">
 </picture>
 
 <picture>
@@ -86,8 +81,7 @@ The screenshots below use example data, not live work. Each view is shown in lig
 - The dev's messages in a thread show WhatsApp-style checks: one gray for saved, two gray for delivered, two blue for read.
 - The board refreshes every 10 seconds and when the tab is focused again, swapping in only what changed, and it waits if the dev is typing or the mic is on.
 - My PRs groups the dev's open pull requests and shows reason chips (changes requested, failing checks, unresolved comments), labels, comment count, lines changed, and a chevron that opens the description and open comments.
-- Others' PRs lists open PRs the dev was asked to review or is involved in, with the same chips and chevron.
-- The sidebar is Home, PRs, and Planner, plus a Project tab once it has data. PRs holds both lists behind a wide My PRs (n) | Others' PRs (n) toggle; its sidebar badge adds up the needs-you items of both, and the board remembers the last toggle choice. The URL is `#prs`; old `#mine`, `#my-prs`, `#others`, `#others-prs` and `#reviews` links open the PRs tab on the matching side. My tickets is hidden while Linear is off. `#conversation` and `#tickets` open Home.
+- The sidebar is Home, My PRs, and Planner, plus a Project tab once it has data; the My PRs badge counts only your PRs that wait on you. There is no tab for other people's PRs: every question a bot has about one is on Home (QA review cards, decisions, thread questions). The URL is `#mine`; old `#prs` and `#my-prs` links open My PRs, and old `#others`, `#others-prs` and `#reviews` links open Home. My tickets is hidden while Linear is off. `#conversation` and `#tickets` open Home.
 
 ## Stack
 
@@ -116,7 +110,7 @@ The board uses the box's existing `gh` login. Telemetry for it is the `review_au
 
 ## Feed
 
-`src/feed.ts` fills the My PRs and Others' PRs tabs itself. Every two minutes it runs a read-only `gh` GraphQL search, `org:ROWSHR` only, and stores the result in the `ui_feed` table. The UI reads it from `GET /__ab/board`. `POST /__ab/feed/refresh` runs a fetch now (rate-limited to once per 15 seconds). Linear is off (`LINEAR_FEED_ENABLED` in `src/feed.ts`); the My tickets tab is hidden.
+`src/feed.ts` fills the My PRs tab (and the teammate-PR data Home uses) itself. Every two minutes it runs a read-only `gh` GraphQL search, `org:ROWSHR` only, and stores the result in the `ui_feed` table. The UI reads it from `GET /__ab/board`. `POST /__ab/feed/refresh` runs a fetch now (rate-limited to once per 15 seconds). Linear is off (`LINEAR_FEED_ENABLED` in `src/feed.ts`); the My tickets tab is hidden.
 
 ## Routing
 

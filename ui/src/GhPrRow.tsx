@@ -2,13 +2,11 @@ import { useEffect, useState, type ReactNode } from "react";
 import { CollapseChevron } from "./collapse";
 import { prRef } from "./others";
 import { weekdayTimeET } from "./stamp";
-import { ago, isQaDrafted, isReviewRequested, type FeedLabel, type FeedPr, type FeedThread } from "./liveLists";
+import { ago, type FeedLabel, type FeedPr, type FeedThread } from "./liveLists";
 import { reviewerFaces, reviewerTitle, type ReviewerFace as ReviewerFaceData } from "./reviewerRings";
 import { HelpKey } from "./HelpKey";
 import { waitRank } from "../../src/my-pr-status";
 import { waitPhrase } from "./waitPhrase";
-import { ReviewStatusBadge } from "./PrStatus";
-import { waitingOn } from "./prStatus";
 import type { TimelineEvent } from "../../src/timeline-event";
 
 export { waitPhrase };
@@ -194,19 +192,18 @@ export function GhPrHead() {
   );
 }
 
-/** One PR row, shared by My PRs (mine) and Others' PRs. `badge` is the extra chip an Others' row carries (QA). */
-export function GhPrRow({ p, open, onToggle, mine, badge, children }: { p: FeedPr; open: boolean; onToggle: () => void; mine: boolean; badge?: ReactNode; children?: ReactNode }) {
-  const s = mine ? p.my_status : undefined;
+/** One My PRs row. */
+export function GhPrRow({ p, open, onToggle, children }: { p: FeedPr; open: boolean; onToggle: () => void; children?: ReactNode }) {
+  const s = p.my_status;
   const live = (s?.blockers ?? []).filter((b) => !b.contradicted);
   const first = live[0];
   const draft = p.state === "draft";
   const faces = reviewerFaces(p);
   const unanswered = splitThreads(p.threads ?? []).open.length;
   const rank = s ? waitRank(s) : 2;
-  const other = !mine && p.pr_status ? waitingOn(p.pr_status) : undefined;
-  const ticket = mine ? p.ticket : undefined;
+  const ticket = p.ticket;
   return (
-    <li className={`live-row ghpr${mine ? " mypr" : ""}${open ? " open" : ""}${s ? ` wait-row-${["eric", "other", "calm"][rank]}` : ""}`} data-pr={`${p.repo}/${p.number}`}>
+    <li className={`live-row ghpr mypr${open ? " open" : ""}${s ? ` wait-row-${["eric", "other", "calm"][rank]}` : ""}`} data-pr={`${p.repo}/${p.number}`}>
       <div className="ghpr-grid">
         <button type="button" className="chev-btn row-chev" aria-expanded={open} aria-label={open ? "Collapse" : "Expand"} onClick={onToggle}>
           <span className="chev" aria-hidden="true" />
@@ -221,10 +218,7 @@ export function GhPrRow({ p, open, onToggle, mine, badge, children }: { p: FeedP
           <div className="ghpr-l2">
             <span>{prRef(p.link) ?? `${p.repo} #${p.number}`}</span>
             <span>{p.author} opened {ago(p.created_at ?? p.updated_at)}</span>
-            {!mine && !isReviewRequested(p) && <span className={isQaDrafted(p) ? "strong" : undefined}>{p.who}</span>}
             <Ci p={p} />
-            {!mine && p.pr_status && <ReviewStatusBadge status={p.pr_status} />}
-            {badge}
           </div>
         </div>
         <div className="ghpr-cmts" data-col="comments" title={`${p.comments ?? 0} comments`}>
@@ -242,10 +236,8 @@ export function GhPrRow({ p, open, onToggle, mine, badge, children }: { p: FeedP
           </span>
         </div>
         <div className="ghpr-wait" data-col="waiting">
-          {mine ? (first
+          {first
             ? <b className={`ghpr-pill w-${first.who} mypr-wait`} title={first.label}><Link href={first.link}>{waitPhrase(first, p.other_requested)}</Link></b>
-            : <span className="muted">{DASH}</span>) : other
-            ? <span className="ghpr-pill w-other" title={[other.main, ...other.rest].join(" · ")}>{other.main}</span>
             : <span className="muted">{DASH}</span>}
         </div>
         <div className="ghpr-upd muted" data-col="updated">{ago(p.updated_at)}</div>
@@ -253,23 +245,21 @@ export function GhPrRow({ p, open, onToggle, mine, badge, children }: { p: FeedP
       {open && (
         <div className="ghpr-expand">
           <CommentsTable p={p} />
-          {mine && (
-            <table className="ghpr-kv">
-              <tbody>
-                {(live.length > 0 || s?.unattended || s?.stalled) && (
-                  <tr>
-                    <th>Blocking merge</th>
-                    <td className="mypr-block">
-                      {live.length > 0 && <ol>{live.map((b, i) => <li key={i} className={`who-${b.who}`}><Link href={b.link}>{b.label}</Link></li>)}</ol>}
-                      {s?.unattended && <span className="wait-stalled">Nothing will move this. {s.unattended.reason}</span>}
-                      {s?.stalled && <span className="wait-stalled">Stalled: nothing for {ago(s.stalled.since).replace(" ago", "")}</span>}
-                    </td>
-                  </tr>
-                )}
-                <tr><th>Timeline</th><td><Timeline p={p} /></td></tr>
-              </tbody>
-            </table>
-          )}
+          <table className="ghpr-kv">
+            <tbody>
+              {(live.length > 0 || s?.unattended || s?.stalled) && (
+                <tr>
+                  <th>Blocking merge</th>
+                  <td className="mypr-block">
+                    {live.length > 0 && <ol>{live.map((b, i) => <li key={i} className={`who-${b.who}`}><Link href={b.link}>{b.label}</Link></li>)}</ol>}
+                    {s?.unattended && <span className="wait-stalled">Nothing will move this. {s.unattended.reason}</span>}
+                    {s?.stalled && <span className="wait-stalled">Stalled: nothing for {ago(s.stalled.since).replace(" ago", "")}</span>}
+                  </td>
+                </tr>
+              )}
+              <tr><th>Timeline</th><td><Timeline p={p} /></td></tr>
+            </tbody>
+          </table>
           {children}
         </div>
       )}

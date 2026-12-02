@@ -5,10 +5,11 @@ import { ProjectTab, ProjectTabLabel } from "./ProjectTab";
 import { useLiveProject } from "./useLiveBoard";
 import { OfflineBanner } from "./OfflineBanner";
 import type { Project } from "./data/types";
-import { isOldPrsHash, loadPrsToggle, prsSideOfHash, savePrsToggle } from "./prsTab";
 
-const BOARD_VIEWS: View[] = ["home", "mine", "planner", "others"]; // "tickets" is hidden for now; add it back with LINEAR_FEED_ENABLED to restore My tickets.
+const BOARD_VIEWS: View[] = ["home", "mine", "planner"]; // "tickets" is hidden for now; add it back with LINEAR_FEED_ENABLED to restore My tickets.
 const views = (project: Project | null): View[] => (project && hasProject(project) ? [...BOARD_VIEWS, "project"] : BOARD_VIEWS);
+// Old hashes and the view they open; the URL is rewritten to the new name.
+const REDIRECTS: Record<string, View> = { assistant: "home", conversation: "home", tickets: "home", waiting: "home", "": "home", others: "home", "others-prs": "home", reviews: "home", prs: "mine", "my-prs": "mine" };
 const FOCUS_KINDS = ["ticket", "mypr", "pr", "waiting", "decision"];
 
 type Route = { view: View; focus?: string };
@@ -21,11 +22,8 @@ const fromHash = (project: Project | null = null): Route => {
   const slash = h.indexOf("/");
   if (slash > 0 && FOCUS_KINDS.includes(h.slice(0, slash)) && h.length > slash + 1) return { view: "focus", focus: h };
   const allowed = views(project);
-  // My PRs and Others' PRs share one PRs tab: #prs opens the last toggle choice; old #mine/#my-prs/#others/#others-prs/#reviews links pick the side.
-  const side = prsSideOfHash(h);
-  if (side) return { view: side };
-  // Retired tabs keep their links: Conversation, Dr. Assistant, and the old My tickets routes all open Home; Reviews is part of Others' PRs; #notifications is the sidebar feed.
-  const name = h === "assistant" || h === "conversation" || h === "tickets" || h === "waiting" || h === "" ? "home" : h;
+  // Retired tabs keep their links: Conversation, Dr. Assistant, and the old My tickets routes all open Home; the Others' PRs tab is gone (#others, #others-prs, #reviews open Home: its questions live there); #prs and #my-prs open My PRs.
+  const name = REDIRECTS[h] ?? h;
   return { view: allowed.includes(name as View) ? (name as View) : "home" };
 };
 
@@ -46,29 +44,21 @@ export default function Tabs() {
     return () => window.removeEventListener("hashchange", onHash);
   }, [project]);
 
-  // Old Conversation / My tickets hashes land on Home and the URL follows. Old My PRs / Others' PRs links
-  // land on the PRs tab with that side picked (and remembered), and the URL becomes #prs.
+  // Old hashes (see REDIRECTS) land on their view and the URL follows.
   useEffect(() => {
     const h = decodeURIComponent(window.location.hash.slice(1));
-    const { pathname, search } = window.location;
-    if (h === "conversation" || h === "tickets" || h === "waiting") {
-      window.history.replaceState(window.history.state, "", `${pathname}${search}#home`);
-    } else if (isOldPrsHash(h) && (route.view === "mine" || route.view === "others")) {
-      savePrsToggle(route.view);
-      window.history.replaceState(window.history.state, "", `${pathname}${search}#prs`);
+    const to = h && REDIRECTS[h];
+    if (to) {
+      const { pathname, search } = window.location;
+      window.history.replaceState(window.history.state, "", `${pathname}${search}#${to}`);
     }
   }, [route.view, route.focus]);
 
-  const select = (picked: View) => {
-    // The PRs entry reopens the last toggle choice; picking a side (the toggle) remembers it.
-    const next: View = picked === "prs" ? loadPrsToggle() : picked;
-    if (next === "mine" || next === "others") savePrsToggle(next);
-    const sameTab = (route.view === "mine" || route.view === "others") && (next === "mine" || next === "others");
+  const select = (next: View) => {
     setRoute({ view: next });
     const { pathname, search } = window.location;
-    const hash = next === "mine" || next === "others" ? "prs" : next;
-    window.history.replaceState(window.history.state, "", next === "home" ? pathname + search + "#home" : `#${hash}`);
-    if (!sameTab) window.scrollTo?.(0, 0);
+    window.history.replaceState(window.history.state, "", next === "home" ? pathname + search + "#home" : `#${next}`);
+    window.scrollTo?.(0, 0);
   };
   const focus = (f: string) => {
     setRoute({ view: "focus", focus: f });
