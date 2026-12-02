@@ -393,7 +393,8 @@ function refusalNotice(msg, rule) {
 const refusalWake = (msg, rule) => { reportFailureDetached({ kind: "refusal", ref: (process.env.AGENT_BOT?.trim() || "unknown") + ":" + cmd, error: "rule " + rule + ": " + msg }, DB_PATH); };
 // ab raise --check: lint only, no write, no failure wake, no refusal notice. A bot runs it before the real raise so a
 // card shape mistake never reaches Eric's feed or wakes triage (Engineer raise refused 3 times on Dec 2 2026, 10:15 AM ET).
-const CHECK_ONLY = ["raise", "assistant", "slack-draft"].includes(process.argv[2]) && process.argv.slice(3).includes("--check");
+// say/notify take --check too (Grok Bot say refused for "unexpected argument --check", Dec 2 2026 11:50 AM ET).
+const CHECK_ONLY = ["raise", "assistant", "slack-draft", "say", "notify"].includes(process.argv[2]) && process.argv.slice(3).includes("--check");
 const die = (code, msg, rule) => { if (CHECK_ONLY) { console.error("ab: " + msg); console.log(JSON.stringify({ ok: false, check: true, rule: rule ?? null, error: msg })); process.exit(code === 0 ? 0 : 1); } if (rule) { setRefusalRule(rule); refusalWake(msg, rule); } console.error("ab: " + msg); if (rule && code === 2) refusalNotice(msg, rule); process.exit(code); };
 const notPostedMsg = (msg) => /^NOT POSTED\b/.test(msg) ? msg : "NOT POSTED: " + msg;
 const dieRefuse = (code, msg, rule) => die(code, notPostedMsg(msg), rule);
@@ -877,6 +878,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     footer: "Also on your Action Board: http://" + HOST + ":" + PORT + (asAssistant ? "/#assistant" : "") + " (" + d.id + ")" } }, null, 2));
 } else if (cmd === "say" || cmd === "notify") {
   const sayCmd = cmd; // notify is an alias of say: one code path
+  if (CHECK_ONLY) args.splice(args.indexOf("--check"), 1);
   // ab say|notify --bot <name> --text "..." [--ref <card id, PR/ticket link, or wake item key>] [--next "1:15 PM ET"]: a bot's response that needs no answer, stored as a sidebar
   // NOTIFICATION (the same ui_notifications row and lifecycle as ab notify, plus a title when one fits). Never a card, never waits on Eric.
   const NO_QUESTION = ["--options", "--option", "--question", "--multi", "--multiSelect", "--allow-custom", "--priority", "--what-happens-after", "--context"];
@@ -921,6 +923,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     else if (parsed.kind === "item") storedRef = parsed.key;
     else storedRef = parsed.stored;
   }
+  if (CHECK_ONLY) { console.log(JSON.stringify({ ok: true, check: true, chars: text.length, note: "passes the " + sayCmd + " rules; nothing written. Run the same command without --check to post." })); process.exit(0); }
   lock();
   const f = load();
   if (sayRef !== undefined) {
