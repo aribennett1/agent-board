@@ -408,6 +408,10 @@ export function postApprovalError(d: any) {
     (isPrItem && /\bapprove\b/i.test(qAndOpts));
   const perFindingErr = perFindingReviewError(d);
   if (perFindingErr) return perFindingErr;
+  // Bot-setup cards (no group, or group "bots"/"setup") with no PR link are about the board itself, so words like
+  // "PR", "comment" or "reply" there never mean a GitHub post (Grok Bot raise refused, Dec 1 8:01 PM, grok-pr-merge-blockers).
+  const isSetupCard = isBlank(d.group) || /^(?:bots|setup)$/i.test(String(d.group).trim());
+  if (isSetupCard && !isPrItem && !hasThumb && d.answers_comment === undefined && d.post_text === undefined) return null;
   if (!hasThumb && !asksPost) return null;
   if (Array.isArray(d.post_comments) && d.post_comments.length > 0 && !hasThumb) return null;
   if (Array.isArray(d.options) && d.options.some((o: any) => !isBlank(o?.post_text)) && !hasThumb) return null;
