@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { nudgePrompt, TaskTable, titleAfterRef } from "../src/TaskTable";
+import { nudgePrompt, nextText, TaskTable, titleAfterRef } from "../src/TaskTable";
 import { INFLIGHT_DEFAULT, INFLIGHT_KEY } from "../src/inflightHeight";
 import type { TaskRow } from "../src/data/types";
 
@@ -234,6 +234,15 @@ describe("TaskTable", () => {
       expect(nudgePrompt(stuck, NOW)).toBe("Engineer: #2095 review has had no reply since the wake, 14h 38m ago. Continue from where you left off, or post an update on the board.");
       const planner = row("t", "stuck", { id: "ticket:ROWS-9001", bot: "Planner", ref: "ROWS-9001", title: "Bank activity", next: { who: "You", label: "Planner was woken 9:05 AM and hasn't replied" }, at: iso(30) });
       expect(nudgePrompt(planner, NOW)).toBe("Planner: ROWS-9001 Bank activity is stuck (Planner was woken 9:05 AM and hasn't replied), last update 30m ago. Continue from where you left off, or post an update on the board.");
+    });
+
+    it("a You row shows You, never auto-nudged, even if a stale label slipped onto it", () => {
+      expect(nextText({ state: "you", next: { who: "You", label: "auto-nudged 0×, next at 1:15 PM" } })).toBe("You");
+      expect(nextText({ state: "you", next: { who: "You", label: "" } })).toBe("You");
+      expect(nextText({ state: "working", next: { who: "", label: "auto-nudged 1×, next at 1:15 PM" } })).toBe("auto-nudged 1×, next at 1:15 PM");
+      render(<TaskTable rows={[row("q", "you", { title: "5 cards waiting on you", next: { who: "You", label: "auto-nudged 0×, next at 1:15 PM" } })]} now={NOW} />);
+      expect(screen.getByText("You")).toBeTruthy();
+      expect(screen.queryByText(/auto-nudged/)).toBeNull();
     });
 
     it("shows Nudge on stuck rows and on wake rows still in automatic re-wakes, not on a failed delivery or a plain working row", () => {

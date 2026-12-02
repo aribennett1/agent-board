@@ -221,7 +221,7 @@ export function boardFeed(db: DatabaseSync, planner?: PlannerGlanceConfig, now: 
   const watchSynced = (db.prepare("SELECT value FROM pr_watch_meta WHERE key = 'last_sync'").get() as { value: string } | undefined)?.value ?? null;
   const feed = f ? { fetched_at: f.fetched_at, github: f.github, linear: f.linear, watch_synced_at: watchSynced } : null;
   const decisions = [...(Array.isArray(b.decisions) ? b.decisions : []), ...derivedDecisions(db)];
-  return { ...b, ...(Array.isArray(b.reviews) ? { reviews: b.reviews.map(({ card: _card, ...r }: Json) => r) } : {}), glance, feed, ...(Array.isArray(b.asks) ? { asks: asksWithStatus(db, b.asks) } : {}), decisions, project: doc(db, 'project') ?? EMPTY_PROJECT(), notifications, bot_status: botStatus(db), task_table: taskTableOf(db, { decisions, details: b.details }, glance, now) };
+  return { ...b, ...(Array.isArray(b.reviews) ? { reviews: b.reviews.map(({ card: _card, ...r }: Json) => r) } : {}), glance, feed, ...(Array.isArray(b.asks) ? { asks: asksWithStatus(db, b.asks) } : {}), decisions, project: doc(db, 'project') ?? EMPTY_PROJECT(), notifications, bot_status: botStatus(db), task_table: taskTableOf(db, { decisions, details: b.details, asks: b.asks, stamps: b.stamps, heads: b.heads }, glance, now) };
 }
 
 export { deliveryLogEntry };

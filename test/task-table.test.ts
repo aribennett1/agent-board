@@ -70,6 +70,43 @@ test('waiting on you: 3 groups for one bot collapse to one row with N cards, new
   assert.equal(table(withProgress)[0].progress, 'Working through them');
 });
 
+test('waiting on you: Home and In flight share one your-turn rule — a review card with every finding settled, or a SHA-stale card, is not counted', () => {
+  const settled = card('qa-settled-drafts', {
+    title: 'Review comments for #9',
+    question: 'Which comments should be posted inline on GitHub?',
+    group: '#9',
+    post_comments: [{ n: 1, label: '#1 c1', path: 'a.php', line: 2, status: 'posted', answered: { action: 'post', at: ago(10) } }],
+  });
+  const stale = card('qa-stale-drafts', {
+    title: 'Review comments for #8',
+    question: 'Which comments should be posted?',
+    group: '#8',
+    sha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  });
+  const open = card('qa-open-drafts', {
+    title: 'Review comment for #7',
+    question: 'Should the #7 scope comment be posted inline on GitHub?',
+    group: '#7',
+    post_comments: [{ n: 1, label: '#1 c8', path: 'b.php', line: 4, body: 'still open', context: 'why' }],
+  });
+  const rows = taskTableOf(mk([settled, stale, open]).db, {
+    decisions: [settled, stale, open], details: {}, asks: [],
+    stamps: { '#8': 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' },
+  }, {}, NOW);
+  assert.equal(rows.length, 1);
+  assert.deepEqual([rows[0].id, rows[0].bot, rows[0].title, rows[0].link], ['you:QA', 'QA', 'Review comment for #7', '#decision/qa-open-drafts']);
+  assert.deepEqual(rows[0].next, { who: 'You', label: '' });
+});
+
+test('waiting on you: a You row never shows auto-nudged, even when a wake for one of its cards is still retrying', () => {
+  const m = mk([card('qa-open1', { title: 'Open card' })]);
+  target(m.db, 'QA', { item_key: 'decision:qa-open1', label: 'Open card', retries: 0, at: ago(10), link: '#decision/qa-open1' });
+  const you = table(m).find((r) => r.state === 'you');
+  assert.ok(you);
+  assert.deepEqual(you.next, { who: 'You', label: '' });
+  assert.ok(!(you.next?.label ?? '').startsWith('auto-nudged'));
+});
+
 test('My PRs: blocker maps to a state, first non-contradicted blocker wins, ready with none is done, otherwise skipped', () => {
   const blk = (who: string, extra: Record<string, unknown> = {}) => ({ who, label: `${who} label`, ...extra });
   const mine = [

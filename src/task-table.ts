@@ -1,7 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { BOARD_BOTS, raisedByOf, type BoardBot } from '../ui/src/raisedBy.ts';
 import { waitPhrase } from '../ui/src/waitPhrase.ts';
-import { isHomeQuestion, isYourTurn } from './card-lifecycle.ts';
+import { isHomeQuestion } from './card-lifecycle.ts';
+import { withSettled } from './board-view.ts';
+import { needsYou, staleContext } from './ui-modules.ts';
 import { lastTaskNudges } from './board-nudge.ts';
 import { lastNudges } from './planner-glance.ts';
 import { latestStatus, ms, openTargets, signedOff, threadEntries, type Entry, type Json } from './bot-status.ts';
@@ -23,6 +25,10 @@ export type TaskRow = {
 export type TaskTableInput = {
   now: Date;
   decisions: Json[]; details: Json;
+  /** Asks and SHA stamps/heads: same your-turn inputs Home and the QA list use (withSettled + needsYou). */
+  asks?: Json[];
+  stamps?: Record<string, string>;
+  heads?: Record<string, string>;
   mine: Json[]; planner: Json[];
   /** Open wake_targets plus recent gave-up ones. */
   targets: Json[];
@@ -51,8 +57,21 @@ const ticketRef = (s: unknown) => /^(?:ticket:)?([A-Za-z]+-\d+)$/.exec(String(s 
 const prRef = (link: unknown) => { const n = /\/pull\/(\d+)/.exec(String(link ?? ''))?.[1]; return n ? `#${n}` : null; };
 const keysOf = (link: string | null, ref: string | null, ...more: string[]) => [...(link ? [`link:${link}`] : []), ...(ref ? [`ref:${ref}`] : []), ...more];
 
+/** Cards In flight counts as waiting on Eric: the same rule Home and the QA list use. */
+export function yourTurnCards(i: Pick<TaskTableInput, 'decisions' | 'asks' | 'stamps' | 'heads'>): Json[] {
+  return (needsYou(withSettled({ decisions: i.decisions ?? [], asks: i.asks ?? [] }), {}, staleContext({ stamps: i.stamps, heads: i.heads })) as Json[])
+    .filter((d) => isHomeQuestion(d) && d.section !== 'assistant');
+}
+
+/** A You row never carries an auto-nudge line. That line belongs on a wake follow-through row. */
+export function youNext(next: TaskRow['next'] | undefined): TaskRow['next'] {
+  if (next?.label?.startsWith('auto-nudged')) return { who: next.who || 'You', label: '' };
+  return next ?? { who: 'You', label: '' };
+}
+
 export function taskTable(i: TaskTableInput): TaskRow[] {
   const now = i.now.getTime();
+  const yourTurn = yourTurnCards(i);
   // The newest `--progress` line per thread key.
   const progressOf = new Map<string, { text: string; at: string }>();
   for (const [key, d] of Object.entries<Json>(i.details ?? {})) {
@@ -66,10 +85,9 @@ export function taskTable(i: TaskTableInput): TaskRow[] {
   const add = (r: Omit<Internal, 'progress' | 'at'> & { progress?: string | null; at?: (string | null | undefined)[] }, p?: { text: string; at: string }) =>
     rows.push({ ...r, progress: p?.text ?? r.progress ?? null, at: newest(p?.at, ...(r.at ?? [])) });
 
-  // 1. Waiting on you: one row per bot.
+  // 1. Waiting on you: one row per bot. Same cards Home / the QA list would show as his turn.
   const groups = new Map<string, { bot: BoardBot; group: string; cards: Json[] }>();
-  for (const d of i.decisions) {
-    if (!d || !isHomeQuestion(d) || !isYourTurn(d) || d.superseded_by || d.settled || d.section === 'assistant') continue;
+  for (const d of yourTurn) {
     const bot = raisedByOf(d, i.details);
     if (!bot) continue;
     const group = String(d.group || `decision:${d.id}`);
@@ -207,7 +225,7 @@ export function taskTable(i: TaskTableInput): TaskRow[] {
   }
   return merged
     .sort((a, b) => ORDER.indexOf(a.state) - ORDER.indexOf(b.state) || ms(b.at) - ms(a.at))
-    .map(({ keys: _keys, ...r }) => r);
+    .map(({ keys: _keys, ...r }) => r.state === 'you' ? { ...r, next: youNext(r.next) } : r);
 }
 
 /** Reads the rows taskTable needs: `board` is the live board (decisions already include the derived ones). */
@@ -215,7 +233,11 @@ export function taskTableOf(db: DatabaseSync, board: Json, glance: Json, now: Da
   const gaveUp = db.prepare("SELECT key, bot, kind, item_key, label, link, woken_at, retries, state, wake_kind FROM wake_targets WHERE state = 'gave-up' AND woken_at > ?").all(new Date(now.getTime() - STUCK_GAVE_UP_MS).toISOString()) as Json[];
   const outbox = db.prepare("SELECT id, bot, state, last_error, updated_at, completed_at FROM wake_outbox WHERE completed_at IS NULL AND state = 'failed'").all() as Json[];
   const targets = [...openTargets(db), ...gaveUp];
-  const rows = taskTable({ now, decisions: board.decisions ?? [], details: board.details ?? {}, mine: glance.mine ?? [], planner: glance.planner ?? [], targets, outbox, entries: threadEntries(db) });
+  const rows = taskTable({
+    now, decisions: board.decisions ?? [], details: board.details ?? {},
+    asks: board.asks ?? [], stamps: board.stamps, heads: board.heads,
+    mine: glance.mine ?? [], planner: glance.planner ?? [], targets, outbox, entries: threadEntries(db),
+  });
   const byRow = lastTaskNudges(db), byTicket = lastNudges(db);
   return rows.map((r) => {
     const at = [byRow.get(`id:${r.id}`), r.ref ? byRow.get(`ref:${r.bot}|${r.ref}`) : undefined, r.id.startsWith('ticket:') ? byTicket.get(`${r.ref}|${r.bot}`) : undefined].filter((x): x is string => !!x).sort().pop();

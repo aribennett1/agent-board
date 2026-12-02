@@ -31,6 +31,13 @@ const ago = (iso: string, now: number) => { const e = elapsed(Math.max(0, now - 
 /** A wake follow-through row whose bot can be woken from here (stuck, or still in automatic re-wakes). Not a failed webhook delivery. */
 export const canNudge = (r: TaskRow) => !r.id.startsWith("outbox:") && (r.state === "stuck" || r.id.startsWith("wake:"));
 
+/** Next / blocked on text. A You row never shows an auto-nudge line. */
+export function nextText(r: Pick<TaskRow, "state" | "next">): string {
+  if (!r.next) return "—";
+  if (r.state === "you" && r.next.label.startsWith("auto-nudged")) return r.next.who || "You";
+  return [r.next.who, r.next.label].filter(Boolean).join(" — ") || "—";
+}
+
 /** The Nudge box's starting text: the bot, the PR or ticket, what is stuck and when the last wake was. */
 export function nudgePrompt(r: TaskRow, now: number): string {
   const rest = titleAfterRef(r.title, r.ref);
@@ -122,7 +129,7 @@ export function TaskTable({ rows = [], idle = [], now = Date.now() }: { rows?: r
                     <td className={`blocked ${NEXT_CLASS[r.state] ?? "blocked-wait"}`} title={nudgedAt ? `Last nudged ${weekdayTimeET(nudgedAt)}` : undefined}>
                       {recent ? <span className="task-nudged">Nudged {ago(recent, now)}</span>
                         : canNudge(r) && open !== r.id && <button type="button" className="btn small task-nudge" onClick={() => setOpen(r.id)}>Nudge</button>}
-                      {r.next ? [r.next.who, r.next.label].filter(Boolean).join(" — ") : "—"}
+                      {nextText(r)}
                     </td>
                     <td className="upd" title={valid(r.at) ? weekdayTimeET(r.at) : undefined}>{valid(r.at) ? elapsed(now - Date.parse(r.at)).replace("just now", "now") : "—"}</td>
                   </tr>
