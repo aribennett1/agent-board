@@ -318,6 +318,35 @@ export function retireAnswerAsks(board: Json, id: string): string[] {
   return out;
 }
 
+/** The --status values a bot reply on an answered card must carry (ab reply refuses one without, rule reply_needs_status). */
+export const REPLY_STATUSES = 'working, done, passed:assistant, passed:ops or waiting:<who> (waiting:eric puts the card back on his turn)';
+
+/**
+ * A bot reply on a card he already answered must say where things stand (--status), so a "waiting on you" never hides on a
+ * closed card (reviewer-rings sat 14 hours, Dec 2 2026). A reply that asks him a question (--question) already asks.
+ */
+export function replyStatusError(d: Json | null | undefined, status: unknown, question: unknown): string | null {
+  if (!d?.answer || str(status) || str(question)) return null;
+  return `card ${d.id} is already answered, so a reply on it needs --status: ${REPLY_STATUSES}`;
+}
+
+/**
+ * A bot reply tagged waiting:eric on an answered card puts the card back on his turn (Home and In flight) at `at`: the old
+ * answer moves to reopened.answer, its asks are retired (retireAnswerAsks) and updated_at / reraised_at move so an older
+ * answer or claim never closes the card again. His next answer closes it as usual. Only new replies do this, never history.
+ */
+export function reopenForEric(board: Json, d: Json | undefined, status: unknown, at: string): boolean {
+  if (!d?.answer || d.superseded_by || str(status).toLowerCase() !== 'waiting:eric') return false;
+  d.reopened = { at, answer: d.answer };
+  delete d.answer;
+  delete d.settled;
+  clearNote(d);
+  d.updated_at = at;
+  d.reraised_at = at;
+  retireAnswerAsks(board, d.id);
+  return true;
+}
+
 /**
  * Does a final claim made at `claimAt` (another client already answered this card id) still close the card as it is now?
  * A re-raise replaces the card (ab stamps reraised_at = now, and only a re-raise does: updated_at also moves on an
