@@ -75,6 +75,11 @@
   --fill-blue: #1d4ed8;
   --fill-purple: #7e22ce;
   --fill-yellow: #a16207;
+  --rev-ring-need: #cf222e;
+  --rev-ring-wait: #0969da;
+  --rev-need-rgb: 207, 34, 46;
+  --rev-badge-ok: #1a7f37;
+  --rev-badge-x: #cf222e;
   --qa-bg: #f3e8ff;
   /* Palette tokens: one per literal color the sheet used to hard-code (light values unchanged). */
   --c-067647: #067647;
@@ -196,6 +201,11 @@
   --high-bg: #2c1517;
   --high-text: #fca5a5;
   --high-line: #7f2d2d;
+  --rev-ring-need: #f85149;
+  --rev-ring-wait: #388bfd;
+  --rev-need-rgb: 248, 81, 73;
+  --rev-badge-ok: #2ea043;
+  --rev-badge-x: #f85149;
   --medium-bg: #2b2210;
   --medium-text: #f5c56b;
   --medium-line: #7a5d12;
@@ -2846,6 +2856,7 @@ a.item:hover {
 }
 @media (prefers-reduced-motion: reduce) {
   .mic-btn.listening { animation: none; }
+  .rev-face.ring-need { animation: none; }
 }
 
 /* The ticket and its plain-words summary, at the top of an item's details. */
@@ -3769,11 +3780,11 @@ table.tasks .nudge-box .composer-actions { display: flex; align-items: center; g
 
 /* PR lists in GitHub's style: a header bar, then one dense line per PR (src/GhPrRow.tsx). */
 .live-list.ghpr-list { border-radius: 6px; overflow: hidden; background: var(--surface); }
-.ghpr-head, .ghpr-grid { display: grid; grid-template-columns: 28px 20px minmax(0, 1fr) 96px 112px 150px 64px; gap: 0 8px; align-items: center; padding: 0 8px; }
+.ghpr-head, .ghpr-grid { display: grid; grid-template-columns: 28px 20px minmax(0, 1fr) 96px 156px 120px 64px; gap: 0 8px; align-items: center; padding: 0 8px; }
 .ghpr-head { list-style: none; height: 22px; background: var(--surface-2); border-bottom: 1px solid var(--border); font-size: 11px; font-weight: 600; color: var(--muted); }
 .ghpr-head .r, .ghpr-upd { text-align: right; }
 .live-row.ghpr { display: block; padding: 0; gap: 0; }
-.ghpr-grid { min-height: 32px; padding-top: 2px; padding-bottom: 2px; font-size: 12px; }
+.ghpr-grid { min-height: 40px; padding-top: 4px; padding-bottom: 4px; font-size: 12px; }
 .live-row.ghpr:hover .ghpr-grid, .live-row.ghpr.open .ghpr-grid { background: var(--surface-2); }
 .ghpr-grid .row-chev { padding: 4px; }
 .ghpr-state { display: block; }
@@ -3798,6 +3809,49 @@ table.tasks .nudge-box .composer-actions { display: flex; align-items: center; g
 .ghpr-av { width: 20px; height: 20px; border-radius: 50%; border: 2px solid var(--surface); background: var(--border); flex: none; box-sizing: border-box; }
 .ghpr-stack .ghpr-av + .ghpr-av { margin-left: -6px; }
 .ghpr-av.chg { border-color: var(--high-text); }
+
+/* Reviewer rings on the Approved column: pulsing red = needs Eric, still blue = waiting on them. */
+.rev-stack { display: inline-flex; align-items: center; }
+.rev-face {
+  position: relative;
+  display: inline-flex;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  padding: 2px;
+  border: 2.5px solid transparent;
+  box-sizing: border-box;
+  flex: none;
+  background: var(--surface);
+}
+.rev-stack .rev-face + .rev-face { margin-left: -4px; }
+.rev-av { width: 100%; height: 100%; border-radius: 50%; display: block; background: var(--border); object-fit: cover; }
+.rev-face.ring-need { border-color: var(--rev-ring-need); animation: rev-need-pulse 1.8s ease-in-out infinite; }
+.rev-face.ring-wait { border-color: var(--rev-ring-wait); }
+@keyframes rev-need-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(var(--rev-need-rgb), 0.55); }
+  50% { box-shadow: 0 0 0 5px rgba(var(--rev-need-rgb), 0.22); }
+}
+.rev-badge {
+  position: absolute;
+  right: -5px;
+  bottom: -5px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px solid var(--surface);
+  box-sizing: border-box;
+  z-index: 1;
+}
+.rev-badge.check { background: var(--rev-badge-ok); }
+.rev-badge.x { background: var(--rev-badge-x); }
+.rev-badge svg { display: block; }
+.live-row.ghpr:hover .rev-face, .live-row.ghpr.open .rev-face { background: var(--surface-2); }
+.live-row.ghpr:hover .rev-badge, .live-row.ghpr.open .rev-badge { border-color: var(--surface-2); }
+.rev-stack .ghpr-more { margin-left: 4px; width: 22px; height: 22px; }
 .ghpr-more { display: inline-flex; align-items: center; justify-content: center; font-size: 9px; font-weight: 700; color: var(--muted); }
 .ghpr-wait { min-width: 0; }
 .ghpr-pill { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; font-size: 11px; font-weight: 600; border-radius: 99px; padding: 1px 8px; color: var(--muted); background: var(--low-bg); }

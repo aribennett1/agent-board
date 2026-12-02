@@ -3,6 +3,7 @@ import { CollapseChevron } from "./collapse";
 import { prRef } from "./others";
 import { weekdayTimeET } from "./stamp";
 import { ago, isQaDrafted, isReviewRequested, type FeedLabel, type FeedPr, type FeedThread } from "./liveLists";
+import { reviewerFaces, reviewerTitle, type ReviewerFace as ReviewerFaceData } from "./reviewerRings";
 import { waitRank } from "../../src/my-pr-status";
 import { waitPhrase } from "./waitPhrase";
 import { ReviewStatusBadge } from "./PrStatus";
@@ -48,6 +49,28 @@ export function Labels({ labels }: { labels?: FeedLabel[] }) {
 const avatar = (login: string) => `https://github.com/${login}.png?size=40`;
 function Face({ login, title, cls }: { login: string; title: string; cls?: string }) {
   return <img className={`ghpr-av${cls ? ` ${cls}` : ""}`} src={avatar(login)} alt={login} title={title} loading="lazy" width={20} height={20} />;
+}
+
+const CHECK = "M9.54 3.2a.75.75 0 0 1 .06 1.06L5.6 8.7a.75.75 0 0 1-1.08.02L2.4 6.66a.75.75 0 0 1 1.06-1.06l1.52 1.52 3.5-3.86a.75.75 0 0 1 1.06-.06Z";
+const XMARK = "M3.2 2.7a.75.75 0 0 0-1.06 1.06L4.94 6.5 2.14 9.3A.75.75 0 1 0 3.2 10.36L6 7.56l2.8 2.8A.75.75 0 0 0 9.86 9.3L7.06 6.5l2.8-2.74A.75.75 0 0 0 8.8 2.7L6 5.44 3.2 2.7Z";
+
+function ReviewerFace({ face }: { face: ReviewerFaceData }) {
+  const title = reviewerTitle(face);
+  return (
+    <span className={`rev-face${face.ring ? ` ring-${face.ring}` : ""}`} data-ring={face.ring ?? undefined} data-review={face.review ?? undefined} title={title}>
+      <img className="rev-av" src={avatar(face.login)} alt={face.login} loading="lazy" width={24} height={24} />
+      {face.review === "approved" && (
+        <i className="rev-badge check" aria-label="approved">
+          <svg viewBox="0 0 12 12" width="8" height="8" aria-hidden="true"><path fill="#fff" d={CHECK} /></svg>
+        </i>
+      )}
+      {face.review === "changes" && (
+        <i className="rev-badge x" aria-label="requested changes">
+          <svg viewBox="0 0 12 12" width="8" height="8" aria-hidden="true"><path fill="#fff" d={XMARK} /></svg>
+        </i>
+      )}
+    </span>
+  );
 }
 
 const OPEN_ICON = "M1.5 3.25a2.25 2.25 0 1 1 3 2.122v5.256a2.251 2.251 0 1 1-1.5 0V5.372A2.25 2.25 0 0 1 1.5 3.25Zm5.677-.177L9.573.677A.25.25 0 0 1 10 .854V2.5h1A2.5 2.5 0 0 1 13.5 5v5.628a2.251 2.251 0 1 1-1.5 0V5a1 1 0 0 0-1-1h-1v1.646a.25.25 0 0 1-.427.177L7.177 3.427a.25.25 0 0 1 0-.354ZM3.75 6.5a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Zm0 8a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Zm8.25.75a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Z";
@@ -154,8 +177,7 @@ export function GhPrRow({ p, open, onToggle, mine, badge, children }: { p: FeedP
   const live = (s?.blockers ?? []).filter((b) => !b.contradicted);
   const first = live[0];
   const draft = p.state === "draft";
-  const approved = p.approved_by ?? [];
-  const changes = p.change_requests ?? [];
+  const faces = reviewerFaces(p);
   const unanswered = splitThreads(p.threads ?? []).open.length;
   const rank = s ? waitRank(s) : 2;
   const other = !mine && p.pr_status ? waitingOn(p.pr_status) : undefined;
@@ -188,22 +210,13 @@ export function GhPrRow({ p, open, onToggle, mine, badge, children }: { p: FeedP
         </div>
         <div className="ghpr-appr">
           <span className="ghpr-faces" data-col="approved">
-            {approved.length === 0 ? <span className="muted">{DASH}</span> : (
-              <>
-                <span className="ghpr-stack">
-                  {approved.slice(0, FACES).map((l) => <Face key={l} login={l} title={`${l} approved`} />)}
-                  {approved.length > FACES && <span className="ghpr-av ghpr-more">+{approved.length - FACES}</span>}
-                </span>
-                <span className="ghpr-n">{approved.length}</span>
-              </>
+            {faces.length === 0 ? <span className="muted">{DASH}</span> : (
+              <span className="rev-stack">
+                {faces.slice(0, FACES).map((f) => <ReviewerFace key={f.login} face={f} />)}
+                {faces.length > FACES && <span className="ghpr-av ghpr-more">+{faces.length - FACES}</span>}
+              </span>
             )}
           </span>
-          {changes.length > 0 && (
-            <span className="ghpr-chg" data-col="changes" title={`Changes requested by ${changes.map((c) => c.by).join(", ")}`}>
-              <span className="ghpr-stack">{changes.slice(0, FACES).map((c) => <Face key={c.by} login={c.by} title={`${c.by} requested changes`} cls="chg" />)}</span>
-              {"✕"} {changes.length}
-            </span>
-          )}
         </div>
         <div className="ghpr-wait" data-col="waiting">
           {mine ? (first
