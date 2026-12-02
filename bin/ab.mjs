@@ -297,6 +297,7 @@
 // A re-raise that reopens a card he wrote on before the bot read his words prints them: {"unread_answers":[{id,at,text}]} and a stderr line;
 // the retired ask stays NEW in ab context. (A re-raise never drops an answer: a final one refuses it, a written one stays an ask.)
 // Writes are serialized by a lock dir (<db>.ab.lock: wait up to 10s then exit 5; stale after 30s). A corrupt board document is refused, exit 2.
+// Exit 2 is also a write refused because AGENT_BOARD_DB is not the database the live server serves (raise, assistant, slack-draft, say, notify, reply); exit 3 then names the same cause.
 // project-refresh uses the same kind of lock (<db>.project.lock).
 // Env: AGENT_BOARD_DB (the SQLite board, default ./agent-board.db), AB_URL (default http://127.0.0.1:<PORT>), PORT (default 8787),
 // AGENT_BOARD_HOST (default localhost, used for the card footer), AB_NO_SERVER=1 (tests). AB_FILE (the retired board.ts file mode)
@@ -634,6 +635,24 @@ async function served() {
   if (process.env.AB_NO_SERVER) return null;
   try { const r = await fetch(URL_ + "/__ab/board?view=all", { cache: "no-store" }); return r.ok ? await r.json() : null; } catch { return null; }
 }
+// Which database is a board document from? Its earliest decision (created_at, then id). Counts can differ by a race, so they are not identity.
+function boardPrint(b) {
+  const ds = Array.isArray(b?.decisions) ? b.decisions : [];
+  const first = [...ds].sort((x, y) => String(x.created_at ?? "").localeCompare(String(y.created_at ?? "")) || String(x.id ?? "").localeCompare(String(y.id ?? "")))[0];
+  return { empty: !first, firstId: first?.id, firstAt: first?.created_at, count: ds.length };
+}
+function differentBoards(a, b) {
+  const x = boardPrint(a), y = boardPrint(b);
+  if (x.empty || y.empty) return x.empty !== y.empty;
+  return x.firstId !== y.firstId || x.firstAt !== y.firstAt;
+}
+const wrongDbMsg = () => "ab is using this database file: " + DB_PATH + ". The live board server at " + URL_ + " is serving a different database. Set AGENT_BOARD_DB to the database file the server opened; the default ./agent-board.db is not the live board.";
+// Writes refuse (exit 2, board untouched) when ab's file is not the database the live server serves. Server down: let waitServed's exit 3 cover it.
+async function requireSameLiveDb(localBoard) {
+  if (process.env.AB_NO_SERVER || !localBoard) return;
+  const remote = await served();
+  if (remote && differentBoards(localBoard, remote)) die(2, wrongDbMsg());
+}
 async function waitServed(pred, ms = 4000) {
   unlock();                                           // written already; don't block other writers while polling
   if (process.env.AB_NO_SERVER) return true;
@@ -849,6 +868,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (!asAssistant) adoptBot(d.raised_by);            // raised_by in the JSON names the bot too: telemetry and children carry it
   const lint = lintRaise(d, cmdName);
   if (lint) dieRefuse(2, lint.msg, lint.rule);
+  await requireSameLiveDb(load(true).b);
   lock();
   const wrote = writeRaise(boardIO(), d, { cmd: cmdName, video: videoFlag !== undefined ? (id) => copyReplyVideo(videoFlag, id, cmdName) : undefined });
   if (!wrote.ok) dieRefuse(wrote.code, wrote.msg, wrote.rule);
@@ -857,7 +877,11 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const posted = confirmed("card", d.id, d.raised_by ?? "", d.reraised_at ?? d.created_at ?? new Date().toISOString());
   const live = await waitServed((b) => b.decisions.some((x) => x.id === d.id && !x.answer && x.question === d.question));
   log({ op: asSlack ? "slack-draft" : asAssistant ? "assistant" : "raise", id: d.id, live, ...(d.repeat_of ? { repeat_of: d.repeat_of, card_bot: d.raised_by } : {}) });
-  if (!live) die(3, "written to the board but the live board at " + URL_ + " does not serve it. Is the board server running (npm start)? Do NOT send the chat card until this passes.");
+  if (!live) {
+    const remote = await served();
+    if (remote && differentBoards(load(true).b, remote)) die(3, "this write went to " + DB_PATH + ". " + wrongDbMsg() + " Do NOT send the chat card.");
+    die(3, "written to the board but the live board at " + URL_ + " does not serve it. Is the board server running (npm start)? Do NOT send the chat card until this passes.");
+  }
   if (posted) announce(posted);
   console.log(JSON.stringify({ ok: true, board: "live", ...(posted ? { posted } : {}), ...(wrote.unreadAnswers.length ? { unread_answers: wrote.unreadAnswers } : {}), card: {
     title, context: d.context, question: d.question, ...(d.details ? { details: detailsText(d.details) } : {}), what_happens_after: d.what_happens_after,
@@ -908,6 +932,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     else if (parsed.kind === "item") storedRef = parsed.key;
     else storedRef = parsed.stored;
   }
+  await requireSameLiveDb(load(true).b);
   lock();
   const f = load();
   if (sayRef !== undefined) {
@@ -1463,6 +1488,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (bulk.length) die(2, "reply: " + bulk[0]);
   if (image !== undefined && !fs.existsSync(image)) die(2, "reply: image not found: " + image);
   if (image !== undefined && !/\.(png|jpe?g|gif|webp|svg)$/i.test(image)) die(2, "reply: image must be png, jpg, gif, webp or svg");
+  await requireSameLiveDb(load(true).b);
   lock(); const f = load();
   let key = detailKeyOf(target);
   const pr = /^(?:([\w.-]+)#|#)(\d+)$/.exec(target);
