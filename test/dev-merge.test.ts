@@ -412,3 +412,64 @@ test('{base} in a check or push command is the branch\'s own PR base', () => {
   f.merge(['stack-a', 'stack-b'], { bases: { 'stack-b': 'stack-a', 'stack-a': 'dev' }, pushCmd: `b=$(git symbolic-ref --short HEAD) && git --git-dir='${join(f.dir, 'origin.git')}' fetch -q '${f.repo}' "+refs/heads/$b:refs/heads/$b" && echo "origin/{base}" >> '${out}'` });
   assert.deepEqual(readFileSync(out, 'utf8').trim().split('\n'), ['origin/dev', 'origin/stack-a']);
 });
+
+/** A bot's worktree with `branch` checked out at origin/<branch>. */
+function inUseWorktree(f: ReturnType<typeof fixture>, branch = 'clean') {
+  const wt = join(f.dir, 'bot-wt');
+  git(f.repo, 'worktree', 'add', '-q', '-b', branch, wt, `origin/${branch}`);
+  return realpathSync(wt);
+}
+
+test('branch checked out in another worktree, clean and at origin → merged in place, worktree kept', () => {
+  const f = fixture();
+  const wt = inUseWorktree(f);
+  const { results } = f.merge(['clean']);
+  assert.equal(results[0].status, 'pushed');
+  assert.equal(results[0].worktree, undefined);
+  assert.deepEqual(f.ran(), ['pint', 'tests']);
+  assert.ok(f.log().filter((l) => l.startsWith('push ')).every((l) => l.split(' ')[1] === wt));
+  assert.equal(f.pushed().length, 1);
+  assert.ok(existsSync(wt));
+  assert.equal(git(wt, 'rev-parse', 'HEAD'), results[0].sha);
+  assert.equal(git(wt, 'status', '--porcelain'), '');
+});
+
+test('in-use worktree with an untracked file → skipped, nothing touched', () => {
+  const f = fixture();
+  const wt = inUseWorktree(f);
+  const tip = git(wt, 'rev-parse', 'HEAD');
+  writeFileSync(join(wt, 'scratch.txt'), 'mine\n');
+  const { results } = f.merge(['clean']);
+  assert.equal(results[0].status, 'skipped');
+  assert.match(results[0].output!, /has uncommitted changes, left untouched/);
+  assert.match(f.notes()[0].body, /^clean: worktree .* left untouched, skipped, nothing pushed\./);
+  assert.equal(git(wt, 'rev-parse', 'HEAD'), tip);
+  assert.deepEqual(f.ran(), []);
+  assert.deepEqual(f.log(), []);
+  assert.ok(existsSync(join(wt, 'scratch.txt')));
+});
+
+test('in-use worktree with a local commit → skipped with ahead/behind, untouched', () => {
+  const f = fixture();
+  const wt = inUseWorktree(f);
+  commit(wt, 'local.txt', 'mine\n');
+  const tip = git(wt, 'rev-parse', 'HEAD');
+  const { results } = f.merge(['clean']);
+  assert.equal(results[0].status, 'skipped');
+  assert.match(results[0].output!, /is not at origin\/clean \(ahead 1 \/ behind 0\), left untouched/);
+  assert.equal(git(wt, 'rev-parse', 'HEAD'), tip);
+  assert.deepEqual(f.ran(), []);
+  assert.deepEqual(f.log(), []);
+});
+
+test('failing check in an in-use worktree → check_failed, worktree back at origin tip and clean', () => {
+  const f = fixture();
+  const wt = inUseWorktree(f, 'test-bad');
+  const tip = git(wt, 'rev-parse', 'HEAD');
+  const { results } = f.merge(['test-bad']);
+  assert.equal(results[0].status, 'check_failed');
+  assert.equal(git(wt, 'rev-parse', 'HEAD'), tip);
+  assert.equal(git(wt, 'status', '--porcelain'), '');
+  assert.deepEqual(f.pushed(), []);
+  assert.ok(existsSync(wt));
+});

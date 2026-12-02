@@ -149,6 +149,9 @@ export function devMerge(
   git(['fetch', 'origin'], o.repo);
   const plan = stackOrder(o.branches, baseOf);
   const done = new Map<string, Result>();
+  /** Path of the worktree (o.repo included) that has refs/heads/<branch> checked out, if any. */
+  const checkedOutAt = (branch: string) => git(['worktree', 'list', '--porcelain'], o.repo).split('\n\n')
+    .map((e) => e.split('\n')).find((l) => l.includes(`branch refs/heads/${branch}`))?.[0].slice('worktree '.length);
   const one = ({ branch, base, parent }: PlanRow): Result => {
     if (!SAFE_BRANCH.test(branch)) return { branch, base, status: 'error', output: 'unsafe branch name' };
     if (!SAFE_BRANCH.test(base)) return { branch, base, status: 'error', output: `unsafe base branch "${base}"` };
@@ -162,10 +165,18 @@ export function devMerge(
       return { branch, base, status: 'error', output: `could not remove leftover worktree ${wt}`, worktree: wt };
     }
     let r: Result;
+    let inUse: string | undefined;
     try {
       // Never carry local commits: the worktree is always the local branch == origin/<branch>.
       if (run('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], o.repo).code !== 0) {
         git(['worktree', 'add', '-b', branch, wt, `origin/${branch}`], o.repo);
+      } else if ((inUse = checkedOutAt(branch))) {
+        // Already checked out elsewhere (maybe o.repo itself): merge in place, but only into a clean tree sitting at origin/<branch>.
+        if (git(['status', '--porcelain'], inUse)) return { branch, base, status: 'skipped', output: `worktree ${inUse} has uncommitted changes, left untouched` };
+        if (git(['rev-parse', 'HEAD'], inUse) !== git(['rev-parse', `origin/${branch}`], o.repo)) {
+          const [behind, ahead] = git(['rev-list', '--left-right', '--count', `origin/${branch}...HEAD`], inUse).split(/\s+/);
+          return { branch, base, status: 'skipped', output: `worktree ${inUse} is not at origin/${branch} (ahead ${ahead} / behind ${behind}), left untouched` };
+        }
       } else {
         const ahead = Number(git(['rev-list', '--count', `origin/${branch}..refs/heads/${branch}`], o.repo));
         if (ahead) return { branch, base, status: 'local_commits', output: `local commits not on remote (${ahead})` };
@@ -174,7 +185,7 @@ export function devMerge(
       }
       // Fresh base tip: a parent pushed earlier in this run is what its child merges.
       git(['fetch', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`], o.repo);
-      r = { branch, base, ...mergeAndCheck(wt, branch, base) };
+      r = { branch, base, ...(inUse ? mergeAndCheck(inUse, branch, base, true) : mergeAndCheck(wt, branch, base)) };
     } catch (e) {
       r = { branch, base, status: 'error', output: (e as Error).message };
     }
@@ -192,7 +203,7 @@ export function devMerge(
     if (!placed.has(branch)) results.push({ branch, base: baseOf(branch), status: 'error', output: 'PR bases form a cycle' });
   }
 
-  function mergeAndCheck(wt: string, branch: string, base: string): Omit<Result, 'branch'> {
+  function mergeAndCheck(wt: string, branch: string, base: string, inPlace = false): Omit<Result, 'branch'> {
     const before = git(['rev-parse', 'HEAD'], wt);
     const m = run('git', ['merge', '--no-edit', `origin/${base}`], wt);
     if (m.code !== 0) {
@@ -203,10 +214,17 @@ export function devMerge(
     const sha = git(['rev-parse', 'HEAD'], wt);
     if (sha === before) return { status: 'up_to_date', sha };
     // An unpushed merge is undone so the next run re-merges and re-checks instead of seeing "up to date".
-    const undo = () => git(['reset', '--hard', before], wt);
+    // In place, never reset over edits made meanwhile: leave the merge commit and say so.
+    const undo = (res: Omit<Result, 'branch'>): Omit<Result, 'branch'> => {
+      if (inPlace && git(['status', '--porcelain'], wt)) {
+        return { ...res, output: `${res.output ?? ''}\nnote: the merge commit was left locally in ${wt} because it has uncommitted changes`.trim() };
+      }
+      git(['reset', '--hard', before], wt);
+      return res;
+    };
     for (const c of o.checks ?? DEFAULT_CHECKS) {
       const r = run(`${withBase(c.cmd, base)} 2>&1`, 'shell', wt);
-      if (r.code !== 0) return undo(), { status: 'check_failed', check: c.name, output: tail(r.out) };
+      if (r.code !== 0) return undo({ status: 'check_failed', check: c.name, output: tail(r.out) });
     }
     const hooks = o.hooksDir ?? join(resolve(wt, git(['rev-parse', '--git-common-dir'], wt)), 'eric-hooks', 'bin');
     if (staleHooks(hooks, o)) {
@@ -214,20 +232,20 @@ export function devMerge(
         const why = existsSync(join(hooks, 'push'))
           ? `installed hook_version differs from ${o.skillsHookRoot ?? DEFAULT_SKILLS_HOOKS} and no install command (--install-cmd / AGENT_BOARD_HOOKS_INSTALL)`
           : `no push hook at ${join(hooks, 'push')} and no install command (--install-cmd / AGENT_BOARD_HOOKS_INSTALL); pass --push-cmd to push without hooks`;
-        return undo(), { status: 'push_failed', output: why };
+        return undo({ status: 'push_failed', output: why });
       }
       const i = run(`${o.installCmd} 2>&1`, 'shell', wt);
-      if (i.code !== 0) return undo(), { status: 'push_failed', output: `hooks install failed\n${tail(i.out)}` };
+      if (i.code !== 0) return undo({ status: 'push_failed', output: `hooks install failed\n${tail(i.out)}` });
     }
     const s = run(`${withBase(o.stampCmd ?? `'${join(hooks, 'ci')}'`, base)} 2>&1`, 'shell', wt);
-    if (s.code !== 0) return undo(), { status: 'check_failed', check: 'ci-stamp', output: tail(s.out) };
+    if (s.code !== 0) return undo({ status: 'check_failed', check: 'ci-stamp', output: tail(s.out) });
     const p = run(`${withBase(o.pushCmd ?? `'${join(hooks, 'push')}' --scheduled-dev-merge -u origin HEAD`, base)} 2>&1`, 'shell', wt);
     const sdm = lastSdmEntry(o.sdmLog ?? DEFAULT_SDM_LOG, branch, sha);
     if (p.code !== 0 || sdm?.result === 'refused' || sdm?.result === 'push_failed') {
       const output = sdm
         ? `result: ${sdm.result}\nreason: ${sdm.reason}${p.out.trim() ? `\n${tail(p.out)}` : ''}`
         : tail(p.out);
-      return undo(), { status: 'push_failed', output, sdm };
+      return undo({ status: 'push_failed', output, sdm });
     }
     return { status: 'pushed', sha, sdm };
   }
@@ -242,7 +260,7 @@ const BODY: Record<Status, (r: Result, base: string) => string> = {
   check_failed: (r, base) => `check ${r.check} failed after merging origin/${base}, nothing pushed.\n${r.output}`,
   push_failed: (r) => `all checks passed but push failed.\n${r.output}`,
   local_commits: (r) => `${r.output}, skipped, nothing pushed.`,
-  skipped: (r) => `${r.output}, skipped so it never merges a stale parent, nothing pushed.`,
+  skipped: (r) => `${r.output}, skipped, nothing pushed.`,
   error: (r) => `error: ${r.output}`,
 };
 
