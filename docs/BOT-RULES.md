@@ -37,7 +37,7 @@ A Slack message for the owner to send belongs on `ab slack-draft`, not a regular
 
 `ab say --bot <name> --text "..." [--title "short complete line"] [--ref <ref>] [--next "when"]` posts a statement: a sidebar notice, not a card, and never waiting on the owner. Use this for updates that need no answer. `ab notify` is an alias of `ab say` (`--link` means `--ref`).
 
-- `--text`: required, 800 characters or fewer, each paragraph 280 or fewer, at least 3 plain words besides ids; ticket and PR mentions must be markdown links
+- `--text`: required, 800 visible characters or fewer, each paragraph 280 or fewer (a markdown link counts as its label, not its URL), at least 3 plain words besides ids; ticket and PR mentions must be markdown links
 - `--title`: optional, one complete line of 100 visible characters or fewer (never truncated). Omit it and the first sentence is used when it fits
 - `--ref` (optional) is one of:
   - an http(s) link with no spaces (a PR or ticket URL)

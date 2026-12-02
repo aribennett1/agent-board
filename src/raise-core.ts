@@ -77,6 +77,11 @@ export const GLANCE_SUMMARY_MAX = 160;
 export const GLANCE_SUMMARY_MIN_WORDS = 4;
 export const QUESTION_CONTEXT_MAX = 700;
 export const VIDEO_MAX_MB = 200;
+// Length as Eric reads it: a markdown link counts as its label, not its URL. The board itself turns bare #2127 / ROWS-5266
+// into links, so counting URLs refused a 249-byte QA say as a 399-char paragraph (Dec 2 2026 3:09 PM ET).
+export function visibleLen(s: any): number {
+  return String(s ?? '').replace(/\[([^\]\n]*)\]\((?:https?:\/\/|mailto:)[^)\s]*\)/g, '$1').length;
+}
 export function paragraphsOf(text: any) {
   const chunks = [];
   for (const block of String(text).split(/\n\s*\n/)) {
@@ -106,7 +111,7 @@ function sentenceChunks(b: string): string[] {
   const out: string[] = [];
   let cur = '';
   for (const s of sentences) {
-    if (cur && (cur + ' ' + s).length > PARA_MAX) { out.push(cur); cur = s; }
+    if (cur && visibleLen(cur + ' ' + s) > PARA_MAX) { out.push(cur); cur = s; }
     else cur = cur ? cur + ' ' + s : s;
   }
   if (cur) out.push(cur);
@@ -115,7 +120,7 @@ function sentenceChunks(b: string): string[] {
 export function splitLongParagraphs(text: string): string {
   return text.split(/\n\s*\n/).map((block) => {
     const b = block.trim();
-    if (b.length <= PARA_MAX || b.includes('```')) return block;
+    if (visibleLen(b) <= PARA_MAX || b.includes('```')) return block;
     const lines = b.split('\n');
     if (!lines.some((l) => LIST_ITEM.test(l))) return sentenceChunks(b).join('\n\n');
     // Group into prose runs and list runs; an indented non-item line right after an item continues that item.
@@ -133,14 +138,14 @@ export function splitLongParagraphs(text: string): string {
       if (g.kind === 'prose') return sentenceChunks(g.lines.join('\n').trim()).join('\n\n');
       return g.lines.flatMap((line) => {
         const m = line.match(LIST_ITEM)!;
-        if (m[3].trim().length <= PARA_MAX) return [line];
+        if (visibleLen(m[3].trim()) <= PARA_MAX) return [line];
         return sentenceChunks(m[3].trim()).map((c) => m[1] + m[2] + ' ' + c);
       }).join('\n');
     }).join('\n\n');
   }).join('\n\n');
 }
 function splitDetailText(t: any): any[] {
-  if (typeof t !== 'string' || t.trim().length <= PARA_MAX || t.includes('```') || /\n/.test(t.trim())) return [t];
+  if (typeof t !== 'string' || visibleLen(t.trim()) <= PARA_MAX || t.includes('```') || /\n/.test(t.trim())) return [t];
   const chunks = sentenceChunks(t.trim());
   return chunks.length > 1 ? chunks : [t];
 }
@@ -155,7 +160,7 @@ export function paragraphError(text: any, field: any) {
   if (text === undefined || text === null || text === "") return null;
   if (typeof text !== "string") return null;
   for (const p of paragraphsOf(text)) {
-    if (p.length > PARA_MAX) return field + " has a paragraph of " + p.length + " characters; keep each paragraph to 3 lines or fewer (about " + PARA_MAX + " characters)";
+    if (visibleLen(p) > PARA_MAX) return field + " has a paragraph of " + visibleLen(p) + " visible characters; keep each paragraph to 3 lines or fewer (about " + PARA_MAX + " characters)";
   }
   return null;
 }
@@ -190,7 +195,7 @@ export function diagramError(d: any) {
 export function contextError(c: any) {
   if (typeof c !== "string" || !c.trim()) return "context is required: short plain words saying what the item is (the feature or screen, not just an id) and what happened that needs the user's call; break it into short paragraphs or bullets";
   const t = c.trim();
-  if (t.length > CONTEXT_MAX) return "context is " + t.length + " chars; keep it to " + CONTEXT_MAX + " or fewer, in short paragraphs or bullets";
+  if (visibleLen(t) > CONTEXT_MAX) return "context is " + visibleLen(t) + " visible chars; keep it to " + CONTEXT_MAX + " or fewer, in short paragraphs or bullets";
   const e = paragraphError(t, "context");
   if (e) return e;
   if (words(t).length < CONTEXT_MIN_WORDS) return "context needs at least " + CONTEXT_MIN_WORDS + " plain words besides ids: say what the item is (feature or screen) and what happened";
@@ -220,7 +225,7 @@ export const bulkProblems = (opts: any) => (Array.isArray(opts) ? opts : []).fil
 // this part does, what exactly is asked and why). Short: at most QUESTION_CONTEXT_MAX chars, so no walls of text.
 export function contextParaError(c: any) {
   if (!nonBlank(c)) return "needs --context: 2 to 4 plain sentences (or a tiny table) on what the ticket is for, what this part does, and what exactly you're asking and why";
-  if (c.trim().length > QUESTION_CONTEXT_MAX) return "context is " + c.trim().length + " chars; keep it to " + QUESTION_CONTEXT_MAX + " or fewer (short and fun, no walls of text)";
+  if (visibleLen(c.trim()) > QUESTION_CONTEXT_MAX) return "context is " + visibleLen(c.trim()) + " visible chars; keep it to " + QUESTION_CONTEXT_MAX + " or fewer (short and fun, no walls of text)";
   return null;
 }
 // An SVG for a reply, made safe to show: no scripts, event handlers, foreign content or outside links.

@@ -49,7 +49,7 @@ test('a sentence that ends inside a closing quote or bracket still splits (Engin
 });
 
 test("a sentence that starts lowercase still splits an over-long paragraph (QA say, Dec 2 2026 11:11 AM ET)", () => {
-  const t = "[#1988](https://github.com/ROWSHR/rows-backend/pull/1988) at 224c7f5f: the only new commit is a merge from dev, with no conflict hunks in the PR's files. c1 and c2 were already fixed (one migration adding the pickup method, and a precise type on list()), and those threads were already resolved. No new findings and no open threads.";
+  const t = "[#1988](https://github.com/ROWSHR/rows-backend/pull/1988) at 224c7f5f (rechecked by QA this afternoon after the dev merge landed): the only new commit is a merge from dev, with no conflict hunks in the PR's files. c1 and c2 were already fixed (one migration adding the pickup method, and a precise type on list()), and those threads were already resolved. No new findings and no open threads.";
   const out = splitLongParagraphs(t);
   assert.equal(paragraphError(out, "text"), null);
   assert.ok(out.includes("files.\n\nc1 and c2"));

@@ -336,7 +336,7 @@ import { parseSpikeVerdict, saveSpikeVerdict, SPIKE_VERDICT_USAGE } from "../src
 import { parseQaEscape, parseQaRecord, QA_ESCAPE_USAGE, QA_RECORD_USAGE, saveQaEscape, saveQaRecord } from "../src/qa-record.ts";
 import { turnHooks } from "../src/telemetry-turns.ts";
 import { migratePrNotes, parsePrNote, savePrNote } from "../src/pr-note.ts";
-import { lintRaise, sqlBoardIO, writeLog, writeRaise, ALLOWED, BOARD_BOTS, BULK_RE, EMPTY_BOARD, ID_RE, PRIORITIES, SAY_MAX, SAY_MIN_WORDS, assistantFieldError, bulkProblems, contextParaError, detailsError, detailsText, findingNumberOf, isBlank, isPerFindingReviewCard, isPriority, isPushCard, nonBlank, paragraphError, postApprovalError, priorityOf, raiseShapeError, rawTicketError, sameSha, sanitizeSvg, splitLongParagraphs, storedChecks, storedProblems, svgError, titleError, words } from "../src/raise-core.ts";
+import { lintRaise, sqlBoardIO, writeLog, writeRaise, ALLOWED, BOARD_BOTS, BULK_RE, EMPTY_BOARD, ID_RE, PRIORITIES, SAY_MAX, SAY_MIN_WORDS, assistantFieldError, bulkProblems, contextParaError, detailsError, detailsText, findingNumberOf, isBlank, isPerFindingReviewCard, isPriority, isPushCard, nonBlank, paragraphError, postApprovalError, priorityOf, raiseShapeError, rawTicketError, sameSha, sanitizeSvg, splitLongParagraphs, storedChecks, visibleLen, storedProblems, svgError, titleError, words } from "../src/raise-core.ts";
 import { detailKeyOf, parseSayRef } from "../src/item-keys.ts";
 import { rulesMarkdown } from "../src/bot-rules.ts";
 
@@ -933,7 +933,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   // Bare ticket ids and PR numbers are linked here, not refused: a PR number takes the --ref's repo, else rows-backend (Dec 1 2026 Engineer refusal).
   // An over-long prose paragraph is split at sentence ends, not refused (Engineer say refused for 294 chars, Dec 1 2026), same as raise context.
   const text = splitLongParagraphs(linkBarePrs(linkBareTickets(fenceBareCode(sayText.trim())), refRepo(sayRef ?? sayLink) ?? "rows-backend"));
-  if (text.length > SAY_MAX) dieRefuse(2, sayCmd + ": text is " + text.length + " chars; keep it to " + SAY_MAX + " or fewer, in short paragraphs or bullets", "say_too_long");
+  if (visibleLen(text) > SAY_MAX) dieRefuse(2, sayCmd + ": text is " + visibleLen(text) + " visible chars; keep it to " + SAY_MAX + " or fewer, in short paragraphs or bullets", "say_too_long");
   const para = paragraphError(text, "text");
   if (para) dieRefuse(2, sayCmd + ": " + para, "long_paragraph");
   if (words(text).length < SAY_MIN_WORDS) dieRefuse(2, sayCmd + ": text needs at least " + SAY_MIN_WORDS + " plain words besides ids", "say_too_short");
