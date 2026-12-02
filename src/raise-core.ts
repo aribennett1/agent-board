@@ -520,6 +520,9 @@ export const sameSha = (a: any, b: any) => {
   return n >= 7 && x.slice(0, n) === y.slice(0, n);
 };
 export const isPushCard = (d: any) => {
+  // Bot-setup cards (no group, or group "bots"/"setup") are about the board itself, never a git push on a PR:
+  // "grok-pr-..." ids plus "push them to the board" tripped the sha rule (Grok Bot raise refused, Dec 1 7:50 PM).
+  if (isBlank(d.group) || /^(?:bots|setup)$/i.test(String(d.group).trim())) return false;
   const text = [d.id, d.title, d.question].filter(Boolean).join(" ");
   if (/\bpush[\s-]+hold\b/i.test(text)) return false;
   return /\bpush(?:ed)?\b/i.test(text) && (/^(?:pr|mypr):/i.test(d.group ?? "") || /#\d+|\bpr\b|\bbranch\b|\bcommit\b|\bpush\s+(?:it|now|this|the|fixes|to)\b/i.test(text));
