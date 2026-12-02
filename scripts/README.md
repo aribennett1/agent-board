@@ -10,6 +10,8 @@ offline, and cron is not installed. The boot hook is a `PATH` wrapper at
 `/home/box/.local/bin/xfce4-panel` (plus a non-blocking `~/.bashrc` fallback).
 See `/workspace/agent-board-ops/README.md` for paths and box-replacement notes.
 
+The process that serves port 8787 runs from `/workspace/agent-board-live` (origin/main). See [docs/SHIP.md](../docs/SHIP.md). `/workspace/agent-board` is a working checkout, not production.
+
 `start-box.sh` starts Tailscale in userspace networking if needed, restores
 `tailscale serve --bg 8787` (never funnel), and runs the board in tmux session
 `agent-board` under a crash-restart loop. It is idempotent.

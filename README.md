@@ -255,6 +255,17 @@ npm start                # node --env-file-if-exists=.env src/server.ts  —  lo
 
 On the box, `/workspace/agent-board-ops/start.sh` (the live copy of `ops/start.sh` in the private `aribennett1/eric-skills` repo) starts Tailscale if needed, serves port 8787 on the tailnet, and runs the board under `supervise-board.sh` in tmux session `agent-board`. This repo keeps versioned copies in `scripts/`. The supervisor restarts `npm start` if the process exits. Stop the board with `tmux kill-session -t agent-board`.
 
+## Shipping (this box)
+
+Production is **`origin/main`**, served from **`/workspace/agent-board-live`**. `/workspace/agent-board` is a working checkout, not the live server.
+
+- Build in a git worktree created from `origin/main` (for example `git fetch origin && git worktree add /workspace/ab-wt/<name> -b <branch> origin/main`). Do not commit into `/workspace/agent-board` as if that were the deploy.
+- Push to `origin/main` (rebase onto it first; never force-push).
+- Deploy only from `/workspace/agent-board-live`: `git pull --ff-only` (or `git fetch && git checkout --detach origin/main` when it is detached), `cd ui && npm run -s build` (this writes `ui/dist/build-stamp.json`), then restart **only the node process listening on :8787**. Do not kill tmux. The server refuses to start if the UI stamp does not match the current `ui` source.
+- Confirm `.env` key *names* only (never print values), then check `/api/version` (sha-backed UI asset), the process cwd (`/workspace/agent-board-live`), and `ui/dist/build-stamp.json`.
+
+See [docs/SHIP.md](docs/SHIP.md).
+
 After a box reset, `scripts/restore-box.sh` reinstalls Tailscale, Docker and node deps, restores the Tailscale login from a backup kept outside the repo, and brings the board back. It runs on its own from the start hooks. See [scripts/README.md](scripts/README.md#restoring-the-box).
 
 ```sh
