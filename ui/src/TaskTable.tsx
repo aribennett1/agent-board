@@ -8,7 +8,7 @@ import { useInflightHeight } from "./useInflightHeight";
 import { STATE_LABEL, STATE_ORDER, TaskStateIcon } from "./TaskStateIcon";
 
 // The pinned bot task table at the top of Home: one row per task, worked out by the server (src/task-table.ts). Times are
-// relative; the tooltip has the exact ET time. A key pop-up explains the six state icons; it opens on every load.
+// relative; the tooltip has the exact ET time. A key pop-up explains the six state icons; it starts closed on every load.
 
 const valid = (iso?: string | null): iso is string => !!iso && !Number.isNaN(Date.parse(iso));
 const linkable = (l?: string | null) => (l && /^(#|https?:\/\/)/.test(l) ? l : undefined);
@@ -25,8 +25,11 @@ export function titleAfterRef(title: string, ref?: string | null): string {
 function Key({ onClose }: { onClose: () => void }) {
   useEffect(() => {
     const esc = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    // Outside click closes; the popover and the ? button are exempt so the button's own toggle isn't undone.
+    const away = (e: MouseEvent) => { if (!(e.target as Element).closest(".task-key, .task-key-btn")) onClose(); };
     document.addEventListener("keydown", esc);
-    return () => document.removeEventListener("keydown", esc);
+    document.addEventListener("mousedown", away);
+    return () => { document.removeEventListener("keydown", esc); document.removeEventListener("mousedown", away); };
   }, [onClose]);
   return (
     <div className="task-key" role="dialog" aria-label="What the state icons mean" id="task-key">
@@ -39,7 +42,7 @@ function Key({ onClose }: { onClose: () => void }) {
 }
 
 export function TaskTable({ rows = [], idle = [], now = Date.now() }: { rows?: readonly TaskRow[]; idle?: readonly BoardBot[]; now?: number }) {
-  const [keyOpen, setKeyOpen] = useState(true); // open on every load; deliberately not persisted
+  const [keyOpen, setKeyOpen] = useState(false); // closed on every load; deliberately not persisted
   const h = useId();
   const section = useRef<HTMLElement>(null);
   const rz = useInflightHeight(section);

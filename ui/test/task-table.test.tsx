@@ -66,10 +66,12 @@ describe("TaskTable", () => {
     expect(screen.getAllByText("—").length).toBeGreaterThan(0);
   });
 
-  it("opens the key on first render; Got it and Escape dismiss it; ? reopens it and aria-expanded flips", () => {
+  it("starts the key closed; ? opens it, Got it and Escape dismiss it, and aria-expanded flips", () => {
     render(<TaskTable rows={rows} now={NOW} />);
     const btn = screen.getByRole("button", { name: "What do the state icons mean?" });
-    expect(screen.getByRole("dialog")).toBeTruthy();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(btn.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(btn);
     expect(within(screen.getByRole("dialog")).getAllByRole("img")).toHaveLength(6);
     expect(btn.getAttribute("aria-expanded")).toBe("true");
     fireEvent.click(screen.getByRole("button", { name: "Got it" }));
@@ -81,12 +83,26 @@ describe("TaskTable", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("is open again on a fresh mount (nothing is persisted)", () => {
+  it("is still closed on a fresh mount, and nothing about the key is persisted", () => {
     const first = render(<TaskTable rows={rows} now={NOW} />);
+    fireEvent.click(screen.getByRole("button", { name: "What do the state icons mean?" }));
     fireEvent.click(screen.getByRole("button", { name: "Got it" }));
     first.unmount();
     render(<TaskTable rows={rows} now={NOW} />);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const keys = Object.keys(window.localStorage).filter((k) => k !== INFLIGHT_KEY);
+    expect(keys).toEqual([]);
+  });
+
+  it("closes the key on a click outside it, but not on a click inside it", () => {
+    render(<TaskTable rows={rows} now={NOW} />);
+    fireEvent.click(screen.getByRole("button", { name: "What do the state icons mean?" }));
+    fireEvent.mouseDown(screen.getByRole("dialog"));
     expect(screen.getByRole("dialog")).toBeTruthy();
+    fireEvent.mouseDown(within(screen.getByRole("dialog")).getAllByRole("img")[0]);
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("links https and # only; an unsafe link is plain text", () => {
@@ -153,7 +169,8 @@ describe("TaskTable", () => {
       expect(screen.getByText("5 active · 1 just finished")).toBeTruthy();
       expect(handle()).toBeTruthy();
       fireEvent.click(screen.getByRole("button", { name: "What do the state icons mean?" }));
-      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(screen.getByRole("dialog")).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Got it" }));
 
       drag(0, 100);
       expect(scroll()!.style.height).toBe("100px");
