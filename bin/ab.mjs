@@ -5,6 +5,8 @@
 // the chat-card payload. No board write => no card text => no chat-only decision.
 //
 //   ab raise --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> '<json>' | ab raise --bot Planner < decision.json
+//    ab raise --check --bot ... '<json>': lint only. Prints {"ok":true,"check":true} or {"ok":false,"rule","error"} (exit 1);
+//      writes nothing, wakes nobody, no refusal notice. Run it first on every raise and fix every error before the real raise.
 //     Stored fields: id, title, context, question, ... ("link" is card-only: it fills card_ref).
 //     The user must understand the card cold, so raise refuses (exit 2, board untouched) a card that does not say what it is about:
 //     "context" (required, shown first): short paragraphs or bullets, each 3 lines or fewer (~280 chars), total 800 or fewer,
@@ -389,7 +391,10 @@ function refusalNotice(msg, rule) {
 }
 // A refusal or rejected write also wakes Grok Bot (src/failure-hook.ts), from a detached child so the exit does not cut it off. Off under tests (failureHookOff, not tied to telemetry).
 const refusalWake = (msg, rule) => { reportFailureDetached({ kind: "refusal", ref: (process.env.AGENT_BOT?.trim() || "unknown") + ":" + cmd, error: "rule " + rule + ": " + msg }, DB_PATH); };
-const die = (code, msg, rule) => { if (rule) { setRefusalRule(rule); refusalWake(msg, rule); } console.error("ab: " + msg); if (rule && code === 2) refusalNotice(msg, rule); process.exit(code); };
+// ab raise --check: lint only, no write, no failure wake, no refusal notice. A bot runs it before the real raise so a
+// card shape mistake never reaches Eric's feed or wakes triage (Engineer raise refused 3 times on Dec 2 2026, 10:15 AM ET).
+const CHECK_ONLY = ["raise", "assistant", "slack-draft"].includes(process.argv[2]) && process.argv.slice(3).includes("--check");
+const die = (code, msg, rule) => { if (CHECK_ONLY) { console.error("ab: " + msg); console.log(JSON.stringify({ ok: false, check: true, rule: rule ?? null, error: msg })); process.exit(code === 0 ? 0 : 1); } if (rule) { setRefusalRule(rule); refusalWake(msg, rule); } console.error("ab: " + msg); if (rule && code === 2) refusalNotice(msg, rule); process.exit(code); };
 const notPostedMsg = (msg) => /^NOT POSTED\b/.test(msg) ? msg : "NOT POSTED: " + msg;
 const dieRefuse = (code, msg, rule) => die(code, notPostedMsg(msg), rule);
 // The board decides whether a bot posted: re-read the row after the write (src/bot-posts.ts). Unreadable: NOT POSTED, non-zero exit.
@@ -822,6 +827,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const asAssistant = cmd === "assistant";
   const asSlack = cmd === "slack-draft";
   const cmdName = asAssistant ? "assistant" : asSlack ? "slack-draft" : "raise";
+  if (CHECK_ONLY) args.splice(args.indexOf("--check"), 1);
   const raisedByFlag = flag(args, "--bot");
   const videoFlag = flag(args, "--video");
   if (raisedByFlag !== undefined && !BOARD_BOTS.has(raisedByFlag)) dieRefuse(2, cmdName + ": --bot must be Planner, QA, Engineer, dr eggbot or Grok Bot", "bad_bot");
@@ -850,6 +856,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (!asAssistant) adoptBot(d.raised_by);            // raised_by in the JSON names the bot too: telemetry and children carry it
   const lint = lintRaise(d, cmdName);
   if (lint) dieRefuse(2, lint.msg, lint.rule);
+  if (CHECK_ONLY) { console.log(JSON.stringify({ ok: true, check: true, id: d.id, note: "passes the raise rules; nothing written. Run the same command without --check to post." })); process.exit(0); }
   lock();
   const wrote = writeRaise(boardIO(), d, { cmd: cmdName, video: videoFlag !== undefined ? (id) => copyReplyVideo(videoFlag, id, cmdName) : undefined });
   if (!wrote.ok) dieRefuse(wrote.code, wrote.msg, wrote.rule);

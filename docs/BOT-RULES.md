@@ -14,6 +14,8 @@ Exit codes: 0 ok; 1 `ab check` / `ab lint` found problems; 2 bad input (board un
 
 `ab raise --bot <name> '<json>'` posts a card that waits for the owner's answer. `--bot` is one of: Planner, QA, Engineer, dr eggbot, Grok Bot. The card `id` must be lowercase kebab, 3–81 characters (`/^[a-z0-9][a-z0-9-]{2,80}$/`) and must start with that bot's prefix: planner- (Planner), qa- (QA), engineer- (Engineer), eggbot- (dr eggbot), grok- (Grok Bot).
 
+Before every raise, run the same command with `--check` first (`ab raise --check --bot <name> '<json>'`). It runs every raise rule, writes nothing, wakes nobody and leaves no refusal notice; fix every error it prints, then raise for real.
+
 Required fields and limits (the linter enforces these; a refusal exits 2 with `NOT POSTED` and leaves the board untouched):
 
 - `title`: one line, 60 characters or fewer, at least two plain words besides ids and the words pr / ticket / issue
