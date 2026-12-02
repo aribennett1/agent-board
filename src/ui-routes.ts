@@ -17,6 +17,7 @@ import { BOT_KEY, routeWebhook } from './routing.ts';
 import { alertNoWakeLink } from './wake-alert.ts';
 import { slimPayload } from './context.ts';
 import { itemOfEvent, wakeOf, withWake } from './wake-kind.ts';
+import { trackActWake } from './bot-wake.ts';
 import { hydrateRows } from './review-rows.ts';
 import { deliveryLogEntry } from './deliver.ts';
 import { ghExec, readFeed, refreshFeed, type FeedDeps } from './feed.ts';
@@ -289,17 +290,21 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (hook.auth) headers.Authorization = hook.auth;
     let status: number | null = null;
-    // Eric's answer is an act wake: the header, its item line and `items` go out with it (src/wake-kind.ts). The first re-wake of an unanswered item is src/rewake.ts.
+    // Eric's answer is an act wake: the header, its item line and `items` go out with it (src/wake-kind.ts). trackActWake starts the 30-minute re-wake clock and In flight auto-nudge at delivery.
     const item = itemOfEvent(p);
-    const sent = JSON.stringify(slimPayload(withWake(p, wakeOf(p), item ? [item] : []), route.bot));
+    const kind = wakeOf(p);
+    const sent = JSON.stringify(slimPayload(withWake(p, kind, item ? [item] : []), route.bot));
     try {
       const up = await fetchImpl(hook.url, { method: 'POST', headers, body: sent, signal: AbortSignal.timeout(15000) });
       status = up.status;
       const askId = askIdOf(p);
-      recordEvent(db, { ticket: payloadTickets(db, p).tickets, bot: route.bot, kind: 'answer.delivered', at: clock.now().toISOString(), detail: { http: up.status, ok: up.ok, event: p.event }, source_key: askId ? `deliv:${askId}${up.ok ? '' : `:${up.status}`}` : undefined });
+      const at = clock.now().toISOString();
+      recordEvent(db, { ticket: payloadTickets(db, p).tickets, bot: route.bot, kind: 'answer.delivered', at, detail: { http: up.status, ok: up.ok, event: p.event }, source_key: askId ? `deliv:${askId}${up.ok ? '' : `:${up.status}`}` : undefined });
       if (up.ok) {
-        if (askId) db.prepare('INSERT OR IGNORE INTO ui_ask_delivered (ask_id, delivered_at) VALUES (?, ?)').run(askId, clock.now().toISOString());
+        if (askId) db.prepare('INSERT OR IGNORE INTO ui_ask_delivered (ask_id, delivered_at) VALUES (?, ?)').run(askId, at);
         if (how.msgId) db.prepare('INSERT OR IGNORE INTO ui_delivered (message_id) VALUES (?)').run(how.msgId);
+        const bot = isBoardBot(route.bot) ? route.bot : route.via === 'default' ? 'Grok Bot' : null;
+        if (kind === 'act' && item && bot) trackActWake(db, { bot, item, askId, at });
       }
     } catch {
       status = null;

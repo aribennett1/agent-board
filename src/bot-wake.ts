@@ -9,7 +9,7 @@ import { reportWakeFailure } from './failure-hook.ts';
 import { withWake, type WakeItem, type WakeKind } from './wake-kind.ts';
 import { hasWakeLink } from './routing.ts';
 
-export { ACT_HEADER, FYI_HEADER, WAKE_OF, wakeOf, withWake, type WakeItem, type WakeKind } from './wake-kind.ts';
+export { ACT_HEADER, ACT_PROOF, FYI_HEADER, WAKE_OF, wakeOf, withWake, type WakeItem, type WakeKind } from './wake-kind.ts';
 
 // The ONE wake path. Every wake a script sends a bot (the PR watcher, QA push watcher, Slack replies, Nudge, the re-wakes in
 // src/rewake.ts) goes through wakeBot(); the answer forward in src/ui-routes.ts and the resource alert use the same header and item model
@@ -27,8 +27,8 @@ export { ACT_HEADER, FYI_HEADER, WAKE_OF, wakeOf, withWake, type WakeItem, type 
 //        board.nudge                                                        Eric pressed Nudge: it asks the bot to act now
 //        resource.alert, task.answered, task.message                        untracked: no per-item proof exists for them
 //   fyi  decision.not_relevant (the card is closed), slack.sent (the board already posted it)
-// An act wake's instruction (and a pr.watch / pr.review_push text) starts with exactly `ACTION REQUIRED: handle each item below`, then one line
-// per item with its exact id, and the payload has `items: [{key, kind, ref, link}]`. An fyi wake starts with `FYI (no action required):`.
+// An act wake's instruction (and a pr.watch / pr.review_push text) starts with exactly ACT_HEADER, then one line
+// per item with its exact id, then ACT_PROOF, and the payload has `items: [{key, kind, ref, link, proof}]`. An fyi wake starts with FYI_HEADER.
 // Act items are re-woken after 10 minutes without proof and escalated to Eric after the 3rd miss; fyi items keep the 30 minute backstop.
 
 export { NOTICE_TAIL };
@@ -85,6 +85,21 @@ export function recordWakeTarget(db: DatabaseSync, t: WakeTarget, at: string, re
       retries = excluded.retries, state = 'waiting', notification_id = NULL, updated_at = excluded.updated_at, wake_kind = excluded.wake_kind,
       item_kind = excluded.item_kind, item_ref = excluded.item_ref, comment_id = excluded.comment_id, branch_sha_at_wake = excluded.branch_sha_at_wake`)
     .run(key, t.kind, t.bot, t.item_key, t.pr ?? null, t.label, t.link ?? null, JSON.stringify(t.ask_ids ?? []), at, retries, at, t.wake_kind ?? 'fyi', t.item_kind ?? null, t.item_ref ?? null, t.comment_id ?? null, t.sha ?? null);
+}
+
+/**
+ * After a board act wake (Eric's answer or note) is delivered: start the same 30-minute re-wake clock and In flight
+ * auto-nudge as watcher wakes. INSERT OR IGNORE on ask_rewakes so a retry does not reset an already-tracked ask.
+ */
+export function trackActWake(db: DatabaseSync, p: { bot: BoardBot; item: WakeItem; askId?: string | null; label?: string; at: string }): void {
+  recordWakeTarget(db, {
+    kind: 'ask', bot: p.bot, item_key: p.item.key, label: p.label ?? p.item.ref, link: p.item.link,
+    ask_ids: p.askId ? [p.askId] : [], wake_kind: 'act', item_kind: p.item.kind, item_ref: p.item.ref,
+  }, p.at);
+  if (p.askId) {
+    db.prepare("INSERT OR IGNORE INTO ask_rewakes (ask_id, bot, item_key, state, attempts, woken_at, updated_at) VALUES (?, ?, ?, 'woken', 1, ?, ?)")
+      .run(p.askId, p.bot, p.item.key, p.at, p.at);
+  }
 }
 
 export type WakeAttempt<P> = {

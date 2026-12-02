@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { open, migrateWake } from '../src/db.ts';
 import { DatabaseSync } from 'node:sqlite';
-import { ACT_HEADER, FYI_HEADER, NOTICE_TAIL, WAKE_OF, recordWakeTarget, wakeBot, withWake } from '../src/bot-wake.ts';
+import { ACT_HEADER, ACT_PROOF, FYI_HEADER, NOTICE_TAIL, WAKE_OF, recordWakeTarget, wakeBot, withWake } from '../src/bot-wake.ts';
 import { slimPayload } from '../src/context.ts';
 import { runPrWatch, settleProof, type PrWatchPayload } from '../src/pr-watch.ts';
 import { ACT_RETRY_MS, REWAKE_AFTER_MS, makeRewakeSend, noWakeLinkCardId, runRewakes, stuckCardId, type BotRewakePayload } from '../src/rewake.ts';
@@ -74,7 +74,7 @@ test('every event carries wake from the table, and slimPayload keeps it for ever
 test('an act wake starts with the ACTION REQUIRED header and one line per item; an fyi wake starts with the FYI header; applying it twice changes nothing', () => {
   const items = [{ key: 'decision:a', kind: 'answer', ref: 'decision:a – answer', link: 'https://example.test/a' }, { key: 'decision:b', kind: 'answer', ref: 'decision:b – answer', link: null }];
   const act = withWake({ event: 'ask.rewake', instruction: 'Do it.' }, 'act', items);
-  assert.equal(act.instruction, 'ACTION REQUIRED: handle each item below\n- decision:a – answer https://example.test/a\n- decision:b – answer\n\nDo it.');
+  assert.equal(act.instruction, `${ACT_HEADER}\n- decision:a – answer https://example.test/a\n- decision:b – answer\n${ACT_PROOF}\n\nDo it.`);
   assert.deepEqual((act as any).items, items.map((i) => ({ ...i, proof: `ab say --ref ${i.key}` })));
   assert.deepEqual(withWake(act, 'act', items), act);
   const fyi = withWake({ event: 'slack.sent', instruction: 'Already posted.' }, 'fyi');
@@ -86,8 +86,8 @@ test('pr.watch is an act wake: header, one line and one structured item per comm
   const e = await woken(data([thread([c(31, 'teammate-a', 6 * MIN)]), thread([c(32, 'cursor', 6 * MIN, 'Unhandled null')])], { checks: [check('Tests')] }));
   const p = e.sent[0] as any;
   assert.equal(p.wake, 'act');
-  assert.ok(p.instruction.startsWith('ACTION REQUIRED: handle each item below\n- rows-backend#2014 comment 31 by teammate-a -> card engineer-prc-2014-31 (re-raise this id) '), p.instruction);
-  assert.ok(p.text.startsWith('ACTION REQUIRED: handle each item below\n'));
+  assert.ok(p.instruction.startsWith(`${ACT_HEADER}\n- rows-backend#2014 comment 31 by teammate-a -> card engineer-prc-2014-31 (re-raise this id) `), p.instruction);
+  assert.ok(p.text.startsWith(`${ACT_HEADER}\n`));
   assert.deepEqual(p.items.map((i: Json) => [i.key, i.kind, i.link]), [
     ['prc:rows-backend/2014:31', 'comment', `${URL}#discussion_r31`],
     ['prc:rows-backend/2014:32', 'comment', `${URL}#discussion_r32`],
@@ -236,7 +236,7 @@ test('an act item with no proof is re-woken after 30 minutes with a wake listing
   assert.equal(p.event, 'bot.rewake');
   assert.equal(p.wake, 'act');
   assert.deepEqual(p.items.map((i: Json) => i.key), ['prc:rows-backend/2014:32']);
-  assert.ok(p.instruction.startsWith('ACTION REQUIRED: handle each item below\n- rows-backend#2014 comment 32 by teammate-a -> card engineer-prc-2014-32 (re-raise this id)'));
+  assert.ok(p.instruction.startsWith(`${ACT_HEADER}\n- rows-backend#2014 comment 32 by teammate-a -> card engineer-prc-2014-32 (re-raise this id)`));
 
   // The same silence on an fyi item: nothing before 30 minutes, one re-wake after 30.
   const f = setup();

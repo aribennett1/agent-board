@@ -11,7 +11,8 @@ export type WakeKind = 'act' | 'fyi';
 /** One thing a wake asks a bot to handle. key: card id (decision:<id>), ticket:<id>, or prc:<repo>/<pr>:<comment id>. ref: the plain line the bot reads. proof: the exact `ab say --ref` that counts. */
 export type WakeItem = { key: string; kind: string; ref: string; link: string | null; proof?: string };
 
-export const ACT_HEADER = 'ACTION REQUIRED: handle each item below';
+export const ACT_HEADER = 'ACTION REQUIRED in this run: this is not an FYI. Work each item below before ending; staying silent is a failure.';
+export const ACT_PROOF = 'Proof for each item is a card reply (`ab reply <id> --status ...`) or `ab say --ref <key>`.';
 export const FYI_HEADER = 'FYI (no action required):';
 
 /** The wake kind of every event the board sends a bot. An event not listed here is act: nothing the board sends is a silent background notice by accident. */
@@ -65,9 +66,11 @@ export function itemOfEvent(p: Json): WakeItem | null {
   return null;
 }
 
-/** The header block of a wake: the kind's header, then one line per item (`- <ref> <link>`). */
+/** The header block of a wake: the kind's header, then one line per item (`- <ref> <link>`), then (for act) what counts as proof. */
 export function wakeHeader(kind: WakeKind, items: WakeItem[]): string {
-  return [kind === 'act' ? ACT_HEADER : FYI_HEADER, ...items.map((i) => `- ${i.ref}${i.link && !i.ref.includes(i.link) ? ` ${i.link}` : ''}`)].join('\n');
+  const lines = [kind === 'act' ? ACT_HEADER : FYI_HEADER, ...items.map((i) => `- ${i.ref}${i.link && !i.ref.includes(i.link) ? ` ${i.link}` : ''}`)];
+  if (kind === 'act') lines.push(ACT_PROOF);
+  return lines.join('\n');
 }
 
 /**

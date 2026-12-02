@@ -58,7 +58,7 @@ test('first sight wakes QA with prev_sha null and records the SHA', async () => 
   assert.equal(e.sent.length, 1);
   const p = e.sent[0];
   assert.equal((p as any).wake, 'act');
-  assert.ok((p as any).instruction.startsWith('ACTION REQUIRED: handle each item below\n- '));
+  assert.ok((p as any).instruction.startsWith('ACTION REQUIRED in this run: this is not an FYI. Work each item below before ending; staying silent is a failure.\n- '));
   assert.ok((p as any).items.every((i: any) => i.kind === 'review_push' && i.key.startsWith('pr:')));
   assert.equal(p.event, 'pr.review_push');
   assert.equal(p.to_bot, 'QA');

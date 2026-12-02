@@ -9,6 +9,7 @@ import { open } from '../src/db.ts';
 import { createApp } from '../src/server.ts';
 import { boardVersion } from '../src/version.ts';
 import { deliveryLogEntry, payloadText, WEBHOOK_EVENTS } from '../src/ui-routes.ts';
+import { ACT_HEADER, ACT_PROOF } from '../src/wake-kind.ts';
 import { env, abEnv } from './helpers.ts';
 
 const HOOK = { url: 'https://hooks.example.test/s3cr3t-path', auth: 'Bearer s3cr3t-token' };
@@ -88,7 +89,11 @@ test('decision.answered is forwarded with the server-side URL and auth, and the 
   assert.equal(e.up.length, 1);
   assert.equal(e.up[0].url, HOOK.url);
   assert.equal(e.up[0].headers.Authorization, HOOK.auth);
-  assert.deepEqual(e.up[0].body, { ...payload, wake: 'act', items: [{ key: 'decision:d1', kind: 'answer', ref: `decision:d1 – Eric's answer on "d1" (answered card: ab reply d1 needs --status done|working|waiting:eric, or a --question)`, link: null, proof: 'ab say --ref decision:d1' }], instruction: `ACTION REQUIRED: handle each item below\n- decision:d1 – Eric's answer on "d1" (answered card: ab reply d1 needs --status done|working|waiting:eric, or a --question)` });
+  const ref = `decision:d1 – Eric's answer on "d1" (answered card: ab reply d1 needs --status done|working|waiting:eric, or a --question)`;
+  assert.deepEqual(e.up[0].body, { ...payload, wake: 'act', items: [{ key: 'decision:d1', kind: 'answer', ref, link: null, proof: 'ab say --ref decision:d1' }], instruction: `${ACT_HEADER}\n- ${ref}\n${ACT_PROOF}` });
+  const target = e.db.prepare('SELECT bot, item_key, state, retries, wake_kind, item_kind FROM wake_targets').get() as any;
+  assert.deepEqual({ ...target }, { bot: 'Grok Bot', item_key: 'decision:d1', state: 'waiting', retries: 0, wake_kind: 'act', item_kind: 'answer' });
+  assert.deepEqual(e.db.prepare('SELECT ask_id, bot, item_key, state FROM ask_rewakes').all().map((r) => ({ ...r })), [{ ask_id: 'd1:answer', bot: 'Grok Bot', item_key: 'decision:d1', state: 'woken' }]);
   assert.doesNotMatch(text, /s3cr3t/);
   for (const path of ['/', '/__ab/config', '/__ab/board']) assert.doesNotMatch(await (await e.app.request(path)).text(), /s3cr3t/, path);
 });

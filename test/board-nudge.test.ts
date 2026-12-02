@@ -70,7 +70,7 @@ test('Not sent to Planner row gets kind start', async () => {
   assert.deepEqual(e.row('ROWS-9002').nudge, { bot: 'Planner', kind: 'start', emphasized: false });
   assert.equal((await e.nudge('ROWS-9002')).status, 200);
   assert.equal(e.up[0].body.kind, 'start');
-  assert.ok(e.up[0].body.instruction.startsWith('ACTION REQUIRED: handle each item below\n- ticket:ROWS-9002'));
+  assert.ok(e.up[0].body.instruction.startsWith('ACTION REQUIRED in this run: this is not an FYI. Work each item below before ending; staying silent is a failure.\n- ticket:ROWS-9002'));
   assert.ok(e.up[0].body.instruction.endsWith('Eric sent ROWS-9002 to you from the board. Start planning it the usual way.'));
 });
 
@@ -231,7 +231,7 @@ test('In flight Nudge: a stuck wake row wakes its bot with exactly Eric\'s text 
   const p = e.up[0].body;
   assert.equal(p.event, 'board.nudge');
   assert.equal(p.item_key, 'pr:rows-backend/2095');
-  assert.ok(p.instruction.startsWith('ACTION REQUIRED: handle each item below\n- pr:rows-backend/2095'));
+  assert.ok(p.instruction.startsWith('ACTION REQUIRED in this run: this is not an FYI. Work each item below before ending; staying silent is a failure.\n- pr:rows-backend/2095'));
   assert.ok(p.instruction.endsWith(`\n${text}`));
   const t = e.db.prepare("SELECT retries, woken_at FROM wake_targets WHERE key = 'pr:Engineer:pr:rows-backend/2095'").get() as Json;
   assert.deepEqual([t.retries, t.woken_at], [0, now.toISOString()]);
