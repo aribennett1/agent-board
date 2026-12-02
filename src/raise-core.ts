@@ -409,7 +409,10 @@ export function postApprovalError(d: any) {
       return "already_decided must be {answer, source?, at?}";
     }
   }
-  const qAndOpts = [d.question ?? d.text ?? "", ...(d.options || []).map((o: any) => o.label ?? "")].join(" ");
+  // "raise a reply card" / "comment card" names a LATER board card, not a post now (Engineer raise refused, Dec 1 8:26 PM,
+  // engineer-pr-2122-older-shifts-no-position: an option said a reply card would follow).
+  const qAndOpts = [d.question ?? d.text ?? "", ...(d.options || []).map((o: any) => o.label ?? "")].join(" ")
+    .replace(/\b(?:post|reply|replies|comment|pushback)\s+cards?\b/gi, "card");
   const allText = [d.title, d.context, d.question ?? d.text, d.what_happens_after, d.card_ref, d.group, d.glance?.pr?.link, ...(d.options || []).map((o: any) => o.label)].filter(Boolean).join(" ");
   const hasThumb = /👍|\bthumbs?\s*up\b/i.test(qAndOpts);
   const isPrItem = /^(?:pr|mypr):/i.test(String(d.group ?? "")) || Boolean(d.glance?.pr) || /github\.com\/[^/]+\/[^/]+\/pull\/\d+/i.test(allText);
@@ -428,7 +431,8 @@ export function postApprovalError(d: any) {
   if (!hasThumb && !asksPost) return null;
   if (Array.isArray(d.post_comments) && d.post_comments.length > 0 && !hasThumb) return null;
   if (Array.isArray(d.options) && d.options.some((o: any) => !isBlank(o?.post_text)) && !hasThumb) return null;
-  if (!d.answers_comment) return "cards that ask to post, reply, approve, or 👍 on GitHub require answers_comment {author, pr, path?, line?, severity?, url, body} (or post_comments for new PR review comments). For a NEW top-level PR comment (no thread to answer), use options:[{id:\"post\",label:\"Post\",post_text:\"<exact text>\"}] instead of a top-level post_text";
+  if (!d.answers_comment) return "cards that ask to post, reply, approve, or 👍 on GitHub require answers_comment {author, pr, path?, line?, severity?, url, body} plus post_text (exact text to post, or null for 👍 with no text), both in the same card (or post_comments for new PR review comments). For a NEW top-level PR comment (no thread to answer), use options:[{id:\"post\",label:\"Post\",post_text:\"<exact text>\"}] instead of a top-level post_text";
+  // Both fields are named in the answers_comment message too, so a bot fixes them in one try (Engineer refused twice, Dec 1 8:26 PM ET).
   if (d.post_text === undefined) return "cards that ask to post, reply, approve, or 👍 on GitHub require post_text (exact text to post, or null for 👍 with no text)";
   if (d.post_text === null && !/👍|\bthumbs?\s*up\b|\bapprove\b|\blgtm\b|\bno\s+text\b/i.test(qAndOpts)) {
     return "post_text cannot be null unless this is a 👍 or no-text approval";
