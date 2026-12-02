@@ -37,3 +37,13 @@ test('an indented continuation line is joined to its bullet', () => {
   const out = splitLongParagraphs('Lead in line here.\n- ' + long.slice(0, 200) + '\n  ' + long.slice(200));
   assert.equal(paragraphError(out, 'text'), null);
 });
+
+test('a sentence that ends inside a closing quote or bracket still splits (Engineer say refused, Dec 2 2026)', () => {
+  const q = 'The new 422 test on the time off request endpoint now also checks the exact error message the user sees, which is "You cannot request time off for a past date." ' + 'It is committed locally as 77cdbb6d0, and it goes out with the next push of that PR along with the other test cleanups from this morning.';
+  assert.ok(q.length > PARA_MAX);
+  const out = splitLongParagraphs(q);
+  assert.equal(paragraphError(out, 'text'), null);
+  assert.equal(out.replace(/\n\n/g, ' '), q);
+  const p = 'Balances now round down for hourly policies (see the accrual cap notes.) '.repeat(4).trim();
+  assert.equal(paragraphError(splitLongParagraphs(p), 'text'), null);
+});
