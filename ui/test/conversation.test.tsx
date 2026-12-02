@@ -106,6 +106,9 @@ describe("Conversation view", () => {
     fireEvent.click(screen.getByRole("button", { name: "In progress (1)" }));
     const pr = document.querySelector<HTMLElement>('[data-topic="pr:app/203"]')!;
     expect(within(pr).getByText(/^Waiting on Sam\./)).toBeTruthy();
+    // A teammate-PR topic lives on Home: no link out to the retired Others' PRs tab.
+    expect(pr.querySelector(".topic-tab-link")).toBeNull();
+    expect(document.querySelector('a[href="#others"]')).toBeNull();
   });
 
   it("answers inline, then the question collapses and the count drops", async () => {
