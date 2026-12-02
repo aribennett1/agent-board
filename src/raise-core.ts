@@ -94,20 +94,46 @@ export function paragraphsOf(text: any) {
   return chunks;
 }
 // Splits an over-long prose paragraph at sentence ends into paragraphs of PARA_MAX or fewer, instead of refusing the raise
-// (Engineer's raise was refused for a 315-char context paragraph, Dec 1 2026). Bullets and a single over-long sentence are left alone.
+// (Engineer's raise was refused for a 315-char context paragraph, Dec 1 2026). A block that mixes a lead-in line with
+// bullets is split into its prose and list parts, and an over-long bullet becomes several bullets at sentence ends
+// (Engineer say refused for a 284-char paragraph, Dec 1 2026 7:45 PM ET). Code fences and one over-long sentence are left alone.
+const LIST_ITEM = /^(\s*)([-*]|\d+\.)\s+(.*)$/;
+function sentenceChunks(b: string): string[] {
+  const sentences = b.replace(/\s*\n\s*/g, ' ').split(/(?<=[.!?])\s+(?=[A-Z0-9*_(\[`])/);
+  const out: string[] = [];
+  let cur = '';
+  for (const s of sentences) {
+    if (cur && (cur + ' ' + s).length > PARA_MAX) { out.push(cur); cur = s; }
+    else cur = cur ? cur + ' ' + s : s;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
 export function splitLongParagraphs(text: string): string {
   return text.split(/\n\s*\n/).map((block) => {
     const b = block.trim();
-    if (b.length <= PARA_MAX || /^\s*(?:[-*]|\d+\.)\s+/m.test(b) || b.includes('```')) return block;
-    const sentences = b.replace(/\s*\n\s*/g, ' ').split(/(?<=[.!?])\s+(?=[A-Z0-9*_(\[`])/);
-    const out: string[] = [];
-    let cur = '';
-    for (const s of sentences) {
-      if (cur && (cur + ' ' + s).length > PARA_MAX) { out.push(cur); cur = s; }
-      else cur = cur ? cur + ' ' + s : s;
+    if (b.length <= PARA_MAX || b.includes('```')) return block;
+    const lines = b.split('\n');
+    if (!lines.some((l) => LIST_ITEM.test(l))) return sentenceChunks(b).join('\n\n');
+    // Group into prose runs and list runs; an indented non-item line right after an item continues that item.
+    const groups: { kind: 'prose' | 'list'; lines: string[] }[] = [];
+    for (const line of lines) {
+      const last = groups[groups.length - 1];
+      if (LIST_ITEM.test(line)) {
+        if (last?.kind === 'list') last.lines.push(line); else groups.push({ kind: 'list', lines: [line] });
+      } else if (last?.kind === 'list' && /^\s+\S/.test(line)) {
+        last.lines[last.lines.length - 1] += ' ' + line.trim();
+      } else if (last?.kind === 'prose') last.lines.push(line);
+      else groups.push({ kind: 'prose', lines: [line] });
     }
-    if (cur) out.push(cur);
-    return out.join('\n\n');
+    return groups.map((g) => {
+      if (g.kind === 'prose') return sentenceChunks(g.lines.join('\n').trim()).join('\n\n');
+      return g.lines.flatMap((line) => {
+        const m = line.match(LIST_ITEM)!;
+        if (m[3].trim().length <= PARA_MAX) return [line];
+        return sentenceChunks(m[3].trim()).map((c) => m[1] + m[2] + ' ' + c);
+      }).join('\n');
+    }).join('\n\n');
   }).join('\n\n');
 }
 export function paragraphError(text: any, field: any) {
@@ -386,7 +412,7 @@ export function postApprovalError(d: any) {
   if (!hasThumb && !asksPost) return null;
   if (Array.isArray(d.post_comments) && d.post_comments.length > 0 && !hasThumb) return null;
   if (Array.isArray(d.options) && d.options.some((o: any) => !isBlank(o?.post_text)) && !hasThumb) return null;
-  if (!d.answers_comment) return "cards that ask to post, reply, approve, or 👍 on GitHub require answers_comment {author, pr, path?, line?, severity?, url, body} (or post_comments for new PR review comments)";
+  if (!d.answers_comment) return "cards that ask to post, reply, approve, or 👍 on GitHub require answers_comment {author, pr, path?, line?, severity?, url, body} (or post_comments for new PR review comments). For a NEW top-level PR comment (no thread to answer), use options:[{id:\"post\",label:\"Post\",post_text:\"<exact text>\"}] instead of a top-level post_text";
   if (d.post_text === undefined) return "cards that ask to post, reply, approve, or 👍 on GitHub require post_text (exact text to post, or null for 👍 with no text)";
   if (d.post_text === null && !/👍|\bthumbs?\s*up\b|\bapprove\b|\blgtm\b|\bno\s+text\b/i.test(qAndOpts)) {
     return "post_text cannot be null unless this is a 👍 or no-text approval";

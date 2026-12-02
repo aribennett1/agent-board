@@ -11,10 +11,29 @@ test('an over-long context paragraph is split at sentence ends, not refused', ()
   assert.equal(out.replace(/\n\n/g, ' '), long);
 });
 
-test('short paragraphs, bullets and one long sentence are left alone', () => {
+test('short paragraphs and one long sentence are left alone', () => {
   assert.equal(splitLongParagraphs('Short one. Another.'), 'Short one. Another.');
-  const bullets = '- ' + long;
-  assert.equal(splitLongParagraphs(bullets), bullets);
+  assert.equal(splitLongParagraphs('Intro:\n- a\n- b'), 'Intro:\n- a\n- b');
   const one = 'word '.repeat(80).trim();
   assert.equal(splitLongParagraphs(one), one);
+});
+
+test('an over-long bullet becomes several bullets at sentence ends', () => {
+  const out = splitLongParagraphs('- ' + long);
+  assert.equal(paragraphError(out, 'text'), null);
+  assert.ok(out.split('\n').every((l) => l.startsWith('- ')));
+});
+
+test('a lead-in line glued to bullets is split from them so neither is one long paragraph', () => {
+  const block = 'Pushed the fix for the accrual cap and reran the checks on the branch. ' + 'Here is what changed:\n' + Array.from({ length: 4 }, (_, i) => '- Item ' + i + ' changed the balance math for carryover rows').join('\n');
+  assert.ok(block.length > PARA_MAX);
+  assert.ok(paragraphError(block, 'text'));
+  const out = splitLongParagraphs(block);
+  assert.equal(paragraphError(out, 'text'), null);
+  assert.match(out, /changed:\n\n- Item 0/);
+});
+
+test('an indented continuation line is joined to its bullet', () => {
+  const out = splitLongParagraphs('Lead in line here.\n- ' + long.slice(0, 200) + '\n  ' + long.slice(200));
+  assert.equal(paragraphError(out, 'text'), null);
 });
