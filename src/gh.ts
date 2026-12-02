@@ -34,7 +34,15 @@ export async function retryTransientRead<T>(fn: () => Promise<T>, delaysMs: numb
 export async function ghRun(args: string[], caller: string, subcommand: string): Promise<string> {
   return retryTransientRead(async () => {
     const r = await execGh(args, caller, subcommand);
-    if (r.err) throw new Error(String(r.stderr || r.err.message).split('\n')[0].slice(0, 200));
+    if (r.err) {
+      // A gh run killed by the 60 s timeout, or one that exits with nothing on stderr, says only "Command failed: gh ...":
+      // name it as a timeout / silent exit so retryTransientRead tries it again (pr-watch failure on rows-backend#2016, Dec 2 8:28 AM ET).
+      const e = r.err as NodeJS.ErrnoException & { killed?: boolean; signal?: string | null };
+      const stderr = String(r.stderr ?? '').trim();
+      if (!stderr && (e.killed || e.signal)) throw new Error(`gh ${args.slice(0, 2).join(' ')} timed out (ETIMEDOUT, killed by ${e.signal ?? 'timeout'})`);
+      if (!stderr) throw new Error(`gh ${args.slice(0, 2).join(' ')} failed with no stderr (exit ${e.code ?? '?'}, i/o timeout or dropped connection)`);
+      throw new Error(stderr.split('\n')[0].slice(0, 200));
+    }
     return r.stdout;
   });
 }

@@ -26,3 +26,8 @@ test('the transient pattern matches what pr-watch actually logged', () => {
     assert.ok(TRANSIENT_NET.test(s), s);
   for (const s of ['HTTP 401: Bad credentials', 'GraphQL: Could not resolve to a PullRequest']) assert.ok(!TRANSIENT_NET.test(s), s);
 });
+
+test('a gh run that dies with no stderr (timeout kill or silent exit) is retried, not reported (rows-backend#2016, Dec 2)', () => {
+  for (const s of ['gh api --paginate timed out (ETIMEDOUT, killed by SIGTERM)', 'gh api --paginate failed with no stderr (exit 1, i/o timeout or dropped connection)'])
+    assert.ok(TRANSIENT_NET.test(s), s);
+});
