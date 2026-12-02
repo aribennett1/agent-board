@@ -11,7 +11,7 @@ import type { Hono } from 'hono';
 import { OWNERS, addNote, getTask, type Clock } from './board.ts';
 import type { PlannerGlanceConfig, WebhookConfig } from './config.ts';
 import { hasOpenTickets, plannerGlance } from './planner-glance.ts';
-import { nudgeTicket } from './board-nudge.ts';
+import { MAX_NUDGE_TEXT, nudgeTask, nudgeTicket } from './board-nudge.ts';
 import { ericEvent, payloadTickets, readTimeline, recordEvent } from './ticket-events.ts';
 import { BOT_KEY, routeWebhook } from './routing.ts';
 import { alertNoWakeLink } from './wake-alert.ts';
@@ -404,6 +404,20 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     if (!b || !isStr(b.ticket)) return c.json({ error: 'Send {ticket}' }, 400);
     const now = clock.now();
     const r = await nudgeTicket(db, boardFeed(db, o.planner, now), b.ticket, b.bot ?? undefined, now, { envFile: o.envFile, fetchImpl: o.fetchImpl });
+    return c.json(r.body, r.status as 200);
+  });
+
+  // Nudge from a stuck Home In flight row (src/board-nudge.ts nudgeTask). Takes {id, text}: the row id and Eric's text, sent as written.
+  app.post('/__ab/tasks/nudge', async (c) => {
+    if (!jsonOnly(c.req.header('Content-Type'))) return c.json({ error: 'JSON only' }, 415);
+    const raw = await body(c.req.raw, MAX_NUDGE_TEXT * 4 + 1024);
+    let b: Json | null = null;
+    try {
+      b = raw === null ? null : JSON.parse(raw);
+    } catch { /* bad JSON */ }
+    if (!b || !isStr(b.id)) return c.json({ error: 'Send {id, text}' }, 400);
+    const now = clock.now();
+    const r = await nudgeTask(db, boardFeed(db, o.planner, now), b.id, b.text, now, { envFile: o.envFile, fetchImpl: o.fetchImpl });
     return c.json(r.body, r.status as 200);
   });
 

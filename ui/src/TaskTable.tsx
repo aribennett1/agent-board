@@ -1,5 +1,6 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { elapsed } from "./elapsed";
+import { GrowingTextarea } from "./GrowingTextarea";
 import type { BoardBot } from "./raisedBy";
 import { botPillClass } from "./raisedBy";
 import { weekdayTimeET } from "./stamp";
@@ -20,6 +21,61 @@ export function titleAfterRef(title: string, ref?: string | null): string {
   if (!ref || !title.toLowerCase().startsWith(ref.toLowerCase())) return title;
   const rest = title.slice(ref.length);
   return /^[\s:]|^$/.test(rest) ? rest.replace(/^[\s:]+/, "") : title;
+}
+
+const NUDGE_PATH = "/__ab/tasks/nudge";
+const NUDGE_COOLDOWN_MS = 10 * 60_000; // one nudge per row per 10 minutes (src/board-nudge.ts)
+const ago = (iso: string, now: number) => { const e = elapsed(Math.max(0, now - Date.parse(iso))); return e === "just now" ? e : `${e} ago`; };
+
+/** A stuck row whose bot can be woken from here (not a webhook that failed to deliver). */
+export const canNudge = (r: TaskRow) => r.state === "stuck" && !r.id.startsWith("outbox:");
+
+/** The Nudge box's starting text: the bot, the PR or ticket, what is stuck and when the last wake was. */
+export function nudgePrompt(r: TaskRow, now: number): string {
+  const rest = titleAfterRef(r.title, r.ref);
+  const task = [r.ref, rest].filter(Boolean).join(" ") || r.title;
+  const ago = valid(r.at) ? elapsed(now - Date.parse(r.at)) : null;
+  const when = ago ? (ago === "just now" ? ", just now" : `, ${ago} ago`) : "";
+  const what = r.progress === "No reply since the wake" || !r.next?.label || r.next.label === "Nudge or check"
+    ? `has had no reply since the wake${when}`
+    : `is stuck (${r.next.label}), last update${when ? when.slice(1) : " unknown"}`;
+  return `${r.bot}: ${task} ${what}. Continue from where you left off, or post an update on the board.`;
+}
+
+// The box under a stuck row: prefilled, editable; Send wakes the row's bot with exactly this text (src/board-nudge.ts nudgeTask).
+function NudgeBox({ r, now, onClose, onSent }: { r: TaskRow; now: number; onClose: () => void; onSent: (at: string) => void }) {
+  const [text, setText] = useState(() => nudgePrompt(r, now));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const send = async () => {
+    if (!text.trim() || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const res = await fetch(NUDGE_PATH, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: r.id, text }), signal: AbortSignal.timeout(20000) });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(j.error || `Nudge failed (${res.status})`);
+      onSent(j.nudged_at ?? new Date().toISOString());
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Nudge failed");
+      setBusy(false);
+    }
+  };
+  return (
+    <tr className="nudge-row">
+      <td colSpan={COLS.length}>
+        <div className="nudge-box">
+          <label htmlFor={`nudge-${r.id}`}>Prompt to {r.bot}</label>
+          <GrowingTextarea id={`nudge-${r.id}`} className="composer-input" value={text} onChange={setText} onSubmit={send} rows={3} autoFocus disabled={busy} />
+          <div className="composer-actions">
+            <button type="button" className="btn" onClick={send} disabled={busy || !text.trim()}>{busy ? "Sending…" : `Send to ${r.bot}`}</button>
+            <button type="button" className="btn ghost" onClick={onClose} disabled={busy}>Cancel</button>
+            {error && <span className="nudge-note warn" role="alert">{error}</span>}
+          </div>
+        </div>
+      </td>
+    </tr>
+  );
 }
 
 function Key({ onClose }: { onClose: () => void }) {
@@ -46,6 +102,8 @@ export function TaskTable({ rows = [], idle = [], now = Date.now() }: { rows?: r
   const h = useId();
   const section = useRef<HTMLElement>(null);
   const rz = useInflightHeight(section);
+  const [open, setOpen] = useState<string | null>(null);
+  const [sent, setSent] = useState<Record<string, string>>({});
   const active = rows.filter((r) => r.state !== "done").length;
   return (
     <section ref={section} className={rz.dragging ? "inflight is-resizing" : "inflight"} aria-labelledby={h}>
@@ -67,15 +125,25 @@ export function TaskTable({ rows = [], idle = [], now = Date.now() }: { rows?: r
                 const text = titleAfterRef(r.title, r.ref);
                 const num = r.ref ? <span className="num">{r.ref}</span> : null;
                 const linked = (node: ReactNode) => href ? <a href={href} {...(href.startsWith("#") ? {} : { target: "_blank", rel: "noopener noreferrer" })}>{node}</a> : node;
+                const nudgedAt = [r.nudged_at, sent[r.id]].filter(valid).sort().pop();
+                // Inside the 10-minute cooldown the row shows when it was nudged instead of the button.
+                const recent = nudgedAt && now - Date.parse(nudgedAt) < NUDGE_COOLDOWN_MS ? nudgedAt : null;
                 return (
-                  <tr key={r.id} className={r.state === "stuck" || r.state === "done" ? r.state : undefined} data-state={r.state}>
+                  <Fragment key={r.id}>
+                  <tr className={[r.state === "stuck" || r.state === "done" ? r.state : "", open === r.id ? "nudge-open" : ""].filter(Boolean).join(" ") || undefined} data-state={r.state}>
                     <td className="icon"><TaskStateIcon state={r.state} /></td>
                     <td className="bot"><span className={botPillClass(r.bot)}>{r.bot}</span></td>
                     <td className="task" title={r.title}>{text ? <>{num}{linked(text)}</> : linked(num)}{r.draft && <span className="draft">draft</span>}</td>
                     <td className="up" title={r.progress ?? undefined}>{r.progress ?? "—"}</td>
-                    <td className={`blocked ${NEXT_CLASS[r.state] ?? "blocked-wait"}`}>{r.next ? [r.next.who, r.next.label].filter(Boolean).join(" — ") : "—"}</td>
+                    <td className={`blocked ${NEXT_CLASS[r.state] ?? "blocked-wait"}`} title={nudgedAt ? `Last nudged ${weekdayTimeET(nudgedAt)}` : undefined}>
+                      {recent ? <span className="task-nudged">Nudged {ago(recent, now)}</span>
+                        : canNudge(r) && open !== r.id && <button type="button" className="btn small task-nudge" onClick={() => setOpen(r.id)}>Nudge</button>}
+                      {r.next ? [r.next.who, r.next.label].filter(Boolean).join(" — ") : "—"}
+                    </td>
                     <td className="upd" title={valid(r.at) ? weekdayTimeET(r.at) : undefined}>{valid(r.at) ? elapsed(now - Date.parse(r.at)).replace("just now", "now") : "—"}</td>
                   </tr>
+                  {open === r.id && <NudgeBox r={r} now={now} onClose={() => setOpen(null)} onSent={(at) => { setSent((m) => ({ ...m, [r.id]: at })); setOpen(null); }} />}
+                  </Fragment>
                 );
               })}
             </tbody>

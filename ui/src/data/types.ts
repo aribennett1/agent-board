@@ -393,6 +393,7 @@ export type TaskState = "you" | "working" | "ci" | "reviewer" | "stuck" | "done"
 export type TaskRow = {
   id: string; state: TaskState; bot: BoardBot; ref: string | null; title: string; link: string | null; draft?: boolean;
   progress: string | null; next: { who: string; label: string } | null; at: string | null;
+  nudged_at?: string | null;
 };
 
 export type Board = {

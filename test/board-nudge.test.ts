@@ -207,3 +207,66 @@ test('GET /__ab/tickets/:id/events returns the ledger oldest first', async () =>
   const j = (await (await e.app.request('/__ab/tickets/rows-9001/events', { headers: { Host: 'board.test' } })).json()) as Json;
   assert.deepEqual(j.events.map((x: Json) => x.kind), ['plan.written', 'wake.acked']);
 });
+
+// The Home In flight Nudge box (nudgeTask): Eric's text, sent as written, to a stuck row's bot.
+const taskNudge = async (e: ReturnType<typeof setup>, id: string, text: unknown) => {
+  const r = await e.app.request('/__ab/tasks/nudge', { method: 'POST', body: JSON.stringify({ id, text }), headers: { 'Content-Type': 'application/json', Host: 'board.test' } });
+  return { status: r.status, body: (await r.json()) as Json };
+};
+const stuckWake = (e: ReturnType<typeof setup>) => e.db.prepare(`INSERT INTO wake_targets (key, kind, bot, item_key, pr, label, link, woken_at, retries, state, updated_at, wake_kind, item_kind)
+  VALUES ('pr:Engineer:pr:rows-backend/2095', 'pr', 'Engineer', 'pr:rows-backend/2095', 'rows-backend#2095', '#2095 review', 'https://github.com/o/rows-backend/pull/2095', ?, 1, 'waiting', ?, 'act', 'pr')`).run(iso(-600), iso(-600));
+const taskRow = (e: ReturnType<typeof setup>, id: string) => (boardFeed(e.db, e.planner, now).task_table as Json[]).find((r) => r.id === id);
+
+test('In flight Nudge: a stuck wake row wakes its bot with exactly Eric\'s text and re-arms the same wake target', async () => {
+  const e = setup();
+  e.put([]);
+  stuckWake(e);
+  const id = 'wake:pr:Engineer:pr:rows-backend/2095';
+  assert.equal(taskRow(e, id)?.state, 'stuck');
+  const text = 'Engineer: #2095 review — my own edited words.\nSecond line.';
+  const r = await taskNudge(e, id, text);
+  assert.deepEqual([r.status, r.body.bot, r.body.nudged_at], [200, 'Engineer', now.toISOString()]);
+  assert.equal(e.up.length, 1);
+  assert.match(e.up[0].url, /engineer\.example/);
+  const p = e.up[0].body;
+  assert.equal(p.event, 'board.nudge');
+  assert.equal(p.item_key, 'pr:rows-backend/2095');
+  assert.ok(p.instruction.startsWith('ACTION REQUIRED: handle each item below\n- pr:rows-backend/2095'));
+  assert.ok(p.instruction.endsWith(`\n${text}`));
+  const t = e.db.prepare("SELECT retries, woken_at FROM wake_targets WHERE key = 'pr:Engineer:pr:rows-backend/2095'").get() as Json;
+  assert.deepEqual([t.retries, t.woken_at], [0, now.toISOString()]);
+  const row = taskRow(e, id)!;
+  assert.equal(row.nudged_at, now.toISOString());
+  assert.deepEqual(JSON.parse((e.db.prepare("SELECT refs FROM bot_wake_log ORDER BY id DESC").get() as Json).refs), [id, 'nudge', 'Engineer', '#2095']);
+  now = new Date(now.getTime() + 5 * MIN);
+  e.db.prepare("UPDATE wake_targets SET retries = 1").run();
+  assert.equal((await taskNudge(e, id, 'again')).status, 429);
+  assert.equal(e.up.length, 1);
+  // The nudged time follows the row by bot and ref once the nudge un-sticks it and a merged row (e.g. My PRs) takes over the id.
+  e.db.prepare("UPDATE bot_wake_log SET refs = json_set(refs, '$[0]', 'wake:pr:Engineer:pr:other')").run();
+  assert.equal(taskRow(e, id)!.nudged_at, iso(-5));
+});
+
+test('In flight Nudge: a stalled ticket row goes through the Planner nudge with Eric\'s text, and the Planner tab sees it', async () => {
+  const e = setup();
+  e.put([e.answered('planner-ROWS-9001-q', 'go', iso(-40))]);
+  assert.equal(taskRow(e, 'ticket:ROWS-9001')?.state, 'stuck');
+  const r = await taskNudge(e, 'ticket:ROWS-9001', 'Planner: ROWS-9001, please pick this back up.');
+  assert.equal(r.status, 200);
+  assert.ok(e.up[0].body.instruction.endsWith('\nPlanner: ROWS-9001, please pick this back up.'));
+  assert.equal(e.up[0].body.item_key, 'ticket:ROWS-9001');
+  assert.equal(e.row('ROWS-9001').nudged['Planner'], now.toISOString());
+  assert.equal(taskRow(e, 'ticket:ROWS-9001')?.nudged_at, now.toISOString());
+});
+
+test('In flight Nudge refuses empty text, unknown rows and rows that are not stuck', async () => {
+  const e = setup();
+  e.put([]);
+  stuckWake(e);
+  assert.equal((await taskNudge(e, 'wake:pr:Engineer:pr:rows-backend/2095', '  ')).status, 400);
+  assert.equal((await taskNudge(e, 'wake:pr:Engineer:pr:rows-backend/2095', 'x'.repeat(4001))).status, 400);
+  assert.equal((await taskNudge(e, 'wake:nope', 'hi')).status, 404);
+  e.db.prepare("UPDATE wake_targets SET retries = 0").run();
+  assert.equal((await taskNudge(e, 'wake:pr:Engineer:pr:rows-backend/2095', 'hi')).status, 409);
+  assert.equal(e.up.length, 0);
+});

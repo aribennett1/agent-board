@@ -2,6 +2,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import { BOARD_BOTS, raisedByOf, type BoardBot } from '../ui/src/raisedBy.ts';
 import { waitPhrase } from '../ui/src/waitPhrase.ts';
 import { isHomeQuestion, isYourTurn } from './card-lifecycle.ts';
+import { lastTaskNudges } from './board-nudge.ts';
+import { lastNudges } from './planner-glance.ts';
 import { latestStatus, ms, openTargets, signedOff, threadEntries, type Entry, type Json } from './bot-status.ts';
 
 // The pinned bot task table on Home: one row per task, worked out on each read from rows that already exist; nothing is stored.
@@ -13,6 +15,8 @@ export type TaskState = 'you' | 'working' | 'ci' | 'reviewer' | 'stuck' | 'done'
 export type TaskRow = {
   id: string; state: TaskState; bot: BoardBot; ref: string | null; title: string; link: string | null; draft?: boolean;
   progress: string | null; next: { who: string; label: string } | null; at: string | null;
+  /** The newest Nudge sent about this row (In flight Nudge box, or the Planner tab's for a ticket row), set by taskTableOf. */
+  nudged_at?: string | null;
 };
 export type TaskTableInput = {
   now: Date;
@@ -196,5 +200,10 @@ export function taskTableOf(db: DatabaseSync, board: Json, glance: Json, now: Da
   const gaveUp = db.prepare("SELECT key, bot, kind, item_key, label, link, woken_at, retries, state FROM wake_targets WHERE state = 'gave-up' AND woken_at > ?").all(new Date(now.getTime() - STUCK_GAVE_UP_MS).toISOString()) as Json[];
   const outbox = db.prepare("SELECT id, bot, state, last_error, updated_at, completed_at FROM wake_outbox WHERE completed_at IS NULL AND state = 'failed'").all() as Json[];
   const targets = [...openTargets(db), ...gaveUp];
-  return taskTable({ now, decisions: board.decisions ?? [], details: board.details ?? {}, mine: glance.mine ?? [], planner: glance.planner ?? [], targets, outbox, entries: threadEntries(db) });
+  const rows = taskTable({ now, decisions: board.decisions ?? [], details: board.details ?? {}, mine: glance.mine ?? [], planner: glance.planner ?? [], targets, outbox, entries: threadEntries(db) });
+  const byRow = lastTaskNudges(db), byTicket = lastNudges(db);
+  return rows.map((r) => {
+    const at = [byRow.get(`id:${r.id}`), r.ref ? byRow.get(`ref:${r.bot}|${r.ref}`) : undefined, r.id.startsWith('ticket:') ? byTicket.get(`${r.ref}|${r.bot}`) : undefined].filter((x): x is string => !!x).sort().pop();
+    return at ? { ...r, nudged_at: at } : r;
+  });
 }

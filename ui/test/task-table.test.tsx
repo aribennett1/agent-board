@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { TaskTable, titleAfterRef } from "../src/TaskTable";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { nudgePrompt, TaskTable, titleAfterRef } from "../src/TaskTable";
 import { INFLIGHT_DEFAULT, INFLIGHT_KEY } from "../src/inflightHeight";
 import type { TaskRow } from "../src/data/types";
 
@@ -224,6 +224,49 @@ describe("TaskTable", () => {
       expect(scroll()).toBeNull();
       fireEvent.doubleClick(handle());
       expect(scroll()!.style.height).toBe(`${Math.min(INFLIGHT_DEFAULT, CONTENT)}px`);
+    });
+  });
+  describe("Nudge box", () => {
+    const stuck = row("w", "stuck", { id: "wake:pr:Engineer:pr:rows-backend/2095", ref: "#2095", title: "#2095 review", progress: "No reply since the wake", next: { who: "You", label: "Nudge or check" }, at: iso(14 * 60 + 38) });
+    afterEach(() => vi.unstubAllGlobals());
+
+    it("prefills the bot, the PR, what is stuck and how long since the wake", () => {
+      expect(nudgePrompt(stuck, NOW)).toBe("Engineer: #2095 review has had no reply since the wake, 14h 38m ago. Continue from where you left off, or post an update on the board.");
+      const planner = row("t", "stuck", { id: "ticket:ROWS-9001", bot: "Planner", ref: "ROWS-9001", title: "Bank activity", next: { who: "You", label: "Planner was woken 9:05 AM and hasn't replied" }, at: iso(30) });
+      expect(nudgePrompt(planner, NOW)).toBe("Planner: ROWS-9001 Bank activity is stuck (Planner was woken 9:05 AM and hasn't replied), last update 30m ago. Continue from where you left off, or post an update on the board.");
+    });
+
+    it("shows Nudge only on stuck rows a bot can be woken for", () => {
+      render(<TaskTable rows={[stuck, row("o", "stuck", { id: "outbox:3" }), row("c", "working")]} now={NOW} />);
+      expect(screen.getAllByRole("button", { name: "Nudge" })).toHaveLength(1);
+      expect(within(screen.getAllByRole("row")[1]).getByRole("button", { name: "Nudge" })).toBeTruthy();
+    });
+
+    it("opens a prefilled box under the row; Cancel closes it; Send posts exactly the edited text and shows the nudge time", async () => {
+      const calls: { url: string; body: Record<string, unknown> }[] = [];
+      vi.stubGlobal("fetch", async (url: string, init: RequestInit) => { calls.push({ url, body: JSON.parse(String(init.body)) }); return new Response(JSON.stringify({ ok: true, nudged_at: new Date(NOW).toISOString() }), { status: 200 }); });
+      render(<TaskTable rows={[stuck]} now={NOW} />);
+      fireEvent.click(screen.getByRole("button", { name: "Nudge" }));
+      const box = screen.getByLabelText("Prompt to Engineer") as HTMLTextAreaElement;
+      expect(box.value).toBe(nudgePrompt(stuck, NOW));
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      expect(screen.queryByLabelText("Prompt to Engineer")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Nudge" }));
+      fireEvent.change(screen.getByLabelText("Prompt to Engineer"), { target: { value: "Engineer: my own words" } });
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Send to Engineer" })); });
+      expect(calls).toEqual([{ url: "/__ab/tasks/nudge", body: { id: stuck.id, text: "Engineer: my own words" } }]);
+      expect(screen.queryByLabelText("Prompt to Engineer")).toBeNull();
+      expect(screen.getByText("Nudged just now")).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Nudge" })).toBeNull();
+    });
+
+    it("keeps the box open with the server's error when the nudge is refused", async () => {
+      vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ error: "You can nudge Engineer again at 11:20 AM ET" }), { status: 429 }));
+      render(<TaskTable rows={[stuck]} now={NOW} />);
+      fireEvent.click(screen.getByRole("button", { name: "Nudge" }));
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Send to Engineer" })); });
+      expect(screen.getByRole("alert").textContent).toBe("You can nudge Engineer again at 11:20 AM ET");
+      expect(screen.getByLabelText("Prompt to Engineer")).toBeTruthy();
     });
   });
 });
