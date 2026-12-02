@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { retryTransientRead, TRANSIENT_NET } from '../src/gh.ts';
+import { ghErrorLine } from '../bin/gh-enrich.mjs';
 
 test('a transient network error on a read is retried, then succeeds', async () => {
   let calls = 0;
@@ -30,4 +31,13 @@ test('the transient pattern matches what pr-watch actually logged', () => {
 test('a gh run that dies with no stderr (timeout kill or silent exit) is retried, not reported (rows-backend#2016, Dec 2)', () => {
   for (const s of ['gh api --paginate timed out (ETIMEDOUT, killed by SIGTERM)', 'gh api --paginate failed with no stderr (exit 1, i/o timeout or dropped connection)'])
     assert.ok(TRANSIENT_NET.test(s), s);
+});
+
+test('pr-watch PR read (prDataAsync) names a silent gh failure so it is retried, not reported (rows-backend#1838, Dec 2)', () => {
+  const args = ['api', 'graphql', '-f', 'query=query($o:String!){...}'];
+  const silent = ghErrorLine(args, Object.assign(new Error('Command failed: gh api graphql -f query=...'), { code: 1 }), '');
+  assert.ok(TRANSIENT_NET.test(silent), silent);
+  const killed = ghErrorLine(args, Object.assign(new Error('Command failed'), { killed: true, signal: 'SIGTERM' }), '');
+  assert.ok(TRANSIENT_NET.test(killed), killed);
+  assert.equal(ghErrorLine(args, new Error('x'), 'HTTP 401: Bad credentials\nmore'), 'HTTP 401: Bad credentials');
 });

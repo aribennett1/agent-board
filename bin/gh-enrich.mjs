@@ -42,6 +42,17 @@ export function prData(repo, number, owner = OWNER) {
   return JSON.parse(out).data.repository.pullRequest;
 }
 
+// One-line reason for a failed gh run. A run killed by the timeout, or one that exits with nothing on stderr, would
+// otherwise say only "Command failed: gh api graphql -f query=..."; name it as a timeout / silent exit so pr-watch's
+// retryTransientRead tries it again, same as src/gh.ts ghRun (pr-watch failure on rows-backend#1838, Dec 2 12:30 PM ET).
+export function ghErrorLine(args, err, stderr) {
+  const text = String(stderr ?? "").trim();
+  const what = `gh ${args.slice(0, 2).join(" ")}`;
+  if (!text && (err?.killed || err?.signal)) return `${what} timed out (ETIMEDOUT, killed by ${err.signal ?? "timeout"})`;
+  if (!text) return `${what} failed with no stderr (exit ${err?.code ?? "?"}, i/o timeout or dropped connection)`;
+  return text.split("\n")[0].slice(0, 200);
+}
+
 // Same read as prData without blocking the caller: the board server uses this one (src/pr-watch.ts).
 export function prDataAsync(repo, number, owner = OWNER) {
   const args = ["api", "graphql", "-f", `query=${PR_QUERY}`, "-F", `o=${owner}`, "-F", `r=${repo}`, "-F", `n=${number}`];
@@ -49,7 +60,7 @@ export function prDataAsync(repo, number, owner = OWNER) {
   return new Promise((resolve, reject) => {
     execFile(GH, args, { encoding: "utf8", env: ENV, maxBuffer: 64 * 1024 * 1024, timeout: 120000 }, (err, stdout, stderr) => {
       subprocessEvent({ category: "gh", startedAt, code: err ? (typeof err.code === "number" ? err.code : null) : 0, outBytes: typeof stdout === "string" ? Buffer.byteLength(stdout) : null, meta: ghMeta(args, "gh-enrich-async") });
-      if (err) return reject(new Error(String(stderr || err.message).split("\n")[0].slice(0, 200)));
+      if (err) return reject(new Error(ghErrorLine(args, err, stderr)));
       try { resolve(JSON.parse(stdout).data.repository.pullRequest); } catch { reject(new Error("gh returned unreadable output")); }
     });
   });
