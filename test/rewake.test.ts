@@ -90,6 +90,29 @@ test('a reply, a review-status, a rewritten draft, a clear or a notify counts as
   assert.deepEqual(e.sent.map((p) => [p.to_bot, p.item_key]), [['QA', 'pr:rows-backend/1994']]);
 });
 
+test('a write on a card whose repeat_of chain leads to the answered card is proof for it; a plain sibling is not', async () => {
+  const board = (extra: Json[] = []) => ({ decisions: [card('c1', { group: 'PR 1838' }), card('c1-v2', { group: 'PR 1838', repeat_of: 'c1' }), card('c1-sib', { group: 'PR 1838' }), ...extra], asks: [answer('c1', T0)] });
+  const cases: [string, Json, (e: ReturnType<typeof setup>) => void][] = [
+    ['reply on repeat card', board(), (e) => e.put({ ...board(), details: { 'decision:c1-v2': { thread: [{ at: iso(T0 + MIN), from: 'bot', text: 'On it.' }] } } })],
+    ['raise of repeat card', board(), (e) => e.log({ at: iso(T0 + MIN), op: 'raise', id: 'c1-v2', repeat_of: 'c1', live: true })],
+    ['two-step chain', board([card('c1-v3', { group: 'PR 1838', repeat_of: 'c1-v2' })]), (e) => e.log({ at: iso(T0 + MIN), op: 'reply', key: 'decision:c1-v3' })],
+  ];
+  for (const [name, b, act] of cases) {
+    const e = setup(b);
+    act(e);
+    assert.deepEqual(await e.run(T0 + ACT_RETRY_MS + 2 * MIN), [], name);
+    assert.equal(e.sent.length, 0, name);
+    assert.equal(e.notes().length, 0, name);
+  }
+  const cyc = setup({ decisions: [card('c1', { repeat_of: 'c1-v2' }), card('c1-v2', { repeat_of: 'c1' })], asks: [answer('c1', T0)] });
+  cyc.log({ at: iso(T0 + MIN), op: 'reply', key: 'decision:c1-v2' });
+  await cyc.run(T0 + ACT_RETRY_MS + 2 * MIN); // a cycle does not hang
+  const sib = setup(board());
+  sib.log({ at: iso(T0 + MIN), op: 'raise', id: 'c1-sib', live: true });
+  sib.log({ at: iso(T0 + MIN), op: 'reply', key: 'decision:c1-sib' });
+  assert.deepEqual(await sib.run(T0 + ACT_RETRY_MS + 2 * MIN), ['c1:answer']);
+});
+
 test('a closed item is never re-woken: card gone or superseded, draft comment posted or skipped', async () => {
   for (const board of [
     { decisions: [], asks: [answer('c1', T0)] },

@@ -21,7 +21,7 @@ export { noWakeLinkCardId };
 // Wake until acted. A bot that was woken (HTTP 200) may still never take a turn, so every wake is followed until the bot writes on the board.
 // A wake target is recorded in wake_targets: Eric's answer or note on a board item, or a PR the Engineer / QA watchers woke a bot about.
 // - Acted means a bot write tied to the target after the last wake: for an item, a reply, review-status or rewritten draft, a raise,
-//   clear, supersede or answer on the card (or a follow-up card in the same group), a notify or an `ab say` notification linking it (handledAfter). For a PR, any
+//   clear, supersede or answer on the card (or a repeat card whose repeat_of chain leads back to it), a notify or an `ab say` notification linking it (handledAfter). For a PR, any
 //   raise, reply, notify, review-status or clear by that bot that names the PR by card id, group, card_ref, link or pr.
 // - Every target is one item (an answer key, a card, a ticket, or one PR comment) with its own wake_kind. A must-act item (act) has no proof 30 minutes
 //   after its wake (ACT_RETRY_MS, Eric's Nov 30 rule): wake that bot again, grouping every due item for the same bot into one webhook, up to 3 retries, 30 minutes apart. An fyi item
@@ -113,7 +113,7 @@ type Item = { key: string; card?: Json; pr: string | null; strictBot?: boolean; 
 function itemOf(b: Json, a: Json): Item {
   const key = String(a.item_key);
   const card = key.startsWith('decision:') ? (b.decisions ?? []).find((d: Json) => d?.id === key.slice('decision:'.length)) : undefined;
-  // A card item is judged on its own card only: a write on another card of the same PR or group is that card's proof, not this one's.
+  // A card item is judged on its own card only (plus cards whose repeat_of chain leads back to it, see repeatsOf): a write on another card of the same PR or group is that card's proof, not this one's.
   const pr = card ? null : prOf(key, a.link);
   return { key, card, pr, strict: !!card, commitPr: card ? prOf(card.card_ref, card.link, a.link) : pr };
 }
@@ -156,13 +156,31 @@ function cardNamesPr(d: Json, pr: string): boolean {
 /** A raise whose group names the ticket (a first card that is not on the board doc yet). */
 const ticketOf = (e: Json, tid: string) => typeof e.group === 'string' && [tid, `ticket:${tid}`].includes(e.group.toUpperCase().replace(/^TICKET:/, 'ticket:'));
 
+/** Ids of the cards whose repeat_of chain leads back to cardId (v3 -> v2 -> original). Cycle-safe. */
+function repeatsOf(decisions: Json[], cardId: string | null): Set<string> {
+  const out = new Set<string>();
+  if (!cardId) return out;
+  const parent = new Map<string, string>();
+  for (const d of decisions) if (typeof d?.id === 'string' && typeof d.repeat_of === 'string') parent.set(d.id, d.repeat_of);
+  for (const id of parent.keys()) {
+    const seen = new Set<string>([id]);
+    for (let p = parent.get(id); p && !seen.has(p); p = parent.get(p)) {
+      if (p === cardId) { out.add(id); break; }
+      seen.add(p);
+    }
+  }
+  return out;
+}
+
 /** Any bot write tied to the item (a card or a PR) after `after` (ISO). One path for answers and PR wakes. */
 function handledAfter(db: DatabaseSync, b: Json, a: Json, it: Item, bot: BoardBot, after: string): boolean {
   // A ticket target (ticket:ROWS-n, a board nudge): a write on any of the ticket's cards counts, like one on the card itself.
   const tid = /^ticket:(ROWS-\d+)$/i.exec(it.key)?.[1].toUpperCase();
   const tCards = tid ? new Set(ticketCards(b.decisions ?? [], tid).map((d) => String(d.id))) : new Set<string>();
   const prKeys = it.pr ? [`pr:${it.pr.replace('#', '/')}`, `mypr:${it.pr.replace('#', '/')}`] : [];
-  const keys = [it.key, ...prKeys, ...[...tCards].map((id) => `decision:${id}`)];
+  const cardId = it.key.startsWith('decision:') ? it.key.slice('decision:'.length) : null;
+  const repeats = repeatsOf(b.decisions ?? [], cardId); // a write on a re-raise of this card (repeat_of chain) is proof for it
+  const keys = [it.key, ...prKeys, ...[...tCards, ...repeats].map((id) => `decision:${id}`)];
   if (keys.some((k) => (b.details?.[k]?.thread ?? []).some((t: Json) => t?.from === 'bot' && typeof t.at === 'string' && t.at > after))) return true;
   const m = typeof a.ref === 'string' ? /^([\w.-]+)#(\d+):(.+)$/.exec(a.ref) : null;
   if (m) {
@@ -170,7 +188,6 @@ function handledAfter(db: DatabaseSync, b: Json, a: Json, it: Item, bot: BoardBo
     const c = d?.comments?.find((x: Json) => x?.id === m[3]);
     if (typeof c?.revision_at === 'string' && c.revision_at > after) return true;
   }
-  const cardId = it.key.startsWith('decision:') ? it.key.slice('decision:'.length) : null;
   const group = typeof it.card?.group === 'string' && it.card.group.trim() ? it.card.group : null;
   const decisions: Json[] = b.decisions ?? [];
   const sameGroup = (id: unknown) => !it.strict && !!group && decisions.some((d) => d?.id === id && d.group === group);
@@ -207,6 +224,7 @@ function handledAfter(db: DatabaseSync, b: Json, a: Json, it: Item, bot: BoardBo
       case 'priority':
       case 'supersede':
         if (cardId && (e.id === cardId || e.by === cardId)) return true;
+        if (repeats.has(e.id) || repeats.has(e.by) || (e.op === 'raise' && cardId && typeof e.repeat_of === 'string' && (e.repeat_of === cardId || repeats.has(e.repeat_of)))) return true;
         if (tCards.has(e.id) || tCards.has(e.by) || (tid && e.op === 'raise' && ticketOf(e, tid))) return true;
         if (e.op === 'raise' && e.id !== cardId && sameGroup(e.id)) return true;
         if (namesPr(e.id) || namesPr(e.by)) return true;
@@ -219,7 +237,7 @@ function handledAfter(db: DatabaseSync, b: Json, a: Json, it: Item, bot: BoardBo
   for (const n of allPosts(db, { bot, after, kinds: ['notice'] })) {
     if (n.text?.endsWith(NOTICE_TAIL)) continue;
     if (a.link && n.link === a.link) return true;
-    if (n.link && (n.link === it.key || n.link === cardId || tCards.has(n.link))) return true;
+    if (n.link && (n.link === it.key || n.link === cardId || tCards.has(n.link) || repeats.has(n.link))) return true;
     if (it.pr && (prOf(n.link) === it.pr || cardNamesPr({ id: n.link ?? '', group: String(n.text) }, it.pr))) return true;
   }
   return false;
