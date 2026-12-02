@@ -162,7 +162,7 @@ describe("My PRs: who is it waiting on", () => {
   it("one header row of column names per list", () => {
     render(<MyPrs items={[reviewers, eric]} meta={ok} />);
     expect(document.querySelectorAll(".ghpr-head")).toHaveLength(2);
-    expect(Array.from(document.querySelector(".ghpr-head")!.children).map((c) => c.textContent?.replace(/\s+/g, " ").trim())).toEqual(["", "", "PR ?", "Comments", "Tier", "Approvals", "Named", "Changes", "Cally", "Bugbot", "Security", "Other", "CI", "Merge", "Waiting on", "Updated"]);
+    expect(Array.from(document.querySelector(".ghpr-head")!.children).map((c) => c.textContent?.replace(/\s+/g, " ").trim())).toEqual(["", "", "PR?", "Comments", "Tier", "Approvals", "Named", "Changes", "Cally", "Bugbot", "Security", "Other", "CI", "Merge", "Waiting on", "Updated"]);
     expect(document.querySelectorAll('.ghpr-head [aria-label="What do the My PRs columns mean?"]').length).toBe(2);
   });
 

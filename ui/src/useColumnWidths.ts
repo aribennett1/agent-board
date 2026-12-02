@@ -71,7 +71,7 @@ export function useColumnWidths() {
     },
   }), [apply]);
 
-  const style = { "--ghpr-cols": gridColumns(widths), "--ghpr-min": `${minTableWidth(widths)}px` } as CSSProperties;
+  const style = { "--ghpr-cols": gridColumns(widths), "--ghpr-main": `${widths.pr}px`, "--ghpr-min": `${minTableWidth(widths)}px` } as CSSProperties;
   return { widths, dragging, style, resizeProps, columns: COLUMNS };
 }
 

@@ -3710,7 +3710,7 @@ table.tasks .nudge-box .composer-actions { display: flex; align-items: center; g
 
 /* PR lists in GitHub's style: a header bar, then one dense line per PR (src/GhPrRow.tsx). */
 .live-list.ghpr-list { border-radius: 6px; overflow: hidden; background: var(--surface); }
-.ghpr-head, .ghpr-grid { display: grid; grid-template-columns: 28px 20px minmax(240px, 1fr) var(--ghpr-cols); gap: 0 6px; align-items: center; padding: 0 8px; }
+.ghpr-head, .ghpr-grid { display: grid; grid-template-columns: 28px 20px minmax(var(--ghpr-main, 240px), 1fr) var(--ghpr-cols); gap: 0 6px; align-items: center; padding: 0 8px; }
 .ghpr-scroll { overflow-x: auto; padding-bottom: 2px; }
 .ghpr-scroll .live-list.ghpr-list { min-width: var(--ghpr-min); }
 .ghpr-head { list-style: none; height: 22px; background: var(--surface-2); border-bottom: 1px solid var(--border); font-size: 11px; font-weight: 600; color: var(--muted); }

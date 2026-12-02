@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { MyPrs } from "../src/LiveLists";
 import type { FeedPr } from "../src/liveLists";
-import { clampCol, COL_MAX, COLUMNS, COLUMNS_KEY, defaultWidths, gridColumns, loadColumns, minTableWidth } from "../src/columns";
+import { clampCol, COL_MAX, COLUMNS, MAIN_COL, COLUMNS_KEY, defaultWidths, gridColumns, loadColumns, minTableWidth } from "../src/columns";
 
 if (typeof window.PointerEvent === "undefined") {
   class PointerEventPolyfill extends MouseEvent {
@@ -50,6 +50,14 @@ describe("column widths model", () => {
     expect(loadColumns(window.localStorage)).toEqual(defaultWidths());
   });
 
+  it("Comments is wide enough for its label: the default is the new width and a saved narrower one is clamped up", () => {
+    const c = COLUMNS.find((x) => x.id === "comments")!;
+    expect(defaultWidths().comments).toBe(90);
+    window.localStorage.setItem(COLUMNS_KEY, JSON.stringify({ comments: 76 }));
+    expect(loadColumns(window.localStorage).comments).toBe(c.min);
+    expect(c.min).toBeGreaterThan(76);
+  });
+
   it("the grid lists every column in order and the table's minimum width grows with the widths", () => {
     expect(gridColumns(defaultWidths()).split(" ")).toHaveLength(COLUMNS.length);
     expect(minTableWidth({ ...defaultWidths(), tier: 220 })).toBe(minTableWidth(defaultWidths()) + 136);
@@ -57,9 +65,10 @@ describe("column widths model", () => {
 });
 
 describe("resizing the My PRs columns", () => {
-  it("has a handle on every column's right edge", () => {
+  it("has a handle on every column's right edge, the PR column's too", () => {
     render(<MyPrs items={[pr(1)]} meta={ok} />);
-    expect(document.querySelectorAll(".ghpr-head .col-resize")).toHaveLength(COLUMNS.length);
+    expect(document.querySelectorAll(".ghpr-head .col-resize")).toHaveLength(COLUMNS.length + 1);
+    expect(handle("PR")).toBeTruthy();
     expect(handle("Tier").getAttribute("role")).toBe("separator");
   });
 
@@ -78,6 +87,21 @@ describe("resizing the My PRs columns", () => {
     cleanup();
     render(<MyPrs items={[pr(1)]} meta={ok} />);
     expect(widthOf("tier")).toBe(164);
+  });
+
+  it("dragging the PR handle widens the PR column and the table's minimum, and remembers it", () => {
+    render(<MyPrs items={[pr(1)]} meta={ok} />);
+    const el = () => document.querySelector<HTMLElement>(".ghpr-scroll")!.style;
+    const num = (v: string) => Number(el().getPropertyValue(v).replace("px", ""));
+    const [main, min] = [num("--ghpr-main"), num("--ghpr-min")];
+    expect(main).toBe(MAIN_COL.width);
+    const h = handle("PR");
+    pointer(h, "pointerdown", 300);
+    pointer(h, "pointermove", 360);
+    pointer(h, "pointerup", 360);
+    expect(num("--ghpr-main") - main).toBe(60);
+    expect(num("--ghpr-min") - min).toBe(60);
+    expect(JSON.parse(window.localStorage.getItem(COLUMNS_KEY)!).pr).toBe(main + 60);
   });
 
   it("will not shrink a column below its minimum", () => {

@@ -7,7 +7,7 @@ import { reviewerFaces, reviewerTitle, type ReviewerFace as ReviewerFaceData } f
 import { HelpKey } from "./HelpKey";
 import { waitRank } from "../../src/my-pr-status";
 import { waitPhrase } from "./waitPhrase";
-import { COLUMNS, type ColId } from "./columns";
+import { COLUMNS, MAIN_COL, type ColId } from "./columns";
 import type { ColumnWidths } from "./useColumnWidths";
 import { gateReqs, reqFor, staleNote, type ReqKey } from "./gateItems";
 import { GateCell, GateIcon, TierPill } from "./GateCells";
@@ -208,10 +208,11 @@ function ColumnsKey() {
 export function GhPrHead({ cw }: { cw: ColumnWidths }) {
   return (
     <li className="ghpr-head">
-      <span /><span /><span className="ghpr-hc">PR <ColumnsKey /></span>
-      {COLUMNS.map((c) => (
+      <span /><span />
+      {[MAIN_COL, ...COLUMNS].map((c) => (
         <span key={c.id} className={`ghpr-hc${c.id === "updated" ? " r" : ""}`} title={c.title}>
           {c.label}
+          {c.id === "pr" && <ColumnsKey />}
           <span
             className="col-resize"
             role="separator"
