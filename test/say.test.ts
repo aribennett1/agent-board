@@ -123,6 +123,9 @@ test('say lints the text like raise: bare #NNNN and ticket refs, length, empty, 
   assert.ok(notices(db).some((n: any) => String(n.text).includes('[#2014](https://github.com/ROWSHR/rows-backend/pull/2014)')));
   assert.equal(ab(db, 'say', '--bot', 'QA', '--text', 'Fixed it in #2016 and the build is green again.', '--ref', 'pr:rows-api/2016').code, 0);
   assert.ok(notices(db).some((n: any) => String(n.text).includes('[#2016](https://github.com/ROWSHR/rows-api/pull/2016)')));
+  // A bare PR number in --title is linked the same way, not refused by ticket_link (Dec 1 2026 8 PM Engineer refusal).
+  assert.equal(ab(db, 'say', '--bot', 'Engineer', '--title', 'Rebuilt #2016 on the new base', '--text', 'The branch is rebased and the build is green again.').code, 0);
+  assert.ok(notices(db).some((n: any) => String(n.title).includes('[#2016](https://github.com/ROWSHR/rows-backend/pull/2016)')));
 });
 
 test('a say refusal exits non-zero with NOT POSTED and no ok:true, including a long paragraph', () => {
@@ -267,11 +270,11 @@ test('--title that is too long, blank or multi-line exits 2 and writes nothing',
   assert.deepEqual(notices(db), []);
 });
 
-test('--title is linted for bare ticket or PR mentions like --text', () => {
+test('--title links bare ticket or PR mentions like --text instead of refusing (Dec 1 2026 8 PM Engineer refusal)', () => {
   const db = fresh();
   const r = ab(db, 'say', '--bot', 'Engineer', '--text', TEXT, '--title', 'Merged ROWS-1234 today.');
-  assert.equal(r.code, 2, r.stderr);
-  assert.deepEqual(notices(db), []);
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(notices(db).some((n: any) => String(n.title).includes('[ROWS-1234](https://linear.app/rows/issue/ROWS-1234)')));
 });
 
 test('--title is not in the refused set, and the usage mentions it', () => {

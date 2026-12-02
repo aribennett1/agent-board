@@ -40,7 +40,8 @@
 //     editable field with ONE Post button and Don't post. When Eric taps Post the BOARD posts exactly the text in the field (a PR comment, or a reply in
 //     the thread when answers_comment.url ends #discussion_r<id>) and nobody is woken; you never post it and never run ab posted for it. Don't post wakes
 //     nobody. So do NOT raise "Post as written" / "Edit, then post" / "Don't post" options: no "edit" option, and no skip option either. Raise just
-//     post_text (or options:[{id:"post",label:"Post",post_text:"..."}]); old cards with those options still work. Cards that edit an existing comment
+//     post_text with answers_comment for a reply in a thread, or options:[{id:"post",label:"Post",post_text:"..."}] for a NEW top-level PR comment
+//     (a top-level post_text without answers_comment is refused by post_approval_fields); old cards with those options still work. Cards that edit an existing comment
 //     (current_text + post_text) are unchanged. If the post fails the card shows the error and stays open.
 //   ab say --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." (or --text - to read stdin) [--title "short complete line"] [--ref <card id, PR/ticket link, or wake item key>] [--next "1:15 PM ET"]
 //                                                      A STATEMENT: a bot's response that needs no answer, stored as a sidebar NOTIFICATION (the same notice
@@ -900,7 +901,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   // NOTIFICATION (the same ui_notifications row and lifecycle as ab notify, plus a title when one fits). Never a card, never waits on Eric.
   const NO_QUESTION = ["--options", "--option", "--question", "--multi", "--multiSelect", "--allow-custom", "--priority", "--what-happens-after", "--context"];
   for (const a of args) if (NO_QUESTION.includes(a.split("=")[0])) dieRefuse(2, sayCmd + ": " + a.split("=")[0] + " is not allowed: a statement has no options and no question (use ab raise to ask Eric something)", "say_has_question");
-  const sayBot = flag(args, "--bot"), sayTitle = flag(args, "--title"), sayNext = flag(args, "--next");
+  const sayBot = flag(args, "--bot"), sayNext = flag(args, "--next");
+  let sayTitle = flag(args, "--title");
   // --text - reads the text from stdin (a quoted heredoc: --text - <<'EOF'), so long text never rides in a shell variable that can arrive empty (Engineer say_no_text twice, Dec 1 2026 6 PM).
   let sayText = flag(args, "--text");
   if (sayText === "-") { try { sayText = fs.readFileSync(0, "utf8"); } catch { sayText = ""; } }
@@ -919,6 +921,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const para = paragraphError(text, "text");
   if (para) dieRefuse(2, sayCmd + ": " + para, "long_paragraph");
   if (words(text).length < SAY_MIN_WORDS) dieRefuse(2, sayCmd + ": text needs at least " + SAY_MIN_WORDS + " plain words besides ids", "say_too_short");
+  // Bare ticket ids and PR numbers in --title are linked like the text, not refused (Engineer say refused ticket_link for a bare #2016 in the title, Dec 1 2026 8 PM).
+  if (typeof sayTitle === "string" && sayTitle.trim()) sayTitle = linkBarePrs(linkBareTickets(sayTitle.trim()), refRepo(sayRef ?? sayLink) ?? "rows-backend");
   if (sayTitle !== undefined) {
     if (typeof sayTitle !== "string" || !sayTitle.trim()) dieRefuse(2, sayCmd + ": --title is blank; pass a short complete line (100 visible chars or fewer) or leave it out", "say_bad_title");
     const te = noticeTitleError(sayTitle);
