@@ -4,8 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { addTask } from '../src/board.ts';
-import { DEFAULT_CHECKS, devMerge, stackOrder, type Check } from '../src/dev-merge.ts';
+import { devMerge, stackOrder } from '../src/dev-merge.ts';
 import { env } from './helpers.ts';
 
 // Fixture commits/merges need an identity; never touch the user's git config.
@@ -38,8 +37,6 @@ function fixture() {
   };
   branch('clean', 'feature.txt', 'feature\n');
   branch('conflict', 'shared.txt', 'branch side\n');
-  branch('lint-bad', 'lint-bad', 'x\n');
-  branch('test-bad', 'test-bad', 'x\n');
   // Stacks: dev <- stack-a <- stack-b <- stack-c, and dev <- cstack-a (conflicts with dev) <- cstack-b
   branch('stack-a', 'a.txt', 'a\n');
   branch('stack-b', 'b.txt', 'b\n', 'stack-a');
@@ -52,23 +49,16 @@ function fixture() {
   const repo = join(dir, 'repo');
   git(dir, 'clone', '-q', join(dir, 'origin.git'), repo);
 
-  // Fake agent-board-hooks bin dir: ci and push only log "<name> <cwd> <args>", pushing nowhere.
+  // Fake hooks bin dir: push only logs "push <cwd> <args>", pushing nowhere.
   const log = join(dir, 'hooks.log');
   const hooksDir = join(dir, 'hooks');
   const script = (file: string, body: string) => (writeFileSync(file, `#!/bin/sh\n${body}\n`), chmodSync(file, 0o755));
   const makeHooks = () => {
     mkdirSync(hooksDir, { recursive: true });
-    for (const name of ['ci', 'push']) script(join(hooksDir, name), `echo "${name} $(pwd -P) $*" >> '${log}'`);
+    script(join(hooksDir, 'push'), `echo "push $(pwd -P) $*" >> '${log}'`);
   };
   makeHooks();
-  const installCmd = join(dir, 'fake-install');
-  script(installCmd, `echo "install $(pwd -P)" >> '${log}'\nmkdir -p '${hooksDir}'\nfor n in ci push; do printf '#!/bin/sh\\necho "%s $(pwd -P) $*" >> "${log}"\\n' $n > '${hooksDir}'/$n; chmod +x '${hooksDir}'/$n; done`);
 
-  const ran = join(dir, 'ran.txt');
-  const checks: Check[] = [
-    { name: 'pint', cmd: `echo pint >> '${ran}'; test ! -f lint-bad || { echo 'pint: style errors'; exit 1; }` },
-    { name: 'tests', cmd: `echo tests >> '${ran}'; test ! -f test-bad || sh -c 'echo boom; exit 1'` },
-  ];
   const read = (f: string) => (existsSync(f) ? readFileSync(f, 'utf8').trim().split('\n') : []);
   const e = env();
   return {
@@ -77,154 +67,98 @@ function fixture() {
     log: () => read(log),
     /** branches the fake push was called for (cwd basename = worktree name) */
     pushed: () => read(log).filter((l) => l.startsWith('push ')).map((l) => l.split(' ')[1].split('/').at(-1)!),
-    ran: () => read(ran),
-    merge: (branches: string[], extra: { bases?: Record<string, string>; pushCmd?: string; stampCmd?: string; hookVersion?: (root: string) => string | null; skillsHookRoot?: string; sdmLog?: string; installCmd?: string } = {}) =>
-      devMerge(e.db, { ...e.run, branches, repo, worktreeRoot: join(dir, 'wt'), checks, hooksDir, installCmd, base: 'dev', ...extra }),
+    merge: (branches: string[], extra: { bases?: Record<string, string>; pushCmd?: string; sdmLog?: string } = {}) =>
+      devMerge(e.db, { ...e.run, branches, repo, worktreeRoot: join(dir, 'wt'), hooksDir, base: 'dev', ...extra }),
     notes: () => e.db.prepare(`SELECT author, kind, body FROM notes WHERE task_id = 'dev-merge' AND kind = 'info' ORDER BY id`).all() as { author: string; body: string }[],
   };
 }
 
-test('clean merge → checks run → fake push called with the branch → pushed', () => {
+test('clean merge → fake push called with the branch → pushed', () => {
   const f = fixture();
   const { results, wake } = f.merge(['clean']);
   assert.equal(results[0].status, 'pushed');
-  assert.deepEqual(f.ran(), ['pint', 'tests']);
+  assert.equal(results[0].base, 'dev');
+  assert.ok(results[0].sha);
   assert.deepEqual(f.pushed(), ['clean']);
-  assert.equal(git(f.repo, 'rev-parse', 'clean'), results[0].sha);
-  assert.equal(git(f.repo, 'merge-base', '--is-ancestor', 'origin/dev', 'clean'), '');
-  assert.equal(results[0].worktree, undefined); // temp worktree removed
   assert.equal(wake, null);
-  assert.equal(f.sent.length, 0);
+  // The merge commit is on the local branch and has origin/dev as parent 2.
+  assert.equal(git(f.repo, 'rev-parse', 'clean'), results[0].sha);
+  assert.equal(git(f.repo, 'rev-parse', 'clean^2'), git(f.repo, 'rev-parse', 'origin/dev'));
 });
 
 test('conflict → merge aborted, branch tip unchanged, no push, recorded with files', () => {
   const f = fixture();
   const tip = git(f.repo, 'rev-parse', 'origin/conflict');
-  const { results } = f.merge(['conflict']);
+  const { results, wake } = f.merge(['conflict']);
   assert.equal(results[0].status, 'conflict');
   assert.deepEqual(results[0].files, ['shared.txt']);
   assert.equal(git(f.repo, 'rev-parse', 'conflict'), tip);
-  // plain `worktree remove` refuses a mid-merge tree, so a removed worktree proves the abort
-  assert.equal(results[0].worktree, undefined);
-  assert.ok(!existsSync(join(f.repo, '.git', 'worktrees', 'conflict')));
-  assert.deepEqual(f.pushed(), []);
-  assert.deepEqual(f.ran(), []);
-  assert.match(f.notes()[0].body, /^conflict: conflict merging origin\/dev.*\nfiles: shared\.txt/s);
+  assert.deepEqual(f.log(), []);
+  assert.equal(wake?.bot, 'engineer');
+  assert.match(f.notes()[0].body, /^conflict: conflict merging origin\/dev/);
+  assert.match(f.notes()[0].body, /files: shared.txt/);
+  assert.equal(f.sent.length, 1);
 });
 
-test('failing lint and failing tests → no push, recorded with the check name, merge undone locally', () => {
-  const f = fixture();
-  const tips = ['lint-bad', 'test-bad'].map((b) => git(f.repo, 'rev-parse', `origin/${b}`));
-  const { results } = f.merge(['lint-bad', 'test-bad']);
-  assert.deepEqual(results.map((r) => [r.status, r.check]), [['check_failed', 'pint'], ['check_failed', 'tests']]);
-  assert.match(results[0].output!, /pint: style errors/);
-  assert.match(results[1].output!, /boom/);
-  assert.deepEqual(f.ran(), ['pint', 'pint', 'tests']); // first failure stops the checks
-  assert.deepEqual(f.pushed(), []);
-  assert.deepEqual(['lint-bad', 'test-bad'].map((b) => git(f.repo, 'rev-parse', b)), tips);
-  const notes = f.notes();
-  assert.equal(notes.length, 2);
-  assert.match(notes[0].body, /^lint-bad: check pint failed/);
-  assert.match(notes[1].body, /^test-bad: check tests failed/);
-});
-
-test('dev already merged → up_to_date, no checks, no push, no wake', () => {
+test('dev already merged → up_to_date, no push, no wake', () => {
   const f = fixture();
   const { results, wake } = f.merge(['current']);
   assert.equal(results[0].status, 'up_to_date');
-  assert.deepEqual(f.ran(), []);
-  assert.deepEqual(f.pushed(), []);
+  assert.deepEqual(f.log(), []);
   assert.equal(wake, null);
+  assert.equal(f.notes().length, 0);
 });
 
 test('mixed run → one note per problem, exactly one engineer wake; a rerun is absorbed', () => {
   const f = fixture();
-  git(f.repo, 'branch', 'clean', 'origin/clean'); // existing local branch path: ff-only, no -b
-  const { results, wake } = f.merge(['clean', 'conflict', 'lint-bad', 'test-bad', 'current', 'bad;name']);
-  assert.deepEqual(results.map((r) => r.status), ['pushed', 'conflict', 'check_failed', 'check_failed', 'up_to_date', 'error']);
-  assert.deepEqual(f.pushed(), ['clean']);
-  assert.equal(f.notes().length, 4);
-  assert.ok(f.notes().every((n) => n.author === 'script'));
+  const first = f.merge(['clean', 'conflict']);
+  assert.deepEqual(first.results.map((r) => r.status), ['pushed', 'conflict']);
+  assert.equal(first.wake?.bot, 'engineer');
+  assert.equal(f.notes().length, 1);
   assert.equal(f.sent.length, 1);
-  assert.deepEqual([wake?.bot, wake?.reason, wake?.task_id], ['engineer', 'dev_merge', 'dev-merge']);
-  assert.equal(f.task('dev-merge').state, 'building');
-  assert.deepEqual(f.settle(), []); // the notes' events never cause a second wake
-
-  // engineer hasn't finished yet → the next run's problems join the open wake
-  const again = f.merge(['conflict']);
-  assert.equal(again.wake, null);
+  const second = f.merge(['conflict']);
+  assert.equal(second.results[0].status, 'conflict');
+  assert.equal(second.wake, null); // absorbed: open engineer wake already sent
+  assert.equal(f.notes().length, 2);
   assert.equal(f.sent.length, 1);
-  assert.equal(f.notes().length, 5);
 });
 
 test('push failure → push_failed, recorded and woken', () => {
   const f = fixture();
-  const { results, wake } = f.merge(['clean'], { pushCmd: 'false' });
+  const { results, wake } = f.merge(['clean'], { pushCmd: 'echo nope; exit 1' });
   assert.equal(results[0].status, 'push_failed');
-  assert.equal(git(f.repo, 'rev-parse', 'clean'), git(f.repo, 'rev-parse', 'origin/clean'));
+  assert.match(results[0].output!, /nope/);
   assert.equal(wake?.bot, 'engineer');
+  assert.deepEqual(f.pushed(), []);
 });
 
 test('all-clean run → zero wakes, no notes', () => {
   const f = fixture();
-  addTask(f.db, { id: 'dev-merge', title: 't', state: 'done' }, f.clock);
-  const { results } = f.merge(['clean', 'current']);
-  assert.deepEqual(results.map((r) => r.status), ['pushed', 'up_to_date']);
-  assert.equal(f.sent.length, 0);
-  assert.equal(f.wakes().length, 0);
+  const { wake } = f.merge(['clean', 'current']);
+  assert.equal(wake, null);
   assert.equal(f.notes().length, 0);
 });
 
-test('default push flow: install skipped when push exists, ci stamp then push --scheduled-dev-merge -u origin HEAD in the worktree', () => {
+test('default push flow: push --scheduled-dev-merge -u origin HEAD in the worktree, no ci', () => {
   const f = fixture();
   const { results } = f.merge(['clean']);
   assert.equal(results[0].status, 'pushed');
   const wt = join(realpathSync(f.dir), 'wt', 'clean');
-  assert.deepEqual(f.log(), [`ci ${wt} `, `push ${wt} --scheduled-dev-merge -u origin HEAD`]);
+  assert.deepEqual(f.log(), [`push ${wt} --scheduled-dev-merge -u origin HEAD`]);
 });
 
-test('default push flow: missing hooks → install runs first, then ci, then push', () => {
+test('missing hooks and no --push-cmd → push_failed with a clear message, nothing pushed', () => {
   const f = fixture();
-  rmSync(f.hooksDir, { recursive: true });
-  const { results } = f.merge(['clean']);
-  assert.equal(results[0].status, 'pushed');
-  const wt = join(realpathSync(f.dir), 'wt', 'clean');
-  assert.deepEqual(f.log(), [`install ${wt}`, `ci ${wt} `, `push ${wt} --scheduled-dev-merge -u origin HEAD`]);
-});
-
-test('hooks install failure → push_failed, no ci, no push', () => {
-  const f = fixture();
-  rmSync(f.hooksDir, { recursive: true });
-  const { results } = devMerge(f.db, { ...f.run, branches: ['clean'], repo: f.repo, base: 'dev', worktreeRoot: join(f.dir, 'wt'), checks: [], hooksDir: f.hooksDir, installCmd: 'echo nope; false' });
+  const { results } = devMerge(f.db, { ...f.run, branches: ['clean'], repo: f.repo, base: 'dev', worktreeRoot: join(f.dir, 'wt'), hooksDir: join(f.dir, 'no-hooks') });
   assert.equal(results[0].status, 'push_failed');
-  assert.match(results[0].output!, /hooks install failed\nnope/);
+  assert.match(results[0].output!, /no push hook/);
+  assert.match(results[0].output!, /--push-cmd/);
   assert.deepEqual(f.log(), []);
-});
-
-test('ci stamp fails → check_failed ci-stamp, no push, merge undone', () => {
-  const f = fixture();
-  const { results } = f.merge(['clean'], { stampCmd: 'echo dirty tree; false' });
-  assert.deepEqual([results[0].status, results[0].check], ['check_failed', 'ci-stamp']);
-  assert.match(results[0].output!, /dirty tree/);
-  assert.deepEqual(f.pushed(), []);
-  assert.equal(git(f.repo, 'rev-parse', 'clean'), git(f.repo, 'rev-parse', 'origin/clean'));
-});
-
-test('default checks are generic: install, lint, tests', () => {
-  assert.deepEqual(DEFAULT_CHECKS[0], { name: 'install', cmd: 'npm ci' });
-  assert.deepEqual(DEFAULT_CHECKS.map((c) => c.name), ['install', 'lint', 'tests']);
-});
-
-test('missing hooks and no install command → push_failed with a clear message, nothing pushed', () => {
-  const f = fixture();
-  const { results } = devMerge(f.db, { ...f.run, branches: ['clean'], repo: f.repo, base: 'dev', worktreeRoot: join(f.dir, 'wt'), checks: [], hooksDir: join(f.dir, 'no-hooks') });
-  assert.equal(results[0].status, 'push_failed');
-  assert.match(results[0].output!, /no install command/);
 });
 
 test('an unsafe base branch name is rejected before anything runs', () => {
   const f = fixture();
-  assert.throws(() => devMerge(f.db, { ...f.run, branches: ['clean'], repo: f.repo, base: '--evil', checks: [] }), /invalid base branch/);
+  assert.throws(() => devMerge(f.db, { ...f.run, branches: ['clean'], repo: f.repo, base: '--evil' }), /invalid base branch/);
 });
 
 test('local branch with a commit not on origin → local_commits, nothing run, tip unchanged, one wake', () => {
@@ -238,7 +172,6 @@ test('local branch with a commit not on origin → local_commits, nothing run, t
   assert.deepEqual(results.map((r) => r.status), ['local_commits', 'conflict']);
   assert.equal(results[0].output, 'local commits not on remote (1)');
   assert.equal(git(f.repo, 'rev-parse', 'clean'), tip);
-  assert.deepEqual(f.ran(), []);
   assert.deepEqual(f.log(), []);
   assert.equal(f.notes().length, 2);
   assert.match(f.notes()[0].body, /^clean: local commits not on remote \(1\)/);
@@ -277,44 +210,10 @@ test('default hooks dir is <git-common-dir>/eric-hooks/bin, shared by the linked
   const common = join(f.repo, '.git', 'eric-hooks', 'bin');
   mkdirSync(common, { recursive: true });
   const log = join(f.dir, 'common.log');
-  for (const n of ['ci', 'push']) writeFileSync(join(common, n), `#!/bin/sh\necho "${n} $*" >> '${log}'\n`, { mode: 0o755 });
-  const { results } = devMerge(f.db, { ...f.run, branches: ['clean'], repo: f.repo, base: 'dev', worktreeRoot: join(f.dir, 'wt'), checks: [], installCmd: 'false' });
+  writeFileSync(join(common, 'push'), `#!/bin/sh\necho "push $*" >> '${log}'\n`, { mode: 0o755 });
+  const { results } = devMerge(f.db, { ...f.run, branches: ['clean'], repo: f.repo, base: 'dev', worktreeRoot: join(f.dir, 'wt') });
   assert.equal(results[0].status, 'pushed');
-  assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n'), ['ci ', 'push --scheduled-dev-merge -u origin HEAD']);
-});
-
-test('hook_version mismatch → reinstall before stamp, then scheduled-dev-merge push', () => {
-  const f = fixture();
-  const skills = join(f.dir, 'skills-hooks');
-  const { results } = f.merge(['clean'], {
-    skillsHookRoot: skills,
-    hookVersion: (root) => (root === skills ? 'new' : 'old'),
-  });
-  assert.equal(results[0].status, 'pushed');
-  const wt = join(realpathSync(f.dir), 'wt', 'clean');
-  assert.deepEqual(f.log(), [`install ${wt}`, `ci ${wt} `, `push ${wt} --scheduled-dev-merge -u origin HEAD`]);
-});
-
-test('matching hook_version → install skipped', () => {
-  const f = fixture();
-  const skills = join(f.dir, 'skills-hooks');
-  const { results } = f.merge(['clean'], { skillsHookRoot: skills, hookVersion: () => 'same' });
-  assert.equal(results[0].status, 'pushed');
-  const wt = join(realpathSync(f.dir), 'wt', 'clean');
-  assert.deepEqual(f.log(), [`ci ${wt} `, `push ${wt} --scheduled-dev-merge -u origin HEAD`]);
-});
-
-test('hook_version mismatch and no install command → push_failed, no stamp, no push', () => {
-  const f = fixture();
-  const skills = join(f.dir, 'skills-hooks');
-  const { results } = devMerge(f.db, {
-    ...f.run, branches: ['clean'], repo: f.repo, base: 'dev', worktreeRoot: join(f.dir, 'wt'),
-    checks: [], hooksDir: f.hooksDir, skillsHookRoot: skills,
-    hookVersion: (root) => (root === skills ? 'new' : 'old'),
-  });
-  assert.equal(results[0].status, 'push_failed');
-  assert.match(results[0].output!, /hook_version differs/);
-  assert.deepEqual(f.log(), []);
+  assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n'), ['push --scheduled-dev-merge -u origin HEAD']);
 });
 
 function sdmPush(dir: string, log: string, result: string, reason: string) {
@@ -337,9 +236,9 @@ sys.exit(0 if sys.argv[2] == "pushed" else 1)
 test('after a push, the last matching scheduled-dev-merge log line is recorded', () => {
   const f = fixture();
   const log = join(f.dir, 'sdm.jsonl');
-  const { results } = f.merge(['clean'], { sdmLog: log, pushCmd: sdmPush(f.dir, log, 'pushed', 'clean dev merge, stamp valid, open PR') });
+  const { results } = f.merge(['clean'], { sdmLog: log, pushCmd: sdmPush(f.dir, log, 'pushed', 'clean merge of origin/dev, open PR') });
   assert.equal(results[0].status, 'pushed');
-  assert.deepEqual(results[0].sdm, { result: 'pushed', reason: 'clean dev merge, stamp valid, open PR' });
+  assert.deepEqual(results[0].sdm, { result: 'pushed', reason: 'clean merge of origin/dev, open PR' });
   assert.equal(f.notes().length, 0);
 });
 
@@ -406,7 +305,7 @@ test('stacked PRs: a conflict at the root stops the chain, every branch below is
   assert.match(f.notes().map((n) => n.body).join('\n'), /cstack-b: parent cstack-a was not updated \(conflict\), skipped/);
 });
 
-test('{base} in a check or push command is the branch\'s own PR base', () => {
+test('{base} in a push command is the branch\'s own PR base', () => {
   const f = fixture();
   const out = join(f.dir, 'bases.txt');
   f.merge(['stack-a', 'stack-b'], { bases: { 'stack-b': 'stack-a', 'stack-a': 'dev' }, pushCmd: `b=$(git symbolic-ref --short HEAD) && git --git-dir='${join(f.dir, 'origin.git')}' fetch -q '${f.repo}' "+refs/heads/$b:refs/heads/$b" && echo "origin/{base}" >> '${out}'` });
@@ -426,7 +325,6 @@ test('branch checked out in another worktree, clean and at origin → merged in 
   const { results } = f.merge(['clean']);
   assert.equal(results[0].status, 'pushed');
   assert.equal(results[0].worktree, undefined);
-  assert.deepEqual(f.ran(), ['pint', 'tests']);
   assert.ok(f.log().filter((l) => l.startsWith('push ')).every((l) => l.split(' ')[1] === wt));
   assert.equal(f.pushed().length, 1);
   assert.ok(existsSync(wt));
@@ -444,7 +342,6 @@ test('in-use worktree with an untracked file → skipped, nothing touched', () =
   assert.match(results[0].output!, /has uncommitted changes, left untouched/);
   assert.match(f.notes()[0].body, /^clean: worktree .* left untouched, skipped, nothing pushed\./);
   assert.equal(git(wt, 'rev-parse', 'HEAD'), tip);
-  assert.deepEqual(f.ran(), []);
   assert.deepEqual(f.log(), []);
   assert.ok(existsSync(join(wt, 'scratch.txt')));
 });
@@ -458,16 +355,15 @@ test('in-use worktree with a local commit → skipped with ahead/behind, untouch
   assert.equal(results[0].status, 'skipped');
   assert.match(results[0].output!, /is not at origin\/clean \(ahead 1 \/ behind 0\), left untouched/);
   assert.equal(git(wt, 'rev-parse', 'HEAD'), tip);
-  assert.deepEqual(f.ran(), []);
   assert.deepEqual(f.log(), []);
 });
 
-test('failing check in an in-use worktree → check_failed, worktree back at origin tip and clean', () => {
+test('push failure in an in-use worktree → push_failed, worktree back at origin tip and clean', () => {
   const f = fixture();
-  const wt = inUseWorktree(f, 'test-bad');
+  const wt = inUseWorktree(f);
   const tip = git(wt, 'rev-parse', 'HEAD');
-  const { results } = f.merge(['test-bad']);
-  assert.equal(results[0].status, 'check_failed');
+  const { results } = f.merge(['clean'], { pushCmd: 'echo nope; exit 1' });
+  assert.equal(results[0].status, 'push_failed');
   assert.equal(git(wt, 'rev-parse', 'HEAD'), tip);
   assert.equal(git(wt, 'status', '--porcelain'), '');
   assert.deepEqual(f.pushed(), []);

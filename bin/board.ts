@@ -4,7 +4,7 @@ import { open } from '../src/db.ts';
 import { loadDbPath, resolveAuthor } from '../src/config.ts';
 import { addNote, addTask, checkin, printSender, runDrift, runTick, runWake, setState, type DriftRow } from '../src/board.ts';
 import { weeklyReport } from '../src/report.ts';
-import { devMerge, stackOrder, type Check } from '../src/dev-merge.ts';
+import { devMerge, stackOrder } from '../src/dev-merge.ts';
 
 const USAGE = `usage: board <command>
   checkin <task> --bot <id>
@@ -15,26 +15,19 @@ const USAGE = `usage: board <command>
   tick [--drift <json file>]
   drift <json file>
   report [--since ISO]
-  dev-merge --repo <path> [--base <branch>] [--gh-author <login>] [--worktree-root <dir>] [--check name=cmd]... 
-            [--install-cmd <cmd>] [--stamp-cmd <cmd>] [--push-cmd <cmd>] [--dry-run]
-            each open PR merges origin/<its base>, stacks root to leaf; {base} in a command is that base;
-            --dry-run prints the order and merge source only
+  dev-merge --repo <path> [--base <branch>] [--gh-author <login>] [--worktree-root <dir>] [--push-cmd <cmd>] [--dry-run]
+            each open PR merges origin/<its base> and pushes (no CI/stamps); stacks root to leaf;
+            {base} in --push-cmd is that base; --dry-run prints the order and merge source only
 env: AGENT_BOARD_DB (default ./agent-board.db), AGENT_BOT (default for --bot),
-     AGENT_BOARD_BASE (default main), AGENT_BOARD_GH_AUTHOR (default @me), AGENT_BOARD_HOOKS_INSTALL`;
+     AGENT_BOARD_BASE (default main), AGENT_BOARD_GH_AUTHOR (default @me)`;
 
 const BOOL = new Set(['new-cycle', 'dry-run']);
 const pos: string[] = [];
 const flags: Record<string, string> = {};
-const checks: Check[] = [];
 const argv = process.argv.slice(2);
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (!a.startsWith('--')) pos.push(a);
-  else if (a === '--check' && i + 1 < argv.length) {
-    const [name, ...cmd] = argv[++i].split('=');
-    if (!name || !cmd.join('=')) fail('--check needs name=cmd');
-    checks.push({ name, cmd: cmd.join('=') });
-  }
   else if (BOOL.has(a.slice(2))) flags[a.slice(2)] = 'true';
   else if (i + 1 < argv.length) flags[a.slice(2)] = argv[++i];
   else fail(`missing value for ${a}`);
@@ -115,14 +108,14 @@ try {
       const branches = prs.map((p) => p.headRefName);
       const bases = Object.fromEntries(prs.map((p) => [p.headRefName, p.baseRefName]));
       if (flags['dry-run']) {
-        // Read-only: no fetch, merge, check, or push. Stack order, root to leaf.
+        // Read-only: no fetch, merge, or push. Stack order, root to leaf.
         console.log('order\tbranch\tbase\tmerges');
         stackOrder(branches, (b) => bases[b]).forEach((r, i) => console.log(`${i + 1}\t${'  '.repeat(r.depth)}${r.branch}\t${r.base}\torigin/${r.base}${r.parent ? ` (after ${r.parent}; skipped if it is not updated)` : ''}`));
         break;
       }
       const { results, wake } = devMerge(db, {
-        ...run, branches, bases, repo, base: flags.base ?? process.env.AGENT_BOARD_BASE, worktreeRoot: flags['worktree-root'], checks: checks.length ? checks : undefined, 
-        installCmd: flags['install-cmd'] ?? process.env.AGENT_BOARD_HOOKS_INSTALL, stampCmd: flags['stamp-cmd'], pushCmd: flags['push-cmd'],
+        ...run, branches, bases, repo, base: flags.base ?? process.env.AGENT_BOARD_BASE, worktreeRoot: flags['worktree-root'],
+        pushCmd: flags['push-cmd'],
       });
       for (const r of results) {
         const detail = r.sha ?? r.files?.join(', ') ?? r.check ?? r.output?.split('\n').at(-1) ?? '';

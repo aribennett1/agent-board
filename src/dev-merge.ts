@@ -6,22 +6,13 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { addNote, addTask, deliver, getTask, setState, tx, type Clock, type Sender, type Wake } from './board.ts';
 
-/** args 'shell' = run cmd through sh (checks, push wrapper). */
+/** args 'shell' = run cmd through sh (push wrapper). */
 export type Runner = (cmd: string, args: string[] | 'shell', cwd: string) => { code: number; out: string };
-export type Check = { name: string; cmd: string };
-export type HookVersion = (root: string) => string | null;
 export type SdmEntry = { result: string; reason: string };
 export type Status = 'pushed' | 'up_to_date' | 'conflict' | 'check_failed' | 'push_failed' | 'local_commits' | 'skipped' | 'error';
 export type Result = { branch: string; base?: string; status: Status; sha?: string; files?: string[]; check?: string; output?: string; worktree?: string; sdm?: SdmEntry };
 
 export const TASK = 'dev-merge';
-export const DEFAULT_CHECKS: Check[] = [
-  { name: 'install', cmd: 'npm ci' },
-  { name: 'lint', cmd: 'npm run lint --if-present' },
-  { name: 'tests', cmd: 'npm test' },
-];
-/** Source hook tree whose hook_version must match the installed copy. */
-export const DEFAULT_SKILLS_HOOKS = '/workspace/eric-skills/hooks';
 /** Append-only log written by hooks/bin/push --scheduled-dev-merge. */
 export const DEFAULT_SDM_LOG = '/home/box/.local/state/eric-hooks/scheduled-dev-merge.jsonl';
 
@@ -38,16 +29,6 @@ export const spawnRun: Runner = (cmd, args, cwd) => {
 const tail = (s: string, n = 40) => s.trimEnd().split('\n').slice(-n).join('\n');
 // Branch names come from gh / argv and end up in a shell line: allow plain ref characters only.
 const SAFE_BRANCH = /^(?!-)(?!.*\.\.)[\w./-]+$/;
-const hookTree = (hooksDir: string) => (hooksDir.endsWith('/bin') ? resolve(hooksDir, '..') : hooksDir);
-
-/** hook_version is `_lib.hook_version(root)` with no CLI; hash a hook tree with the source _lib. */
-export function readHookVersion(root: string, skillsHookRoot = DEFAULT_SKILLS_HOOKS): string | null {
-  const libDir = join(skillsHookRoot, 'bin');
-  if (!existsSync(join(libDir, '_lib.py')) || !existsSync(join(root, 'pre-push'))) return null;
-  const r = spawnSync('python3', ['-c', 'import sys; sys.path.insert(0, sys.argv[1]); import _lib; print(_lib.hook_version(_lib.Path(sys.argv[2])), end="")', libDir, root], { encoding: 'utf8' });
-  const v = (r.stdout ?? '').trim();
-  return r.status === 0 && v ? v : null;
-}
 
 /** Last jsonl line whose branch and head_sha match this push attempt. */
 export function lastSdmEntry(logPath: string, branch: string, sha: string): SdmEntry | undefined {
@@ -63,17 +44,6 @@ export function lastSdmEntry(logPath: string, branch: string, sha: string): SdmE
     } catch { /* skip a truncated or foreign line */ }
   }
   return found;
-}
-
-function staleHooks(
-  hooks: string,
-  o: { hookVersion?: HookVersion; skillsHookRoot?: string },
-): boolean {
-  if (!existsSync(join(hooks, 'push'))) return true;
-  const ver = o.hookVersion ?? ((root: string) => readHookVersion(root, o.skillsHookRoot ?? DEFAULT_SKILLS_HOOKS));
-  const have = ver(hookTree(hooks));
-  const want = ver(o.skillsHookRoot ?? DEFAULT_SKILLS_HOOKS);
-  return have != null && want != null && have !== want;
 }
 
 /** One open PR: its head branch, the base branch it targets, and the listed PR branch it stacks on (if any). */
@@ -103,12 +73,15 @@ export function stackOrder(branches: string[], baseOf: (branch: string) => strin
   return out;
 }
 
-/** `{base}` in a check, stamp, or push command line becomes this branch's PR base (already SAFE_BRANCH). */
+/** `{base}` in a push command line becomes this branch's PR base (already SAFE_BRANCH). */
 const withBase = (cmd: string, base: string) => cmd.replaceAll('{base}', base);
 
 /**
- * Merge each PR's own base, origin/<base>, into its branch in a temp worktree; push only if every check passes.
- * Stacked PRs run root to leaf. When a branch is not cleanly up to date or pushed, every branch stacked on it is skipped.
+ * Merge each PR's own base, origin/<base>, into its branch (in the existing bot worktree
+ * if one has it checked out and is clean at origin; otherwise a temp worktree). On a
+ * conflict, abort and report. Otherwise push (no force, no Pint/PHPStan/tests/CI/stamps).
+ * Stacked PRs run root to leaf. When a branch is not cleanly up to date or pushed,
+ * every branch stacked on it is skipped.
  */
 export function devMerge(
   db: DatabaseSync,
@@ -121,16 +94,10 @@ export function devMerge(
     /** Base for a branch missing from `bases`; default `main`. */
     base?: string;
     worktreeRoot?: string;
-    checks?: Check[];
     /** eric-hooks bin dir; default `<git-common-dir>/eric-hooks/bin` of the worktree. */
     hooksDir?: string;
-    /** Runs when `<hooksDir>/push` is missing or hook_version differs from skillsHookRoot, before stamping. */
-    installCmd?: string;
-    stampCmd?: string;
     /** Full push command line; default `<hooksDir>/push --scheduled-dev-merge -u origin HEAD`. */
     pushCmd?: string;
-    hookVersion?: HookVersion;
-    skillsHookRoot?: string;
     sdmLog?: string;
     run?: Runner;
   },
@@ -185,7 +152,7 @@ export function devMerge(
       }
       // Fresh base tip: a parent pushed earlier in this run is what its child merges.
       git(['fetch', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`], o.repo);
-      r = { branch, base, ...(inUse ? mergeAndCheck(inUse, branch, base, true) : mergeAndCheck(wt, branch, base)) };
+      r = { branch, base, ...(inUse ? mergeAndPush(inUse, branch, base, true) : mergeAndPush(wt, branch, base)) };
     } catch (e) {
       r = { branch, base, status: 'error', output: (e as Error).message };
     }
@@ -203,7 +170,7 @@ export function devMerge(
     if (!placed.has(branch)) results.push({ branch, base: baseOf(branch), status: 'error', output: 'PR bases form a cycle' });
   }
 
-  function mergeAndCheck(wt: string, branch: string, base: string, inPlace = false): Omit<Result, 'branch'> {
+  function mergeAndPush(wt: string, branch: string, base: string, inPlace = false): Omit<Result, 'branch'> {
     const before = git(['rev-parse', 'HEAD'], wt);
     const m = run('git', ['merge', '--no-edit', `origin/${base}`], wt);
     if (m.code !== 0) {
@@ -213,7 +180,7 @@ export function devMerge(
     }
     const sha = git(['rev-parse', 'HEAD'], wt);
     if (sha === before) return { status: 'up_to_date', sha };
-    // An unpushed merge is undone so the next run re-merges and re-checks instead of seeing "up to date".
+    // An unpushed merge is undone so the next run re-merges instead of seeing "up to date".
     // In place, never reset over edits made meanwhile: leave the merge commit and say so.
     const undo = (res: Omit<Result, 'branch'>): Omit<Result, 'branch'> => {
       if (inPlace && git(['status', '--porcelain'], wt)) {
@@ -222,24 +189,12 @@ export function devMerge(
       git(['reset', '--hard', before], wt);
       return res;
     };
-    for (const c of o.checks ?? DEFAULT_CHECKS) {
-      const r = run(`${withBase(c.cmd, base)} 2>&1`, 'shell', wt);
-      if (r.code !== 0) return undo({ status: 'check_failed', check: c.name, output: tail(r.out) });
-    }
     const hooks = o.hooksDir ?? join(resolve(wt, git(['rev-parse', '--git-common-dir'], wt)), 'eric-hooks', 'bin');
-    if (staleHooks(hooks, o)) {
-      if (!o.installCmd) {
-        const why = existsSync(join(hooks, 'push'))
-          ? `installed hook_version differs from ${o.skillsHookRoot ?? DEFAULT_SKILLS_HOOKS} and no install command (--install-cmd / AGENT_BOARD_HOOKS_INSTALL)`
-          : `no push hook at ${join(hooks, 'push')} and no install command (--install-cmd / AGENT_BOARD_HOOKS_INSTALL); pass --push-cmd to push without hooks`;
-        return undo({ status: 'push_failed', output: why });
-      }
-      const i = run(`${o.installCmd} 2>&1`, 'shell', wt);
-      if (i.code !== 0) return undo({ status: 'push_failed', output: `hooks install failed\n${tail(i.out)}` });
+    const pushLine = o.pushCmd ?? `'${join(hooks, 'push')}' --scheduled-dev-merge -u origin HEAD`;
+    if (!o.pushCmd && !existsSync(join(hooks, 'push'))) {
+      return undo({ status: 'push_failed', output: `no push hook at ${join(hooks, 'push')}; pass --push-cmd to push without hooks` });
     }
-    const s = run(`${withBase(o.stampCmd ?? `'${join(hooks, 'ci')}'`, base)} 2>&1`, 'shell', wt);
-    if (s.code !== 0) return undo({ status: 'check_failed', check: 'ci-stamp', output: tail(s.out) });
-    const p = run(`${withBase(o.pushCmd ?? `'${join(hooks, 'push')}' --scheduled-dev-merge -u origin HEAD`, base)} 2>&1`, 'shell', wt);
+    const p = run(`${withBase(pushLine, base)} 2>&1`, 'shell', wt);
     const sdm = lastSdmEntry(o.sdmLog ?? DEFAULT_SDM_LOG, branch, sha);
     if (p.code !== 0 || sdm?.result === 'refused' || sdm?.result === 'push_failed') {
       const output = sdm
@@ -258,7 +213,7 @@ const BODY: Record<Status, (r: Result, base: string) => string> = {
   up_to_date: () => '',
   conflict: (r, base) => `conflict merging origin/${base}, nothing pushed.\nfiles: ${r.files?.join(', ') || '(none listed)'}${r.output ? `\n${r.output}` : ''}`,
   check_failed: (r, base) => `check ${r.check} failed after merging origin/${base}, nothing pushed.\n${r.output}`,
-  push_failed: (r) => `all checks passed but push failed.\n${r.output}`,
+  push_failed: (r) => `push failed.\n${r.output}`,
   local_commits: (r) => `${r.output}, skipped, nothing pushed.`,
   skipped: (r) => `${r.output}, skipped, nothing pushed.`,
   error: (r) => `error: ${r.output}`,
