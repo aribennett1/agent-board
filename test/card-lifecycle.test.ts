@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { open } from '../src/db.ts';
-import { CARD_KINDS, cardKindOf, claimClosesCard, isCleared, isYourTurn, reraise, saidOf, type CardKind } from '../src/card-lifecycle.ts';
+import { CARD_KINDS, cardKindOf, claimClosesCard, isCleared, isHomeQuestion, isYourTurn, reraise, saidOf, type CardKind } from '../src/card-lifecycle.ts';
 import { recordResponse } from '../src/answered.ts';
 import { splitBoard } from '../src/board-view.ts';
 import { SLACK_PREFIX } from '../src/slack-draft.ts';
@@ -260,4 +260,11 @@ test('claimClosesCard: a claim from before a re-raise no longer closes the card;
   assert.equal(claimClosesCard('2026-11-30T09:00:00.000Z', { id: 'planner-card-9' }), true, 'never re-raised');
   assert.equal(claimClosesCard('2026-11-30T09:00:00.000Z', undefined), true, 'card gone');
   assert.equal(claimClosesCard('not a time', card), true);
+});
+
+test('Home hides an engineer-prc statement placeholder and shows a question or Post card on that id', () => {
+  const id = 'engineer-prc-2014-99';
+  assert.equal(isHomeQuestion({ id, kind: 'statement' }), false);
+  assert.equal(isHomeQuestion({ id, question: 'Which way?' }), true);
+  assert.equal(isHomeQuestion({ id, post_text: 'Thanks, fixed.' }), true);
 });

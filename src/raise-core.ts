@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { githubDraftOf, reraise, retireAnswerAsks } from './card-lifecycle.ts';
+import { cardNamesComment, PRC_ID } from './pr-comment-card.ts';
+import { githubDraftOf, isPrCommentPlaceholder, reraise, retireAnswerAsks } from './card-lifecycle.ts';
 import { applyCodeFences } from './code-fences.ts';
 import { contextInBodyError, missingContextError } from './comment-context.ts';
 import { carryDeclined, declinedForPr } from './declined.ts';
@@ -713,6 +714,16 @@ export function writeRaise(io: BoardIO, d: Json, o: RaiseOpts): RaiseOk | Fail {
         if (prev.id !== stored.id && !prev.answer && !prev.superseded_by && isPushCard(prev) && prev.group === stored.group && (!prev.sha || !sameSha(prev.sha, stored.sha))) {
           prev.superseded_by = stored.id;
           if (!prev.stale_reason) prev.stale_reason = 'SHA moved to ' + stored.sha.slice(0, 9);
+        }
+      }
+    }
+    // A real card that names a comment replaces Engineer's leftover "handling" placeholder for it.
+    if (stored.kind !== 'statement' && !PRC_ID.test(String(stored.id))) {
+      for (const prev of b.decisions) {
+        const m = prev.id !== stored.id && !prev.answer && !prev.superseded_by && isPrCommentPlaceholder(prev) ? PRC_ID.exec(String(prev.id)) : null;
+        if (m && cardNamesComment(stored, '', m[2], Number(m[1]))) {
+          prev.superseded_by = stored.id;
+          if (!prev.stale_reason) prev.stale_reason = 'Replaced by ' + stored.id;
         }
       }
     }

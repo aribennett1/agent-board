@@ -94,3 +94,21 @@ test('a nested glance.ticket { ticket: { id, summary } } is refused, even on a c
   assert.equal(bad?.ok, false);
   assert.match(bad?.msg ?? '', /glance\.ticket should be \{id, summary\}/);
 });
+
+test('a real card naming a comment supersedes its leftover placeholder; others, self re-raises and statements do not', () => {
+  const db = open(':memory:');
+  const URL = 'https://github.com/ROWSHR/rows-backend/pull/2014#discussion_r99';
+  const PH = 'engineer-prc-2014-99';
+  const phCard = (id = PH, o: Json = {}) => base({ id, kind: 'statement', options: [], card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2014', group: 'rows-backend#2014', context: `A new review note arrived on the totals code and Engineer is looking into it. ${URL}`, ...o });
+  const supersededBy = (id: string) => (JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as any).json).decisions as Json[]).find((d) => d.id === id)?.superseded_by;
+  assert.ok(writeCard(db, phCard(), new Date()).ok);
+  assert.ok(writeCard(db, phCard('engineer-prc-2014-98', { context: 'A new review note arrived on the totals code and Engineer is looking into it. https://github.com/ROWSHR/rows-backend/pull/2014#discussion_r98' }), new Date()).ok);
+  assert.ok(writeCard(db, phCard('engineer-core-st', { context: `A new review note arrived on the totals code and Engineer is looking into it. ${URL}` }), new Date()).ok);
+  assert.equal(supersededBy(PH), undefined, 'a statement does not supersede');
+  assert.ok(writeCard(db, base({ id: PH, context: `A new review note arrived on the totals code and this asks about it. ${URL}`, card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2014', group: 'rows-backend#2014' }), new Date(), { replace: true }).ok);
+  assert.equal(supersededBy(PH), undefined, 're-raising the placeholder id does not self-supersede');
+  assert.ok(writeCard(db, phCard(`${PH}-2`), new Date()).ok);
+  assert.ok(writeCard(db, base({ id: 'engineer-core-real', context: `A new review note arrived on the totals code and this asks about it. ${URL}` }), new Date()).ok);
+  assert.equal(supersededBy(`${PH}-2`), 'engineer-core-real');
+  assert.equal(supersededBy('engineer-prc-2014-98'), undefined, 'a different comment is left alone');
+});

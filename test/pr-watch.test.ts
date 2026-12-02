@@ -45,7 +45,7 @@ test('the first pass marks the backlog as seen and wakes nobody; later passes re
   assert.equal((e.db.prepare('SELECT count(*) AS n FROM pr_watch_seen').get() as Json).n, 4);
   const second = await e.run(10 * MIN);
   assert.equal(second.woke, true, 'uncovered seeded human comments are reopened on a later pass');
-  assert.deepEqual((e.sent[0].prs[0].events.map((x) => x.url)).sort(), [`${URL}#discussion_r2`, `${URL}#pullrequestreview-9`]);
+  assert.deepEqual((e.sent[0].prs[0].events.map((x) => x.url)).sort(), [`${URL}#discussion_r2`], 'a review summary is not reopened: its inline comments are');
 
   e.set(pr({ comments: [comment(1), comment(2, 'abucurows'), comment(3, 'cursor', 'Unhandled null')], reviews: [{ author: { login: 'abucurows' }, state: 'CHANGES_REQUESTED', body: 'Please fix', url: `${URL}#pullrequestreview-9` }], checks: [check('Tests', 'FAILURE')] }));
   const r = await e.run(10 * MIN + ABSORB_MS + MIN);
@@ -402,11 +402,11 @@ test('a sent or seeded human comment with no covering card is reopened once; a c
   e.db.prepare("INSERT INTO pr_watch_seen (pr, kind, ext_id, author, url, snippet, first_seen, sent_at, delivery, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
     .run('rows-backend#2014', 'review_comment', `${URL}#discussion_r21`, 'vladutdb', `${URL}#discussion_r21`, 'Please fix the null case', '2026-11-29T03:17:15.953Z', '2026-11-29T03:17:15.953Z', 'seeded', '{"body":true}');
   e.db.prepare("INSERT INTO pr_watch_seen (pr, kind, ext_id, author, url, snippet, first_seen, sent_at, delivery, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-    .run('rows-backend#2014', 'review_comment', `${URL}#discussion_r22`, 'abucurows', `${URL}#discussion_r22`, 'Also here', '2026-11-29T03:17:15.953Z', '2026-11-30T16:53:13.589Z', 'sent', '{"body":true}');
+    .run('rows-backend#2014', 'review_comment', `${URL}#discussion_r22`, 'abucurows', `${URL}#discussion_r22`, 'Also here', '2026-11-29T03:17:15.953Z', '2026-11-20T16:53:13.589Z', 'sent', '{"body":true}');
   e.db.prepare("INSERT INTO pr_watch_seen (pr, kind, ext_id, author, url, snippet, first_seen, sent_at, delivery, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-    .run('rows-backend#2014', 'review_comment', `${URL}#discussion_r23`, 'zedatrix', `${URL}#discussion_r23`, 'Already carded', '2026-11-29T03:17:15.953Z', '2026-11-30T16:53:13.589Z', 'sent', '{"body":true}');
+    .run('rows-backend#2014', 'review_comment', `${URL}#discussion_r23`, 'zedatrix', `${URL}#discussion_r23`, 'Already carded', '2026-11-29T03:17:15.953Z', '2026-11-20T16:53:13.589Z', 'sent', '{"body":true}');
   e.db.prepare("INSERT INTO pr_watch_seen (pr, kind, ext_id, author, url, snippet, first_seen, sent_at, delivery, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-    .run('rows-backend#2014', 'review', `${URL}#pullrequestreview-24`, 'zedatrix', `${URL}#pullrequestreview-24`, 'APPROVED: Looks good', '2026-11-30T16:53:13.589Z', '2026-11-30T16:53:13.589Z', 'sent', '{"body":true,"state":"APPROVED"}');
+    .run('rows-backend#2014', 'review', `${URL}#pullrequestreview-24`, 'zedatrix', `${URL}#pullrequestreview-24`, 'APPROVED: Looks good', '2026-11-30T16:53:13.589Z', '2026-11-20T16:53:13.589Z', 'sent', '{"body":true,"state":"APPROVED"}');
   e.db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now') ON CONFLICT(key) DO UPDATE SET json = excluded.json")
     .run(JSON.stringify({ decisions: [{ id: 'engineer-prc-2014-23', title: 'Already on it', question: 'Nothing needed.', context: 'Engineer is handling this comment.', raised_by: 'Engineer', priority: 'medium', options: [] }] }));
   e.set(pr({
@@ -634,4 +634,40 @@ test('an empty open list sends nothing and cancels nothing, so a gh glitch loses
   assert.equal(e.sent.length, 0);
   assert.equal((e.db.prepare('SELECT delivery FROM pr_watch_seen WHERE pr = ?').get(GONE) as Json).delivery, null);
   assert.equal((e.db.prepare("SELECT state FROM wake_targets WHERE key = 'k-gone'").get() as Json).state, 'waiting');
+});
+
+// Uncovered human comment re-wake: only an open Home card or narrow proof (resolved thread, ignored-account reply, an `ab say`) stops it, at most hourly.
+test('an unanswered human comment with only a handling placeholder is re-woken hourly; proof or an open card stops it; a dead placeholder is re-minted as -2', async () => {
+  const ID = 'engineer-prc-2014-61';
+  const C = `${URL}#discussion_r61`;
+  const thread = (o: { resolved?: boolean; reply?: string } = {}) => ({
+    ...pr(),
+    reviewThreads: { nodes: [{ isResolved: !!o.resolved, comments: { nodes: [
+      { author: { login: 'vladutdb' }, body: 'Please fix the null case', url: C, createdAt: '2026-11-20T00:00:00Z' },
+      ...(o.reply ? [{ author: { login: o.reply }, body: 'done', url: `${URL}#discussion_r62`, createdAt: '2026-11-21T00:00:00Z' }] : []),
+    ] } }] },
+  });
+  const placeholder = (o: Json = {}) => ({ id: ID, kind: 'statement', title: 'Handling', question: 'Nothing needed yet.', context: `Engineer is on it. ${C}`, raised_by: 'Engineer', ...o });
+  const wokenAfter = async (o: { data?: Json; board?: Json[]; sentAt?: string; say?: Json } = {}) => {
+    const e = setup();
+    await e.run(0);
+    e.db.prepare('INSERT INTO pr_watch_seen (pr, kind, ext_id, author, url, snippet, first_seen, sent_at, delivery, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run('rows-backend#2014', 'review_comment', C, 'vladutdb', C, 'Please fix the null case', '2026-11-20T00:00:00.000Z', o.sentAt ?? '2026-11-20T01:00:00.000Z', 'sent', '{"body":true}');
+    e.db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now') ON CONFLICT(key) DO UPDATE SET json = excluded.json").run(JSON.stringify({ decisions: o.board ?? [placeholder()] }));
+    if (o.say) e.db.prepare('INSERT INTO ui_log (json) VALUES (?)').run(JSON.stringify({ op: 'say', at: '2026-11-25T00:00:00.000Z', ...o.say }));
+    e.set(o.data ?? thread());
+    const r = await e.run(5 * MIN);
+    return { e, woke: r.woke };
+  };
+  assert.equal((await wokenAfter()).woke, true, 'unresolved, no reply, placeholder only');
+  assert.equal((await wokenAfter({ data: thread({ resolved: true }) })).woke, false, 'resolved thread');
+  assert.equal((await wokenAfter({ data: thread({ reply: 'aribennett1' }) })).woke, false, 'a later reply by the ignored account');
+  assert.equal((await wokenAfter({ say: { bot: 'Engineer', ref: C, text: 'fixed' } })).woke, false, 'an ab say naming it');
+  assert.equal((await wokenAfter({ board: [placeholder({ kind: undefined, question: 'Post the reply?', superseded_by: undefined })] })).woke, false, 'an open Home question');
+  assert.equal((await wokenAfter({ sentAt: '2026-11-26T09:30:00.000Z' })).woke, false, 'sent within the hour');
+  const re = await wokenAfter({ board: [placeholder({ superseded_by: 'x' })] });
+  assert.equal(re.woke, true);
+  assert.ok(re.e.sent[0].text.includes(`card ${ID}-2 (re-raise this id)`), re.e.sent[0].text);
+  const cards = JSON.parse((re.e.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json).json).decisions;
+  assert.ok(cards.some((d: Json) => d.id === `${ID}-2`));
 });

@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { DeliverOpts } from './deliver.ts';
 import { etTime, makeBotSend, NOTICE_TAIL, shabbosGate, wakeBot, withWake, type WakeEntry } from './bot-wake.ts';
-import { commentCovered, commentIdOf, commentKey, ensurePlaceholder, placeholderId } from './pr-comment-card.ts';
+import { commentCovered, commentIdOf, commentKey, ensurePlaceholder, namesComment, placeholderIdFor } from './pr-comment-card.ts';
 import { commentHasProof, commentProofAfter, endTarget, type WakeTargetRow } from './rewake.ts';
 import { tx } from './board.ts';
 import { postNotice } from './notices.ts';
@@ -44,8 +44,10 @@ import { reportFailure } from './failure-hook.ts';
 //   (engineer-prc-<pr>-<comment id>, src/pr-comment-card.ts); the item line tells Engineer to re-raise that id. An APPROVED review, with or without
 //   text, is an FYI wake only: no must-act item and no placeholder. Each pass also unions a paginated REST list of review comments, reviews and
 //   issue comments (deps.listAllComments / ghAllComments) so a GraphQL page limit or a poller gap cannot drop a comment.
-// - Sent without a card: a review, review comment or issue comment with a body that is already stored as sent but that no card covers (no placeholder, tombstone or archive, no open card naming it)
-//   goes back to pending and gets its placeholder, so a comment sent before placeholders existed is not lost. Failed checks, approvals with no text and seeded rows are never reopened.
+// - Uncovered human comments: a review comment or PR comment by a person (not Bugbot, not a review summary) that is stored as sent or seeded, is unresolved, has no later reply
+//   by Eric's account or an ignored one and no `ab say` naming it, and has no OPEN Home card naming it (a handling placeholder, a closed, answered or archived card does not count)
+//   goes back to pending, gets a placeholder (a new `-2`, `-3` id when the old one is dead) and wakes Engineer again, at most once an hour. One rule: commentCovered (src/pr-comment-card.ts).
+//   A real card raised for the comment supersedes the leftover placeholder (src/raise-core.ts). Failed checks and approvals are never reopened.
 // - Each pass also reads the PR's review comments, reviews and issue comments through the paginated REST API (read-only) and adds what GraphQL's page limits dropped; a failed REST read is logged and skipped.
 // - The first time a check is seen failing, Eric also gets a board notification (one per PR per poll, Grok Bot) in the same transaction as its pr_watch_seen row,
 //   so it never repeats and does not depend on the wake being sent, absorbed or failing. Seeded backlog and --dry-run post nothing.
@@ -264,16 +266,42 @@ export function failNotice(link: string, number: number, checks: { name: string;
 }
 
 
-/** Board proof for this comment, after it existed: do not reopen or re-send it, even if a later wake reset its target. */
-function commentAlreadyProven(db: DatabaseSync, url: string | null | undefined, pr: string, b?: Json): boolean {
-  const id = url ? commentIdOf(url) : null;
-  if (!id || !url) return false;
-  return commentHasProof(db, b ?? loadBoard(db), { bot: 'Engineer', pr, link: url, comment_id: id });
+/** An unanswered, uncovered comment is re-woken at most this often (from its last send). */
+const UNCOVERED_REWAKE_MS = 60 * 60 * 1000;
+
+/** An `ab say` (not a script's) after the comment that names it: its URL, fragment, wake key or placeholder id. */
+function commentSaid(db: DatabaseSync, url: string, createdAt: string | undefined): boolean {
+  const id = commentIdOf(url);
+  if (!id) return false;
+  const n = Number(/\/pull\/(\d+)/.exec(url)?.[1]) || undefined;
+  for (const r of db.prepare("SELECT json FROM ui_log WHERE json_extract(json, '$.op') = 'say' AND json_extract(json, '$.at') > ?").all(createdAt ?? '') as { json: string }[]) {
+    try {
+      const e = JSON.parse(r.json);
+      if (e.by !== 'script' && (namesComment(e.ref ?? e.link, url, id, n) || namesComment(e.text, url, id, n))) return true;
+    } catch { /* skip a bad log row */ }
+  }
+  return false;
 }
 
-function loadBoard(db: DatabaseSync): Json {
-  const row = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
-  try { return row ? JSON.parse(row.json) : { decisions: [] }; } catch { return { decisions: [] }; }
+/**
+ * Narrow proof that a human comment was dealt with, for the "uncovered" re-wake: its review thread is resolved, a later reply
+ * (or, for a PR comment or review, a later PR comment or review) is by an ignored account, or an `ab say` after it names it.
+ * A raise, clear or supersede alone is not proof here: only a card Eric can see covers it (commentCovered).
+ */
+function commentHandled(db: DatabaseSync, data: Json, f: Found, found: Found[], ignore: Set<string>): boolean {
+  const since = Date.parse(f.created_at ?? '') || 0;
+  const later = (t: unknown) => Date.parse(String(t ?? '')) > since;
+  const mine = (login: unknown) => ignore.has(String(login ?? '').toLowerCase());
+  let threaded = false;
+  for (const th of data?.reviewThreads?.nodes ?? []) {
+    const cs: Json[] = th?.comments?.nodes ?? [];
+    if (!cs.some((c) => c?.url === f.url)) continue;
+    threaded = true;
+    if (th.isResolved || cs.some((c) => mine(c?.author?.login) && later(c.createdAt))) return true;
+  }
+  const kinds = f.kind === 'review_comment' ? ['review_comment'] : ['issue_comment', 'review'];
+  if (!threaded && found.some((o) => kinds.includes(o.kind) && mine(o.author) && later(o.created_at) && (f.kind !== 'review_comment' || o.path === f.path))) return true;
+  return commentSaid(db, f.url, f.created_at);
 }
 
 /** The check name stored in a failed-check wake target key (`chk:repo/n:name`). */
@@ -434,6 +462,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
         void reportFailure(db, { kind: 'pr-watch', ref: key, error: e });
       }
     }
+    const rewakeBefore = new Date(now.getTime() - UNCOVERED_REWAKE_MS).toISOString();
     const seen = !!db.prepare('SELECT 1 FROM pr_watch_prs WHERE pr = ?').get(key);
     const seed = firstRun && !seen; // while the first pass is unfinished, a PR it has not read yet is backlog too
     tx(db, () => {
@@ -460,9 +489,10 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
         if (!row.sent_at) {
           db.prepare('UPDATE pr_watch_seen SET detail = ? WHERE pr = ? AND kind = ? AND ext_id = ?').run(detail, key, f.kind, f.ext_id);
           item('retry');
-        } else if ((row.delivery === 'seeded' && f.open) || (f.kind !== 'failed_check' && f.body && isActEvent(f) && !commentCovered(db, f.url, ref.number) && !commentAlreadyProven(db, f.url, key) && (row.delivery !== 'seeded' || !isBugbot(f.author)))) {
+        } else if ((row.delivery === 'seeded' && f.open) || (f.body && (f.kind === 'review_comment' || f.kind === 'issue_comment') && !isBugbot(f.author) && (row.delivery === 'seeded' || row.sent_at <= rewakeBefore) && !commentCovered(db, f.url, ref.number, () => commentHandled(db, data, f, found, ignore)))) {
           // Uncovered human comments, seeded or sent: the first-pass seed buried real feedback, and pre-placeholder 'sent' rows never got a card.
-          // Bugbot stays on the existing open-thread path only. A card that already names the comment is left alone.
+          // Only thread and PR comments by people count: a review's substance is its inline comments, and Bugbot stays on the open-thread path above. An open Home card naming the comment, or proof it was handled (commentHandled), leaves it alone;
+          // an unanswered one that was sent is re-woken at most once per UNCOVERED_REWAKE_MS (a seeded one never was sent).
           db.prepare('UPDATE pr_watch_seen SET sent_at = NULL, delivery = NULL, detail = ? WHERE pr = ? AND kind = ? AND ext_id = ?').run(detail, key, f.kind, f.ext_id);
           if (!deps.dryRun) ensurePlaceholder(db, { repo: ref.repo, number: ref.number, prLink: info.get(key)!.link, author: f.author, url: f.url, snippet: f.snippet, path: f.path, line: f.line, review: f.kind === 'review' }, now);
           result.resent++;
@@ -536,9 +566,9 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
       if (r.kind === 'failed_check') return { ...base, key: `chk:${repo}/${num}:${d.check ?? r.snippet}`, kind: 'check', ref: `${r.pr} failed check "${d.check ?? r.snippet}" at ${String(d.sha ?? '').slice(0, 7)}`, label: `#${num} failed check ${d.check ?? ''}`.trim(), link: d.run ?? r.url ?? null };
       const id = commentIdOf(r.url) ?? `x${createHash('sha256').update(r.ext_id).digest('hex').slice(0, 10)}`;
       const noun = r.kind === 'review' ? 'review' : 'comment';
-      const cardId = placeholderId(num, id);
       const act = isActEvent({ kind: r.kind, snippet: r.snippet, state: d.state });
       if (act && !deps.dryRun && d.body !== false && commentIdOf(r.url)) ensurePlaceholder(db, { repo, number: num, prLink: info.get(r.pr)?.link ?? '', author: r.author, url: r.url ?? '', snippet: r.snippet, path: d.path ?? null, line: d.line ?? null, review: r.kind === 'review' }, now);
+      const cardId = placeholderIdFor(db, num, id);
       return act
         ? { ...base, key: commentKey(repo, num, id), kind: noun, ref: `${r.pr} ${noun} ${id.replace(/^r/, '')} by ${r.author} -> card ${cardId} (re-raise this id)`, label: `#${num} ${noun} ${id.replace(/^r/, '')}`, comment_id: id }
         : { ...base, key: commentKey(repo, num, id), kind: noun, ref: `${r.pr} ${noun} ${id.replace(/^r/, '')} by ${r.author}`, label: `#${num} ${noun} ${id.replace(/^r/, '')}`, comment_id: id };
@@ -560,10 +590,9 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
 
   const sendAct = async (rows: Row[]) => {
     if (!rows.length) return false;
-    const board = loadBoard(db);
     const keep: Row[] = [];
     for (const r of rows) {
-      if (commentAlreadyProven(db, r.url, r.pr, board)) {
+      if (r.url && commentIdOf(r.url) && commentCovered(db, r.url, Number(r.pr.split('#')[1]), () => commentSaid(db, r.url!, (r.detail ? JSON.parse(r.detail) : {}).created_at))) {
         markSent([r]);
         const id = commentIdOf(r.url ?? '');
         if (id) {

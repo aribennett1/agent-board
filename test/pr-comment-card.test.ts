@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { open } from '../src/db.ts';
 import { cardEverExisted } from '../src/card-write.ts';
-import { commentCovered, placeholderId, relatedForSupersede } from '../src/pr-comment-card.ts';
+import { commentCovered, placeholderId, placeholderIdFor, relatedForSupersede } from '../src/pr-comment-card.ts';
 
 // commentCovered looks at live cards and stored decisions, not at a placeholder id that only used to exist.
 // relatedForSupersede is the same-PR / same-comment check ab supersede uses.
@@ -24,16 +24,39 @@ test('a comment with no GitHub id counts as covered; an unknown comment does not
   assert.equal(commentCovered(db, URL, 2014), false);
 });
 
-test('a live placeholder or re-raised question covers the comment; a superseded one does not', () => {
+const ph = (o: Json = {}) => ({ id: ID, kind: 'statement', title: 'Handling', question: 'Nothing needed yet.', context: `Engineer is on it. ${URL}`, raised_by: 'Engineer', ...o });
+const real = (o: Json = {}) => ({ id: ID, title: 'Post the reply?', question: 'Which way should totals round?', context: `See ${URL}`, raised_by: 'Engineer', ...o });
+
+test('only an open Home card naming the comment covers it; a placeholder or a closed, superseded or archived card does not', () => {
   const db = fresh();
-  setBoard(db, [{ id: ID, kind: 'statement', title: 'Handling', question: 'Nothing needed yet.', context: 'Engineer is on it.', raised_by: 'Engineer' }]);
-  assert.equal(commentCovered(db, URL, 2014), true);
+  const covered = (d: Json | null) => { setBoard(db, d ? [d] : []); return commentCovered(db, URL, 2014); };
+  assert.equal(covered(ph()), false, 'a live statement placeholder');
+  assert.equal(covered(real({ answer: { answer: 'a' } })), false, 'a closed card');
+  assert.equal(covered(real({ settled: true })), false);
+  assert.equal(covered(real({ superseded_by: 'other' })), false);
+  assert.equal(covered(real()), true, 'an open question on the placeholder id');
+  assert.equal(covered(real({ id: 'engineer-waiting-1', context: URL, group: 'rows-backend#2014' })), true, 'an ordinary open (waiting-style) card');
+  assert.equal(covered(null), false);
+  assert.equal(commentCovered(db, URL, 2014, true), true, 'caller-supplied proof');
+  db.prepare('INSERT INTO archive_cards (card_id, json, answered_at, archived_at) VALUES (?, ?, ?, ?)')
+    .run(ID, JSON.stringify({ id: ID, answer: { answer: 'a' }, context: URL, title: 'Done', question: 'Which way should totals round?' }), 'now', 'now');
+  assert.equal(commentCovered(db, URL, 2014), false, 'an archived answered card');
+});
 
-  setBoard(db, [{ id: ID, title: 'Post the reply?', question: 'Which way should totals round?', context: `See ${URL}`, raised_by: 'Engineer' }]);
-  assert.equal(commentCovered(db, URL, 2014), true);
-
-  setBoard(db, [{ id: ID, title: 'Old', question: 'Which way should totals round?', context: URL, superseded_by: 'other', raised_by: 'Engineer' }]);
-  assert.equal(commentCovered(db, URL, 2014), false);
+test('placeholderIdFor reuses a live placeholder and otherwise mints the next free suffix', () => {
+  const db = fresh();
+  assert.equal(placeholderIdFor(db, 2014, '99'), ID, 'never existed');
+  setBoard(db, [ph()]);
+  assert.equal(placeholderIdFor(db, 2014, '99'), ID, 'a live statement placeholder');
+  setBoard(db, [ph({ superseded_by: 'x' })]);
+  assert.equal(placeholderIdFor(db, 2014, '99'), `${ID}-2`, 'superseded');
+  setBoard(db, [ph({ answer: { answer: 'a' } })]);
+  assert.equal(placeholderIdFor(db, 2014, '99'), `${ID}-2`, 'answered');
+  setBoard(db, [ph({ superseded_by: 'x' }), ph({ id: `${ID}-2`, superseded_by: 'x' })]);
+  assert.equal(placeholderIdFor(db, 2014, '99'), `${ID}-3`, '-2 also dead');
+  setBoard(db, []);
+  db.prepare('INSERT INTO ui_tombstones (card_id, json) VALUES (?, ?)').run(ID, JSON.stringify({ id: ID }));
+  assert.equal(placeholderIdFor(db, 2014, '99'), `${ID}-2`, 'tombstoned');
 });
 
 test('a placeholder id that only used to exist (tombstone) does not cover the comment', () => {
@@ -41,14 +64,6 @@ test('a placeholder id that only used to exist (tombstone) does not cover the co
   db.prepare('INSERT INTO ui_tombstones (card_id, json) VALUES (?, ?)').run(ID, JSON.stringify({ id: ID }));
   assert.equal(cardEverExisted(db, ID), true);
   assert.equal(commentCovered(db, URL, 2014), false);
-});
-
-test('an archived answered card that names the comment still covers it', () => {
-  const db = fresh();
-  db.prepare('INSERT INTO archive_cards (card_id, json, answered_at, archived_at) VALUES (?, ?, ?, ?)')
-    .run(ID, JSON.stringify({ id: ID, answer: { answer: 'a' }, context: URL, title: 'Done', question: 'Which way should totals round?' }), 'now', 'now');
-  assert.equal(cardEverExisted(db, ID), true);
-  assert.equal(commentCovered(db, URL, 2014), true);
 });
 
 test('relatedForSupersede is true only for the same comment or, with no comment, the same PR or group', () => {

@@ -1,9 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { writeCard, type NewCard } from './card-write.ts';
+import { cardEverExisted, writeCard, type NewCard } from './card-write.ts';
 import { NOTICE_TAIL } from './bot-wake.ts';
+import { isHomeQuestion, isPrCommentPlaceholder } from './card-lifecycle.ts';
 
 // One PR comment (or review) on one of Eric's PRs, as the board names it: the id of the comment on GitHub, the key of its wake item, the id of
-// the placeholder card the script creates for it, and the check that says whether a card already covers it.
+// the placeholder card the script creates for it, and the check that says whether an open Home card already covers it (commentCovered).
 // The placeholder is a card owned by Engineer (kind statement: it needs no answer and is never on Eric's turn). Engineer fills or replaces it by
 // re-raising the SAME id with `ab raise` (its link is the PR, its group repo#<pr>, so a plain re-raise passes ab's group and link rule; the comment's URL is in the context); the wake's item line gives that id (`-> card engineer-prc-<pr>-<comment id> (re-raise this id)`).
 
@@ -48,7 +49,7 @@ export function cardNamesComment(d: Json, url: string, commentId: string, n: num
 
 export type CommentRef = { repo: string; number: number; prLink: string; author: string; url: string; snippet: string; path: string | null; line: number | null; review: boolean };
 
-const PRC_ID = /^engineer-prc-(\d+)-((?:r)?\d+)(?:-\d+)?$/i;
+export const PRC_ID = /^engineer-prc-(\d+)-((?:r)?\d+)(?:-\d+)?$/i;
 
 /** The GitHub comment id a card is about, from its placeholder id, answers_comment URL, or a comment URL in its own text. */
 export function cardCommentId(d: Json): string | null {
@@ -115,35 +116,36 @@ const loadDecisions = (db: DatabaseSync): Json[] => {
 };
 
 /**
- * True when a live card or a stored decision covers the comment: a card currently on the board that names it and is not
- * superseded (a handling placeholder or a real question, answered or not), or an archived answered card that names it.
- * A comment with no id on GitHub cannot get a placeholder, so it counts as covered. A placeholder id that only used to
- * exist (cleared, or superseded with no live replacement) does not cover it.
+ * True when the comment already has a card Eric can see: a live card on the board that names it and is open and on Home
+ * (a question, Post or waiting card: not a statement, not answered, settled or superseded). A handling placeholder, a closed
+ * card and an archived card do not cover it. `handled` is the caller's proof (resolved thread, a reply, an `ab say`), lazy so it costs nothing when a card already covers it.
+ * A comment with no id on GitHub cannot get a placeholder, so it counts as covered.
  */
-export function commentCovered(db: DatabaseSync, url: string, number: number): boolean {
+export function commentCovered(db: DatabaseSync, url: string, number: number, handled: boolean | (() => boolean) = false): boolean {
   const id = commentIdOf(url);
   if (!id) return true;
-  const names = (d: Json) => !d.superseded_by && cardNamesComment(d, url, id, number);
-  if (loadDecisions(db).some(names)) return true;
-  try {
-    for (const a of db.prepare('SELECT json FROM archive_cards').all() as { json: string }[]) {
-      try {
-        const d = JSON.parse(a.json);
-        if (d?.answer && names(d)) return true;
-      } catch { /* skip a bad archive row */ }
-    }
-  } catch { /* a test db with no archive table covers nothing more */ }
-  return false;
+  if (loadDecisions(db).some((d) => isHomeQuestion(d) && !d.answer && !d.settled && !d.superseded_by && cardNamesComment(d, url, id, number))) return true;
+  return typeof handled === 'function' ? handled() : handled;
+}
+
+/** The placeholder id to write or name for a comment: the base id when it never existed or is a live open placeholder, else the first `-2`, `-3`, ... that is. */
+export function placeholderIdFor(db: DatabaseSync, number: number, commentId: string): string {
+  const base = placeholderId(number, commentId);
+  const live = loadDecisions(db);
+  for (let i = 1; ; i++) {
+    const id = i === 1 ? base : `${base}-${i}`;
+    if (live.some((d) => d.id === id && isPrCommentPlaceholder(d) && !d.answer && !d.superseded_by) || !cardEverExisted(db, id)) return id;
+  }
 }
 
 /**
- * Creates the placeholder card for a new comment, once. Nothing is written when a live card or stored decision already
+ * Creates the placeholder card for a new comment, once. Nothing is written when an open Home card already
  * names the comment (by its URL or id). Returns true when it wrote the card.
  */
 export function ensurePlaceholder(db: DatabaseSync, c: CommentRef, now: Date): boolean {
   const id = commentIdOf(c.url);
   if (!id || commentCovered(db, c.url, c.number)) return false;
-  const cardId = placeholderId(c.number, id);
+  const cardId = placeholderIdFor(db, c.number, id);
   const who = c.author.slice(0, 24);
   const where = c.path ? ` on ${c.path.length > 80 ? `…${c.path.slice(-79)}` : c.path}${c.line ? `:${c.line}` : ''}` : '';
   const card: NewCard = {
