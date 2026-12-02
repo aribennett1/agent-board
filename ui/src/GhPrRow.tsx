@@ -7,6 +7,10 @@ import { reviewerFaces, reviewerTitle, type ReviewerFace as ReviewerFaceData } f
 import { HelpKey } from "./HelpKey";
 import { waitRank } from "../../src/my-pr-status";
 import { waitPhrase } from "./waitPhrase";
+import { COLUMNS, type ColId } from "./columns";
+import type { ColumnWidths } from "./useColumnWidths";
+import { gateReqs, reqFor, staleNote, type ReqKey } from "./gateItems";
+import { GateCell, GateIcon, TierPill } from "./GateCells";
 import type { TimelineEvent } from "../../src/timeline-event";
 
 export { waitPhrase };
@@ -174,20 +178,52 @@ function Timeline({ p }: { p: FeedPr }) {
 }
 
 
-export function GhPrHead() {
+const GATE_COLS: (ColId & ReqKey)[] = ["approvals", "required", "changes", "qa", "bugbot", "security", "other", "ci", "conflict"];
+
+/** The key for the PR table's columns (the same circled-? help popover the reviewer rings used). */
+function ColumnsKey() {
+  return (
+    <HelpKey label="What do the My PRs columns mean?">
+      <p style={{ margin: "0 0 6px" }}><b>Review gate</b> is the GitHub comment on each PR: its tier says how many people must approve. Tier 1 = 1, Tier 2 = 2, Tier 3 = 3 (one of them named). The board reads it every 2 minutes.</p>
+      <ul>
+        <li><GateIcon s="ok" /> Met</li>
+        <li><GateIcon s="missing" /> Missing: someone has to act</li>
+        <li><GateIcon s="wait" /> In progress (checks running)</li>
+        <li><span className="gm-cell stale"><GateIcon s="ok" /></span> Faded, tier says "old": the gate has not re-run since the last push</li>
+        <li>· Nothing to show (a draft, or the gate has not reported yet)</li>
+        <li>Cally, Bugbot and Security are the review bots. CI and Merge come from GitHub, not the gate. Other is any line the gate adds that the board does not know.</li>
+      </ul>
+      <p style={{ margin: "8px 0 4px" }}><b>Faces under the title</b></p>
+      <ul>
+        {RING_KEY.map((k) => (
+          <li key={k.text}><ReviewerMark ring={k.ring} review={k.review} /> {k.text}</li>
+        ))}
+      </ul>
+      <p style={{ margin: "8px 0 0" }}>Drag the edge between two column titles to resize; double-click it to reset. Your widths are remembered.</p>
+    </HelpKey>
+  );
+}
+
+/** The header row: one title per column with a drag handle on its right edge (widths shared by every group's header and rows). */
+export function GhPrHead({ cw }: { cw: ColumnWidths }) {
   return (
     <li className="ghpr-head">
-      <span /><span /><span>PR</span><span>Comments</span>
-      <span className="ghpr-h-appr">Approved
-        <HelpKey label="What do the reviewer rings mean?" align="end">
-          <ul>
-            {RING_KEY.map((k) => (
-              <li key={k.text}><ReviewerMark ring={k.ring} review={k.review} /> {k.text}</li>
-            ))}
-          </ul>
-        </HelpKey>
-      </span>
-      <span>Waiting on</span><span className="r">Updated</span>
+      <span /><span /><span className="ghpr-hc">PR <ColumnsKey /></span>
+      {COLUMNS.map((c) => (
+        <span key={c.id} className={`ghpr-hc${c.id === "updated" ? " r" : ""}`} title={c.title}>
+          {c.label}
+          <span
+            className="col-resize"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={`Resize the ${c.label} column`}
+            aria-valuenow={cw.widths[c.id]}
+            aria-valuemin={c.min}
+            tabIndex={0}
+            {...cw.resizeProps(c.id)}
+          />
+        </span>
+      ))}
     </li>
   );
 }
@@ -202,6 +238,8 @@ export function GhPrRow({ p, open, onToggle, children }: { p: FeedPr; open: bool
   const unanswered = splitThreads(p.threads ?? []).open.length;
   const rank = s ? waitRank(s) : 2;
   const ticket = p.ticket;
+  const reqs = gateReqs(p);
+  const stale = staleNote(p);
   return (
     <li className={`live-row ghpr mypr${open ? " open" : ""}${s ? ` wait-row-${["eric", "other", "calm"][rank]}` : ""}`} data-pr={`${p.repo}/${p.number}`}>
       <div className="ghpr-grid">
@@ -219,22 +257,20 @@ export function GhPrRow({ p, open, onToggle, children }: { p: FeedPr; open: bool
             <span>{prRef(p.link) ?? `${p.repo} #${p.number}`}</span>
             <span>{p.author} opened {ago(p.created_at ?? p.updated_at)}</span>
             <Ci p={p} />
+            {faces.length > 0 && (
+              <span className="rev-stack" data-col="approved">
+                {faces.slice(0, FACES).map((f) => <ReviewerFace key={f.login} face={f} />)}
+                {faces.length > FACES && <span className="ghpr-av ghpr-more">+{faces.length - FACES}</span>}
+              </span>
+            )}
           </div>
         </div>
         <div className="ghpr-cmts" data-col="comments" title={`${p.comments ?? 0} comments`}>
           <Icon d={BUBBLE} cls="ghpr-cmt" />{p.comments ?? 0}
           {unanswered > 0 && <b className="ghpr-open" title="Threads we have not answered">{unanswered} open</b>}
         </div>
-        <div className="ghpr-appr">
-          <span className="ghpr-faces" data-col="approved">
-            {faces.length === 0 ? <span className="muted">{DASH}</span> : (
-              <span className="rev-stack">
-                {faces.slice(0, FACES).map((f) => <ReviewerFace key={f.login} face={f} />)}
-                {faces.length > FACES && <span className="ghpr-av ghpr-more">+{faces.length - FACES}</span>}
-              </span>
-            )}
-          </span>
-        </div>
+        <div className="gm-tiercell" data-col="tier"><TierPill p={p} /></div>
+        {GATE_COLS.map((id) => <div key={id} className="gm-gcell" data-col={id}><GateCell r={reqFor(reqs, id)} stale={stale} /></div>)}
         <div className="ghpr-wait" data-col="waiting">
           {first
             ? <b className={`ghpr-pill w-${first.who} mypr-wait`} title={first.label}><Link href={first.link}>{waitPhrase(first, p.other_requested)}</Link></b>
@@ -254,6 +290,15 @@ export function GhPrRow({ p, open, onToggle, children }: { p: FeedPr; open: bool
                     {live.length > 0 && <ol>{live.map((b, i) => <li key={i} className={`who-${b.who}`}><Link href={b.link}>{b.label}</Link></li>)}</ol>}
                     {s?.unattended && <span className="wait-stalled">Nothing will move this. {s.unattended.reason}</span>}
                     {s?.stalled && <span className="wait-stalled">Stalled: nothing for {ago(s.stalled.since).replace(" ago", "")}</span>}
+                  </td>
+                </tr>
+              )}
+              {reqs.length > 0 && (
+                <tr>
+                  <th>Review gate</th>
+                  <td className="gm-block">
+                    <ol className="gm-list">{reqs.map((r, i) => <li key={i} className={r.state === "ok" ? "gm-met" : "gm-open"}><GateIcon s={r.state} /> {r.text}</li>)}</ol>
+                    {stale && <span className="wait-stalled">{stale}</span>}
                   </td>
                 </tr>
               )}

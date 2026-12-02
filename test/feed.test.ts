@@ -24,10 +24,17 @@ const prNode = (n: number, extra: Record<string, any> = {}) => ({
   ...extra,
 });
 
-const fakeGh = (mine: any[], others: any[]): Gh & { calls: string[][] } => {
+/** The per-PR review gate comment query, as opposed to the search, the by-number fetch and the status detail. */
+const isGateCall = (c: string[]) => c.some((a) => a.startsWith('query=') && a.includes('comments(first: 50)'));
+const fakeGh = (mine: any[], others: any[], gates: Record<number, any> = {}): Gh & { calls: string[][] } => {
   const f = (async (args: string[]) => {
     f.calls.push(args);
     if (args[0] === 'api' && args[1] === 'user') return 'aribennett1\n';
+    if (isGateCall(args)) {
+      const g = gates[Number(args.find((a) => a.startsWith('number='))!.slice(7))];
+      if (g instanceof Error) throw g;
+      return JSON.stringify({ data: { repository: { pullRequest: { comments: { nodes: g ?? [] } } } } });
+    }
     const q = args.find((a) => a.startsWith('q='))!;
     return JSON.stringify({ data: { search: { nodes: q.includes('author:aribennett1') && !q.includes('-author') ? mine : others } } });
   }) as Gh & { calls: string[][] };
@@ -74,7 +81,7 @@ test('refreshFeed fetches GitHub with gh, no bot involved, and does not call Lin
   assert.equal(f.linear.enabled, false);
   assert.equal(asked.length, 0);
   assert.ok(gh.calls.every((c) => c[0] === 'api'), 'only read-only gh api calls');
-  const qs = gh.calls.filter((c) => c.includes('graphql') && !isStatusCall(c)).map((c) => c.find((a) => a.startsWith('q=')) ?? '');
+  const qs = gh.calls.filter((c) => c.includes('graphql') && !isStatusCall(c) && !isGateCall(c)).map((c) => c.find((a) => a.startsWith('q=')) ?? '');
   assert.equal(qs.length, 2);
   assert.ok(qs.every((q) => q.includes('org:ROWSHR')), 'only PRs in the ROWSHR org');
   assert.ok(qs.some((q) => q.includes('author:aribennett1') && !q.includes('-author')));
@@ -352,4 +359,39 @@ test('normalizePr caps threads at 40 and copes with a node that has no last comm
   const p = normalizePr(prNode(10, { reviewThreads: { nodes } }), 'me');
   assert.equal(p.threads.length, 40);
   assert.equal(p.threads[0].reply, null);
+});
+
+// ---- the review gate on Eric's own PRs ----
+const GATE = (sha: string, over = '') => `<!-- review-gate -->\n### Review gate: Tier 1 — 1 human approval\n\n**Waiting on:**\n- [ ] 0/1 human approvals on the current commit\n- [x] Bot review \`Cursor Bugbot\` passed\n${over}\n**Why this tier**\n- Tier 1: x\n\n<sub>Evaluated at \`${sha}\`. Add a \`review-tier-override:N\` label to raise the tier.</sub>`;
+const bot = (body: string, login = 'github-actions') => ({ author: { login }, body });
+
+test('refreshFeed puts the parsed review gate on each of Eric\'s open PRs, flags a stale one, and leaves drafts and others without one', async () => {
+  const e = env();
+  const gh = fakeGh([prNode(1), prNode(2), prNode(4, { isDraft: true })], [prNode(3)], {
+    1: [bot('Bugbot found 2 issues'), bot(GATE('abc123', '- [ ] A brand new rule\n'))], // head_sha abc123: current
+    2: [bot(GATE('0000000'))], // head is abc123: the gate has not re-run since the last push
+  });
+  const f = await refreshFeed(e.db, { gh, now: NOW, linearKey: '' });
+  const [one, two, draft] = f.mine;
+  assert.deepEqual([one.gate.tier, one.gate.need, one.gate.stale ?? false], [1, 1, false]);
+  assert.deepEqual(one.gate.items.map((i: any) => [i.kind, i.ok]), [['approvals', false], ['bot', true], ['other', false]]);
+  assert.equal(two.gate.stale, true);
+  assert.equal(draft.gate, undefined);
+  assert.equal(f.others[0].gate, undefined);
+  const asked = gh.calls.filter(isGateCall).map((c) => c.find((a) => a.startsWith('number=')));
+  assert.deepEqual(asked, ['number=1', 'number=2'], 'only Eric\'s open, non-draft PRs are read');
+  assert.ok(gh.calls.every((c) => c[0] === 'api'), 'read-only gh api calls only');
+});
+
+test('a gate comment from someone else is ignored; a PR with no gate comment has none; a failed read keeps the last good gate', async () => {
+  const e = env();
+  const ok = fakeGh([prNode(1), prNode(2)], [], { 1: [bot(GATE('abc123'), 'someone')], 2: [bot(GATE('abc123'))] });
+  const first = await refreshFeed(e.db, { gh: ok, now: NOW, linearKey: '' });
+  assert.equal(first.mine[0].gate, undefined);
+  assert.equal(first.mine[1].gate.tier, 1);
+  const broken = fakeGh([prNode(1), prNode(2)], [], { 1: new Error('HTTP 502'), 2: new Error('HTTP 502') });
+  const second = await refreshFeed(e.db, { gh: broken, now: NOW, linearKey: '' });
+  assert.ok(second.github.ok, 'the feed itself stays good');
+  assert.equal(second.mine[0].gate, undefined);
+  assert.equal(second.mine[1].gate.tier, 1, 'kept from the last good feed');
 });

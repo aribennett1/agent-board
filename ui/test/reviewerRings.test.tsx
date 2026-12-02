@@ -92,15 +92,15 @@ describe("reviewer rings help key", () => {
     approved_by: ["vladutdb"], comments: 2,
   };
 
-  it("starts closed; the ? by Approved opens a legend with the same ring marks, and Got it or Escape closes it", () => {
+  it("starts closed; the ? by PR opens a legend with the same ring marks, and Got it or Escape closes it", () => {
     render(<MyPrs items={[pr]} meta={{ fetched_at: "2026-12-02T18:00:00.000Z", github: { ok: true } }} />);
-    const btn = screen.getByRole("button", { name: "What do the reviewer rings mean?" });
+    const btn = screen.getByRole("button", { name: "What do the My PRs columns mean?" });
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(btn.getAttribute("aria-expanded")).toBe("false");
     fireEvent.click(btn);
-    const dlg = screen.getByRole("dialog", { name: "What do the reviewer rings mean?" });
+    const dlg = screen.getByRole("dialog", { name: "What do the My PRs columns mean?" });
     expect(btn.getAttribute("aria-expanded")).toBe("true");
-    const items = Array.from(dlg.querySelectorAll("li")).map((li) => [
+    const items = Array.from(dlg.querySelectorAll("li")).filter((li) => li.querySelector(".rev-face")).map((li) => [
       li.querySelector(".rev-face")?.getAttribute("data-ring"),
       li.querySelector(".rev-face")?.getAttribute("data-review"),
       li.textContent?.replace(/\s+/g, " ").trim(),

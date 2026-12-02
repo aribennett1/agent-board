@@ -61,7 +61,7 @@ describe("My PRs: who is it waiting on", () => {
     expect(faces[0].querySelector("img")?.getAttribute("loading")).toBe("lazy");
     expect(faces[0].getAttribute("title")).toBe("ann · requested changes · waiting on them to re-review");
     expect(col("approved").querySelector(".ghpr-more")?.textContent).toBe("+3");
-    expect(col("changes")).toBeNull();
+    expect(col("changes").textContent).toBe("✕2 asked");
     expect(col("comments").textContent).toBe("4");
     expect(col("waiting").textContent).toBe("Reviewers: al, bo");
     expect(within(row).getByRole("link", { name: "Change 20" }).getAttribute("href")).toContain("/pull/20");
@@ -116,8 +116,9 @@ describe("My PRs: who is it waiting on", () => {
   it("a row from an older feed without the new fields shows dashes", () => {
     render(<MyPrs items={[pr(23, status())]} meta={ok} />);
     const row = document.querySelector<HTMLElement>('[data-pr="widgets/23"]')!;
-    expect(row.querySelector('[data-col="approved"]')?.textContent).toBe("—");
-    expect(row.querySelector('[data-col="changes"]')).toBeNull();
+    expect(row.querySelector('[data-col="approved"]')).toBeNull();
+    expect(row.querySelector('[data-col="approvals"]')?.textContent).toBe("·");
+    expect(row.querySelector('[data-col="tier"]')?.textContent).toBe("No gate yet");
   });
 
   it("waiting on maps who to a short phrase", () => {
@@ -161,8 +162,8 @@ describe("My PRs: who is it waiting on", () => {
   it("one header row of column names per list", () => {
     render(<MyPrs items={[reviewers, eric]} meta={ok} />);
     expect(document.querySelectorAll(".ghpr-head")).toHaveLength(2);
-    expect(Array.from(document.querySelector(".ghpr-head")!.children).map((c) => c.textContent?.replace(/\s+/g, " ").trim())).toEqual(["", "", "PR", "Comments", "Approved?", "Waiting on", "Updated"]);
-    expect(document.querySelectorAll('.ghpr-head [aria-label="What do the reviewer rings mean?"]').length).toBe(2);
+    expect(Array.from(document.querySelector(".ghpr-head")!.children).map((c) => c.textContent?.replace(/\s+/g, " ").trim())).toEqual(["", "", "PR ?", "Comments", "Tier", "Approvals", "Named", "Changes", "Cally", "Bugbot", "Security", "Other", "CI", "Merge", "Waiting on", "Updated"]);
+    expect(document.querySelectorAll('.ghpr-head [aria-label="What do the My PRs columns mean?"]').length).toBe(2);
   });
 
   it("the Timeline is collapsed until opened, then loads once and lists events in ET", async () => {

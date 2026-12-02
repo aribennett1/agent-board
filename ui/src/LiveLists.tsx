@@ -4,6 +4,7 @@ import { Markdown } from "./markdown";
 import { TIME_ZONE } from "./config";
 import { PR_DETAIL_PATH } from "./useLiveBoard";
 import { GhPrHead, GhPrRow, Labels } from "./GhPrRow";
+import { useColumnWidths } from "./useColumnWidths";
 import type { Ticket } from "./data/types";
 import { SplitButton } from "./sendTo";
 import { GrowingTextarea } from "./GrowingTextarea";
@@ -131,14 +132,17 @@ function PrRow({ p: raw }: { p: FeedPr }) {
 }
 
 export function MyPrs({ items, meta }: { items: FeedPr[]; meta?: FeedMeta }) {
+  const cw = useColumnWidths();
   return (
     <div className="view live">
       <header className="view-head">
         <h1>My PRs</h1>
-        <p>Your open pull requests, and the comments others left for you to address.</p>
+        <p>Your open pull requests, and what each one still needs before it can merge.</p>
         <Source meta={meta} which="github" />
       </header>
-      <Groups groups={groupMine(items)} empty="No open PRs of yours." head={<GhPrHead />} row={(p) => <PrRow key={p.link} p={p} />} />
+      <div className="ghpr-scroll" style={cw.style}>
+        <Groups groups={groupMine(items)} empty="No open PRs of yours." head={<GhPrHead cw={cw} />} row={(p) => <PrRow key={p.link} p={p} />} />
+      </div>
     </div>
   );
 }

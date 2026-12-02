@@ -3710,10 +3710,11 @@ table.tasks .nudge-box .composer-actions { display: flex; align-items: center; g
 
 /* PR lists in GitHub's style: a header bar, then one dense line per PR (src/GhPrRow.tsx). */
 .live-list.ghpr-list { border-radius: 6px; overflow: hidden; background: var(--surface); }
-.ghpr-head, .ghpr-grid { display: grid; grid-template-columns: 28px 20px minmax(0, 1fr) 96px 156px 120px 64px; gap: 0 8px; align-items: center; padding: 0 8px; }
+.ghpr-head, .ghpr-grid { display: grid; grid-template-columns: 28px 20px minmax(240px, 1fr) var(--ghpr-cols); gap: 0 6px; align-items: center; padding: 0 8px; }
+.ghpr-scroll { overflow-x: auto; padding-bottom: 2px; }
+.ghpr-scroll .live-list.ghpr-list { min-width: var(--ghpr-min); }
 .ghpr-head { list-style: none; height: 22px; background: var(--surface-2); border-bottom: 1px solid var(--border); font-size: 11px; font-weight: 600; color: var(--muted); }
 .ghpr-head .r, .ghpr-upd { text-align: right; }
-.ghpr-h-appr { display: inline-flex; align-items: center; gap: 6px; }
 .live-row.ghpr { display: block; padding: 0; gap: 0; }
 .ghpr-grid { min-height: 40px; padding-top: 4px; padding-bottom: 4px; font-size: 12px; }
 .live-row.ghpr:hover .ghpr-grid, .live-row.ghpr.open .ghpr-grid { background: var(--surface-2); }
@@ -3815,3 +3816,37 @@ table.tasks .nudge-box .composer-actions { display: flex; align-items: center; g
 
 .ghpr-l2 .review-status { font-size: 10.5px; padding: 0 7px; line-height: 16px; gap: 4px; }
 .ghpr-l2 .review-status small { font-size: 10px; }
+
+/* My PRs gate columns (the review-gate matrix) */
+.ghpr-hc { position: relative; display: flex; align-items: center; gap: 6px; min-width: 0; height: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ghpr-hc.r { justify-content: flex-end; }
+.col-resize { position: absolute; top: 0; right: 0; width: 8px; height: 100%; cursor: col-resize; touch-action: none; z-index: 2; outline: none; }
+.col-resize::after { content: ""; position: absolute; top: 3px; bottom: 3px; left: 50%; width: 2px; transform: translateX(-50%); background: var(--border); border-radius: 1px; }
+.col-resize:hover::after, .col-resize:focus-visible::after { background: var(--cobalt); }
+.gm-tiercell, .gm-gcell { display: flex; align-items: center; justify-content: center; min-width: 0; }
+.gm-tiercell { justify-content: flex-start; }
+.gm-dash { color: var(--faint); font-size: 14px; }
+.gm-ico { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; border-radius: 50%; flex: none; font-size: 10px; font-weight: 800; line-height: 1; color: #fff; }
+.gm-ico.ok { background: var(--fill-ok); }
+.gm-ico.missing { background: var(--fill-bad); }
+.gm-ico.wait { background: var(--fill-warn); }
+.gm-cell { display: inline-flex; flex-direction: column; align-items: center; gap: 1px; max-width: 100%; font-size: 10.5px; font-weight: 600; white-space: nowrap; }
+.gm-cell .gm-ico { width: 18px; height: 18px; font-size: 11px; }
+.gm-cell.missing { color: var(--high-text); }
+.gm-cell.wait { color: var(--warn-text); }
+.gm-cell.ok { color: var(--faint); font-weight: 500; }
+.gm-cell.stale { opacity: 0.45; }
+.gm-tier { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10.5px; font-weight: 700; border-radius: 4px; padding: 0 6px; line-height: 16px; color: var(--cobalt); background: var(--accent-soft); border: 1px solid var(--border); }
+.gm-tier.t3 { color: var(--high-text); background: var(--high-bg); border-color: var(--high-line); }
+.gm-tier.t2 { color: var(--warn-text); background: var(--warn-bg); border-color: var(--warn-line); }
+.gm-tier.none { color: var(--muted); background: var(--low-bg); }
+.gm-tier.stale { border-style: dashed; }
+.gm-block { margin-top: 4px; font-size: 12px; overflow-wrap: anywhere; }
+.ghpr-expand .gm-block { margin-top: 0; }
+.gm-list { list-style: none !important; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }
+.gm-list li { display: flex; align-items: center; gap: 6px; }
+.gm-list .gm-met { color: var(--quiet); }
+.gm-list .gm-ico { width: 14px; height: 14px; font-size: 9px; }
+.ghpr-l2 .rev-stack { margin-left: 2px; }
+.ghpr-l2 .rev-face { width: 22px; height: 22px; padding: 1px; border-width: 2px; }
+.ghpr-l2 .rev-badge { width: 12px; height: 12px; right: -4px; bottom: -4px; }

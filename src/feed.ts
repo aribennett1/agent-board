@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import type { DatabaseSync } from 'node:sqlite';
 import { findingOnEricsTurn } from './card-lifecycle.ts';
+import { gateOf, withStale } from './review-gate.ts';
 import { hydrateRows } from './review-rows.ts';
 import { feedTransitions, subprocessEvent } from './telemetry-board.ts';
 import { recordEvent, ticketsIn } from './ticket-events.ts';
@@ -335,7 +336,35 @@ async function withStatus(gh: Gh, db: DatabaseSync, deps: FeedDeps, rows: Json[]
   return out;
 }
 
-async function fetchGithub(gh: Gh, db: DatabaseSync, deps: FeedDeps, prev: Json[], drafted: { repo: string; number: number }[] = []) {
+// The rows-backend "Review gate" comment (github-actions, edited in place) of each of Eric's open PRs, parsed by src/review-gate.ts.
+// The gate is one of the first issue comments on a PR (it is created by the first push), so the first 50 are enough.
+const GATE_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) { comments(first: 50) { nodes { author { login } body } } } }
+}`;
+const GATE_CONCURRENCY = 6;
+
+/** Add `gate` to each of Eric's rows. A draft has no gate (shown as dashes). A PR whose comments fail to load keeps the gate from the last good feed. */
+async function withGate(gh: Gh, db: DatabaseSync, rows: Json[], prev: Json[]): Promise<Json[]> {
+  const out: Json[] = [];
+  for (let i = 0; i < rows.length; i += GATE_CONCURRENCY) {
+    out.push(...await Promise.all(rows.slice(i, i + GATE_CONCURRENCY).map(async (row): Promise<Json> => {
+      if (row.state === 'draft') return row;
+      try {
+        const res = JSON.parse(await gh(['api', 'graphql', '-f', `query=${GATE_QUERY}`, '-f', `owner=${String(row.repo_full).split('/')[0] || 'ROWSHR'}`, '-f', `name=${row.repo}`, '-F', `number=${row.number}`]));
+        const gate = gateOf(res.data?.repository?.pullRequest?.comments?.nodes ?? []);
+        return gate ? { ...row, gate: withStale(gate, row.head_sha) } : row;
+      } catch (e) {
+        console.error(`review gate ${row.repo}#${row.number}: ${errText(e)}`);
+        void reportFailure(db, { kind: 'feed', ref: `review-gate ${row.repo}#${row.number}`, error: e });
+        const old = prev.find((p) => p.link === row.link)?.gate;
+        return old ? { ...row, gate: withStale(old, row.head_sha) } : row;
+      }
+    })));
+  }
+  return out;
+}
+
+async function fetchGithub(gh: Gh, db: DatabaseSync, deps: FeedDeps, prev: Json[], prevMine: Json[], drafted: { repo: string; number: number }[] = []) {
   const me = (await gh(['api', 'user', '--jq', '.login'])).trim();
   if (!me) throw new Error('gh is not signed in');
   const [mine, others] = await Promise.all([
@@ -346,7 +375,7 @@ async function fetchGithub(gh: Gh, db: DatabaseSync, deps: FeedDeps, prev: Json[
   const missing = drafted.filter((k) => !have.has(`${k.repo}/${k.number}`));
   // One PR failing to load drops only that row; the rest of the feed stays good.
   const extra = await Promise.all(missing.map((k) => fetchPr(gh, k.repo, k.number, me).catch((e) => (console.error(`drafted PR ${k.repo}#${k.number}: ${errText(e)}`), null))));
-  return { login: me, mine, others: await withStatus(gh, db, deps, [...others, ...extra.filter((p): p is Json => p !== null)], me, prev) };
+  return { login: me, mine: await withGate(gh, db, mine, prevMine), others: await withStatus(gh, db, deps, [...others, ...extra.filter((p): p is Json => p !== null)], me, prev) };
 }
 
 const LINEAR_QUERY = `{
@@ -394,7 +423,7 @@ export async function refreshFeed(db: DatabaseSync, deps: FeedDeps = {}): Promis
   };
   const iso = now.toISOString();
   try {
-    const g = await fetchGithub(deps.gh ?? ghExec, db, deps, prev.others ?? [], draftedPrKeys(db));
+    const g = await fetchGithub(deps.gh ?? ghExec, db, deps, prev.others ?? [], prev.mine ?? [], draftedPrKeys(db));
     feed.mine = g.mine; feed.others = g.others;
     await prEvents(db, deps.gh ?? ghExec, prev.mine ?? [], g.mine, now.toISOString());
     feed.github = { ok: true, login: g.login, error: null, last_ok: iso };
