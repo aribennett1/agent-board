@@ -52,6 +52,7 @@ export function migrateAttention(db: DatabaseSync) {
 export function migrateClientWrites(db: DatabaseSync) {
   const cols = (db.prepare('PRAGMA table_info(client_writes)').all() as { name: string }[]).map((c) => c.name);
   if (cols.length && !cols.includes('closed')) db.exec('ALTER TABLE client_writes ADD COLUMN closed INTEGER NOT NULL DEFAULT 0');
+  if (cols.length && !cols.includes('finding')) db.exec('ALTER TABLE client_writes ADD COLUMN finding INTEGER');
 }
 
 /**

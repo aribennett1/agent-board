@@ -465,12 +465,13 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
   // Is the card this write is about closed (answered, archived, cleared, superseded or gone from the task list)? Such a write is
   // never applied to the card: it reaches the owner as a note (handleWrite). A card the board has never heard of is not closed:
   // the write goes through as it always did.
-  const closedCard = (id: string, clientId: string | null): boolean => {
+  const closedCard = (id: string, clientId: string | null, finding: number | null = null): boolean => {
     const d = ((doc(db, 'board')?.decisions ?? []) as Json[]).find((x) => x?.id === id);
     // Answered by someone else through this route, whose answer the board document may not show yet. A claim made on an
     // earlier copy of the card (before a re-raise) is history, not an answer to this one (claimClosesCard).
-    const claims = db.prepare('SELECT created_at FROM client_writes WHERE decision_id = ? AND final = 1 AND client_id != ?').all(id, clientId ?? '') as { created_at: string }[];
-    if (claims.some((r) => claimClosesCard(r.created_at, d))) return true;
+    const claims = db.prepare('SELECT created_at, finding FROM client_writes WHERE decision_id = ? AND final = 1 AND client_id != ?').all(id, clientId ?? '') as { created_at: string; finding: number | null }[];
+    // A claim on one finding of a per-finding review card closes only that finding (and card-wide writes), not its siblings.
+    if (claims.some((r) => (finding === null || r.finding === null || r.finding === finding) && claimClosesCard(r.created_at, d))) return true;
     if (d) return Boolean(d.superseded_by || d.answer);
     if (derivedTarget(db, id)) return !derivedDecisions(db).some((x) => x.id === id);
     return Boolean(db.prepare('SELECT 1 FROM archive_cards WHERE card_id = ?').get(id));
@@ -539,11 +540,12 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
 
     const card = cardOf(p);
     // A retry keeps what the first try decided: the card is closed by then if that try answered it.
-    const closed = cid !== null && card !== null && (retry ? Boolean(db.prepare('SELECT 1 FROM client_writes WHERE client_id = ? AND closed = 1').get(cid)) : closedCard(card, cid));
+    const finding = p.event === 'review.answer' && Number.isInteger(p.finding) ? (p.finding as number) : null;
+    const closed = cid !== null && card !== null && (retry ? Boolean(db.prepare('SELECT 1 FROM client_writes WHERE client_id = ? AND closed = 1').get(cid)) : closedCard(card, cid, finding));
     if (cid && !retry) {
       // The claim is written before anything awaits, so two clients racing for one card cannot both get through.
-      db.prepare('INSERT INTO client_writes (client_id, decision_id, event, final, closed, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-        .run(cid, card ?? (isStr(p.decision_id) ? p.decision_id : null), String(p.event), !closed && isFinalWrite(p) ? 1 : 0, closed ? 1 : 0, clock.now().toISOString());
+      db.prepare('INSERT INTO client_writes (client_id, decision_id, event, final, closed, finding, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(cid, card ?? (isStr(p.decision_id) ? p.decision_id : null), String(p.event), !closed && isFinalWrite(p) ? 1 : 0, closed ? 1 : 0, finding, clock.now().toISOString());
     }
     const logClosedNote = (http: number | null, via: 'direct' | null, ok: boolean) => db.prepare('INSERT INTO ui_delivery_log (json) VALUES (?)').run(JSON.stringify({
       ...deliveryLogEntry({ event: 'item.message', message_id: msgId, item_id: card, item_section: 'decision', http, via, attempt: retry ? 2 : 1, status: ok ? 'delivered' : 'failed', at: clock.now().toISOString() }), outcome: CLOSED_CARD_NOTE,

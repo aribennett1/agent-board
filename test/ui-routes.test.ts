@@ -402,3 +402,43 @@ test('the slim board keeps a card video as a /replies URL, not file bytes', asyn
   assert.equal(d.video, '/replies/planner-video-card-1.mp4');
   assert.equal(JSON.stringify(feed).includes('ftyp'), false);
 });
+
+const finRev = (cardId: string, cid: string, finding: number | null, action = 'post') => ({ event: 'review.answer', decision_id: `${cardId}:${finding ?? 'all'}`, card_id: cardId, ...(finding === null ? { comment_id: 'all' } : { finding }), repo: 'o/r', pr: 1, action, answered_at: 'x', client_id: cid });
+const finState = (e: ReturnType<typeof setup>, cid: string) => e.db.prepare('SELECT final, closed FROM client_writes WHERE client_id = ?').get(cid) as any;
+
+test('per-finding review card: Post on finding 2 is applied after Post on finding 1 from another client', async () => {
+  const e = setup();
+  e.put('board', { updated_at: 'x', ...BOARD, decisions: [card('rv')] });
+  assert.equal((await e.post('/__ab/webhook', finRev('rv', 'f1', 1))).status, 200);
+  assert.equal((await e.post('/__ab/webhook', finRev('rv', 'f2', 2))).status, 200);
+  assert.equal(closedDeliveries(e).length, 0);
+  assert.deepEqual([finState(e, 'f1').closed, finState(e, 'f2').closed], [0, 0]);
+  assert.equal(e.up.length, 2);
+});
+
+test('per-finding review card: the same finding from a second client is a closed-card note', async () => {
+  const e = setup();
+  e.put('board', { updated_at: 'x', ...BOARD, decisions: [card('rv')] });
+  await e.post('/__ab/webhook', finRev('rv', 'f1', 1));
+  await e.post('/__ab/webhook', finRev('rv', 'f1b', 1));
+  assert.equal(closedDeliveries(e).length, 1);
+  assert.equal(finState(e, 'f1b').closed, 1);
+});
+
+test('per-finding review card: skip-all then a per-finding post is closed', async () => {
+  const e = setup();
+  e.put('board', { updated_at: 'x', ...BOARD, decisions: [card('rv')] });
+  await e.post('/__ab/webhook', finRev('rv', 'all1', null, 'skip'));
+  await e.post('/__ab/webhook', finRev('rv', 'f2', 2));
+  assert.equal(finState(e, 'f2').closed, 1);
+  assert.equal(closedDeliveries(e).length, 1);
+});
+
+test('per-finding review card: a per-finding post then skip-all is closed', async () => {
+  const e = setup();
+  e.put('board', { updated_at: 'x', ...BOARD, decisions: [card('rv')] });
+  await e.post('/__ab/webhook', finRev('rv', 'f1', 1));
+  await e.post('/__ab/webhook', finRev('rv', 'all1', null, 'skip'));
+  assert.equal(finState(e, 'all1').closed, 1);
+  assert.equal(closedDeliveries(e).length, 1);
+});

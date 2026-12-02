@@ -138,6 +138,7 @@ CREATE TABLE IF NOT EXISTS ui_delivered (
 -- Writes from the browser's outbox, by the client id made at click time. The same id again gets the first reply back and is
 -- applied once. final: this write answered or closed its card, so a different client's write for it counts as an answer on a closed card.
 -- closed: the card was already closed, so the write went to its owner as a note and never touched the card.
+-- finding: the per-finding review answer's finding number (NULL for any other write); a finding's claim does not close its sibling findings.
 -- code/reply stay NULL until the write has an outcome; a retry of an unfinished write forwards again without redoing the local part.
 CREATE TABLE IF NOT EXISTS client_writes (
   client_id TEXT PRIMARY KEY,
@@ -145,6 +146,7 @@ CREATE TABLE IF NOT EXISTS client_writes (
   event TEXT NOT NULL,
   final INTEGER NOT NULL DEFAULT 0,
   closed INTEGER NOT NULL DEFAULT 0,
+  finding INTEGER,
   code INTEGER,
   reply TEXT,
   created_at TEXT NOT NULL
