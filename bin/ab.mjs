@@ -318,7 +318,7 @@ import { applyQuietSwap, quietSwapText } from "../src/quiet-swap.ts";
 import { contextInBodyError, missingContext, missingContextError, recoverBoardContext, splitBoardContext } from "../src/comment-context.ts";
 import { carryDeclined, declinedForPr, declinedOf } from "../src/declined.ts";
 import { healAnswers, recordResponse } from "../src/answered.ts";
-import { clearNote, githubDraftOf, isRevise, isStatement, reaskItem, reraise, retireAnswerAsks, reviseAskId, carryItem } from "../src/card-lifecycle.ts";
+import { clearNote, githubDraftOf, isRevise, isStatement, reaskItem, reraise, retireAnswerAsks, reviseAskId, carryItem, reopenForEric, replyStatusError } from "../src/card-lifecycle.ts";
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
 import { backfillAnswers, declinedHit, hydrateRows, isDeclinedRow, clearFailedPostOnReanchor, keepsApproved, migrateCards } from "../src/review-rows.ts";
 import { writeDecision } from "../src/review-decline.ts";
@@ -1488,6 +1488,9 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     else die(2, "reply: no PR " + target + " on the board");
   }
   if (!key) die(2, "reply: bad item " + target);
+  const card = key.startsWith("decision:") ? (f.b.decisions ?? []).find((x) => x.id === key.slice(9)) : undefined;
+  const needsStatus = atFlag === undefined && replyStatusError(card, status, question);
+  if (needsStatus) dieRefuse(2, "reply: " + needsStatus, "reply_needs_status");
   if (atFlag !== undefined) {
     if (!nonBlank(atFlag) || Number.isNaN(Date.parse(atFlag))) die(2, "reply: --at must be an ISO timestamp of an existing reply");
     if (question !== undefined || image !== undefined || video !== undefined || svg !== undefined || suggestion !== undefined || qContext !== undefined || supersedes !== undefined || status !== undefined || progress !== undefined || options.length) die(2, "reply: --at only updates the reply text");
@@ -1564,9 +1567,10 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   }
   all[key] = { ...(all[key] ?? {}), thread: [...prior, entry], updated_at: at };
   f.b.details = all;
+  const reopened = reopenForEric(f.b, card, status, at);
   const u = save(f, f.b); const live = await waitServed((b) => b.updated_at === u);
-  log({ op: "reply", key, at, image: entry.image, video: entry.video, question: entry.question?.id }, { text: entry.text });
-  console.log(JSON.stringify({ ok: true, live, key, at, replies: all[key].thread.length, image: entry.image, video: entry.video, question: entry.question?.id }));
+  log({ op: "reply", key, at, reopened, image: entry.image, video: entry.video, question: entry.question?.id }, { text: entry.text });
+  console.log(JSON.stringify({ ok: true, live, key, at, ...(reopened ? { reopened: true } : {}), replies: all[key].thread.length, image: entry.image, video: entry.video, question: entry.question?.id }));
   }
 } else if (cmd === "show" || cmd === "thread") {
   const id = args.find((a) => !a.startsWith("--"));

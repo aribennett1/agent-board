@@ -84,6 +84,8 @@ Ticket and PR mentions in visible text must be markdown links, except the card's
 
 Optional: \`--image\`, \`--video\`, \`--svg\`, \`--question\` with at least two \`--option\`s and \`--context\` (${QUESTION_CONTEXT_MAX} characters or fewer), \`--status working|done|passed:assistant|passed:ops|waiting:<who>\`, or \`--at <iso>\` to replace an existing reply's text. \`--progress "one short line"\` (90 characters or fewer) sets what the Where it's up to column shows.
 
+On a card Eric already answered, a reply must carry \`--status\` (else refused, rule \`reply_needs_status\`) unless it asks a \`--question\`. \`--status waiting:eric\` puts that card back on his turn (Home and In flight) until he answers again.
+
 ## Wake item keys
 
 A wake's \`items\` array names each thing to handle with a \`key\`. Paste that exact key as \`--ref\` or as the reply target. Accepted kinds: ${kinds}.
