@@ -98,8 +98,9 @@ export function paragraphsOf(text: any) {
 // bullets is split into its prose and list parts, and an over-long bullet becomes several bullets at sentence ends
 // (Engineer say refused for a 284-char paragraph, Dec 1 2026 7:45 PM ET). Code fences and one over-long sentence are left alone.
 const LIST_ITEM = /^(\s*)([-*]|\d+\.)\s+(.*)$/;
+// A sentence may end inside a closing quote or bracket: ...a past date." It ... (Engineer say refused for 290 chars, Dec 2 2026 10:21 AM ET).
 function sentenceChunks(b: string): string[] {
-  const sentences = b.replace(/\s*\n\s*/g, ' ').split(/(?<=[.!?])\s+(?=[A-Z0-9*_(\[`])/);
+  const sentences = b.replace(/\s*\n\s*/g, ' ').split(/(?<=[.!?]["'”’)\]]*)\s+(?=[A-Z0-9*_(\[`"“])/);
   const out: string[] = [];
   let cur = '';
   for (const s of sentences) {
