@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { open } from '../src/db.ts';
-import { failureHookOff, reportFailure, reportWakeFailure, scrub, wireFailureHook, DEDUPE_MS } from '../src/failure-hook.ts';
+import { failureHookOff, scratchBoard, reportFailure, reportWakeFailure, scrub, wireFailureHook, DEDUPE_MS } from '../src/failure-hook.ts';
 import { sendWake } from '../src/bot-wake.ts';
 import { startPoller } from '../src/gh.ts';
 import { createApp } from '../src/server.ts';
@@ -139,4 +139,11 @@ test('a failure wake key is a valid ab say --ref, even when the ref has spaces',
   const key = failureKey('refusal', 'Grok Bot:say');
   assert.equal(key, 'failure:refusal:Grok-Bot:say');
   assert.deepEqual(parseSayRef(key), { kind: 'item', key });
+});
+
+test('a CLI refusal on a scratch board (demo copy) never wakes the real Grok Bot', () => {
+  assert.equal(scratchBoard('/workspace/grok-waiting-demo/board.db', '/workspace/agent-board-data/board.db'), true);
+  assert.equal(scratchBoard('/workspace/agent-board-data/board.db', '/workspace/agent-board-data/board.db'), false);
+  assert.equal(scratchBoard('/workspace/agent-board-data/../agent-board-data/board.db', '/workspace/agent-board-data/board.db'), false);
+  assert.equal(scratchBoard('/tmp/x.db', null), false); // no .env: keep reporting
 });

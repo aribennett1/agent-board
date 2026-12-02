@@ -21,10 +21,10 @@ function execGh(args: string[], caller: string, subcommand: string, input?: stri
 /** A network blip on GitHub's side or ours (dropped connection, TLS timeout, DNS hiccup, 502/503/504): safe to retry a read. */
 export const TRANSIENT_NET = /\bEOF\b|TLS handshake timeout|connection reset|connection refused|i\/o timeout|ECONNRESET|ETIMEDOUT|EAI_AGAIN|no such host|stream error|HTTP 50[234]\b/i;
 /** Read-only retry: a transient network error is tried again after 2 s, then 5 s, before it counts as a failure. Anything else throws at once. */
-export async function retryTransientRead<T>(fn: () => Promise<T>, delaysMs: number[] = [2_000, 5_000]): Promise<T> {
+export async function retryTransientRead<T>(fn: () => Promise<T>, delaysMs: number[] = [2_000, 5_000], transient: (text: string) => boolean = (t) => TRANSIENT_NET.test(t)): Promise<T> {
   for (let i = 0; ; i++) {
     try { return await fn(); } catch (e) {
-      if (i >= delaysMs.length || !TRANSIENT_NET.test(errText(e))) throw e;
+      if (i >= delaysMs.length || !transient(errText(e))) throw e;
       await new Promise((r) => setTimeout(r, delaysMs[i]));
     }
   }
@@ -34,7 +34,15 @@ export async function retryTransientRead<T>(fn: () => Promise<T>, delaysMs: numb
 export async function ghRun(args: string[], caller: string, subcommand: string): Promise<string> {
   return retryTransientRead(async () => {
     const r = await execGh(args, caller, subcommand);
-    if (r.err) throw new Error(String(r.stderr || r.err.message).split('\n')[0].slice(0, 200));
+    if (r.err) {
+      // A gh run killed by the 60 s timeout, or one that exits with nothing on stderr, says only "Command failed: gh ...":
+      // name it as a timeout / silent exit so retryTransientRead tries it again (pr-watch failure on rows-backend#2016, Dec 2 8:28 AM ET).
+      const e = r.err as NodeJS.ErrnoException & { killed?: boolean; signal?: string | null };
+      const stderr = String(r.stderr ?? '').trim();
+      if (!stderr && (e.killed || e.signal)) throw new Error(`gh ${args.slice(0, 2).join(' ')} timed out (ETIMEDOUT, killed by ${e.signal ?? 'timeout'})`);
+      if (!stderr) throw new Error(`gh ${args.slice(0, 2).join(' ')} failed with no stderr (exit ${e.code ?? '?'}, i/o timeout or dropped connection)`);
+      throw new Error(stderr.split('\n')[0].slice(0, 200));
+    }
     return r.stdout;
   });
 }

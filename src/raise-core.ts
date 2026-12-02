@@ -94,21 +94,62 @@ export function paragraphsOf(text: any) {
   return chunks;
 }
 // Splits an over-long prose paragraph at sentence ends into paragraphs of PARA_MAX or fewer, instead of refusing the raise
-// (Engineer's raise was refused for a 315-char context paragraph, Dec 1 2026). Bullets and a single over-long sentence are left alone.
+// (Engineer's raise was refused for a 315-char context paragraph, Dec 1 2026). A block that mixes a lead-in line with
+// bullets is split into its prose and list parts, and an over-long bullet becomes several bullets at sentence ends
+// (Engineer say refused for a 284-char paragraph, Dec 1 2026 7:45 PM ET). Code fences and one over-long sentence are left alone.
+const LIST_ITEM = /^(\s*)([-*]|\d+\.)\s+(.*)$/;
+// A sentence may end inside a closing quote or bracket: ...a past date." It ... (Engineer say refused for 290 chars, Dec 2 2026 10:21 AM ET).
+function sentenceChunks(b: string): string[] {
+  // A sentence may also start lowercase, like "c1 and c2 were fixed" (QA say refused for 295 chars, Dec 2 2026 11:11 AM ET);
+  // e.g./i.e./etc./vs. and single-letter initials are not sentence ends.
+  const sentences = b.replace(/\s*\n\s*/g, ' ').split(/(?<!\b(?:e\.g|i\.e|etc|vs|[A-Za-z])\.)(?<=[.!?]["'”’)\]]*)\s+(?=[A-Za-z0-9*_(\[`"“])/);
+  const out: string[] = [];
+  let cur = '';
+  for (const s of sentences) {
+    if (cur && (cur + ' ' + s).length > PARA_MAX) { out.push(cur); cur = s; }
+    else cur = cur ? cur + ' ' + s : s;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
 export function splitLongParagraphs(text: string): string {
   return text.split(/\n\s*\n/).map((block) => {
     const b = block.trim();
-    if (b.length <= PARA_MAX || /^\s*(?:[-*]|\d+\.)\s+/m.test(b) || b.includes('```')) return block;
-    const sentences = b.replace(/\s*\n\s*/g, ' ').split(/(?<=[.!?])\s+(?=[A-Z0-9*_(\[`])/);
-    const out: string[] = [];
-    let cur = '';
-    for (const s of sentences) {
-      if (cur && (cur + ' ' + s).length > PARA_MAX) { out.push(cur); cur = s; }
-      else cur = cur ? cur + ' ' + s : s;
+    if (b.length <= PARA_MAX || b.includes('```')) return block;
+    const lines = b.split('\n');
+    if (!lines.some((l) => LIST_ITEM.test(l))) return sentenceChunks(b).join('\n\n');
+    // Group into prose runs and list runs; an indented non-item line right after an item continues that item.
+    const groups: { kind: 'prose' | 'list'; lines: string[] }[] = [];
+    for (const line of lines) {
+      const last = groups[groups.length - 1];
+      if (LIST_ITEM.test(line)) {
+        if (last?.kind === 'list') last.lines.push(line); else groups.push({ kind: 'list', lines: [line] });
+      } else if (last?.kind === 'list' && /^\s+\S/.test(line)) {
+        last.lines[last.lines.length - 1] += ' ' + line.trim();
+      } else if (last?.kind === 'prose') last.lines.push(line);
+      else groups.push({ kind: 'prose', lines: [line] });
     }
-    if (cur) out.push(cur);
-    return out.join('\n\n');
+    return groups.map((g) => {
+      if (g.kind === 'prose') return sentenceChunks(g.lines.join('\n').trim()).join('\n\n');
+      return g.lines.flatMap((line) => {
+        const m = line.match(LIST_ITEM)!;
+        if (m[3].trim().length <= PARA_MAX) return [line];
+        return sentenceChunks(m[3].trim()).map((c) => m[1] + m[2] + ' ' + c);
+      }).join('\n');
+    }).join('\n\n');
   }).join('\n\n');
+}
+function splitDetailText(t: any): any[] {
+  if (typeof t !== 'string' || t.trim().length <= PARA_MAX || t.includes('```') || /\n/.test(t.trim())) return [t];
+  const chunks = sentenceChunks(t.trim());
+  return chunks.length > 1 ? chunks : [t];
+}
+export function splitLongDetails(details: any[]): any[] {
+  return details.flatMap((x: any) => {
+    if (typeof x === 'string') return splitDetailText(x);
+    if (x && Array.isArray(x.items)) return [{ ...x, items: x.items.flatMap(splitDetailText) }];
+    return [x];
+  });
 }
 export function paragraphError(text: any, field: any) {
   if (text === undefined || text === null || text === "") return null;
@@ -371,7 +412,10 @@ export function postApprovalError(d: any) {
       return "already_decided must be {answer, source?, at?}";
     }
   }
-  const qAndOpts = [d.question ?? d.text ?? "", ...(d.options || []).map((o: any) => o.label ?? "")].join(" ");
+  // "raise a reply card" / "comment card" names a LATER board card, not a post now (Engineer raise refused, Dec 1 8:26 PM,
+  // engineer-pr-2122-older-shifts-no-position: an option said a reply card would follow).
+  const qAndOpts = [d.question ?? d.text ?? "", ...(d.options || []).map((o: any) => o.label ?? "")].join(" ")
+    .replace(/\b(?:post|reply|replies|comment|pushback)\s+cards?\b/gi, "card");
   const allText = [d.title, d.context, d.question ?? d.text, d.what_happens_after, d.card_ref, d.group, d.glance?.pr?.link, ...(d.options || []).map((o: any) => o.label)].filter(Boolean).join(" ");
   const hasThumb = /👍|\bthumbs?\s*up\b/i.test(qAndOpts);
   const isPrItem = /^(?:pr|mypr):/i.test(String(d.group ?? "")) || Boolean(d.glance?.pr) || /github\.com\/[^/]+\/[^/]+\/pull\/\d+/i.test(allText);
@@ -383,10 +427,15 @@ export function postApprovalError(d: any) {
     (isPrItem && /\bapprove\b/i.test(qAndOpts));
   const perFindingErr = perFindingReviewError(d);
   if (perFindingErr) return perFindingErr;
+  // Bot-setup cards (no group, or group "bots"/"setup") with no PR link are about the board itself, so words like
+  // "PR", "comment" or "reply" there never mean a GitHub post (Grok Bot raise refused, Dec 1 8:01 PM, grok-pr-merge-blockers).
+  const isSetupCard = isBlank(d.group) || /^(?:bots|setup)$/i.test(String(d.group).trim());
+  if (isSetupCard && !isPrItem && !hasThumb && d.answers_comment === undefined && d.post_text === undefined) return null;
   if (!hasThumb && !asksPost) return null;
   if (Array.isArray(d.post_comments) && d.post_comments.length > 0 && !hasThumb) return null;
   if (Array.isArray(d.options) && d.options.some((o: any) => !isBlank(o?.post_text)) && !hasThumb) return null;
-  if (!d.answers_comment) return "cards that ask to post, reply, approve, or 👍 on GitHub require answers_comment {author, pr, path?, line?, severity?, url, body} (or post_comments for new PR review comments)";
+  if (!d.answers_comment) return "cards that ask to post, reply, approve, or 👍 on GitHub require answers_comment {author, pr, path?, line?, severity?, url, body} plus post_text (exact text to post, or null for 👍 with no text), both in the same card (or post_comments for new PR review comments). For a NEW top-level PR comment (no thread to answer), use options:[{id:\"post\",label:\"Post\",post_text:\"<exact text>\"}] instead of a top-level post_text";
+  // Both fields are named in the answers_comment message too, so a bot fixes them in one try (Engineer refused twice, Dec 1 8:26 PM ET).
   if (d.post_text === undefined) return "cards that ask to post, reply, approve, or 👍 on GitHub require post_text (exact text to post, or null for 👍 with no text)";
   if (d.post_text === null && !/👍|\bthumbs?\s*up\b|\bapprove\b|\blgtm\b|\bno\s+text\b/i.test(qAndOpts)) {
     return "post_text cannot be null unless this is a 👍 or no-text approval";
@@ -405,7 +454,8 @@ export function triageError(d: any) {
   }
   if (d.recommendation) {
     if (typeof d.recommendation !== "object" || isBlank(d.recommendation.id) || isBlank(d.recommendation.reason)) return "recommendation needs id and reason (shown, never preselected)";
-    if (!(d.options || []).some((o: any) => o.id === d.recommendation.id)) return "recommendation.id must be one of the options";
+    if (!(d.options || []).length) return "recommendation needs options to point at; a Post card (post_text) posts from its own field, so leave recommendation out";
+    if (!(d.options || []).some((o: any) => o.id === d.recommendation.id)) return "recommendation.id must be one of the options (" + d.options.map((o: any) => o.id).join(", ") + ")";
     if (d.recommendation.who !== undefined && isBlank(d.recommendation.who)) return "recommendation.who must be a non-blank string when set";
   }
   if (d.severity !== undefined && !["high", "medium", "low"].includes(d.severity)) return "severity must be high, medium or low";
@@ -494,6 +544,9 @@ export const sameSha = (a: any, b: any) => {
   return n >= 7 && x.slice(0, n) === y.slice(0, n);
 };
 export const isPushCard = (d: any) => {
+  // Bot-setup cards (no group, or group "bots"/"setup") are about the board itself, never a git push on a PR:
+  // "grok-pr-..." ids plus "push them to the board" tripped the sha rule (Grok Bot raise refused, Dec 1 7:50 PM).
+  if (isBlank(d.group) || /^(?:bots|setup)$/i.test(String(d.group).trim())) return false;
   const text = [d.id, d.title, d.question].filter(Boolean).join(" ");
   if (/\bpush[\s-]+hold\b/i.test(text)) return false;
   return /\bpush(?:ed)?\b/i.test(text) && (/^(?:pr|mypr):/i.test(d.group ?? "") || /#\d+|\bpr\b|\bbranch\b|\bcommit\b|\bpush\s+(?:it|now|this|the|fixes|to)\b/i.test(text));
@@ -600,6 +653,9 @@ export function lintRaise(d: Json, cmd: string, opts: { statement?: boolean } = 
     return refuse('bad_id', 'id must be lowercase-kebab, 3-81 chars (got ' + JSON.stringify(String(d.id ?? '').slice(0, 100)) + ')' + (ID_RE.test(fixed) ? '; use "' + fixed + '"' : ''));
   }
   if (typeof d.context === 'string') d.context = splitLongParagraphs(d.context);
+  // Same for details: an over-long detail entry or list item becomes several at sentence ends
+  // (Engineer raise refused for 295- and 314-char details items, Dec 1 2026 8:22 PM ET).
+  if (Array.isArray(d.details)) d.details = splitLongDetails(d.details);
   if (d.options !== undefined && !Array.isArray(d.options)) return refuse('bad_options', 'options must be an array when set');
   d.options = Array.isArray(d.options) ? d.options : [];
   const freeText = d.allowCustom === true && d.options.length === 0;
@@ -616,8 +672,12 @@ export function lintRaise(d: Json, cmd: string, opts: { statement?: boolean } = 
     if (d.fixes) d.fixes = d.fixes.map((f: Json) => ({ id: f.id.trim(), seen: f.seen.trim(), proposed: f.proposed.trim() }));
   }
   // A script statement (a placeholder, a notice) is not a decision for Eric: quoted review text may mention a ticket or a timeline word.
+  // A PR number given as "1838" or "#1838" is the PR number (Engineer raise refused, Dec 2 2026 10:15 AM ET).
+  if (d.answers_comment && typeof d.answers_comment === 'object' && typeof d.answers_comment.pr === 'string' && /^#?\d+$/.test(d.answers_comment.pr.trim())) d.answers_comment.pr = Number(d.answers_comment.pr.trim().replace('#', ''));
   const checks = storedChecks(d).filter(([rule]) => !(statement && (rule === 'missing_diagram' || rule === 'raw_ticket_text')));
-  if (checks.length) return refuse(checks[0][0] as string, checks.map(([, e]) => e).join('\nab: '));
+  // Name a missing what_happens_after in the same refusal, so one retry fixes everything (Engineer needed 4 tries, Dec 2 2026 10:15 AM ET).
+  const after = statement ? null : afterError(d.what_happens_after);
+  if (checks.length) return refuse(checks[0][0] as string, [...checks.map(([, e]) => e), ...(after ? [after] : [])].join('\nab: '));
   // New and re-raised findings must carry the story Eric reads before deciding (never posted).
   for (const [i, c] of (Array.isArray(d.post_comments) ? d.post_comments : []).entries()) { const e = missingContextError(c, `post_comments[${i}]`); if (e) return refuse('no_finding_context', e); }
   for (const c of Array.isArray(d.post_comments) ? d.post_comments : []) applyQuietSwap(c);

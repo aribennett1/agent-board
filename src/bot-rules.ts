@@ -48,6 +48,8 @@ Exit codes: 0 ok; 1 \`ab check\` / \`ab lint\` found problems; 2 bad input (boar
 
 \`ab raise --bot <name> '<json>'\` posts a card that waits for the owner's answer. \`--bot\` is one of: ${bots}. The card \`id\` must be ${idShape} and must start with that bot's prefix: ${prefixes}.
 
+Before every raise, run the same command with \`--check\` first (\`ab raise --check --bot <name> '<json>'\`). It runs every raise rule, writes nothing, wakes nobody and leaves no refusal notice; fix every error it prints, then raise for real.
+
 Required fields and limits (the linter enforces these; a refusal exits 2 with \`NOT POSTED\` and leaves the board untouched):
 
 - \`title\`: one line, ${TITLE_MAX} characters or fewer, at least two plain words besides ids and the words pr / ticket / issue
@@ -81,6 +83,8 @@ Ticket and PR mentions in visible text must be markdown links, except the card's
 \`ab reply <item> "text"\` appends to that item's thread. \`<item>\` is a wake item key, a bare ticket key (\`ROWS-1234\` → \`ticket:ROWS-1234\`), a bare card id (→ \`decision:<id>\`), or a PR shorthand (\`repo#N\` or \`#N\`) for a PR already on the board. Unknown \`kind:\` prefixes are refused.
 
 Optional: \`--image\`, \`--video\`, \`--svg\`, \`--question\` with at least two \`--option\`s and \`--context\` (${QUESTION_CONTEXT_MAX} characters or fewer), \`--status working|done|passed:assistant|passed:ops|waiting:<who>\`, or \`--at <iso>\` to replace an existing reply's text. \`--progress "one short line"\` (90 characters or fewer) sets what the Where it's up to column shows.
+
+On a card Eric already answered, a reply must carry \`--status\` (else refused, rule \`reply_needs_status\`) unless it asks a \`--question\`. \`--status waiting:eric\` puts that card back on his turn (Home and In flight) until he answers again.
 
 ## Wake item keys
 

@@ -11,7 +11,7 @@ import { loadAttentionConfig, loadDbPath } from './config.ts';
 import { migratePrWatch, open } from './db.ts';
 import { prDataAsync } from '../bin/gh-enrich.mjs';
 import { prWatchFound, wakeEvent, wakesAboutToClose } from './telemetry-board.ts';
-import { errText, getLastRateRemaining, ghProbe, ghRun, retryTransientRead, startAdaptivePoller, startPoller } from './gh.ts';
+import { errText, getLastRateRemaining, ghProbe, ghRun, retryTransientRead, startAdaptivePoller, startPoller, TRANSIENT_NET } from './gh.ts';
 import { reportFailure } from './failure-hook.ts';
 
 // The ONE detector-to-queue path for PR problems on Eric's open PRs (drafts included): changes requested, comments, failing checks. pr_watch_seen is the
@@ -220,7 +220,8 @@ export function wakeText(groups: WatchGroup[]): string {
 
 /** The same events as eventsOf, from the paginated REST lists (`--slurp` joins the pages into one array). Throws when a list cannot be read. */
 async function ghAllComments(repo: string, n: number): Promise<Found[]> {
-  const list = async (what: string): Promise<Json[]> => (JSON.parse(await ghRun(['api', '--paginate', '--slurp', `repos/ROWSHR/${repo}/${what}`], 'pr-watch', `reconcile ${what.split('/')[0]}`)) as Json[][]).flat();
+  // The PR was just listed as open, so a 404 here is a GitHub hiccup: try it again too (rows-backend#2024 reconcile 404, Dec 2 2026 10:19 AM ET).
+  const list = async (what: string): Promise<Json[]> => (JSON.parse(await retryTransientRead(() => ghRun(['api', '--paginate', '--slurp', `repos/ROWSHR/${repo}/${what}`], 'pr-watch', `reconcile ${what.split('/')[0]}`), [3_000, 10_000], (t) => /HTTP 404\b/.test(t) || TRANSIENT_NET.test(t))) as Json[][]).flat();
   const base = { path: null, line: null, outdated: false, bugbot: false, open: false, body: true };
   const out: Found[] = [];
   for (const c of await list(`pulls/${n}/comments`)) {
@@ -395,6 +396,8 @@ export function makePrGate(probe: typeof ghProbe = ghProbe, nowMs: () => number 
 }
 
 let sharedGate: PrGate | undefined;
+const RECONCILE_MISSES = 3;
+const reconcileMisses = new Map<string, number>();
 /** PR info (link, title, draft, sha) from the last full read, so a PR the gate skips can still be put in a payload. Per database. */
 const infoCaches = new WeakMap<DatabaseSync, Map<string, { link: string; title?: string; draft: boolean; sha: string | null }>>();
 
@@ -457,9 +460,13 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
       try {
         const have = new Set(found.map((f) => `${f.kind}\n${f.ext_id}`));
         for (const f of await listAll(ref.repo, ref.number)) if (!have.has(`${f.kind}\n${f.ext_id}`)) found.push(f);
+        reconcileMisses.delete(key);
       } catch (e) {
-        console.error(`pr-watch: could not list all comments of ${key}: ${errText(e)}`);
-        void reportFailure(db, { kind: 'pr-watch', ref: key, error: e });
+        // The full list is only a backstop behind the read that just worked: report it once it fails RECONCILE_MISSES passes in a row, not on one blip.
+        const misses = (reconcileMisses.get(key) ?? 0) + 1;
+        reconcileMisses.set(key, misses);
+        console.error(`pr-watch: could not list all comments of ${key} (miss ${misses} of ${RECONCILE_MISSES}): ${errText(e)}`);
+        if (misses >= RECONCILE_MISSES) { reconcileMisses.delete(key); void reportFailure(db, { kind: 'pr-watch', ref: key, error: e }); }
       }
     }
     const rewakeBefore = new Date(now.getTime() - UNCOVERED_REWAKE_MS).toISOString();

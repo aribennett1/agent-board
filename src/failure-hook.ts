@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { parseEnv } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
 import { open } from './db.ts';
 import { makeBotSend, wakeBot } from './bot-wake.ts';
@@ -77,8 +80,17 @@ export const failureHookOff = (env: NodeJS.ProcessEnv = process.env): boolean =>
   env.AB_FAILURE_HOOK_DISABLE === '1' || !!(env.NODE_TEST_CONTEXT || env.VITEST);
 
 /** For a CLI about to process.exit: reports from a detached child on the same board DB, so the exit does not cut the wake off. */
+/** The live board DB named in the repo's .env (AGENT_BOARD_DB), resolved; null when .env or the key is missing. */
+export function liveBoardDb(envFile = fileURLToPath(new URL('../.env', import.meta.url))): string | null {
+  try { const v = parseEnv(readFileSync(envFile, 'utf8')).AGENT_BOARD_DB; return v ? resolve(v) : null; } catch { return null; }
+}
+
+/** A CLI run against a scratch board (a demo or mock-up copy, AGENT_BOARD_DB pointed elsewhere) must not wake the real Grok Bot:
+ *  on Dec 2 2026 at 11:19 AM ET a demo of the reply_needs_status refusal on /workspace/grok-waiting-demo/board.db woke a triage run. */
+export const scratchBoard = (dbPath: string, live: string | null = liveBoardDb()): boolean => !!live && resolve(dbPath) !== live;
+
 export function reportFailureDetached(f: Omit<Failure, 'now'>, dbPath: string): void {
-  if (failureHookOff()) return;
+  if (failureHookOff() || scratchBoard(dbPath)) return;
   try {
     spawn(process.execPath, [fileURLToPath(import.meta.url), JSON.stringify({ ...f, error: scrub(f.error) })], {
       detached: true, stdio: 'ignore', env: { ...process.env, AGENT_BOARD_DB: dbPath },

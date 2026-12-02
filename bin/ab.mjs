@@ -5,6 +5,8 @@
 // the chat-card payload. No board write => no card text => no chat-only decision.
 //
 //   ab raise --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> '<json>' | ab raise --bot Planner < decision.json
+//    ab raise --check --bot ... '<json>': lint only. Prints {"ok":true,"check":true} or {"ok":false,"rule","error"} (exit 1);
+//      writes nothing, wakes nobody, no refusal notice. Run it first on every raise and fix every error before the real raise.
 //     Stored fields: id, title, context, question, ... ("link" is card-only: it fills card_ref).
 //     The user must understand the card cold, so raise refuses (exit 2, board untouched) a card that does not say what it is about:
 //     "context" (required, shown first): short paragraphs or bullets, each 3 lines or fewer (~280 chars), total 800 or fewer,
@@ -40,7 +42,8 @@
 //     editable field with ONE Post button and Don't post. When Eric taps Post the BOARD posts exactly the text in the field (a PR comment, or a reply in
 //     the thread when answers_comment.url ends #discussion_r<id>) and nobody is woken; you never post it and never run ab posted for it. Don't post wakes
 //     nobody. So do NOT raise "Post as written" / "Edit, then post" / "Don't post" options: no "edit" option, and no skip option either. Raise just
-//     post_text (or options:[{id:"post",label:"Post",post_text:"..."}]); old cards with those options still work. Cards that edit an existing comment
+//     post_text with answers_comment for a reply in a thread, or options:[{id:"post",label:"Post",post_text:"..."}] for a NEW top-level PR comment
+//     (a top-level post_text without answers_comment is refused by post_approval_fields); old cards with those options still work. Cards that edit an existing comment
 //     (current_text + post_text) are unchanged. If the post fails the card shows the error and stays open.
 //   ab say --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." (or --text - to read stdin) [--title "short complete line"] [--ref <card id, PR/ticket link, or wake item key>] [--next "1:15 PM ET"]
 //                                                      A STATEMENT: a bot's response that needs no answer, stored as a sidebar NOTIFICATION (the same notice
@@ -318,7 +321,7 @@ import { applyQuietSwap, quietSwapText } from "../src/quiet-swap.ts";
 import { contextInBodyError, missingContext, missingContextError, recoverBoardContext, splitBoardContext } from "../src/comment-context.ts";
 import { carryDeclined, declinedForPr, declinedOf } from "../src/declined.ts";
 import { healAnswers, recordResponse } from "../src/answered.ts";
-import { clearNote, githubDraftOf, isRevise, isStatement, reaskItem, reraise, retireAnswerAsks, reviseAskId, carryItem } from "../src/card-lifecycle.ts";
+import { clearNote, githubDraftOf, isRevise, isStatement, reaskItem, reraise, retireAnswerAsks, reviseAskId, carryItem, reopenForEric, replyStatusError } from "../src/card-lifecycle.ts";
 import { relatedForSupersede } from "../src/pr-comment-card.ts";
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
 import { backfillAnswers, declinedHit, hydrateRows, isDeclinedRow, clearFailedPostOnReanchor, keepsApproved, migrateCards } from "../src/review-rows.ts";
@@ -392,7 +395,11 @@ function refusalNotice(msg, rule) {
 }
 // A refusal or rejected write also wakes Grok Bot (src/failure-hook.ts), from a detached child so the exit does not cut it off. Off under tests (failureHookOff, not tied to telemetry).
 const refusalWake = (msg, rule) => { reportFailureDetached({ kind: "refusal", ref: (process.env.AGENT_BOT?.trim() || "unknown") + ":" + cmd, error: "rule " + rule + ": " + msg }, DB_PATH); };
-const die = (code, msg, rule) => { if (rule) { setRefusalRule(rule); refusalWake(msg, rule); } console.error("ab: " + msg); if (rule && code === 2) refusalNotice(msg, rule); process.exit(code); };
+// ab raise --check: lint only, no write, no failure wake, no refusal notice. A bot runs it before the real raise so a
+// card shape mistake never reaches Eric's feed or wakes triage (Engineer raise refused 3 times on Dec 2 2026, 10:15 AM ET).
+// say/notify take --check too (Grok Bot say refused for "unexpected argument --check", Dec 2 2026 11:50 AM ET).
+const CHECK_ONLY = ["raise", "assistant", "slack-draft", "say", "notify"].includes(process.argv[2]) && process.argv.slice(3).includes("--check");
+const die = (code, msg, rule) => { if (CHECK_ONLY) { console.error("ab: " + msg); console.log(JSON.stringify({ ok: false, check: true, rule: rule ?? null, error: msg })); process.exit(code === 0 ? 0 : 1); } if (rule) { setRefusalRule(rule); refusalWake(msg, rule); } console.error("ab: " + msg); if (rule && code === 2) refusalNotice(msg, rule); process.exit(code); };
 const notPostedMsg = (msg) => /^NOT POSTED\b/.test(msg) ? msg : "NOT POSTED: " + msg;
 const dieRefuse = (code, msg, rule) => die(code, notPostedMsg(msg), rule);
 // The board decides whether a bot posted: re-read the row after the write (src/bot-posts.ts). Unreadable: NOT POSTED, non-zero exit.
@@ -843,6 +850,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const asAssistant = cmd === "assistant";
   const asSlack = cmd === "slack-draft";
   const cmdName = asAssistant ? "assistant" : asSlack ? "slack-draft" : "raise";
+  if (CHECK_ONLY) args.splice(args.indexOf("--check"), 1);
   const raisedByFlag = flag(args, "--bot");
   const videoFlag = flag(args, "--video");
   if (raisedByFlag !== undefined && !BOARD_BOTS.has(raisedByFlag)) dieRefuse(2, cmdName + ": --bot must be Planner, QA, Engineer, dr eggbot or Grok Bot", "bad_bot");
@@ -871,6 +879,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (!asAssistant) adoptBot(d.raised_by);            // raised_by in the JSON names the bot too: telemetry and children carry it
   const lint = lintRaise(d, cmdName);
   if (lint) dieRefuse(2, lint.msg, lint.rule);
+  if (CHECK_ONLY) { console.log(JSON.stringify({ ok: true, check: true, id: d.id, note: "passes the raise rules; nothing written. Run the same command without --check to post." })); process.exit(0); }
   await requireSameLiveDb(load(true).b);
   lock();
   const wrote = writeRaise(boardIO(), d, { cmd: cmdName, video: videoFlag !== undefined ? (id) => copyReplyVideo(videoFlag, id, cmdName) : undefined });
@@ -896,11 +905,15 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     footer: "Also on your Action Board: http://" + HOST + ":" + PORT + (asAssistant ? "/#assistant" : "") + " (" + d.id + ")" } }, null, 2));
 } else if (cmd === "say" || cmd === "notify") {
   const sayCmd = cmd; // notify is an alias of say: one code path
+  if (CHECK_ONLY) args.splice(args.indexOf("--check"), 1);
   // ab say|notify --bot <name> --text "..." [--ref <card id, PR/ticket link, or wake item key>] [--next "1:15 PM ET"]: a bot's response that needs no answer, stored as a sidebar
   // NOTIFICATION (the same ui_notifications row and lifecycle as ab notify, plus a title when one fits). Never a card, never waits on Eric.
   const NO_QUESTION = ["--options", "--option", "--question", "--multi", "--multiSelect", "--allow-custom", "--priority", "--what-happens-after", "--context"];
   for (const a of args) if (NO_QUESTION.includes(a.split("=")[0])) dieRefuse(2, sayCmd + ": " + a.split("=")[0] + " is not allowed: a statement has no options and no question (use ab raise to ask Eric something)", "say_has_question");
-  const sayBot = flag(args, "--bot"), sayTitle = flag(args, "--title"), sayNext = flag(args, "--next");
+  // A flag given twice left the second copy behind as "unexpected argument --text", which hid the cause (Grok Bot notify refused, Dec 2 2026 11:08 AM ET). Name it.
+  for (const f of ["--bot", "--text", "--title", "--ref", "--link", "--next"]) { const n = args.filter((a) => a === f).length; if (n > 1) dieRefuse(2, sayCmd + ": " + f + " was given " + n + " times; pass it once (put the whole message in ONE --text, or --text - with a quoted heredoc)", "say_usage"); }
+  const sayBot = flag(args, "--bot"), sayNext = flag(args, "--next");
+  let sayTitle = flag(args, "--title");
   // --text - reads the text from stdin (a quoted heredoc: --text - <<'EOF'), so long text never rides in a shell variable that can arrive empty (Engineer say_no_text twice, Dec 1 2026 6 PM).
   let sayText = flag(args, "--text");
   if (sayText === "-") { try { sayText = fs.readFileSync(0, "utf8"); } catch { sayText = ""; } }
@@ -919,6 +932,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const para = paragraphError(text, "text");
   if (para) dieRefuse(2, sayCmd + ": " + para, "long_paragraph");
   if (words(text).length < SAY_MIN_WORDS) dieRefuse(2, sayCmd + ": text needs at least " + SAY_MIN_WORDS + " plain words besides ids", "say_too_short");
+  // Bare ticket ids and PR numbers in --title are linked like the text, not refused (Engineer say refused ticket_link for a bare #2016 in the title, Dec 1 2026 8 PM).
+  if (typeof sayTitle === "string" && sayTitle.trim()) sayTitle = linkBarePrs(linkBareTickets(sayTitle.trim()), refRepo(sayRef ?? sayLink) ?? "rows-backend");
   if (sayTitle !== undefined) {
     if (typeof sayTitle !== "string" || !sayTitle.trim()) dieRefuse(2, sayCmd + ": --title is blank; pass a short complete line (100 visible chars or fewer) or leave it out", "say_bad_title");
     const te = noticeTitleError(sayTitle);
@@ -935,6 +950,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     else if (parsed.kind === "item") storedRef = parsed.key;
     else storedRef = parsed.stored;
   }
+  if (CHECK_ONLY) { console.log(JSON.stringify({ ok: true, check: true, chars: text.length, note: "passes the " + sayCmd + " rules; nothing written. Run the same command without --check to post." })); process.exit(0); }
   await requireSameLiveDb(load(true).b);
   lock();
   const f = load();
@@ -1504,6 +1520,9 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     else die(2, "reply: no PR " + target + " on the board");
   }
   if (!key) die(2, "reply: bad item " + target);
+  const card = key.startsWith("decision:") ? (f.b.decisions ?? []).find((x) => x.id === key.slice(9)) : undefined;
+  const needsStatus = atFlag === undefined && replyStatusError(card, status, question);
+  if (needsStatus) dieRefuse(2, "reply: " + needsStatus, "reply_needs_status");
   if (atFlag !== undefined) {
     if (!nonBlank(atFlag) || Number.isNaN(Date.parse(atFlag))) die(2, "reply: --at must be an ISO timestamp of an existing reply");
     if (question !== undefined || image !== undefined || video !== undefined || svg !== undefined || suggestion !== undefined || qContext !== undefined || supersedes !== undefined || status !== undefined || progress !== undefined || options.length) die(2, "reply: --at only updates the reply text");
@@ -1580,9 +1599,10 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   }
   all[key] = { ...(all[key] ?? {}), thread: [...prior, entry], updated_at: at };
   f.b.details = all;
+  const reopened = reopenForEric(f.b, card, status, at);
   const u = save(f, f.b); const live = await waitServed((b) => b.updated_at === u);
-  log({ op: "reply", key, at, image: entry.image, video: entry.video, question: entry.question?.id }, { text: entry.text });
-  console.log(JSON.stringify({ ok: true, live, key, at, replies: all[key].thread.length, image: entry.image, video: entry.video, question: entry.question?.id }));
+  log({ op: "reply", key, at, reopened, image: entry.image, video: entry.video, question: entry.question?.id }, { text: entry.text });
+  console.log(JSON.stringify({ ok: true, live, key, at, ...(reopened ? { reopened: true } : {}), replies: all[key].thread.length, image: entry.image, video: entry.video, question: entry.question?.id }));
   }
 } else if (cmd === "show" || cmd === "thread") {
   const id = args.find((a) => !a.startsWith("--"));
