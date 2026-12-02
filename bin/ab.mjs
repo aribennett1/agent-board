@@ -908,6 +908,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   // NOTIFICATION (the same ui_notifications row and lifecycle as ab notify, plus a title when one fits). Never a card, never waits on Eric.
   const NO_QUESTION = ["--options", "--option", "--question", "--multi", "--multiSelect", "--allow-custom", "--priority", "--what-happens-after", "--context"];
   for (const a of args) if (NO_QUESTION.includes(a.split("=")[0])) dieRefuse(2, sayCmd + ": " + a.split("=")[0] + " is not allowed: a statement has no options and no question (use ab raise to ask Eric something)", "say_has_question");
+  // A flag given twice left the second copy behind as "unexpected argument --text", which hid the cause (Grok Bot notify refused, Dec 2 2026 11:08 AM ET). Name it.
+  for (const f of ["--bot", "--text", "--title", "--ref", "--link", "--next"]) { const n = args.filter((a) => a === f).length; if (n > 1) dieRefuse(2, sayCmd + ": " + f + " was given " + n + " times; pass it once (put the whole message in ONE --text, or --text - with a quoted heredoc)", "say_usage"); }
   const sayBot = flag(args, "--bot"), sayNext = flag(args, "--next");
   let sayTitle = flag(args, "--title");
   // --text - reads the text from stdin (a quoted heredoc: --text - <<'EOF'), so long text never rides in a shell variable that can arrive empty (Engineer say_no_text twice, Dec 1 2026 6 PM).
