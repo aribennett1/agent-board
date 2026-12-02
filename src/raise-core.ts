@@ -99,7 +99,9 @@ export function paragraphsOf(text: any) {
 const LIST_ITEM = /^(\s*)([-*]|\d+\.)\s+(.*)$/;
 // A sentence may end inside a closing quote or bracket: ...a past date." It ... (Engineer say refused for 290 chars, Dec 2 2026 10:21 AM ET).
 function sentenceChunks(b: string): string[] {
-  const sentences = b.replace(/\s*\n\s*/g, ' ').split(/(?<=[.!?]["'”’)\]]*)\s+(?=[A-Z0-9*_(\[`"“])/);
+  // A sentence may also start lowercase, like "c1 and c2 were fixed" (QA say refused for 295 chars, Dec 2 2026 11:11 AM ET);
+  // e.g./i.e./etc./vs. and single-letter initials are not sentence ends.
+  const sentences = b.replace(/\s*\n\s*/g, ' ').split(/(?<!\b(?:e\.g|i\.e|etc|vs|[A-Za-z])\.)(?<=[.!?]["'”’)\]]*)\s+(?=[A-Za-z0-9*_(\[`"“])/);
   const out: string[] = [];
   let cur = '';
   for (const s of sentences) {
