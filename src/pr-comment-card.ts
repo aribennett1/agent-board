@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { cardEverExisted, writeCard, type NewCard } from './card-write.ts';
+import { writeCard, type NewCard } from './card-write.ts';
 import { NOTICE_TAIL } from './bot-wake.ts';
 
 // One PR comment (or review) on one of Eric's PRs, as the board names it: the id of the comment on GitHub, the key of its wake item, the id of
@@ -48,25 +48,97 @@ export function cardNamesComment(d: Json, url: string, commentId: string, n: num
 
 export type CommentRef = { repo: string; number: number; prLink: string; author: string; url: string; snippet: string; path: string | null; line: number | null; review: boolean };
 
+const PRC_ID = /^engineer-prc-(\d+)-((?:r)?\d+)(?:-\d+)?$/i;
+
+/** The GitHub comment id a card is about, from its placeholder id, answers_comment URL, or a comment URL in its own text. */
+export function cardCommentId(d: Json): string | null {
+  const fromId = PRC_ID.exec(String(d?.id ?? ''));
+  if (fromId) return fromId[2];
+  const fromAnswer = commentIdOf(d?.answers_comment?.url);
+  if (fromAnswer) return fromAnswer;
+  const text = [d?.card_ref, d?.context, d?.question, d?.title].filter((x) => typeof x === 'string').join('\n');
+  const urls = text.match(/https?:\/\/github\.com\/[^\s)]+/gi) ?? [];
+  for (const u of urls) {
+    const id = commentIdOf(u);
+    if (id) return id;
+  }
+  return null;
+}
+
+/** The PR a card is about, from its id, group, card_ref, glance, or answers_comment. */
+export function cardPrRef(d: Json): { repo?: string; number: number } | null {
+  const fromId = PRC_ID.exec(String(d?.id ?? ''));
+  const url = String(d?.card_ref ?? d?.answers_comment?.url ?? d?.glance?.pr?.link ?? '');
+  const um = /github\.com\/[^/]+\/([^/]+)\/pull\/(\d+)/i.exec(url);
+  if (um) return { repo: um[1], number: Number(um[2]) };
+  const g = String(d?.group ?? '').trim();
+  const hash = /^(?:[\w.-]+\/)?([A-Za-z0-9._-]+)#(\d+)$/.exec(g);
+  if (hash) return { repo: hash[1], number: Number(hash[2]) };
+  const bare = /^#(\d+)$/.exec(g);
+  if (bare) return { number: Number(bare[1]) };
+  if (fromId) return { number: Number(fromId[1]) };
+  const n = Number(d?.answers_comment?.pr ?? d?.glance?.pr?.number);
+  if (Number.isFinite(n) && n > 0) {
+    const repo = d?.answers_comment?.repo ?? d?.glance?.pr?.repo;
+    return { number: n, ...(typeof repo === 'string' && repo ? { repo } : {}) };
+  }
+  return null;
+}
+
+function samePr(a: { repo?: string; number: number } | null, b: { repo?: string; number: number } | null): boolean {
+  if (!a || !b || a.number !== b.number) return false;
+  if (a.repo && b.repo && a.repo.toLowerCase() !== b.repo.toLowerCase()) return false;
+  return true;
+}
+
 /**
- * True when a card already covers the comment: the placeholder id exists, was cleared or archived, or an open (unanswered, not superseded) card names it.
- * A comment with no id on GitHub cannot get a placeholder, so it counts as covered.
+ * True when `by` can close `target` with `ab supersede` without --force: same comment (when either names one),
+ * otherwise the same PR, otherwise the same group. A live unanswered question about a different PR or comment is unrelated.
+ */
+export function relatedForSupersede(target: Json, by: Json): boolean {
+  const tc = cardCommentId(target);
+  const bc = cardCommentId(by);
+  const tp = cardPrRef(target);
+  const bp = cardPrRef(by);
+  if (tc || bc) return !!tc && tc === bc && (!tp || !bp || samePr(tp, bp));
+  if (tp || bp) return samePr(tp, bp);
+  const tg = String(target?.group ?? '').trim().toLowerCase();
+  const bg = String(by?.group ?? '').trim().toLowerCase();
+  return !!tg && tg === bg;
+}
+
+const loadDecisions = (db: DatabaseSync): Json[] => {
+  const row = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
+  try {
+    return row ? (JSON.parse(row.json).decisions ?? []) : [];
+  } catch { /* an unreadable board covers nothing; writeCard reports it */ return []; }
+};
+
+/**
+ * True when a live card or a stored decision covers the comment: a card currently on the board that names it and is not
+ * superseded (a handling placeholder or a real question, answered or not), or an archived answered card that names it.
+ * A comment with no id on GitHub cannot get a placeholder, so it counts as covered. A placeholder id that only used to
+ * exist (cleared, or superseded with no live replacement) does not cover it.
  */
 export function commentCovered(db: DatabaseSync, url: string, number: number): boolean {
   const id = commentIdOf(url);
   if (!id) return true;
-  if (cardEverExisted(db, placeholderId(number, id))) return true;
-  const row = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
-  let decisions: Json[] = [];
+  const names = (d: Json) => !d.superseded_by && cardNamesComment(d, url, id, number);
+  if (loadDecisions(db).some(names)) return true;
   try {
-    decisions = row ? (JSON.parse(row.json).decisions ?? []) : [];
-  } catch { /* an unreadable board covers nothing; writeCard reports it */ }
-  return decisions.some((d) => !d.answer && !d.superseded_by && cardNamesComment(d, url, id, number));
+    for (const a of db.prepare('SELECT json FROM archive_cards').all() as { json: string }[]) {
+      try {
+        const d = JSON.parse(a.json);
+        if (d?.answer && names(d)) return true;
+      } catch { /* skip a bad archive row */ }
+    }
+  } catch { /* a test db with no archive table covers nothing more */ }
+  return false;
 }
 
 /**
- * Creates the placeholder card for a new comment, once. Nothing is written when the same id exists, was cleared or archived, or when any open card
- * already names the comment (by its URL or id). Returns true when it wrote the card.
+ * Creates the placeholder card for a new comment, once. Nothing is written when a live card or stored decision already
+ * names the comment (by its URL or id). Returns true when it wrote the card.
  */
 export function ensurePlaceholder(db: DatabaseSync, c: CommentRef, now: Date): boolean {
   const id = commentIdOf(c.url);

@@ -235,9 +235,11 @@
 //                                                      Idempotent per (repo, pr, ref). Same exit codes. -> {"ok","repo","pr","ref","created"}
 //                                                      Report counts (per-criterion pass rate, reviews, escapes) are the qa-criteria and qa-escapes telemetry
 //                                                      reports and qa_criteria_7d / qa_escapes_7d in GET /api/telemetry/health.
-//   ab supersede <id> --by <id>                     marks a Home decision as superseded (not an open ask). The existing
-//                                                      form ab supersede <item> <question-id> [--by <question-id>] still
-//                                                      marks a thread question as replaced.
+//   ab supersede <id> --by <id> [--force]           marks a Home decision as superseded (not an open ask). A live
+//                                                      unanswered question can only be closed by a card about the same
+//                                                      PR and comment; pass --force to close it against an unrelated card.
+//                                                      The existing form ab supersede <item> <question-id> [--by <question-id>]
+//                                                      still marks a thread question as replaced.
 //   ab brief '<json>' | ab brief < brief.json       stores a ticket brief on board.briefs[group]: {group, title, summary,
 //                                                      ticket?, svg?, pr_stand?, decisions?, gaps?, plan_link?, ticket_link?}.
 //                                                      Concise plain words and an optional diagram; never a raw ticket dump.
@@ -317,6 +319,7 @@ import { contextInBodyError, missingContext, missingContextError, recoverBoardCo
 import { carryDeclined, declinedForPr, declinedOf } from "../src/declined.ts";
 import { healAnswers, recordResponse } from "../src/answered.ts";
 import { clearNote, githubDraftOf, isRevise, isStatement, reaskItem, reraise, retireAnswerAsks, reviseAskId, carryItem } from "../src/card-lifecycle.ts";
+import { relatedForSupersede } from "../src/pr-comment-card.ts";
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
 import { backfillAnswers, declinedHit, hydrateRows, isDeclinedRow, clearFailedPostOnReanchor, keepsApproved, migrateCards } from "../src/review-rows.ts";
 import { writeDecision } from "../src/review-decline.ts";
@@ -1677,16 +1680,21 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   log({ op: "already-answered", key, question: qid, superseded: sup !== undefined });
   console.log(JSON.stringify({ ok: true, live, key, question: qid }));
 } else if (cmd === "supersede") {
-  // ab supersede <id> --by <id>: marks a Home decision as replaced so it is not an open ask.
+  // ab supersede <id> --by <id> [--force]: marks a Home decision as replaced so it is not an open ask.
   // ab supersede <item> <question-id> [--by <question-id>]: marks an earlier thread question as replaced, so the board
   // stops showing it as open (the newer question, if given, is the one the owner answers).
+  const force = args.includes("--force"); if (force) args.splice(args.indexOf("--force"), 1);
   const by = flag(args, "--by");
   const [target, qid] = args;
   if (target && !qid && by) {
     lock(); const f = load();
     const d = f.b.decisions.find((x) => x.id === target);
     if (!d) die(5, "no decision " + target + " on the board");
-    if (!f.b.decisions.some((x) => x.id === by)) die(5, "no decision " + by + " on the board");
+    const other = f.b.decisions.find((x) => x.id === by);
+    if (!other) die(5, "no decision " + by + " on the board");
+    if (!d.answer && !d.superseded_by && !isStatement(d) && !relatedForSupersede(d, other) && !force) {
+      die(2, "supersede: " + target + " is a live unanswered question and " + by + " is not about the same PR or comment; pass --force if you mean to close it");
+    }
     d.superseded_by = by;
     if (!d.stale_reason) d.stale_reason = "Replaced by " + by;
     const u = save(f, f.b); const live = await waitServed((b) => b.updated_at === u);
@@ -1694,7 +1702,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     console.log(JSON.stringify({ ok: true, live, id: target, superseded_by: by }));
   } else {
   const key = detailKeyOf(target ?? "");
-  if (!key || !nonBlank(qid)) die(2, "supersede: usage: ab supersede <id> --by <id>  or  ab supersede <item> <question-id> [--by <question-id>]");
+  if (!key || !nonBlank(qid)) die(2, "supersede: usage: ab supersede <id> --by <id> [--force]  or  ab supersede <item> <question-id> [--by <question-id>]");
   lock(); const f = load();
   const thread = f.b.details?.[key]?.thread ?? [];
   const t = thread.find((e) => e.question?.id === qid);
