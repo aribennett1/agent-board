@@ -209,6 +209,10 @@ export function linkCardRefs(d: Json): void {
     });
   }
   if (Array.isArray(d.options)) for (const o of d.options) { const r = obj(o); if (r) { set(r, 'label'); set(r, 'summary'); } }
+  // Slack draft text is linked the same way: Eric reviews it on the card before Send, and the rule wants links there anyway
+  // (Engineer slack-draft refused ticket_link for bare ROWS-4404 / ROWS-4403 / #1821, Dec 2 2026 3:16 PM ET).
+  const slack = obj(d.slack);
+  if (slack) set(slack, 'text');
 }
 
 export function cardTicketLinkError(d: Json): string | null {
