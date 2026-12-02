@@ -54,7 +54,9 @@ export function itemOfEvent(p: Json): WakeItem | null {
   }
   if (e === 'decision.answered' || e === 'decision.clarify' || e === 'decision.not_relevant') {
     const key = `decision:${p.decision_id}`;
-    return { key, kind: e === 'decision.clarify' ? 'clarify' : 'answer', ref: `${key} – Eric's ${e === 'decision.clarify' ? 'request to explain' : 'answer on'} "${String(p.question ?? p.decision_id).slice(0, 80)}"`, link: str(p.card_ref) };
+    // An answered card refuses a bare ab reply (rule reply_needs_status), so the answer line names the flag up front (Planner refusal, Dec 2 2026 12:52 PM ET).
+    const hint = e === 'decision.answered' ? ` (answered card: ab reply ${p.decision_id} needs --status done|working|waiting:eric, or a --question)` : '';
+    return { key, kind: e === 'decision.clarify' ? 'clarify' : 'answer', ref: `${key} – Eric's ${e === 'decision.clarify' ? 'request to explain' : 'answer on'} "${String(p.question ?? p.decision_id).slice(0, 80)}"${hint}`, link: str(p.card_ref) };
   }
   if (e === 'review.answer') {
     const key = str(p.card_id) ? `decision:${p.card_id}` : `pr:${p.repo}/${p.pr}`;
