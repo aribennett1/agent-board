@@ -41,3 +41,10 @@ test('pr-watch PR read (prDataAsync) names a silent gh failure so it is retried,
   assert.ok(TRANSIENT_NET.test(killed), killed);
   assert.equal(ghErrorLine(args, new Error('x'), 'HTTP 401: Bad credentials\nmore'), 'HTTP 401: Bad credentials');
 });
+
+test('the feed reads (src/feed.ts ghExecOnce) name a silent gh failure with ghErrorLine, so it is retried (pr-status rows-backend#1942, Dec 3)', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('../src/feed.ts', import.meta.url), 'utf8');
+  assert.match(src, /reject\(new Error\(ghErrorLine\(args, err, stderr\)\)\)/);
+  assert.doesNotMatch(src, /stderr \|\| err\.message/);
+});

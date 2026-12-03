@@ -10,6 +10,7 @@ import { gist } from './gist.ts';
 import { classifyPr, type PrFacts, type PrStatus } from './pr-status.ts';
 import { reportFailure } from './failure-hook.ts';
 import { retryTransientRead } from './gh.ts';
+import { ghErrorLine } from '../bin/gh-enrich.mjs';
 
 // The data behind My tickets, My PRs and Others' PRs. The board server fetches it itself on a timer: GitHub through
 // the gh CLI (GraphQL) and Linear through its GraphQL API with LINEAR_API_KEY. No bot, no AI call and no `ab` command
@@ -34,7 +35,9 @@ const ghExecOnce: Gh = (args) => new Promise((resolve, reject) => {
   const startedAt = Date.now();
   execFile('gh', args, { timeout: 60_000, maxBuffer: 32 << 20 }, (err, stdout, stderr) => {
     subprocessEvent({ category: 'gh', startedAt, code: err ? (typeof err.code === 'number' ? err.code : null) : 0, outBytes: typeof stdout === 'string' ? Buffer.byteLength(stdout) : null, meta: { caller: 'feed', subcommand: args.slice(0, 2).join(' ') } });
-    if (err) return reject(new Error(String(stderr || err.message).split('\n')[0].slice(0, 200)));
+    // ghErrorLine names a gh run with no stderr (timeout kill, silent exit) so retryTransientRead retries it; before, it left only
+    // "Command failed: gh ...", never retried: four PR-status reads were reported that way at once on Dec 3 2026 at 7:11 AM ET.
+    if (err) return reject(new Error(ghErrorLine(args, err, stderr)));
     resolve(stdout);
   });
 });
