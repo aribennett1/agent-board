@@ -505,9 +505,18 @@ function deliveredWakes(db: DatabaseSync, bot: string, after: string): string[] 
 }
 
 /** The delivery times when `bot` has had UNRESPONSIVE_AFTER or more delivered wakes since its last board write, else null. Grok Bot is never one (its own writes are script notices). */
+/** The latest unattributed review-status write (ab review-status logs no bot) on a PR one of `bot`'s waiting targets is about, never the board's own hide write (code_changed). '' when none. */
+function lastPrWrite(db: DatabaseSync, bot: string): string {
+  const prs = (db.prepare("SELECT DISTINCT pr FROM wake_targets WHERE state = 'waiting' AND lower(bot) = ? AND pr IS NOT NULL").all(bot.toLowerCase()) as { pr: string }[]).map((r) => r.pr);
+  if (!prs.length) return '';
+  const row = db.prepare(`SELECT MAX(json_extract(json, '$.at')) AS at FROM ui_log WHERE json_extract(json, '$.op') = 'review-status' AND json_extract(json, '$.bot') IS NULL AND json_extract(json, '$.code_changed') IS NULL AND json_extract(json, '$.pr') IN (${prs.map(() => '?').join(',')})`).get(...prs) as { at: string | null };
+  return row.at ?? '';
+}
+
 function unrespondingBot(db: DatabaseSync, bot: string): string[] | null {
   if (bot === 'Grok Bot') return null;
-  const d = deliveredWakes(db, bot, lastBotWrite(db, bot));
+  const w = lastBotWrite(db, bot), p = lastPrWrite(db, bot);
+  const d = deliveredWakes(db, bot, p > w ? p : w);
   return d.length >= UNRESPONSIVE_AFTER ? d : null;
 }
 
