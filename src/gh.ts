@@ -7,10 +7,10 @@ export const errText = (e: unknown) => (e instanceof Error ? e.message : String(
 type Exec = { stdout: string; stderr: string; err: (Error & { code?: unknown; killed?: boolean }) | null };
 
 /** The one execFile wrapper: runs gh (stdin from `input` when given) and records the subprocess event. Never rejects. */
-function execGh(args: string[], caller: string, subcommand: string, input?: string): Promise<Exec> {
+function execGh(args: string[], caller: string, subcommand: string, input?: string, maxBuffer = 8 << 20): Promise<Exec> {
   return new Promise((resolve) => {
     const startedAt = Date.now();
-    const child = execFile('gh', args, { timeout: 60_000, maxBuffer: 8 << 20 }, (err, stdout, stderr) => {
+    const child = execFile('gh', args, { timeout: 60_000, maxBuffer }, (err, stdout, stderr) => {
       subprocessEvent({ category: 'gh', startedAt, code: err ? (typeof err.code === 'number' ? err.code : null) : 0, outBytes: typeof stdout === 'string' ? Buffer.byteLength(stdout) : null, meta: { caller, subcommand } });
       resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), err });
     });
@@ -31,9 +31,9 @@ export async function retryTransientRead<T>(fn: () => Promise<T>, delaysMs: numb
 }
 
 /** Runs `gh <args>` and returns stdout. Read-only callers only; retries transient network errors; rejects with the first line of stderr. */
-export async function ghRun(args: string[], caller: string, subcommand: string): Promise<string> {
+export async function ghRun(args: string[], caller: string, subcommand: string, maxBuffer?: number): Promise<string> {
   return retryTransientRead(async () => {
-    const r = await execGh(args, caller, subcommand);
+    const r = await execGh(args, caller, subcommand, undefined, maxBuffer);
     if (r.err) {
       // A gh run killed by the 60 s timeout, or one that exits with nothing on stderr, says only "Command failed: gh ...":
       // name it as a timeout / silent exit so retryTransientRead tries it again (pr-watch failure on rows-backend#2016, Dec 2 8:28 AM ET).

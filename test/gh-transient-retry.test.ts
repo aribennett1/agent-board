@@ -41,3 +41,11 @@ test('pr-watch PR read (prDataAsync) names a silent gh failure so it is retried,
   assert.ok(TRANSIENT_NET.test(killed), killed);
   assert.equal(ghErrorLine(args, new Error('x'), 'HTTP 401: Bad credentials\nmore'), 'HTTP 401: Bad credentials');
 });
+
+test('only src/gh.ts runs gh, so every caller gets the silent-exit/timeout naming and retry (feed pr-status failures on rows-backend#2012 and 3 more, Dec 3)', async () => {
+  const { readdirSync, readFileSync } = await import('node:fs');
+  const dir = new URL('../src/', import.meta.url);
+  const offenders = readdirSync(dir).filter((f) => f.endsWith('.ts') && f !== 'gh.ts')
+    .filter((f) => /\b(execFile|execFileSync|spawn|spawnSync)\(\s*['"]gh['"]/.test(readFileSync(new URL(f, dir), 'utf8')));
+  assert.deepEqual(offenders, []);
+});
