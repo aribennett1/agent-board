@@ -252,16 +252,22 @@ test('an act item with no proof is re-woken after 30 minutes with a wake listing
 test('after the third miss one Grok Bot card is raised to Eric, high priority, ending in the notice tail, and never again', async () => {
   const e = await woken(data([thread([c(31, 'teammate-a', 6 * MIN)]), thread([c(32, 'teammate-a', 6 * MIN)])]));
   const step = ACT_RETRY_MS + MIN;
-  for (let n = 1; n <= 3; n++) await e.rewake(5 * MIN + n * step);
+  // Engineer keeps writing on another item, so it is slow on these two, not silent (a silent bot gets the unresponsive card instead: test/unresponsive-bot.test.ts).
+  const busy = (ms: number) => e.log({ op: 'reply', key: 'decision:other', at: iso(ms - 1), bot: 'Engineer' });
+  for (let n = 1; n <= 3; n++) {
+    busy(5 * MIN + n * step);
+    await e.rewake(5 * MIN + n * step);
+  }
   assert.equal(e.rewoken.length, 3, 'three grouped retries, one webhook per cycle for both items');
   assert.equal(e.cards().filter((d) => d.id.startsWith('grok-stuck-')).length, 0, 'no card before the third miss has run out');
+  busy(5 * MIN + 4 * step);
   await e.rewake(5 * MIN + 4 * step);
   const stuck = e.cards().filter((d) => d.id.startsWith('grok-stuck-'));
   assert.deepEqual(stuck.map((d) => d.id).sort(), [stuckCardId('Engineer', 'prc:rows-backend/2014:31'), stuckCardId('Engineer', 'prc:rows-backend/2014:32')].sort());
   for (const d of stuck) {
     assert.deepEqual([d.raised_by, d.priority], ['Grok Bot', 'high']);
     assert.ok(d.context.endsWith(NOTICE_TAIL));
-    assert.match(d.title, /^Engineer has not acted: #2014 comment 3[12]$/);
+    assert.match(d.title, /^Engineer has not acted: \[#2014\]\(https:\/\/github\.com\/ROWSHR\/rows-backend\/pull\/2014\) comment 3[12]$/);
     assert.match(d.context, /Engineer was woken 4 times/);
     assert.ok(d.context.includes(`${URL}#discussion_r`));
     assert.deepEqual(d.options.map((o: Json) => o.label), ['Re-wake it now', "I'll handle it"]);
