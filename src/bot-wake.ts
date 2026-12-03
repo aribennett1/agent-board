@@ -29,6 +29,8 @@ export { ACT_HEADER, ACT_PROOF, FYI_HEADER, WAKE_OF, wakeOf, withWake, type Wake
 //   fyi  decision.not_relevant (the card is closed), slack.sent (the board already posted it)
 // An act wake's instruction (and a pr.watch / pr.review_push text) starts with exactly ACT_HEADER, then one line
 // per item with its exact id, then ACT_PROOF, and the payload has `items: [{key, kind, ref, link, proof}]`. An fyi wake starts with FYI_HEADER.
+// wake_outbox.state 'completed' = delivered (webhook accepted), not acted; acted is wake_targets.state. A bot with 2+ delivered wakes and no board write since is
+// unresponsive (src/rewake.ts): re-waking stops and one grok-unresponsive-<bot> card goes to Eric.
 // Act items are re-woken after 10 minutes without proof and escalated to Eric after the 3rd miss; fyi items keep the 30 minute backstop.
 
 export { NOTICE_TAIL };
@@ -73,16 +75,20 @@ export type WakeTarget = {
 
 export const targetKey = (t: Pick<WakeTarget, 'kind' | 'bot' | 'item_key'>): string => `${t.kind}:${t.bot}:${t.item_key}`;
 
-/** Starts (or restarts) the clock for a wake target. An item already marked acted is left alone: a later wake must not wipe its proof or restart the clock. */
+/**
+ * Starts the clock for a wake target (`retries` only seeds a new row). A target already acted, gave-up or closed is left alone: a later wake must not wipe
+ * its proof, revive a target the board gave up on, or reopen a closed one. A still-waiting target takes the new label / link and its clock may restart,
+ * but it keeps the retries it already used: a later pr-watch wake never resets the count.
+ */
 export function recordWakeTarget(db: DatabaseSync, t: WakeTarget, at: string, retries = 0): void {
   const key = targetKey(t);
   const old = db.prepare('SELECT notification_id, state FROM wake_targets WHERE key = ?').get(key) as { notification_id: number | null; state: string } | undefined;
-  if (old?.state === 'acted') return;
+  if (old && old.state !== 'waiting') return;
   clearNotices(db, old?.notification_id ?? null, at);
   db.prepare(`INSERT INTO wake_targets (key, kind, bot, item_key, pr, label, link, ask_ids, woken_at, retries, state, notification_id, updated_at, wake_kind, item_kind, item_ref, comment_id, branch_sha_at_wake)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', NULL, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(key) DO UPDATE SET pr = excluded.pr, label = excluded.label, link = excluded.link, ask_ids = excluded.ask_ids, woken_at = excluded.woken_at,
-      retries = excluded.retries, state = 'waiting', notification_id = NULL, updated_at = excluded.updated_at, wake_kind = excluded.wake_kind,
+      state = 'waiting', notification_id = NULL, updated_at = excluded.updated_at, wake_kind = excluded.wake_kind,
       item_kind = excluded.item_kind, item_ref = excluded.item_ref, comment_id = excluded.comment_id, branch_sha_at_wake = excluded.branch_sha_at_wake`)
     .run(key, t.kind, t.bot, t.item_key, t.pr ?? null, t.label, t.link ?? null, JSON.stringify(t.ask_ids ?? []), at, retries, at, t.wake_kind ?? 'fyi', t.item_kind ?? null, t.item_ref ?? null, t.comment_id ?? null, t.sha ?? null);
 }
@@ -134,7 +140,11 @@ const errText = (e: unknown): string => String((e as Error)?.message ?? e).repla
 
 type Outbox = { id: number; state: string; targets: string | null };
 
-/** Registers the wake's targets, logs it and closes its outbox row; the caller's `extra` runs in the same transaction. */
+/**
+ * Registers the wake's targets, logs it and closes its outbox row; the caller's `extra` runs in the same transaction.
+ * 'completed' means DELIVERED: the webhook accepted the wake (HTTP 200). It is the delivery and crash-safety record, never proof the bot took a turn;
+ * whether the bot acted lives on wake_targets.state (see src/rewake.ts).
+ */
 function complete(db: DatabaseSync, row: number, at: string, task: string, bot: string, refs: string[], kind: WakeKind | undefined, targets: WakeTarget[] | undefined, extra?: (db: DatabaseSync) => void): void {
   tx(db, () => {
     db.prepare('INSERT INTO bot_wake_log (task, bot, at, ok, refs, kind) VALUES (?, ?, ?, 1, ?, ?)').run(task, bot, at, JSON.stringify(refs), kind ?? null);

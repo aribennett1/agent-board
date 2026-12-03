@@ -37,7 +37,10 @@ const answer = (id: string, at: number) => ({ id: `${id}:answer`, at: iso(at), i
 test('an answer nobody acts on (act): 3 reminders 30 minutes apart, each with a notice and a wake log row, then ONE card to Eric from Grok Bot and nothing more', async () => {
   const e = setup({ decisions: [card('planner-ROWS-9001-approve')], asks: [answer('planner-ROWS-9001-approve', T0)] });
   const at = (n: number) => T0 + n * (ACT_RETRY_MS + MIN);
+  // Planner keeps writing on another item, so it is slow on this one, not silent (a silent bot gets the unresponsive card instead: test/unresponsive-bot.test.ts).
+  const busy = (ms: number) => e.log({ op: 'reply', key: 'decision:other', at: iso(ms - 1), bot: 'Planner' });
   for (let n = 1; n <= 3; n++) {
+    busy(at(n));
     await e.run(at(n));
     assert.equal(e.sent.length, n);
     assert.match((e.sent[n - 1] as RewakePayload).instruction, new RegExp(`Reminder ${n} of 3`));
@@ -47,6 +50,7 @@ test('an answer nobody acts on (act): 3 reminders 30 minutes apart, each with a 
   assert.match(live[0].text, /reminder 3 of 3\. Last try\. /);
   assert.ok(live[0].text.endsWith(TAIL));
   assert.match(e.notes()[0].text, /Next retry about 6:\d\d AM ET/);
+  busy(at(3) + ACT_RETRY_MS + MIN);
   await e.run(at(3) + ACT_RETRY_MS + MIN);
   // The stuck card replaces the "never acted" notice: one card, Grok Bot, high, ending in the script notice tail.
   const cards = JSON.parse((e.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as any).json).decisions.filter((d: Json) => d.id.startsWith('grok-stuck-'));
@@ -139,13 +143,18 @@ test('PR retries: a refused webhook counts, the 3rd retry says last try, the fin
   await e.watcherWake(T0, 'QA');
   e.setOk(false);
   const step = REWAKE_AFTER_MS + MIN;
+  const busy = (ms: number) => e.log({ op: 'reply', key: 'decision:other', at: iso(ms - 1), bot: 'QA' }); // QA writes elsewhere: slow, not silent
+  busy(T0 + step);
   await e.run(T0 + step);
   assert.match(e.notes()[0].text, /^QA's webhook did not accept reminder 1 of 3 on #9027 failed check test\. Next retry about/);
   e.setOk(true);
+  busy(T0 + 2 * step);
   await e.run(T0 + 2 * step);
+  busy(T0 + 3 * step);
   await e.run(T0 + 3 * step);
   assert.equal(e.sent.length, 3);
   assert.match(e.notes().filter((n) => !n.cleared_at)[0].text, /Last try\./);
+  busy(T0 + 4 * step);
   await e.run(T0 + 4 * step);
   assert.match(e.notes().filter((n) => !n.cleared_at)[0].text, /^QA never acted on #9027 failed check test after 3 reminders\. You may want to message it directly\./);
   await e.run(T0 + 20 * step);

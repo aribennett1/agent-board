@@ -50,3 +50,60 @@ export function writeCard(db: DatabaseSync, card: NewCard, now: Date, opts: { re
   writeLog(db, { at: now.toISOString(), op: 'raise', id: card.id, by: 'script', live: true });
   return { ok: true, created: r.created };
 }
+
+/** The card when it is on the board and still open (no answer, not superseded), else undefined. */
+export function openCard(db: DatabaseSync, id: string): Json | undefined {
+  const b = sqlBoardIO(db).load();
+  return 'b' in b ? (b.b.decisions ?? []).find((d: Json) => d.id === id && !d.answer && !d.superseded_by) : undefined;
+}
+
+/** Ids of open cards (no answer, not superseded) whose id starts with `prefix`. */
+export function openCardIds(db: DatabaseSync, prefix: string): string[] {
+  const b = sqlBoardIO(db).load();
+  return 'b' in b ? (b.b.decisions ?? []).filter((d: Json) => String(d.id).startsWith(prefix) && !d.answer && !d.superseded_by).map((d: Json) => String(d.id)) : [];
+}
+
+/**
+ * Settles open cards without Eric: `answer` closes the card with a short script answer (it leaves his turn; a later writeCard with `replace` reopens it),
+ * `by` folds it into another card (superseded_by). One atomic board write, logged `by: 'script'` (ops script-close / script-supersede) so it never reads as a bot write. Returns the ids changed.
+ */
+export function settleCards(db: DatabaseSync, ids: string[], how: { answer: string } | { by: string }, now: Date): string[] {
+  const io = sqlBoardIO(db, { now: () => now });
+  const done: string[] = [];
+  io.tx(() => {
+    const l = io.load();
+    if (!('b' in l)) return { ok: false };
+    const at = now.toISOString();
+    for (const d of l.b.decisions ?? []) {
+      if (!ids.includes(d.id) || d.answer || d.superseded_by) continue;
+      if ('by' in how) { d.superseded_by = how.by; if (!d.stale_reason) d.stale_reason = `Replaced by ${how.by}`; }
+      else d.answer = { answer: 'script', answer_label: how.answer, answered_by: 'script', answered_at: at };
+      d.updated_at = at;
+      done.push(d.id);
+    }
+    if (done.length) io.save(l.b);
+    return { ok: true };
+  });
+  const at = now.toISOString();
+  for (const id of done) {
+    if ('by' in how) writeLog(db, { at, op: 'script-supersede', id, into: how.by, by: 'script' });
+    else writeLog(db, { at, op: 'script-close', id, by: 'script' });
+  }
+  return done;
+}
+
+/**
+ * Removes a card that is no longer open (answered or superseded) from the board and the archive, so the same id can be raised fresh: the board never restores an
+ * answered card. Only for script-owned ids such as grok-unresponsive-<bot>; a card Eric cleared (tombstone) stays cleared. An open card is never touched.
+ */
+export function forgetClosedCard(db: DatabaseSync, id: string, now: Date): void {
+  const io = sqlBoardIO(db, { now: () => now });
+  io.tx(() => {
+    const l = io.load();
+    if (!('b' in l)) return { ok: false };
+    const keep = (l.b.decisions ?? []).filter((d: Json) => d.id !== id || (!d.answer && !d.superseded_by));
+    if (keep.length !== (l.b.decisions ?? []).length) { l.b.decisions = keep; io.save(l.b); }
+    return { ok: true };
+  });
+  if (!openCard(db, id)) db.prepare('DELETE FROM archive_cards WHERE card_id = ?').run(id);
+}

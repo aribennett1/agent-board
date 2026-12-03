@@ -4,12 +4,12 @@ import { hydrateRows } from './review-rows.ts';
 import { deliverToBot, type DeliverOpts } from './deliver.ts';
 import { afterShabbos, etTime, inShabbos, NOTICE_TAIL, recordWakeTarget, wakeBot, type WakeItem, type WakeKind, type WakeTarget } from './bot-wake.ts';
 import { cardNamesComment, namesComment, placeholderId } from './pr-comment-card.ts';
-import { writeCard } from './card-write.ts';
+import { forgetClosedCard, openCard, openCardIds, settleCards, writeCard } from './card-write.ts';
 import { alertNoWakeLink, noWakeLinkCardId } from './wake-alert.ts';
 import { hasWakeLink } from './routing.ts';
 import { createHash } from 'node:crypto';
 import { hiddenFromEric } from './card-lifecycle.ts';
-import type { BoardBot } from '../ui/src/raisedBy.ts';
+import { BOARD_BOTS, type BoardBot } from '../ui/src/raisedBy.ts';
 import { rewakeEvent } from './telemetry-board.ts';
 import { ticketCards } from './planner-glance.ts';
 import { recordEvent } from './ticket-events.ts';
@@ -30,6 +30,10 @@ export { noWakeLinkCardId };
 //   Every attempt is a bot_wake_log row (task rewake) and gets one notification for Eric naming the bot, what it was for and the next try in ET.
 //   A webhook that refuses still uses up a retry. After the 3rd retry and one more quiet interval: an act item raises ONE card to Eric from Grok Bot
 //   (grok-stuck-<bot>-<hash of the item>, high priority, ending in NOTICE_TAIL; raising it again is a no-op); an fyi item gets a last notice.
+// - A bot that is not taking turns at all is not re-woken forever. After 2 delivered wakes (webhook 200: bot_wake_log ok = 1 or wake_outbox 'completed', which mean
+//   delivered, never acted) with no board write by THAT bot since (unrespondingBot), runRetries stops re-waking it and raises ONE card, grok-unresponsive-<bot>, listing
+//   its waiting items and last delivery times; the per-item grok-stuck cards for it are folded into that card. Its targets stay waiting. The card closes by itself
+//   once the bot writes again (closeRecovered), and the same id can be raised again if it goes silent again. A bot that writes on other items is not unresponsive.
 // - A missing webhook fails loudly once per bot (grok-no-wake-link-<slug>) and does not burn retries or raise a stuck card; targets stay waiting until the link exists.
 // - A PR comment item is also proved from pr-watch's own poll (src/pr-watch.ts settleProof: a later thread reply by Eric's account, or board proof for that comment; a failed
 //   check only when that same check is passing; a new commit is never itself completion),
@@ -476,6 +480,67 @@ function raiseStuck(db: DatabaseSync, t: Target, now: Date): boolean {
   return r.ok || r.reason !== 'invalid';
 }
 
+/** Delivered wakes with no write by that bot since: a bot with this many is not taking turns. */
+export const UNRESPONSIVE_AFTER = 2;
+
+/** The id of the one card Eric gets when a bot takes no turns at all; the per-item stuck cards for it fold into it. */
+export const unresponsiveCardId = (bot: string): string => `grok-unresponsive-${slug(bot)}`;
+
+/** Board ops that are a bot writing (by the bot named on the log row). Eric's answers and the script's own ops are not. */
+const BOT_WRITE_OPS = ['raise', 'reply', 'ticket', 'plan', 'assistant', 'slack-draft', 'posted', 'slack-posted', 'clear', 'supersede', 'priority', 'say', 'review-status', 'reviews', 'detail', 'glance', 'mypr', 'ask', 'brief', 'restore', 'already-answered'];
+
+/** When `bot` (any case) last wrote on the board: a log row it ran (never by: 'script') or a notification of its own that is not a script notice. '' when never. */
+function lastBotWrite(db: DatabaseSync, bot: string): string {
+  const lc = bot.toLowerCase();
+  const row = db.prepare(`SELECT MAX(json_extract(json, '$.at')) AS at FROM ui_log WHERE lower(json_extract(json, '$.bot')) = ? AND coalesce(json_extract(json, '$.by'), '') <> 'script' AND json_extract(json, '$.op') IN (${BOT_WRITE_OPS.map(() => '?').join(',')})`).get(lc, ...BOT_WRITE_OPS) as { at: string | null };
+  const notes = allPosts(db, { kinds: ['notice'] }).filter((p) => p.bot.toLowerCase() === lc && !p.text?.endsWith(NOTICE_TAIL)).map((p) => p.at);
+  return [row.at ?? '', ...notes].reduce((a, b) => (b > a ? b : a), '');
+}
+
+/** Times (ISO, oldest first) the webhook accepted a wake for `bot` after `after`: a bot_wake_log ok row or a completed outbox row (one wake is one time). */
+function deliveredWakes(db: DatabaseSync, bot: string, after: string): string[] {
+  const lc = bot.toLowerCase();
+  const rows = db.prepare("SELECT at FROM bot_wake_log WHERE ok = 1 AND lower(bot) = ? AND at > ? UNION SELECT completed_at FROM wake_outbox WHERE state = 'completed' AND lower(bot) = ? AND completed_at > ? ORDER BY 1").all(lc, after, lc, after) as { at: string }[];
+  return rows.map((r) => r.at);
+}
+
+/** The delivery times when `bot` has had UNRESPONSIVE_AFTER or more delivered wakes since its last board write, else null. Grok Bot is never one (its own writes are script notices). */
+function unrespondingBot(db: DatabaseSync, bot: string): string[] | null {
+  if (bot === 'Grok Bot') return null;
+  const d = deliveredWakes(db, bot, lastBotWrite(db, bot));
+  return d.length >= UNRESPONSIVE_AFTER ? d : null;
+}
+
+/** One card per silent bot (a refresh of its context if it is already open, a reopen if it was closed), then the bot's per-item stuck cards fold into it. */
+function raiseUnresponsive(db: DatabaseSync, bot: string, delivered: string[], now: Date): void {
+  const id = unresponsiveCardId(bot);
+  const keys = (db.prepare("SELECT item_key FROM wake_targets WHERE state = 'waiting' AND lower(bot) = ? ORDER BY rowid").all(bot.toLowerCase()) as { item_key: string }[]).map((r) => clip(r.item_key, 45));
+  const shown = keys.slice(0, 4).join(', ') + (keys.length > 4 ? ` and ${keys.length - 4} more` : '');
+  const last = delivered.slice(-3).map((a) => etTime(new Date(a))).join(', ');
+  const context = `${bot} was woken ${delivered.length} times and every webhook said 200, but it has written nothing on the board since. Re-waking it is paused.\n\nStill waiting on: ${shown}.\n\nLast delivered wakes: ${last}.\n\n${NOTICE_TAIL}`;
+  const open = openCard(db, id);
+  if (open?.context === context) return;
+  if (!open) forgetClosedCard(db, id, now); // an answered card is never restored, so a closed one is dropped and raised fresh
+  const r = writeCard(db, {
+    id, raised_by: 'Grok Bot', priority: 'high', title: clip(`${bot} is not taking turns`, 60), context,
+    question: `Can you get ${bot} taking turns again?`,
+    what_happens_after: `Re-wakes for ${bot} resume on their own once it writes on the board again.`,
+    options: [{ id: 'restart', label: "I'll restart it" }, { id: 'wait', label: 'Leave it for now' }],
+  }, now, { replace: !!open });
+  if (!r.ok) { if (r.reason === 'invalid') console.error(`rewake: unresponsive card for ${bot} refused: ${r.detail}`); return; }
+  const stuck = new RegExp(`^grok-stuck-${slug(bot)}-[0-9a-f]{10}$`);
+  settleCards(db, openCardIds(db, 'grok-stuck-').filter((c) => stuck.test(c)), { by: id }, now);
+}
+
+/** Closes each open grok-unresponsive card once its bot has written since the card was raised. Closed by the script (by: 'script'), so it never reads as a bot write. */
+function closeRecovered(db: DatabaseSync, now: Date): void {
+  for (const id of openCardIds(db, 'grok-unresponsive-')) {
+    const bot = BOARD_BOTS.find((b) => unresponsiveCardId(b) === id);
+    const card = openCard(db, id);
+    if (bot && card && lastBotWrite(db, bot) > String(card.reraised_at ?? card.updated_at ?? card.created_at ?? '')) settleCards(db, [id], { answer: `${bot} wrote again` }, now);
+  }
+}
+
 /** A comment the board hid (code changed) is still waiting on QA: a PR target is not acted while one is left, so it is re-woken and ends in the stuck card, never lost. */
 function hasHiddenDraft(b: Json, pr: string | null): boolean {
   const m = /^([\w.-]+)#(\d+)$/.exec(pr ?? '');
@@ -486,6 +551,7 @@ function hasHiddenDraft(b: Json, pr: string | null): boolean {
 async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json): Promise<void> {
   const at = now.toISOString();
   const due: { t: Target; n: number }[] = [];
+  const exhausted: Target[] = [];
   for (const t of db.prepare(`SELECT ${TARGET_COLS} FROM wake_targets WHERE state = 'waiting' ORDER BY rowid`).all() as Target[]) {
     let acted: boolean;
     if (t.kind === 'ask') {
@@ -498,17 +564,27 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
     else acted = handledAfter(db, b, { link: t.link }, prItem(t), t.bot, t.woken_at) && !hasHiddenDraft(b, t.pr);
     if (acted) { endTarget(db, t, 'acted', at); continue; }
     if (inShabbos(now) || now.getTime() - Date.parse(t.woken_at) < retryMsOf(t.wake_kind)) continue;
-    if (t.retries >= MAX_RETRIES) {
-      // A must-act item is raised to Eric as a card; an fyi item only gets the last notice.
-      if (t.wake_kind !== 'act' || !raiseStuck(db, t, now)) notify(db, `${t.bot} never acted on ${t.label} after ${MAX_RETRIES} reminders. You may want to message it directly. ${NOTICE_TAIL}`, t.link, at);
-      endTarget(db, t, 'gave-up', at);
-      releaseNotice(db, t.notification_id, at);
-      continue;
-    }
-    due.push({ t, n: t.retries + 1 });
+    if (t.retries >= MAX_RETRIES) exhausted.push(t);
+    else due.push({ t, n: t.retries + 1 });
+  }
+  // A bot that took no turn through 2 delivered wakes gets one card and no more wakes, instead of a reminder or a stuck card per item.
+  const silent = new Set<string>();
+  for (const bot of new Set([...due.map((g) => g.t.bot), ...exhausted.map((t) => t.bot)])) {
+    const delivered = unrespondingBot(db, bot);
+    if (!delivered) continue;
+    silent.add(bot.toLowerCase());
+    raiseUnresponsive(db, bot, delivered, now);
+  }
+  for (const t of exhausted) {
+    if (silent.has(t.bot.toLowerCase())) continue;
+    // A must-act item is raised to Eric as a card; an fyi item only gets the last notice.
+    if (t.wake_kind !== 'act' || !raiseStuck(db, t, now)) notify(db, `${t.bot} never acted on ${t.label} after ${MAX_RETRIES} reminders. You may want to message it directly. ${NOTICE_TAIL}`, t.link, at);
+    endTarget(db, t, 'gave-up', at);
+    releaseNotice(db, t.notification_id, at);
   }
   const byBot = new Map<string, { t: Target; n: number }[]>();
   for (const g of due) {
+    if (silent.has(g.t.bot.toLowerCase())) continue;
     const list = byBot.get(g.t.bot) ?? [];
     list.push(g);
     byBot.set(g.t.bot, list);
@@ -526,6 +602,7 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
 /** One pass. Returns the ask ids re-woken for the first time now. Safe to run any number of times and after restarts. */
 export async function runRewakes(db: DatabaseSync, now: Date, send: RewakeSend): Promise<string[]> {
   const at = now.toISOString();
+  closeRecovered(db, now);
   const start = since(db, now);
   const b = boardDoc(db);
   const cards: Json[] = b.decisions ?? [];
