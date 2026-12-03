@@ -328,6 +328,7 @@
 // Env: AGENT_BOARD_DB (the SQLite board, default ./agent-board.db), AB_URL (default http://127.0.0.1:<PORT>), PORT (default 8787),
 // AGENT_BOARD_HOST (default localhost, used for the card footer), AB_NO_SERVER=1 (tests). AB_FILE (the retired board.ts file mode)
 // must be unset or empty: a non-empty AB_FILE exits 2.
+import "./forward-live.mjs"; // must stay the first import: runs the live checkout when started from the stale tree
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
