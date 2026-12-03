@@ -40,7 +40,7 @@ export function FindingStatusLine({
   );
 }
 
-import { postFailed, revisionOf } from "./cardLifecycle";
+import { hiddenFromEric, postFailed, revisionOf } from "./cardLifecycle";
 import { DraftEditor } from "./DraftEditor";
 import { postText } from "./entities";
 import { Markdown } from "./markdown";
@@ -228,7 +228,7 @@ export function ReviewFindingsBlock({
   answered: FindingAnswerMap;
   onAnswer: OnAnswerFinding;
 }) {
-  const findings = reviewFindings(decision);
+  const findings = reviewFindings(decision).filter((f) => !hiddenFromEric(f));
   if (findings.length === 0) return null;
   const skippedAll = answered.get("all");
   const open = findings.some((f) => !skippedAll && !isFindingSettled(f, answered.get(String(f.n))));

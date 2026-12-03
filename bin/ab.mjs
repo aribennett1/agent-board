@@ -197,6 +197,14 @@
 //                                                      leave the card showing only "You said" plus the old comment text.
 //                                                      A plain ab reply on the card or PR thread (no --status) hands a parked note
 //                                                      back to Eric; --status working keeps it parked.
+//   ab review-status <repo>#<pr> <comment-id> addressed --note "fixed at <sha>"
+//                                                      QA only: the author already fixed it. Settles the row (skipped) with your note and
+//                                                      records addressed by QA; never "declined by Eric", so a later real finding of the same
+//                                                      shape is not suppressed. No card for Eric. Needs --note.
+//                                                      A comment the board hid because the code under it changed on the PR (row.code_changed;
+//                                                      you were woken with it) is yours to recheck: re-raise it (ab reviews / ab raise with the new
+//                                                      lines and head, or ab review-status ... --line N [--start-line N] [--head <sha>]) and it shows again,
+//                                                      or mark it addressed. Until then Eric does not see it.
 //   ab review-status <repo>#<pr> --done|--undone      marks a drafted review done (not used on per-comment cards)
 //   ab review-rows [--dry-run]                       one-time move to one record per drafted review: each card with findings
 //                                                      (qa-<pr>-drafts) on a PR that has a drafted review becomes that review's
@@ -517,7 +525,7 @@ function decodeEntities(text) {
 }
 
 const REVIEW_SEVERITIES = ["high", "medium", "low"];
-const REVIEW_STATUSES = ["pending", "posted", "skipped"];
+const REVIEW_STATUSES = ["pending", "posted", "skipped", "addressed"]; // addressed: QA settles a finding the author already fixed (skipped, never declined by Eric)
 // An item key (src/item-keys.ts): kind:id, including prc:/chk:/rev:/attn:. A bare ABC-123 is a ticket; any other bare id is a decision.
 function detailError(d) {
   if (!d || typeof d !== "object" || Array.isArray(d)) return "input must be a JSON object {ticket?, plain?, summary?, plan?, discussion?, actions?, questions?}";
@@ -1242,6 +1250,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
       // His edited-and-approved text is the row's body: a pass with QA's original draft is the same comment, still answered.
       // A failed post whose anchor moved is a fresh pending comment: no answered or auto_post carried over (but his approved body stays).
       const moved = clearFailedPostOnReanchor(was, c);
+      // A hidden comment (code changed on the PR) stays hidden until QA re-raises it at a newer head or new lines.
+      if (was.code_changed && !c.code_changed && (c.head === undefined || c.head === was.head) && ["path", "line", "start_line"].every((k) => c[k] === was[k])) c.code_changed = was.code_changed;
       if (keepsApproved(was, c.body)) { c.body = was.body; if (moved) continue; c.answered = was.answered; for (const k of ["auto_post", "posted_comment_id", "url", "status"]) if (was[k] !== undefined) c[k] = was[k]; continue; }
       if (!moved && was.answered && was.body === c.body && c.status === "pending") { c.answered = was.answered; if (was.auto_post) c.auto_post = was.auto_post; }
       for (const k of ["head", "answer_to_question", "start_line"]) if (!(moved && k === "start_line") && was[k] !== undefined && c[k] === undefined && was.body === c.body) c[k] = was[k];
@@ -1272,9 +1282,12 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   // comment-id is a drafted-review id (c1) or a per-comment ops card finding number (1, #1, f1).
   const urlFlag = flag(args, "--url"), noteFlag = flag(args, "--note");
   const answerQFlag = flag(args, "--answer-to-question"), bodyFlag = flag(args, "--body"), contextFlag = flag(args, "--context");
+  const codeChangedFlag = flag(args, "--code-changed"), headFlag = flag(args, "--head");
   const autoFlag = flag(args, "--auto-post"), autoReason = flag(args, "--auto-reason"), autoAttempt = flag(args, "--auto-attempt"), commentIdFlag = flag(args, "--comment-id");
   if (autoFlag !== undefined && !["posting", "posted", "failed"].includes(autoFlag)) die(2, "review-status: --auto-post must be posting, posted or failed");
   if (autoAttempt !== undefined && !/^\d+$/.test(autoAttempt)) die(2, "review-status: --auto-attempt must be a whole number");
+  if (codeChangedFlag !== undefined && !/^[0-9a-f]{7,40}$/i.test(codeChangedFlag)) die(2, "review-status: --code-changed must be the new head SHA");
+  if (headFlag !== undefined && !/^[0-9a-f]{7,40}$/i.test(headFlag)) die(2, "review-status: --head must be a commit SHA");
   const stampAuto = (c) => {
     if (autoFlag !== undefined) c.auto_post = { state: autoFlag, at: new Date().toISOString(), attempt: Number(autoAttempt ?? 1), ...(c.answered?.at ? { for: c.answered.at } : {}), ...(autoReason ? { reason: autoReason.slice(0, 40) } : {}) };
     if (commentIdFlag !== undefined) c.posted_comment_id = commentIdFlag.slice(0, 40);
@@ -1293,7 +1306,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const hasRewrite = answerQFlag !== undefined || bodyFlag !== undefined || contextFlag !== undefined;
   const hasAnchor = startFlag !== undefined || lineFlag !== undefined;
   const hasStatus = rest.length === 3 && REVIEW_STATUSES.includes(rest[2]);
-  const rewriteOnly = rest.length === 2 && (hasRewrite || autoFlag !== undefined || hasAnchor);
+  const rewriteOnly = rest.length === 2 && (hasRewrite || autoFlag !== undefined || hasAnchor || codeChangedFlag !== undefined || headFlag !== undefined);
   if (!m || (!done && !undone && !hasStatus && !rewriteOnly)) die(2, "review-status: usage: ab review-status <repo>#<pr> <comment-id> <pending|posted|skipped> [--url <github link>] [--note \"why\"] [--answer-to-question \"text\"] [--body \"revised will-post text\"] | ab review-status <repo>#<pr> <comment-id> [--start-line N|none] [--line N] | ab review-status <repo>#<pr> <comment-id> --answer-to-question \"text\" [--body \"text\"] | ab review-status <repo>#<pr> --done|--undone");
   lock(); const f = load();
   const drafted = (f.b.reviews ?? []).find((r) => r.repo === m[1] && r.pr === Number(m[2]));
@@ -1303,7 +1316,9 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     if (!drafted) die(2, "review-status: --done/--undone is for drafted reviews on the Reviews tab");
     drafted.done = done;
   } else {
-    const id = rest[1], status = hasStatus ? rest[2] : undefined;
+    const addressed = rest[2] === "addressed";
+    if (addressed && !nonBlank(noteFlag)) die(2, "review-status: addressed needs --note \"fixed at <sha>\" (what already fixed it)");
+    const id = rest[1], status = addressed ? "skipped" : hasStatus ? rest[2] : undefined;
     // A card finding and the Reviews row it links to (finding.review === row.id) are one record: every update below goes
     // to both, each once. applyUpdate is the single per-target update; `row` picks the row's or the finding's field names.
     const applyUpdate = (c, row) => {
@@ -1319,6 +1334,10 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
         if (rid && commentIdFlag === undefined && status === "posted") c.posted_comment_id = rid;
       }
       if (noteFlag !== undefined) { if (noteFlag.trim()) c.note = noteFlag.trim(); else delete c.note; }
+      // Addressed: settled skipped with QA's note, not declined (declined is only Eric's Don't post, see declinedHit).
+      if (addressed) { c.addressed = { at: new Date().toISOString(), by: "QA" }; delete c.code_changed; }
+      if (codeChangedFlag !== undefined && c.status !== "posted" && c.status !== "skipped") c.code_changed = { head: codeChangedFlag, at: new Date().toISOString() };
+      if (headFlag !== undefined) c.head = headFlag;
       stampAuto(c);
     };
     const rows = new Set(), found = new Set(), out = [];
@@ -1337,16 +1356,18 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     for (const card of cards) for (const c of card.post_comments ?? []) {
       if (c && typeof c.review === "string" && [...rows].some((r) => r.id === c.review) && ![...found].some((x) => x.c === c)) found.add({ card, c });
     }
-    if (direct && hasAnchor) {
+    if (direct && (hasAnchor || headFlag !== undefined)) {
       const c = direct;
-      if (c.status === "posted") die(2, "review-status: " + id + " is already posted; the anchor can't change");
+      if (hasAnchor && c.status === "posted") die(2, "review-status: " + id + " is already posted; the anchor can't change");
       const line = lineFlag !== undefined ? Number(lineFlag) : c.line;
       const start = startFlag === undefined ? c.start_line : clearStart ? undefined : Number(startFlag);
-      if (Number.isInteger(start) && Number.isInteger(line) && start > line) die(2, "review-status: start_line (" + start + ") must be no greater than line (" + line + ")");
+      if (hasAnchor && Number.isInteger(start) && Number.isInteger(line) && start > line) die(2, "review-status: start_line (" + start + ") must be no greater than line (" + line + ")");
       const before = { ...c };
       if (lineFlag !== undefined) c.line = line;
       if (startFlag !== undefined) { if (start === undefined) delete c.start_line; else c.start_line = start; }
+      if (headFlag !== undefined) c.head = headFlag;
       clearFailedPostOnReanchor(before, c); // a failed post that moves is a fresh pending comment
+      delete c.code_changed; // the anchor was rechecked by QA: shown again
     }
     for (const r of rows) applyUpdate(r, true);
     for (const { card, c } of found) {
@@ -1354,7 +1375,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
       out.push({ card: card.id, n: c.n ?? id, ...(c.status ? { status: c.status } : {}), ...(c.posted_url ? { posted_url: c.posted_url } : {}), ...(c.note ? { note: c.note } : {}), ...(c.answer_to_question ? { answer_to_question: c.answer_to_question } : {}) });
     }
     const u = save(f, f.b); const live = await waitServed((b) => b.updated_at === u);
-    log({ op: "review-status", pr: rest[0], comment: id, status });
+    log({ op: "review-status", pr: rest[0], comment: id, status, ...(addressed ? { addressed: true } : {}), ...(codeChangedFlag !== undefined ? { code_changed: true } : {}) });
     console.log(JSON.stringify({
       ok: true, live, pr: rest[0],
       ...(drafted ? { done: drafted.done ?? false, comments: drafted.comments.map((c) => ({ id: c.id, status: c.status, ...(c.line !== undefined ? { line: c.line } : {}), ...(c.start_line !== undefined ? { start_line: c.start_line } : {}) })) } : {}),

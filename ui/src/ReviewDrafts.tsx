@@ -5,7 +5,7 @@ import type { ReviewAction } from "./delivery";
 import { clockTime, NoteBox } from "./ItemExpand";
 import { Markdown } from "./markdown";
 import { CardShell } from "./CardShell";
-import { findingOnEricsTurn, postFailed } from "./cardLifecycle";
+import { findingOnEricsTurn, hiddenFromEric, postFailed } from "./cardLifecycle";
 import { postFailText } from "./reviewFindings";
 
 // Per-comment state in the app: an answer in flight, the last answer that went through, or a failed send.
@@ -83,14 +83,15 @@ export function draftSummary(
   d: ReviewDraft,
   locals: ReviewLocals,
 ): { label: string; done: boolean; pending: number; waiting: number } {
-  const open = d.comments.filter(
+  const shown = d.comments.filter((c) => !hiddenFromEric(c)); // a comment hidden until QA rechecks it is not Eric's
+  const open = shown.filter(
     (c) => commentStatus(d, c, locals) === "pending",
   );
   const waiting = open.filter((c) => !findingOnEricsTurn(c)).length;
   const pending = open.length - waiting;
-  if (d.done || (d.comments.length > 0 && open.length === 0))
+  if (d.done || (shown.length > 0 && open.length === 0))
     return { label: "Done", done: true, pending: 0, waiting: 0 };
-  if (d.comments.length === 0) return { label: "Nothing new", done: false, pending: 0, waiting: 0 };
+  if (shown.length === 0) return { label: "Nothing new", done: false, pending: 0, waiting: 0 };
   if (pending === 0) return { label: "With QA", done: false, pending, waiting };
   return { label: `${pending} to answer`, done: false, pending, waiting };
 }
@@ -197,10 +198,10 @@ export function ReviewDrafts({
           <Markdown text={draft.notes} className="md review-notes" />
         )}
       </div>
-      {draft.comments.length === 0 && (
+      {draft.comments.every(hiddenFromEric) && (
         <p className="panel-empty">No new comments drafted for this PR.</p>
       )}
-      {draft.comments.map((c) => (
+      {draft.comments.filter((c) => !hiddenFromEric(c)).map((c) => (
         <CommentCard
           key={c.id}
           draft={draft}

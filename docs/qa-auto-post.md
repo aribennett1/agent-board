@@ -29,6 +29,8 @@ It means the board tried and the comment is not on GitHub. The row stays `pendin
 
 To set a multi-line range or move the line without sending the whole review again: `ab review-status <repo>#<pr> c1 --start-line 11 [--line 14]` (`--start-line none` clears it; a posted row is refused).
 
+**Hidden comments.** When the PR head moves and the code under one of your open drafts changed (or the file is gone), or a Post fails with `anchor_changed`, the board hides that comment from Eric: no card, no Post button. It stays on the review record as `pending` with `code_changed {head, at}`; you are woken (`pr.review_push` lists it in `hidden_comments`). Recheck it against the new head, then either re-raise it at the new lines and head (`ab reviews` / `ab raise`, or `ab review-status <repo>#<pr> <id> --line N [--start-line N] [--head <sha>]`), which shows it again, or, if the author already fixed it, `ab review-status <repo>#<pr> <id> addressed --note "fixed at <sha>"`. Addressed settles the row as skipped with your note, recorded as addressed by QA (never "declined by Eric", so a later real finding of the same shape is still raised). While a comment is hidden the PR stays a wake target: you are re-woken, then a `grok-stuck-qa-*` card is raised if you never act.
+
 After you fix the row, Eric taps Post again and the board retries. If he asks you to post it yourself, do it as one inline comment (`pulls/<n>/comments`), then `ab review-status <repo>#<pr> <id> posted --url <comment link>`. Don't post it if the row is already `posted`.
 
 You are also woken with a Post (no `auto_post_failed`) when Eric edited the text before tapping Post (`edited: true`, the new text in `text`), or when the board has `AUTO_POST_REVIEWS=0`. Then post it as you did before.

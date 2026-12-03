@@ -8,6 +8,7 @@ import { writeCard } from './card-write.ts';
 import { alertNoWakeLink, noWakeLinkCardId } from './wake-alert.ts';
 import { hasWakeLink } from './routing.ts';
 import { createHash } from 'node:crypto';
+import { hiddenFromEric } from './card-lifecycle.ts';
 import type { BoardBot } from '../ui/src/raisedBy.ts';
 import { rewakeEvent } from './telemetry-board.ts';
 import { ticketCards } from './planner-glance.ts';
@@ -208,6 +209,7 @@ function handledAfter(db: DatabaseSync, b: Json, a: Json, it: Item, bot: BoardBo
         if (keys.includes(e.key) || (typeof e.key === 'string' && e.key.startsWith('decision:') && namesPr(e.key.slice('decision:'.length)))) return true;
         break;
       case 'review-status':
+        if (e.code_changed) break; // the board hiding a comment is not QA acting
         if (it.pr && e.pr === it.pr) return true;
         break;
       case 'reviews':
@@ -474,6 +476,13 @@ function raiseStuck(db: DatabaseSync, t: Target, now: Date): boolean {
   return r.ok || r.reason !== 'invalid';
 }
 
+/** A comment the board hid (code changed) is still waiting on QA: a PR target is not acted while one is left, so it is re-woken and ends in the stuck card, never lost. */
+function hasHiddenDraft(b: Json, pr: string | null): boolean {
+  const m = /^([\w.-]+)#(\d+)$/.exec(pr ?? '');
+  const d = m && (b.reviews ?? []).find((r: Json) => r?.repo === m[1] && r?.pr === Number(m[2]));
+  return !!d && (d.comments ?? []).some(hiddenFromEric);
+}
+
 async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json): Promise<void> {
   const at = now.toISOString();
   const due: { t: Target; n: number }[] = [];
@@ -486,7 +495,7 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
       const it = a && itemOf(b, a);
       acted = !a || handledAfter(db, b, a, it!, t.bot, t.woken_at) || isClosed(db, b, a, it!);
     } else if (t.comment_id) acted = commentHandled(db, b, t);
-    else acted = handledAfter(db, b, { link: t.link }, prItem(t), t.bot, t.woken_at);
+    else acted = handledAfter(db, b, { link: t.link }, prItem(t), t.bot, t.woken_at) && !hasHiddenDraft(b, t.pr);
     if (acted) { endTarget(db, t, 'acted', at); continue; }
     if (inShabbos(now) || now.getTime() - Date.parse(t.woken_at) < retryMsOf(t.wake_kind)) continue;
     if (t.retries >= MAX_RETRIES) {

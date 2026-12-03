@@ -19,7 +19,7 @@ import { postFailed, releaseHandedBack } from './card-lifecycle.ts';
 type Json = Record<string, any>;
 
 /** Fields that live on the row. A card finding names the posted comment posted_url; the row names it url. */
-export const ROW_FIELDS = ['severity', 'title', 'path', 'line', 'context', 'body', 'status', 'url', 'note', 'pending_bot', 'answer_to_question', 'revision_at', 'answered', 'head', 'start_line', 'auto_post', 'posted_comment_id', 'declined'] as const;
+export const ROW_FIELDS = ['severity', 'title', 'path', 'line', 'context', 'body', 'status', 'url', 'note', 'pending_bot', 'answer_to_question', 'revision_at', 'answered', 'head', 'start_line', 'auto_post', 'posted_comment_id', 'declined', 'code_changed', 'addressed'] as const;
 const onCard = (k: string) => (k === 'url' ? 'posted_url' : k);
 const NEAR_LINES = 3;
 
@@ -195,6 +195,7 @@ function newRow(rows: Json[], f: Json, d: Json): Json {
 
 /** Merges an inline (re-raised) finding into its row: the raise wins, except a posted or skipped row stays settled. */
 function mergeInto(row: Json, f: Json, d: Json) {
+  const prev = { ...row };
   const keepSettled = settled(row.status) && !settled(f.status);
   for (const k of ROW_FIELDS) {
     if (k === 'head') continue;
@@ -203,11 +204,12 @@ function mergeInto(row: Json, f: Json, d: Json) {
     if (k === 'body' && keepsApproved(row, v)) continue; // his approved text stays
     if (k === 'status') { row.status = settled(v) ? v : keepSettled ? row.status : 'pending'; continue; }
     // A card may leave these out (it has no title, say): an absent one keeps the row's.
-    if (['answered', 'note', 'url', 'title', 'severity', 'line', 'answer_to_question', 'start_line', 'auto_post', 'posted_comment_id', 'declined'].includes(k)) { if (v !== undefined) row[k] = v; continue; }
+    if (['answered', 'note', 'url', 'title', 'severity', 'line', 'answer_to_question', 'start_line', 'auto_post', 'posted_comment_id', 'declined', 'addressed'].includes(k)) { if (v !== undefined) row[k] = v; continue; }
     set(row, k, v);
   }
   if (settled(row.status)) delete row.pending_bot;
   if (d.sha) row.head = d.sha;
+  clearFailedPostOnReanchor(prev, row);
 }
 
 /** Before a write: link inline findings to their row, write back what changed, strip copies off the cards, and fold each card of a drafted review into the review. Returns ids linked. */
@@ -302,7 +304,9 @@ const anchorKey = (r: Json | undefined) => `${r?.path ?? ''}\u0000${r?.line ?? '
  * Not for a post that succeeded or is still in flight, and not when the anchor did not move.
  */
 export function clearFailedPostOnReanchor(prev: Json | undefined, next: Json): boolean {
-  if (!postFailed(prev) || anchorKey(prev) === anchorKey(next)) return false;
+  // A hidden comment (code_changed) re-raised at a newer head counts as moved even when its lines are the same.
+  const rechecked = !!prev?.code_changed && !!next.head && next.head !== prev.head;
+  if (!postFailed(prev) || (anchorKey(prev) === anchorKey(next) && !rechecked)) return false;
   delete next.answered;
   delete next.auto_post;
   return true;

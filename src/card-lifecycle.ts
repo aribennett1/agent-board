@@ -215,8 +215,15 @@ export function parkNote(x: Json | undefined, at: unknown, note: unknown): boole
 export const postFailed = (f: Json | null | undefined): boolean =>
   !!f && f.answered?.action === 'post' && f.auto_post?.state === 'failed' && !!f.auto_post.for && f.auto_post.for === f.answered.at && f.status !== 'posted' && f.status !== 'skipped';
 
-/** A finding is on his turn: not posted or skipped, not answered on its row, and no live parked note (or a failed post, see postFailed). */
-export const findingOnEricsTurn = (f: Json | null | undefined): boolean => !!f && !doneItem(f) && (postFailed(f) || (!f.answered && !noteOf(f)));
+/**
+ * The code under an open drafted comment changed on a newer PR head (row.code_changed {head, at}, set by src/review-stale-drafts.ts or
+ * a failed post with reason anchor_changed). It is QA's to recheck: hidden from Eric (no Post, no card) until QA re-raises it
+ * (the field is cleared) or marks it addressed (settled). Never deleted, never skipped by the hide itself.
+ */
+export const hiddenFromEric = (f: Json | null | undefined): boolean => !!f && !!f.code_changed && !doneItem(f);
+
+/** A finding is on his turn: not posted or skipped, not hidden (code changed), not answered on its row, and no live parked note (or a failed post, see postFailed). */
+export const findingOnEricsTurn = (f: Json | null | undefined): boolean => !!f && !doneItem(f) && !hiddenFromEric(f) && (postFailed(f) || (!f.answered && !noteOf(f)));
 
 /** True when a thread has a plain bot message (no --status) after `at`: the bot answered the note without rewriting. */
 export const botRepliedAfter = (thread: unknown, at: unknown): boolean => {

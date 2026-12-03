@@ -16,7 +16,8 @@ import { completeAckedWakes, retryFailedWakes, shabbosGate } from './bot-wake.ts
 import { makePrWatchSend, startPrWatchTimer } from './pr-watch.ts';
 import { makeReviewPushSend, startReviewPushTimer } from './review-push-watch.ts';
 import { loadSlackToken, makeSlackReplySend, startSlackReplyTimer } from './slack-replies.ts';
-import { mountUi, uiBuild, type UiOptions } from './ui-routes.ts';
+import { makeRunAb, mountUi, uiBuild, type UiOptions } from './ui-routes.ts';
+import { hideChangedDrafts } from './review-stale-drafts.ts';
 import { assertUiBuildFresh } from './ui-build-stamp.ts';
 import { join } from 'node:path';
 import { httpTelemetry } from './telemetry-board.ts';
@@ -229,7 +230,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   // New comments, reviews and failed checks on Eric's open PRs: one batched Engineer wake, polled adaptively (about 1 minute with active work, 3 minutes idle) (src/pr-watch.ts). Reads GitHub only.
   startPrWatchTimer(db, makePrWatchSend(db, { envFile }));
   // New commits on teammate PRs Eric is asked to review: one batched QA wake per tick, once per head SHA (src/review-push-watch.ts). AB_REVIEW_PUSH_WATCH=0 turns it off.
-  startReviewPushTimer(db, makeReviewPushSend(db, { envFile }));
+  { const runAb = makeRunAb(cfg.dbPath); startReviewPushTimer(db, makeReviewPushSend(db, { envFile }), { hide: (repo, pr, sha) => hideChangedDrafts({ db, runAb }, repo, pr, sha) }); }
   // Replies to product Slack threads a bot posted in: wakes that bot. Reads with SLACK_USER_TOKEN, else AB_SLACK_BOT_TOKEN; off with neither, and Eric's own messages never wake a bot (src/slack-replies.ts).
   startSlackReplyTimer(db, { token: loadSlackToken(), send: makeSlackReplySend(db, { envFile }) });
   // Post answers the board could not finish (restart mid-post, a board write that failed): adopt or post, QA only on failure (src/review-auto-post.ts).

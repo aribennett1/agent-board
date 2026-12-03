@@ -22,3 +22,16 @@ describe("draftSummary follows findingOnEricsTurn", () => {
     expect(draftSummary(draft([{ id: "c2", status: "pending" }]), {}).label).toBe("1 to answer");
   });
 });
+
+describe("a comment hidden because the code changed is not Eric's", () => {
+  const hidden = { id: "c1", status: "pending", code_changed: { head: "bbbbbbb", at: NOTE.at } };
+  it("is off his turn, not counted, and the draft has nothing for him", () => {
+    expect(findingOnEricsTurn(hidden)).toBe(false);
+    expect(draftSummary(draft([hidden]), {})).toMatchObject({ label: "Nothing new", pending: 0, waiting: 0 });
+  });
+  it("leaves an unchanged sibling counted; a failed post that is hidden is not a Retry", () => {
+    expect(draftSummary(draft([hidden, { id: "c2", status: "pending" }]), {}).pending).toBe(1);
+    const failed = { ...hidden, answered: { at: NOTE.at, action: "post" }, auto_post: { state: "failed", for: NOTE.at, reason: "anchor_changed" } };
+    expect(findingOnEricsTurn(failed)).toBe(false);
+  });
+});

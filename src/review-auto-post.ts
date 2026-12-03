@@ -13,7 +13,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { postFailed } from './card-lifecycle.ts';
 import { contextInBodyError } from './comment-context.ts';
-import { relocateAnchor } from './anchor-relocate.ts';
+import { relocateAnchor, type Relocation } from './anchor-relocate.ts';
 import { GhApiError, errText, ghWrite } from './gh.ts';
 import { NOTICE_TAIL, postNotice } from './notices.ts';
 import { answerTargets, hydrateRows, postedAnswers, type AnswerTarget } from './review-rows.ts';
@@ -25,7 +25,7 @@ type Json = Record<string, any>;
 export const OWNER = 'ROWSHR';
 export const REASONS = ['line_not_in_diff', 'unprocessable', 'auth', 'not_found', 'rate_limited', 'network', 'context_in_body', 'missing_anchor', 'anchor_changed', 'unknown'] as const;
 export type Reason = (typeof REASONS)[number];
-export type AutoPostFailure = { reason: Reason; detail: string; http: number | null };
+export type AutoPostFailure = { reason: Reason; detail: string; http: number | null; head?: string };
 export type Outcome = { ok: true; id: string; url: string; adopted: boolean } | { ok: false; failure: AutoPostFailure } | { ok: null; skipped: 'inflight' | 'settled' };
 
 /** Runs gh with `args` (JSON request body on stdin when given); resolves stdout, rejects with a GhApiError. Injectable for tests. */
@@ -60,9 +60,9 @@ const spanText = (start: number, end: number) => (start < end ? `lines ${start}-
 
 class Fail extends Error {
   failure: AutoPostFailure;
-  constructor(reason: Reason, detail: string, http: number | null = null) {
+  constructor(reason: Reason, detail: string, http: number | null = null, head?: string) {
     super(detail);
-    this.failure = { reason, detail, http };
+    this.failure = { reason, detail, http, ...(head ? { head } : {}) };
   }
 }
 
@@ -87,6 +87,23 @@ export function commentRequest(c: Json, commitId: string, at?: { start: number; 
 /** A comment body with every run of whitespace (indentation, newlines, CRLF) collapsed to one space, trimmed: how GitHub copies are compared with ours. */
 export const normalizeBody = (s: unknown): string => String(s ?? '').replace(/\s+/g, ' ').trim();
 export const sameBody = (a: unknown, b: unknown): boolean => normalizeBody(a) === normalizeBody(b);
+
+/** Reads a file at a commit: the raw text, or null when GitHub has no such file there. */
+export type FileAt = (repo: string, path: string, sha: string) => Promise<string | null>;
+
+/** Where a comment's code is on `to` compared with `from`: the one rule for landing() and src/review-stale-drafts.ts. A file missing at either commit is changed. */
+export async function relocateOn(fileAt: FileAt, repo: string, a: { path: string; line: number; start_line?: number }, from: string, to: string): Promise<Relocation> {
+  const [oldText, newText] = [await fileAt(repo, a.path, from), await fileAt(repo, a.path, to)];
+  if (oldText === null || newText === null) return { kind: 'changed', why: 'the file is not on the PR at one of the two commits' };
+  return relocateAnchor({ oldText, newText, start: a.start_line ?? a.line, end: a.line });
+}
+export { sameCommit };
+
+/** FileAt over a gh runner. Errors other than a 404 propagate (classify() in the post path). */
+export const fileAtVia = (gh: GhRunner): FileAt => async (repo, path, sha) => {
+  const enc = path.split('/').map(encodeURIComponent).join('/');
+  try { return await gh(['api', '-H', 'Accept: application/vnd.github.raw', `repos/${OWNER}/${repo}/contents/${enc}?ref=${encodeURIComponent(sha)}`]); } catch (e) { if ((e as any)?.status === 404) return null; throw e; }
+};
 
 const flatten = (text: string): Json[] => {
   const v = JSON.parse(text || '[]');
@@ -126,25 +143,20 @@ export function makeAutoPost(deps: AutoPostDeps) {
   const setState = (t: AnswerTarget, state: 'posting' | 'posted' | 'failed', attempt: number, flags: string[] = [], status?: 'posted') =>
     deps.runAb(['review-status', `${t.repo}#${t.pr}`, t.ref, ...(status ? [status] : []), '--auto-post', state, '--auto-attempt', String(attempt), ...flags]).then((r) => r.code === 0, () => false);
 
-  /** The file at a commit (raw), or null when GitHub has no such file there. Other errors propagate to classify(). */
-  async function fileAt(repo: string, path: string, sha: string): Promise<string | null> {
-    const enc = path.split('/').map(encodeURIComponent).join('/');
-    try { return await gh(['api', '-H', 'Accept: application/vnd.github.raw', `repos/${OWNER}/${repo}/contents/${enc}?ref=${encodeURIComponent(sha)}`]); } catch (e) { if ((e as any)?.status === 404) return null; throw e; }
-  }
+  const fileAt = fileAtVia(gh);
   const notice = (text: string, link: string | null) => { try { postNotice(deps.db, { bot: 'Grok Bot', text: `${text} ${NOTICE_TAIL}`, link, at: now().toISOString() }); } catch (e) { console.error(`review-auto-post: notice failed: ${errText(e)}`); } };
 
   /** Where the comment lands on the current head: its own lines, or (the code shifted) the lines the same code is at now. Throws anchor_changed when it can't be found. */
   async function landing(t: AnswerTarget, c: Json, a: { path: string; line: number; start_line?: number }, head: string) {
     if (!c.head || !head || sameCommit(c.head, head)) return null;
     const repo = t.repo.replace(/^ROWSHR\//i, '');
-    const [oldText, newText] = [await fileAt(repo, a.path, c.head), await fileAt(repo, a.path, head)];
     const start = a.start_line ?? a.line;
-    const r = oldText === null || newText === null ? { kind: 'changed' as const, why: 'the file is not on the PR at one of the two commits' } : relocateAnchor({ oldText, newText, start, end: a.line });
+    const r = await relocateOn(fileAt, repo, a, c.head, head);
     if (r.kind === 'same') return null;
     if (r.kind === 'moved') return { start: r.start, end: r.end, from: spanText(start, a.line), to: spanText(r.start, r.end) };
     const where = `${a.path} ${spanText(start, a.line)}`;
     notice(`Did not post a review comment on ${t.repo}#${t.pr} (${where}) because the code it points at changed on the PR (${r.why}). QA was asked to re-raise it at the right place.`, null);
-    throw new Fail('anchor_changed', `The code this comment pointed at (${where}) moved or changed on the PR (${r.why}), so the board did not post it. Re-raise a new card at the right place.`);
+    throw new Fail('anchor_changed', `The code this comment pointed at (${where}) moved or changed on the PR (${r.why}), so the board did not post it. Re-raise a new card at the right place.`, null, head);
   }
 
   async function whoami(): Promise<string> {
@@ -202,7 +214,8 @@ export function makeAutoPost(deps: AutoPostDeps) {
         return { ok: true, id, url, adopted };
       } catch (e) {
         const failure = e instanceof Fail ? e.failure : classify(e);
-        await setState(t, 'failed', attempt, ['--auto-reason', failure.reason]);
+        // anchor_changed: the post proved the code changed, so the comment is hidden in the same write (no Retry, no failed-post card).
+        await setState(t, 'failed', attempt, ['--auto-reason', failure.reason, ...(failure.reason === 'anchor_changed' && failure.head ? ['--code-changed', failure.head] : [])]);
         rec({ outcome: 'failed', reason_code: failure.reason, http_status: failure.http });
         return { ok: false, failure };
       }

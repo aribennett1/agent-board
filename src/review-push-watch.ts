@@ -7,22 +7,25 @@ import { loadDbPath, loadReviewPushConfig, type ReviewPushConfig } from './confi
 import { emit } from './telemetry.ts';
 import { errText, ghRun, startPoller } from './gh.ts';
 import { reportFailure } from './failure-hook.ts';
+import { openDraftPrs } from './review-stale-drafts.ts';
 
 // Wakes QA once per new head SHA on teammate PRs where Eric is asked to review or has reviewed.
 // - Reads only: two gh searches (review-requested, reviewed-by) list the PRs; per changed PR, gh api compare plus the PR's commit list check for a base-merge-only push.
 // - GitHub drops a reviewer from requested reviewers once he submits, hence the reviewed-by search. A PR with no ledger row starts from the commit of his latest review, if any.
 // - review_push_seen holds the last SHA handed over per PR. It changes only after the wake was delivered (or the push was
 //   skipped as merge-only), so a failed delivery or gh error retries next tick and a SHA is never sent twice.
+// - A PR with an open drafted comment on the board is in scope too (gh pr view), even when Eric is not requested or has not reviewed it (a teammate PR QA reviewed).
+//   On a new head, deps.hide hides the open comments whose code changed (src/review-stale-drafts.ts); the wake names them so QA rechecks (re-raise or addressed).
 // - Every PR changed in one tick rides in one wake to QA's own webhook. It is an act wake (src/bot-wake.ts): each PR is an item and wake target, and src/rewake.ts wakes QA again after 10 minutes if nothing from it lands on the board for that PR.
 
 type Json = Record<string, any>;
 
 export const TASK = 'review-push-watch';
 export { NOTICE_TAIL };
-export const INSTRUCTION = `New commits landed on PRs you are reviewing for Eric. For each PR, re-review the changes since prev_sha (the whole PR if prev_sha is null) and refresh your draft review. Never write to GitHub without his OK. ${NOTICE_TAIL}`;
+export const INSTRUCTION = `New commits landed on PRs you are reviewing for Eric. For each PR, re-review the changes since prev_sha (the whole PR if prev_sha is null) and refresh your draft review. A comment listed in hidden_comments is hidden from Eric because its code changed: re-raise it at the new lines and head, or mark it addressed (ab review-status <repo>#<pr> <id> addressed --note "fixed at <sha>"). Never write to GitHub without his OK. ${NOTICE_TAIL}`;
 
 export type Gh = (args: string[]) => Promise<string>;
-export type PushPr = { number: number; url: string; title: string; prev_sha: string | null; new_sha: string };
+export type PushPr = { number: number; url: string; title: string; prev_sha: string | null; new_sha: string; hidden_comments?: string[] };
 export type PushPayload = {
   event: 'pr.review_push';
   to_bot: 'QA';
@@ -34,7 +37,9 @@ export type PushPayload = {
   read_more: 'ab context --bot QA';
 };
 export type PushSend = (payload: PushPayload) => Promise<boolean>;
-export type PushDeps = { gh?: Gh; send: PushSend; now?: () => Date; config?: ReviewPushConfig; dryRun?: boolean };
+/** Hides the open drafted comments of repoName#pr whose code changed at sha; resolves their ids. */
+export type Hide = (repoName: string, pr: number, sha: string) => Promise<string[]>;
+export type PushDeps = { gh?: Gh; hide?: Hide; send: PushSend; now?: () => Date; config?: ReviewPushConfig; dryRun?: boolean };
 export type PushResult = { skipped?: 'shabbos'; seen: number; woke: PushPr[]; merged: PushPr[]; reviewed: PushPr[]; failed: number; delivered: boolean };
 
 const defaultGh: Gh = (args) => ghRun(args, 'review-push-watch', args[0] === 'api' ? 'api compare' : 'pr list');
@@ -60,12 +65,19 @@ export function isBaseMergeOnly(compare: Json, base: string, prShas?: Set<string
 
 type Candidate = { number: number; url: string; title: string; base: string; sha: string };
 
-async function listCandidates(gh: Gh, cfg: ReviewPushConfig): Promise<Candidate[]> {
+async function listCandidates(gh: Gh, cfg: ReviewPushConfig, drafted: number[] = []): Promise<Candidate[]> {
   const search = (q: string) => gh(['pr', 'list', '--repo', cfg.repo, '--state', 'open', '--search', `${q}:${cfg.login}`, '--limit', '100', '--json', 'number,url,headRefOid,baseRefName,author,title']);
   const outs = await Promise.all([search('review-requested'), search('reviewed-by')]);
   const me = cfg.login.toLowerCase();
   const byNumber = new Map<number, Json>();
   for (const o of outs) for (const p of JSON.parse(o) as Json[]) byNumber.set(Number(p.number), p);
+  // PRs QA has an open draft on, whoever asked for the review: not found by the searches above.
+  for (const n of drafted.filter((n) => !byNumber.has(n))) {
+    try {
+      const p = JSON.parse(await gh(['pr', 'view', String(n), '--repo', cfg.repo, '--json', 'number,url,headRefOid,baseRefName,author,title,state'])) as Json;
+      if (p.state === 'OPEN') byNumber.set(n, p);
+    } catch (e) { console.error(`review-push-watch: could not read drafted #${n}: ${errText(e)}`); }
+  }
   return [...byNumber.values()]
     .filter((p) => String(p.author?.login ?? '').toLowerCase() !== me && p.headRefOid && Number(p.number) > 0)
     .map((p) => ({ number: Number(p.number), url: String(p.url), title: String(p.title ?? ''), base: String(p.baseRefName ?? ''), sha: String(p.headRefOid) }));
@@ -98,10 +110,11 @@ export async function runReviewPushWatch(db: DatabaseSync | null, deps: PushDeps
   const skipped = shabbosGate(now);
   if (skipped) return { ...result, skipped };
   const at = now.toISOString();
+  const repoName = cfg.repo.split('/').pop()!;
 
   let cands: Candidate[];
   try {
-    cands = await listCandidates(gh, cfg);
+    cands = await listCandidates(gh, cfg, db ? [...openDraftPrs(db, repoName).keys()] : []);
   } catch (e) {
     result.failed++;
     console.error(`review-push-watch: could not list PRs: ${errText(e)}`);
@@ -121,6 +134,8 @@ export async function runReviewPushWatch(db: DatabaseSync | null, deps: PushDeps
   for (const c of cands) {
     let prev = ledger(c.number);
     if (prev === c.sha) continue;
+    // The head moved: open drafted comments whose code changed are hidden before QA is woken for them.
+    const hidden = deps.hide && !deps.dryRun ? await deps.hide(repoName, c.number, c.sha).catch(() => []) : [];
     if (!prev) {
       try {
         prev = await lastReviewedSha(gh, cfg, c.number);
@@ -128,13 +143,14 @@ export async function runReviewPushWatch(db: DatabaseSync | null, deps: PushDeps
         console.error(`review-push-watch: reviews failed for #${c.number}, treating as a first look: ${errText(e)}`);
         note('error', 'reviews_failed', { repo: cfg.repo, pr: c.number, sha: c.sha });
       }
-      if (prev === c.sha) { result.reviewed.push({ number: c.number, url: c.url, title: c.title, prev_sha: prev, new_sha: c.sha }); continue; }
+      // Hidden comments are QA's to recheck: they are woken for even when Eric already reviewed this head.
+      if (prev === c.sha) { if (!hidden.length) { result.reviewed.push({ number: c.number, url: c.url, title: c.title, prev_sha: prev, new_sha: c.sha }); continue; } prev = null; }
     }
-    const entry: PushPr = { number: c.number, url: c.url, title: c.title, prev_sha: prev, new_sha: c.sha };
+    const entry: PushPr = { number: c.number, url: c.url, title: c.title, prev_sha: prev, new_sha: c.sha, ...(hidden.length ? { hidden_comments: hidden } : {}) };
     if (prev) {
       try {
         const cmp = JSON.parse(await gh(['api', `repos/${cfg.repo}/compare/${prev}...${c.sha}`]));
-        if (isBaseMergeOnly(cmp, c.base, await prCommitShas(gh, cfg, c.number))) { result.merged.push(entry); continue; }
+        if (isBaseMergeOnly(cmp, c.base, await prCommitShas(gh, cfg, c.number)) && !hidden.length) { result.merged.push(entry); continue; }
       } catch (e) {
         result.failed++;
         console.error(`review-push-watch: compare failed for #${c.number}, treating as a real push: ${errText(e)}`);
@@ -160,7 +176,6 @@ export async function runReviewPushWatch(db: DatabaseSync | null, deps: PushDeps
   if (!result.woke.length) return result;
 
   const payload: PushPayload = { event: 'pr.review_push', to_bot: 'QA', agent_id: cfg.agentId, repo: cfg.repo, text: messageText(result.woke), prs: result.woke, instruction: INSTRUCTION, read_more: 'ab context --bot QA' };
-  const repoName = cfg.repo.split('/').pop()!;
   const items: WakeEntry[] = result.woke.map((p) => ({ key: `pr:${repoName}/${p.number}`, kind: 'review_push', ref: `${repoName}#${p.number} new commits (${(p.prev_sha ?? 'none').slice(0, 7)} -> ${p.new_sha.slice(0, 7)}): refresh your draft review`, pr: `${repoName}#${p.number}`, link: p.url, label: `#${p.number} new push` }));
   const ok = await wakeBot({ db, kind: 'act', items, send: deps.send, payload, task: TASK, bot: 'qa', at, refs: result.woke.map((p) => `#${p.number}@${p.new_sha.slice(0, 7)}`), okLine: `review-push-watch: woke QA for ${result.woke.length} PR(s)`, failLine: `review-push-watch: QA's webhook did not accept the wake; ${result.woke.length} PR(s) retry next tick` });
   if (!ok) {

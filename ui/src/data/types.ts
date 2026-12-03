@@ -60,6 +60,8 @@ export type PostCommentDraft = {
   review?: string;
   // The PR head the comment was last drafted against.
   head?: string;
+  // The code under the comment changed on a newer PR head: hidden from Eric until QA re-raises or addresses it (hiddenFromEric).
+  code_changed?: { head: string; at: string };
 };
 export type ReviewAnswered = { at: string; action: "post" | "skip" };
 
@@ -279,6 +281,8 @@ export type ReviewComment = {
   auto_post?: { state: "posting" | "posted" | "failed"; at: string; attempt?: number; for?: string; reason?: string };
   // The PR head the comment was last drafted against.
   head?: string;
+  // The code under the comment changed on a newer PR head: hidden from Eric until QA re-raises or addresses it (hiddenFromEric).
+  code_changed?: { head: string; at: string };
 };
 export type ReviewDraft = {
   repo: string;
