@@ -268,3 +268,13 @@ test('Home hides an engineer-prc statement placeholder and shows a question or P
   assert.equal(isHomeQuestion({ id, question: 'Which way?' }), true);
   assert.equal(isHomeQuestion({ id, post_text: 'Thanks, fixed.' }), true);
 });
+
+test('reraise on a final answer refuses and tells the bot the way out: a new id for a new ask, or a reply with --status', () => {
+  const prev = { id: 'engineer-push-1', question: 'Push abc1234?', answer: { answer: 'push' } };
+  const v = reraise(structuredClone(prev), { id: 'engineer-push-1', question: 'Push def5678?' });
+  assert.equal(v.ok, false);
+  if (v.ok) return;
+  assert.equal(v.rule, 'answered');
+  assert.match(v.reason, /NEW card id/);
+  assert.match(v.reason, /ab reply <id> "text" --status/);
+});

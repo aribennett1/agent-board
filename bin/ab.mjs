@@ -904,7 +904,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (CHECK_ONLY) {                                  // --check also runs the re-raise lifecycle, so an answered id fails here, not on the real raise
     const prev = (load(true).b.decisions || []).find((x) => x.id === d.id);
     const again = prev ? reraise(structuredClone(prev), structuredClone(d)) : { ok: true };
-    if (!again.ok) dieRefuse(2, "refusing: " + d.id + " " + again.reason + " (reply on it with ab reply --status instead)", again.rule);
+    if (!again.ok) dieRefuse(2, "refusing: " + d.id + " " + again.reason, again.rule);
   }
   if (CHECK_ONLY) { console.log(JSON.stringify({ ok: true, check: true, id: d.id, note: "passes the raise rules; nothing written. Run the same command without --check to post." })); process.exit(0); }
   await requireSameLiveDb(load(true).b);
