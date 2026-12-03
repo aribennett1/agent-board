@@ -42,12 +42,18 @@ export function slackDraftError(d: { kind?: unknown; slack?: unknown }): string 
   return null;
 }
 
+/** Adds the standing attribution line when a non-empty draft lacks it, so a bot never gets refused for forgetting it. */
+export function withSlackPrefix(text: string): string {
+  if (!text || text.startsWith(SLACK_PREFIX)) return text;
+  return `${SLACK_PREFIX}\n\n${text}`;
+}
+
 export function normalizeSlack(s: SlackDraftFields): SlackDraftFields {
   const str = (v: unknown) => (typeof v === 'string' || typeof v === 'number' ? String(v).trim() : '');
   const out: SlackDraftFields = {
     channel_id: str(s.channel_id),
     channel: str(s.channel),
-    text: typeof s.text === 'string' ? s.text.trim() : '',
+    text: withSlackPrefix(typeof s.text === 'string' ? s.text.trim() : ''),
   };
   if (str(s.thread_ts)) out.thread_ts = str(s.thread_ts);
   if (str(s.permalink)) out.permalink = str(s.permalink);

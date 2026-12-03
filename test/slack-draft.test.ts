@@ -65,17 +65,18 @@ test('ab slack-draft writes a live card with the slack preview fields', () => {
   assert.equal(d.options.length, 0);
 });
 
-test('ab slack-draft refuses text without the standing prefix and a missing why', () => {
+test('ab slack-draft adds the standing prefix when missing and refuses a missing why', () => {
   const db = fresh();
   const noPrefix = flags.map((x) => (x === TEXT ? 'Hello from QA' : x));
   const a = ab(db, 'slack-draft', ...noPrefix);
-  assert.equal(a.code, 2);
-  assert.match(a.stderr, /must start with/);
+  assert.equal(a.code, 0, a.stderr);
+  assert.equal(a.out.card.slack.text, "This is Eric's bot posting on his behalf.\n\nHello from QA");
+  const db2 = fresh();
   const args = flags.filter((x, i) => x !== '--why' && flags[i - 1] !== '--why');
-  const b = ab(db, 'slack-draft', ...args);
+  const b = ab(db2, 'slack-draft', ...args);
   assert.equal(b.code, 2);
   assert.match(b.stderr, /usage: ab slack-draft/);
-  const row = open(db).prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json?: string } | undefined;
+  const row = open(db2).prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json?: string } | undefined;
   assert.ok(!row?.json || JSON.parse(row.json).decisions.length === 0);
 });
 
