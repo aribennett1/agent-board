@@ -25,7 +25,7 @@ const mk = (decisions: unknown[] = [], details: Record<string, unknown> = {}) =>
 let n = 0;
 const target = (db: ReturnType<typeof open>, bot: string, o: Record<string, unknown> = {}) =>
   db.prepare('INSERT INTO wake_targets (key, kind, bot, item_key, label, link, woken_at, retries, state, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-    .run(`k${++n}`, String(o.kind ?? 'ask'), bot, String(o.item_key ?? `decision:x${n}`), String(o.label ?? `Label ${n}`), (o.link as string) ?? `#decision/x${n}`, String(o.at ?? ago(10)), Number(o.retries ?? 0), String(o.state ?? 'woken'), String(o.at ?? ago(10)));
+    .run(`k${++n}`, String(o.kind ?? 'ask'), bot, String(o.item_key ?? `item:x${n}`), String(o.label ?? `Label ${n}`), (o.link as string) ?? `#decision/x${n}`, String(o.at ?? ago(10)), Number(o.retries ?? 0), String(o.state ?? 'woken'), String(o.at ?? ago(10)));
 const thread = (...t: Record<string, unknown>[]) => ({ thread: t.map((e) => ({ from: 'bot', text: 'noisy reply text', ...e })) });
 const table = (m: ReturnType<typeof mk>, glance: Record<string, unknown> = {}): TaskRow[] => taskTableOf(m.db, { decisions: m.decisions, details: m.details }, glance, NOW);
 const pr = (number: number, status: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
@@ -129,6 +129,15 @@ test('My PRs: blocker maps to a state, first non-contradicted blocker wins, read
   assert.equal(by(5)!.next?.who, 'Reviewers: sam');
   assert.deepEqual([by(6)!.state, by(6)!.progress], ['done', 'Ready to merge']);
   assert.equal(by(8)!.state, 'reviewer');
+});
+
+test('a still-waiting auto-nudge wake stays; a later bot reply on its item drops the row', () => {
+  const m = mk();
+  target(m.db, 'Engineer', { item_key: 'item:c9', label: 'Waiting item', retries: 1, state: 'waiting', at: ago(40) });
+  const [row] = table(m);
+  assert.deepEqual([row.state, row.title, row.progress?.includes('No reply since the wake')], ['working', 'Waiting item', true]);
+  m.details['item:c9'] = thread({ at: ago(5), status: 'working' });
+  assert.deepEqual(table(m), []);
 });
 
 test('working: an open wake target and a bot\'s latest working reply; signed-off targets are not rows', () => {

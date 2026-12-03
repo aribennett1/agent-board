@@ -99,7 +99,7 @@ export async function nudgeTask(db: DatabaseSync, board: Json, id: unknown, text
   if (text.length > MAX_NUDGE_TEXT) return { status: 400, body: { error: `Keep the nudge under ${MAX_NUDGE_TEXT} characters` } };
   const row = (board.task_table ?? []).find((r: Json) => r.id === id);
   if (!row) return { status: 404, body: { error: 'That row is gone from In flight' } };
-  if (row.state !== 'stuck') return { status: 409, body: { error: `${row.bot} is not stuck on that row any more` } };
+  if (String(row.id).startsWith('outbox:') || (row.state !== 'stuck' && !String(row.id).startsWith('wake:'))) return { status: 409, body: { error: `${row.bot} is not stuck on that row any more` } };
   if (String(row.id).startsWith('ticket:')) return nudgeTicket(db, board, row.ref, row.bot, now, opts, text);
   if (shabbosGate(now)) return { status: 423, body: { error: 'Shabbos: nudges resume Saturday 9 PM ET' } };
   const t = String(row.id).startsWith('wake:') ? (db.prepare('SELECT bot, item_key, pr, label, link, item_kind FROM wake_targets WHERE key = ?').get(String(row.id).slice(5)) as Json | undefined) : undefined;

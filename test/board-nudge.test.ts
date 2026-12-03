@@ -266,7 +266,26 @@ test('In flight Nudge refuses empty text, unknown rows and rows that are not stu
   assert.equal((await taskNudge(e, 'wake:pr:Engineer:pr:rows-backend/2095', '  ')).status, 400);
   assert.equal((await taskNudge(e, 'wake:pr:Engineer:pr:rows-backend/2095', 'x'.repeat(4001))).status, 400);
   assert.equal((await taskNudge(e, 'wake:nope', 'hi')).status, 404);
+  assert.equal(e.up.length, 0);
   e.db.prepare("UPDATE wake_targets SET retries = 0").run();
-  assert.equal((await taskNudge(e, 'wake:pr:Engineer:pr:rows-backend/2095', 'hi')).status, 409);
+  assert.equal(taskRow(e, 'wake:pr:Engineer:pr:rows-backend/2095')?.state, 'working');
+  assert.equal((await taskNudge(e, 'wake:pr:Engineer:pr:rows-backend/2095', 'hi')).status, 200);
+  assert.equal(e.up.length, 1);
+});
+
+test('In flight Nudge: once the bot has handled the item its wake row is gone, auto-nudge skips it and a nudge is 404', async () => {
+  const e = setup();
+  e.put([]);
+  stuckWake(e);
+  e.db.prepare("UPDATE wake_targets SET retries = 0").run();
+  const id = 'wake:pr:Engineer:pr:rows-backend/2095';
+  assert.match(String(taskRow(e, id)?.progress), /No reply since the wake/);
+  const doc = { updated_at: 'x', decisions: [], asks: [], details: { 'pr:rows-backend/2095': { thread: [{ from: 'bot', text: 'on it', status: 'working', at: iso(-5) }] } } };
+  e.db.prepare('INSERT OR REPLACE INTO ui_doc (key, json, updated_at) VALUES (?, ?, ?)').run('board', JSON.stringify(doc), 'now');
+  assert.equal(taskRow(e, id), undefined);
+  assert.equal((await taskNudge(e, id, 'hi')).status, 404);
+  const sent: unknown[] = [];
+  await runRewakes(e.db, now, async (p) => (sent.push(p), true));
+  assert.equal(sent.length, 0);
   assert.equal(e.up.length, 0);
 });

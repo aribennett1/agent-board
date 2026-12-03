@@ -557,20 +557,25 @@ function hasHiddenDraft(b: Json, pr: string | null): boolean {
   return !!d && (d.comments ?? []).some(hiddenFromEric);
 }
 
+/** The one test for "has the woken bot already handled this wake?", shared by auto-nudge (runRetries) and the In flight table. */
+export function targetHandled(db: DatabaseSync, b: Json, t: Target): boolean {
+  if (t.kind === 'ask') {
+    const ids = JSON.parse(t.ask_ids || '[]') as string[];
+    // A wake about an item with no ask of his (a product reply): the item itself is the target.
+    const a = ids.length ? (b.asks ?? []).find((x: Json) => ids.includes(x?.id)) : { item_key: t.item_key, link: t.link };
+    const it = a && itemOf(b, a);
+    return !a || handledAfter(db, b, a, it!, t.bot, t.woken_at) || isClosed(db, b, a, it!);
+  }
+  if (t.comment_id) return commentHandled(db, b, t);
+  return handledAfter(db, b, { link: t.link }, prItem(t), t.bot, t.woken_at) && !hasHiddenDraft(b, t.pr);
+}
+
 async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json): Promise<void> {
   const at = now.toISOString();
   const due: { t: Target; n: number }[] = [];
   const exhausted: Target[] = [];
   for (const t of db.prepare(`SELECT ${TARGET_COLS} FROM wake_targets WHERE state = 'waiting' ORDER BY rowid`).all() as Target[]) {
-    let acted: boolean;
-    if (t.kind === 'ask') {
-      const ids = JSON.parse(t.ask_ids) as string[];
-      // A wake about an item with no ask of his (a product reply): the item itself is the target.
-      const a = ids.length ? (b.asks ?? []).find((x: Json) => ids.includes(x?.id)) : { item_key: t.item_key, link: t.link };
-      const it = a && itemOf(b, a);
-      acted = !a || handledAfter(db, b, a, it!, t.bot, t.woken_at) || isClosed(db, b, a, it!);
-    } else if (t.comment_id) acted = commentHandled(db, b, t);
-    else acted = handledAfter(db, b, { link: t.link }, prItem(t), t.bot, t.woken_at) && !hasHiddenDraft(b, t.pr);
+    const acted = targetHandled(db, b, t);
     if (acted) { endTarget(db, t, 'acted', at); continue; }
     if (inShabbos(now) || now.getTime() - Date.parse(t.woken_at) < retryMsOf(t.wake_kind)) continue;
     if (t.retries >= MAX_RETRIES) exhausted.push(t);

@@ -6,9 +6,10 @@ import { withSettled } from './board-view.ts';
 import { needsYou, staleContext } from './ui-modules.ts';
 import { lastTaskNudges } from './board-nudge.ts';
 import { lastNudges } from './planner-glance.ts';
-import { latestStatus, ms, openTargets, signedOff, threadEntries, type Entry, type Json } from './bot-status.ts';
+import { latestStatus, ms, signedOff, threadEntries, type Entry, type Json } from './bot-status.ts';
 import { afterShabbos, etTime } from './bot-wake.ts';
-import { MAX_RETRIES, retryMsOf } from './rewake.ts';
+import { MAX_RETRIES, retryMsOf, targetHandled } from './rewake.ts';
+import type { WakeTargetRow } from './rewake.ts';
 
 // The pinned bot task table on Home: one row per task, worked out on each read from rows that already exist; nothing is stored.
 // Sources: (1) open cards on Eric's turn, (2) My PRs (my_status), (3) open wake_targets and a bot's latest `working` reply,
@@ -230,9 +231,11 @@ export function taskTable(i: TaskTableInput): TaskRow[] {
 
 /** Reads the rows taskTable needs: `board` is the live board (decisions already include the derived ones). */
 export function taskTableOf(db: DatabaseSync, board: Json, glance: Json, now: Date): TaskRow[] {
-  const gaveUp = db.prepare("SELECT key, bot, kind, item_key, label, link, woken_at, retries, state, wake_kind FROM wake_targets WHERE state = 'gave-up' AND woken_at > ?").all(new Date(now.getTime() - STUCK_GAVE_UP_MS).toISOString()) as Json[];
+  const cols = 'key, bot, kind, item_key, pr, label, link, ask_ids, woken_at, retries, state, wake_kind, comment_id';
+  const gaveUp = db.prepare(`SELECT ${cols} FROM wake_targets WHERE state = 'gave-up' AND woken_at > ?`).all(new Date(now.getTime() - STUCK_GAVE_UP_MS).toISOString()) as Json[];
+  const open = db.prepare(`SELECT ${cols} FROM wake_targets WHERE state IN ('waiting','pending','woken')`).all() as Json[];
   const outbox = db.prepare("SELECT id, bot, state, last_error, updated_at, completed_at FROM wake_outbox WHERE completed_at IS NULL AND state = 'failed'").all() as Json[];
-  const targets = [...openTargets(db), ...gaveUp];
+  const targets = [...open, ...gaveUp].filter((t) => !targetHandled(db, board, t as WakeTargetRow));
   const rows = taskTable({
     now, decisions: board.decisions ?? [], details: board.details ?? {},
     asks: board.asks ?? [], stamps: board.stamps, heads: board.heads,
