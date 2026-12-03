@@ -49,3 +49,14 @@ test('only src/gh.ts runs gh, so every caller gets the silent-exit/timeout namin
     .filter((f) => /\b(execFile|execFileSync|spawn|spawnSync)\(\s*['"]gh['"]/.test(readFileSync(new URL(f, dir), 'utf8')));
   assert.deepEqual(offenders, []);
 });
+
+test('gh output that should be JSON but is empty or cut off counts as a dropped connection and is retried (pr-watch search + feed #2085, Dec 3)', async () => {
+  const { expectsJson } = await import('../src/gh.ts');
+  assert.ok(expectsJson(['search', 'prs', '--owner', 'ROWSHR', '--json', 'number,repository']));
+  assert.ok(expectsJson(['api', 'graphql', '-f', 'query=x']));
+  assert.ok(expectsJson(['api', '--paginate', '--slurp', 'repos/x/y/pulls/1/comments']));
+  assert.ok(!expectsJson(['api', 'user', '--jq', '.login']));
+  assert.ok(!expectsJson(['api', '--paginate', 'repos/x/y/pulls']));
+  assert.ok(!expectsJson(['pr', 'checkout', '12']));
+  assert.ok(TRANSIENT_NET.test('gh search prs returned cut-off output (0 bytes, unexpected EOF)'));
+});

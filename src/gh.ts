@@ -43,9 +43,24 @@ export async function ghRun(args: string[], caller: string, subcommand: string, 
       if (!stderr) throw new Error(`gh ${args.slice(0, 2).join(' ')} failed with no stderr (exit ${e.code ?? '?'}, i/o timeout or dropped connection)`);
       throw new Error(stderr.split('\n')[0].slice(0, 200));
     }
+    // gh can exit 0 with empty or cut-off stdout when GitHub drops the reply mid-way; JSON.parse then fails with
+    // "Unexpected end of JSON input" and the pass is reported. Name it as an EOF so it is retried like any dropped
+    // connection (pr-watch "gh search returned unreadable output" + feed rows-backend#2085, Dec 3 2026 12:36 PM ET).
+    if (expectsJson(args) && !parsesAsJson(r.stdout)) throw new Error(`gh ${args.slice(0, 2).join(' ')} returned cut-off output (${Buffer.byteLength(r.stdout)} bytes, unexpected EOF)`);
     return r.stdout;
   });
 }
+
+/** True when gh prints exactly one JSON document: `--json` lists and `gh api` without --jq/--template/--paginate (unslurped pages are several documents). */
+export const expectsJson = (args: string[]) => {
+  if (args.some((a) => a === '--jq' || a === '-q' || a === '--template' || a === '-t' || a.startsWith('--jq=') || a.startsWith('--template='))) return false;
+  if (args.includes('--json')) return true;
+  return args[0] === 'api' && (!args.includes('--paginate') || args.includes('--slurp'));
+};
+const parsesAsJson = (s: string) => {
+  if (!s.trim()) return false;
+  try { JSON.parse(s); return true; } catch { return false; }
+};
 
 /** A failed gh api call: the HTTP status when gh reported one, and the clipped error text (gh's stderr plus the API's JSON message). */
 export class GhApiError extends Error {
