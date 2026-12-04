@@ -193,6 +193,20 @@ describe("Already decided banner and exact SHA on push cards", () => {
     expect(screen.getByRole("status").textContent).toContain("You already decided Yes, re-check after locking");
   });
 
+  it("marks the earlier pick on the options instead of showing them as unanswered", () => {
+    const card: Decision = {
+      id: "repeat-stuck", card_ref: null, question: "How should Engineer's stuck item be handled?", what_happens_after: "Re-wakes it.",
+      options: [{ id: "rewake", label: "Re-wake it now" }, { id: "handle", label: "I'll handle it" }],
+      created_at: "2026-12-04T17:14:00.000Z",
+    };
+    render(<DecisionCard decision={card} index={1} onAnswer={vi.fn()} priorDecision={{ answer: "Re-wake it now", source: "earlier card" }} />);
+    expect(screen.getByRole("status").textContent).toContain("Answer again only if something changed");
+    const pick = screen.getByRole("button", { name: /Re-wake it now/ });
+    expect(pick.getAttribute("aria-current")).toBe("true");
+    expect(pick.textContent).toContain("your earlier answer");
+    expect(screen.getByRole("button", { name: /I'll handle it/ }).getAttribute("aria-current")).toBeNull();
+  });
+
   it("renders exact commit SHA on push cards", () => {
     const sha = "cc8d1e0884241ee04eca28db2c414888cf082c9a";
     const card: Decision = {

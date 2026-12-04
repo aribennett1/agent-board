@@ -18,7 +18,7 @@ export function AlreadyDecidedBanner({ decided }: { decided?: AlreadyDecided }) 
   return (
     <p className="already-decided-banner" role="status">
       You already decided {decided.answer}
-      {decided.source ? ` (${decided.source})` : ""}
+      {decided.source ? ` (${decided.source})` : ""}. Answer again only if something changed.
     </p>
   );
 }

@@ -241,6 +241,9 @@ export function DecisionCard({
   const options = githubDraft ? decision.options.filter((o) => !isPostOption(o)) : decision.options;
   const callAnswer = (pick: AppChoice) => (enableSendTo ? onAnswer(decision, pick, toBot) : onAnswer(decision, pick));
 
+  // A stored decision shows as the earlier pick, so the card never reads as the same question unanswered.
+  const decided = decision.already_decided ?? priorDecision;
+  const isEarlierPick = (label: string) => !!decided?.answer && label.trim().toLowerCase() === decided.answer.trim().toLowerCase();
   return (
     <CardShell
       id={decision.id}
@@ -396,7 +399,7 @@ export function DecisionCard({
         {linkify(decision.what_happens_after)}
       </p>
 
-      <AlreadyDecidedBanner decided={decision.already_decided ?? priorDecision} />
+      <AlreadyDecidedBanner decided={decided} />
       {isPerFindingReview(decision) ? (
         <ReviewFindingsBlock
           decision={decision}
@@ -434,10 +437,12 @@ export function DecisionCard({
             <button
               key={o.id}
               type="button"
-              className={["btn", "ghost", optionColorClass(o.id)].filter(Boolean).join(" ")}
+              className={["btn", "ghost", optionColorClass(o.id), isEarlierPick(o.label) && "earlier-pick"].filter(Boolean).join(" ")}
+              aria-current={isEarlierPick(o.label) ? "true" : undefined}
               onClick={() => callAnswer(o.id)}
             >
               {o.label}
+              {isEarlierPick(o.label) && <span className="earlier-pick-tag"> · your earlier answer</span>}
             </button>
           ),
         )}

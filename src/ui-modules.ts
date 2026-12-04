@@ -30,6 +30,7 @@ const [topics, visibility, triage, delivery, messages, others, delta, findings] 
 );
 
 export const buildTopics = topics.buildTopics;
+export const priorDecision = topics.priorDecision;
 export const needsYou = visibility.needsYou;
 export const staleContext = triage.staleContext;
 export const sameSha = triage.sameSha;

@@ -190,6 +190,17 @@ test('an open card keeps the answer of an earlier card with the same question wh
   assert.equal(v.decisions[0].already_decided.answer, 'A');
 });
 
+test('a stuck card about another item never shows that item\'s answer as already decided (#1758 card showed #1838, Dec 4 2026)', () => {
+  const q = "How should Engineer's stuck item be handled?";
+  const b = { ...BOARD, decisions: [
+    answered('grok-stuck-engineer-950ce2e817', { question: q, title: 'Engineer has not acted: #1838 failed check test', card_ref: 'https://github.com/ROWSHR/rows-backend/actions/runs/1/job/1' }),
+    card('grok-stuck-engineer-4f6305b0dc', { question: q, title: 'Engineer has not acted: #1758 failed check test', card_ref: 'https://github.com/ROWSHR/rows-backend/actions/runs/2/job/2' }),
+  ], asks: [], details: {} };
+  const v = liveView(b);
+  assert.deepEqual(v.decisions.map((d: any) => d.id), ['grok-stuck-engineer-4f6305b0dc']);
+  assert.equal(v.decisions[0].already_decided, undefined);
+});
+
 test('done pages per bot carry everything their topics render, newest first', () => {
   const qa = doneView(BOARD, { bot: 'QA' });
   assert.deepEqual(qa.topics, ['decision:qa-finished']);

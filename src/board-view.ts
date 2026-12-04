@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { allFindingsAnswered, buildTopics, choiceText, diffBoard, fingerprint, flattenBoard, isPerFindingReview, needsYou, prPath, sameSha, slug, staleContext } from './ui-modules.ts';
+import { allFindingsAnswered, buildTopics, diffBoard, fingerprint, flattenBoard, isPerFindingReview, needsYou, prPath, priorDecision, slug, staleContext } from './ui-modules.ts';
 
 // What GET /__ab/board sends by default: only what Eric can see without opening "Show done". Done topics (the same
 // test the Home tab uses, by running its own topics.ts), cards that no topic shows, details nothing points at,
@@ -80,17 +80,12 @@ export function splitBoard(b: Json): Split {
   return { decisions, topics, hidden, hiddenKeys, onScreenKeys, openIds };
 }
 
-const norm = (s: unknown) => String(s ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
-
 /** topics.ts finds an earlier answered card with the same question; when that card is left out, carry its answer on the open card. */
 function withAlreadyDecided(d: Json, all: Json[], kept: Set<string>): Json {
   if (d.already_decided) return d;
-  const prior = all.find((p) => p.id !== d.id && p.answer &&
-    ((p.group && d.group && p.group === d.group) || (!d.group && !p.group)) &&
-    (norm(p.question) === norm(d.question) || (p.title && d.title && norm(p.title) === norm(d.title))) &&
-    (!d.sha || !p.sha || sameSha(d.sha, p.sha)));
+  const prior = all.find((p) => p.id !== d.id && p.answer && priorDecision(d, [p]));
   if (!prior || kept.has(String(prior.id))) return d;
-  return { ...d, already_decided: { answer: choiceText(prior.answer), source: prior.title ?? 'earlier card', at: prior.answer.answered_at } };
+  return { ...d, already_decided: priorDecision(d, [prior]) };
 }
 
 /** The default board: open and in-progress topics, PR and ticket rows, uncleared notifications. */

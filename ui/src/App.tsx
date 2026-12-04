@@ -39,7 +39,7 @@ import { Notifications } from "./Notifications";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { MyPrs, MyTickets, PlannerTickets } from "./LiveLists";
 import { counts as feedCounts, plannerCount, type FeedPr, type FeedTicket } from "./liveLists";
-import { buildTopics, openCount, type Topic } from "./topics";
+import { buildTopics, openCount, priorDecision, type Topic } from "./topics";
 import type { Ask, ReplyQuestion } from "./data/types";
 import {
   allFindingsAnswered,
@@ -79,7 +79,7 @@ import { ThemeToggle } from "./ThemeToggle";
 import { useNow } from "./useNow";
 import { needsYou } from "./visibility";
 import { useNeedsYouBadge } from "./needsYouBadge";
-import { sameSha, staleContext } from "./triage";
+import { staleContext } from "./triage";
 import { isHomeQuestion } from "./cardLifecycle";
 import { TriageQueue } from "./TriageQueue";
 import { WEBHOOK_CONFIGURED } from "./config";
@@ -645,19 +645,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
     [delivery, board, toast],
   );
 
-  const priorDecisionOf = (d: Decision) => {
-    if (d.already_decided) return d.already_decided;
-    const norm = (s: string) => s.trim().toLowerCase().replace(/\s+/g, " ");
-    const prev = board.decisions.find(
-      (p) =>
-        p.id !== d.id &&
-        p.answer &&
-        ((p.group && d.group && p.group === d.group) || (!d.group && !p.group)) &&
-        (norm(p.question) === norm(d.question) || (p.title && d.title && norm(p.title) === norm(d.title))) &&
-        (!d.sha || !p.sha || sameSha(d.sha, p.sha)),
-    );
-    return prev?.answer ? { answer: choiceText(prev.answer), source: prev.title ?? "earlier card", at: prev.answer.answered_at } : undefined;
-  };
+  const priorDecisionOf = (d: Decision) => d.already_decided ?? priorDecision(d, board.decisions);
 
   const findingGuards = useRef(new Set<string>());
   const findingInflight = useRef(new Map<string, Promise<boolean>>());

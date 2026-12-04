@@ -3268,6 +3268,8 @@ mark { background: var(--c-fff1a8); padding: 0 2px; border-radius: 3px; }
 .severity-chip { font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 999px; background: var(--c-fee2e2); color: var(--high-text); text-transform: capitalize; }
 .severity-chip.severity-medium { background: var(--c-fef3c7); color: var(--warn-text); }
 .severity-chip.severity-low { background: var(--low-bg); color: var(--muted); }
+.btn.earlier-pick { outline: 2px solid var(--c-3b6fd8); }
+.earlier-pick-tag { font-weight: 400; opacity: 0.8; }
 .already-decided-banner { margin: 8px 0; padding: 8px 12px; border-radius: 8px; background: var(--c-eef4ff); border-left: 3px solid var(--c-3b6fd8); font-size: 13.5px; font-weight: 600; color: var(--c-1e3a8a); }
 
 /* Slack draft: a message preview with an editable body and Send / Don't send. */

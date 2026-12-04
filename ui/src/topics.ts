@@ -228,14 +228,7 @@ export function buildTopics(
         continue;
       }
       if (d.answer || !isOpenDecision(d)) continue;
-      const norm = (s: string) => s.trim().toLowerCase().replace(/\s+/g, " ");
-      const prior = board.decisions.find((p) =>
-        p.id !== d.id && p.answer &&
-        ((p.group && d.group && p.group === d.group) || (!d.group && !p.group)) &&
-        (norm(p.question) === norm(d.question) || (p.title && d.title && norm(p.title) === norm(d.title))) &&
-        (!d.sha || !p.sha || sameSha(d.sha, p.sha))
-      );
-      const already_decided = d.already_decided ?? (prior?.answer ? { answer: choiceText(prior.answer), source: prior.title ?? "earlier card", at: prior.answer.answered_at } : undefined);
+      const already_decided = d.already_decided ?? priorDecision(d, board.decisions);
       open.push({
         uid: `decision:${d.id}`, rev: revisionOf(d) || undefined, text: d.question, context: d.context, itemKey: `decision:${d.id}`, kind: "decision", decision: d, raisedBy: raisedByOf(d, details),
         ...(d.section === "assistant" ? { bot: d.bot, rule: d.rule, seen: d.seen, proposed_fix: d.proposed_fix, fixes: d.fixes, svg: d.svg, video: d.video } : {}),
@@ -319,3 +312,17 @@ export function summaryLine(topics: Topic[]) {
   return `You have ${n} ${n === 1 ? "thing" : "things"} to answer across ${m} ${m === 1 ? "topic" : "topics"}.`;
 }
 export type { Ask };
+
+const normQ = (s: unknown) => String(s ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+
+/** An earlier answered card that asked `d`'s question about the same item, shown as "You already decided X". Cards that
+ * link different items (card_ref) are different questions even with the same words: the script's stuck cards all ask
+ * "How should Engineer's stuck item be handled?", and #1758's card showed #1838's answer (Eric, Dec 4 2026). */
+export function priorDecision(d: Decision, all: Decision[]): AlreadyDecided | undefined {
+  const p = all.find((p) => p.id !== d.id && p.answer &&
+    ((p.group && d.group && p.group === d.group) || (!d.group && !p.group)) &&
+    (!p.card_ref || !d.card_ref || p.card_ref === d.card_ref) &&
+    (normQ(p.question) === normQ(d.question) || (p.title && d.title && normQ(p.title) === normQ(d.title))) &&
+    (!d.sha || !p.sha || sameSha(d.sha, p.sha)));
+  return p?.answer ? { answer: choiceText(p.answer), source: p.title ?? "earlier card", at: p.answer.answered_at } : undefined;
+}
