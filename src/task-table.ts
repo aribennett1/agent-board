@@ -10,6 +10,7 @@ import { latestStatus, ms, signedOff, threadEntries, type Entry, type Json } fro
 import { afterShabbos, etTime } from './bot-wake.ts';
 import { MAX_RETRIES, retryMsOf, targetHandled } from './rewake.ts';
 import type { WakeTargetRow } from './rewake.ts';
+import { lastAbCallAt, runStateOf } from './bot-activity.ts';
 
 // The pinned bot task table on Home: one row per task, worked out on each read from rows that already exist; nothing is stored.
 // Sources: (1) open cards on Eric's turn, (2) My PRs (my_status), (3) open wake_targets and a bot's latest `working` reply,
@@ -36,6 +37,8 @@ export type TaskTableInput = {
   /** Unfinished wake_outbox rows. */
   outbox: Json[];
   entries: Entry[];
+  /** Each bot's latest ab call (telemetry bot_turns); a bot left out (or undefined) means unknown. */
+  lastCalls?: Partial<Record<BoardBot, string | null>>;
 };
 
 export const DONE_VISIBLE_MS = 60 * 60_000;
@@ -45,6 +48,14 @@ export const STUCK_GAVE_UP_MS = 24 * 3_600_000;
 export function autoNudgeLabel(retries: number, nextAt: Date, now: Date): string {
   const when = nextAt.getTime() <= now.getTime() ? 'next due now' : `next at ${etTime(nextAt).replace(/ ET$/, '')}`;
   return `auto-nudged ${retries}×, ${when}`;
+}
+/** In flight's line for a wake with no reply yet, from the bot's ab calls since the wake (src/bot-activity.ts). */
+export function waitLine(last: string | null | undefined, wokenAt: string, now: Date): string {
+  const s = runStateOf(last, wokenAt, now);
+  if (s === 'not-started') return 'Run not started since the wake';
+  if (s === 'busy') return `Busy, last ab call ${etTime(new Date(last!))}`;
+  if (s === 'quiet') return 'Ran, but no reply on this yet';
+  return 'No reply since the wake';
 }
 const WORKING_REPLY_MS = 24 * 3_600_000;
 const STRENGTH: TaskState[] = ['stuck', 'you', 'ci', 'reviewer', 'working', 'done'];
@@ -169,7 +180,7 @@ export function taskTable(i: TaskTableInput): TaskRow[] {
     const nextAt = auto ? afterShabbos(new Date(ms(t.woken_at) + retryMsOf(t.wake_kind))) : null;
     add({
       id: wakeId, state: stuck ? 'stuck' : 'working', bot, ref, title: String(t.label), link,
-      progress: stuck || auto ? 'No reply since the wake' : null,
+      progress: stuck || auto ? waitLine(i.lastCalls?.[bot], String(t.woken_at), i.now) : null,
       next: stuck ? { who: 'You', label: 'Nudge or check' } : auto && nextAt ? { who: '', label: autoNudgeLabel(retries, nextAt, i.now) } : null,
       // A unique wake key keeps this follow-through row visible next to the PR or ticket row, so the auto-nudge line and Nudge button are not merged away.
       keys: [wakeId, ...(String(t.item_key).startsWith('decision:') ? [`link:#decision/${String(t.item_key).slice(9)}`] : [])],
@@ -240,6 +251,7 @@ export function taskTableOf(db: DatabaseSync, board: Json, glance: Json, now: Da
     now, decisions: board.decisions ?? [], details: board.details ?? {},
     asks: board.asks ?? [], stamps: board.stamps, heads: board.heads,
     mine: glance.mine ?? [], planner: glance.planner ?? [], targets, outbox, entries: threadEntries(db),
+    lastCalls: Object.fromEntries(BOARD_BOTS.map((b) => [b, lastAbCallAt(b)]).filter(([, at]) => at !== undefined)),
   });
   const byRow = lastTaskNudges(db), byTicket = lastNudges(db);
   return rows.map((r) => {

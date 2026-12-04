@@ -16,6 +16,7 @@ import { recordEvent } from './ticket-events.ts';
 import { clearNotices, postNotice } from './notices.ts';
 import { allPosts } from './bot-posts.ts';
 import { reportFailure } from './failure-hook.ts';
+import { lastAbCallAt, runStateOf, type RunState } from './bot-activity.ts';
 
 export { noWakeLinkCardId };
 
@@ -41,6 +42,9 @@ export { noWakeLinkCardId };
 // - The notification is cleared when the bot acts. Targets and their retries live in wake_targets, so restarts never repeat or lose one.
 // - An answer's first re-wake is found here (ask_rewakes keeps the outcome per ask id); watcher wakes register through sendWake.
 // - Nothing fires on a closed item (card gone, cleared or superseded; draft comment posted, skipped or done).
+// - Run-aware (Eric, Dec 4 2026, card grok-rewake-busy-bot): a due item first checks the bot's ab calls (src/bot-activity.ts). An ab call in the
+//   last 10 minutes means busy: the reminder waits (at most MAX_BUSY_HOLD_MS past due). Any ab call also ends a silent stretch, so the
+//   not-responding card keys off "no run started", not "no board write". The notice says which: never started, or ran and skipped the item.
 // - Never fires from Friday 1 PM to Saturday 9 PM ET; a deadline in that window waits until it ends.
 // - Only answers given after the backstop first ran count, so turning it on does not wake bots for old answers.
 
@@ -53,6 +57,15 @@ export const ACT_RETRY_MS = 30 * 60_000;
 export const retryMsOf = (kind: WakeKind | null | undefined): number => (kind === 'act' ? ACT_RETRY_MS : REWAKE_AFTER_MS);
 export const REWAKE_TICK_MS = 60_000;
 export const MAX_RETRIES = 3;
+/** A due reminder waits while the bot is busy (an ab call in the last 10 minutes, src/bot-activity.ts), but never longer than this past its due time. */
+export const MAX_BUSY_HOLD_MS = 90 * 60_000;
+
+/** The notice's opening line, from what the bot's ab calls say since its last wake. */
+function missLine(bot: string, mins: number, state: RunState | undefined): string {
+  if (state === 'not-started') return `${bot} has not started a run in the ${mins} minutes since its last wake.`;
+  if (state === 'quiet' || state === 'busy') return `${bot} ran after its last wake but did not act on the item.`;
+  return `${bot} did not act ${mins} minutes after its last wake.`;
+}
 const TEXT_CLIP = 600;
 
 export type RewakePayload = {
@@ -364,9 +377,9 @@ function commentHandled(db: DatabaseSync, b: Json, t: Target): boolean {
 }
 
 /** Sends reminder `n` for one or more due targets of the same bot as a single webhook. */
-async function attemptMany(db: DatabaseSync, b: Json, now: Date, send: RewakeSend, group: { t: Target; n: number }[]): Promise<boolean> {
+async function attemptMany(db: DatabaseSync, b: Json, now: Date, send: RewakeSend, group: { t: Target; n: number }[], state?: RunState): Promise<boolean> {
   if (!group.length) return false;
-  if (group.length === 1) return attempt(db, b, now, send, group[0].t, group[0].n);
+  if (group.length === 1) return attempt(db, b, now, send, group[0].t, group[0].n, state);
   const at = now.toISOString();
   const bot = group[0].t.bot;
   const items = group.map((g) => itemOfTarget(g.t));
@@ -398,7 +411,7 @@ async function attemptMany(db: DatabaseSync, b: Json, now: Date, send: RewakeSen
   const next = group.some((g) => g.n < MAX_RETRIES) ? `Next retry about ${etTime(afterShabbos(new Date(now.getTime() + every)))}.` : 'Last try.';
   const mins = Math.round(every / 60_000);
   const text = ok
-    ? `${bot} did not act ${mins} minutes after its last wake. Woke it again on ${group.length} items: ${what}${count}. ${next} Nothing needed from you. ${NOTICE_TAIL}`
+    ? `${missLine(bot, mins, state).replace('the item', 'these items')} Woke it again on ${group.length} items: ${what}${count}. ${next} Nothing needed from you. ${NOTICE_TAIL}`
     : `${bot}'s webhook did not accept the reminder on ${group.length} items: ${what}${count}. ${next} Nothing needed from you. ${NOTICE_TAIL}`;
   const noteId = notify(db, text, noticeLink, at);
   for (const g of group) {
@@ -410,7 +423,7 @@ async function attemptMany(db: DatabaseSync, b: Json, now: Date, send: RewakeSen
 }
 
 /** Sends reminder number `n` for the target as a wake listing just that item, logs it, tells Eric once (replacing the notice for the miss before), and restarts the clock. */
-async function attempt(db: DatabaseSync, b: Json, now: Date, send: RewakeSend, t: Target, n: number): Promise<boolean> {
+async function attempt(db: DatabaseSync, b: Json, now: Date, send: RewakeSend, t: Target, n: number, state?: RunState): Promise<boolean> {
   const at = now.toISOString();
   const asks: Json[] = t.kind === 'ask' ? (b.asks ?? []).filter((a: Json) => (JSON.parse(t.ask_ids) as string[]).includes(a?.id)) : [];
   const payload = t.kind === 'ask' && asks.length ? rewakePayload(t.bot, t.label, t.item_key, t.link, asks, n) : botRewakePayload(t.bot, t.label, t.item_key, t.link, n);
@@ -427,7 +440,7 @@ async function attempt(db: DatabaseSync, b: Json, now: Date, send: RewakeSend, t
   const what = `${t.label}${said}`;
   const mins = Math.round(every / 60_000);
   const text = ok
-    ? `${t.bot} did not act ${mins} minutes after its last wake. Woke it again on ${what}: reminder ${n} of ${MAX_RETRIES}. ${next} Nothing needed from you. ${NOTICE_TAIL}`
+    ? `${missLine(t.bot, mins, state)} Woke it again on ${what}: reminder ${n} of ${MAX_RETRIES}. ${next} Nothing needed from you. ${NOTICE_TAIL}`
     : `${t.bot}'s webhook did not accept reminder ${n} of ${MAX_RETRIES} on ${what}. ${next} Nothing needed from you. ${NOTICE_TAIL}`;
   const noteId = notify(db, text, t.link, at);
   db.prepare('UPDATE wake_targets SET retries = ?, woken_at = ?, notification_id = ?, updated_at = ? WHERE key = ?').run(n, at, noteId, at, t.key);
@@ -513,10 +526,10 @@ function lastPrWrite(db: DatabaseSync, bot: string): string {
   return row.at ?? '';
 }
 
-/** Where the bot's current silent stretch began: its latest board write, or the latest unattributed review-status write on a PR it waits on. '' when neither. */
+/** Where the bot's current silent stretch began: its latest board write, its latest ab call, or the latest unattributed review-status write on a PR it waits on. '' when none. */
 function silenceStart(db: DatabaseSync, bot: string): string {
-  const w = lastBotWrite(db, bot), p = lastPrWrite(db, bot);
-  return p > w ? p : w;
+  // Any ab call is the bot taking a turn (src/bot-activity.ts), so a bot that runs but has not written yet is not unresponsive.
+  return [lastBotWrite(db, bot), lastPrWrite(db, bot), lastAbCallAt(bot) ?? ''].reduce((a, x) => (x > a ? x : a), '');
 }
 
 function unrespondingBot(db: DatabaseSync, bot: string): string[] | null {
@@ -592,10 +605,16 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
   const at = now.toISOString();
   const due: { t: Target; n: number }[] = [];
   const exhausted: Target[] = [];
+  const calls = new Map<string, string | null | undefined>();
+  const callOf = (bot: string) => { const k = bot.toLowerCase(); if (!calls.has(k)) calls.set(k, lastAbCallAt(bot)); return calls.get(k); };
+  const stateOf = (t: Target) => runStateOf(callOf(t.bot), t.woken_at, now);
   for (const t of db.prepare(`SELECT ${TARGET_COLS} FROM wake_targets WHERE state = 'waiting' ORDER BY rowid`).all() as Target[]) {
     const acted = targetHandled(db, b, t);
     if (acted) { endTarget(db, t, 'acted', at); continue; }
-    if (inShabbos(now) || now.getTime() - Date.parse(t.woken_at) < retryMsOf(t.wake_kind)) continue;
+    const dueAt = Date.parse(t.woken_at) + retryMsOf(t.wake_kind);
+    if (inShabbos(now) || now.getTime() < dueAt) continue;
+    // Busy right now (an ab call in the last 10 minutes): hold the reminder or stuck card and check again next tick, up to MAX_BUSY_HOLD_MS.
+    if (stateOf(t) === 'busy' && now.getTime() - dueAt < MAX_BUSY_HOLD_MS) continue;
     if (t.retries >= MAX_RETRIES) exhausted.push(t);
     else due.push({ t, n: t.retries + 1 });
   }
@@ -627,7 +646,7 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
       alertNoWakeLink(db, bot as BoardBot, now);
       continue;
     }
-    await attemptMany(db, b, now, send, group);
+    await attemptMany(db, b, now, send, group, stateOf(group[0].t));
   }
 }
 
