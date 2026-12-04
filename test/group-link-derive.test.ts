@@ -21,3 +21,20 @@ test('another repo still needs its link', () => {
 test('a given link is still checked against the group', () => {
   assert.equal(groupLinkError({ group: 'ROWS-1', card_ref: 'https://linear.app/rows/issue/ROWS-2' })?.rule, 'link_mismatch');
 });
+// Every spelling of "bot-setup card" passes the group rule and is stored as "bots" (Grok Bot push card refused missing_group, Dec 4 2026).
+test('setup groups in any spelling pass and normalize to bots', () => {
+  for (const group of [null, '', '  ', 'Bots', 'SETUP', 'bots/setup', ' bots ']) {
+    const d: any = { group };
+    assert.equal(groupLinkError(d), null, JSON.stringify(group));
+    assert.equal(d.group, 'bots');
+  }
+  const none: any = {};
+  assert.equal(groupLinkError(none), null);
+  assert.equal(none.group, undefined);
+});
+test('a setup group with a PR link still needs the PR group', () => {
+  assert.equal(groupLinkError({ group: '', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/1' })?.rule, 'missing_group');
+});
+test('a made-up group is still refused', () => {
+  assert.equal(groupLinkError({ group: 'agent-board' })?.rule, 'missing_group');
+});

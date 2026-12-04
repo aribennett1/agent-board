@@ -344,7 +344,7 @@ import { applyQuietSwap, quietSwapText } from "../src/quiet-swap.ts";
 import { contextInBodyError, missingContext, missingContextError, recoverBoardContext, splitBoardContext } from "../src/comment-context.ts";
 import { carryDeclined, declinedForPr, declinedOf } from "../src/declined.ts";
 import { healAnswers, recordResponse } from "../src/answered.ts";
-import { clearNote, githubDraftOf, isRevise, isStatement, reaskItem, reraise, retireAnswerAsks, reviseAskId, carryItem, reopenForEric, replyStatusError } from "../src/card-lifecycle.ts";
+import { clearNote, githubDraftOf, isRevise, isStatement, reaskItem, retireAnswerAsks, reviseAskId, carryItem, reopenForEric, replyStatusError } from "../src/card-lifecycle.ts";
 import { relatedForSupersede } from "../src/pr-comment-card.ts";
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
 import { backfillAnswers, declinedHit, hydrateRows, isDeclinedRow, clearFailedPostOnReanchor, keepsApproved, migrateCards } from "../src/review-rows.ts";
@@ -932,10 +932,9 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (!asAssistant) adoptBot(d.raised_by);            // raised_by in the JSON names the bot too: telemetry and children carry it
   const lint = lintRaise(d, cmdName);
   if (lint) dieRefuse(2, lint.msg, lint.rule);
-  if (CHECK_ONLY) {                                  // --check also runs the re-raise lifecycle, so an answered id fails here, not on the real raise
-    const prev = (load(true).b.decisions || []).find((x) => x.id === d.id);
-    const again = prev ? reraise(structuredClone(prev), structuredClone(d)) : { ok: true };
-    if (!again.ok) dieRefuse(2, "refusing: " + d.id + " " + again.reason, again.rule);
+  if (CHECK_ONLY) {                                  // --check runs the real write's refusals too (lifecycle, cleared/archived, stored-card shape: group, link, priority), storing nothing
+    const dry = writeRaise(boardIO(), structuredClone(d), { cmd: cmdName, dryRun: true });
+    if (!dry.ok) dieRefuse(2, dry.msg, dry.rule);
   }
   if (CHECK_ONLY) { console.log(JSON.stringify({ ok: true, check: true, id: d.id, note: "passes the raise rules; nothing written. Run the same command without --check to post." })); process.exit(0); }
   await requireSameLiveDb(load(true).b);

@@ -437,7 +437,7 @@ export function postApprovalError(d: any) {
   if (perFindingErr) return perFindingErr;
   // Bot-setup cards (no group, or group "bots"/"setup") with no PR link are about the board itself, so words like
   // "PR", "comment" or "reply" there never mean a GitHub post (Grok Bot raise refused, Dec 1 8:01 PM, grok-pr-merge-blockers).
-  const isSetupCard = isBlank(d.group) || /^(?:bots|setup)$/i.test(String(d.group).trim());
+  const isSetupCard = isSetupGroup(d.group);
   if (isSetupCard && !isPrItem && !hasThumb && d.answers_comment === undefined && d.post_text === undefined) return null;
   if (!hasThumb && !asksPost) return null;
   if (Array.isArray(d.post_comments) && d.post_comments.length > 0 && !hasThumb) return null;
@@ -554,7 +554,7 @@ export const sameSha = (a: any, b: any) => {
 export const isPushCard = (d: any) => {
   // Bot-setup cards (no group, or group "bots"/"setup") are about the board itself, never a git push on a PR:
   // "grok-pr-..." ids plus "push them to the board" tripped the sha rule (Grok Bot raise refused, Dec 1 7:50 PM).
-  if (isBlank(d.group) || /^(?:bots|setup)$/i.test(String(d.group).trim())) return false;
+  if (isSetupGroup(d.group)) return false;
   const text = [d.id, d.title, d.question].filter(Boolean).join(" ");
   if (/\bpush[\s-]+hold\b/i.test(text)) return false;
   return /\bpush(?:ed)?\b/i.test(text) && (/^(?:pr|mypr):/i.test(d.group ?? "") || /#\d+|\bpr\b|\bbranch\b|\bcommit\b|\bpush\s+(?:it|now|this|the|fixes|to)\b/i.test(text));
@@ -577,17 +577,22 @@ export function parseGroup(g: any) {
 }
 // Bot-setup cards (about the bots themselves, not a ticket or PR) may leave group out, or use one of these, and may have no link.
 export const SETUP_GROUPS = new Set(["bots", "setup"]);
+// ONE test for "this is a bot-setup card": left out, null, "", any case of bots/setup, or the literal "bots/setup" the refusal text names.
+// groupLinkError used to check only undefined or exact "bots"/"setup" while the push and post rules used this looser test, so a setup
+// card with group "" / null / "Bots" passed those and was refused missing_group (Grok Bot push card, Dec 4 2026 11:51 AM ET).
+export const isSetupGroup = (g: any) => g === undefined || g === null || (typeof g === "string" && (!g.trim() || /^(?:bots|setup|bots\/setup)$/i.test(g.trim())));
 export const TICKET_OR_PR_URL = /^https:\/\/(?:linear\.app\/|github\.com\/[^/]+\/[^/]+\/pull\/)/i;
 export function groupLinkError(d: any) {
   const url = typeof d.card_ref === "string" ? d.card_ref.trim() : "";
-  if (d.group === undefined || SETUP_GROUPS.has(d.group)) {
+  if (isSetupGroup(d.group)) {
+    if (d.group !== undefined) d.group = "bots";
     // A ticket or PR link still needs its matching group; only a setup card goes without either.
     if (url && TICKET_OR_PR_URL.test(url)) return { rule: "missing_group", msg: "group is required and must be a ticket key (ROWS-1234) or a PR (#1234 or repo#1234) when card_ref is a ticket or PR link" };
     if (url && !/^https?:\/\/\S+$/i.test(url)) return { rule: "bad_link", msg: "card_ref must be an http(s) URL when set" };
     return null;
   }
   const g = parseGroup(d.group);
-  if (!g) return { rule: "missing_group", msg: "group is required and must be a ticket key (ROWS-1234) or a PR (#1234 or repo#1234), or bots/setup (or left out) for a bot-setup card" };
+  if (!g) return { rule: "missing_group", msg: "group is required and must be a ticket key (ROWS-1234) or a PR (#1234 or repo#1234), or \"bots\" (or leave group out) for a bot-setup card about the board itself, got " + JSON.stringify(d.group) };
   if (!url) {
     // The link follows from the group for a ticket or a rows-backend PR, so fill it in instead of refusing (Planner left it out, Dec 1 2026).
     const derived = g.kind === "ticket" ? "https://linear.app/rows/issue/" + g.key
@@ -716,6 +721,10 @@ export type RaiseOpts = {
   video?: (id: string) => string;
   /** A re-raise of a draft Eric declined is dropped: the CLI says so on stderr and logs it. */
   onDeclined?: (x: { repo: string; pr: number; row: Json; cardId: string | null }) => void;
+  /** `ab raise --check`: run every refusal the real write runs (cleared, archived, lifecycle, stored-card shape rules), then stop before
+   *  storing. --check used to skip raiseShapeError, so a bad group passed --check and was refused missing_group on the real raise
+   *  (Grok Bot push card, Dec 4 2026 11:51 AM ET). */
+  dryRun?: boolean;
 };
 
 /**
@@ -769,6 +778,7 @@ export function writeRaise(io: BoardIO, d: Json, o: RaiseOpts): RaiseOk | Fail {
     if (!('raised_by' in d) && k >= 0 && b.decisions[k].raised_by) d.raised_by = b.decisions[k].raised_by;
     const shape = raiseShapeError(d, o.cmd, o.statement);
     if (shape) return refuse(shape.rule, shape.msg);
+    if (o.dryRun) return { ok: true, d, stored: d, created: k < 0, unreadAnswers, updated_at: '' };
     if (o.video) d.video = o.video(d.id);
     else if (k >= 0 && typeof b.decisions[k].video === 'string') d.video = b.decisions[k].video;
     // created_at and updated_at go last, side by side. New: updated_at = created_at. Re-raise: updated_at = now,
