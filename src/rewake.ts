@@ -31,9 +31,9 @@ export { noWakeLinkCardId };
 //   A webhook that refuses still uses up a retry. After the 3rd retry and one more quiet interval: an act item raises ONE card to Eric from Grok Bot
 //   (grok-stuck-<bot>-<hash of the item>, high priority, ending in NOTICE_TAIL; raising it again is a no-op); an fyi item gets a last notice.
 // - A bot that is not taking turns at all is not re-woken forever. After 2 delivered wakes (webhook 200: bot_wake_log ok = 1 or wake_outbox 'completed', which mean
-//   delivered, never acted) with no board write by THAT bot since (unrespondingBot), runRetries stops re-waking it and raises ONE card, grok-unresponsive-<bot>, listing
+//   delivered, never acted) with no board write by THAT bot since (unrespondingBot, from silenceStart), runRetries stops re-waking it and raises ONE card, grok-unresponsive-<bot>, listing
 //   its waiting items and last delivery times; the per-item grok-stuck cards for it are folded into that card. Its targets stay waiting. The card closes by itself
-//   once the bot writes again (closeRecovered), and the same id can be raised again if it goes silent again. A bot that writes on other items is not unresponsive.
+//   once the bot writes again (closeRecovered). A card Eric answered (a board ask on decision:<id>, even as a closed-card note) stays answered while the bot stays silent; if it writes and goes silent again the same id is raised again, quoting his last answer. A bot that writes on other items is not unresponsive.
 // - A missing webhook fails loudly once per bot (grok-no-wake-link-<slug>) and does not burn retries or raise a stuck card; targets stay waiting until the link exists.
 // - A PR comment item is also proved from pr-watch's own poll (src/pr-watch.ts settleProof: a later thread reply by Eric's account, or board proof for that comment; a failed
 //   check only when that same check is passing; a new commit is never itself completion),
@@ -513,23 +513,41 @@ function lastPrWrite(db: DatabaseSync, bot: string): string {
   return row.at ?? '';
 }
 
+/** Where the bot's current silent stretch began: its latest board write, or the latest unattributed review-status write on a PR it waits on. '' when neither. */
+function silenceStart(db: DatabaseSync, bot: string): string {
+  const w = lastBotWrite(db, bot), p = lastPrWrite(db, bot);
+  return p > w ? p : w;
+}
+
 function unrespondingBot(db: DatabaseSync, bot: string): string[] | null {
   if (bot === 'Grok Bot') return null;
-  const w = lastBotWrite(db, bot), p = lastPrWrite(db, bot);
-  const d = deliveredWakes(db, bot, p > w ? p : w);
+  const d = deliveredWakes(db, bot, silenceStart(db, bot));
   return d.length >= UNRESPONSIVE_AFTER ? d : null;
 }
 
-/** One card per silent bot (a refresh of its context if it is already open, a reopen if it was closed), then the bot's per-item stuck cards fold into it. */
-function raiseUnresponsive(db: DatabaseSync, bot: string, delivered: string[], now: Date): void {
+/** Eric's latest ask on a card (board asks plus pruned archive_asks): `at` of the latest ask of any kind, and the text of his latest 'answer' (else the latest ask), unwrapped from a closed-card note. undefined when he never said anything. */
+function lastEricAnswer(db: DatabaseSync, cardId: string): { at: string; text: string } | undefined {
+  let archived: Json[] = [];
+  try { archived = (db.prepare('SELECT json FROM archive_asks WHERE item_key = ?').all(`decision:${cardId}`) as { json: string }[]).map((r) => JSON.parse(r.json)); } catch { /* no archive yet */ }
+  const asks = [...(boardDoc(db).asks ?? []), ...archived].filter((a: Json) => a?.item_key === `decision:${cardId}` && a.at).sort((a: Json, b: Json) => String(a.at).localeCompare(String(b.at)));
+  const latest = asks.at(-1), answer = asks.findLast((a: Json) => a.kind === 'answer') ?? latest;
+  return latest && { at: String(latest.at), text: String(answer.text ?? '').replace(/^[\s\S]*?verbatim:\n/, '') };
+}
+
+/** One card per silent bot (a refresh of its context if it is already open, a reopen if it was closed), then the bot's per-item stuck cards fold into it.
+ *  `since` is where the silent stretch began. A card Eric answered stays answered for that stretch; only once the bot has written since is it raised again, quoting his last answer. */
+function raiseUnresponsive(db: DatabaseSync, bot: string, delivered: string[], since: string, now: Date): void {
   const id = unresponsiveCardId(bot);
   const keys = (db.prepare("SELECT item_key FROM wake_targets WHERE state = 'waiting' AND lower(bot) = ? ORDER BY rowid").all(bot.toLowerCase()) as { item_key: string }[]).map((r) => clip(r.item_key, 45));
   const shown = keys.slice(0, 4).join(', ') + (keys.length > 4 ? ` and ${keys.length - 4} more` : '');
   const last = delivered.slice(-3).map((a) => etTime(new Date(a))).join(', ');
-  const context = `${bot} was woken ${delivered.length} times and every webhook said 200, but it has written nothing on the board since. Re-waking it is paused.\n\nStill waiting on: ${shown}.\n\nLast delivered wakes: ${last}.\n\n${NOTICE_TAIL}`;
   const open = openCard(db, id);
+  const said = lastEricAnswer(db, id);
+  if (!open && said && said.at > since) return; // Eric answered this silent stretch: keep his answer, do not ask again
+  const before = said ? `Last time, at ${etTime(new Date(said.at))}, you answered: "${clip(said.text, 120)}".\n\n` : '';
+  const context = `${bot} was woken ${delivered.length} times and every webhook said 200, but it has written nothing on the board since. Re-waking it is paused.\n\nStill waiting on: ${shown}.\n\nLast delivered wakes: ${last}.\n\n${before}${NOTICE_TAIL}`;
   if (open?.context === context) return;
-  if (!open) forgetClosedCard(db, id, now); // an answered card is never restored, so a closed one is dropped and raised fresh
+  if (!open) forgetClosedCard(db, id, now); // the bot has written since any answer, so the closed card is dropped and raised fresh
   const r = writeCard(db, {
     id, raised_by: 'Grok Bot', priority: 'high', title: clip(`${bot} is not taking turns`, 60), context,
     question: `Can you get ${bot} taking turns again?`,
@@ -587,7 +605,7 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
     const delivered = unrespondingBot(db, bot);
     if (!delivered) continue;
     silent.add(bot.toLowerCase());
-    raiseUnresponsive(db, bot, delivered, now);
+    raiseUnresponsive(db, bot, delivered, silenceStart(db, bot), now);
   }
   for (const t of exhausted) {
     if (silent.has(t.bot.toLowerCase())) continue;

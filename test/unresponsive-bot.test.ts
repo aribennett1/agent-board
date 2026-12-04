@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { open } from '../src/db.ts';
 import { sendWake, recordWakeTarget, NOTICE_TAIL, type WakeTarget } from '../src/bot-wake.ts';
 import { postNotice } from '../src/notices.ts';
+import { closedCardNote } from '../src/card-lifecycle.ts';
 import { runRewakes, stuckCardId, unresponsiveCardId, REWAKE_AFTER_MS, type BotRewakePayload, type RewakePayload } from '../src/rewake.ts';
 
 // A bot whose webhook says 200 but never takes a turn (Dec 3, 2026): after 2 delivered wakes with no board write by that bot, re-waking stops and
@@ -29,6 +30,8 @@ function setup() {
     cards: (prefix: string) => (board().decisions as Json[]).filter((d) => d.id.startsWith(prefix)),
     putCard: (d: Json) => { const b = board(); b.decisions.push({ question: 'Q?', options: [], title: d.id, ...d }); db.prepare("UPDATE ui_doc SET json = ? WHERE key = 'board'").run(JSON.stringify(b)); },
     wake: (at: number, targets: WakeTarget[] = [PR(9027)], bot = 'engineer') => sendWake({ db, send: async () => true, payload: {}, task: 'pr-watch', bot, at: iso(at), refs: targets.map((t) => t.item_key), okLine: 'ok', failLine: 'fail', targets }),
+    ask: (a: Json) => { const b = board(); b.asks.push(a); db.prepare("UPDATE ui_doc SET json = ? WHERE key = 'board'").run(JSON.stringify(b)); },
+    answerCard: (at: number) => { const b = board(); b.decisions.find((d: Json) => d.id === ENG).answer = { answered_by: 'eric', answered_at: iso(at), answer_label: "I'll restart it" }; db.prepare("UPDATE ui_doc SET json = ? WHERE key = 'board'").run(JSON.stringify(b)); },
     targets: () => db.prepare('SELECT * FROM wake_targets ORDER BY rowid').all() as Json[],
   };
 }
@@ -144,4 +147,66 @@ test('only one delivered wake and no writes: the normal reminder still goes out'
   await e.run(T0 + STEP);
   assert.equal(e.sent.length, 1);
   assert.equal(e.cards('grok-unresponsive-').length, 0);
+});
+
+// Eric's answer on the unresponsive card sticks while the bot stays silent (Dec 3, 2026: he was asked 3 times).
+const silent = async (e: ReturnType<typeof setup>) => { await e.wake(T0); await e.run(T0 + STEP); await e.run(T0 + 2 * STEP); };
+const ASKED = T0 + 2 * STEP + MIN;
+const said = (kind: string, text: string) => ({ id: `${ENG}:answer`, at: iso(ASKED), item_key: `decision:${ENG}`, kind, text });
+
+test('Eric answers the open card and the bot stays silent: the answered card stays, is not reopened, and no wake goes out', async () => {
+  const e = setup();
+  await silent(e);
+  e.answerCard(ASKED);
+  e.ask(said('answer', "I'll restart it"));
+  const sent = e.sent.length;
+  for (let n = 3; n <= 6; n++) await e.run(T0 + n * STEP);
+
+  const cards = e.cards(ENG);
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].answer.answered_by, 'eric');
+  // Only his answer itself is followed up (ask.rewake on the card); the waiting PR is not re-woken.
+  assert.deepEqual(e.sent.slice(sent).filter((p) => p.item_key !== `decision:${ENG}`), []);
+});
+
+test('his answer on a closed card, stored as a closed-card note, counts the same', async () => {
+  const e = setup();
+  await silent(e);
+  e.answerCard(ASKED);
+  e.ask(said('note', closedCardNote({ id: ENG, title: 'Engineer is not taking turns' }, "I'll restart it")));
+  await e.run(T0 + 3 * STEP);
+  await e.run(T0 + 4 * STEP);
+  assert.equal(e.cards(ENG).length, 1);
+  assert.equal(e.cards(ENG)[0].answer.answered_by, 'eric');
+});
+
+test('after his answer the bot writes and goes silent again: the card is reopened and quotes what he said', async () => {
+  const e = setup();
+  await silent(e);
+  e.answerCard(ASKED);
+  e.ask(said('answer', "I'll restart it"));
+  await e.run(T0 + 3 * STEP);
+  postNotice(e.db, { bot: 'Engineer', text: 'Back, looking at it.', at: iso(T0 + 3 * STEP + MIN) });
+  await e.run(T0 + 4 * STEP);
+  await e.run(T0 + 5 * STEP);
+  await e.run(T0 + 6 * STEP);
+  const [card, ...more] = e.cards(ENG);
+  assert.equal(more.length, 0);
+  assert.equal(card.answer, undefined, 'reopened');
+  assert.match(card.context, /you answered: "I'll restart it"\./);
+  assert.ok(card.context.endsWith(NOTICE_TAIL));
+});
+
+test('a script auto-close (the bot recovered, no ask from Eric) then silence again: reopened with no "you answered" line', async () => {
+  const e = setup();
+  await silent(e);
+  postNotice(e.db, { bot: 'Engineer', text: 'Back, looking at it.', at: iso(ASKED) });
+  await e.run(T0 + 3 * STEP);
+  assert.equal(e.cards(ENG)[0].answer.answered_by, 'script');
+  await e.run(T0 + 4 * STEP);
+  await e.run(T0 + 5 * STEP);
+  await e.run(T0 + 6 * STEP);
+  const [card] = e.cards(ENG);
+  assert.equal(card.answer, undefined, 'reopened');
+  assert.doesNotMatch(card.context, /you answered/);
 });
