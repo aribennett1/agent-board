@@ -145,7 +145,10 @@ export function splitLongParagraphs(text: string): string {
   }).join('\n\n');
 }
 function splitDetailText(t: any): any[] {
-  if (typeof t !== 'string' || visibleLen(t.trim()) <= PARA_MAX || t.includes('```') || /\n/.test(t.trim())) return [t];
+  if (typeof t !== 'string' || visibleLen(t.trim()) <= PARA_MAX || t.includes('```')) return [t];
+  // A multi-line entry keeps its lines; only its over-long paragraphs split, like context (Planner raise refused for a
+  // 308-char paragraph inside a multi-line details[2], Dec 4 2026 11:48 AM ET).
+  if (/\n/.test(t.trim())) return [splitLongParagraphs(t)];
   const chunks = sentenceChunks(t.trim());
   return chunks.length > 1 ? chunks : [t];
 }

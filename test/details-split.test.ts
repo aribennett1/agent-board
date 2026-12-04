@@ -22,3 +22,9 @@ test('over-long details string entry splits into several entries', () => {
 test('short entries stay as they are', () => {
   assert.deepEqual(splitLongDetails(['a b c', { label: 'x', items: ['y'] }]), ['a b c', { label: 'x', items: ['y'] }]);
 });
+
+test('multi-line details string splits its over-long paragraph instead of being refused', () => {
+  const out = splitLongDetails(['Intro line\n' + long]);
+  assert.equal(out.length, 1);
+  assert.deepEqual(textBlockProblems({ details: out }), []);
+});
