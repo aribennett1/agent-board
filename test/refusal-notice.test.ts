@@ -26,11 +26,31 @@ const fresh = () => {
 const bad = (id: string) => JSON.stringify({ id, title: 'Checkout image compression', context: 'Short.', options: [], priority: 'medium' });
 const notices = (dbPath: string) => open(dbPath).prepare("SELECT bot, text FROM ui_notifications WHERE text LIKE '%refused by the linter%' ORDER BY id").all() as { bot: string; text: string }[];
 
-test('a refused raise exits non-zero and posts one notice naming the bot and rule', () => {
+test('a first lint refusal is quiet: exits 2, tells the bot to fix and retry, no notice', () => {
   const db = fresh();
   const r = ab(db, 'Planner', 'raise', '--bot', 'Planner', bad('planner-bad-1'));
-  assert.notEqual(r.code, 0);
+  assert.equal(r.code, 2);
   assert.match(r.stderr, /NOT POSTED/);
+  assert.match(r.stderr, /First lint refusal: fix it and run the same command again/);
+  assert.equal(notices(db).length, 0);
+});
+
+test('a lint write that succeeds resets the strike, so the next refusal is quiet again', () => {
+  const db = fresh();
+  ab(db, 'Planner', 'raise', '--bot', 'Planner', bad('planner-bad-1'));
+  const ok = ab(db, 'Planner', 'say', '--bot', 'Planner', '--text', 'Finished the plan for the vendor contract checkout screen and posted it on the ticket for review today.');
+  assert.equal(ok.code, 0, ok.stderr);
+  const r = ab(db, 'Planner', 'raise', '--bot', 'Planner', bad('planner-bad-2'));
+  assert.match(r.stderr, /First lint refusal/);
+  assert.equal(notices(db).length, 0);
+});
+
+test('a second refusal in a row posts one notice naming the bot and rule', () => {
+  const db = fresh();
+  ab(db, 'Planner', 'raise', '--bot', 'Planner', bad('planner-bad-1'));
+  const r = ab(db, 'Planner', 'raise', '--bot', 'Planner', bad('planner-bad-1'));
+  assert.equal(r.code, 2);
+  assert.doesNotMatch(r.stderr, /First lint refusal/);
   const n = notices(db);
   assert.equal(n.length, 1);
   assert.equal(n[0].bot, 'Grok Bot');
@@ -40,20 +60,20 @@ test('a refused raise exits non-zero and posts one notice naming the bot and rul
   assert.doesNotMatch(n[0].text, /NOT POSTED/);
 });
 
-test('a second refusal for the same bot within the hour adds no notice; another bot gets its own', () => {
+test('repeat loud refusals for the same bot within the hour add no notice; another bot gets its own', () => {
   const db = fresh();
-  ab(db, 'Planner', 'raise', '--bot', 'Planner', bad('planner-bad-1'));
-  const again = ab(db, 'Planner', 'raise', '--bot', 'Planner', bad('planner-bad-2'));
-  assert.notEqual(again.code, 0);
+  for (const i of [1, 2, 3, 4]) ab(db, 'Planner', 'raise', '--bot', 'Planner', bad('planner-bad-' + i));
   assert.equal(notices(db).length, 1);
+  ab(db, 'QA', 'raise', '--bot', 'QA', bad('qa-bad-1'));
   ab(db, 'QA', 'raise', '--bot', 'QA', bad('qa-bad-1'));
   const n = notices(db);
   assert.equal(n.length, 2);
   assert.match(n[1].text, /^QA's card/);
 });
 
-test('a refused say also notifies', () => {
+test('a refused say also notifies on the second refusal in a row', () => {
   const db = fresh();
+  ab(db, 'Engineer', 'say', '--bot', 'Engineer', '--text', 'no');
   const r = ab(db, 'Engineer', 'say', '--bot', 'Engineer', '--text', 'no');
   assert.notEqual(r.code, 0);
   const n = notices(db);

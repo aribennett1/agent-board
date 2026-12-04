@@ -6,7 +6,8 @@
 //
 //   ab raise --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> '<json>' | ab raise --bot Planner < decision.json
 //    ab raise --check --bot ... '<json>': lint only. Prints {"ok":true,"check":true} or {"ok":false,"rule","error"} (exit 1);
-//      writes nothing, wakes nobody, no refusal notice. Run it first on every raise and fix every error before the real raise.
+//      writes nothing, wakes nobody, no refusal notice. Optional: a bot's first lint refusal (exit 2) is quiet too, so just raise and
+//      fix any error it prints; a second lint refusal in a row from the same bot wakes Grok Bot and notifies Eric.
 //     Stored fields: id, title, context, question, ... ("link" is card-only: it fills card_ref).
 //     The user must understand the card cold, so raise refuses (exit 2, board untouched) a card that does not say what it is about:
 //     "context" (required, shown first): short paragraphs or bullets, each 3 lines or fewer (~280 chars), total 800 or fewer,
@@ -421,7 +422,37 @@ const refusalWake = (msg, rule) => { reportFailureDetached({ kind: "refusal", re
 // card shape mistake never reaches Eric's feed or wakes triage (Engineer raise refused 3 times on Dec 2 2026, 10:15 AM ET).
 // say/notify/reply take --check too (Grok Bot say refused for "unexpected argument --check", Dec 2 2026 11:50 AM ET).
 const CHECK_ONLY = ["raise", "assistant", "slack-draft", "say", "notify", "reply"].includes(process.argv[2]) && process.argv.slice(3).includes("--check");
-const die = (code, msg, rule) => { if (CHECK_ONLY) { console.error("ab: " + msg); console.log(JSON.stringify({ ok: false, check: true, rule: rule ?? null, error: msg })); process.exit(code === 0 ? 0 : 1); } if (rule) { setRefusalRule(rule); refusalWake(msg, rule); } console.error("ab: " + msg); if (rule && code === 2) refusalNotice(msg, rule); process.exit(code); };
+// A bot's FIRST lint refusal (exit 2 with a rule, on a write a bot lints) is quiet: the bot gets the error and fixes it in the same run,
+// with no Grok Bot wake and no notice to Eric. A second lint refusal in a row from the same bot (no successful lint write in between,
+// within STRIKE_MS) wakes and notifies as before. Lets bots skip the separate --check step without a bad card costing a triage run
+// (Eric, Dec 4 2026, card grok-drop-check-quiet-refusal: "Yes, do both").
+const LINT_CMDS = ["raise", "assistant", "slack-draft", "say", "notify", "reply"];
+const STRIKE_MS = 30 * 60_000;
+const strikeFile = () => {
+  const bot = process.env.AGENT_BOT?.trim();
+  if (!bot || !BOARD_BOTS.has(bot) || !LINT_CMDS.includes(cmd)) return null;
+  return path.join(path.dirname(DB_PATH), "lint-strikes", bot.replace(/[^\w-]+/g, "_"));
+};
+function firstLintStrike() {
+  try {
+    const f = strikeFile(); if (!f) return false;
+    let prior = 0; try { prior = fs.statSync(f).mtimeMs; } catch { /* none */ }
+    if (prior && Date.now() - prior < STRIKE_MS) { fs.rmSync(f, { force: true }); return false; }
+    fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, new Date().toISOString() + " " + cmd + "\n");
+    return true;
+  } catch { return false; }
+}
+if (!CHECK_ONLY) process.on("exit", (c) => { if (c === 0) { try { const f = strikeFile(); if (f) fs.rmSync(f, { force: true }); } catch { /* ignore */ } } });
+const QUIET_TAIL = "First lint refusal: fix it and run the same command again now. Nobody was woken or pinged; a second refusal in a row wakes Grok Bot and pings Eric.";
+const die = (code, msg, rule) => {
+  if (CHECK_ONLY) { console.error("ab: " + msg); console.log(JSON.stringify({ ok: false, check: true, rule: rule ?? null, error: msg })); process.exit(code === 0 ? 0 : 1); }
+  const quiet = !!rule && code === 2 && firstLintStrike();
+  if (rule) { setRefusalRule(rule); if (!quiet) refusalWake(msg, rule); }
+  console.error("ab: " + msg);
+  if (quiet) console.error("ab: " + QUIET_TAIL);
+  else if (rule && code === 2) refusalNotice(msg, rule);
+  process.exit(code);
+};
 const notPostedMsg = (msg) => /^NOT POSTED\b/.test(msg) ? msg : "NOT POSTED: " + msg;
 const dieRefuse = (code, msg, rule) => die(code, notPostedMsg(msg), rule);
 // The board decides whether a bot posted: re-read the row after the write (src/bot-posts.ts). Unreadable: NOT POSTED, non-zero exit.
