@@ -3,7 +3,7 @@ import { ID_RE } from './raise-core.ts';
 // Shared item-key and `ab say --ref` parsing, used by the CLI and by docs/BOT-RULES.md (via src/bot-rules.ts).
 // A wake names each item with one of these keys; bots paste that same key as `ab say --ref` or `ab reply`.
 
-export const ITEM_KEY_KINDS = ['decision', 'ticket', 'pr', 'mypr', 'waiting', 'page', 'prc', 'chk', 'rev', 'attn', 'failure'] as const;
+export const ITEM_KEY_KINDS = ['decision', 'ticket', 'pr', 'mypr', 'waiting', 'page', 'prc', 'chk', 'rev', 'attn', 'failure', 'resource'] as const;
 export type ItemKeyKind = (typeof ITEM_KEY_KINDS)[number];
 
 /** `decision:<id>`, `pr:<repo>/<n>`, `prc:<repo>/<n>:<comment>`, `chk:<repo>/<n>:<name>`, and the other kinds in ITEM_KEY_KINDS. */

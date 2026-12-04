@@ -84,6 +84,14 @@ test('parseSayRef accepts urls, card ids and wake keys, and normalizes decision:
   assert.equal(isItemKey('qa-known'), false);
 });
 
+test('every wake item key a producer emits passes ab say --ref (resource-watch woke Grok Bot with resource:mem, refused bad_ref, Dec 4 2026)', () => {
+  // Producers outside src/ (eric-skills/ops/resource-watch-wake.mjs) build keys by hand; the proof line they print must be postable.
+  for (const key of ['resource:mem', 'resource:cpu', 'failure:refusal:Grok-Bot:notify', 'pr:rows-backend/1917', 'chk:rows-backend/1917:Tests', 'ticket:ROWS-1']) {
+    assert.notEqual(parseSayRef(key).kind, 'bad', key);
+  }
+  for (const kind of ITEM_KEY_KINDS) assert.equal(parseSayRef(`${kind}:x1`).kind === 'bad', false, kind);
+});
+
 test('namesComment treats a prc: wake key as naming that comment', () => {
   const url = 'https://github.com/ROWSHR/rows-backend/pull/1917#discussion_r31';
   assert.equal(namesComment('prc:rows-backend/1917:31', url, '31', 1917), true);
