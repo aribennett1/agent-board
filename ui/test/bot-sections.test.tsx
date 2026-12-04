@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Conversation, SECTION_ORDER, scrollToTop } from "../src/Conversation";
+import { Conversation, SECTION_ORDER } from "../src/Conversation";
 import { buildTopics } from "../src/topics";
 import type { Board, Decision } from "../src/data/types";
 
@@ -72,30 +72,23 @@ describe("Conversation grouped by asking bot", () => {
   });
 });
 
-describe("scrolls to the top when he sends", () => {
-  it("an option click, own words and the dismissed card all jump to the top", async () => {
-    const spy = vi.spyOn(window, "scrollTo").mockImplementation(() => undefined);
-    const onAnswerDecision = vi.fn();
-    show(board([d("planner-a"), d("planner-b")]), { onAnswerDecision });
-    const first = document.querySelector<HTMLElement>('[data-topic="decision:planner-a"]')!;
-    await act(async () => fireEvent.click(within(first).getByRole("button", { name: "Yes" })));
-    expect(onAnswerDecision).toHaveBeenCalledOnce();
-    expect(spy).toHaveBeenCalledWith(0, 0);
-    spy.mockClear();
-    const second = document.querySelector<HTMLElement>('[data-topic="decision:planner-b"]')!;
-    fireEvent.change(within(second).getByLabelText(/own words|Your answer/), { target: { value: "Do it differently" } });
-    await act(async () => fireEvent.click(within(second).getByRole("button", { name: /^Send to Planner/ })));
-    expect(spy).toHaveBeenCalledWith(0, 0);
-  });
-
-  it("scrollToTop also resets the main content pane", () => {
-    const content = document.createElement("div");
-    content.className = "content";
-    content.scrollTo = vi.fn() as never;
-    document.body.appendChild(content);
-    scrollToTop();
-    expect(content.scrollTo).toHaveBeenCalledWith(0, 0);
-    content.remove();
+describe("scrolls to the next card from the same bot when he sends", () => {
+  it("an option click or own words bring up the next card in that section; the last one stays put", async () => {
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => (cb(0), 0));
+    const top = vi.spyOn(window, "scrollTo").mockImplementation(() => undefined);
+    const by = vi.spyOn(window, "scrollBy").mockImplementation(() => undefined);
+    show(board([d("planner-a"), d("planner-b"), d("engineer-a")]));
+    const card = (id: string) => document.querySelector<HTMLElement>(`[data-topic="decision:${id}"]`)!;
+    vi.spyOn(card("planner-b"), "getBoundingClientRect").mockReturnValue({ top: 500 } as DOMRect);
+    await act(async () => fireEvent.click(within(card("planner-a")).getByRole("button", { name: "Yes" })));
+    expect(by).toHaveBeenCalledOnce();
+    expect(by).toHaveBeenCalledWith({ top: 492, behavior: "instant" });
+    by.mockClear();
+    fireEvent.change(within(card("planner-b")).getByLabelText(/own words|Your answer/), { target: { value: "Do it differently" } });
+    await act(async () => fireEvent.click(within(card("planner-b")).getByRole("button", { name: /^Send to Planner/ })));
+    expect(by).not.toHaveBeenCalled();
+    expect(top).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
   });
 });
 

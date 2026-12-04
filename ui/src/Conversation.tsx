@@ -576,14 +576,22 @@ function loadCollapsed(): string[] {
   }
 }
 
-// Answering a card removes it from the page, so go back to the top the moment he sends.
-export function scrollToTop() {
-  try {
-    window.scrollTo?.(0, 0);
-    document.querySelector(".content")?.scrollTo?.(0, 0);
-  } catch {
-    // jsdom and old browsers: nothing to scroll
-  }
+// Answering a card takes it off the page, so bring up the next card from the same bot, just below the pinned In flight band.
+// No next card in that section: stay put (Eric, Dec 3 2026: "If an agent has no more cards, just don't move").
+export function scrollToNextCard(topicKey: string) {
+  const cards = (section: Element) => [...section.querySelectorAll("[data-topic]")].filter((el) => !el.closest(".topic-group"));
+  const cur = [...document.querySelectorAll("[data-topic]")].find((el) => el.getAttribute("data-topic") === topicKey);
+  const section = cur?.closest("[data-bot-section]");
+  if (!cur || !section) return;
+  const list = cards(section);
+  const next = list[list.indexOf(cur) + 1];
+  if (!next) return;
+  // Wait for React to drop the answered card, so the gap it leaves is already closed when we measure.
+  requestAnimationFrame(() => {
+    if (!next.isConnected) return;
+    const band = document.querySelector(".inflight")?.getBoundingClientRect().bottom ?? 0;
+    window.scrollBy?.({ top: next.getBoundingClientRect().top - Math.max(0, band) - 8, behavior: "instant" as ScrollBehavior });
+  });
 }
 
 function BotSection({ name, open, collapsed, onToggle, topics, card, reviewKey }: { name: string; open: number; collapsed: boolean; onToggle: () => void; topics: Topic[]; card: (t: Topic, row?: boolean) => ReactNode; reviewKey?: (t: Topic) => ReviewKey | undefined }) {
@@ -674,11 +682,11 @@ export function Conversation({ topics, onOpen, briefs, details, chrome, reviewKe
   const [sentAt, setSentAt] = useState<Record<string, string>>({});
   const [sentTo, setSentTo] = useState<Record<string, string>>({});
   const [collapsed, setCollapsed] = useState<string[]>(loadCollapsed);
-  const markSent = (uid: string, text: string, to?: string) => {
+  const markSent = (topicKey: string) => (uid: string, text: string, to?: string) => {
     setSent((s) => ({ ...s, [uid]: text }));
     setSentAt((s) => ({ ...s, [uid]: new Date().toISOString() }));
     if (to) setSentTo((s) => ({ ...s, [uid]: to }));
-    scrollToTop();
+    scrollToNextCard(topicKey);
   };
   const threadsOf = (t: Topic) => t.keys.map((k) => details?.[k]?.thread).filter(Boolean);
   const holds = (t: Topic) => (q: TopicQuestion) => sentHolds(q, sent, sentAt, threadsOf(t));
@@ -696,7 +704,7 @@ export function Conversation({ topics, onOpen, briefs, details, chrome, reviewKe
   const card = (t: Topic, row?: boolean) => {
     const k = row ? reviewKey?.(t) : undefined;
     const qa = row ? { dev: k ? authorOf(k) : "–", pr: k?.number !== undefined ? `#${k.number}` : "–" } : undefined;
-    return <TopicCard key={t.key} qa={qa} t={t} a={a} onOpen={onOpen} sent={sent} sentTo={sentTo} markSent={markSent} holds={holds(t)} brief={briefs?.[t.key]} detail={details?.[t.key] ?? t.keys.map((k) => details?.[k]).find(Boolean)} chrome={chrome} />;
+    return <TopicCard key={t.key} qa={qa} t={t} a={a} onOpen={onOpen} sent={sent} sentTo={sentTo} markSent={markSent(t.key)} holds={holds(t)} brief={briefs?.[t.key]} detail={details?.[t.key] ?? t.keys.map((k) => details?.[k]).find(Boolean)} chrome={chrome} />;
   };
   const nameOf = (t: Topic) => t.raisedBy ?? UNKNOWN;
   const doneInfo = useDoneInfo();
