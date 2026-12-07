@@ -376,6 +376,28 @@ CREATE TABLE IF NOT EXISTS review_decisions (
 CREATE INDEX IF NOT EXISTS review_decisions_ts ON review_decisions(ts);
 CREATE INDEX IF NOT EXISTS review_decisions_pr ON review_decisions(repo, pr, row_id);
 
+-- Per-turn token cost (src/turn-costs.ts, schema v8): one row per bot_turns row whose turn started in a recomputed window.
+-- Joined deterministically from provider_usage_events (one row per model step) by conversation id and the bot's ab call
+-- times; see docs/telemetry.md "Turn costs". cost_cents is the provider-reported value (chargedCents), never the bill.
+-- shared_request 1: another bot_turns row with the same session + run id carries the cost (this row is 0, never double counted).
+CREATE TABLE IF NOT EXISTS bot_turn_costs (
+  turn_id INTEGER PRIMARY KEY,                 -- bot_turns.id
+  bot TEXT NOT NULL,
+  session_id TEXT,
+  invocation_id TEXT NOT NULL,
+  steps INTEGER NOT NULL DEFAULT 0,            -- provider usage rows (model steps) assigned to the turn
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+  cost_cents REAL NOT NULL DEFAULT 0,
+  first_step_at TEXT,
+  last_step_at TEXT,
+  shared_request INTEGER NOT NULL DEFAULT 0 CHECK (shared_request IN (0, 1)),
+  computed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS bot_turn_costs_bot ON bot_turn_costs(bot);
+
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (1, 'events, provider datasets, collector state, health');
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (2, 'provider tables from verified schemas: natural keys + revisions; collector run metrics');
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (3, 'bot turns (state changed per turn), QA review criteria and escapes');
@@ -383,3 +405,4 @@ INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (4, 'board auto-p
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (5, 'box resource-alert verdicts (spike_verdicts)');
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (6, 'review decisions: Don''t post declines and suppressed re-raises (review_decisions)');
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (7, 'QA finding survival ledger (qa_findings)');
+INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (8, 'per-turn token cost (bot_turn_costs)');

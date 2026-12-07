@@ -14,6 +14,7 @@ import { emit, hashOf, openTelemetryDb, telemetryDbPath } from './telemetry.ts';
 import { AuthExpired, credPath, loadCredentials } from './cursor-auth.ts';
 import { CursorApiError, dashboardRequest, type RetryOpts } from './cursor-api.ts';
 import { lessonCommitEvents, repeatedMissEvents } from './learning-telemetry.ts';
+import { computeTurnCosts, type TurnCostSummary } from './turn-costs.ts';
 
 type FetchLike = typeof fetch;
 export const COLLECTOR = 'cursor';
@@ -736,9 +737,29 @@ export function withLock<T>(fn: () => Promise<T>): Promise<T | null> {
   return fn().finally(() => { try { unlinkSync(p); } catch { /* ignore */ } });
 }
 
-export type PassResult = { ran: string[]; results: RunResult[]; skipped?: string };
+export type PassResult = { ran: string[]; results: RunResult[]; skipped?: string; turnCosts?: TurnCostSummary };
 
-export async function runPass(what: { quota?: boolean; detail?: boolean; due?: boolean; backfillDays?: number }, deps: CollectorDeps = {}): Promise<PassResult> {
+/** How far back each hourly pass recomputes per-turn costs: provider rows can arrive hours late (lookback and sweeps). */
+export const TURN_COST_DAYS = 3;
+
+/** Per-turn cost from rows already stored (no API call). The summary goes to collector_state endpoint 'turn_costs'. */
+function turnCosts(c: Ctx, w: { since: string; until: string }): TurnCostSummary | null {
+  const now = iso(c.now());
+  try {
+    const sum = computeTurnCosts(c.db, { ...w, agentNames: (c.deps.agentNames ?? defaultAgentNames)(), now: c.now });
+    putState(c.db, 'turn_costs', { last_attempt_at: now, last_success_at: now, coverage_start: w.since, coverage_end: w.until, extra: { last: sum } });
+    emit({ source: 'collector', kind: 'turn_costs', outcome: 'ok', work_category: 'ops_maintenance', value_kind: 'inferred',
+      metrics: { turns: sum.turns, costed_turns: sum.costed_turns, steps: sum.steps, steps_assigned: sum.steps_assigned, session_cents: sum.session_cents, assigned_cents: sum.assigned_cents } });
+    return sum;
+  } catch (e) {
+    const msg = (e as Error)?.message?.split('\n')[0].slice(0, 200) ?? 'error';
+    putState(c.db, 'turn_costs', { last_attempt_at: now, last_error: msg });
+    emit({ source: 'collector', kind: 'turn_costs', outcome: 'error', work_category: 'ops_maintenance', meta: { error: msg } });
+    return null;
+  }
+}
+
+export async function runPass(what: { quota?: boolean; detail?: boolean; due?: boolean; backfillDays?: number; turnCosts?: { since: string; until: string } }, deps: CollectorDeps = {}): Promise<PassResult> {
   const out: PassResult = { ran: [], results: [] };
   let c: Ctx;
   try {
@@ -795,6 +816,12 @@ export async function runPass(what: { quota?: boolean; detail?: boolean; due?: b
       let n = 0;
       for (const e of [...events, ...repeatedMissEvents()]) if (emit(e)) n++;
       putState(c.db, 'learning', { cursor: head ?? st.cursor, last_attempt_at: iso(now), last_success_at: iso(now), extra: { last_events: n } });
+    }
+    if (what.turnCosts || (what.due && due('turn_costs', 3600))) {
+      out.ran.push('turn_costs');
+      const w = what.turnCosts ?? { since: iso(now - TURN_COST_DAYS * DAY), until: iso(now) };
+      const sum = turnCosts(c, w);
+      if (sum) out.turnCosts = sum;
     }
     if (what.due && due('retention', 86400)) {
       out.ran.push('retention');

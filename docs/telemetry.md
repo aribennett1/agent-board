@@ -81,6 +81,25 @@ When summing durations, costs or counts, a report must pick **one** level: `even
 
 `attribution` is `exact` only when the value comes from an explicit identifier (args, git, a URL or item key). It is `correlated` when only a naming convention ties it (`engineer-pr-2104-…` card ids) or a checkout location does. Otherwise it is `unknown`.
 
+## Turn costs (bot_turn_costs, schema v8)
+
+What each bot turn cost, so the weekly checkup can show what empty turns cost. Built by `src/turn-costs.ts` from rows
+already stored: no API call, no AI. The collector recomputes the last 3 days once an hour (job `turn_costs`); backfill
+with `bin/usage-collect.mjs --turn-costs <sinceISO> [untilISO]`. Read it with `bin/telemetry-report.mjs turn-costs`.
+
+- Turn: a `bot_turns` row (one bot + CURSOR_REQUEST_ID, seen through its ab calls). Empty turn: `changed_since_prev_turn = 0`,
+  the same as the bot-turns report. First turns (NULL) are kept apart. Idle turn (report 19): empty and
+  `changed_in_turn = 0`, nothing changed during the turn either; an empty turn can still go on to do real work.
+- Join: a model step (`provider_usage_events`) belongs to the session whose CURSOR_CONVERSATION_ID equals its
+  `conversation_id`. It goes to the turn of the ab calls on both sides (same run id, under 30 min apart), else the call
+  up to 2 min before, else the call up to 10 min after, else it stays unassigned. The 30 min cap stops a reused run id
+  from soaking up days of steps.
+- A run id shared by several bots in one session costs once: the session owner's row (bot's own conversation id, else the
+  bot with most ab calls) carries it; the others get 0 and `shared_request = 1`.
+- `cost_cents` is the provider-reported value (chargedCents), not the bill. Turns with no ab call do not exist here, so
+  their steps count as unassigned. Coverage of the last run is in `collector_state` endpoint `turn_costs` (`extra.last`:
+  session_cents, assigned_cents, all_cents).
+
 ## What is instrumented where
 
 | Boundary | Where | Events |
