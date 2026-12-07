@@ -150,6 +150,26 @@ function ensureCards(b: Json) {
   }
 }
 
+/**
+ * Each finding on a card needs its own number: answers, notes and the Home question are keyed by it, so two findings sharing #1
+ * (qa-2266-drafts, Dec 7 2026: c3 added in front of c1) made the open one unanswerable. A later duplicate gets the next free number.
+ */
+function uniqueNumbers(d: Json) {
+  const used = new Set<number>();
+  const dupes: Json[] = [];
+  d.post_comments.forEach((f: Json, i: number) => {
+    if (!f || typeof f !== 'object') return;
+    const n = findingN(f, i);
+    if (used.has(n)) dupes.push(f); else used.add(n);
+  });
+  let next = Math.max(0, ...used) + 1;
+  for (const f of dupes) {
+    f.n = next;
+    if (typeof f.label === 'string') f.label = f.label.replace(/^#\d+\b/, `#${next}`);
+    used.add(next++);
+  }
+}
+
 /** The Home card of every drafted review that has one, added to board.decisions; each row copied onto the findings that point at it. Idempotent; returns the board. */
 export function hydrateRows(b: Json): Json {
   const thread = (k: string) => b.details?.[k]?.thread;
@@ -165,6 +185,7 @@ export function hydrateRows(b: Json): Json {
   if (Array.isArray(b.decisions) || all.length) b.decisions = all;
   ensureCards(b);
   for (const d of cards(b)) {
+    uniqueNumbers(d);
     const p = cardPr(d);
     for (const f of d.post_comments) releaseHandedBack(f, thread(`decision:${d.id}`), p && thread(`pr:${p.repo}/${p.pr}`));
   }

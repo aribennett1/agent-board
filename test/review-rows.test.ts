@@ -358,3 +358,34 @@ test('a parked comment (pending with pending_bot) still gets a card', () => {
   assert.equal(b.decisions.length, 1);
   assert.equal(b.decisions[0].post_comments[0].pending_bot.note, 'still relevant?');
 });
+
+// qa-2266-drafts (Dec 7 2026): QA's new c3 sat first on the review, so the board numbered it #1 next to c1's #1.
+// Eric's Post on #1 landed on the settled c1 and c3 could never be answered.
+function heldBoard(cardFindings: any[]) {
+  return {
+    updated_at: 'x', asks: [], glance: { waiting: [], tickets: [], others: [], mine: [] }, decisions: [],
+    reviews: [{ repo: 'rows-backend', pr: 2266, verdict: 'held', comments: [
+      { id: 'c3', severity: 'medium', path: 'app/A.php', line: 234, body: 'Why the special case?', status: 'pending' },
+      { id: 'c1', severity: 'medium', path: 'app/A.php', line: 234, body: 'Drop it?', status: 'skipped', note: 'held' },
+      { id: 'c2', severity: 'medium', path: 'routes/api.php', line: 314, body: 'Add middleware?', status: 'skipped', note: 'held' },
+    ], card: { id: 'qa-2266-drafts', title: 'Review comments', question: 'Which #2266 review comments should be posted inline on GitHub?', group: 'pr:rows-backend/2266', raised_by: 'QA', options: [], post_comments: cardFindings } }],
+  } as Record<string, any>;
+}
+const drafts = (b: any) => b.decisions.find((d: any) => d.id === 'qa-2266-drafts');
+
+test('two findings on one card never share a number: a stored duplicate is renumbered and his Post reaches the open one', () => {
+  const b = hydrateRows(heldBoard([
+    { label: '#1 c1: Drop it', n: 1, review: 'c1' }, { label: '#2 c2: Middleware', n: 2, review: 'c2' }, { label: '#1 c3: Ask why', n: 1, review: 'c3' },
+  ]));
+  assert.deepEqual(drafts(b).post_comments.map((f: any) => [f.n, f.label, f.review]), [[1, '#1 c1: Drop it', 'c1'], [2, '#2 c2: Middleware', 'c2'], [3, '#3 c3: Ask why', 'c3']]);
+  assert.ok(markAnswered(b, { event: 'review.answer', card_id: 'qa-2266-drafts', finding: 3, action: 'post', answered_at: '2026-12-07T19:00:00.000Z' }));
+  assert.equal(drafts(b).post_comments[2].answered.action, 'post');
+  assert.equal(drafts(b).post_comments[0].answered, undefined, 'the settled c1 is untouched');
+});
+
+test('a new comment added in front of settled ones gets the next free number, not its row position', () => {
+  const b = hydrateRows(heldBoard([{ label: '#1 c1: Drop it', n: 1, review: 'c1' }, { label: '#2 c2: Middleware', n: 2, review: 'c2' }]));
+  const c3 = drafts(b).post_comments.find((f: any) => f.review === 'c3');
+  assert.equal(c3.n, 3);
+  assert.match(c3.label, /^#3 c3/);
+});
