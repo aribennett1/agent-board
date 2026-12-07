@@ -739,7 +739,7 @@ export function writeRaise(io: BoardIO, d: Json, o: RaiseOpts): RaiseOk | Fail {
   const now = () => (o.now ?? new Date()).toISOString();
   const title = d.title.trim();
   return io.tx((): RaiseOk | Fail => {
-    if (io.isCleared(d.id)) return refuse('cleared', 'refusing: ' + d.id + ' was cleared before; use a new id only for a genuinely new decision', 4);
+    if (io.isCleared(d.id)) return refuse('cleared', 'refusing: ' + d.id + ' was cleared before; use a new id only for a genuinely new decision. To reword an open card, re-raise its id without ab clear first', 4);
     const f = io.load();
     if ('error' in f) return refuse(undefined, f.error);
     const b = f.b;

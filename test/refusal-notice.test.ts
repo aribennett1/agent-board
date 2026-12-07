@@ -101,3 +101,21 @@ test('a refusal with no known bot posts nothing', () => {
   assert.notEqual(ab(db, 'Nobody', 'raise', bad('planner-bad-2')).code, 0);
   assert.equal(notices(db).length, 0);
 });
+
+test('re-raising an id the bot just cleared is a quiet first strike that names the fix; a second try wakes', () => {
+  const db = fresh();
+  const good = (id: string) => JSON.stringify({ id, title: 'Policy dates author reply', group: '#2279', link: 'https://github.com/ROWSHR/rows-backend/pull/2279', priority: 'medium',
+    context: 'The policy assignment dates pull request still has one open comment from the review with no reply from the author yet.',
+    question: 'Keep waiting for the author on the policy dates pull request?', what_happens_after: 'QA checks the thread again tomorrow.',
+    options: [{ id: 'wait', label: 'Wait' }, { id: 'drop', label: 'Drop' }] });
+  const raised = ab(db, 'QA', 'raise', '--bot', 'QA', good('qa-2279-waiting-on'));
+  assert.equal(raised.code, 0, raised.stderr);
+  assert.equal(ab(db, 'QA', 'clear', 'qa-2279-waiting-on', '--reason', 'reworded').code, 0);
+  const r = ab(db, 'QA', 'raise', '--bot', 'QA', good('qa-2279-waiting-on'));
+  assert.equal(r.code, 4);
+  assert.match(r.stderr, /re-raise its id without ab clear first/);
+  assert.match(r.stderr, /raise the card under a new id now/);
+  const again = ab(db, 'QA', 'raise', '--bot', 'QA', good('qa-2279-waiting-on'));
+  assert.equal(again.code, 4);
+  assert.doesNotMatch(again.stderr, /under a new id now/);
+});

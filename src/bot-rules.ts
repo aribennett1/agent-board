@@ -63,7 +63,7 @@ Required fields and limits (the linter enforces these; a refusal exits 2 with \`
 - \`glance.ticket\` is \`{id, summary}\` (not \`{ticket: {id, summary}}\`). On a ticket card, \`id\` and a one-line \`summary\` (${GLANCE_SUMMARY_MAX} characters or fewer, at least ${GLANCE_SUMMARY_MIN_WORDS} plain words) are required. \`glance.asking\` is required, and \`glance.outcomes\` must cover every option
 - optional \`--video\` is an \`.mp4\` of ${VIDEO_MAX_MB} MB or smaller
 
-Ticket and PR mentions in visible text must be markdown links, except the card's own group. No bulk-accept options. A re-raise of the same id replaces the card in place.
+Ticket and PR mentions in visible text must be markdown links, except the card's own group. No bulk-accept options. A re-raise of the same id replaces the card in place, so to reword a card re-raise it; never ab clear it first (a cleared id is refused).
 
 A Slack message for the owner to send belongs on \`ab slack-draft\`, not a regular decision card. \`ab raise\` refuses a draft on a regular card (the standing "This is Eric's bot posting on his behalf." line used as the message, or a Send / Post to Slack option) and points you to \`ab slack-draft\`.
 

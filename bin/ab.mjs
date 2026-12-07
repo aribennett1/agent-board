@@ -449,12 +449,15 @@ function firstLintStrike() {
 }
 if (!CHECK_ONLY) process.on("exit", (c) => { if (c === 0) { try { const f = strikeFile(); if (f) fs.rmSync(f, { force: true }); } catch { /* ignore */ } } });
 const QUIET_TAIL = "First lint refusal: fix it and run the same command again now. Nobody was woken or pinged; a second refusal in a row wakes Grok Bot and pings Eric.";
+const CLEARED_TAIL = "First refusal of this cleared id: raise the card under a new id now. Nobody was woken or pinged; raising the same cleared id again wakes Grok Bot.";
 const die = (code, msg, rule) => {
   if (CHECK_ONLY) { console.error("ab: " + msg); console.log(JSON.stringify({ ok: false, check: true, rule: rule ?? null, error: msg })); process.exit(code === 0 ? 0 : 1); }
-  const quiet = !!rule && code === 2 && firstLintStrike();
+  // A raise of an id the bot just cleared (QA cleared qa-2279-waiting-on to reword it and re-raised it 11s later, then raised a new
+  // id 5s after the refusal, Dec 7 2026 1:23 PM ET) is a slip the bot fixes itself: quiet first strike per card, like lint.
+  const quiet = !!rule && (code === 2 || rule === "cleared") && firstLintStrike();
   if (rule) { setRefusalRule(rule); if (!quiet) refusalWake(msg, rule); }
   console.error("ab: " + msg);
-  if (quiet) console.error("ab: " + QUIET_TAIL);
+  if (quiet) console.error("ab: " + (rule === "cleared" ? CLEARED_TAIL : QUIET_TAIL));
   else if (rule && code === 2) refusalNotice(msg, rule);
   process.exit(code);
 };
