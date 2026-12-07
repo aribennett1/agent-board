@@ -359,7 +359,7 @@ import { parseSpikeVerdict, saveSpikeVerdict, SPIKE_VERDICT_USAGE } from "../src
 import { importQaFindings, parseQaEscape, parseQaFinding, parseQaRecord, QA_ESCAPE_USAGE, QA_FINDING_USAGE, QA_RECORD_USAGE, saveQaEscape, saveQaFinding, saveQaRecord } from "../src/qa-record.ts";
 import { turnHooks } from "../src/telemetry-turns.ts";
 import { migratePrNotes, parsePrNote, savePrNote } from "../src/pr-note.ts";
-import { lintRaise, sqlBoardIO, writeLog, writeRaise, ALLOWED, BOARD_BOTS, BULK_RE, EMPTY_BOARD, ID_RE, PRIORITIES, SAY_MAX, SAY_MIN_WORDS, assistantFieldError, bulkProblems, contextParaError, detailsError, detailsText, findingNumberOf, isBlank, isPerFindingReviewCard, isPriority, isPushCard, nonBlank, paragraphError, postApprovalError, priorityOf, raiseShapeError, rawTicketError, sameSha, sanitizeSvg, splitLongParagraphs, storedChecks, visibleLen, storedProblems, svgError, titleError, words } from "../src/raise-core.ts";
+import { afterError, groupLinkError, optionsShapeError, lintRaise, sqlBoardIO, writeLog, writeRaise, ALLOWED, BOARD_BOTS, BULK_RE, EMPTY_BOARD, ID_RE, PRIORITIES, SAY_MAX, SAY_MIN_WORDS, assistantFieldError, bulkProblems, contextParaError, detailsError, detailsText, findingNumberOf, isBlank, isPerFindingReviewCard, isPriority, isPushCard, nonBlank, paragraphError, postApprovalError, priorityOf, raiseShapeError, rawTicketError, sameSha, sanitizeSvg, splitLongParagraphs, storedChecks, visibleLen, storedProblems, svgError, titleError, words } from "../src/raise-core.ts";
 import { detailKeyOf, parseSayRef } from "../src/item-keys.ts";
 import { rulesMarkdown } from "../src/bot-rules.ts";
 
@@ -459,7 +459,32 @@ function firstLintStrike(rule) {
 if (!CHECK_ONLY) process.on("exit", (c) => { if (c === 0) { try { const f = strikeFile(); if (f) fs.rmSync(f, { force: true }); } catch { /* ignore */ } } });
 const QUIET_TAIL = "First lint refusal: fix it and run the same command again now. Nobody was woken or pinged; the same rule refused twice in a row (or a fourth refusal of this card) wakes Grok Bot and pings Eric.";
 const CLEARED_TAIL = "First refusal of this cleared id: raise the card under a new id now. Nobody was woken or pinged; raising the same cleared id again wakes Grok Bot.";
+// A raise refusal names every other problem on the same card, so ONE retry fixes the lot: each check stops at its first error, so
+// Engineer's raise of one card was refused unknown_field, bad_options, bad_triage, missing_group, no_priority on five tries in 22s,
+// and the 4th woke triage although the 6th raised fine (Dec 7 2026 4:25 PM ET). Best effort, on a copy: never changes the verdict.
+let raiseDraft = null;
+function otherRaiseProblems(rule, msg) {
+  if (!raiseDraft) return [];
+  const out = [];
+  const add = (r, m) => { if (m && r !== rule && !String(msg).includes(String(m)) && !out.some((x) => x[0] === r)) out.push([r, String(m)]); };
+  try {
+    const d = structuredClone(raiseDraft); delete d.link;
+    for (const k of Object.keys(d)) if (!ALLOWED.has(k) && k !== "video") add("unknown_field", "unknown field " + k + " (allowed: " + [...ALLOWED].join(", ") + ", link)");
+    if (d.options !== undefined && !Array.isArray(d.options)) add("bad_options", "options must be an array when set");
+    if (!Array.isArray(d.options)) d.options = [];
+    const ids = d.options.map((o) => o?.id);
+    if (d.options.some((o) => !o?.id || !o?.label) || new Set(ids).size !== ids.length || ids.includes("custom")) add("bad_options", "options need unique id+label (and string post_text when set); 'custom' is reserved");
+    if (raiseDraft.link && !d.card_ref) d.card_ref = raiseDraft.link;
+    for (const [r, e] of storedChecks(d)) add(r, e);
+    if (d.section !== "assistant") { add("no_after", afterError(d.what_happens_after)); add("bad_options", optionsShapeError(d)); }
+    const gl = groupLinkError(d); if (gl) add(gl.rule, gl.msg);
+    if (!isPriority(d.priority) && rule !== "bad_priority") add("no_priority", "priority is required and must be high, medium or low");
+  } catch { /* best effort */ }
+  return out;
+}
 const die = (code, msg, rule) => {
+  const others = rule ? otherRaiseProblems(rule, msg) : [];
+  if (others.length) msg += "\nab: ALSO fix on this same card before you retry (" + others.length + " more):" + others.map(([r, m]) => "\nab: - [" + r + "] " + m).join("");
   if (CHECK_ONLY) { console.error("ab: " + msg); console.log(JSON.stringify({ ok: false, check: true, rule: rule ?? null, error: msg })); process.exit(code === 0 ? 0 : 1); }
   // A raise of an id the bot just cleared (QA cleared qa-2279-waiting-on to reword it and re-raised it 11s later, then raised a new
   // id 5s after the refusal, Dec 7 2026 1:23 PM ET) is a slip the bot fixes itself: quiet first strike per card, like lint.
@@ -929,6 +954,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const d = asSlack && !jsonInput ? slackDraftFromFlags(args, raisedByFlag) : parseInput(input());
   if (!d || typeof d !== "object" || Array.isArray(d)) dieRefuse(2, cmdName + ": input must be a JSON object", "not_object");
   if (typeof d.id === "string" && d.id.trim()) strikeItem = d.id.trim();
+  try { raiseDraft = structuredClone(d); } catch { raiseDraft = null; }
   const link = d.link; delete d.link;                 // card-only field, not board schema
   if (link && !d.card_ref) d.card_ref = link;
   if (asAssistant) {
