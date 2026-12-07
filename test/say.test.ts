@@ -76,6 +76,21 @@ test('say keeps a PR link or a known card id as --ref, and refuses anything else
   assert.equal(notices(db).length, 2);
 });
 
+test('say --check refuses an unknown card id like the real post, and names the PR link when the id has one (Engineer bad_ref twice, Dec 7 2026)', () => {
+  const db = fresh();
+  const checked = ab(db, 'say', '--check', '--bot', 'Engineer', '--text', TEXT, '--ref', 'engineer-pr-1976-no-such-card');
+  assert.equal(checked.code, 1);
+  assert.match(checked.stderr, /not a card on the board/);
+  assert.match(checked.stderr, /--ref https:\/\/github\.com\/ROWSHR\/rows-backend\/pull\/1976/);
+  const real = ab(db, 'say', '--bot', 'Engineer', '--text', TEXT, '--ref', 'engineer-pr-1976-no-such-card');
+  assert.equal(real.code, 2);
+  assert.match(real.stderr, /pull\/1976/);
+  const plain = ab(db, 'say', '--check', '--bot', 'QA', '--text', TEXT, '--ref', 'qa-no-such-card');
+  assert.equal(plain.code, 1);
+  assert.match(plain.stderr, /wake item key/);
+  assert.equal(notices(db).length, 0);
+});
+
 test('say --ref accepts a wake item key, and stores decision:<id> as the bare card id', () => {
   const db = fresh();
   const card = { id: 'qa-known', title: 't', created_at: '2026-11-26T09:00:00Z' };

@@ -1025,14 +1025,22 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     else if (parsed.kind === "item") storedRef = parsed.key;
     else storedRef = parsed.stored;
   }
+  // --check runs the same card-on-board refusal as the real post (an Engineer say refused bad_ref twice in a row, Dec 7 2026 4:09 PM ET).
+  function refuseUnknownSayCard(b) {
+    if (sayRef === undefined) return;
+    const parsed = parseSayRef(sayRef);
+    if (parsed.kind !== "card" || parsed.fromKey || cardKnown(b, parsed.id)) return;
+    // A card id that names a PR (engineer-pr-1976-...) gets the exact link to pass, so the first retry posts.
+    const pr = /(?:^|-)pr-(\d{3,6})(?:-|$)/.exec(parsed.id);
+    const hint = pr ? " (for example --ref https://github.com/ROWSHR/" + (refRepo(sayRef) ?? "rows-backend") + "/pull/" + pr[1] + ")" : " (an https PR or ticket link, or a wake item key such as pr:rows-backend/<n>)";
+    dieRefuse(2, sayCmd + ": --ref " + sayRef + " is not a card on the board; give its link instead" + hint, "bad_ref");
+  }
+  if (CHECK_ONLY) refuseUnknownSayCard(load(true).b);
   if (CHECK_ONLY) { console.log(JSON.stringify({ ok: true, check: true, chars: text.length, note: "passes the " + sayCmd + " rules; nothing written. Run the same command without --check to post." })); process.exit(0); }
   await requireSameLiveDb(load(true).b);
   lock();
   const f = load();
-  if (sayRef !== undefined) {
-    const parsed = parseSayRef(sayRef);
-    if (parsed.kind === "card" && !parsed.fromKey && !cardKnown(f.b, parsed.id)) dieRefuse(2, sayCmd + ": --ref " + sayRef + " is not a card on the board; give its link instead", "bad_ref");
-  }
+  refuseUnknownSayCard(f.b);
   const at = new Date().toISOString();
   const title = noticeTitle(text, sayTitle) || null;
   let id;
