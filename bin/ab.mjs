@@ -7,7 +7,7 @@
 //   ab raise --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> '<json>' | ab raise --bot Planner < decision.json
 //    ab raise --check --bot ... '<json>': lint only. Prints {"ok":true,"check":true} or {"ok":false,"rule","error"} (exit 1);
 //      writes nothing, wakes nobody, no refusal notice. Optional: a bot's first lint refusal (exit 2) is quiet too, so just raise and
-//      fix any error it prints; a second lint refusal in a row from the same bot wakes Grok Bot and notifies Eric.
+//      fix any error it prints; the same rule refused twice in a row (or a 4th refusal of one card) wakes Grok Bot and notifies Eric.
 //     Stored fields: id, title, context, question, ... ("link" is card-only: it fills card_ref).
 //     The user must understand the card cold, so raise refuses (exit 2, board untouched) a card that does not say what it is about:
 //     "context" (required, shown first): short paragraphs or bullets, each 3 lines or fewer (~280 chars), total 800 or fewer,
@@ -438,23 +438,32 @@ const strikeFile = () => {
   const item = strikeItem ? "__" + strikeItem.replace(/[^\w-]+/g, "_").slice(0, 90) : "";
   return path.join(path.dirname(DB_PATH), "lint-strikes", bot.replace(/[^\w-]+/g, "_") + item);
 };
-function firstLintStrike() {
+// A retry refused for a NEW rule is progress, not a repeat: the bot fixed the first problem and the next one surfaced
+// (Engineer: long_paragraph, then bad_triage on the retry, raised fine 14s later and still woke triage, Dec 7 2026 3:38 PM ET).
+// So a refusal stays quiet while each one names a rule not seen yet for this card, up to MAX_QUIET_STRIKES; the same rule twice,
+// or one more refusal past the cap, wakes as before. The strike file holds one rule per line.
+const MAX_QUIET_STRIKES = 3;
+function firstLintStrike(rule) {
   try {
     const f = strikeFile(); if (!f) return false;
     let prior = 0; try { prior = fs.statSync(f).mtimeMs; } catch { /* none */ }
-    if (prior && Date.now() - prior < STRIKE_MS) { fs.rmSync(f, { force: true }); return false; }
-    fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, new Date().toISOString() + " " + cmd + "\n");
+    const fresh = prior && Date.now() - prior < STRIKE_MS;
+    const seen = fresh ? fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => l.split(" ")[2] ?? "") : [];
+    if (fresh && (seen.includes(String(rule)) || seen.length >= MAX_QUIET_STRIKES)) { fs.rmSync(f, { force: true }); return false; }
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    if (fresh) fs.appendFileSync(f, new Date().toISOString() + " " + cmd + " " + rule + "\n");
+    else fs.writeFileSync(f, new Date().toISOString() + " " + cmd + " " + rule + "\n");
     return true;
   } catch { return false; }
 }
 if (!CHECK_ONLY) process.on("exit", (c) => { if (c === 0) { try { const f = strikeFile(); if (f) fs.rmSync(f, { force: true }); } catch { /* ignore */ } } });
-const QUIET_TAIL = "First lint refusal: fix it and run the same command again now. Nobody was woken or pinged; a second refusal in a row wakes Grok Bot and pings Eric.";
+const QUIET_TAIL = "First lint refusal: fix it and run the same command again now. Nobody was woken or pinged; the same rule refused twice in a row (or a fourth refusal of this card) wakes Grok Bot and pings Eric.";
 const CLEARED_TAIL = "First refusal of this cleared id: raise the card under a new id now. Nobody was woken or pinged; raising the same cleared id again wakes Grok Bot.";
 const die = (code, msg, rule) => {
   if (CHECK_ONLY) { console.error("ab: " + msg); console.log(JSON.stringify({ ok: false, check: true, rule: rule ?? null, error: msg })); process.exit(code === 0 ? 0 : 1); }
   // A raise of an id the bot just cleared (QA cleared qa-2279-waiting-on to reword it and re-raised it 11s later, then raised a new
   // id 5s after the refusal, Dec 7 2026 1:23 PM ET) is a slip the bot fixes itself: quiet first strike per card, like lint.
-  const quiet = !!rule && (code === 2 || rule === "cleared") && firstLintStrike();
+  const quiet = !!rule && (code === 2 || rule === "cleared") && firstLintStrike(rule);
   if (rule) { setRefusalRule(rule); if (!quiet) refusalWake(msg, rule); }
   console.error("ab: " + msg);
   if (quiet) console.error("ab: " + (rule === "cleared" ? CLEARED_TAIL : QUIET_TAIL));

@@ -48,7 +48,7 @@ Exit codes: 0 ok; 1 \`ab check\` / \`ab lint\` found problems; 2 bad input (boar
 
 \`ab raise --bot <name> '<json>'\` posts a card that waits for the owner's answer. \`--bot\` is one of: ${bots}. The card \`id\` must be ${idShape} and must start with that bot's prefix: ${prefixes}.
 
-Just raise; no separate \`--check\` step is needed. Your first lint refusal (exit 2) is quiet: nobody is woken or pinged, so fix every error it prints and run the same command again in the same run. A second lint refusal in a row (for raise: of the same card id) wakes Grok Bot and pings Eric. (\`--check\` still lints without writing if you want it.)
+Just raise; no separate \`--check\` step is needed. Your first lint refusal (exit 2) is quiet: nobody is woken or pinged, so fix every error it prints and run the same command again in the same run. A retry refused for a new rule stays quiet too (you fixed one thing and the next showed up), up to three quiet refusals per card; the same rule refused twice in a row, or a fourth refusal, wakes Grok Bot and pings Eric. (\`--check\` still lints without writing if you want it.)
 
 Required fields and limits (the linter enforces these; a refusal exits 2 with \`NOT POSTED\` and leaves the board untouched):
 

@@ -119,3 +119,18 @@ test('re-raising an id the bot just cleared is a quiet first strike that names t
   assert.equal(again.code, 4);
   assert.doesNotMatch(again.stderr, /under a new id now/);
 });
+
+test('a retry refused for a different rule stays quiet; the same rule again wakes', () => {
+  const db = fresh();
+  // Retry fixes the context (rule 1, bad_context) and is refused for a different first rule: progress, so still quiet.
+  const r1 = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', bad('engineer-progress-1'));
+  assert.match(r1.stderr, /First lint refusal/);
+  const bad2 = JSON.stringify({ id: 'engineer-progress-1', title: 'Checkout image compression', context: 'The checkout screen uploads full size product photos, which makes the page slow on phones.', question: 'Approve the Q3 vendor contract?', options: [], priority: 'medium' });
+  const r2 = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', bad2);
+  assert.equal(r2.code, 2);
+  assert.match(r2.stderr, /First lint refusal/);
+  assert.equal(notices(db).length, 0);
+  const r3 = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', bad2);
+  assert.doesNotMatch(r3.stderr, /First lint refusal/);
+  assert.equal(notices(db).length, 1);
+});
