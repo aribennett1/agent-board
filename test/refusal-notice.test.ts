@@ -62,13 +62,26 @@ test('a second refusal in a row posts one notice naming the bot and rule', () =>
 
 test('repeat loud refusals for the same bot within the hour add no notice; another bot gets its own', () => {
   const db = fresh();
-  for (const i of [1, 2, 3, 4]) ab(db, 'Planner', 'raise', '--bot', 'Planner', bad('planner-bad-' + i));
+  for (let i = 0; i < 4; i++) ab(db, 'Planner', 'raise', '--bot', 'Planner', bad('planner-bad-1'));
   assert.equal(notices(db).length, 1);
   ab(db, 'QA', 'raise', '--bot', 'QA', bad('qa-bad-1'));
   ab(db, 'QA', 'raise', '--bot', 'QA', bad('qa-bad-1'));
   const n = notices(db);
   assert.equal(n.length, 2);
   assert.match(n[1].text, /^QA's card/);
+});
+
+test('a batch of different cards with one shared mistake is quiet: each card gets its own first strike', () => {
+  const db = fresh();
+  for (const i of [1, 2, 3]) {
+    const r = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', bad('engineer-batch-' + i));
+    assert.equal(r.code, 2);
+    assert.match(r.stderr, /First lint refusal/);
+  }
+  assert.equal(notices(db).length, 0);
+  const again = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', bad('engineer-batch-2'));
+  assert.doesNotMatch(again.stderr, /First lint refusal/);
+  assert.equal(notices(db).length, 1);
 });
 
 test('a refused say also notifies on the second refusal in a row', () => {

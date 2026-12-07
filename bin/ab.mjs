@@ -428,10 +428,15 @@ const CHECK_ONLY = ["raise", "assistant", "slack-draft", "say", "notify", "reply
 // (Eric, Dec 4 2026, card grok-drop-check-quiet-refusal: "Yes, do both").
 const LINT_CMDS = ["raise", "assistant", "slack-draft", "say", "notify", "reply"];
 const STRIKE_MS = 30 * 60_000;
+// Strikes count per card for raise/assistant/slack-draft: a bot raising a batch of different cards with one shared mistake got a
+// first refusal on each, and the per-bot counter treated card 2 as "second in a row" and woke triage although Engineer fixed
+// every card 11s later (missing_diagram on three push-dev-merge cards, Dec 7 2026 12:39 PM ET). A second refusal of the SAME card still wakes.
+let strikeItem = null;
 const strikeFile = () => {
   const bot = process.env.AGENT_BOT?.trim();
   if (!bot || !BOARD_BOTS.has(bot) || !LINT_CMDS.includes(cmd)) return null;
-  return path.join(path.dirname(DB_PATH), "lint-strikes", bot.replace(/[^\w-]+/g, "_"));
+  const item = strikeItem ? "__" + strikeItem.replace(/[^\w-]+/g, "_").slice(0, 90) : "";
+  return path.join(path.dirname(DB_PATH), "lint-strikes", bot.replace(/[^\w-]+/g, "_") + item);
 };
 function firstLintStrike() {
   try {
@@ -911,6 +916,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const jsonInput = args[0] && String(args[0]).trim().startsWith("{");
   const d = asSlack && !jsonInput ? slackDraftFromFlags(args, raisedByFlag) : parseInput(input());
   if (!d || typeof d !== "object" || Array.isArray(d)) dieRefuse(2, cmdName + ": input must be a JSON object", "not_object");
+  if (typeof d.id === "string" && d.id.trim()) strikeItem = d.id.trim();
   const link = d.link; delete d.link;                 // card-only field, not board schema
   if (link && !d.card_ref) d.card_ref = link;
   if (asAssistant) {
