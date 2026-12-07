@@ -55,7 +55,7 @@ export const waitRank = (s: Pick<MyPrStatus, 'blockers'>): 0 | 1 | 2 => (hasEric
 export const PR_STALLED_AFTER_MS = 24 * 3_600_000;
 /** The board's link to one card. */
 export const cardLink = (id: string) => `#decision/${encodeURIComponent(id)}`;
-const DEFAULT_BRANCHES = new Set(['main', 'master', 'dev', 'develop']);
+export const DEFAULT_BRANCHES = new Set(['main', 'master', 'dev', 'develop']);
 const MAX_CHIPS = 4;
 
 /** The slice of a feed row (src/feed.ts normalizePr) the model reads. */

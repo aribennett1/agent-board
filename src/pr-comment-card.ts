@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { cardEverExisted, writeCard, type NewCard } from './card-write.ts';
+import { cardEverExisted, settleCards, writeCard, type NewCard } from './card-write.ts';
 import { NOTICE_TAIL } from './bot-wake.ts';
-import { isHomeQuestion, isPrCommentPlaceholder } from './card-lifecycle.ts';
+import { isHomeQuestion, isPrCommentPlaceholder, isStatement } from './card-lifecycle.ts';
 
 // One PR comment (or review) on one of Eric's PRs, as the board names it: the id of the comment on GitHub, the key of its wake item, the id of
 // the placeholder card the script creates for it, and the check that says whether an open Home card already covers it (commentCovered).
@@ -158,4 +158,48 @@ export function ensurePlaceholder(db: DatabaseSync, c: CommentRef, now: Date): b
   const r = writeCard(db, card, now);
   if (!r.ok && r.reason === 'invalid') console.error(`pr-watch: placeholder card ${cardId} refused: ${r.detail}`);
   return r.ok && r.created;
+}
+
+/** A merge blocker or failed check as a placeholder card: keyed by PR, blocker and head SHA, so each head gets its own card. */
+export type BlockerRef = { repo: string; number: number; prLink: string; kind: string; ext_id: string; sha: string; text: string; url: string };
+
+const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+
+/** `engineer-prc-<pr>-blk-<blocker>-<sha7>`; a failed check adds its check name. */
+export function blockerPlaceholderId(b: Pick<BlockerRef, 'number' | 'kind' | 'ext_id' | 'sha'>): string {
+  // Several checks can fail on one head: the check name (tail of the ext id) tells them apart.
+  const thread = b.kind === 'failed_check' ? `-${slug(b.ext_id.split(':').pop() ?? '')}` : '';
+  return `engineer-prc-${b.number}-blk-${slug(b.kind)}${thread}-${slug(short(b.sha))}`;
+}
+const short = (sha: string) => sha.slice(0, 7);
+
+const BLOCKER_TITLE: Record<string, string> = {
+  failed_check: 'A check failed',
+  conflict: 'Merge conflicts',
+  missing_approvals: 'The review gate is missing approvals',
+  resolved_unfixed: 'A resolved review thread has no fix',
+  stuck_draft: 'A draft is stuck',
+};
+
+/** Creates the placeholder card for a new blocker, once (an existing id is left as it is). Returns the id. */
+export function ensureBlockerPlaceholder(db: DatabaseSync, b: BlockerRef, now: Date): string {
+  const cardId = blockerPlaceholderId(b);
+  const what = BLOCKER_TITLE[b.kind] ?? 'A merge blocker';
+  const card: NewCard = {
+    id: cardId, raised_by: 'Engineer', priority: 'medium', kind: 'statement', card_ref: b.prLink, group: `${b.repo}#${b.number}`,
+    title: `${what} on #${b.number}`,
+    context: `${what} on [#${b.number}](${b.prLink}) at ${short(b.sha)}:\n\n${clip(b.text, 300)}${b.url && b.url !== b.prLink ? `\n\n[See it on GitHub](${b.url})` : ''}\n\nEngineer is on it and will replace this card with what it did.\n\n${NOTICE_TAIL}`,
+    question: `Engineer is handling a merge blocker on #${b.number}. Nothing is needed from you yet.`,
+    what_happens_after: 'Engineer replaces this card with its fix or with a question for you.',
+  };
+  const r = writeCard(db, card, now);
+  if (!r.ok && r.reason === 'invalid') console.error(`pr-watch: placeholder card ${cardId} refused: ${r.detail}`);
+  return cardId;
+}
+
+/** The blocker is gone: close its placeholder card if it is still the untouched handling placeholder (a re-raised card is Engineer's and stays). */
+export function closeBlockerPlaceholder(db: DatabaseSync, cardId: string, now: Date): boolean {
+  const d = loadDecisions(db).find((x) => x.id === cardId);
+  if (!d || !isStatement(d) || d.answer || d.superseded_by) return false;
+  return settleCards(db, [cardId], { answer: 'Cleared: this blocker is gone.' }, now).length > 0;
 }

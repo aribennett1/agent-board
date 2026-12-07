@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { DeliverOpts } from './deliver.ts';
 import { etTime, makeBotSend, NOTICE_TAIL, shabbosGate, wakeBot, withWake, type WakeEntry } from './bot-wake.ts';
-import { commentCovered, commentIdOf, commentKey, ensurePlaceholder, namesComment, placeholderIdFor } from './pr-comment-card.ts';
+import { blockerPlaceholderId, closeBlockerPlaceholder, commentCovered, commentIdOf, commentKey, ensureBlockerPlaceholder, ensurePlaceholder, namesComment, placeholderIdFor } from './pr-comment-card.ts';
 import { commentHasProof, commentProofAfter, endTarget, type WakeTargetRow } from './rewake.ts';
 import { tx } from './board.ts';
 import { postNotice } from './notices.ts';
@@ -13,6 +13,7 @@ import { prDataAsync } from '../bin/gh-enrich.mjs';
 import { prWatchFound, wakeEvent, wakesAboutToClose } from './telemetry-board.ts';
 import { errText, getLastRateRemaining, ghProbe, ghRun, retryTransientRead, startAdaptivePoller, startPoller, TRANSIENT_NET } from './gh.ts';
 import { reportFailure } from './failure-hook.ts';
+import { BLOCKER_KINDS, FYI_BLOCKERS, githubBlockers, isBlockerKind, stuckDraftOf, type BlockerKind } from './pr-blockers.ts';
 
 // The ONE detector-to-queue path for PR problems on Eric's open PRs (drafts included): changes requested, comments, failing checks. pr_watch_seen is the
 // queue (identity = comment/review URL id, or `${headSha}:${checkName}`), and only this file's dispatch (wakeBot in runPrWatch) wakes Engineer about them
@@ -56,11 +57,31 @@ import { reportFailure } from './failure-hook.ts';
 // - A cheap change gate (makePrGate) probes each PR's pulls / check-runs / status endpoints with ETags (a 304 costs no rate limit); a PR with no change
 //   is not read at all, except for a full read every FULL_READ_EVERY_MS. The first (seeding) pass, an injected prData and any probe failure read in full.
 // - Every pass not skipped by shabbos stores pr_watch_meta 'last_sync' (shown on the board). The timer is adaptive (nextPrWatchDelay): about a minute with active work, 3 minutes idle, 5 when GitHub's rate limit is low.
+// - Merge blockers (GB-175, Dec 7 2026): besides comments, reviews and failed checks, each pass turns the PR's merge blockers into events, one per blocker per head SHA
+//   (src/pr-blockers.ts): merge conflicts, missing review-gate approvals, resolved review threads with no fix or reply, and a stuck draft. Each act blocker and each
+//   failed check gets a placeholder card (engineer-prc-<pr>-blk-...), named in the item line. Being behind the base branch is FYI only: the scheduled dev-merge loop
+//   brings the base in, so it rides an act wake and never wakes alone. When a blocker is gone on a PR read in full, its pending row is cancelled, its waiting wake
+//   target is closed and its untouched placeholder is closed (clearGoneBlockers).
+// - Taken-over PRs: open rows-backend PRs by zachflower are watched like Eric's. The first time one is read, its old comments and reviews are seeded as backlog,
+//   but its current failed checks and merge blockers are sent.
 // - Nothing runs from Friday 1 PM to Saturday 9 PM ET (shabbosGate); whatever happened meanwhile goes out in one wake after.
 // - `node --env-file-if-exists=.env src/pr-watch.ts --dry-run` prints what the next pass would send, on a throwaway copy of the DB.
 //   `--once` runs one real pass.
 
 type Json = Record<string, any>;
+
+/** Blockers that get a placeholder card: every act blocker, plus a failed check (FYI base-behind gets none). */
+const hasBlockerCard = (kind: Kind) => kind === 'failed_check' || (isBlockerKind(kind) && !FYI_BLOCKERS.has(kind));
+
+const BLOCKER_WORDS: Record<string, string> = { conflict: 'merge conflicts', missing_approvals: 'review gate missing approvals', resolved_unfixed: 'resolved review thread with no fix', stuck_draft: 'stuck draft' };
+
+function blockerRef(repo: string, number: number, prLink: string, f: { kind: Kind; ext_id: string; url: string; snippet: string; sha?: string; check?: string }) {
+  const sha = f.sha ?? (/^([0-9a-f]{7,40}):/.exec(f.ext_id)?.[1] ?? '');
+  return { repo, number, prLink, kind: f.kind, ext_id: f.kind === 'failed_check' ? `${sha}:failed_check:${f.check ?? ''}` : f.ext_id, sha, text: f.snippet, url: f.url };
+}
+
+/** The wake-target item key of a merge blocker row (failed checks keep their existing `chk:` key). */
+const blockerItemKey = (pr: string, kind: string, extId: string) => `blk:${pr.replace('#', '/')}:${kind}:${extId}`;
 
 export const PR_WATCH_ACTIVE_MS = 60_000;
 export const PR_WATCH_IDLE_MS = 3 * 60_000;
@@ -71,6 +92,9 @@ const LOW_RATE = 500;
 const RECENT_MS = 2 * 3_600_000;
 export const ABSORB_MS = 15 * 60_000;
 export const AUTHOR = 'aribennett1';
+/** Authors whose open PRs Eric took over: watched like his own. */
+export const TAKEN_OVER_AUTHORS = ['zachflower'];
+const TAKEN_OVER_REPO = 'rows-backend';
 export const TASK = 'pr-watch';
 export { NOTICE_TAIL };
 /** Bugbot's login: `cursor` in GraphQL, `cursor[bot]` in REST. Lower case. */
@@ -80,7 +104,7 @@ const SNIPPET = 200;
 const PER_PR = 15;
 const MAX_PRS = 100;
 
-export type Kind = 'review_comment' | 'review' | 'issue_comment' | 'failed_check';
+export type Kind = 'review_comment' | 'review' | 'issue_comment' | 'failed_check' | BlockerKind;
 export type WatchEvent = {
   author: string; kind: Kind; url: string; snippet: string;
   /** Review comments: file, line (line ?? originalLine) and whether the diff moved on. Checks: name, head SHA and run link. */
@@ -100,7 +124,7 @@ export type PrWatchPayload = {
   read_more: 'ab context --bot Engineer';
 };
 export type PrWatchSend = (payload: PrWatchPayload) => Promise<boolean>;
-export type PrRef = { repo: string; number: number };
+export type PrRef = { repo: string; number: number; takeover?: boolean };
 export type PrWatchDeps = {
   listPrs?: () => Promise<PrRef[]>;
   prData?: (repo: string, number: number) => Json | null | Promise<Json | null>;
@@ -129,6 +153,7 @@ const clip = (s: unknown, n = SNIPPET) => {
 
 /** False for an APPROVED review: it is FYI only, even when the body has text. Failed checks and every other comment/review need action. */
 export function isActEvent(f: { kind: Kind; state?: string; snippet?: string }): boolean {
+  if (isBlockerKind(f.kind)) return !FYI_BLOCKERS.has(f.kind);
   if (f.kind !== 'review') return true;
   const state = f.state ?? /^(APPROVED|CHANGES_REQUESTED|COMMENTED|DISMISSED)\b/.exec(String(f.snippet ?? ''))?.[1];
   return state !== 'APPROVED';
@@ -136,7 +161,7 @@ export function isActEvent(f: { kind: Kind; state?: string; snippet?: string }):
 
 const FYI_LINE = 'Approval(s) on Eric\'s open PRs are listed under "FYI (no action required)" in text and `fyi`: nothing is needed from you unless you disagree.';
 
-export const INSTRUCTION = `New feedback on Eric's open PRs. Each comment or review above already has a placeholder card (the id after "->"). Handle every item: re-raise that SAME id with ab raise as a push-OK card if you have a fix ready, or as a question card if the comment needs his call. An \`ab say --ref\` with that id, a reply on the thread, or a passing check for a failed check also counts. A new commit alone does not. A failed check is handled by pushing a fix or telling Eric on the board. Check Bugbot against the saved lesson before agreeing with it. For draft PRs, keep pushing each one toward ready for review, raising cards as you go. Never write to GitHub without his OK. Whenever you act on a PR, record who it waits on: ab pr-status <pr> --waiting-on <eric|product|qa|ci|base|engineer|reviewers> --note "one line". ${NOTICE_TAIL}`;
+export const INSTRUCTION = `New feedback on Eric's open PRs. Each comment or review above already has a placeholder card (the id after "->"). Handle every item: re-raise that SAME id with ab raise as a push-OK card if you have a fix ready, or as a question card if the comment needs his call. An \`ab say --ref\` with that id, a reply on the thread, or a passing check for a failed check also counts. A new commit alone does not. A failed check is handled by pushing a fix or telling Eric on the board. Check Bugbot against the saved lesson before agreeing with it. Merge blockers (conflicts, missing gate approvals, resolved threads with no fix, stuck drafts) come with their own placeholder card: handle each or say why it waits. Being behind the base is FYI: the scheduled dev-merge loop brings the base in; if it must happen sooner use /workspace/eric-skills/ops/dev-merge-loop.sh (--run-now, or --resolve <branch> for conflicts), never a hand merge. For draft PRs, keep pushing each one toward ready for review, raising cards as you go. Never write to GitHub without his OK. Whenever you act on a PR, record who it waits on: ab pr-status <pr> --waiting-on <eric|product|qa|ci|base|engineer|reviewers> --note "one line". ${NOTICE_TAIL}`;
 
 /** Logins that never count: Eric's own account, plus AB_PRWATCH_IGNORE (the QA and Engineer logins if they post under their own). */
 export function ignoreList(extra: string[] = [], env: string | undefined = process.env.AB_PRWATCH_IGNORE): string[] {
@@ -210,6 +235,7 @@ export function wakeText(groups: WatchGroup[]): string {
     const head = `#${g.number}${g.draft ? ' (draft)' : ''}`;
     for (const e of g.events) {
       if (e.kind === 'failed_check') lines.push(`${head} failed check "${e.check ?? e.snippet}" at ${(e.sha ?? '').slice(0, 7)} ${e.url}`);
+      else if (isBlockerKind(e.kind)) lines.push(`${head} ${BLOCKER_WORDS[e.kind] ?? e.kind}${e.path ? ` ${e.path}${e.line ? `:${e.line}` : ''}` : ''} at ${(e.sha ?? '').slice(0, 7)} ${e.url} – ${e.snippet}`.replace(/ {2,}/g, ' '));
       else if (e.kind === 'review') lines.push(`${head} review by ${e.author} ${e.url} – ${e.snippet}`);
       else lines.push(`${head} ${isBugbot(e.author) ? 'Bugbot' : `comment by ${e.author}`} ${[where(e), e.outdated ? '(outdated)' : ''].filter(Boolean).join(' ')} ${e.url} – ${e.snippet}`.replace(/ {2,}/g, ' '));
     }
@@ -242,14 +268,27 @@ async function ghAllComments(repo: string, n: number): Promise<Found[]> {
   return out;
 }
 
-const ghList = async (): Promise<PrRef[]> => {
-  const out = await ghRun(['search', 'prs', '--owner', 'ROWSHR', '--author', AUTHOR, '--state', 'open', '--limit', String(MAX_PRS), '--json', 'number,repository'], 'pr-watch', 'search prs');
+const searchOpen = async (author: string): Promise<PrRef[]> => {
+  const out = await ghRun(['search', 'prs', '--owner', 'ROWSHR', '--author', author, '--state', 'open', '--limit', String(MAX_PRS), '--json', 'number,repository'], 'pr-watch', 'search prs');
   try {
     return (JSON.parse(out) as Json[]).map((p) => ({ repo: String(p.repository?.name), number: Number(p.number) })).filter((p) => p.repo && p.number > 0);
   } catch {
     throw new Error('gh search returned unreadable output');
   }
 };
+
+/** Eric's own open PRs, plus the open rows-backend PRs he took over from Zach (author zachflower): every open one is his since Zach left (Nov 30 2026). */
+const ghList = async (): Promise<PrRef[]> => {
+  // A failed taken-over search only drops those PRs for this pass (logged); Eric's own list still decides what is open.
+  let partial = false;
+  const [mine, taken] = await Promise.all([searchOpen(AUTHOR), Promise.all(TAKEN_OVER_AUTHORS.map((a) => searchOpen(a).catch((e) => (partial = true, console.error(`pr-watch: could not list ${a}'s open PRs: ${errText(e)}`), [] as PrRef[])))).then((xs) => xs.flat())]);
+  const have = new Set(mine.map((p) => `${p.repo}#${p.number}`));
+  const refs = [...mine, ...taken.filter((p) => p.repo === TAKEN_OVER_REPO && !have.has(`${p.repo}#${p.number}`)).map((p) => ({ ...p, takeover: true }))];
+  if (partial) partialLists.add(refs);
+  return refs;
+};
+/** Lists missing the taken-over PRs because their search failed: they must not retire those PRs' pending events. */
+const partialLists = new WeakSet<PrRef[]>();
 
 const metaGet = (db: DatabaseSync, key: string) => (db.prepare('SELECT value FROM pr_watch_meta WHERE key = ?').get(key) as { value: string } | undefined)?.value;
 
@@ -422,6 +461,8 @@ export function nextPrWatchDelay(db: DatabaseSync, now: Date, rateRemaining: num
 /** One pass. Safe to run any number of times and after restarts. */
 export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend, deps: PrWatchDeps = {}): Promise<PrWatchResult> {
   const result: PrWatchResult = { prs: 0, failed: 0, found: 0, resent: 0, pending: 0, cancelled: 0, woke: false, items: [] };
+  /** Per PR read this pass: the blockers present now (`kind\next_id`), to clear pending or tracked blockers that are gone. */
+  const blockerKeys = new Map<string, Set<string>>();
   const skipped = shabbosGate(now);
   if (skipped) return { ...result, skipped };
   const at = now.toISOString();
@@ -469,14 +510,21 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
         if (misses >= RECONCILE_MISSES) { reconcileMisses.delete(key); void reportFailure(db, { kind: 'pr-watch', ref: key, error: e }); }
       }
     }
+    // Merge blockers (conflict, base behind, missing gate approvals, resolved threads with no fix, stuck draft): one event each, keyed per head SHA.
+    const sha = String(data.headRefOid ?? '');
+    const blockers = [...githubBlockers(data, ref.repo, ref.number), stuckDraftOf(db, data, ref.repo, ref.number, now)].filter((b): b is NonNullable<typeof b> => !!b);
+    for (const b of blockers) found.push({ kind: b.kind, ext_id: b.ext_id, author: 'board', url: b.url, snippet: b.snippet, path: b.path, line: b.line, outdated: false, sha, bugbot: false, open: false, body: true });
+    blockerKeys.set(key, new Set([...blockers.map((b) => `${b.kind}\n${b.ext_id}`), ...found.filter((f) => f.kind === 'failed_check').map((f) => `${f.kind}\n${f.ext_id}`)]));
     const rewakeBefore = new Date(now.getTime() - UNCOVERED_REWAKE_MS).toISOString();
     const seen = !!db.prepare('SELECT 1 FROM pr_watch_prs WHERE pr = ?').get(key);
     const seed = firstRun && !seen; // while the first pass is unfinished, a PR it has not read yet is backlog too
+    const backlogOnly = !!ref.takeover && !seen && !firstRun;
     tx(db, () => {
       const failedNow: { name: string; run?: string }[] = [];
       for (const f of found) {
         if (ignore.has(f.author.toLowerCase())) continue;
-        const quiet = seed && !f.open; // an open Bugbot thread is never seeded quietly
+        // A taken-over PR (Zach's) read for the first time: its old comments and reviews are backlog, but its current merge blockers and failed checks are not.
+        const quiet = (seed || (backlogOnly && !isBlockerKind(f.kind) && f.kind !== 'failed_check')) && !f.open; // an open Bugbot thread is never seeded quietly
         const detail = detailOf(f);
         const item = (state: PlanItem['state']) => {
           if (state === 'new' || state === 'resent' || state === 'retry' || f.kind === 'failed_check' || f.bugbot) result.items.push({ pr: key, draft, kind: f.kind, state, where: where(f), url: f.url });
@@ -487,7 +535,8 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
           item(quiet ? 'seeded' : 'new');
           if (quiet) continue;
           result.found++;
-          if (f.kind !== 'failed_check' && f.body && isActEvent(f) && !deps.dryRun) ensurePlaceholder(db, { repo: ref.repo, number: ref.number, prLink: info.get(key)!.link, author: f.author, url: f.url, snippet: f.snippet, path: f.path, line: f.line, review: f.kind === 'review' }, now);
+          if (hasBlockerCard(f.kind) && isActEvent(f) && !deps.dryRun) ensureBlockerPlaceholder(db, blockerRef(ref.repo, ref.number, info.get(key)!.link, f), now);
+          else if (f.kind !== 'failed_check' && !isBlockerKind(f.kind) && f.body && isActEvent(f) && !deps.dryRun) ensurePlaceholder(db, { repo: ref.repo, number: ref.number, prLink: info.get(key)!.link, author: f.author, url: f.url, snippet: f.snippet, path: f.path, line: f.line, review: f.kind === 'review' }, now);
           if (f.kind === 'failed_check') failedNow.push({ name: f.check ?? f.snippet, run: f.run });
           prWatchFound({ pr: key, kind: f.kind, author: f.author, extId: f.ext_id, at, snippetState: f.kind === 'review' ? (/^(APPROVED|CHANGES_REQUESTED|COMMENTED|DISMISSED)\b/.exec(f.snippet)?.[1] ?? null) : null });
           continue;
@@ -514,6 +563,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
       db.prepare('INSERT OR IGNORE INTO pr_watch_prs (pr, seeded_at) VALUES (?, ?)').run(key, at);
     });
     if (!deps.dryRun) settleProof(db, key, data, at, ignore);
+    if (!deps.dryRun) clearGoneBlockers(db, key, blockerKeys.get(key) ?? new Set(), at, now);
   }
   if (firstRun && prs.length && !result.failed) db.prepare("INSERT OR IGNORE INTO pr_watch_meta (key, value) VALUES ('seeded', ?)").run(at);
 
@@ -525,7 +575,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
   result.cancelled = allPending.length - pending.length;
   // Only a trustworthy list (not empty, not truncated at MAX_PRS) is allowed to retire rows for good, so a gh glitch never loses events.
   // Only Engineer's PR targets: QA's follow PRs by other authors, which are never in this list.
-  if (prs.length > 0 && prs.length < MAX_PRS && !deps.dryRun) {
+  if (prs.length > 0 && prs.length < MAX_PRS && !partialLists.has(prs) && !deps.dryRun) {
     const gone = allPending.filter((r) => !openPrs.has(r.pr));
     const waiting = (db.prepare("SELECT key, kind, bot, item_key, pr, label, link, ask_ids, woken_at, retries, notification_id, wake_kind, item_kind, item_ref, comment_id, branch_sha_at_wake FROM wake_targets WHERE state = 'waiting' AND kind = 'pr' AND bot = 'Engineer'").all() as WakeTargetRow[]).filter((t) => !openPrs.has(t.pr ?? ''));
     if (gone.length || waiting.length) {
@@ -559,7 +609,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
       const g = groups.get(r.pr) ?? { pr: r.pr, number: Number(r.pr.split('#')[1]), ...(i?.title ? { title: i.title } : {}), ...(i ? { draft: i.draft } : {}), link: i?.link ?? `https://github.com/ROWSHR/${r.pr.replace('#', '/pull/')}`, events: [], more: 0 };
       const d: Json = r.detail ? JSON.parse(r.detail) : {};
       if (g.events.length < PER_PR) {
-        g.events.push({ author: r.author, kind: r.kind, url: r.url ?? '', snippet: r.snippet, path: d.path ?? null, line: d.line ?? null, outdated: !!d.outdated, ...(r.kind === 'failed_check' ? { check: d.check, sha: d.sha, run: d.run } : {}) });
+        g.events.push({ author: r.author, kind: r.kind, url: r.url ?? '', snippet: r.snippet, path: d.path ?? null, line: d.line ?? null, outdated: !!d.outdated, ...(r.kind === 'failed_check' || isBlockerKind(r.kind) ? { check: d.check, sha: d.sha, run: d.run } : {}) });
         refs.push(`${r.pr}:${r.kind}:${r.ext_id.split('#').pop()!.split('/').pop()}`);
       } else g.more++;
       groups.set(r.pr, g);
@@ -570,7 +620,15 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
       const d: Json = r.detail ? JSON.parse(r.detail) : {};
       const sha = info.get(r.pr)?.sha ?? null;
       const base = { pr: r.pr, sha, link: r.url ?? info.get(r.pr)?.link ?? null };
-      if (r.kind === 'failed_check') return { ...base, key: `chk:${repo}/${num}:${d.check ?? r.snippet}`, kind: 'check', ref: `${r.pr} failed check "${d.check ?? r.snippet}" at ${String(d.sha ?? '').slice(0, 7)}`, label: `#${num} failed check ${d.check ?? ''}`.trim(), link: d.run ?? r.url ?? null };
+      if (hasBlockerCard(r.kind) || r.kind === 'base_behind') {
+        const bref = blockerRef(repo, num, info.get(r.pr)?.link ?? '', { kind: r.kind, ext_id: r.ext_id, url: r.url ?? '', snippet: r.snippet, sha: d.sha, check: d.check });
+        const at7 = bref.sha.slice(0, 7);
+        const what = r.kind === 'failed_check' ? `failed check "${d.check ?? r.snippet}"` : BLOCKER_WORDS[r.kind] ?? r.kind;
+        if (r.kind === 'base_behind') return { ...base, key: blockerItemKey(r.pr, r.kind, r.ext_id), kind: r.kind, ref: `${r.pr} ${r.snippet}`, label: `#${num} behind base` };
+        const cardId = deps.dryRun ? blockerPlaceholderId(bref) : ensureBlockerPlaceholder(db, bref, now);
+        const key = r.kind === 'failed_check' ? `chk:${repo}/${num}:${d.check ?? r.snippet}` : blockerItemKey(r.pr, r.kind, r.ext_id);
+        return { ...base, key, kind: r.kind === 'failed_check' ? 'check' : r.kind, ref: `${r.pr} ${what} at ${at7} -> card ${cardId} (re-raise this id)`, label: `#${num} ${what}`.trim(), link: r.kind === 'failed_check' ? (d.run ?? r.url ?? null) : base.link };
+      }
       const id = commentIdOf(r.url) ?? `x${createHash('sha256').update(r.ext_id).digest('hex').slice(0, 10)}`;
       const noun = r.kind === 'review' ? 'review' : 'comment';
       const act = isActEvent({ kind: r.kind, snippet: r.snippet, state: d.state });
@@ -710,5 +768,35 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const r = await runPrWatch(db, new Date(), makePrWatchSend(db));
     console.log(`woke=${r.woke} skipped=${r.skipped ?? 'no'} prs=${r.prs} failed=${r.failed} found=${r.found} resent=${r.resent} pending=${r.pending} cancelled=${r.cancelled}`);
     for (const i of r.items.filter((x) => x.state === 'new' || x.state === 'resent' || x.state === 'retry')) console.log(show(i));
+  }
+}
+
+
+
+
+/**
+ * A blocker that is gone on a PR this pass read in full: its pending row is cancelled (never sent), its waiting wake target is closed,
+ * and its untouched placeholder card is closed. Comment and review rows are never touched here.
+ */
+function clearGoneBlockers(db: DatabaseSync, pr: string, present: Set<string>, at: string, now: Date): void {
+  const kinds = ['failed_check', ...BLOCKER_KINDS];
+  const inKinds = kinds.map((k) => `'${k}'`).join(',');
+  const rows = db.prepare(`SELECT kind, ext_id, url, snippet, detail, sent_at FROM pr_watch_seen WHERE pr = ? AND kind IN (${inKinds})`).all(pr) as { kind: string; ext_id: string; url: string | null; snippet: string; detail: string | null; sent_at: string | null }[];
+  const gone = rows.filter((r) => !present.has(`${r.kind}\n${r.ext_id}`));
+  if (!gone.length) return;
+  const [repo, num] = [pr.split('#')[0], Number(pr.split('#')[1])];
+  tx(db, () => {
+    const upd = db.prepare("UPDATE pr_watch_seen SET sent_at = ?, delivery = 'cancelled' WHERE pr = ? AND kind = ? AND ext_id = ? AND sent_at IS NULL");
+    for (const r of gone) upd.run(at, pr, r.kind, r.ext_id);
+  });
+  const waiting = db.prepare("SELECT key, kind, bot, item_key, pr, label, link, ask_ids, woken_at, retries, notification_id, wake_kind, item_kind, item_ref, comment_id, branch_sha_at_wake FROM wake_targets WHERE state = 'waiting' AND kind = 'pr' AND pr = ? AND bot = 'Engineer'").all(pr) as WakeTargetRow[];
+  for (const r of gone) {
+    const d: Json = r.detail ? JSON.parse(r.detail) : {};
+    const itemKey = r.kind === 'failed_check' ? `chk:${repo}/${num}:${d.check ?? r.snippet}` : blockerItemKey(pr, r.kind, r.ext_id);
+    // A failed check whose name fails again on a newer head is still failing: its target stays.
+    if (r.kind === 'failed_check' && [...present].some((k) => k.startsWith('failed_check\n') && k.endsWith(`:${d.check ?? r.snippet}`))) continue;
+    const t = waiting.find((w) => w.item_key === itemKey);
+    if (t) endTarget(db, t, 'closed', at);
+    if (r.sent_at && hasBlockerCard(r.kind as Kind)) closeBlockerPlaceholder(db, blockerPlaceholderId(blockerRef(repo, num, '', { kind: r.kind as Kind, ext_id: r.ext_id, url: r.url ?? '', snippet: r.snippet, sha: d.sha, check: d.check })), now);
   }
 }

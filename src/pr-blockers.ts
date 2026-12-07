@@ -1,0 +1,103 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { gateOf, withStale } from './review-gate.ts';
+import { DEFAULT_BRANCHES, PR_STALLED_AFTER_MS, readyChoice } from './my-pr-status.ts';
+import { tiedCardsOf } from './my-pr-inputs.ts';
+
+// Merge blockers on one of Eric's open PRs (or one he took over from Zach), worked out from the PR data pr-watch already reads
+// (bin/gh-enrich.mjs prDataAsync) plus the board's cards. Pure except stuckDraftOf, which reads the board's tied cards.
+// Each blocker is one pr-watch event (kind = the blocker), keyed per head SHA, so it wakes Engineer once per head and is cleared
+// when the blocker is gone (src/pr-watch.ts).
+//   conflict           GitHub says the PR conflicts with its base (mergeable CONFLICTING): the same test as the My PRs chip
+//                      "Merge conflicts with the base branch" (src/my-pr-status.ts) and the review-gate matrix (ui/src/gateItems.ts).
+//   base_behind        the head is behind its own base branch (baseRef.compare behindBy > 0). FYI only: the scheduled dev-merge loop
+//                      (ops/dev-merge-loop.sh, 7 AM ET Sunday to Friday) merges the base in, so it rides a wake and never wakes alone.
+//   missing_approvals  the rows-backend Review gate comment still lists human approvals as missing (src/review-gate.ts parse).
+//   resolved_unfixed   a resolved review thread opened by someone else, whose commented lines did not change (not outdated) and that has
+//                      no reply: resolved without a fix or a reason (lesson resolved-bugbot-needs-a-fix).
+//   stuck_draft        a draft with no GitHub activity for a day, not kept a draft by Eric's own choice on a card, and not stacked on
+//                      another open PR (those wait on their base PR, not on Engineer).
+
+type Json = Record<string, any>;
+
+export const BLOCKER_KINDS = ['conflict', 'base_behind', 'missing_approvals', 'resolved_unfixed', 'stuck_draft'] as const;
+export type BlockerKind = (typeof BLOCKER_KINDS)[number];
+export const isBlockerKind = (k: unknown): k is BlockerKind => (BLOCKER_KINDS as readonly unknown[]).includes(k);
+/** Blockers that never wake Engineer on their own: they ride an act wake as FYI. */
+export const FYI_BLOCKERS = new Set<BlockerKind>(['base_behind']);
+
+export const DEV_MERGE_SCRIPT = '/workspace/eric-skills/ops/dev-merge-loop.sh';
+
+export type Blocker = {
+  kind: BlockerKind;
+  /** `${head sha}:<kind>` or, for a thread, `${head sha}:resolved_unfixed:<first comment id>`. */
+  ext_id: string;
+  snippet: string;
+  url: string;
+  path: string | null;
+  line: number | null;
+};
+
+const short = (sha: string) => sha.slice(0, 7);
+const prUrl = (data: Json, repo: string, n: number) => String(data?.url ?? `https://github.com/ROWSHR/${repo}/pull/${n}`);
+
+/** The blockers of one PR that can be read from GitHub data alone (everything but stuck_draft). */
+export function githubBlockers(data: Json, repo: string, n: number): Blocker[] {
+  const out: Blocker[] = [];
+  const sha = String(data?.headRefOid ?? '');
+  const link = prUrl(data, repo, n);
+  const base = String(data?.baseRefName ?? 'the base branch');
+
+  if (data?.mergeable === 'CONFLICTING') {
+    out.push({ kind: 'conflict', ext_id: `${sha}:conflict`, snippet: `merge conflicts with ${base}: fix them through ${DEV_MERGE_SCRIPT} --resolve ${data?.headRefName ?? '<branch>'}, never a hand merge`, url: link, path: null, line: null });
+  }
+
+  const behind = Number(data?.baseRef?.compare?.behindBy ?? 0);
+  if (behind > 0) {
+    out.push({ kind: 'base_behind', ext_id: `${sha}:base_behind`, snippet: `${behind} commit${behind === 1 ? '' : 's'} behind ${base}; the scheduled dev-merge loop brings it in (or ${DEV_MERGE_SCRIPT} --run-now). Never merge the base by hand`, url: link, path: null, line: null });
+  }
+
+  if (!data?.isDraft) {
+    const g0 = gateOf(data?.comments?.nodes ?? []);
+    const g = g0 ? withStale(g0, sha) : null;
+    if (g && !g.met) {
+      const missing = g.items.filter((i) => !i.ok && (i.kind === 'approvals' || i.kind === 'required'));
+      if (missing.length) {
+        const stale = g.stale ? ' (the gate has not re-run since the last push)' : '';
+        out.push({ kind: 'missing_approvals', ext_id: `${sha}:missing_approvals`, snippet: `review gate (Tier ${g.tier}): ${missing.map((i) => i.text.replace(/`/g, '')).join('; ')}${stale}`, url: link, path: null, line: null });
+      }
+    }
+  }
+
+  // One item per PR, not per thread: a PR can have dozens of old resolved threads (20 on #1838), and one item keeps the wake readable.
+  const unfixed: { author: string; url: string; path: string | null; line: number | null }[] = [];
+  for (const t of data?.reviewThreads?.nodes ?? []) {
+    if (!t?.isResolved || t?.isOutdated) continue;
+    const cs: Json[] = t?.comments?.nodes ?? [];
+    const first = cs[0];
+    if (!first?.url || cs.length > 1) continue;
+    const author = String(first.author?.login ?? 'unknown');
+    if (author.toLowerCase() === 'aribennett1') continue; // Eric's own thread is not a review to answer
+    unfixed.push({ author, url: String(first.url), path: t.path ?? null, line: t.line ?? t.originalLine ?? null });
+  }
+  if (unfixed.length) {
+    const shown = unfixed.slice(0, 3).map((u) => `${u.author}${u.path ? ` ${u.path}${u.line ? `:${u.line}` : ''}` : ''}`).join(', ');
+    const more = unfixed.length > 3 ? ` and ${unfixed.length - 3} more` : '';
+    out.push({ kind: 'resolved_unfixed', ext_id: `${sha}:resolved_unfixed`, snippet: `${unfixed.length} resolved review thread${unfixed.length === 1 ? '' : 's'} with no change to the commented lines and no reply (${shown}${more}): check for a fix or reply with the reason`, url: unfixed[0].url, path: null, line: null });
+  }
+  return out;
+}
+
+/** A draft stuck with nobody moving it. Reads the board's cards tied to the PR for Eric's "keep as draft" choice. */
+export function stuckDraftOf(db: DatabaseSync, data: Json, repo: string, n: number, now: Date): Blocker | null {
+  if (!data?.isDraft) return null;
+  const updated = Date.parse(String(data?.updatedAt ?? ''));
+  if (!Number.isFinite(updated) || now.getTime() - updated <= PR_STALLED_AFTER_MS) return null;
+  const base = String(data?.baseRefName ?? '');
+  if (base && !DEFAULT_BRANCHES.has(base)) return null; // stacked: it waits on its base PR
+  const cards = tiedCardsOf(db, { repo, number: n, title: data?.title, branch: data?.headRefName });
+  const choice = cards.filter((c) => readyChoice(c)).sort((x, y) => Date.parse(y.answer!.at) - Date.parse(x.answer!.at))[0];
+  if (choice && readyChoice(choice) === 'hold') return null;
+  const sha = String(data?.headRefOid ?? '');
+  const days = Math.floor((now.getTime() - updated) / 86_400_000);
+  return { kind: 'stuck_draft', ext_id: `${sha}:stuck_draft`, snippet: `draft with no GitHub activity for ${days} day${days === 1 ? '' : 's'}: push it toward ready for review, or raise a card if it needs Eric's call`, url: prUrl(data, repo, n), path: null, line: null };
+}

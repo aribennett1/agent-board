@@ -10,6 +10,7 @@
 //   - [ ] Approval from `zedatrix`
 //   - [ ] Cally review of the current commit (the last one was for an older commit)   /   - [x] Cally approved the current commit
 //   - [x] Bot review `Cursor Bugbot` passed
+//   - ⏳ 2/3 human approvals on the current commit (`vladutdb`, `alexmglover`)   /   - ✅ Bot review `Cursor Bugbot` passed   (emoji shape since Dec 7 2026)
 // Any other checklist line is kept as kind "other" with its text, so a new rule shows up instead of vanishing.
 
 export type GateItemKind = 'changes' | 'approvals' | 'required' | 'qa' | 'bot' | 'other';
@@ -61,8 +62,9 @@ export function parseReviewGate(body: string | null | undefined): ReviewGate | n
   if (!head) return null;
   const items: GateItem[] = [];
   for (const line of b.split('\n')) {
-    const m = /^- \[( |x)\] (.+?)\s*$/.exec(line);
-    if (m) items.push(itemOf(m[1] === 'x', m[2]));
+    // Two checklist shapes: GitHub task boxes (- [ ] / - [x]) and, since Dec 7 2026, emoji marks (- ⏳ waiting / - ✅ done).
+    const m = /^- (?:\[( |x)\]|(⏳|✅))\s*(.+?)\s*$/.exec(line);
+    if (m) items.push(itemOf(m[1] === 'x' || m[2] === '✅', m[3]));
     if (/^\*\*Why this tier\*\*/.test(line)) break; // the reasons use plain bullets, never checkboxes
   }
   return {

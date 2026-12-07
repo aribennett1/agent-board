@@ -284,8 +284,10 @@ test('a seeded Bugbot row whose thread is still unresolved and unanswered goes b
   for (const n of [1, 2, 3, 4]) e.db.prepare("INSERT INTO pr_watch_seen (pr, kind, ext_id, author, url, snippet, first_seen, sent_at, delivery) VALUES ('rows-backend#2014', 'review_comment', ?, 'x', ?, 's', '2026-11-26T09:00:00.000Z', '2026-11-26T09:00:00.000Z', 'seeded')").run(`${URL}#discussion_r${n}`, `${URL}#discussion_r${n}`);
   const r = await e.run(0);
   assert.ok(r.woke);
-  assert.deepEqual(e.sent[0].prs[0].events.map((x) => x.url).sort(), [`${URL}#discussion_r1`, `${URL}#discussion_r3`]);
-  assert.deepEqual(seededAt(e.db), ['sent/y', 'seeded/y', 'sent/y', 'seeded/y']);
+  // r4's thread is resolved with no reply and its lines unchanged: that is the resolved_unfixed merge blocker (GB-175).
+  assert.deepEqual(e.sent[0].prs[0].events.map((x) => x.url).sort(), [`${URL}#discussion_r1`, `${URL}#discussion_r3`, `${URL}#discussion_r4`]);
+  assert.deepEqual(e.sent[0].prs[0].events.filter((x) => x.kind === 'resolved_unfixed').map((x) => x.url), [`${URL}#discussion_r4`]);
+  assert.deepEqual(seededAt(e.db), ['sent/y', 'seeded/y', 'sent/y', 'seeded/y', 'sent/y']); // + the resolved_unfixed blocker for r4
   await e.run(ABSORB_MS + MIN);
   assert.equal(e.sent.length, 1, 'once');
 });
@@ -660,7 +662,8 @@ test('an unanswered human comment with only a handling placeholder is re-woken h
     return { e, woke: r.woke };
   };
   assert.equal((await wokenAfter()).woke, true, 'unresolved, no reply, placeholder only');
-  assert.equal((await wokenAfter({ data: thread({ resolved: true }) })).woke, false, 'resolved thread');
+  const resolved = await wokenAfter({ data: thread({ resolved: true }) });
+  assert.deepEqual(resolved.e.sent.flatMap((p) => p.prs.flatMap((g) => g.events.map((x) => x.kind))), ['resolved_unfixed'], 'a resolved thread with no reply is the resolved_unfixed blocker, not a reopened comment');
   assert.equal((await wokenAfter({ data: thread({ reply: 'aribennett1' }) })).woke, false, 'a later reply by the ignored account');
   assert.equal((await wokenAfter({ say: { bot: 'Engineer', ref: C, text: 'fixed' } })).woke, false, 'an ab say naming it');
   assert.equal((await wokenAfter({ board: [placeholder({ kind: undefined, question: 'Post the reply?', superseded_by: undefined })] })).woke, false, 'an open Home question');

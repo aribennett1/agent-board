@@ -299,7 +299,7 @@ CREATE TABLE IF NOT EXISTS wake_targets (
 -- sent_at is NULL while the event waits for the next Engineer wake; the first run stamps the backlog as already sent.
 CREATE TABLE IF NOT EXISTS pr_watch_seen (
   pr TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('review_comment','review','issue_comment','failed_check')),
+  kind TEXT NOT NULL CHECK (kind IN ('review_comment','review','issue_comment','failed_check','conflict','base_behind','missing_approvals','resolved_unfixed','stuck_draft')),
   ext_id TEXT NOT NULL,
   author TEXT NOT NULL,
   url TEXT,

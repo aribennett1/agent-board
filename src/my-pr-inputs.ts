@@ -78,18 +78,33 @@ function followUpOf(db: DatabaseSync, row: Json, cards: MyPrCard[], now: Date): 
   return null;
 }
 
-/** Every open PR of Eric's with `my_status` (src/my-pr-status.ts). `stages` are the Planner glance rows, `others` the rest of the feed (for stacked PRs). */
-export function withMyStatus(db: DatabaseSync, b: Json, mine: Json[], others: Json[], stages: Json[], now: Date): Json[] {
-  if (!mine.length) return mine;
-  const decisions: Json[] = (Array.isArray(b.decisions) ? b.decisions : []).filter((d: Json) => d && typeof d === 'object');
+/** The board's cards and the board-side lookups tiedCards needs (cleared cards, Slack replies, handled re-wakes). */
+function boardCardLookups(db: DatabaseSync, list: unknown) {
+  const decisions: Json[] = (Array.isArray(list) ? list : []).filter((d: Json) => d && typeof d === 'object');
   const cleared = new Set((db.prepare('SELECT decision_id FROM ui_derived_state WHERE cleared_at IS NOT NULL').all() as { decision_id: string }[]).map((r) => r.decision_id));
-  const notes = readPrNotes(db);
-  const wakes = new Map((db.prepare("SELECT pr, woken_at FROM wake_targets WHERE kind = 'pr' AND bot = 'Engineer'").all() as { pr: string; woken_at: string }[]).map((r) => [r.pr.toLowerCase(), r.woken_at]));
   const replyOf = db.prepare('SELECT last_ts FROM slack_reply_seen WHERE card_id = ?');
   const replyTs = (id: string) => (replyOf.get(id) as { last_ts: string } | undefined)?.last_ts;
   // A parked revise whose re-wake the bot already handled (and none is pending or woken): the bot deferred the card.
   const rewakeStates = db.prepare("SELECT state FROM ask_rewakes WHERE item_key IN (?, 'decision:' || ?)");  // the rewake ledger keys cards as decision:<id>
   const handled = (id: string) => { const st = (rewakeStates.all(id, id) as { state: string }[]).map((r) => r.state); return st.includes('handled') && !st.some((x) => x === 'pending' || x === 'woken'); };
+  return { decisions, cleared, replyTs, handled };
+}
+
+/** The board cards tied to one PR (its card_ref, group or ticket), the same ones withMyStatus gives classifyMine. pr: {repo, number, title?, branch?}. */
+export function tiedCardsOf(db: DatabaseSync, pr: Json): MyPrCard[] {
+  const row = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
+  let list: unknown = [];
+  try { list = row ? JSON.parse(row.json).decisions : []; } catch { /* an unreadable board ties nothing */ }
+  const { decisions, cleared, replyTs, handled } = boardCardLookups(db, list);
+  return tiedCards(pr, decisions, cleared, replyTs, handled);
+}
+
+/** Every open PR of Eric's with `my_status` (src/my-pr-status.ts). `stages` are the Planner glance rows, `others` the rest of the feed (for stacked PRs). */
+export function withMyStatus(db: DatabaseSync, b: Json, mine: Json[], others: Json[], stages: Json[], now: Date): Json[] {
+  if (!mine.length) return mine;
+  const { decisions, cleared, replyTs, handled } = boardCardLookups(db, b.decisions);
+  const notes = readPrNotes(db);
+  const wakes = new Map((db.prepare("SELECT pr, woken_at FROM wake_targets WHERE kind = 'pr' AND bot = 'Engineer'").all() as { pr: string; woken_at: string }[]).map((r) => [r.pr.toLowerCase(), r.woken_at]));
   const ledgerOf = db.prepare('SELECT last_sha, skipped FROM review_push_seen WHERE repo = ? AND pr = ?');
   const ctxOf = (p: MyPrRow): MyPrCtx => {
     const row = p as Json;

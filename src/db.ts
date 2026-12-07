@@ -71,9 +71,9 @@ export function migratePrWatch(db: DatabaseSync) {
   }
   db.exec("UPDATE pr_watch_seen SET delivery = 'sent' WHERE delivery IS NULL AND sent_at IS NOT NULL");
   const sql = ((db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pr_watch_seen'").get() as { sql: string } | undefined)?.sql ?? '');
-  if (sql && !sql.includes("'issue_comment'")) {
+  if (sql && !sql.includes("'conflict'")) {
     db.exec(`CREATE TABLE pr_watch_seen_new (
-      pr TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('review_comment','review','issue_comment','failed_check')),
+      pr TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('review_comment','review','issue_comment','failed_check','conflict','base_behind','missing_approvals','resolved_unfixed','stuck_draft')),
       ext_id TEXT NOT NULL, author TEXT NOT NULL, url TEXT, snippet TEXT NOT NULL DEFAULT '',
       first_seen TEXT NOT NULL, sent_at TEXT, delivery TEXT, detail TEXT, PRIMARY KEY (pr, kind, ext_id));
       INSERT INTO pr_watch_seen_new SELECT pr, kind, ext_id, author, url, snippet, first_seen, sent_at, delivery, detail FROM pr_watch_seen;

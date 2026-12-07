@@ -28,8 +28,9 @@ function gh(args) {
   return out;
 }
 
-const PR_QUERY = `query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){
-reviewDecision headRefOid additions deletions url isDraft title number
+const PR_QUERY = `query($o:String!,$r:String!,$n:Int!,$head:String!){repository(owner:$o,name:$r){pullRequest(number:$n){
+reviewDecision headRefOid additions deletions url isDraft title number mergeable updatedAt baseRefName headRefName
+baseRef { compare(headRef: $head) { behindBy } }
 files(first:100){nodes{path additions deletions}}
 reviews(last:100){nodes{author{login __typename} state submittedAt url body}}
 reviewThreads(first:100){nodes{isResolved isOutdated path line originalLine comments(first:100){nodes{author{login __typename} body url createdAt}}}}
@@ -38,7 +39,7 @@ commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){nodes{_
 }}}`;
 
 export function prData(repo, number, owner = OWNER) {
-  const out = gh(["api", "graphql", "-f", `query=${PR_QUERY}`, "-F", `o=${owner}`, "-F", `r=${repo}`, "-F", `n=${number}`]);
+  const out = gh(["api", "graphql", "-f", `query=${PR_QUERY}`, "-F", `o=${owner}`, "-F", `r=${repo}`, "-F", `n=${number}`, "-f", `head=refs/pull/${number}/head`]);
   return JSON.parse(out).data.repository.pullRequest;
 }
 
@@ -55,7 +56,7 @@ export function ghErrorLine(args, err, stderr) {
 
 // Same read as prData without blocking the caller: the board server uses this one (src/pr-watch.ts).
 export function prDataAsync(repo, number, owner = OWNER) {
-  const args = ["api", "graphql", "-f", `query=${PR_QUERY}`, "-F", `o=${owner}`, "-F", `r=${repo}`, "-F", `n=${number}`];
+  const args = ["api", "graphql", "-f", `query=${PR_QUERY}`, "-F", `o=${owner}`, "-F", `r=${repo}`, "-F", `n=${number}`, "-f", `head=refs/pull/${number}/head`];
   const startedAt = Date.now();
   return new Promise((resolve, reject) => {
     execFile(GH, args, { encoding: "utf8", env: ENV, maxBuffer: 64 * 1024 * 1024, timeout: 120000 }, (err, stdout, stderr) => {
