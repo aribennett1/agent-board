@@ -379,7 +379,10 @@ export function isPerFindingReviewCard(d: any) {
   const text = [d.id, d.title, d.question, d.context].filter(Boolean).join(" ");
   if (!/\breview\b/i.test(text)) return false;
   const commentOpts = (d.options || []).filter((o: any) => !isBlank(o?.post_text) || !isBlank(o?.path));
-  return commentOpts.length > 0 || /\b(?:which comments|ops post|post(?:s|ing)? (?:these |the )?comments)\b/i.test(text);
+  // One post_text option with no path is a single-comment approval (waiting-on, reply), not a findings review: the word
+  // "review" in its story must not turn its Don't post option into a refused "Post none" (QA qa-2019-waiting-on, Dec 7 2026 8:56 AM ET).
+  const singleComment = commentOpts.length === 1 && isBlank(commentOpts[0]?.path);
+  return (commentOpts.length > 0 && !singleComment) || /\b(?:which comments|ops post|post(?:s|ing)? (?:these |the )?comments)\b/i.test(text);
 }
 export function perFindingReviewError(d: any) {
   if (!isPerFindingReviewCard(d)) return null;
