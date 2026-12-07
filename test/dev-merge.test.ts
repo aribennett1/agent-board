@@ -4,8 +4,10 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { devMerge, stackOrder } from '../src/dev-merge.ts';
-import { env } from './helpers.ts';
+import { devMerge, openPrs, repoSlug, stackOrder, type GhRead } from '../src/dev-merge.ts';
+import { AUTHOR, TAKEN_OVER_AUTHORS, TAKEN_OVER_REPO, prAuthors } from '../src/pr-authors.ts';
+import * as prWatch from '../src/pr-watch.ts';
+import { abEnv, env } from './helpers.ts';
 
 // Fixture commits/merges need an identity; never touch the user's git config.
 Object.assign(process.env, { GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' });
@@ -368,4 +370,67 @@ test('push failure in an in-use worktree → push_failed, worktree back at origi
   assert.equal(git(wt, 'status', '--porcelain'), '');
   assert.deepEqual(f.pushed(), []);
   assert.ok(existsSync(wt));
+});
+
+// --- whose PRs: Eric plus the PRs he took over (src/pr-authors.json) ---------------------------------
+
+test('dev-merge and the PR watch share one author list: Eric plus Zach in rows-backend only', () => {
+  assert.equal(AUTHOR, 'aribennett1');
+  assert.deepEqual([...TAKEN_OVER_AUTHORS], ['zachflower']);
+  assert.equal(TAKEN_OVER_REPO, 'rows-backend');
+  assert.equal(prWatch.AUTHOR, AUTHOR);
+  assert.equal(prWatch.TAKEN_OVER_AUTHORS, TAKEN_OVER_AUTHORS);
+  assert.deepEqual(prAuthors('rows-backend'), ['aribennett1', 'zachflower']);
+  assert.deepEqual(prAuthors('agent-board'), ['aribennett1']);
+});
+
+test('openPrs lists every author, keeps a branch once, and a stack across authors runs root to leaf', async () => {
+  const calls: string[][] = [];
+  const byAuthor: Record<string, { headRefName: string; baseRefName: string }[]> = {
+    aribennett1: [{ headRefName: 'eric-on-zach', baseRefName: 'zach-b' }, { headRefName: 'eric-root', baseRefName: 'dev' }],
+    zachflower: [{ headRefName: 'zach-b', baseRefName: 'zach-a' }, { headRefName: 'zach-a', baseRefName: 'dev' }, { headRefName: 'eric-root', baseRefName: 'dev' }, { headRefName: '', baseRefName: 'dev' }],
+  };
+  const gh: GhRead = async (args) => (calls.push(args), JSON.stringify(byAuthor[args[args.indexOf('--author') + 1]] ?? []));
+  const prs = await openPrs('ROWSHR/rows-backend', ['aribennett1', 'zachflower'], gh);
+  assert.deepEqual(calls.map((a) => [a[a.indexOf('--repo') + 1], a[a.indexOf('--author') + 1]]), [['ROWSHR/rows-backend', 'aribennett1'], ['ROWSHR/rows-backend', 'zachflower']]);
+  assert.deepEqual(prs.map((p) => p.headRefName), ['eric-on-zach', 'eric-root', 'zach-b', 'zach-a']);
+  const bases = Object.fromEntries(prs.map((p) => [p.headRefName, p.baseRefName]));
+  const plan = stackOrder(prs.map((p) => p.headRefName), (b) => bases[b]);
+  assert.deepEqual(plan.map((r) => [r.branch, r.base, r.depth]), [
+    ['eric-root', 'dev', 0], ['zach-a', 'dev', 0], ['zach-b', 'zach-a', 1], ['eric-on-zach', 'zach-b', 2],
+  ]);
+});
+
+test('openPrs: a failed gh list for any author rejects (no partial run); repoSlug reads origin', async () => {
+  const gh: GhRead = async (args) => { if (args.includes('zachflower')) throw new Error('HTTP 502'); return '[]'; };
+  await assert.rejects(openPrs('ROWSHR/rows-backend', ['aribennett1', 'zachflower'], gh), /zachflower: HTTP 502/);
+  await assert.rejects(openPrs('ROWSHR/rows-backend', [], gh), /no PR authors/);
+  for (const url of ['git@github.com:ROWSHR/rows-backend.git', 'https://github.com/ROWSHR/rows-backend', 'https://github.com/ROWSHR/rows-backend.git']) {
+    assert.equal(repoSlug('/r', () => ({ code: 0, out: `${url}\n` })), 'ROWSHR/rows-backend');
+  }
+  assert.throws(() => repoSlug('/r', () => ({ code: 0, out: '/tmp/origin.git\n' })), /not a GitHub repo/);
+});
+
+test('board.ts dev-merge --dry-run with no --gh-author lists Eric and Zach (fake gh)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dev-merge-authors-'));
+  dirs.push(dir);
+  git(dir, 'init', '-q');
+  git(dir, 'remote', 'add', 'origin', 'git@github.com:ROWSHR/rows-backend.git');
+  const bin = join(dir, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'gh'), `#!/bin/sh
+case "$*" in
+  *"--repo ROWSHR/rows-backend --author aribennett1 "*) echo '[{"headRefName":"eric-root","baseRefName":"dev"}]' ;;
+  *"--repo ROWSHR/rows-backend --author zachflower "*) echo '[{"headRefName":"zach-a","baseRefName":"dev"},{"headRefName":"zach-b","baseRefName":"zach-a"}]' ;;
+  *) echo '[]' ;;
+esac
+`);
+  chmodSync(join(bin, 'gh'), 0o755);
+  const board = (...extra: string[]) => execFileSync(process.execPath, [join(import.meta.dirname, '..', 'bin', 'board.ts'), 'dev-merge', '--repo', dir, '--dry-run', ...extra], {
+    encoding: 'utf8', env: abEnv({ PATH: `${bin}:${process.env.PATH}`, AGENT_BOARD_DB: join(dir, 'b.db'), AGENT_BOARD_GH_AUTHOR: '' }),
+  });
+  assert.match(board(), /1\teric-root\tdev\torigin\/dev\n2\tzach-a\tdev\torigin\/dev\n3\t  zach-b\tzach-a\torigin\/zach-a \(after zach-a/);
+  const one = board('--gh-author', 'zachflower');
+  assert.doesNotMatch(one, /eric-root/);
+  assert.match(one, /zach-b/);
 });

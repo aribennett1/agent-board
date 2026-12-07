@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { spawnSync } from 'node:child_process';
 import { subprocessEvent } from './telemetry-board.ts';
+import { errText, ghRun } from './gh.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -70,6 +71,40 @@ export function stackOrder(branches: string[], baseOf: (branch: string) => strin
     for (const c of children.get(branch) ?? []) visit(c, depth + 1, branch);
   };
   for (const b of branches) if (!listed.has(baseOf(b)) || baseOf(b) === b) visit(b, 0);
+  return out;
+}
+
+/** One open PR's head and base branch, as `gh pr list --json headRefName,baseRefName` reports them. */
+export type OpenPr = { headRefName: string; baseRefName: string };
+/** Read-only gh: resolves with stdout (never stderr), rejects on failure. Default src/gh.ts ghRun (retries network blips). */
+export type GhRead = (args: string[]) => Promise<string>;
+const ghRead: GhRead = (args) => ghRun(args, 'dev-merge', args.slice(0, 2).join(' '));
+
+/** `owner/name` of the checkout's origin on GitHub (e.g. ROWSHR/rows-backend). Throws when origin is not a GitHub repo. */
+export function repoSlug(repo: string, run: Runner = spawnRun): string {
+  const r = run('git', ['remote', 'get-url', 'origin'], repo);
+  const m = /github\.com[:/]([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/.exec(r.out.trim());
+  if (r.code !== 0 || !m) throw new Error(`origin of ${repo} is not a GitHub repo: ${tail(r.out, 3)}`);
+  return `${m[1]}/${m[2]}`;
+}
+
+/**
+ * Open PRs in `slug` by every author in `authors` (Eric plus the PRs he took over, from pr-authors.ts), read-only.
+ * Listed per author in order; a branch already listed is kept once. Any gh failure rejects: no partial run.
+ */
+export async function openPrs(slug: string, authors: string[], gh: GhRead = ghRead): Promise<OpenPr[]> {
+  if (!authors.length) throw new Error('no PR authors to list');
+  const seen = new Set<string>();
+  const out: OpenPr[] = [];
+  for (const author of authors) {
+    const stdout = await gh(['pr', 'list', '--repo', slug, '--author', author, '--state', 'open', '--limit', '500', '--json', 'headRefName,baseRefName'])
+      .catch((e) => { throw new Error(`gh pr list --author ${author}: ${errText(e)}`); });
+    for (const p of JSON.parse(stdout) as OpenPr[]) {
+      if (!p.headRefName || !p.baseRefName || seen.has(p.headRefName)) continue;
+      seen.add(p.headRefName);
+      out.push({ headRefName: p.headRefName, baseRefName: p.baseRefName });
+    }
+  }
   return out;
 }
 

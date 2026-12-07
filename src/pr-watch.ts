@@ -13,6 +13,7 @@ import { prDataAsync } from '../bin/gh-enrich.mjs';
 import { prWatchFound, wakeEvent, wakesAboutToClose } from './telemetry-board.ts';
 import { errText, getLastRateRemaining, ghProbe, ghRun, retryTransientRead, startAdaptivePoller, startPoller, TRANSIENT_NET } from './gh.ts';
 import { reportFailure } from './failure-hook.ts';
+import { AUTHOR, TAKEN_OVER_AUTHORS, TAKEN_OVER_REPO } from './pr-authors.ts';
 import { BLOCKER_KINDS, FYI_BLOCKERS, githubBlockers, isBlockerKind, stuckDraftOf, type BlockerKind } from './pr-blockers.ts';
 
 // The ONE detector-to-queue path for PR problems on Eric's open PRs (drafts included): changes requested, comments, failing checks. pr_watch_seen is the
@@ -91,10 +92,8 @@ export const FULL_READ_EVERY_MS = 5 * 60_000;
 const LOW_RATE = 500;
 const RECENT_MS = 2 * 3_600_000;
 export const ABSORB_MS = 15 * 60_000;
-export const AUTHOR = 'aribennett1';
-/** Authors whose open PRs Eric took over: watched like his own. */
-export const TAKEN_OVER_AUTHORS = ['zachflower'];
-const TAKEN_OVER_REPO = 'rows-backend';
+// Eric's login and the taken-over authors (Zach): one list in pr-authors.json, shared with dev-merge.
+export { AUTHOR, TAKEN_OVER_AUTHORS } from './pr-authors.ts';
 export const TASK = 'pr-watch';
 export { NOTICE_TAIL };
 /** Bugbot's login: `cursor` in GraphQL, `cursor[bot]` in REST. Lower case. */

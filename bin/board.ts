@@ -1,10 +1,10 @@
 import { readFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
 import { open } from '../src/db.ts';
 import { loadDbPath, resolveAuthor } from '../src/config.ts';
 import { addNote, addTask, checkin, printSender, runDrift, runTick, runWake, setState, type DriftRow } from '../src/board.ts';
 import { weeklyReport } from '../src/report.ts';
-import { devMerge, stackOrder } from '../src/dev-merge.ts';
+import { devMerge, openPrs, repoSlug, stackOrder } from '../src/dev-merge.ts';
+import { prAuthors } from '../src/pr-authors.ts';
 
 const USAGE = `usage: board <command>
   checkin <task> --bot <id>
@@ -15,11 +15,12 @@ const USAGE = `usage: board <command>
   tick [--drift <json file>]
   drift <json file>
   report [--since ISO]
-  dev-merge --repo <path> [--base <branch>] [--gh-author <login>] [--worktree-root <dir>] [--push-cmd <cmd>] [--dry-run]
+  dev-merge --repo <path> [--base <branch>] [--gh-author <login,...>] [--worktree-root <dir>] [--push-cmd <cmd>] [--dry-run]
             each open PR merges origin/<its base> and pushes (no CI/stamps); stacks root to leaf;
+            authors default to Eric plus the PRs he took over (src/pr-authors.json);
             {base} in --push-cmd is that base; --dry-run prints the order and merge source only
 env: AGENT_BOARD_DB (default ./agent-board.db), AGENT_BOT (default for --bot),
-     AGENT_BOARD_BASE (default main), AGENT_BOARD_GH_AUTHOR (default @me)`;
+     AGENT_BOARD_BASE (default main), AGENT_BOARD_GH_AUTHOR (comma-separated; default src/pr-authors.json)`;
 
 const BOOL = new Set(['new-cycle', 'dry-run']);
 const pos: string[] = [];
@@ -100,11 +101,13 @@ try {
     }
     case 'dev-merge': {
       const repo = need(flags.repo, '--repo');
-      // read-only; stdout only so gh warnings never become branch names
-      const gh = spawnSync('gh', ['pr', 'list', '--author', flags['gh-author'] ?? process.env.AGENT_BOARD_GH_AUTHOR ?? '@me', '--state', 'open', '--limit', '500', '--json', 'headRefName,baseRefName'], { cwd: repo, encoding: 'utf8' });
-      if (gh.status !== 0) throw new Error(`gh pr list: ${gh.stderr}${gh.error?.message ?? ''}`);
+      // Whose open PRs: --gh-author / AGENT_BOARD_GH_AUTHOR (comma-separated), else Eric plus the
+      // PRs he took over (pr-authors.json, the same list the PR watch uses). Read-only.
+      const listed = (flags['gh-author'] ?? process.env.AGENT_BOARD_GH_AUTHOR)?.split(',').map((a) => a.trim()).filter(Boolean);
+      const slug = repoSlug(repo);
+      const authors = listed?.length ? listed : prAuthors(slug.split('/')[1]);
       // Each PR merges its own base (dev for a root PR, the parent branch for a stacked one).
-      const prs = (JSON.parse(gh.stdout) as { headRefName: string; baseRefName: string }[]).filter((p) => p.headRefName && p.baseRefName);
+      const prs = await openPrs(slug, authors);
       const branches = prs.map((p) => p.headRefName);
       const bases = Object.fromEntries(prs.map((p) => [p.headRefName, p.baseRefName]));
       if (flags['dry-run']) {

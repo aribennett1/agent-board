@@ -1,0 +1,5 @@
+{
+  "about": "Whose open PRs count as Eric's. One list for the PR watch (src/pr-watch.ts), the dev-merge command (bin/board.ts dev-merge) and, read from the live checkout, eric-skills ops/dev-merge-loop.sh and hooks/bin/push --scheduled-dev-merge. taken_over: open PRs in that repo by these authors are Eric's since he took them over (Zach left Nov 30 2026).",
+  "owner": "aribennett1",
+  "taken_over": { "repo": "rows-backend", "authors": ["zachflower"] }
+}
