@@ -106,9 +106,19 @@ export function computeTurnCosts(db: DatabaseSync, opts: { since: string; until:
   const carriers = new Set(carrier.values());
   db.exec('BEGIN IMMEDIATE');
   try {
-    db.prepare('DELETE FROM bot_turn_costs WHERE turn_id IN (SELECT id FROM bot_turns WHERE started_at >= ? AND started_at < ?)').run(since, until);
+    // Upsert: computed_at moves only when a value changed, so the hourly export (keyed on computed_at) re-sends changed rows only.
+    const keep = turns.map((t) => t.id);
+    db.prepare(`DELETE FROM bot_turn_costs WHERE turn_id IN (SELECT id FROM bot_turns WHERE started_at >= ? AND started_at < ?)
+      AND turn_id NOT IN (SELECT value FROM json_each(?))`).run(since, until, JSON.stringify(keep));
     const ins = db.prepare(`INSERT INTO bot_turn_costs (turn_id, bot, session_id, invocation_id, steps, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-      cost_cents, first_step_at, last_step_at, shared_request, computed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      cost_cents, first_step_at, last_step_at, shared_request, computed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(turn_id) DO UPDATE SET bot = excluded.bot, session_id = excluded.session_id, invocation_id = excluded.invocation_id, steps = excluded.steps,
+        input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens, cache_read_tokens = excluded.cache_read_tokens,
+        cache_write_tokens = excluded.cache_write_tokens, cost_cents = excluded.cost_cents, first_step_at = excluded.first_step_at,
+        last_step_at = excluded.last_step_at, shared_request = excluded.shared_request, computed_at = excluded.computed_at
+      WHERE (bot, session_id, invocation_id, steps, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_cents, first_step_at, last_step_at, shared_request)
+        IS NOT (excluded.bot, excluded.session_id, excluded.invocation_id, excluded.steps, excluded.input_tokens, excluded.output_tokens, excluded.cache_read_tokens,
+        excluded.cache_write_tokens, excluded.cost_cents, excluded.first_step_at, excluded.last_step_at, excluded.shared_request)`);
     for (const t of turns) {
       const a = acc.get(t.id);
       ins.run(t.id, t.bot, t.session_id, t.invocation_id, a?.steps ?? 0, a?.input ?? 0, a?.output ?? 0, a?.cacheRead ?? 0, a?.cacheWrite ?? 0,

@@ -71,13 +71,19 @@ test('steps join to turns by session and time; empty-turn cost shows in the repo
   assert.equal(cost(t1).cache_read_tokens, 3000);
   assert.deepEqual([sum.turns, sum.steps, sum.steps_assigned, sum.session_cents, sum.assigned_cents, sum.all_cents], [3, 8, 6, 69, 19, 78]);
 
-  const again = computeTurnCosts(db, { since: at(-10), until: at(120), agentNames: names });
+  const stamp = cost(t1).computed_at;
+  const again = computeTurnCosts(db, { since: at(-10), until: at(120), agentNames: names, now: () => T0 + 86_400_000 });
   assert.deepEqual(again, sum);
+  assert.equal(cost(t1).computed_at, stamp, 'unchanged rows keep computed_at (the export re-sends changed rows only)');
   assert.equal((db.prepare('SELECT count(*) n FROM bot_turn_costs').get() as any).n, 3);
 
   const all = runReport(db, 'turn-costs', at(-10)).find((r) => r.bot === '(all)')!;
   assert.equal(all.turns, 3); assert.equal(all.empty_turns, 1); assert.equal(all.first_turns, 1);
   assert.equal(all.empty_cents, 4); assert.equal(all.changed_cents, 7); assert.equal(all.cents, 19);
+  step('<bot-1>', 3, 1);
+  computeTurnCosts(db, { since: at(-10), until: at(120), agentNames: names, now: () => T0 + 86_400_000 });
+  assert.equal(cost(t1).cost_cents, 9); assert.equal(cost(t1).computed_at, new Date(T0 + 86_400_000).toISOString());
+  assert.equal(cost(t2).computed_at, stamp);
   assert.equal(all.pct_cents_empty, 21.1);
   assert.equal(all.idle_turns, 1); assert.equal(all.idle_cents, 4);
 });
