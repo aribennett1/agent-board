@@ -115,3 +115,20 @@ test('with a user token Eric\'s own messages do not wake the bot, other people\'
   assert.deepEqual(e.sent[0].replies, [{ ts: other.ts, user: 'UALICE0001', text: 'Looks good.' }]);
   assert.equal(calls.filter((u) => u.includes('auth.test')).length, 1, 'whose token it is is looked up once');
 });
+
+test('a post that went into an existing thread is read by the thread root, not its own ts (Slack says thread_not_found for a reply ts)', async () => {
+  const ROOT = `${Number(POSTED) - 86400}.113359`;
+  const db = open(':memory:');
+  const card = { id: 'planner-rows-6384-noah-pay-date', title: 'Pay date question', raised_by: 'Planner', kind: 'slack_draft', slack: { channel_id: 'C01234567', thread_ts: ROOT }, slack_posted: { channel: 'C01234567', ts: POSTED, by: 'Planner' } };
+  db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify({ decisions: [card], asks: [] }));
+  const reply = { ts: `${Number(POSTED) + 300}`, user: 'UNOAH0001', thread_ts: ROOT, text: 'B please' };
+  const fetchImpl: SlackFetch = async (url) => {
+    const ts = new URL(url).searchParams.get('ts');
+    if (ts !== ROOT) return { ok: true, status: 200, json: async () => ({ ok: false, error: 'thread_not_found' }) };
+    return { ok: true, status: 200, json: async () => ({ ok: true, messages: [{ ts: ROOT, user: 'UOLD0001', text: 'root' }, { ts: POSTED, bot_id: 'B1', thread_ts: ROOT, text: 'posted' }, reply] }) };
+  };
+  const sent: SlackReplyPayload[] = [];
+  assert.deepEqual(await checkSlackReplies(db, NOW, { token: TOKEN, fetchImpl, send: async (p) => (sent.push(p), true) }), ['planner-rows-6384-noah-pay-date']);
+  assert.deepEqual(sent[0].replies.map((r) => r.text), ['B please'], 'the old root and the post itself are not replies');
+  assert.equal(sent[0].thread_ts, ROOT);
+});

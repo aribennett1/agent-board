@@ -11,7 +11,8 @@ import { reportFailure } from './failure-hook.ts';
 //   with neither it is off, does nothing and says so once. The token is only sent to slack.com and never logged.
 //   With a user token the messages Eric sent himself (auth.test says who the token is) are not replies: only other people's wake the bot.
 // - Threads come from cards with slack_posted (ab slack-posted <card-id> --channel C… --ts …). Every 10 minutes each one posted in
-//   the last 14 days is read with conversations.replies; a reply that is not from a bot and is newer than the last one handed over
+//   the last 14 days is read with conversations.replies (asked by the thread's root: a post that went into an existing thread, card.slack.thread_ts,
+//   is a reply itself, and Slack answers thread_not_found when asked by a reply's ts); a reply that is not from a bot and is newer than the last one handed over
 //   wakes the posting bot through wakeBot as an act wake (so src/rewake.ts follows the item decision:<card> to proof). slack_reply_seen holds the newest ts handed over.
 // - A failed read or a refused wake leaves the reply for the next check. Nothing runs Friday 1 PM to Saturday 9 PM ET.
 
@@ -86,10 +87,11 @@ export async function checkSlackReplies(db: DatabaseSync, now: Date, deps: Slack
     const p = d?.slack_posted;
     const bot = p?.by ?? d?.raised_by;
     if (!p?.ts || !p.channel || !isBoardBot(bot) || now.getTime() - Number(p.ts) * 1000 > MAX_AGE_MS) continue;
+    const root = String(d?.slack?.thread_ts || p.thread_ts || p.ts);
     const seen = (db.prepare('SELECT last_ts FROM slack_reply_seen WHERE card_id = ?').get(d.id) as { last_ts: string } | undefined)?.last_ts ?? p.ts;
     let msgs: Json[] = [];
     try {
-      const url = `https://slack.com/api/conversations.replies?channel=${encodeURIComponent(p.channel)}&ts=${encodeURIComponent(p.ts)}&oldest=${encodeURIComponent(seen)}&limit=50`;
+      const url = `https://slack.com/api/conversations.replies?channel=${encodeURIComponent(p.channel)}&ts=${encodeURIComponent(root)}&oldest=${encodeURIComponent(seen)}&limit=50`;
       const r = await fetchImpl(url, { method: 'GET', headers: { Authorization: `Bearer ${deps.token}` } });
       const j = r.ok ? await r.json() : null;
       if (!j?.ok) {
@@ -106,7 +108,7 @@ export async function checkSlackReplies(db: DatabaseSync, now: Date, deps: Slack
     const fresh = msgs.filter((m) => typeof m?.ts === 'string' && Number(m.ts) > Number(seen) && m.ts !== p.ts && !m.bot_id && m.subtype !== 'bot_message' && !(self && m.user === self));
     if (!fresh.length) continue;
     const payload: SlackReplyPayload = {
-      event: 'slack.reply', to_bot: bot, item_key: `decision:${d.id}`, card_id: d.id, channel: p.channel, thread_ts: p.ts, permalink: p.permalink ?? null,
+      event: 'slack.reply', to_bot: bot, item_key: `decision:${d.id}`, card_id: d.id, channel: p.channel, thread_ts: root, permalink: p.permalink ?? null,
       replies: fresh.map((m) => ({ ts: m.ts, user: String(m.user ?? ''), text: clip(m.text) })),
       instruction: 'Someone replied in the Slack thread you posted. Read it, act on it, then write on the board (ab reply or ab raise).',
       read_more: `ab context --bot ${bot}`,
