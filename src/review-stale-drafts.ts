@@ -6,6 +6,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { findingOnEricsTurn } from './card-lifecycle.ts';
 import { errText } from './gh.ts';
+import { settled } from './review-rows.ts';
 import { anchorOf, fileAtVia, realGh, relocateOn, sameCommit, type GhRunner } from './review-auto-post.ts';
 
 type Json = Record<string, any>;
@@ -29,6 +30,17 @@ export function openDraftPrs(db: DatabaseSync, repo: string): Map<number, string
   }
   return out;
 }
+
+/** PRs on this repo whose drafted review is not closed yet and still has a card or an open comment: the ones a merge or close retires. */
+export function liveReviewPrs(db: DatabaseSync, repo: string): number[] {
+  return reviews(db)
+    .filter((r) => r?.repo === repo && Number.isInteger(r.pr) && !r.closed && (r.card || (Array.isArray(r.comments) ? r.comments : []).some((c: Json) => c?.id && !settled(c.status))))
+    .map((r) => r.pr);
+}
+
+/** Its PR merged or closed: `ab review-close` settles the open comments and clears the review's cards. True when ab took it. Never throws. */
+export const retireClosedDrafts = (deps: Pick<HideDeps, 'runAb'>, repo: string, pr: number, state: 'merged' | 'closed'): Promise<boolean> =>
+  deps.runAb(['review-close', `${repo}#${pr}`, '--state', state]).then((r) => r.code === 0, () => false);
 
 /** Hides the open comments of repo#pr whose code changed between their head and `sha`. Returns the ids hidden. Never throws. */
 export async function hideChangedDrafts(deps: HideDeps, repo: string, pr: number, sha: string): Promise<string[]> {

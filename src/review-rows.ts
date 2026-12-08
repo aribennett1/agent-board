@@ -14,7 +14,7 @@
 //   board.decisions (cleared, pruned) is dropped from the record.
 // A card on a PR with no drafted review stays in board.decisions: it is the only copy.
 
-import { postFailed, releaseHandedBack } from './card-lifecycle.ts';
+import { githubDraftOf, postFailed, releaseHandedBack } from './card-lifecycle.ts';
 
 type Json = Record<string, any>;
 
@@ -42,7 +42,7 @@ const draftOf = (b: Json, p: { repo: string; pr: number } | null) =>
 const draftFor = (b: Json, d: Json) =>
   draftOf(b, cardPr(d)) ?? (Array.isArray(b.reviews) ? b.reviews : []).find((r: Json) => r?.card && r.card.id === d.id);
 const cards = (b: Json): Json[] => (Array.isArray(b.decisions) ? b.decisions : []).filter((d: Json) => d && Array.isArray(d.post_comments));
-const settled = (s: unknown) => s === 'posted' || s === 'skipped';
+export const settled = (s: unknown) => s === 'posted' || s === 'skipped';
 const norm = (s: unknown) => String(s ?? '').replace(/\s+/g, ' ').trim();
 const suggestion = (s: unknown) => /```suggestion[^\n]*\n([\s\S]*?)```/.exec(String(s ?? ''))?.[1]?.trim() ?? null;
 const samePath = (a: unknown, b: unknown) => {
@@ -83,6 +83,43 @@ export function declinedHit(rows: Json[], f: Json): Json | undefined {
 export const keepsApproved = (row: Json | undefined, incoming: unknown): boolean =>
   !!row?.answered?.final_text && (norm(incoming) === norm(row.body) || norm(incoming) === norm(row.answered.from));
 
+/** Settles every open row of `r` as skipped (never touching one the board is posting right now); returns their ids. */
+function skipOpenRows(r: Json | undefined, note: string, extra: Json = {}): string[] {
+  const out: string[] = [];
+  for (const c of Array.isArray(r?.comments) ? r.comments : []) {
+    if (!c?.id || settled(c.status) || c.auto_post === 'posting') continue;
+    Object.assign(c, { status: 'skipped', note, ...extra });
+    for (const k of ['pending_bot', 'code_changed']) delete c[k];
+    out.push(String(c.id));
+  }
+  return out;
+}
+
+/**
+ * Its PR merged or closed: nothing on it is left to post or answer. Call on a hydrated board, then save.
+ * - the review's open rows are settled skipped with a note (not declined: a later real finding is not suppressed) and the review is marked `closed`, so hydrateRows never derives a card for it again;
+ * - every unanswered review card on the PR (post_comments) and unanswered GitHub draft card is removed from board.decisions; the caller tombstones `removed`.
+ * Idempotent: a second call on a closed review changes nothing.
+ */
+export function closeReview(b: Json, repo: string, pr: number, state: 'merged' | 'closed', at: string): { changed: boolean; settled: string[]; removed: Json[] } {
+  const r = draftOf(b, { repo, pr });
+  const settledIds = r ? skipOpenRows(r, `PR ${state}; nothing left to post`) : [];
+  const marked = !!r && !r.closed;
+  if (marked) r.closed = { state, at };
+  const mine = (d: Json) => !d.answer && !d.superseded_by && !d.posted && cardPr(d)?.repo === repo && cardPr(d)?.pr === pr && (Array.isArray(d.post_comments) || githubDraftOf(d) !== null);
+  const decisions: Json[] = Array.isArray(b.decisions) ? b.decisions : [];
+  const removed = decisions.filter((d) => d && mine(d));
+  if (removed.length) b.decisions = decisions.filter((d) => !removed.includes(d));
+  return { changed: marked || settledIds.length > 0 || removed.length > 0, settled: settledIds, removed };
+}
+
+/** Eric's "Not relevant anymore" on a review card: its open rows are Don't post (declined by him), so the card is not derived again and a re-raise of the same finding stays suppressed. Returns the row ids. */
+export function dismissCardRows(b: Json, card: Json, at: string): string[] {
+  const draft = draftFor(b, card);
+  const rows = new Set((Array.isArray(card?.post_comments) ? card.post_comments : []).map((f: Json) => f?.review).filter((x: unknown) => typeof x === 'string'));
+  return skipOpenRows({ comments: (draft?.comments ?? []).filter((c: Json) => rows.has(c.id)) }, 'Not relevant anymore', { declined: { at, by: 'Eric', note: 'Not relevant anymore' } });
+}
+
 /** The drafted-review row a card finding is (the same comment), or undefined. */
 export function matchRow(rows: Json[], f: Json, taken: Set<string> = new Set()): Json | undefined {
   const free = rows.filter((r) => !taken.has(r.id) && samePath(r.path, f.path));
@@ -113,6 +150,7 @@ function prLink(b: Json, r: Json): string | null {
  */
 function ensureCards(b: Json) {
   for (const r of Array.isArray(b.reviews) ? b.reviews : []) {
+    if (r?.closed) continue; // its PR merged or closed: nothing is left for Eric to answer (closeReview)
     const rows: Json[] = Array.isArray(r?.comments) ? r.comments.filter((c: Json) => c?.id) : [];
     if (!rows.some((c) => !settled(c.status))) continue;
     const pr = { repo: r.repo, pr: r.pr };

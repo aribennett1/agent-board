@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { open } from '../src/db.ts';
 import { createApp } from '../src/server.ts';
-import { backfillAnswers, clearFailedPostOnReanchor, hydrateRows, markAnswered, storeRows } from '../src/review-rows.ts';
+import { backfillAnswers, clearFailedPostOnReanchor, closeReview, dismissCardRows, hydrateRows, markAnswered, storeRows } from '../src/review-rows.ts';
 import { env, abEnv } from './helpers.ts';
 
 const PATH = 'tests/Feature/Controllers/Api/Employees/EmployeeCompanyTerminationControllerTest.php';
@@ -388,4 +388,101 @@ test('a new comment added in front of settled ones gets the next free number, no
   const c3 = drafts(b).post_comments.find((f: any) => f.review === 'c3');
   assert.equal(c3.n, 3);
   assert.match(c3.label, /^#3 c3/);
+});
+
+// qa-2084-drafts, Dec 8 2026: PR #2084 merged at 9:51 AM ET with c5 and c6 still pending. QA's "Card cleared" did not stick: every read derived the card again from the pending rows.
+const merged2084 = () => {
+  const b = cardless([{ ...c1, status: 'posted' }, { ...c2, id: 'c5', status: 'pending' }, { ...c2, id: 'c6', status: 'pending', body: 'dry' }]);
+  b.decisions = [
+    { id: 'qa-2084-status-comment', title: 'Status', question: 'q', options: [], card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2084', post_text: 'text', posted: undefined },
+    { id: 'qa-2084-old', title: 'answered', question: 'q', options: [], card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2084', post_text: 'sent', answer: { choice: 'x' } },
+    { id: 'qa-2085-drafts', title: 'other PR', question: 'q', options: [], card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2085', post_comments: [{ label: '#1 c1', n: 1, review: 'c1' }] },
+  ];
+  return hydrateRows(b);
+};
+
+test('a clear does not stick while a row is open: the card is derived again', () => {
+  const b = merged2084();
+  b.decisions = b.decisions.filter((d: any) => d.id !== 'qa-2084-drafts');
+  storeRows(b);
+  assert.equal(hydrateRows(b).decisions.some((d: any) => d.id === 'qa-2084-drafts'), true);
+});
+
+test('closeReview settles the open rows, marks the review closed and removes the PR\'s unanswered review and draft cards only', () => {
+  const b = merged2084();
+  const r = closeReview(b, 'rows-backend', 2084, 'merged', '2026-12-08T14:51:25.000Z');
+  assert.equal(r.changed, true);
+  assert.deepEqual(r.settled, ['c5', 'c6']);
+  assert.deepEqual(r.removed.map((d: any) => d.id).sort(), ['qa-2084-drafts', 'qa-2084-status-comment']);
+  assert.deepEqual(b.decisions.map((d: any) => d.id).sort(), ['qa-2084-old', 'qa-2085-drafts']);
+  assert.deepEqual(b.reviews[0].closed, { state: 'merged', at: '2026-12-08T14:51:25.000Z' });
+  for (const id of ['c5', 'c6']) {
+    const c = row(b, id);
+    assert.equal(c.status, 'skipped');
+    assert.equal(c.declined, undefined, 'not Eric\'s Don\'t post: a later real finding is not suppressed');
+  }
+  assert.equal(row(b, 'c1').status, 'posted');
+  storeRows(b);
+  assert.deepEqual(hydrateRows(b).decisions.map((d: any) => d.id).sort(), ['qa-2084-old', 'qa-2085-drafts'], 'it stays gone across store and hydrate');
+  assert.equal(closeReview(b, 'rows-backend', 2084, 'merged', 'later').changed, false);
+});
+
+test('a closed review gets no derived card even if a row is open again', () => {
+  const b = cardless([{ ...c1, status: 'pending' }], { closed: { state: 'closed', at: 'x' } });
+  assert.equal(hydrateRows(b).decisions.length, 0);
+});
+
+test('dismissCardRows: Not relevant anymore settles the card\'s open rows as his Don\'t post, so the card is not derived again', () => {
+  const b = merged2084();
+  const d = b.decisions.find((x: any) => x.id === 'qa-2084-drafts');
+  assert.deepEqual(dismissCardRows(b, d, '2026-12-08T15:20:00.000Z'), ['c5', 'c6']);
+  assert.deepEqual(row(b, 'c5').declined, { at: '2026-12-08T15:20:00.000Z', by: 'Eric', note: 'Not relevant anymore' });
+  b.decisions = b.decisions.filter((x: any) => x !== d);
+  storeRows(b);
+  assert.equal(hydrateRows(b).decisions.some((x: any) => x.id === 'qa-2084-drafts'), false);
+});
+
+test('ab: review-close clears the PR\'s cards for good, and his Not relevant clear sticks while a bot\'s clear of the same card does not', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ab-close-'));
+  const dbPath = join(dir, 'board.db');
+  const db0 = open(dbPath);
+  db0.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify(cardless([{ ...c1, status: 'pending' }, { ...c2, id: 'c3', status: 'pending' }])));
+  db0.close();
+  const childEnv = { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1', AB_FILE: '' };
+  const ab = (args: string[]) => execFileSync(process.execPath, ['bin/ab.mjs', ...args], { env: childEnv, encoding: 'utf8' });
+  const read = () => { const db = open(dbPath); const j = JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string }).json); const t = db.prepare('SELECT card_id, json FROM ui_tombstones').all().map((x: any) => ({ id: x.card_id, ...JSON.parse(x.json) })); db.close(); return { stored: j, hydrated: hydrateRows(structuredClone(j)), tombs: t as any[] }; };
+  const has = (b: any) => b.decisions.some((d: any) => d.id === 'qa-2084-drafts');
+
+  // A bot's clear (QA rewording) leaves the open rows alone, so the card comes back.
+  assert.equal(has(read().hydrated), true);
+  ab(['clear', 'qa-2084-drafts', '--reason', 'reword']);
+  assert.equal(has(read().hydrated), true, 'a bot clear does not settle rows');
+
+  // His Not relevant anymore does.
+  ab(['clear', 'qa-2084-drafts', '--reason', 'not relevant']);
+  let s = read();
+  assert.equal(has(s.hydrated), false);
+  assert.deepEqual(s.stored.reviews[0].comments.map((c: any) => [c.id, c.status, c.declined?.by]), [['c1', 'skipped', 'Eric'], ['c3', 'skipped', 'Eric']]);
+});
+
+test('ab: review-close on a merged PR settles its rows, tombstones its cards and is a no-op the second time', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ab-close-'));
+  const dbPath = join(dir, 'board.db');
+  const db0 = open(dbPath);
+  db0.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify(cardless([{ ...c1, status: 'pending' }, c2])));
+  db0.close();
+  const childEnv = { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1', AB_FILE: '' };
+  const ab = (args: string[]) => JSON.parse(execFileSync(process.execPath, ['bin/ab.mjs', ...args], { env: childEnv, encoding: 'utf8' }));
+  const first = ab(['review-close', 'rows-backend#2084', '--state', 'merged']);
+  assert.deepEqual([first.settled, first.cleared], [['c1'], ['qa-2084-drafts']]);
+  const db = open(dbPath);
+  const board = JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string }).json);
+  const tombs = db.prepare('SELECT card_id FROM ui_tombstones').all().map((x: any) => x.card_id);
+  db.close();
+  assert.equal(hydrateRows(board).decisions.length, 0);
+  assert.equal(board.reviews[0].closed.state, 'merged');
+  assert.deepEqual(tombs, ['qa-2084-drafts']);
+  const second = ab(['review-close', 'rows-backend#2084', '--state', 'merged']);
+  assert.deepEqual([second.settled, second.cleared], [[], []]);
+  assert.throws(() => ab(['review-close', 'rows-backend#2084', '--state', 'open']), /Command failed/);
 });

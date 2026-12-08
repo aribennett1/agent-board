@@ -12,6 +12,13 @@ export type SendText = (text: string) => Promise<boolean>;
 
 // "3:55 PM" in the browser's zone.
 export const clockTime = (d: Date) => d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+// "10:17 AM" today, else "Dec 8, 10:17 AM". Empty for a time that is missing or not real: the epoch placeholder an answer kept in this browser carries
+// would otherwise read "Dec 31, 7:00 PM" in New York.
+export const whenLabel = (iso: string) => {
+  const d = new Date(iso);
+  if (!(d.getTime() > 0)) return "";
+  return new Date().toDateString() === d.toDateString() ? clockTime(d) : `${d.toLocaleDateString("en-US", { month: "short", day: "numeric" })}, ${clockTime(d)}`;
+};
 
 const DRAFT_PREFIX = "action-board:note-draft:";
 function loadNoteDraft(key?: string): string {

@@ -135,6 +135,8 @@
 //                                                      the tombstone line in .ab-cleared.jsonl is {id, reason, at, card}: card is
 //                                                      the removed decision as it was (lines from before this have no card).
 //                                                      The app's "Not relevant anymore" control clears with --reason "not relevant".
+//   ab review-close <repo>#<pr> --state merged|closed   the PR is over: its open comments are settled skipped, its review is marked closed (no card is derived for it again) and
+//                                                      its unanswered review and GitHub-draft cards are cleared (tombstoned). The board's review-push-watch runs it when it sees the PR merged or closed.
 //   ab restore <id>                                 puts the card saved by the latest clear back at the end of decisions (answer
 //                                                      dropped; priority, created_at, updated_at kept) and appends {id, restored, at}
 //                                                      to the tombstones, so raise accepts the id again -> {"ok","status":"restored","id"}
@@ -344,10 +346,10 @@ import { applyQuietSwap, quietSwapText } from "../src/quiet-swap.ts";
 import { contextInBodyError, missingContext, missingContextError, recoverBoardContext, splitBoardContext } from "../src/comment-context.ts";
 import { carryDeclined, declinedForPr, declinedOf } from "../src/declined.ts";
 import { healAnswers, recordResponse } from "../src/answered.ts";
-import { clearNote, githubDraftOf, isRevise, isStatement, reaskItem, retireAnswerAsks, reviseAskId, carryItem, reopenForEric, replyStatusError } from "../src/card-lifecycle.ts";
+import { clearNote, NOT_RELEVANT_REASON, githubDraftOf, isRevise, isStatement, reaskItem, retireAnswerAsks, reviseAskId, carryItem, reopenForEric, replyStatusError } from "../src/card-lifecycle.ts";
 import { relatedForSupersede } from "../src/pr-comment-card.ts";
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
-import { backfillAnswers, declinedHit, hydrateRows, isDeclinedRow, clearFailedPostOnReanchor, keepsApproved, migrateCards } from "../src/review-rows.ts";
+import { backfillAnswers, closeReview, declinedHit, dismissCardRows, hydrateRows, isDeclinedRow, clearFailedPostOnReanchor, keepsApproved, migrateCards } from "../src/review-rows.ts";
 import { writeDecision } from "../src/review-decline.ts";
 import { adoptBot, boardOp, instrumentCli, openTelemetryDb, setRefusalRule, telemetryDbPath, telemetryDisabled } from "../src/telemetry.ts";
 import { logEvent } from "../src/ticket-events.ts";
@@ -1137,12 +1139,27 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (!id || !reason) die(2, "usage: ab clear <id> --reason \"why\"");
   lock(); const f = load(); const card = f.b.decisions.find((x) => x.id === id);
   if (!card) die(5, "no decision " + id);
+  const at = new Date().toISOString();
+  // His "Not relevant anymore" on a review card also settles its open comments as Don't post: with one left open the board derives the card again.
+  if (reason === NOT_RELEVANT_REASON) dismissCardRows(f.b, card, at);
   f.b.decisions = f.b.decisions.filter((x) => x.id !== id);
   save(f, f.b);
   // The tombstone keeps the removed card as it was, so ab restore can bring it back.
-  addTomb({ id, reason, at: new Date().toISOString(), card });
+  addTomb({ id, reason, at, card });
   log({ op: "clear", id });
   console.log(JSON.stringify({ ok: true, status: "cleared", id }));
+} else if (cmd === "review-close") {
+  // ab review-close <repo>#<pr> --state merged|closed: the PR is over, so its drafted review stops asking Eric anything (the board's review-push-watch runs this).
+  const state = flag(args, "--state"); const m = /^([\w.-]+)#(\d+)$/.exec(args[0] ?? "");
+  if (!m || !["merged", "closed"].includes(state)) die(2, "usage: ab review-close <repo>#<pr> --state merged|closed");
+  lock(); const f = load(); const at = new Date().toISOString();
+  const r = closeReview(f.b, m[1], Number(m[2]), state, at);
+  if (r.changed) {
+    save(f, f.b);
+    for (const card of r.removed) { addTomb({ id: card.id, reason: "PR " + state + "; nothing left to answer", at, card }); log({ op: "clear", id: card.id }); }
+    log({ op: "review-close", pr: args[0], state });
+  }
+  console.log(JSON.stringify({ ok: true, pr: args[0], state, settled: r.settled, cleared: r.removed.map((c) => c.id) }));
 } else if (cmd === "slack-posted") {
   // --board is the board's own record after it posted a Send itself (src/slack-send.ts): it also clears any send error and stores the posted text.
   const channel = flag(args, "--channel"), ts = flag(args, "--ts"), permalink = flag(args, "--permalink"), by = flag(args, "--bot") ?? process.env.AGENT_BOT;

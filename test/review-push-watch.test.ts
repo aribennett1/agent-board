@@ -233,3 +233,32 @@ test('one failing search is list_failed: nothing sent or recorded', async () => 
     assert.deepEqual(e.ledger(), []);
   }
 });
+
+test('a drafted PR that merged or closed is retired once; an open drafted PR and one with nothing to retire are left alone', async () => {
+  const db = open(':memory:');
+  const board = { reviews: [
+    { repo: 'rows-backend', pr: 2084, comments: [{ id: 'c5', status: 'pending', head: 'h' }] },
+    { repo: 'rows-backend', pr: 2090, comments: [{ id: 'c1', status: 'posted' }], card: { id: 'qa-2090-drafts' } },
+    { repo: 'rows-backend', pr: 2091, comments: [{ id: 'c1', status: 'pending' }] },
+    { repo: 'rows-backend', pr: 2092, comments: [{ id: 'c1', status: 'pending' }], closed: { state: 'merged', at: 'x' } },
+    { repo: 'rows-backend', pr: 2093, comments: [{ id: 'c1', status: 'posted' }] },
+  ] };
+  db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify(board));
+  const state: Record<number, string> = { 2084: 'MERGED', 2090: 'CLOSED', 2091: 'OPEN' };
+  const viewed: number[] = [];
+  const gh = async (args: string[]) => {
+    if (args[1] === 'list') return '[]';
+    if (args[1] !== 'view') return '';
+    viewed.push(Number(args[2]));
+    return JSON.stringify({ ...pr(Number(args[2]), 'a1'), state: state[Number(args[2])] });
+  };
+  const retired: [number, string][] = [];
+  const retire = async (repo: string, n: number, s: string) => void retired.push([n, s]);
+  const r = await runReviewPushWatch(db, { gh, retire, send: async () => true, now: () => NOW, config: cfg });
+  assert.deepEqual(viewed.sort(), [2084, 2090, 2091], 'closed reviews and fully settled reviews with no card are not looked up');
+  assert.deepEqual(retired, [[2084, 'merged'], [2090, 'closed']]);
+  assert.deepEqual(r.retired, [{ number: 2084, state: 'merged' }, { number: 2090, state: 'closed' }]);
+  const dry = await runReviewPushWatch(db, { gh, retire, dryRun: true, send: async () => true, now: () => NOW, config: cfg });
+  assert.equal(dry.retired.length, 2);
+  assert.equal(retired.length, 2, 'a dry run retires nothing');
+});

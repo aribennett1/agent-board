@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import type { Ask, ThreadEntry } from "./data/types";
 import { openThreadQuestions, statusText } from "./convoModel";
-import { clockTime, NoteBox } from "./ItemExpand";
+import { NoteBox, whenLabel as when } from "./ItemExpand";
 import { Markdown } from "./markdown";
 import { AlreadyDecidedBanner, PostApprovalBlock } from "./PostApprovalBlock";
 import { Checks, type CheckStatus } from "./Checks";
@@ -55,12 +55,6 @@ export const lastReplyAt = (thread?: ThreadEntry[]) =>
 export const hasUnread = (thread: ThreadEntry[] | undefined, seenAt?: string) => {
   const last = lastReplyAt(thread);
   return !!last && (!seenAt || last > seenAt);
-};
-
-const when = (iso: string) => {
-  const d = new Date(iso);
-  const today = new Date().toDateString() === d.toDateString();
-  return today ? clockTime(d) : `${d.toLocaleDateString("en-US", { month: "short", day: "numeric" })}, ${clockTime(d)}`;
 };
 
 export function Thread({

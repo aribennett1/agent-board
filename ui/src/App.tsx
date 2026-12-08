@@ -1175,6 +1175,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
                 priorityError: priorityFailed,
                 onNotRelevant: markNotRelevant,
                 notRelevant,
+                cardOf: (key) => board.decisions.find((d) => `decision:${d.id}` === key),
                 staleCtx: staleContext(board),
                 priorDecision: priorDecisionOf,
                 findingAnswered: findingAnswersOf,

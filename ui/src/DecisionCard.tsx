@@ -39,6 +39,31 @@ export type NotRelevantState =
   | { status: "clearing" }
   | { status: "failed"; sent: boolean };
 
+// "Not relevant anymore": the one control for dismissing a card. On a card's own footer, and under a review card on Home, whose
+// findings are answered one by one and so have no footer of their own.
+export function NotRelevantControl({ decision, onNotRelevant, notRelevant }: { decision: Decision; onNotRelevant?: (d: Decision) => void; notRelevant?: NotRelevantState }) {
+  const busy = notRelevant?.status === "sending" || notRelevant?.status === "clearing";
+  return (
+    <div className="not-relevant">
+      {busy && (
+        <p className="not-relevant-status" role="status">
+          Clearing...
+        </p>
+      )}
+      {notRelevant?.status === "failed" && (
+        <p className="not-relevant-error" role="alert">
+          {notRelevant.sent
+            ? `Sent to ${ASSISTANT_NAME}, but could not clear. Try again.`
+            : "Could not send. Try again."}
+        </p>
+      )}
+      <button type="button" className="not-relevant-btn" disabled={busy} onClick={() => onNotRelevant?.(decision)}>
+        Not relevant anymore
+      </button>
+    </div>
+  );
+}
+
 type Props = {
   decision: Decision;
   index: number;
@@ -514,32 +539,7 @@ export function DecisionCard({
       {/* Footer: the evidence link on the left, "Not relevant anymore" at the bottom right, away from the answers. */}
       <div className="card-foot">
         {decision.card_ref && <CardRef text={decision.card_ref} />}
-        <div className="not-relevant">
-          {(notRelevant?.status === "sending" ||
-            notRelevant?.status === "clearing") && (
-            <p className="not-relevant-status" role="status">
-              Clearing...
-            </p>
-          )}
-          {notRelevant?.status === "failed" && (
-            <p className="not-relevant-error" role="alert">
-              {notRelevant.sent
-                ? `Sent to ${ASSISTANT_NAME}, but could not clear. Try again.`
-                : "Could not send. Try again."}
-            </p>
-          )}
-          <button
-            type="button"
-            className="not-relevant-btn"
-            disabled={
-              notRelevant?.status === "sending" ||
-              notRelevant?.status === "clearing"
-            }
-            onClick={() => onNotRelevant?.(decision)}
-          >
-            Not relevant anymore
-          </button>
-        </div>
+        <NotRelevantControl decision={decision} onNotRelevant={onNotRelevant} notRelevant={notRelevant} />
       </div>
     </CardShell>
   );

@@ -7,7 +7,7 @@ import { loadDbPath, loadReviewPushConfig, type ReviewPushConfig } from './confi
 import { emit } from './telemetry.ts';
 import { errText, ghRun, startPoller } from './gh.ts';
 import { reportFailure } from './failure-hook.ts';
-import { openDraftPrs } from './review-stale-drafts.ts';
+import { liveReviewPrs, openDraftPrs } from './review-stale-drafts.ts';
 
 // Wakes QA once per new head SHA on teammate PRs where Eric is asked to review or has reviewed.
 // - Reads only: two gh searches (review-requested, reviewed-by) list the PRs; per changed PR, gh api compare plus the PR's commit list check for a base-merge-only push.
@@ -39,8 +39,10 @@ export type PushPayload = {
 export type PushSend = (payload: PushPayload) => Promise<boolean>;
 /** Hides the open drafted comments of repoName#pr whose code changed at sha; resolves their ids. */
 export type Hide = (repoName: string, pr: number, sha: string) => Promise<string[]>;
-export type PushDeps = { gh?: Gh; hide?: Hide; send: PushSend; now?: () => Date; config?: ReviewPushConfig; dryRun?: boolean };
-export type PushResult = { skipped?: 'shabbos'; seen: number; woke: PushPr[]; merged: PushPr[]; reviewed: PushPr[]; failed: number; delivered: boolean };
+/** Retires the drafted review of repoName#pr, whose PR is no longer open (src/review-stale-drafts.ts). */
+export type Retire = (repoName: string, pr: number, state: 'merged' | 'closed') => Promise<unknown>;
+export type PushDeps = { gh?: Gh; hide?: Hide; retire?: Retire; send: PushSend; now?: () => Date; config?: ReviewPushConfig; dryRun?: boolean };
+export type PushResult = { skipped?: 'shabbos'; seen: number; woke: PushPr[]; merged: PushPr[]; reviewed: PushPr[]; retired: { number: number; state: 'merged' | 'closed' }[]; failed: number; delivered: boolean };
 
 const defaultGh: Gh = (args) => ghRun(args, 'review-push-watch', args[0] === 'api' ? 'api compare' : 'pr list');
 
@@ -65,22 +67,25 @@ export function isBaseMergeOnly(compare: Json, base: string, prShas?: Set<string
 
 type Candidate = { number: number; url: string; title: string; base: string; sha: string };
 
-async function listCandidates(gh: Gh, cfg: ReviewPushConfig, drafted: number[] = []): Promise<Candidate[]> {
+async function listCandidates(gh: Gh, cfg: ReviewPushConfig, drafted: number[] = []): Promise<{ cands: Candidate[]; ended: PushResult['retired'] }> {
   const search = (q: string) => gh(['pr', 'list', '--repo', cfg.repo, '--state', 'open', '--search', `${q}:${cfg.login}`, '--limit', '100', '--json', 'number,url,headRefOid,baseRefName,author,title']);
   const outs = await Promise.all([search('review-requested'), search('reviewed-by')]);
   const me = cfg.login.toLowerCase();
   const byNumber = new Map<number, Json>();
   for (const o of outs) for (const p of JSON.parse(o) as Json[]) byNumber.set(Number(p.number), p);
   // PRs QA has an open draft on, whoever asked for the review: not found by the searches above.
+  const ended: PushResult['retired'] = [];
   for (const n of drafted.filter((n) => !byNumber.has(n))) {
     try {
       const p = JSON.parse(await gh(['pr', 'view', String(n), '--repo', cfg.repo, '--json', 'number,url,headRefOid,baseRefName,author,title,state'])) as Json;
       if (p.state === 'OPEN') byNumber.set(n, p);
+      else if (p.state === 'MERGED' || p.state === 'CLOSED') ended.push({ number: n, state: p.state === 'MERGED' ? 'merged' : 'closed' });
     } catch (e) { console.error(`review-push-watch: could not read drafted #${n}: ${errText(e)}`); }
   }
-  return [...byNumber.values()]
+  const cands = [...byNumber.values()]
     .filter((p) => String(p.author?.login ?? '').toLowerCase() !== me && p.headRefOid && Number(p.number) > 0)
     .map((p) => ({ number: Number(p.number), url: String(p.url), title: String(p.title ?? ''), base: String(p.baseRefName ?? ''), sha: String(p.headRefOid) }));
+  return { cands, ended };
 }
 
 /** commit_id of the login's latest submitted review, or null when there is none. */
@@ -106,7 +111,7 @@ export async function runReviewPushWatch(db: DatabaseSync | null, deps: PushDeps
   const cfg = deps.config ?? loadReviewPushConfig();
   const gh = deps.gh ?? defaultGh;
   const now = (deps.now ?? (() => new Date()))();
-  const result: PushResult = { seen: 0, woke: [], merged: [], reviewed: [], failed: 0, delivered: false };
+  const result: PushResult = { seen: 0, woke: [], merged: [], reviewed: [], retired: [], failed: 0, delivered: false };
   const skipped = shabbosGate(now);
   if (skipped) return { ...result, skipped };
   const at = now.toISOString();
@@ -114,7 +119,9 @@ export async function runReviewPushWatch(db: DatabaseSync | null, deps: PushDeps
 
   let cands: Candidate[];
   try {
-    cands = await listCandidates(gh, cfg, db ? [...openDraftPrs(db, repoName).keys()] : []);
+    const listed = await listCandidates(gh, cfg, db ? [...new Set([...openDraftPrs(db, repoName).keys(), ...liveReviewPrs(db, repoName)])] : []);
+    cands = listed.cands;
+    result.retired = listed.ended;
   } catch (e) {
     result.failed++;
     console.error(`review-push-watch: could not list PRs: ${errText(e)}`);
@@ -123,6 +130,8 @@ export async function runReviewPushWatch(db: DatabaseSync | null, deps: PushDeps
     return result;
   }
   result.seen = cands.length;
+  // A drafted PR that merged or closed no longer asks Eric anything: its open comments and cards go (ab review-close). The next tick finds nothing left to retire.
+  if (deps.retire && !deps.dryRun) for (const p of result.retired) await deps.retire(repoName, p.number, p.state).catch((e) => console.error(`review-push-watch: could not retire #${p.number}: ${errText(e)}`));
 
   const ledger = (n: number) => {
     try {

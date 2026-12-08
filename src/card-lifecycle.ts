@@ -372,3 +372,6 @@ export function claimClosesCard(claimAt: unknown, card: Json | null | undefined)
  */
 export const closedCardNote = (card: { id: string; title: string }, text: string): string =>
   `ANSWER ON A CLOSED CARD: Eric answered card "${card.title}" (${card.id}) after it was closed. The card stays closed and this is not stored as its answer. His words, verbatim:\n${text}`;
+
+/** The reason the app's "Not relevant anymore" control gives `ab clear`; a clear with it is Eric's own dismissal, not a bot rewording a card. */
+export const NOT_RELEVANT_REASON = 'not relevant';

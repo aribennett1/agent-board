@@ -1,6 +1,7 @@
 import { useRef, useState, type ReactNode } from "react";
 import { CardShell } from "./CardShell";
 import { CollapseChevron } from "./collapse";
+import { isPerFindingReview } from "./reviewFindings";
 import type { Decision, ItemDetail, Priority, ReplyQuestion, TicketBrief as Brief } from "./data/types";
 import { TicketBrief } from "./TicketBrief";
 import { botRepliedAfter, githubDraftOf } from "./cardLifecycle";
@@ -9,8 +10,8 @@ import { GithubDraftBlock, isPostOption } from "./GithubDraft";
 import { isDraftChoice, type AppChoice } from "./delivery";
 import type { AnsweredQuestion, Topic, TopicQuestion } from "./topics";
 import { sentKey, summaryLine } from "./topics";
-import { clockTime, NoteBox } from "./ItemExpand";
-import { CardSvg, CardVideo, AssistantFacts, AssistantTable, DecisionCard, type ClarifyState, type NotRelevantState } from "./DecisionCard";
+import { NoteBox, whenLabel as when } from "./ItemExpand";
+import { CardSvg, CardVideo, AssistantFacts, AssistantTable, DecisionCard, NotRelevantControl, type ClarifyState, type NotRelevantState } from "./DecisionCard";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { optionColorClass } from "./optionColor";
 import { AlreadyDecidedBanner, PostApprovalBlock } from "./PostApprovalBlock";
@@ -70,13 +71,6 @@ export function summaryCoveredByBody(summary: string, bodies: string[]): boolean
   );
 }
 
-const when = (iso: string) => {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  const today = new Date().toDateString() === d.toDateString();
-  return today ? clockTime(d) : `${d.toLocaleDateString("en-US", { month: "short", day: "numeric" })}, ${clockTime(d)}`;
-};
-
 export type Answerers = {
   onAnswerThread: (itemKey: string, q: ReplyQuestion, text: string, toBot?: string) => Promise<boolean>;
   onAnswerPlan: (itemKey: string, label: string, text: string, toBot?: string) => Promise<boolean>;
@@ -93,6 +87,8 @@ export type DecisionChrome = {
   priorityError?: Record<string, boolean>;
   onNotRelevant?: (d: Decision) => void;
   notRelevant?: Record<string, NotRelevantState>;
+  /** The board card behind a topic key (`decision:<id>`). */
+  cardOf?: (itemKey: string) => Decision | undefined;
   staleCtx?: import("./triage").StaleContext;
   priorDecision?: (d: Decision) => Decision["already_decided"];
   findingAnswered?: (d: Decision) => import("./reviewFindings").FindingAnswerMap;
@@ -435,6 +431,8 @@ function TopicCard({ t, a, onOpen, sent, sentTo, markSent, holds, brief, detail,
   }));
   const answered = [...t.answered, ...justSent];
   const ids = open.map((q) => q.label).filter(Boolean);
+  // A review card is answered finding by finding, so Home draws no card footer for it: its dismiss control sits under the findings.
+  const dismissable = chrome?.onNotRelevant ? t.keys.map((k) => chrome.cardOf?.(k)).filter((d): d is Decision => !!d && isPerFindingReview(d)) : [];
   const latestBot = [...t.history].reverse().find((m) => m.who !== "You" && m.text?.trim());
   const showBot = Boolean(latestBot) && !botTextCoveredByOpen(latestBot!.text, open);
   const shownBodies = [
@@ -499,6 +497,9 @@ function TopicCard({ t, a, onOpen, sent, sentTo, markSent, holds, brief, detail,
           ))}
         </ul>
       )}
+      {dismissable.map((d) => (
+        <NotRelevantControl key={d.id} decision={d} onNotRelevant={chrome!.onNotRelevant} notRelevant={chrome!.notRelevant?.[d.id]} />
+      ))}
       {t.history.length > 0 && (
         <>
           <button type="button" className="link-btn" aria-expanded={history} onClick={() => setHistory((h) => !h)}>

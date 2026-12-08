@@ -25,7 +25,7 @@ import { makeTimelineFetcher, parsePrLink } from './pr-timeline.ts';
 import { withMyStatus } from './my-pr-inputs.ts';
 import { withTicketLinks } from './ticket-pr-link.ts';
 import { boardDeltas, doneView, liveView, prDetail } from './board-view.ts';
-import { claimClosesCard, closedCardNote, isRevise, reviseAskId, storesAnswer } from './card-lifecycle.ts';
+import { claimClosesCard, closedCardNote, isRevise, NOT_RELEVANT_REASON, reviseAskId, storesAnswer } from './card-lifecycle.ts';
 import { isBoardBot, raisedByOf, type BoardBot } from '../ui/src/raisedBy.ts';
 import { randomUUID } from 'node:crypto';
 import { subprocessEvent, webhookDelivery } from './telemetry-board.ts';
@@ -47,7 +47,6 @@ const AB_BIN = join(ROOT, 'bin', 'ab.mjs');
 const MAX_BODY = 64 * 1024;
 const MAX_LOG_BODY = 8 * 1024;
 const MAX_AB_BODY = 1024;
-export const NOT_RELEVANT_REASON = 'not relevant';
 export const WEBHOOK_EVENTS = new Set(['decision.answered', 'item.message', 'decision.clarify', 'decision.not_relevant', 'review.answer']);
 const PRIORITY_LEVELS = new Set(['high', 'medium', 'low']);
 // ab exit codes: 2 bad input, 4 answered, 5 unknown id. Anything else, or a timeout, is 502.
