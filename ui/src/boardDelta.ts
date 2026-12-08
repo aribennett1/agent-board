@@ -10,6 +10,7 @@ const LISTS: Record<string, (x: any) => string> = {
   decisions: (x) => String(x?.id),
   asks: (x) => String(x?.id),
   notifications: (x) => String(x?.id),
+  page_notes: (x) => String(x?.id),
   reviews: (x) => `${x?.repo}/${x?.pr}`,
   "glance.others": (x) => String(x?.link ?? `${x?.repo}#${x?.number}`),
   "glance.mine": (x) => String(x?.link ?? `${x?.repo}#${x?.number}`),

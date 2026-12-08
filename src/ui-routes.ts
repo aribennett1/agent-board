@@ -1,4 +1,5 @@
 import { clearNotices } from './notices.ts';
+import { dismissNote, editNote, listNotes, NOTE_BODY_MAX, restoreNote, useBotVersion } from './page-notes.ts';
 import { botStatus } from './bot-status.ts';
 import { taskTableOf } from './task-table.ts';
 import { execFile } from 'node:child_process';
@@ -220,7 +221,7 @@ export function boardFeed(db: DatabaseSync, planner?: PlannerGlanceConfig, now: 
   const watchSynced = (db.prepare("SELECT value FROM pr_watch_meta WHERE key = 'last_sync'").get() as { value: string } | undefined)?.value ?? null;
   const feed = f ? { fetched_at: f.fetched_at, github: f.github, linear: f.linear, watch_synced_at: watchSynced } : null;
   const decisions = [...(Array.isArray(b.decisions) ? b.decisions : []), ...derivedDecisions(db)];
-  return { ...b, ...(Array.isArray(b.reviews) ? { reviews: b.reviews.map(({ card: _card, ...r }: Json) => r) } : {}), glance, feed, ...(Array.isArray(b.asks) ? { asks: asksWithStatus(db, b.asks) } : {}), decisions, project: doc(db, 'project') ?? EMPTY_PROJECT(), notifications, bot_status: botStatus(db), task_table: taskTableOf(db, { decisions, details: b.details, asks: b.asks, stamps: b.stamps, heads: b.heads }, glance, now) };
+  return { ...b, ...(Array.isArray(b.reviews) ? { reviews: b.reviews.map(({ card: _card, ...r }: Json) => r) } : {}), glance, feed, ...(Array.isArray(b.asks) ? { asks: asksWithStatus(db, b.asks) } : {}), decisions, project: doc(db, 'project') ?? EMPTY_PROJECT(), notifications, page_notes: listNotes(db), bot_status: botStatus(db), task_table: taskTableOf(db, { decisions, details: b.details, asks: b.asks, stamps: b.stamps, heads: b.heads }, glance, now) };
 }
 
 export { deliveryLogEntry };
@@ -460,6 +461,32 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     return c.json({ ok: true }, 200);
   });
 
+
+  // The Notes tab (src/page-notes.ts): Eric edits a note's body, uses the bot's version again, dismisses it or restores it. Takes {id} (and {body} for edit).
+  // Writes the note table directly and never forwards to the wake webhook: a note is not a card and nobody waits on it.
+  const NOTE_ACTIONS: Record<string, (id: string, b: Json, at: string) => boolean> = {
+    edit: (id, b, at) => editNote(db, id, String(b.body), at) !== null,
+    reset: (id) => useBotVersion(db, id) !== null,
+    dismiss: (id, _b, at) => dismissNote(db, id, at, NOT_RELEVANT_REASON),
+    restore: (id, _b, at) => restoreNote(db, id, at),
+  };
+  app.post('/__ab/notes/:action', async (c) => {
+    const fail = (code: number) => c.json({ ok: false }, code as 200);
+    const act = NOTE_ACTIONS[c.req.param('action')];
+    if (!act) return fail(404);
+    if (!jsonOnly(c.req.header('Content-Type'))) return fail(415);
+    const raw = await body(c.req.raw, NOTE_BODY_MAX * 4 + 1024);
+    if (raw === null) return fail(400);
+    let b: Json;
+    try {
+      b = JSON.parse(raw);
+    } catch {
+      return fail(400);
+    }
+    if (!b || typeof b !== 'object' || Array.isArray(b) || !isId(b.id)) return fail(400);
+    if (c.req.param('action') === 'edit' && (!isStr(b.body) || !b.body.trim() || b.body.trim().length > NOTE_BODY_MAX)) return fail(400);
+    return act(b.id, b, clock.now().toISOString()) ? c.json({ ok: true }, 200) : fail(404);
+  });
 
   // Is the card this write is about closed (answered, archived, cleared, superseded or gone from the task list)? Such a write is
   // never applied to the card: it reaches the owner as a note (handleWrite). A card the board has never heard of is not closed:

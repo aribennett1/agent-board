@@ -1,4 +1,6 @@
 import type { BoardBot } from "../raisedBy";
+import type { PageNote } from "../pageNote";
+export type { PageNote };
 export type Option = {
   id: string;
   label: string;
@@ -412,6 +414,8 @@ export type Board = {
   webhook_configured?: boolean;
   // Uncleared status notes from the bots (ab notify). Never mixed into Conversation and never part of the red-dot count.
   notifications?: BoardNotification[];
+  // General notes on the Notes tab (ab note). Not cards: never your turn, never in a badge or the favicon. Dismissed ones carry cleared_at (the latest few, for Restore).
+  page_notes?: PageNote[];
   // One in-flight line per board bot (src/bot-status.ts). Optional so older payloads still load.
   bot_status?: BotStatus[];
   // The pinned bot task table on Home (src/task-table.ts), derived on read. Optional so older payloads still load.

@@ -91,7 +91,7 @@ describe("teammate PR questions live on Home", () => {
 
   it("has no Others' PRs entry in the nav and no My PRs | Others' PRs toggle", async () => {
     await renderTabs();
-    expect([...nav().querySelectorAll(".nav-item")].map((b) => b.getAttribute("data-view"))).toEqual(["home", "mine", "planner"]);
+    expect([...nav().querySelectorAll(".nav-item")].map((b) => b.getAttribute("data-view"))).toEqual(["home", "mine", "planner", "notes"]);
     expect(within(nav()).queryByText(/Others/)).toBeNull();
     expect(screen.queryByRole("tab")).toBeNull();
     expect(document.querySelector(".prs-toggle, [data-prs-side]")).toBeNull();

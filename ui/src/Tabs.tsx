@@ -6,7 +6,7 @@ import { useLiveProject } from "./useLiveBoard";
 import { OfflineBanner } from "./OfflineBanner";
 import type { Project } from "./data/types";
 
-const BOARD_VIEWS: View[] = ["home", "mine", "planner"]; // "tickets" is hidden for now; add it back with LINEAR_FEED_ENABLED to restore My tickets.
+const BOARD_VIEWS: View[] = ["home", "mine", "planner", "notes"]; // "tickets" is hidden for now; add it back with LINEAR_FEED_ENABLED to restore My tickets.
 const views = (project: Project | null): View[] => (project && hasProject(project) ? [...BOARD_VIEWS, "project"] : BOARD_VIEWS);
 // Old hashes and the view they open; the URL is rewritten to the new name.
 const REDIRECTS: Record<string, View> = { assistant: "home", conversation: "home", tickets: "home", waiting: "home", "": "home", others: "home", "others-prs": "home", reviews: "home", prs: "mine", "my-prs": "mine" };

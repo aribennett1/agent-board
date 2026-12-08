@@ -62,7 +62,9 @@ describe("Left nav", () => {
       "home",
       "mine",
       "planner",
+      "notes",
     ]);
+    expect(item("notes").querySelector(".nav-count")).toBeNull(); // notes are never your turn: no badge
     expect(item("prs")).toBeNull();
     expect(item("others")).toBeNull();
     expect(screen.queryByRole("tab", { name: /Others' PRs/ })).toBeNull();

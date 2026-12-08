@@ -182,6 +182,21 @@ CREATE TABLE IF NOT EXISTS ui_notifications (
   title TEXT
 );
 
+-- General notes on the Notes tab (ab note): a bot posts one by id, Eric can edit its body or dismiss it. Not a card: never your turn, never in
+-- a badge, never the favicon. body is what Eric reads (the bot's text until he edits it); bot_body is always the bot's latest, so a re-post never
+-- overwrites his edit (edited_at is set while body is his). Dismissing sets cleared_at and appends a ui_tombstones line {id: "note:<id>", ...}.
+CREATE TABLE IF NOT EXISTS ui_page_notes (
+  id TEXT PRIMARY KEY,
+  bot TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  bot_body TEXT NOT NULL,
+  posted_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  edited_at TEXT,
+  cleared_at TEXT
+);
+
 -- Tickets and PRs for My tickets, My PRs and Others' PRs: fetched by the board server itself (src/feed.ts), never written by a bot.
 CREATE TABLE IF NOT EXISTS ui_feed (
   key TEXT PRIMARY KEY,

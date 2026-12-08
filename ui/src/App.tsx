@@ -36,6 +36,7 @@ import { loadMyNotes, loadSeen, rememberMyNote, saveSeen } from "./Thread";
 import { Conversation } from "./Conversation";
 import { Badge } from "./Badge";
 import { Notifications } from "./Notifications";
+import { NotesTab } from "./NotesTab";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { MyPrs, MyTickets, PlannerTickets } from "./LiveLists";
 import { counts as feedCounts, plannerCount, type FeedPr, type FeedTicket } from "./liveLists";
@@ -97,7 +98,7 @@ const sleep = (ms: number) => new Promise<void>((resolve) => window.setTimeout(r
 const withoutPriority = ({ priority: _priority, ...rest }: Decision) => JSON.stringify(rest);
 
 // The left nav's destinations. #project is the project tab; the rest are board sections.
-export type View = "conversation" | "home" | "tickets" | "planner" | "mine" | "project" | "focus";
+export type View = "conversation" | "home" | "tickets" | "planner" | "notes" | "mine" | "project" | "focus";
 
 type AppProps = {
   // Which section the main area shows. Missing: the classic one-page board with every section (used by tests).
@@ -1019,6 +1020,8 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
     { id: "home", label: "Home", count: openQs, urgent: openQs > 0 },
     { id: "mine", label: "My PRs", count: live.mineNeeds },
     { id: "planner", label: "Planner", count: planner.needs, urgent: planner.you > 0 },
+    // Notes are never your turn: no count, so no badge.
+    { id: "notes", label: "Notes" },
     ...(project ? [{ id: "project" as const, label: projectLabel ?? "Project" }] : []),
   ];
 
@@ -1187,6 +1190,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
         {/* My tickets is hidden for now. Re-enable: add it back to the nav and BOARD_VIEWS, and set LINEAR_FEED_ENABLED. */}
         {view === "tickets" && <MyTickets items={(board.glance.tickets ?? []) as unknown as FeedTicket[]} meta={board.feed ?? undefined} />}
         {view === "planner" && <PlannerTickets items={board.glance.planner ?? []} linear={board.glance.planner_linear} note={{ onSend: sendPlannerNote, latest, webhookConfigured }} />}
+        {view === "notes" && <NotesTab notes={board.page_notes ?? []} />}
         {view === "mine" && <MyPrs items={(board.glance.mine ?? []) as unknown as FeedPr[]} meta={board.feed ?? undefined} />}
         {view === "project" && <div className="view">{project}</div>}
         {footer}

@@ -77,20 +77,21 @@ export function postedSince(db: DatabaseSync, bot: BoardBot, afterIso: string): 
   return p ? strip(p) : null;
 }
 
-/** Reads the row back: a card id in the board doc, the archive or a tombstone, or a notification id. */
-export function postExists(db: DatabaseSync, kind: 'card' | 'notice', id: string): boolean {
+/** Reads the row back: a card id in the board doc, the archive or a tombstone, a notification id, or a Notes-tab note id. */
+export function postExists(db: DatabaseSync, kind: 'card' | 'notice' | 'note', id: string): boolean {
+  if (kind === 'note') return Boolean(db.prepare('SELECT 1 FROM ui_page_notes WHERE id = ?').get(id));
   if (kind === 'notice') return ['ui_notifications', 'archive_ui_notifications'].some((t) => db.prepare(`SELECT 1 FROM ${t} WHERE id = ?`).get(Number(id)));
   return allPosts(db, { kinds: ['card'] }).some((p) => p.id === id);
 }
 
-export type Confirmed = { kind: 'card' | 'notice'; id: string; at: string; link: string | null };
+export type Confirmed = { kind: 'card' | 'notice' | 'note'; id: string; at: string; link: string | null };
 
 /** After a write commits: re-read the post. Returns what to print, or null when the row cannot be read back (the caller exits non-zero).
- *  link: the card's board URL (#decision/<id>) or, for a notice, the board URL. */
-export function confirmPost(db: DatabaseSync, kind: 'card' | 'notice', id: string, _bot: BoardBot, at: string, baseUrl: string): Confirmed | null {
+ *  link: the card's board URL (#decision/<id>), the Notes tab (#notes) for a note, or, for a notice, the board URL. */
+export function confirmPost(db: DatabaseSync, kind: 'card' | 'notice' | 'note', id: string, _bot: BoardBot, at: string, baseUrl: string): Confirmed | null {
   if (!postExists(db, kind, id)) return null;
   const base = baseUrl.replace(/\/+$/, '');
-  return { kind, id, at, link: kind === 'card' ? `${base}/#decision/${id}` : base };
+  return { kind, id, at, link: kind === 'card' ? `${base}/#decision/${id}` : kind === 'note' ? `${base}/#notes` : base };
 }
 
 /** The one stderr line for a confirmed post. */

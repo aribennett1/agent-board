@@ -121,6 +121,16 @@
 //                                                      posts a short Markdown status note to the Notifications tab (starting work, a next-update time, a QA approval).
 //                                                      Ticket and PR mentions in --text must be markdown links, same rule as raise.
 //                                                      Acknowledging one never wakes a bot.
+//   ab note <id> --title "short line" --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> [--check] [--body "..."] < body.md
+//                                                      posts or replaces a GENERAL NOTE on the Notes tab (under Planner), by id: the id starts with the bot's prefix (grok-, planner-, ...),
+//                                                      --title is one short line (100 visible chars or fewer), the body is markdown with bullets, from stdin (or --body "..." / --body -; 20000 chars or fewer).
+//                                                      Same id again replaces your version. Not a card: no options, never "your turn", never in a badge or the favicon, nobody is woken.
+//                                                      Eric can edit a note's body and dismiss it. If he edited it, your re-post does NOT overwrite his text: it only updates
+//                                                      your latest version (he can switch to it). A dismissed note stays dismissed (a re-post is saved but stays hidden).
+//                                                      Bare ticket ids and PR numbers are linked, like ab say. --check lints only (writes nothing, wakes nobody).
+//                                                      -> {"ok","posted","id","status":"created|updated|unchanged","kept_edit","dismissed"}; stderr: POSTED note <id> <iso time> <board url>#notes
+//                                                      Also: --dismiss [--reason "why"] dismisses a note (tombstoned as note:<id>, kept with its text and his edit); --restore brings it back.
+//                                                      Exit 5 when there is no live note (or, for --restore, no dismissed one) by that id.
 //   ab read <id|item>                               marks the human's messages on that item as read by the assistant (blue checks on the board).
 //                                                      <id> is a decision id (task:T-1:4 too) or an item key (ticket:PROJ-1, decision:<id>).
 //                                                      ab answer and ab reply do this for their item too. Deterministic: no AI involved.
@@ -357,6 +367,7 @@ import { NOTICE_TAIL, postNotice, postNoticeOnce } from "../src/notices.ts";
 import { reportFailureDetached } from "../src/failure-hook.ts";
 import { confirmPost, postedLine } from "../src/bot-posts.ts";
 import { noticeTitle, noticeTitleError } from "../src/first-sentence.ts";
+import { dismissNote, noteError, NOTE_USAGE, postNote, restoreNote } from "../src/page-notes.ts";
 import { parseSpikeVerdict, saveSpikeVerdict, SPIKE_VERDICT_USAGE } from "../src/spike-verdict.ts";
 import { importQaFindings, parseQaEscape, parseQaFinding, parseQaRecord, QA_ESCAPE_USAGE, QA_FINDING_USAGE, QA_RECORD_USAGE, saveQaEscape, saveQaFinding, saveQaRecord } from "../src/qa-record.ts";
 import { turnHooks } from "../src/telemetry-turns.ts";
@@ -411,7 +422,7 @@ function refusalNotice(msg, rule) {
   noticing = true;
   try {
     const bot = process.env.AGENT_BOT?.trim();
-    if (!bot || !BOARD_BOTS.has(bot) || !["raise", "assistant", "slack-draft", "say"].includes(cmd)) return;
+    if (!bot || !BOARD_BOTS.has(bot) || !["raise", "assistant", "slack-draft", "say", "note"].includes(cmd)) return;
     const reason = String(msg).replace(/^NOT POSTED: /, "").replace(/\s+/g, " ").trim();
     const clipped = reason.length > 300 ? reason.slice(0, 299).trimEnd() + "…" : reason;
     const prefix = `${bot}'s card or statement was refused by the linter`;
@@ -423,12 +434,12 @@ const refusalWake = (msg, rule) => { reportFailureDetached({ kind: "refusal", re
 // ab raise --check: lint only, no write, no failure wake, no refusal notice. A bot runs it before the real raise so a
 // card shape mistake never reaches Eric's feed or wakes triage (Engineer raise refused 3 times on Dec 2 2026, 10:15 AM ET).
 // say/notify/reply take --check too (Grok Bot say refused for "unexpected argument --check", Dec 2 2026 11:50 AM ET).
-const CHECK_ONLY = ["raise", "assistant", "slack-draft", "say", "notify", "reply"].includes(process.argv[2]) && process.argv.slice(3).includes("--check");
+const CHECK_ONLY = ["raise", "assistant", "slack-draft", "say", "notify", "reply", "note"].includes(process.argv[2]) && process.argv.slice(3).includes("--check");
 // A bot's FIRST lint refusal (exit 2 with a rule, on a write a bot lints) is quiet: the bot gets the error and fixes it in the same run,
 // with no Grok Bot wake and no notice to Eric. A second lint refusal in a row from the same bot (no successful lint write in between,
 // within STRIKE_MS) wakes and notifies as before. Lets bots skip the separate --check step without a bad card costing a triage run
 // (Eric, Dec 4 2026, card grok-drop-check-quiet-refusal: "Yes, do both").
-const LINT_CMDS = ["raise", "assistant", "slack-draft", "say", "notify", "reply"];
+const LINT_CMDS = ["raise", "assistant", "slack-draft", "say", "notify", "reply", "note"];
 const STRIKE_MS = 30 * 60_000;
 // Strikes count per card for raise/assistant/slack-draft: a bot raising a batch of different cards with one shared mistake got a
 // first refusal on each, and the per-bot counter treated card 2 as "second in a row" and woke triage although Engineer fixed
@@ -1103,6 +1114,48 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   log({ op: "say", as: sayCmd, id, kind: "notice" });
   announce(posted);
   console.log(JSON.stringify({ ok: true, posted, id, bot: sayBot, title, text, ref: storedRef, link: storedRef, next_update: sayNext === undefined ? null : sayNext.trim(), created_at: at }));
+} else if (cmd === "note") {
+  if (CHECK_ONLY) args.splice(args.indexOf("--check"), 1);
+  // ab note <id> --title ... --bot ... [--body ...|stdin]: a general note on the Notes tab (src/page-notes.ts). Never a card, never waits on Eric.
+  const dismiss = args.includes("--dismiss"), restore = args.includes("--restore");
+  for (const a of ["--dismiss", "--restore"]) while (args.includes(a)) args.splice(args.indexOf(a), 1);
+  for (const f of ["--bot", "--title", "--body", "--reason"]) { const n = args.filter((a) => a === f).length; if (n > 1) dieRefuse(2, "note: " + f + " was given " + n + " times; pass it once", "note_usage"); }
+  const noteBot = flag(args, "--bot"), noteTitle = flag(args, "--title"), reason = flag(args, "--reason");
+  let noteBody = flag(args, "--body");
+  const id = args.shift();
+  if (dismiss && restore) die(2, "note: pick --dismiss or --restore, not both");
+  if (args.length || !id) die(2, "note: " + (args.length ? "unexpected argument " + args[0] : "the note id is required") + "\n" + NOTE_USAGE);
+  if (dismiss || restore) {
+    const ok = (dismiss ? dismissNote : restoreNote)(sql(), id, new Date().toISOString(), ...(dismiss ? [reason ?? "dismissed with ab note"] : []));
+    if (!ok) die(5, "note: no " + (dismiss ? "live" : "dismissed") + " note " + id);
+    log({ op: "note", id, status: dismiss ? "dismissed" : "restored" });
+    console.log(JSON.stringify({ ok: true, status: dismiss ? "dismissed" : "restored", id }));
+    process.exit(0);
+  }
+  if (BOARD_BOTS.has(noteBot)) adoptBot(noteBot);
+  if (typeof id === "string") strikeItem = "note-" + id;
+  // The body is stdin (a file redirect or a quoted heredoc) unless --body is given; --body - also reads stdin.
+  if (noteBody === undefined || noteBody === "-") { try { noteBody = fs.readFileSync(0, "utf8"); } catch { noteBody = ""; } }
+  // Bare ticket ids and PR numbers are linked, not refused (same as ab say).
+  const link = (t) => linkBarePrs(linkBareTickets(t), "rows-backend");
+  const note = { id, bot: noteBot, title: typeof noteTitle === "string" ? link(noteTitle.trim()) : noteTitle, body: link(fenceBareCode(noteBody.trim())) };
+  const bad = noteError(note);
+  if (bad) dieRefuse(2, bad.error + "\n" + NOTE_USAGE, bad.rule);
+  const linkErr = cardTicketLinkError({ text: note.body, title: note.title });
+  if (linkErr) dieRefuse(2, "note: " + linkErr, "ticket_link");
+  if (CHECK_ONLY) { console.log(JSON.stringify({ ok: true, check: true, chars: note.body.length, note: "passes the note rules; nothing written. Run the same command without --check to post." })); process.exit(0); }
+  await requireSameLiveDb(load(true).b);
+  lock();
+  const at = new Date().toISOString();
+  let r;
+  try { r = postNote(sql(), note, at); } catch (e) { die(6, "NOT POSTED: the note could not be written (" + String(e?.message ?? e).slice(0, 200) + ")", "not_posted"); }
+  const posted = confirmed("note", id, noteBot, at);
+  log({ op: "note", id, status: r.status });
+  announce(posted);
+  const dismissed = r.note.cleared_at !== null;
+  if (r.kept_edit) console.error("ab: note " + id + ": Eric edited this note, so his text stays; your version is saved as the bot's latest and he can switch to it.");
+  if (dismissed) console.error("ab: note " + id + ": Eric dismissed this note; it stays hidden (your version is saved).");
+  console.log(JSON.stringify({ ok: true, posted, id, status: r.status, bot: noteBot, title: r.note.title, kept_edit: r.kept_edit, dismissed }));
 } else if (cmd === "answer") {
   const by = flag(args, "--by"), at = flag(args, "--at") || new Date().toISOString(), custom = flag(args, "--custom");
   const action = flag(args, "--action");
@@ -2212,5 +2265,5 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (args.length) die(2, "usage: ab rules");
   process.stdout.write(rulesMarkdown());
 } else {
-  die(2, "usage: ab raise|say|assistant|slack-draft|slack-posted|posted|send-error|answer|heal-answers|read|context|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh (see header of " + process.argv[1] + ")");
+  die(2, "usage: ab raise|say|note|assistant|slack-draft|slack-posted|posted|send-error|answer|heal-answers|read|context|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh (see header of " + process.argv[1] + ")");
 }
