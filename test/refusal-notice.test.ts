@@ -184,3 +184,22 @@ test('a context refused for length again but shorter is progress and stays quiet
   assert.doesNotMatch(r3.stderr, /First lint refusal/);
   assert.equal(notices(db).length, 1);
 });
+
+test('a long paragraph refused again but shorter is progress and stays quiet; same lengths again wakes', () => {
+  const db = fresh();
+  const card = (a: number, b: number) => JSON.stringify({ id: 'engineer-para-1', title: 'Checkout image compression', group: '#2104', link: 'https://github.com/ROWSHR/rows-backend/pull/2104', priority: 'medium',
+    context: 'The checkout screen uploads full size product photos which makes the page slow on phones.',
+    question: 'Ship the smaller checkout photos now?', what_happens_after: 'Engineer pushes the change.', options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }],
+    details: [{ label: 'Why', items: ['Photos are big and slow on phones and '.repeat(a) + 'done', 'smaller photos load faster for every shopper and '.repeat(b) + 'done'] }] });
+  const r1 = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', card(10, 9));
+  assert.equal(r1.code, 2);
+  assert.match(r1.stderr, /long_paragraph|paragraph of \d+ visible characters/);
+  assert.match(r1.stderr, /First lint refusal/);
+  const r2 = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', card(10, 2));
+  assert.equal(r2.code, 2);
+  assert.match(r2.stderr, /First lint refusal/);
+  assert.equal(notices(db).length, 0);
+  const r3 = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', card(10, 2));
+  assert.doesNotMatch(r3.stderr, /First lint refusal/);
+  assert.equal(notices(db).length, 1);
+});

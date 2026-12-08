@@ -163,7 +163,9 @@ export function paragraphError(text: any, field: any) {
   if (text === undefined || text === null || text === "") return null;
   if (typeof text !== "string") return null;
   for (const p of paragraphsOf(text)) {
-    if (visibleLen(p) > PARA_MAX) return field + " has a paragraph of " + visibleLen(p) + " visible characters; keep each paragraph to 3 lines or fewer (about " + PARA_MAX + " characters)";
+    // Long prose is split at sentence ends before this check, so what reaches here is one long sentence: say how to fix it
+    // in one retry (Engineer took three tries on engineer-prc-2014-4842910217, Dec 8 2026 10:24 AM ET).
+    if (visibleLen(p) > PARA_MAX) return field + " has a paragraph of " + visibleLen(p) + " visible characters; keep each paragraph to 3 lines or fewer (about " + PARA_MAX + " characters): cut at least " + (visibleLen(p) - PARA_MAX) + " or end a sentence in it with a period so the board splits it";
   }
   return null;
 }

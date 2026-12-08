@@ -454,7 +454,13 @@ const MAX_QUIET_STRIKES = 3;
 // A length refusal retried shorter but still over is progress too, not a repeat: Engineer's push card context was refused at
 // 816 visible chars (limit 800) right after an over-length try, woke triage, and raised fine 1s later (Dec 8 2026 8:22 AM ET).
 // So a length rule ("is N visible chars") counts as a repeat only when N did not shrink. Still capped by MAX_QUIET_STRIKES.
-const lengthOf = (msg) => { const m = /\bis (\d+) visible chars\b/.exec(String(msg ?? "")); return m ? Number(m[1]) : null; };
+// long_paragraph says "a paragraph of N visible characters", once per long paragraph, so it never matched and a shorter retry
+// still woke triage: Engineer's engineer-prc-2014-4842910217 was refused long_paragraph three times in 12s, each try shorter, and
+// raised fine 5s later (Dec 8 2026 10:24 AM ET). Its length is the SUM over every paragraph named, so fixing one of two counts.
+const lengthOf = (msg) => {
+  const ns = [...String(msg ?? "").matchAll(/\b(?:is|paragraph of) (\d+) visible char(?:s|acters)\b/g)].map((m) => Number(m[1]));
+  return ns.length ? ns.reduce((a, b) => a + b, 0) : null;
+};
 function firstLintStrike(rule, msg) {
   try {
     const f = strikeFile(); if (!f) return false;
