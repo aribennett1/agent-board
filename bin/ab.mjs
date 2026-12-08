@@ -479,6 +479,7 @@ const CLEARED_TAIL = "First refusal of this cleared id: raise the card under a n
 let raiseDraft = null;
 function otherRaiseProblems(rule, msg) {
   if (!raiseDraft) return [];
+  if (rule === "nothing_to_answer") return [];   // the fix is ab say, not a better card: listing missing options would point the wrong way
   const out = [];
   const add = (r, m) => { if (m && r !== rule && !String(msg).includes(String(m)) && !out.some((x) => x[0] === r)) out.push([r, String(m)]); };
   try {

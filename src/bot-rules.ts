@@ -59,6 +59,7 @@ Required fields and limits (the linter enforces these; a refusal exits 2 with \`
 - \`priority\`: ${PRIORITIES.join(', ')}
 - \`group\`: a ticket key (\`ROWS-1234\`) or a PR (\`#1234\` or \`repo#1234\`), plus a matching \`card_ref\` / \`link\` (Linear or GitHub URL). Bot-setup cards may use group ${setup}, or omit group, and may omit the link
 - at least two options with unique ids and none preselected, unless this is a free-text card (\`allowCustom: true\` and no options)
+- a card with no options and no \`post_comments\` whose \`what_happens_after\` says "No answer needed" is refused (\`nothing_to_answer\`): post it with \`ab say --ref <card>\` instead
 - Home cards also need triage: \`tier\` (${TIERS.join(', ')}), \`estimate\`, and \`glance\`
 - \`glance.ticket\` is \`{id, summary}\` (not \`{ticket: {id, summary}}\`). On a ticket card, \`id\` and a one-line \`summary\` (${GLANCE_SUMMARY_MAX} characters or fewer, at least ${GLANCE_SUMMARY_MIN_WORDS} plain words) are required. \`glance.asking\` is required, and \`glance.outcomes\` must cover every option
 - optional \`--video\` is an \`.mp4\` of ${VIDEO_MAX_MB} MB or smaller

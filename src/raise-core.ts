@@ -685,6 +685,10 @@ export function lintRaise(d: Json, cmd: string, opts: { statement?: boolean } = 
   for (const k of ['multiSelect', 'allowCustom', 'pinned']) if (k in d && typeof d[k] !== 'boolean') return refuse('bad_flag', k + ' must be true or false');
   if ('details' in d) { const e = detailsError(d.details); if (e) return refuse('bad_details', e); }
   if ('priority' in d && !isPriority(d.priority)) return refuse('bad_priority', 'priority must be high, medium or low');
+  // A card that says "No answer needed" with nothing to pick or post is a notice, not a question (Eric, eggbot-checkup-2026-12-08, Dec 8 2026 9:39 AM ET).
+  if (!statement && !freeText && !isSlackDraft(d) && githubDraftOf(d) === null && d.options.length === 0
+    && !(Array.isArray(d.post_comments) && d.post_comments.length > 0) && /no answer needed/i.test(String(d.what_happens_after ?? '')))
+    return refuse('nothing_to_answer', 'nothing for Eric to answer: post it with ab say --ref ' + d.id);
   if (asAssistant) {
     const e = assistantFieldError(d);
     if (e) return refuse('assistant_fields', 'assistant: ' + e);

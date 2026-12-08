@@ -112,3 +112,18 @@ test('a real card naming a comment supersedes its leftover placeholder; others, 
   assert.equal(supersededBy(`${PH}-2`), 'engineer-core-real');
   assert.equal(supersededBy('engineer-prc-2014-98'), undefined, 'a different comment is left alone');
 });
+
+test('a card with no options, no post_comments and "No answer needed" is refused nothing_to_answer', () => {
+  const notice = { options: [], what_happens_after: 'No answer needed; Engineer keeps going.' };
+  const bad = lintRaise({ ...base({ id: 'engineer-core-fyi', ...notice }) }, 'raise');
+  assert.equal(bad?.rule, 'nothing_to_answer');
+  assert.match(bad!.msg, /nothing for Eric to answer: post it with ab say --ref engineer-core-fyi/);
+  const noOptions = { ...base({ id: 'engineer-core-fyi2', what_happens_after: 'no ANSWER needed here, just so you know.' }) } as Json;
+  delete noOptions.options;
+  assert.equal(lintRaise(noOptions, 'raise')?.rule, 'nothing_to_answer', 'missing options counts as none; case-insensitive');
+  // something to pick, something to post, or free text: not this rule
+  assert.notEqual(lintRaise({ ...base({ id: 'engineer-core-fyi3', what_happens_after: 'No answer needed unless you disagree.' }) }, 'raise')?.rule, 'nothing_to_answer');
+  assert.notEqual(lintRaise({ ...base({ id: 'engineer-core-fyi4', ...notice, post_comments: [{ path: 'a.php', line: 1, body: 'x' }] }) }, 'raise')?.rule, 'nothing_to_answer');
+  assert.notEqual(lintRaise({ ...base({ id: 'engineer-core-fyi5', ...notice, allowCustom: true }) }, 'raise')?.rule, 'nothing_to_answer');
+  assert.notEqual(lintRaise({ ...base({ id: 'engineer-core-fyi6', options: [] }) }, 'raise')?.rule, 'nothing_to_answer');
+});
