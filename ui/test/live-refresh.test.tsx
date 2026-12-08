@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DraftEditor } from "../src/DraftEditor";
 import { POLL_MS, createPoller, useLiveRefresh, userBusy } from "../src/useLiveRefresh";
 
 const H1 = "a".repeat(64);
@@ -108,6 +109,20 @@ describe("live refresh", () => {
     const mic = document.createElement("button");
     mic.className = "mic-btn listening";
     document.body.append(mic);
+    expect(userBusy()).toBe(true);
+  });
+
+  it("userBusy: a draft field holding the bot's text does not hold the refresh, one he edited does", () => {
+    // Eric, Dec 8 2026 1:21 PM ET: "All 18 just popped on the screen now": notices made 1:02 to 1:20 PM waited behind the
+    // GitHub reply drafts on Home, whose fields hold the bot's text and are never typed in.
+    render(<DraftEditor id="d1" draft="Bot text" label="Draft" ariaLabel="Draft" sendLabel="Post" declineLabel="Skip" onSend={() => {}} onDecline={() => {}} />);
+    expect(userBusy()).toBe(false);
+    const field = document.getElementById("d1") as HTMLTextAreaElement;
+    fireEvent.change(field, { target: { value: "Bot text, edited" } });
+    expect(userBusy()).toBe(true);
+    fireEvent.change(field, { target: { value: "Bot text" } });
+    expect(userBusy()).toBe(false);
+    field.focus();
     expect(userBusy()).toBe(true);
   });
 

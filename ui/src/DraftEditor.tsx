@@ -3,6 +3,7 @@ import { GrowingTextarea } from "./GrowingTextarea";
 
 // The board's one editable draft: the bot's text in a growing field (with the mic), one primary send button that always sends
 // what is in the field, and a decline button. Slack drafts, GitHub comment cards and review comments all render through it.
+// A field still holding the bot's text (or already sent) does not hold a live refresh (userBusy); one he edited does.
 // Enter is a newline; Cmd/Ctrl+Enter sends. When the bot's draft changes (a re-raise) the field resets to the new draft.
 
 export function DraftEditor({
@@ -70,6 +71,7 @@ export function DraftEditor({
           onSubmit={status ? undefined : send}
           readOnly={busy}
           aria-label={ariaLabel}
+          {...(status || text === draft ? { "data-draft-pristine": "" } : {})}
         />
       </div>
       {status ? (
