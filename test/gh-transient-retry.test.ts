@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { retryTransientRead, TRANSIENT_NET } from '../src/gh.ts';
-import { ghErrorLine } from '../bin/gh-enrich.mjs';
+import { ghErrorLine, prReply } from '../bin/gh-enrich.mjs';
 
 test('a transient network error on a read is retried, then succeeds', async () => {
   let calls = 0;
@@ -59,4 +59,14 @@ test('gh output that should be JSON but is empty or cut off counts as a dropped 
   assert.ok(!expectsJson(['api', '--paginate', 'repos/x/y/pulls']));
   assert.ok(!expectsJson(['pr', 'checkout', '12']));
   assert.ok(TRANSIENT_NET.test('gh search prs returned cut-off output (0 bytes, unexpected EOF)'));
+});
+
+test('prReply: cut-off output and GraphQL server errors are retried as transient; a real PR comes back (rows-backend#1820, Dec 8 2026)', () => {
+  assert.deepEqual(prReply('{"data":{"repository":{"pullRequest":{"number":1820}}}}'), { number: 1820 });
+  assert.equal(prReply('{"data":{"repository":{"pullRequest":null}}}'), null);
+  for (const out of ['', '{"data":{"repository":{"pullRe']) {
+    assert.throws(() => prReply(out), (e: Error) => TRANSIENT_NET.test(e.message));
+  }
+  assert.throws(() => prReply('{"errors":[{"message":"Something went wrong while executing your query. Please include ABC in any email"}]}'), (e: Error) => TRANSIENT_NET.test(e.message));
+  assert.throws(() => prReply('{"errors":[{"message":"Could not resolve to a Repository"}]}'), (e: Error) => !TRANSIENT_NET.test(e.message) && /Could not resolve/.test(e.message));
 });

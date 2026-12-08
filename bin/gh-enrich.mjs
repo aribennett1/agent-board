@@ -54,6 +54,19 @@ export function ghErrorLine(args, err, stderr) {
   return text.split("\n")[0].slice(0, 200);
 }
 
+// The PR out of a graphql reply. Cut-off or empty stdout (gh exits 0 when GitHub drops the reply mid-way) is named an
+// EOF and a reply with GraphQL errors and no data names the first error, so pr-watch's retryTransientRead tries both
+// again instead of reporting "gh returned unreadable output" (pr-watch failure on rows-backend#1820, Dec 8 4:42 PM ET).
+export function prReply(stdout) {
+  const text = String(stdout ?? "");
+  let j;
+  try { j = JSON.parse(text); } catch { throw new Error(`gh api graphql returned cut-off output (${Buffer.byteLength(text)} bytes, unexpected EOF)`); }
+  const pr = j?.data?.repository?.pullRequest;
+  if (pr !== undefined) return pr;
+  const msg = Array.isArray(j?.errors) && j.errors[0]?.message ? String(j.errors[0].message).split("\n")[0].slice(0, 200) : "no data in the reply";
+  throw new Error(`gh api graphql: ${msg}`);
+}
+
 // Same read as prData without blocking the caller: the board server uses this one (src/pr-watch.ts).
 export function prDataAsync(repo, number, owner = OWNER) {
   const args = ["api", "graphql", "-f", `query=${PR_QUERY}`, "-F", `o=${owner}`, "-F", `r=${repo}`, "-F", `n=${number}`, "-f", `head=refs/pull/${number}/head`];
@@ -62,7 +75,7 @@ export function prDataAsync(repo, number, owner = OWNER) {
     execFile(GH, args, { encoding: "utf8", env: ENV, maxBuffer: 64 * 1024 * 1024, timeout: 120000 }, (err, stdout, stderr) => {
       subprocessEvent({ category: "gh", startedAt, code: err ? (typeof err.code === "number" ? err.code : null) : 0, outBytes: typeof stdout === "string" ? Buffer.byteLength(stdout) : null, meta: { ...ghMeta(args, "gh-enrich-async"), ...ghEventMeta(args, err ? null : stdout) } });
       if (err) return reject(new Error(ghErrorLine(args, err, stderr)));
-      try { resolve(JSON.parse(stdout).data.repository.pullRequest); } catch { reject(new Error("gh returned unreadable output")); }
+      try { resolve(prReply(stdout)); } catch (e) { reject(e); }
     });
   });
 }
