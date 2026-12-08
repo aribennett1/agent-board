@@ -91,6 +91,21 @@ test('say --check refuses an unknown card id like the real post, and names the P
   assert.equal(notices(db).length, 0);
 });
 
+test('say --ref with the card id a wake named (not raised yet) is stored as that wake item key, not refused (Engineer bad_ref, Dec 8 2026 4:07 PM ET)', () => {
+  const db = fresh();
+  const d = open(db);
+  d.prepare("INSERT INTO wake_targets (key, kind, bot, item_key, pr, label, link, woken_at, updated_at, wake_kind, item_ref) VALUES ('pr:Engineer:prc:rows-backend/2014:r62', 'pr', 'Engineer', 'prc:rows-backend/2014:r62', 'rows-backend#2014', '#2014 review 62', ?, 'x', 'x', 'act', 'rows-backend#2014 review 62 by teammate-a -> card engineer-prc-2014-r62 (re-raise this id)')").run(PR + '#pullrequestreview-62');
+  d.close();
+  const checked = ab(db, 'say', '--check', '--bot', 'Engineer', '--text', TEXT, '--ref', 'engineer-prc-2014-r62');
+  assert.equal(checked.code, 0, checked.stderr);
+  const real = ab(db, 'say', '--bot', 'Engineer', '--text', TEXT, '--ref', 'engineer-prc-2014-r62');
+  assert.equal(real.code, 0, real.stderr);
+  assert.equal(notices(db)[0].link, 'prc:rows-backend/2014:r62');
+  const other = ab(db, 'say', '--bot', 'Engineer', '--text', TEXT, '--ref', 'engineer-prc-2014-r63');
+  assert.equal(other.code, 2);
+  assert.match(other.stderr, /not a card on the board/);
+});
+
 test('say --ref accepts a wake item key, and stores decision:<id> as the bare card id', () => {
   const db = fresh();
   const card = { id: 'qa-known', title: 't', created_at: '2026-11-26T09:00:00Z' };

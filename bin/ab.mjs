@@ -374,7 +374,7 @@ import { turnHooks } from "../src/telemetry-turns.ts";
 import { sectionBytes, cardBlockBytes } from "../src/telemetry-exec.ts";
 import { migratePrNotes, parsePrNote, savePrNote } from "../src/pr-note.ts";
 import { afterError, groupLinkError, optionsShapeError, lintRaise, sqlBoardIO, writeLog, writeRaise, ALLOWED, BOARD_BOTS, BULK_RE, EMPTY_BOARD, ID_RE, PRIORITIES, SAY_MAX, SAY_MIN_WORDS, assistantFieldError, bulkProblems, contextParaError, detailsError, detailsText, findingNumberOf, isBlank, isPerFindingReviewCard, isPriority, isPushCard, nonBlank, paragraphError, postApprovalError, priorityOf, raiseShapeError, rawTicketError, sameSha, sanitizeSvg, splitLongParagraphs, storedChecks, visibleLen, storedProblems, svgError, titleError, words } from "../src/raise-core.ts";
-import { detailKeyOf, parseSayRef } from "../src/item-keys.ts";
+import { detailKeyOf, isItemKey, parseSayRef } from "../src/item-keys.ts";
 import { rulesMarkdown } from "../src/bot-rules.ts";
 
 if (process.env.AB_FILE) { console.error("ab: AB_FILE file mode was retired: ab only uses the SQLite board (AGENT_BOARD_DB). Unset AB_FILE."); process.exit(2); }
@@ -1098,10 +1098,21 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     if (sayRef === undefined) return;
     const parsed = parseSayRef(sayRef);
     if (parsed.kind !== "card" || parsed.fromKey || cardKnown(b, parsed.id)) return;
+    // A wake's "-> card <id> (re-raise this id)" names a card that may not be raised yet (a whole-review item, engineer-prc-2014-r6247875730):
+    // proof by that id is stored as the wake item's own key, not refused (Engineer say refused bad_ref, Dec 8 2026 4:07 PM ET).
+    const wakeKey = wakeItemKeyForCard(parsed.id);
+    if (wakeKey) { storedRef = wakeKey; return; }
     // A card id that names a PR (engineer-pr-1976-...) gets the exact link to pass, so the first retry posts.
     const pr = /(?:^|-)prc?-(\d{3,6})(?:-|$)/.exec(parsed.id); // prc-: pr-watch card ids (engineer-prc-2024-blk-…), Dec 8 2026
     const hint = pr ? " (for example --ref https://github.com/ROWSHR/" + (refRepo(sayRef) ?? "rows-backend") + "/pull/" + pr[1] + ")" : " (an https PR or ticket link, or a wake item key such as pr:rows-backend/<n>)";
     dieRefuse(2, sayCmd + ": --ref " + sayRef + " is not a card on the board; give its link instead" + hint, "bad_ref");
+  }
+  function wakeItemKeyForCard(id) {
+    if (!/-prc-\d{3,6}-r?\d+$/.test(id)) return null;
+    try {
+      const row = sql().prepare("SELECT item_key FROM wake_targets WHERE item_ref LIKE ? ORDER BY rowid DESC LIMIT 1").get("%-> card " + id + " (re-raise this id)%");
+      return row && isItemKey(row.item_key) ? row.item_key : null;
+    } catch { return null; }
   }
   if (CHECK_ONLY) refuseUnknownSayCard(load(true).b);
   if (CHECK_ONLY) { console.log(JSON.stringify({ ok: true, check: true, chars: text.length, note: "passes the " + sayCmd + " rules; nothing written. Run the same command without --check to post." })); process.exit(0); }
