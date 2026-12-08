@@ -361,7 +361,7 @@ import { relatedForSupersede } from "../src/pr-comment-card.ts";
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
 import { backfillAnswers, closeReview, declinedHit, dismissCardRows, hydrateRows, isDeclinedRow, clearFailedPostOnReanchor, keepsApproved, migrateCards } from "../src/review-rows.ts";
 import { writeDecision } from "../src/review-decline.ts";
-import { adoptBot, boardOp, instrumentCli, openTelemetryDb, setRefusalRule, telemetryDbPath, telemetryDisabled } from "../src/telemetry.ts";
+import { adoptBot, boardOp, cliObserve, hashOf, instrumentCli, openTelemetryDb, setRefusalRule, telemetryDbPath, telemetryDisabled } from "../src/telemetry.ts";
 import { logEvent } from "../src/ticket-events.ts";
 import { NOTICE_TAIL, postNotice, postNoticeOnce } from "../src/notices.ts";
 import { reportFailureDetached } from "../src/failure-hook.ts";
@@ -371,6 +371,7 @@ import { dismissNote, noteError, NOTE_USAGE, postNote, restoreNote } from "../sr
 import { parseSpikeVerdict, saveSpikeVerdict, SPIKE_VERDICT_USAGE } from "../src/spike-verdict.ts";
 import { importQaFindings, parseQaEscape, parseQaFinding, parseQaRecord, QA_ESCAPE_USAGE, QA_FINDING_USAGE, QA_RECORD_USAGE, saveQaEscape, saveQaFinding, saveQaRecord } from "../src/qa-record.ts";
 import { turnHooks } from "../src/telemetry-turns.ts";
+import { sectionBytes } from "../src/telemetry-exec.ts";
 import { migratePrNotes, parsePrNote, savePrNote } from "../src/pr-note.ts";
 import { afterError, groupLinkError, optionsShapeError, lintRaise, sqlBoardIO, writeLog, writeRaise, ALLOWED, BOARD_BOTS, BULK_RE, EMPTY_BOARD, ID_RE, PRIORITIES, SAY_MAX, SAY_MIN_WORDS, assistantFieldError, bulkProblems, contextParaError, detailsError, detailsText, findingNumberOf, isBlank, isPerFindingReviewCard, isPriority, isPushCard, nonBlank, paragraphError, postApprovalError, priorityOf, raiseShapeError, rawTicketError, sameSha, sanitizeSvg, splitLongParagraphs, storedChecks, visibleLen, storedProblems, svgError, titleError, words } from "../src/raise-core.ts";
 import { detailKeyOf, parseSayRef } from "../src/item-keys.ts";
@@ -562,7 +563,7 @@ function lock(dir = LOCK) {
 function load(soft) {
   const json = docGet("board");
   if (json === undefined) return { b: EMPTY_BOARD() };
-  try { return { b: hydrateRows(JSON.parse(json)) }; } catch (e) { return soft ? { error: "board is corrupt in " + DB_PATH } : die(2, "board is corrupt in " + DB_PATH + "; refusing to read or write it"); }
+  try { const b = hydrateRows(JSON.parse(json)); cliObserve({ meta: { board_rev: typeof b.updated_at === "string" ? b.updated_at : null } }); return { b }; } catch (e) { return soft ? { error: "board is corrupt in " + DB_PATH } : die(2, "board is corrupt in " + DB_PATH + "; refusing to read or write it"); }
 }
 // A re-raise of a draft Eric declined is dropped: say so on stderr (stdout stays the command's JSON), log it, count it.
 function declinedNotice(repo, pr, rowId, cardId = null) {
@@ -573,6 +574,7 @@ function declinedNotice(repo, pr, rowId, cardId = null) {
 const onDeclined = (x) => declinedNotice(x.repo, x.pr, x.row.id, x.cardId);
 function save(_f, b) {
   b.updated_at = new Date().toISOString();
+  cliObserve({ meta: { wrote: true, board_rev_after: b.updated_at } });
   // One record per drafted review: its Home card is folded into it and card findings are references to its rows (src/review-rows.ts).
   return sqlBoardIO(sql(), { onDeclined: onDeclined }).save(b);
 }
@@ -1346,6 +1348,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const n = Number(flag(args, "--pr")); const repoF = flag(args, "--repo");
   if (!Number.isInteger(n) || n < 1) die(2, "reviews: --pr must be a positive integer (ab reviews --pr N [--repo R])");
   const hits = (load().b.reviews ?? []).filter((r) => r.pr === n && (repoF === undefined || r.repo === repoF));
+  cliObserve({ meta: { mode: "pr", pr_filter: n, repo_filter: repoF ?? null }, metrics: { records: hits.length, rows: hits.reduce((k, r) => k + (r.comments ?? []).length, 0) } });
   if (!hits.length) die(5, "reviews: no drafted review for PR " + n);
   const clipText = (t, k) => { const x = String(t ?? "").replace(/\s+/g, " ").trim(); return x.length > k ? x.slice(0, k - 1) + "…" : x; };
   for (const r of hits) {
@@ -1360,6 +1363,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const replace = args.includes("--replace"); const rest = args.filter((a) => a !== "--replace");
   const raw = rest[0] === undefined || rest[0] === "-" ? fs.readFileSync(0, "utf8") : rest[0];
   const list = parseInput(raw);
+  cliObserve({ meta: { mode: replace ? "upsert_replace" : "upsert", input_sha256: typeof raw === "string" ? hashOf(raw).slice(0, 32) : null }, metrics: { input_bytes: typeof raw === "string" ? Buffer.byteLength(raw) : null, records: Array.isArray(list) ? list.length : null } });
   if (!Array.isArray(list)) die(2, "reviews: input must be a JSON array of {repo, pr, verdict, notes?, done?, comments:[...]}");
   list.forEach((d, n) => {
     const at = "reviews[" + n + "]";
@@ -2118,6 +2122,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const reads = new Map(sql().prepare("SELECT item_key, read_at FROM ui_item_read").all().map((r) => [r.item_key, r.read_at]));
   const r = buildContext(b, { bot, now: new Date(), timeZone: process.env.AGENT_BOARD_TIMEZONE || "America/New_York", full, last, clip: clipN, asks: asksN, isOpen: (d) => isOpen(d, b), isRead: (a) => (reads.get(a.item_key) ?? "") >= a.at });
   console.log(r.text);
+  { const sec = sectionBytes(r.text); cliObserve({ meta: { mode: full ? "full" : "clipped", section_names: sec.names, section_bytes: sec.bytes, last: last ?? null, clip: clipN ?? null, asks: asksN ?? null, mark: !noMark }, metrics: { records_read_keys: r.read_keys.length, records_open_cards: (b.decisions ?? []).filter((d) => isOpen(d, b)).length } }); }
   if (!noMark) for (const k of r.read_keys) markRead(k);
 } else if (cmd === "prune") {
   const dryRun = args.includes("--dry-run");

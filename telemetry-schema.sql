@@ -398,6 +398,67 @@ CREATE TABLE IF NOT EXISTS bot_turn_costs (
 );
 CREATE INDEX IF NOT EXISTS bot_turn_costs_bot ON bot_turn_costs(bot);
 
+-- Configuration provenance (src/provenance.ts, schema v9): one row per distinct value of a config item; the collector's
+-- hourly pass moves last_seen_at while the value holds and inserts a new row when it changes. Hashes and versions only.
+-- kind: repo_head | skill | skill_tree | hook | hook_tree | lesson | lesson_tree | ops | ops_tree | bot_instructions | bot_harness | runtime.
+CREATE TABLE IF NOT EXISTS config_provenance (
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL,
+  name TEXT NOT NULL,
+  value TEXT,                                  -- short safe value: branch@sha12, version, "N files", "N chars"
+  value_sha TEXT NOT NULL,                     -- sha256 of the content / full value (equality only)
+  first_seen_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS config_provenance_item ON config_provenance(kind, name, last_seen_at);
+
+-- Claude Code on the box (src/claude-code-usage.ts, schema v9): metadata from ~/.claude/projects/*.jsonl, read incrementally.
+CREATE TABLE IF NOT EXISTS claude_code_files (
+  path TEXT PRIMARY KEY,
+  size INTEGER NOT NULL,
+  offset INTEGER NOT NULL,                     -- bytes already read (whole lines only)
+  scanned_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS claude_code_messages (
+  id INTEGER PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  request_id TEXT,
+  occurred_at TEXT,
+  model TEXT,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+  is_sidechain INTEGER NOT NULL DEFAULT 0,
+  version TEXT,
+  entrypoint TEXT,
+  UNIQUE (session_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS claude_code_messages_at ON claude_code_messages(occurred_at);
+CREATE TABLE IF NOT EXISTS claude_code_sessions (
+  session_id TEXT PRIMARY KEY,
+  project_dir TEXT,
+  cwd TEXT,
+  branch TEXT,
+  repo TEXT,                                   -- target repo from git / the /tmp/pr-N convention
+  pr TEXT,
+  ticket TEXT,
+  work_category TEXT,
+  attribution TEXT,
+  first_at TEXT,
+  last_at TEXT,
+  version TEXT,
+  entrypoint TEXT,
+  claude_cost_usd REAL,                        -- Claude Code's own estimate (cost-state totalCostUSD), not a bill
+  lines_added INTEGER,
+  lines_removed INTEGER,
+  api_duration_ms INTEGER,
+  total_duration_ms INTEGER,
+  models TEXT,
+  updated_at TEXT NOT NULL
+);
+
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (1, 'events, provider datasets, collector state, health');
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (2, 'provider tables from verified schemas: natural keys + revisions; collector run metrics');
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (3, 'bot turns (state changed per turn), QA review criteria and escapes');
@@ -406,3 +467,4 @@ INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (5, 'box resource
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (6, 'review decisions: Don''t post declines and suppressed re-raises (review_decisions)');
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (7, 'QA finding survival ledger (qa_findings)');
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (8, 'per-turn token cost (bot_turn_costs)');
+INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (9, 'execution records: config_provenance, claude_code_files/messages/sessions');

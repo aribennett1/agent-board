@@ -10,8 +10,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { TICKET_RE } from './ticket-links.ts';
+import { argsShape, flagSet, outputHasher, previousSame } from './telemetry-exec.ts';
 
-export const SCHEMA_VERSION = 8; // v3 to v8 only add tables (v3: bot_turns, qa_reviews, qa_escapes; v4: review_auto_posts; v5: spike_verdicts; v6: review_decisions; v7: qa_findings; v8: bot_turn_costs): the idempotent schema file is the migration
+export const SCHEMA_VERSION = 9; // v3 to v9 only add tables (v3: bot_turns, qa_reviews, qa_escapes; v4: review_auto_posts; v5: spike_verdicts; v6: review_decisions; v7: qa_findings; v8: bot_turn_costs; v9: config_provenance, claude_code_*): the idempotent schema file is the migration
 export const DEFAULT_TELEMETRY_DB = '/workspace/agent-board-data/telemetry.db';
 export const ENV_CORRELATION = 'AB_TELEMETRY_CORRELATION_ID';
 export const ENV_PARENT = 'AB_TELEMETRY_PARENT';
@@ -557,6 +558,25 @@ let cliRule: string | null = null;
 export function setRefusalRule(rule: unknown): void {
   if (typeof rule === 'string' && /^[a-z0-9_]{2,40}$/.test(rule)) cliRule = rule;
 }
+let cliObserved: { meta: Record<string, unknown>; metrics: Record<string, number> } = { meta: {}, metrics: {} };
+/**
+ * Facts a CLI command knows about what it read or wrote, merged into its one ab_cli event at exit (no extra event, no
+ * output change): board_rev (the board document's updated_at when loaded), wrote (it saved the board), section names and
+ * bytes, record counts. Primitive values and arrays of primitives only; content never.
+ */
+export function cliObserve(f: { meta?: Record<string, unknown>; metrics?: Record<string, number | null | undefined> }): void {
+  try {
+    Object.assign(cliObserved.meta, f.meta ?? {});
+    for (const [k, v] of Object.entries(f.metrics ?? {})) if (typeof v === 'number' && Number.isFinite(v)) cliObserved.metrics[k] = v;
+  } catch { /* observational */ }
+}
+/** Which board a CLI call used: 'live' (the served board DB) or 'other' (a test or scratch DB): test runs stay separable. */
+export const LIVE_BOARD_DB = '/workspace/agent-board-data/board.db';
+const boardScope = (env: Record<string, string | undefined> = process.env): string => {
+  const p = env.AGENT_BOARD_DB?.trim();
+  return p && resolve(p) === LIVE_BOARD_DB ? 'live' : 'other';
+};
+
 /** Hooks bin/ab.mjs gives instrumentCli (bot turns, src/telemetry-turns.ts). Both must never throw. */
 export type CliHooks = { botKnown?: (bot: string) => void; exit?: () => void };
 let cliHooks: CliHooks | undefined;
@@ -594,7 +614,10 @@ export function instrumentCli(tool: string, argv: string[], hooks?: CliHooks): {
     const uid = randomUUID();
     const env = fromEnv();
     const m = { stdout_bytes: 0, stdout_lines: 0, stderr_bytes: 0 };
+    const outHash = outputHasher();
+    cliObserved = { meta: {}, metrics: {} };
     const count = (chunk: unknown, key: 'stdout' | 'stderr') => {
+      if (key === 'stdout') outHash.add(chunk);
       try {
         if (typeof chunk === 'string') {
           m[`${key}_bytes`] += Buffer.byteLength(chunk);
@@ -630,6 +653,14 @@ export function instrumentCli(tool: string, argv: string[], hooks?: CliHooks): {
         const finalBot = bot ?? normalizeBot(process.env.AGENT_BOT); // a bot named only in the card JSON (adoptBot) counts too
         const a = attribute({ cwd: process.cwd(), bot: finalBot, refs, conventionRefs: refs });
         const ended = Date.now();
+        const argsSha = hashOf(JSON.stringify(argv));
+        const out = outHash.digest();
+        const occurred = new Date(started).toISOString();
+        const kind = `${tool}.${cmd}`;
+        // Same command + args earlier in this session (else by this bot): did the output change? Equality of hashes only.
+        let prev: ReturnType<typeof previousSame> = null;
+        try { prev = withTelemetryDb((db) => previousSame(db, { source: 'ab_cli', kind, argsSha, session: env.session_id ?? null, bot: finalBot, before: occurred })) ?? null; } catch { prev = null; }
+        const g = gitInfo(process.cwd());
         emit({
           ...env, ...a,
           event_uid: uid, correlation_id: correlation, parent_event_uid: env.parent_event_uid ?? null,
@@ -638,8 +669,14 @@ export function instrumentCli(tool: string, argv: string[], hooks?: CliHooks): {
           bot: finalBot, trigger: actor === 'human' ? 'ui' : env.invocation_id ? 'bot' : null,
           // repo/worktree of the caller's cwd says nothing about board CLI work; keep the PR/ticket refs only
           repo: a.pr ? a.repo : null, worktree: null, work_category: a.pr || a.ticket ? a.work_category : null,
-          metrics: { ...m, exit_code: typeof code === 'number' ? code : null, argv_count: argv.length, argv_bytes: Buffer.byteLength(argv.join('\0')) },
-          meta: { command: cmd, args_sha256: hashOf(JSON.stringify(argv)), actor, ...(cliRule ? { rule: cliRule } : {}) },
+          metrics: { ...m, exit_code: typeof code === 'number' ? code : null, argv_count: argv.length, argv_bytes: Buffer.byteLength(argv.join('\0')),
+            ...(prev ? { prev_same_gap_ms: started - Date.parse(prev.at) } : {}), ...cliObserved.metrics },
+          meta: {
+            command: cmd, args_sha256: argsSha, actor, ...(cliRule ? { rule: cliRule } : {}),
+            args_shape: argsShape(argv), flags: flagSet(argv), out_sha256: out, board: boardScope(), exec_repo: g?.repo ?? null,
+            ...cliObserved.meta,
+            ...(prev ? { prev_same_uid: prev.uid, same_output_as_prev: !!out && prev.out === out, same_board_rev_as_prev: prev.board_rev != null && prev.board_rev === (cliObserved.meta.board_rev ?? null) } : {}),
+          },
         });
       } catch { /* never affect the exit */ }
     });

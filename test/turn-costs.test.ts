@@ -102,11 +102,11 @@ test('collector: the hourly due pass recomputes turn costs from stored rows with
   // quota/detail look due on a fresh DB; mark them recent so only the local jobs run
   for (const ep of ['quota', 'detail']) db.prepare("INSERT INTO collector_state (collector, endpoint, last_attempt_at) VALUES (?, ?, ?)").run(COLLECTOR, ep, new Date(now).toISOString());
   let fetched = 0;
-  const r = await runPass({ due: true }, { db, now: () => now, agentNames: () => names, fetchImpl: (async () => { fetched++; throw new Error('no network in this test'); }) as any });
+  const r = await runPass({ due: true }, { db, localJobs: false, now: () => now, agentNames: () => names, fetchImpl: (async () => { fetched++; throw new Error('no network in this test'); }) as any });
   assert.equal(fetched, 0);
   assert.ok(r.ran.includes('turn_costs'));
   assert.equal(cost(t1).cost_cents, 5);
   assert.equal(getState(db, 'turn_costs').extra.last.assigned_cents, 5);
-  const r2 = await runPass({ due: true }, { db, now: () => now + 60_000, agentNames: () => names, fetchImpl: (async () => { fetched++; throw new Error('x'); }) as any });
+  const r2 = await runPass({ due: true }, { db, localJobs: false, now: () => now + 60_000, agentNames: () => names, fetchImpl: (async () => { fetched++; throw new Error('x'); }) as any });
   assert.ok(!r2.ran.includes('turn_costs'), 'not due again within the hour');
 });

@@ -100,6 +100,36 @@ with `bin/usage-collect.mjs --turn-costs <sinceISO> [untilISO]`. Read it with `b
   their steps count as unassigned. Coverage of the last run is in `collector_state` endpoint `turn_costs` (`extra.last`:
   session_cents, assigned_cents, all_cents).
 
+## Execution records (schema v9)
+
+Every boundary records what ran, on what, and whether it returned anything new, without storing content. Code:
+`src/telemetry-exec.ts` (pure helpers), `src/telemetry.ts` (`instrumentCli`, `cliObserve`), `src/telemetry-board.ts`
+(`subprocessEvent`, `ghEventMeta`), `src/gh.ts` (pollers), `src/provenance.ts`, `src/claude-code-usage.ts`.
+
+- **ab calls** (`source = 'ab_cli'`), new meta: `args_shape` (flags and id-like values; free text as `<text:N>`, JSON as
+  `<json:N>`), `flags`, `out_sha256` (stdout, equality only), `board` (`live` | `other`: a test or scratch board DB),
+  `exec_repo` (git repo of the caller's cwd; the `repo` column stays the target repo from PR refs), `board_rev` (board
+  `updated_at` when loaded), `wrote` + `board_rev_after` (the call saved the board), and when the same command + args
+  ran earlier in the same session (else by the same bot): `prev_same_uid`, `same_output_as_prev`,
+  `same_board_rev_as_prev`, metric `prev_same_gap_ms`. `ab context` adds `mode`, `section_names` / `section_bytes`,
+  `last` / `clip` / `asks` / `mark`, and record counts; `ab reviews --pr` adds filters and record counts; `ab reviews`
+  (stdin upsert) adds `input_sha256`, input bytes and record count. Commands add facts with `cliObserve` (no new event).
+- **gh subprocesses**: `op` (graphql: query hash; REST: path with ids as `:n`), `op_sha`, `target_repo` / `target_pr`
+  (also the `pr` column, attribution exact), `out_sha256`, and for conditional probes `http_status`, `etag_sent`,
+  `cache` (`hit` = 304, `miss`, `none`) and `rate_remaining`. Every run inside a poller pass (`startPoller`,
+  `startAdaptivePoller`) or a feed refresh has `correlation_id` = `meta.cycle_id` = the pass id; the `feed.refresh`
+  event uses the same id as its `event_uid`.
+- **Provenance** (`config_provenance`): hourly, local files only. Repo HEADs (agent-board-live, agent-board,
+  eric-skills), one hash per skill, hook, lesson and ops file plus a tree hash, bot instruction text hash and length,
+  harness, node version and telemetry schema version. A new row only when a value changes; join a past event to the
+  config active then with `first_seen_at <= occurred_at <= last_seen_at` (the hourly cadence bounds precision to 1 h).
+- **Claude Code** (`claude_code_sessions`, `claude_code_messages`): hourly, incremental by byte offset, from
+  `~/.claude/projects/*.jsonl`. Model, tokens, timestamps, cwd, branch, target repo / PR (git, else the `/tmp/pr-N`
+  folder convention: correlated), Claude Code version and its own cost estimate. No message text, tool input or output.
+  Not recorded by Claude Code: which bot or board turn started a session (join by PR and time only).
+- **Reports**: 20 billing reconciliation (same window both sides), 21 unchanged reads, 22 GitHub polling, 23 Claude
+  Code, 24 wake chain (wake -> delivery -> next turn -> board change -> turn cost; the turn join is by bot and time).
+
 ## What is instrumented where
 
 | Boundary | Where | Events |

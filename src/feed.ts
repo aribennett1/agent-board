@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { withCycle } from './telemetry-exec.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { findingOnEricsTurn } from './card-lifecycle.ts';
 import { gateOf, withStale } from './review-gate.ts';
@@ -467,7 +469,7 @@ export function startFeedTimer(db: DatabaseSync, deps: FeedDeps = {}, everyMs = 
     if (running) return;
     running = true;
     try {
-      await refreshFeed(db, deps);
+      await withCycle('feed', `feed:${randomUUID()}`, () => refreshFeed(db, deps));
     } catch (e) {
       console.error(`feed refresh failed: ${errText(e)}`);
       void reportFailure(db, { kind: 'feed', ref: 'refresh', error: e });

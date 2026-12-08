@@ -7,7 +7,7 @@
 //    no unresolved review threads and no standing change requests. "ready" is a fact; itemStatus decides whether
 //    that means Needs you (a review request still waiting on a draft is parked as Review running).
 import { execFile, execFileSync } from "node:child_process";
-import { subprocessEvent } from "../src/telemetry-board.ts";
+import { ghEventMeta, subprocessEvent } from "../src/telemetry-board.ts";
 
 const OWNER = process.env.AB_GH_OWNER || "example-org";
 const GH = process.env.AB_GH || "gh";
@@ -21,10 +21,10 @@ function gh(args) {
   try {
     out = execFileSync(GH, args, { encoding: "utf8", env: ENV, maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"], timeout: 120000 });
   } catch (e) {
-    subprocessEvent({ category: "gh", startedAt, code: typeof e?.status === "number" ? e.status : null, parent: process.env.AB_TELEMETRY_PARENT, meta: ghMeta(args, "gh-enrich") });
+    subprocessEvent({ category: "gh", startedAt, code: typeof e?.status === "number" ? e.status : null, parent: process.env.AB_TELEMETRY_PARENT, meta: { ...ghMeta(args, "gh-enrich"), ...ghEventMeta(args, null) } });
     throw e;
   }
-  subprocessEvent({ category: "gh", startedAt, code: 0, outBytes: Buffer.byteLength(out), parent: process.env.AB_TELEMETRY_PARENT, meta: ghMeta(args, "gh-enrich") });
+  subprocessEvent({ category: "gh", startedAt, code: 0, outBytes: Buffer.byteLength(out), parent: process.env.AB_TELEMETRY_PARENT, meta: { ...ghMeta(args, "gh-enrich"), ...ghEventMeta(args, out) } });
   return out;
 }
 
@@ -60,7 +60,7 @@ export function prDataAsync(repo, number, owner = OWNER) {
   const startedAt = Date.now();
   return new Promise((resolve, reject) => {
     execFile(GH, args, { encoding: "utf8", env: ENV, maxBuffer: 64 * 1024 * 1024, timeout: 120000 }, (err, stdout, stderr) => {
-      subprocessEvent({ category: "gh", startedAt, code: err ? (typeof err.code === "number" ? err.code : null) : 0, outBytes: typeof stdout === "string" ? Buffer.byteLength(stdout) : null, meta: ghMeta(args, "gh-enrich-async") });
+      subprocessEvent({ category: "gh", startedAt, code: err ? (typeof err.code === "number" ? err.code : null) : 0, outBytes: typeof stdout === "string" ? Buffer.byteLength(stdout) : null, meta: { ...ghMeta(args, "gh-enrich-async"), ...ghEventMeta(args, err ? null : stdout) } });
       if (err) return reject(new Error(ghErrorLine(args, err, stderr)));
       try { resolve(JSON.parse(stdout).data.repository.pullRequest); } catch { reject(new Error("gh returned unreadable output")); }
     });

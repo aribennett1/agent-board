@@ -1,17 +1,29 @@
 import { execFile } from 'node:child_process';
-import { subprocessEvent } from './telemetry-board.ts';
+import { ghEventMeta, subprocessEvent } from './telemetry-board.ts';
+import { withCycle } from './telemetry-exec.ts';
+import { randomUUID } from 'node:crypto';
 import { reportFailure } from './failure-hook.ts';
 
 export const errText = (e: unknown) => (e instanceof Error ? e.message : String(e)).split('\n')[0].slice(0, 200);
 
 type Exec = { stdout: string; stderr: string; err: (Error & { code?: unknown; killed?: boolean }) | null };
 
+/** For `gh api -i` (conditional probes): HTTP status, whether an ETag was sent, cache hit (304) or miss, rate limit left. */
+function probeMeta(args: string[], stdout: unknown): Record<string, unknown> {
+  if (!args.includes('-i') || typeof stdout !== 'string') return {};
+  try {
+    const p = parseProbe(stdout);
+    const etagSent = args.some((a) => /^If-None-Match:/i.test(a));
+    return { http_status: p.status || null, etag_sent: etagSent, cache: p.status === 304 ? 'hit' : etagSent ? 'miss' : 'none', rate_remaining: p.remaining };
+  } catch { return {}; }
+}
+
 /** The one execFile wrapper: runs gh (stdin from `input` when given) and records the subprocess event. Never rejects. */
 function execGh(args: string[], caller: string, subcommand: string, input?: string, maxBuffer = 8 << 20): Promise<Exec> {
   return new Promise((resolve) => {
     const startedAt = Date.now();
     const child = execFile('gh', args, { timeout: 60_000, maxBuffer }, (err, stdout, stderr) => {
-      subprocessEvent({ category: 'gh', startedAt, code: err ? (typeof err.code === 'number' ? err.code : null) : 0, outBytes: typeof stdout === 'string' ? Buffer.byteLength(stdout) : null, meta: { caller, subcommand } });
+      subprocessEvent({ category: 'gh', startedAt, code: err ? (typeof err.code === 'number' ? err.code : null) : 0, outBytes: typeof stdout === 'string' ? Buffer.byteLength(stdout) : null, meta: { caller, subcommand, ...ghEventMeta(args, args.includes('-i') ? null : stdout), ...probeMeta(args, stdout) } });
       resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), err });
     });
     if (input !== undefined) child.stdin?.end(input);
@@ -94,7 +106,7 @@ export function startPoller(name: string, tick: () => Promise<unknown>, everyMs:
     if (running) return;
     running = true;
     try {
-      await tick();
+      await withCycle(name, `${name}:${randomUUID()}`, tick);
     } catch (e) {
       console.error(`${name} pass failed: ${errText(e)}`);
       void reportFailure(null, { kind: 'poller', ref: name, error: e });
@@ -114,7 +126,7 @@ export function startAdaptivePoller(name: string, tick: () => Promise<unknown>, 
   let timer: ReturnType<typeof setTimeout> | undefined;
   const run = async () => {
     try {
-      await tick();
+      await withCycle(name, `${name}:${randomUUID()}`, tick);
     } catch (e) {
       console.error(`${name} pass failed: ${errText(e)}`);
       void reportFailure(null, { kind: 'poller', ref: name, error: e });

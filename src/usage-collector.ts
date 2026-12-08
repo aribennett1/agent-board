@@ -15,6 +15,8 @@ import { AuthExpired, credPath, loadCredentials } from './cursor-auth.ts';
 import { CursorApiError, dashboardRequest, type RetryOpts } from './cursor-api.ts';
 import { lessonCommitEvents, repeatedMissEvents } from './learning-telemetry.ts';
 import { computeTurnCosts, type TurnCostSummary } from './turn-costs.ts';
+import { recordProvenance } from './provenance.ts';
+import { collectClaudeCode } from './claude-code-usage.ts';
 
 type FetchLike = typeof fetch;
 export const COLLECTOR = 'cursor';
@@ -30,6 +32,8 @@ export type CollectorDeps = {
   raiseAuthCard?: () => boolean;
   /** botId -> agent name (default: /home/box/agent-data/agents/<id>/profile.json). */
   agentNames?: () => Map<string, string>;
+  /** false: skip the local provenance and Claude Code jobs (tests that only exercise the API endpoints). */
+  localJobs?: boolean;
   retry?: RetryOpts;
   env?: Record<string, string | undefined>;
 };
@@ -822,6 +826,21 @@ export async function runPass(what: { quota?: boolean; detail?: boolean; due?: b
       const w = what.turnCosts ?? { since: iso(now - TURN_COST_DAYS * DAY), until: iso(now) };
       const sum = turnCosts(c, w);
       if (sum) out.turnCosts = sum;
+    }
+    // Local-only jobs (no API call): config provenance and Claude Code usage metadata, hourly.
+    for (const [job, run] of [['provenance', () => recordProvenance(c.db)], ['claude_code', () => collectClaudeCode(c.db)]] as const) {
+      if (!(what.due && due(job, 3600)) || c.deps.localJobs === false) continue;
+      out.ran.push(job);
+      const at = iso(c.now());
+      try {
+        const r = run();
+        putState(c.db, job, { last_attempt_at: at, last_success_at: at, extra: { last: r } });
+        emit({ source: 'collector', kind: job, outcome: 'ok', work_category: 'ops_maintenance', metrics: r as Record<string, number> });
+      } catch (e) {
+        const msg = (e as Error)?.message?.split('\n')[0].slice(0, 200) ?? 'error';
+        putState(c.db, job, { last_attempt_at: at, last_error: msg });
+        emit({ source: 'collector', kind: job, outcome: 'error', work_category: 'ops_maintenance', meta: { error: msg } });
+      }
     }
     if (what.due && due('retention', 86400)) {
       out.ran.push('retention');

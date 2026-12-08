@@ -2,6 +2,7 @@
 // values the caller already has, writes one or more events, and never throws or changes the caller's result.
 import type { DatabaseSync } from 'node:sqlite';
 import { attribute, emit, hashOf, normalizeBot, OWN_LOGINS, prOf, type TelemetryEvent } from './telemetry.ts';
+import { currentCycle, ghOperation } from './telemetry-exec.ts';
 
 type Json = Record<string, any>;
 const safe = (fn: () => void) => { try { fn(); } catch { /* telemetry never breaks the board */ } };
@@ -124,15 +125,32 @@ export function taskEvent(kind: string, f: { task?: Json | null; taskId: string;
   });
 }
 
-/** One subprocess run through a shared helper (category, duration, exit, output size). */
+/**
+ * gh call facts for the subprocess event: normalized operation + fingerprint, target repo/PR (exact: from the args),
+ * response sha256 (equality only), and the refresh cycle it ran in. Never the query variables' other values or the body.
+ */
+export function ghEventMeta(args: string[], stdout: string | null | undefined): Json {
+  try {
+    const o = ghOperation(args);
+    return { op: o.op, op_sha: o.op_sha, target_repo: o.repo, target_pr: o.pr, out_sha256: typeof stdout === 'string' && stdout ? hashOf(stdout).slice(0, 32) : null };
+  } catch { return {}; }
+}
+
+/** One subprocess run through a shared helper (category, duration, exit, output size, refresh cycle when inside one). */
 export function subprocessEvent(f: { category: string; startedAt: number; code: number | null; outBytes?: number | null; uid?: string; parent?: string | null; retries?: number; meta?: Json }): void {
-  safe(() => emit({
-    source: 'subprocess', kind: f.category, event_uid: f.uid, parent_event_uid: f.parent ?? null, correlation_id: f.parent ? process.env.AB_TELEMETRY_CORRELATION_ID ?? null : null,
-    outcome: f.code === 0 ? 'ok' : f.code === null ? 'error' : `exit_${f.code}`,
-    occurred_at: new Date(f.startedAt).toISOString(), ended_at: new Date().toISOString(), duration_ms: Date.now() - f.startedAt,
-    metrics: { exit_code: f.code, output_bytes: f.outBytes ?? null, retries: f.retries ?? 0 },
-    meta: f.meta ?? null,
-  }));
+  safe(() => {
+    const cycle = currentCycle();
+    const pr = typeof f.meta?.target_pr === 'string' && f.meta.target_pr.includes('#') ? f.meta.target_pr : null;
+    emit({
+      source: 'subprocess', kind: f.category, event_uid: f.uid, parent_event_uid: f.parent ?? null,
+      correlation_id: cycle?.id ?? (f.parent ? process.env.AB_TELEMETRY_CORRELATION_ID ?? null : null),
+      outcome: f.code === 0 ? 'ok' : f.code === null ? 'error' : `exit_${f.code}`,
+      occurred_at: new Date(f.startedAt).toISOString(), ended_at: new Date().toISOString(), duration_ms: Date.now() - f.startedAt,
+      pr, repo: pr ? pr.split('#')[0] : null, attribution: pr ? 'exact' : null,
+      metrics: { exit_code: f.code, output_bytes: f.outBytes ?? null, retries: f.retries ?? 0 },
+      meta: { ...(f.meta ?? {}), ...(cycle ? { cycle: cycle.name, cycle_id: cycle.id } : {}) },
+    });
+  });
 }
 
 const ownPr = (author: unknown) => typeof author === 'string' && OWN_LOGINS.includes(author.toLowerCase());
@@ -160,7 +178,9 @@ const FEED_COUNTS = ['reviews', 'comments', 'unresolved_count', 'additions', 'de
  */
 export function feedTransitions(prev: Json, next: Json, at: string, durationMs: number, ok: boolean): void {
   safe(() => {
+    const cycle = currentCycle();
     emit({ source: 'github', kind: 'feed.refresh', outcome: ok ? 'ok' : 'failed', occurred_at: at, duration_ms: durationMs,
+      ...(cycle ? { event_uid: cycle.id, correlation_id: cycle.id } : {}),
       metrics: { mine: next.mine?.length ?? 0, others: next.others?.length ?? 0 } });
     if (!ok || !Array.isArray(prev.mine)) return;
     for (const list of ['mine', 'others'] as const) {
