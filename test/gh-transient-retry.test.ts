@@ -23,7 +23,7 @@ test('a real error (404, auth) is not retried', async () => {
 });
 
 test('the transient pattern matches what pr-watch actually logged', () => {
-  for (const s of ['Post "https://api.github.com/graphql": EOF', 'Get "https://x/y": net/http: TLS handshake timeout', 'HTTP 502: Bad Gateway'])
+  for (const s of ['Post "https://api.github.com/graphql": EOF', 'Get "https://x/y": net/http: TLS handshake timeout', 'HTTP 502: Bad Gateway', 'gh: Something went wrong while executing your query on 2026-12-08T19:36:42Z. Please include `C92F:298E1E` when reporting this issue.'])
     assert.ok(TRANSIENT_NET.test(s), s);
   for (const s of ['HTTP 401: Bad credentials', 'GraphQL: Could not resolve to a PullRequest']) assert.ok(!TRANSIENT_NET.test(s), s);
 });

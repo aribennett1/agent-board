@@ -18,8 +18,9 @@ function execGh(args: string[], caller: string, subcommand: string, input?: stri
   });
 }
 
-/** A network blip on GitHub's side or ours (dropped connection, TLS timeout, DNS hiccup, 502/503/504): safe to retry a read. */
-export const TRANSIENT_NET = /\bEOF\b|TLS handshake timeout|connection reset|connection refused|i\/o timeout|ECONNRESET|ETIMEDOUT|EAI_AGAIN|no such host|stream error|HTTP 50[234]\b/i;
+/** A network blip on GitHub's side or ours (dropped connection, TLS timeout, DNS hiccup, 502/503/504, GraphQL's generic
+ * "Something went wrong while executing your query" server error): safe to retry a read (feed pr-status rows-backend#1821, Dec 8 2:36 PM ET). */
+export const TRANSIENT_NET = /\bEOF\b|TLS handshake timeout|connection reset|connection refused|i\/o timeout|ECONNRESET|ETIMEDOUT|EAI_AGAIN|no such host|stream error|HTTP 50[234]\b|Something went wrong while executing your query/i;
 /** Read-only retry: a transient network error is tried again after 2 s, then 5 s, before it counts as a failure. Anything else throws at once. */
 export async function retryTransientRead<T>(fn: () => Promise<T>, delaysMs: number[] = [2_000, 5_000], transient: (text: string) => boolean = (t) => TRANSIENT_NET.test(t)): Promise<T> {
   for (let i = 0; ; i++) {
