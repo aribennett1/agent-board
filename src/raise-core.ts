@@ -407,6 +407,17 @@ export function perFindingReviewError(d: any) {
   }
   return null;
 }
+// A pr-watch reply card (id <bot>-prc-<pr>-<comment id>) already names the thread it answers, so the refusal spells out the exact
+// answers_comment to add: Engineer re-raised engineer-prc-2036-4844268302 with no answers_comment twice in 5s, woke triage, and
+// raised fine 11s later with it (Dec 8 2026 12:27 PM ET).
+function prcAnswersHint(d: any) {
+  const m = /-prc-(\d+)-(\d+)(?:-|$)/.exec(String(d.id ?? ""));
+  if (!m) return "";
+  const repo = /github\.com\/ROWSHR\/([^/]+)\/pull\//i.exec(String(d.card_ref ?? ""))?.[1] ?? "rows-backend";
+  const url = "https://github.com/ROWSHR/" + repo + "/pull/" + m[1] + "#discussion_r" + m[2];
+  return ". This card answers review comment " + m[2] + " on #" + m[1] + ", so add \"answers_comment\":{\"author\":\"<their login>\",\"pr\":" + m[1] +
+    ",\"path\":\"<file>\",\"line\":<line>,\"url\":\"" + url + "\",\"body\":\"<their comment>\"} and put your reply in options:[{id:\"post\",label:\"Post\",post_text:\"<exact reply>\"}]";
+}
 export function postApprovalError(d: any) {
   if (isSlackDraft(d)) return null;
   if (d.answers_comment !== undefined) {
@@ -447,7 +458,7 @@ export function postApprovalError(d: any) {
   if (!hasThumb && !asksPost) return null;
   if (Array.isArray(d.post_comments) && d.post_comments.length > 0 && !hasThumb) return null;
   if (Array.isArray(d.options) && d.options.some((o: any) => !isBlank(o?.post_text)) && !hasThumb) return null;
-  if (!d.answers_comment) return "cards that ask to post, reply, approve, or 👍 on GitHub require answers_comment {author, pr, path?, line?, severity?, url, body} plus post_text (exact text to post, or null for 👍 with no text), both in the same card (or post_comments for new PR review comments). For a NEW top-level PR comment (no thread to answer), use options:[{id:\"post\",label:\"Post\",post_text:\"<exact text>\"}] instead of a top-level post_text";
+  if (!d.answers_comment) return "cards that ask to post, reply, approve, or 👍 on GitHub require answers_comment {author, pr, path?, line?, severity?, url, body} plus post_text (exact text to post, or null for 👍 with no text), both in the same card (or post_comments for new PR review comments). For a NEW top-level PR comment (no thread to answer), use options:[{id:\"post\",label:\"Post\",post_text:\"<exact text>\"}] instead of a top-level post_text" + prcAnswersHint(d);
   // Both fields are named in the answers_comment message too, so a bot fixes them in one try (Engineer refused twice, Dec 1 8:26 PM ET).
   if (d.post_text === undefined) return "cards that ask to post, reply, approve, or 👍 on GitHub require post_text (exact text to post, or null for 👍 with no text)";
   if (d.post_text === null && !/👍|\bthumbs?\s*up\b|\bapprove\b|\blgtm\b|\bno\s+text\b/i.test(qAndOpts)) {

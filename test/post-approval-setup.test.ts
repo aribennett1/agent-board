@@ -27,3 +27,11 @@ test("a PR card option to post a reply still needs answers_comment", () => {
   const e = postApprovalError({ id: "engineer-y", group: "#2122", question: "Answer alexmglover on #2122?", options: [{ id: "a", label: "Post a reply to alexmglover" }] });
   assert.match(String(e), /answers_comment/);
 });
+
+test("a pr-watch reply card with no answers_comment is told the exact thread url to answer", () => {
+  const e = String(postApprovalError({ id: "engineer-prc-2036-4844268302", group: "#2036", card_ref: "https://github.com/ROWSHR/rows-backend/pull/2036",
+    question: "Do you want to post this reply on Bugbot's company-name comment?", options: [{ id: "post", label: "Post this reply" }] }));
+  assert.match(e, /answers_comment/);
+  assert.ok(e.includes("https://github.com/ROWSHR/rows-backend/pull/2036#discussion_r4844268302"));
+  assert.ok(!String(postApprovalError({ id: "engineer-y", group: "#2122", question: "Answer alexmglover on #2122?", options: [{ id: "a", label: "Post a reply to alexmglover" }] })).includes("discussion_r"));
+});
