@@ -349,3 +349,33 @@ test('noted_at: the newest item.message note per ticket; card answers and other 
   assert.equal(e.row().noted_at, iso(-10));
   assert.deepEqual([...lastNotes(e.db)].sort(), [['ROWS-9001', iso(-10)], ['ROWS-9002', iso(-5)]]);
 });
+
+test('closed in Linear: a fresh open-tickets file without the ticket drops it from the glance and In flight; a stale, undated or missing file does not', () => {
+  const e = setup();
+  e.plan('ROWS-9001', '# Routed ticket\n', 6 * 24 * 60);
+  const routedAt = new Date(NOW.getTime() - 7 * 86_400_000);
+  utimesSync(e.cfg.routedFile, routedAt, routedAt);
+  e.log({ at: iso(-6 * 24 * 60), bot: 'Planner', op: 'raise', id: 'planner-rows-9002-intake', live: true });
+  let bump = 0;
+  const write = (body: unknown) => {
+    writeFileSync(e.cfg.openTicketsFile, JSON.stringify(body));
+    const t = new Date(NOW.getTime() + ++bump * MIN);
+    utimesSync(e.cfg.openTicketsFile, t, t);
+  };
+  const ids = () => plannerGlance(e.db, e.cfg, e.board, NOW).map((r) => r.id);
+  const wontDo = { id: 'ROWS-9002', title: 'Already fixed', state: "Won't Do", state_type: '' };
+  assert.deepEqual(ids(), ['ROWS-9001', 'ROWS-9002'], 'no file: Planner tickets stay');
+  write({ fetched_at: iso(-60), tickets: [wontDo, { id: 'ROWS-9100', title: 'Open', state: 'To Do' }] });
+  assert.deepEqual(ids(), ['ROWS-9100'], "Won't Do and absent tickets drop out");
+  const feed = boardFeed(e.db, e.cfg, NOW);
+  assert.deepEqual([feed.glance.tickets.map((t: Json) => t.id), feed.task_table.filter((r: Json) => /ROWS-900[12]/.test(String(r.ref))).length], [[], 0], 'nothing in In flight, so no Nudge or stall');
+  write({ fetched_at: iso(-4 * 24 * 60), tickets: [wontDo] });
+  assert.deepEqual(ids(), ['ROWS-9001', 'ROWS-9002'], 'a stale file says nothing about absences');
+  write([wontDo]);
+  assert.deepEqual(ids(), ['ROWS-9001', 'ROWS-9002'], 'a bare array has no fetched_at');
+  write({ fetched_at: 'soon', tickets: [] });
+  assert.deepEqual(ids(), ['ROWS-9001', 'ROWS-9002'], 'an unreadable fetched_at');
+  write({ fetched_at: iso(-60), tickets: [] });
+  e.plan('ROWS-9001', '# Routed ticket\n', 30);
+  assert.deepEqual(ids(), ['ROWS-9001'], 'a bot touch after the fetch keeps it until the next fetch');
+});

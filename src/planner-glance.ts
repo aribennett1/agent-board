@@ -37,6 +37,9 @@ import { nudgeEmphasized, reportedHandoff, ticketProgress } from './ticket-progr
 //   it, a state matching /^(to ?do|backlog|triage)/i means not started and any other state means started. Planner never got it and
 //   it is not started in Linear: stage "Not started", blocker "Not sent to Planner". Planner never got it but it is started in Linear
 //   (In Progress / In Review, built outside Planner): stage "Outside Planner", no blockers. Without the file only Planner tickets are listed.
+//   Closed: a Planner ticket the file leaves out (closed in Linear, Won't Do included, or no longer Eric's) gets no row at all, so no Nudge
+//   and no stall, when the file's fetched_at is fresh (OPEN_TICKETS_FRESH_MS) and no bot touched, raised or routed the ticket after it.
+//   A missing, bare-array, undated or stale file drops nothing.
 // - Blockers: every true signal, in order: Waiting on you (open_cards), Waiting on product, Waiting on QA, Waiting on Linear info, Stalled.
 //   The stage stays the one headline. Stalled is derived: Eric answered and nothing followed for 30 min; Planner was woken (wake_targets)
 //   and has not replied for 30 min (both reasons are kept, joined with "; ", and the ball is in Planner's court so Waiting on QA is
@@ -101,28 +104,44 @@ function routedIds(file: string): string[] {
 }
 
 type OpenTicket = { id: string; title: string; state: string; state_type: string; url: string };
-const openCache = new Map<string, { mtime: number; list: OpenTicket[] }>();
-const CLOSED = /^(done|canceled|cancelled|duplicate)$/i;
+type OpenFile = { mtime: number; list: OpenTicket[]; fetchedAt: string | null };
+const openCache = new Map<string, OpenFile>();
+const CLOSED = /^(done|canceled|cancelled|duplicate|won'?t do)$/i;
 const CLOSED_TYPE = /^(completed|canceled)$/i;
 const NOT_STARTED = /^(to ?do|backlog|triage)/i;
+/** An open-tickets file fetched longer ago than this is stale: its absences say nothing (covers a weekend without a refresh). */
+export const OPEN_TICKETS_FRESH_MS = 72 * 3_600_000;
 /** Started in Linear: state_type says started, or (no state_type) a state that is not To Do / Backlog / Triage. */
 const isStarted = (t?: OpenTicket) => !!t && (t.state_type ? t.state_type.toLowerCase() === 'started' : !NOT_STARTED.test(t.state));
 
-/** The open-tickets file's tickets that are not closed, or null when the file is missing or unreadable. Read once per mtime. */
-export function openTickets(file: string): OpenTicket[] | null {
+/** The open-tickets file (closed tickets left out) and its fetched_at, or null when the file is missing or unreadable. Read once per mtime. */
+function readOpenTickets(file: string): OpenFile | null {
   try {
     const mtime = statSync(file).mtimeMs;
     const hit = openCache.get(file);
-    if (hit && hit.mtime === mtime) return hit.list;
+    if (hit && hit.mtime === mtime) return hit;
     const j = JSON.parse(readFileSync(file, 'utf8'));
     const list = (Array.isArray(j) ? j : j?.tickets ?? [])
-      .filter((t: Json) => typeof t?.id === 'string' && !CLOSED.test(String(t.state ?? '')) && !CLOSED_TYPE.test(String(t.state_type ?? '')))
+      .filter((t: Json) => typeof t?.id === 'string' && !CLOSED.test(String(t.state ?? '').trim()) && !CLOSED_TYPE.test(String(t.state_type ?? '')))
       .map((t: Json) => ({ id: String(t.id).toUpperCase(), title: String(t.title ?? ''), state: String(t.state ?? ''), state_type: String(t.state_type ?? '').trim(), url: String(t.url ?? '') }));
-    openCache.set(file, { mtime, list });
-    return list;
+    const at = Array.isArray(j) ? null : j?.fetched_at;
+    const out = { mtime, list, fetchedAt: typeof at === 'string' && Number.isFinite(Date.parse(at)) ? new Date(at).toISOString() : null };
+    openCache.set(file, out);
+    return out;
   } catch {
     return null;
   }
+}
+
+/** The open-tickets file's tickets that are not closed, or null when the file is missing or unreadable. */
+export const openTickets = (file: string): OpenTicket[] | null => readOpenTickets(file)?.list ?? null;
+
+/** The file's fetched_at when it is fresh (within OPEN_TICKETS_FRESH_MS, not in the future), else null: a missing, bare-array, undated or stale file. */
+export function freshOpenTicketsAt(file: string, now: Date): string | null {
+  const at = readOpenTickets(file)?.fetchedAt;
+  if (!at) return null;
+  const age = now.getTime() - Date.parse(at);
+  return age >= 0 && age <= OPEN_TICKETS_FRESH_MS ? at : null;
 }
 
 const logCache = new WeakMap<DatabaseSync, { lastId: number; touch: Map<string, string>; raised: Map<string, string> }>();
@@ -208,9 +227,11 @@ export const lastNotes = (db: DatabaseSync): Map<string, string> =>
  *  stage, last_bot_touch, stalled, product_link) and adds name, received, blockers, open_cards, stalled_reason and linear_state. */
 export function plannerGlance(db: DatabaseSync, cfg: PlannerGlanceConfig, b: Json, now: Date, prs: Json[] = []): Json[] {
   const decisions: Json[] = Array.isArray(b.decisions) ? b.decisions : [];
-  const touches = logState(db).touch;
+  const { touch: touches, raised } = logState(db);
+  const routed = new Set(routedIds(cfg.routedFile));
   const planner = new Set(plannerTicketIds(db, cfg, b, now));
   const linear = new Map((openTickets(cfg.openTicketsFile) ?? []).map((t) => [t.id, t]));
+  const fetchedAt = freshOpenTicketsAt(cfg.openTicketsFile, now);
   const replySeen = new Set((db.prepare('SELECT card_id FROM slack_reply_seen').all() as { card_id: string }[]).map((r) => r.card_id));
   const woken: Json[] = (db.prepare("SELECT bot, item_key, woken_at, retries FROM wake_targets WHERE state = 'waiting'").all() as Json[]).map((w) => ({ ...w, bot: BOARD_BOTS.find((b) => b.toLowerCase() === String(w.bot).toLowerCase()) ?? w.bot }));
   const nudges = lastNudges(db);
@@ -243,6 +264,9 @@ export function plannerGlance(db: DatabaseSync, cfg: PlannerGlanceConfig, b: Jso
     const threads = [`ticket:${id}`, ...cards.map((d) => `decision:${d.id}`)].flatMap((k) => (b.details?.[k]?.thread ?? []) as Json[]).filter((t) => t?.from === 'bot').map((t) => t.at);
     const keys = [`ticket:${id}`, `group:${id}`, ...cards.map((d) => `decision:${d.id}`)];
     const touch = newest([...keys.map((k) => touches.get(k)), ...threads, plan ? new Date(plan.mtime).toISOString() : null]);
+    // Closed in Linear (or no longer Eric's): a fresh open-tickets file leaves it out and no bot touched, raised or routed it since that fetch.
+    // No row, so no Nudge or Stalled.
+    if (!lin && fetchedAt && (newest([touch, raised.get(id), routed.has(id) ? routedAt : null]) ?? '') < fetchedAt) continue;
 
     const events = readTimeline(db, id);
     const pr = livePr.get(id);
