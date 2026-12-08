@@ -152,6 +152,25 @@ test('re-raising an id the bot just cleared is a quiet first strike that names t
   assert.doesNotMatch(again.stderr, /under a new id now/);
 });
 
+test('re-raising an answered id is a quiet first strike that names ab reply; a second try wakes (Engineer, Dec 8 2026)', () => {
+  const db = fresh();
+  const good = (id: string) => JSON.stringify({ id, title: 'Policy dates author reply', group: '#2279', link: 'https://github.com/ROWSHR/rows-backend/pull/2279', priority: 'medium',
+    context: 'The policy assignment dates pull request still has one open comment from the review with no reply from the author yet.',
+    question: 'Keep waiting for the author on the policy dates pull request?', what_happens_after: 'Engineer checks the thread again tomorrow.',
+    options: [{ id: 'wait', label: 'Wait' }, { id: 'drop', label: 'Drop' }] });
+  const first = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', good('engineer-prc-2279-1'));
+  assert.equal(first.code, 0, first.stderr);
+  assert.equal(ab(db, 'Engineer', 'answer', 'engineer-prc-2279-1', 'wait', '--by', 'app').code, 0);
+  const r = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', good('engineer-prc-2279-1'));
+  assert.equal(r.code, 4);
+  assert.match(r.stderr, /already answered/);
+  assert.match(r.stderr, /First refusal of this answered id: report on the card with ab reply/);
+  assert.equal(notices(db).length, 0);
+  const again = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', good('engineer-prc-2279-1'));
+  assert.equal(again.code, 4);
+  assert.doesNotMatch(again.stderr, /First refusal of this answered id/);
+});
+
 test('a retry refused for a different rule stays quiet; the same rule again wakes', () => {
   const db = fresh();
   // Retry fixes the context (rule 1, bad_context) and is refused for a different first rule: progress, so still quiet.

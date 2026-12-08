@@ -492,6 +492,7 @@ function firstLintStrike(rule, msg) {
 if (!CHECK_ONLY) process.on("exit", (c) => { if (c === 0) { try { for (const f of [strikeFile(), strikeFileFor(ANON_CALLER)]) if (f) fs.rmSync(f, { force: true }); } catch { /* ignore */ } } });
 const QUIET_TAIL = "First lint refusal: fix it and run the same command again now. Nobody was woken or pinged; the same rule refused twice in a row (or a fourth refusal of this card) wakes Grok Bot and pings Eric.";
 const CLEARED_TAIL = "First refusal of this cleared id: raise the card under a new id now. Nobody was woken or pinged; raising the same cleared id again wakes Grok Bot.";
+const ANSWERED_TAIL = "First refusal of this answered id: report on the card with ab reply <id> \"text\" --status <working|done|waiting:eric>, or raise a new ask under a new id now. Nobody was woken or pinged; raising the same answered id again wakes Grok Bot.";
 // A raise refusal names every other problem on the same card, so ONE retry fixes the lot: each check stops at its first error, so
 // Engineer's raise of one card was refused unknown_field, bad_options, bad_triage, missing_group, no_priority on five tries in 22s,
 // and the 4th woke triage although the 6th raised fine (Dec 7 2026 4:25 PM ET). Best effort, on a copy: never changes the verdict.
@@ -522,10 +523,12 @@ const die = (code, msg, rule) => {
   if (CHECK_ONLY) { console.error("ab: " + msg); console.log(JSON.stringify({ ok: false, check: true, rule: rule ?? null, error: msg })); process.exit(code === 0 ? 0 : 1); }
   // A raise of an id the bot just cleared (QA cleared qa-2279-waiting-on to reword it and re-raised it 11s later, then raised a new
   // id 5s after the refusal, Dec 7 2026 1:23 PM ET) is a slip the bot fixes itself: quiet first strike per card, like lint.
-  const quiet = !!rule && (code === 2 || rule === "cleared") && firstLintStrike(rule, msg);
+  // Re-raising an answered id to report on it is the same kind of slip: Engineer re-raised engineer-prc-2104-4843258359 after
+  // pushing the fix Eric picked, was refused "answered", and raised a new -reply card plus an ab reply 8s later (Dec 8 2026 12:30 PM ET).
+  const quiet = !!rule && (code === 2 || rule === "cleared" || rule === "answered") && firstLintStrike(rule, msg);
   if (rule) { setRefusalRule(rule); if (!quiet) refusalWake(msg, rule); }
   console.error("ab: " + msg);
-  if (quiet) console.error("ab: " + (rule === "cleared" ? CLEARED_TAIL : QUIET_TAIL));
+  if (quiet) console.error("ab: " + (rule === "cleared" ? CLEARED_TAIL : rule === "answered" ? ANSWERED_TAIL : QUIET_TAIL));
   else if (rule && code === 2) refusalNotice(msg, rule);
   process.exit(code);
 };
