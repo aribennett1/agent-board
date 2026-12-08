@@ -32,6 +32,7 @@ import { subprocessEvent, webhookDelivery } from './telemetry-board.ts';
 import { ENV_CORRELATION, ENV_PARENT } from './telemetry.ts';
 import { handleDecline } from './review-decline.ts';
 import { makeAutoPost, type GhRunner } from './review-auto-post.ts';
+import { hideChangedDrafts } from './review-stale-drafts.ts';
 import { makeGithubSend } from './github-post.ts';
 import { makeSlackSend, type SlackCall } from './slack-send.ts';
 import { reportFailure } from './failure-hook.ts';
@@ -313,7 +314,7 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
   };
 
   // Post on a QA review draft: the board posts the stored comment itself and wakes QA only when that fails.
-  const autoPost = makeAutoPost({ db, runAb, gh: o.autoPost?.gh, env: o.autoPost?.env, now: () => clock.now(), wake: (p) => forward(p) });
+  const autoPost = makeAutoPost({ db, runAb, gh: o.autoPost?.gh, env: o.autoPost?.env, now: () => clock.now(), wake: (p) => forward(p), hide: (repo, pr, sha) => hideChangedDrafts({ db, runAb, gh: o.autoPost?.gh }, repo, pr, sha) });
 
   // Send on a Slack draft: the board posts Eric's text to Slack itself; the bot only hears that it is done (or nothing when it failed).
   const slackSend = makeSlackSend({ db, runAb, slack: o.slackSend?.slack, env: o.slackSend?.env, now: () => clock.now() });

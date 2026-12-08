@@ -166,6 +166,27 @@ test('a failed post with anchor_changed hides the comment at once (no Retry) and
   assert.equal(woke.length, 1, 'QA is woken with the failed post, as before');
 });
 
+test('anchor_changed also hides the PR\'s other open comments under changed code and names them to QA, with no board-failure report', async () => {
+  const answeredAt = T;
+  const e = setup([row('c1', { answered: { at: answeredAt, action: 'post' } }), row('c2')]);
+  const woke: Json[] = [];
+  const gh: GhRunner = async (args) => {
+    if (args[0] === 'pr') return `${NEW}\n`;
+    if (args.includes('Accept: application/vnd.github.raw')) return files({ [OLD]: base, [NEW]: fixed })(args);
+    if (args[0] === 'api' && args[1] === 'user') return 'eric\n';
+    if (args.includes('--paginate')) return '[[]]';
+    throw new Error(`no write expected: ${args.join(' ')}`);
+  };
+  const hide = (repo: string, pr: number, sha: string) => hideChangedDrafts({ db: e.db, runAb: e.runAb, gh: files({ [OLD]: base, [NEW]: fixed }) }, repo, pr, sha);
+  const ap = makeAutoPost({ db: e.db, runAb: e.runAb, gh, wake: async (p) => void woke.push(p), telemetry: () => {}, hide });
+  ap.handle({ event: 'review.answer', repo: 'rows-backend', pr: 1806, comment_id: 'c1', action: 'post', answered_at: answeredAt });
+  await ap.idle();
+  assert.equal(e.rowOf('c2').code_changed.head, NEW);
+  assert.equal(findingOnEricsTurn(e.rowOf('c2')), false);
+  assert.equal(woke.length, 1);
+  assert.deepEqual(woke[0].hidden_comments, ['c2']);
+});
+
 test('review-push wake: a teammate PR with an open draft (not in the searches) is looked up, hidden comments are named, and QA is woken', async () => {
   const e = setup([row('c1')]);
   const sent: PushPayload[] = [];

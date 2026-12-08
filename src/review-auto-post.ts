@@ -120,6 +120,8 @@ export type AutoPostDeps = {
   now?: () => Date;
   env?: Record<string, string | undefined>;
   telemetry?: (t: AutoPostTelemetry) => void;
+  /** anchor_changed proved a newer head: hides the PR's other open comments whose code changed at that head (hideChangedDrafts). Returns the ids hidden. */
+  hide?: (repo: string, pr: number, sha: string) => Promise<string[]>;
 };
 
 const writeTelemetry = (t: AutoPostTelemetry, at: string) => {
@@ -242,8 +244,16 @@ export function makeAutoPost(deps: AutoPostDeps) {
     for (const t of targets) {
       const o = await post(t);
       if (o.ok === false) {
-        void reportFailure(deps.db, { kind: 'auto-post', ref: `${t.repo}#${t.pr}:${t.rowId}`, error: `${o.failure.reason}: ${o.failure.detail}` });
-        try { await deps.wake(payloadOf(t, p, o.failure)); } catch (e) { console.error(`review-auto-post: could not wake QA: ${errText(e)}`); }
+        // anchor_changed is the board working as designed (the author pushed after QA drafted): the comment is hidden and QA is woken to
+        // recheck it, so it is not a board failure. The PR's other open comments under changed code are hidden in the same go, so Eric
+        // does not tap Post on each and hit the same wall (rows-backend#2151 c2 then c4, Dec 8 2026 10:51 AM ET).
+        const changed = o.failure.reason === 'anchor_changed' && !!o.failure.head;
+        let hidden: string[] = [];
+        if (changed && deps.hide) { try { hidden = await deps.hide(t.repo, t.pr, o.failure.head!); } catch (e) { console.error(`review-auto-post: could not hide siblings: ${errText(e)}`); } }
+        if (!changed) void reportFailure(deps.db, { kind: 'auto-post', ref: `${t.repo}#${t.pr}:${t.rowId}`, error: `${o.failure.reason}: ${o.failure.detail}` });
+        const payload = payloadOf(t, p, o.failure);
+        if (hidden.length) payload.hidden_comments = hidden;
+        try { await deps.wake(payload); } catch (e) { console.error(`review-auto-post: could not wake QA: ${errText(e)}`); }
       }
     }
   }
