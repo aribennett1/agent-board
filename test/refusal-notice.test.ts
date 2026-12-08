@@ -94,6 +94,20 @@ test('a refused say also notifies on the second refusal in a row', () => {
   assert.match(n[0].text, /^Engineer's card or statement/);
 });
 
+test('a batch of says on different refs with one shared slip is quiet; the same ref twice wakes (Engineer bad_ref, Dec 8 2026)', () => {
+  const db = fresh();
+  const TEXT = 'Fixed the resolved review thread on the payroll deduction screen and pushed the change today.';
+  for (const id of ['engineer-prc-2024-blk-x', 'engineer-prc-1838-blk-x', 'engineer-prc-2103-blk-x']) {
+    const r = ab(db, 'Engineer', 'say', '--bot', 'Engineer', '--text', TEXT, '--ref', id);
+    assert.equal(r.code, 2);
+    assert.match(r.stderr, /First lint refusal/);
+    assert.match(r.stderr, /--ref https:\/\/github\.com\/ROWSHR\/rows-backend\/pull\/\d+/);
+  }
+  assert.equal(notices(db).length, 0);
+  ab(db, 'Engineer', 'say', '--bot', 'Engineer', '--text', TEXT, '--ref', 'engineer-prc-1838-blk-x');
+  assert.equal(notices(db).length, 1);
+});
+
 test('a refusal with no known bot posts nothing', () => {
   const db = fresh();
   // No --bot and no AGENT_BOT: nobody to name (--bot is adopted as AGENT_BOT, so omit it).

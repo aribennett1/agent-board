@@ -1021,6 +1021,9 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   let sayRef = flag(args, "--ref");
   const sayLink = flag(args, "--link");
   if (sayLink !== undefined) { if (sayRef !== undefined) dieRefuse(2, sayCmd + ": give --ref or --link, not both", "say_usage"); sayRef = sayLink; }
+  // Strikes count per --ref, like raise counts per card: Engineer posting a batch of statements on different PRs with one shared slip
+  // (placeholder card ids as --ref on #2024, #1838, #2103) woke triage on the 2nd though each retry posted 13s later (Dec 8 2026 7:59 AM ET).
+  if (typeof sayRef === "string" && sayRef.trim()) strikeItem = "ref-" + sayRef.trim();
   if (args.length) dieRefuse(2, sayCmd + ": unexpected argument " + args[0] + " (usage: ab " + sayCmd + " --bot <name> --text \"...\" [--title \"short complete line\"] [--ref <card id, PR/ticket link, or wake item key>] [--next \"1:15 PM ET\"])", "say_usage");
   if (!BOARD_BOTS.has(sayBot)) dieRefuse(2, sayCmd + ": --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> is required", sayBot === undefined ? "no_bot" : "bad_bot");
   adoptBot(sayBot);
@@ -1057,7 +1060,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     const parsed = parseSayRef(sayRef);
     if (parsed.kind !== "card" || parsed.fromKey || cardKnown(b, parsed.id)) return;
     // A card id that names a PR (engineer-pr-1976-...) gets the exact link to pass, so the first retry posts.
-    const pr = /(?:^|-)pr-(\d{3,6})(?:-|$)/.exec(parsed.id);
+    const pr = /(?:^|-)prc?-(\d{3,6})(?:-|$)/.exec(parsed.id); // prc-: pr-watch card ids (engineer-prc-2024-blk-…), Dec 8 2026
     const hint = pr ? " (for example --ref https://github.com/ROWSHR/" + (refRepo(sayRef) ?? "rows-backend") + "/pull/" + pr[1] + ")" : " (an https PR or ticket link, or a wake item key such as pr:rows-backend/<n>)";
     dieRefuse(2, sayCmd + ": --ref " + sayRef + " is not a card on the board; give its link instead" + hint, "bad_ref");
   }
