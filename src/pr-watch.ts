@@ -309,15 +309,23 @@ export function failNotice(link: string, number: number, checks: { name: string;
 /** An unanswered, uncovered comment is re-woken at most this often (from its last send). */
 const UNCOVERED_REWAKE_MS = 60 * 60 * 1000;
 
-/** An `ab say` (not a script's) after the comment that names it: its URL, fragment, wake key or placeholder id. */
+/**
+ * An `ab say` (not a script's) after the comment that names it: its URL, fragment, wake key or placeholder id. The log row
+ * only keeps the notice's id (ab.mjs), so the ref, link, text and title are read from that notice; a log row with no
+ * live notice (pruned) still counts by any ref, link or text it carries.
+ */
 function commentSaid(db: DatabaseSync, url: string, createdAt: string | undefined): boolean {
   const id = commentIdOf(url);
   if (!id) return false;
   const n = Number(/\/pull\/(\d+)/.exec(url)?.[1]) || undefined;
-  for (const r of db.prepare("SELECT json FROM ui_log WHERE json_extract(json, '$.op') = 'say' AND json_extract(json, '$.at') > ?").all(createdAt ?? '') as { json: string }[]) {
+  const rows = db.prepare(
+    "SELECT l.json, n.link AS n_link, n.text AS n_text, n.title AS n_title FROM ui_log l LEFT JOIN ui_notifications n ON n.id = json_extract(l.json, '$.id') WHERE json_extract(l.json, '$.op') = 'say' AND json_extract(l.json, '$.at') > ?",
+  ).all(createdAt ?? '') as { json: string; n_link: string | null; n_text: string | null; n_title: string | null }[];
+  for (const r of rows) {
     try {
       const e = JSON.parse(r.json);
-      if (e.by !== 'script' && (namesComment(e.ref ?? e.link, url, id, n) || namesComment(e.text, url, id, n))) return true;
+      if (e.by === 'script' || r.n_text?.endsWith(NOTICE_TAIL)) continue;
+      if ([e.ref ?? e.link, e.text, r.n_link, r.n_text, r.n_title].some((t) => namesComment(t, url, id, n))) return true;
     } catch { /* skip a bad log row */ }
   }
   return false;

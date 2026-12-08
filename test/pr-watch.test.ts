@@ -650,13 +650,18 @@ test('an unanswered human comment with only a handling placeholder is re-woken h
     ] } }] },
   });
   const placeholder = (o: Json = {}) => ({ id: ID, kind: 'statement', title: 'Handling', question: 'Nothing needed yet.', context: `Engineer is on it. ${C}`, raised_by: 'Engineer', ...o });
-  const wokenAfter = async (o: { data?: Json; board?: Json[]; sentAt?: string; say?: Json } = {}) => {
+  const wokenAfter = async (o: { data?: Json; board?: Json[]; sentAt?: string; say?: Json; notice?: { link: string; text?: string } } = {}) => {
     const e = setup();
     await e.run(0);
     e.db.prepare('INSERT INTO pr_watch_seen (pr, kind, ext_id, author, url, snippet, first_seen, sent_at, delivery, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .run('rows-backend#2014', 'review_comment', C, 'vladutdb', C, 'Please fix the null case', '2026-11-20T00:00:00.000Z', o.sentAt ?? '2026-11-20T01:00:00.000Z', 'sent', '{"body":true}');
     e.db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now') ON CONFLICT(key) DO UPDATE SET json = excluded.json").run(JSON.stringify({ decisions: o.board ?? [placeholder()] }));
     if (o.say) e.db.prepare('INSERT INTO ui_log (json) VALUES (?)').run(JSON.stringify({ op: 'say', at: '2026-11-25T00:00:00.000Z', ...o.say }));
+    if (o.notice) {
+      // What `ab say` really writes: the log row holds only the notice id; the ref lives on the ui_notifications row.
+      const id = Number(e.db.prepare("INSERT INTO ui_notifications (bot, text, link, created_at) VALUES ('Engineer', ?, ?, '2026-11-25T00:00:00.000Z')").run(o.notice.text ?? 'Fixed in the next push.', o.notice.link).lastInsertRowid);
+      e.db.prepare('INSERT INTO ui_log (json) VALUES (?)').run(JSON.stringify({ at: '2026-11-25T00:00:00.000Z', bot: 'Engineer', op: 'say', as: 'say', id, kind: 'notice' }));
+    }
     e.set(o.data ?? thread());
     const r = await e.run(5 * MIN);
     return { e, woke: r.woke };
@@ -666,6 +671,9 @@ test('an unanswered human comment with only a handling placeholder is re-woken h
   assert.deepEqual(resolved.e.sent.flatMap((p) => p.prs.flatMap((g) => g.events.map((x) => x.kind))), ['resolved_unfixed'], 'a resolved thread with no reply is the resolved_unfixed blocker, not a reopened comment');
   assert.equal((await wokenAfter({ data: thread({ reply: 'aribennett1' }) })).woke, false, 'a later reply by the ignored account');
   assert.equal((await wokenAfter({ say: { bot: 'Engineer', ref: C, text: 'fixed' } })).woke, false, 'an ab say naming it');
+  assert.equal((await wokenAfter({ notice: { link: 'prc:rows-backend/2014:61' } })).woke, false, 'an ab say --ref prc:<repo>/<pr>:<comment>: the log row has only the notice id');
+  assert.equal((await wokenAfter({ notice: { link: 'prc:rows-backend/2014:62' } })).woke, true, 'a say about another comment does not count');
+  assert.equal((await wokenAfter({ notice: { link: 'prc:rows-backend/2014:61', text: `Handled.\n\n${NOTICE_TAIL}` } })).woke, true, 'a script notice does not count');
   assert.equal((await wokenAfter({ board: [placeholder({ kind: undefined, question: 'Post the reply?', superseded_by: undefined })] })).woke, false, 'an open Home question');
   assert.equal((await wokenAfter({ sentAt: '2026-11-26T09:30:00.000Z' })).woke, false, 'sent within the hour');
   const re = await wokenAfter({ board: [placeholder({ superseded_by: 'x' })] });
