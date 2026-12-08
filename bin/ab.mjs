@@ -432,11 +432,19 @@ const STRIKE_MS = 30 * 60_000;
 // first refusal on each, and the per-bot counter treated card 2 as "second in a row" and woke triage although Engineer fixed
 // every card 11s later (missing_diagram on three push-dev-merge cards, Dec 7 2026 12:39 PM ET). A second refusal of the SAME card still wakes.
 let strikeItem = null;
+// A call with no --bot and no AGENT_BOT (a Grok Bot routine run sets none) had no strike file, so its first slip was never quiet:
+// Grok Bot's proof ab say without --bot was refused no_bot, woke triage, and posted fine with --bot 4s later (Dec 8 2026 8:25 AM ET).
+// Such a caller is keyed by its conversation (CURSOR_CONVERSATION_ID); a later success in that conversation (with --bot, which
+// telemetry may adopt as AGENT_BOT before this line runs) clears that key too.
+const ANON_CALLER = process.env.CURSOR_CONVERSATION_ID?.trim() ? "anon-" + process.env.CURSOR_CONVERSATION_ID.trim() : null;
+const strikeFileFor = (who) => {
+  if (!who || !LINT_CMDS.includes(cmd)) return null;
+  const item = strikeItem ? "__" + strikeItem.replace(/[^\w-]+/g, "_").slice(0, 90) : "";
+  return path.join(path.dirname(DB_PATH), "lint-strikes", who.replace(/[^\w-]+/g, "_").slice(0, 80) + item);
+};
 const strikeFile = () => {
   const bot = process.env.AGENT_BOT?.trim();
-  if (!bot || !BOARD_BOTS.has(bot) || !LINT_CMDS.includes(cmd)) return null;
-  const item = strikeItem ? "__" + strikeItem.replace(/[^\w-]+/g, "_").slice(0, 90) : "";
-  return path.join(path.dirname(DB_PATH), "lint-strikes", bot.replace(/[^\w-]+/g, "_") + item);
+  return strikeFileFor(bot && BOARD_BOTS.has(bot) ? bot : ANON_CALLER);
 };
 // A retry refused for a NEW rule is progress, not a repeat: the bot fixed the first problem and the next one surfaced
 // (Engineer: long_paragraph, then bad_triage on the retry, raised fine 14s later and still woke triage, Dec 7 2026 3:38 PM ET).
@@ -462,7 +470,7 @@ function firstLintStrike(rule, msg) {
     return true;
   } catch { return false; }
 }
-if (!CHECK_ONLY) process.on("exit", (c) => { if (c === 0) { try { const f = strikeFile(); if (f) fs.rmSync(f, { force: true }); } catch { /* ignore */ } } });
+if (!CHECK_ONLY) process.on("exit", (c) => { if (c === 0) { try { for (const f of [strikeFile(), strikeFileFor(ANON_CALLER)]) if (f) fs.rmSync(f, { force: true }); } catch { /* ignore */ } } });
 const QUIET_TAIL = "First lint refusal: fix it and run the same command again now. Nobody was woken or pinged; the same rule refused twice in a row (or a fourth refusal of this card) wakes Grok Bot and pings Eric.";
 const CLEARED_TAIL = "First refusal of this cleared id: raise the card under a new id now. Nobody was woken or pinged; raising the same cleared id again wakes Grok Bot.";
 // A raise refusal names every other problem on the same card, so ONE retry fixes the lot: each check stops at its first error, so

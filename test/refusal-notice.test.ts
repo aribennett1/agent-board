@@ -11,7 +11,9 @@ import { NOTICE_TAIL } from '../src/notices.ts';
 const ab = (dbPath: string, bot: string | undefined, ...args: string[]) => {
   const env = { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '' } as NodeJS.ProcessEnv;
   delete env.AGENT_BOT;
-  if (bot) env.AGENT_BOT = bot;
+  delete env.CURSOR_CONVERSATION_ID;
+  if (bot?.startsWith('conv:')) env.CURSOR_CONVERSATION_ID = bot.slice(5);
+  else if (bot) env.AGENT_BOT = bot;
   const r = spawnSync(process.execPath, ['bin/ab.mjs', ...args], { env, encoding: 'utf8' });
   return { code: r.status ?? 1, stderr: r.stderr };
 };
@@ -114,6 +116,22 @@ test('a refusal with no known bot posts nothing', () => {
   assert.notEqual(ab(db, undefined, 'raise', bad('planner-bad-1')).code, 0);
   assert.notEqual(ab(db, 'Nobody', 'raise', bad('planner-bad-2')).code, 0);
   assert.equal(notices(db).length, 0);
+});
+
+test('a say missing --bot from a caller with no AGENT_BOT is a quiet first strike per conversation; the same slip twice wakes (Grok Bot no_bot, Dec 8 2026)', () => {
+  const db = fresh();
+  const TEXT = 'Checked the board refusal and posted the fix for the missing bot name today.';
+  const r1 = ab(db, 'conv:run-a', 'say', '--text', TEXT, '--ref', 'failure:refusal:unknown:say');
+  assert.equal(r1.code, 2);
+  assert.match(r1.stderr, /First lint refusal/);
+  const other = ab(db, 'conv:run-b', 'say', '--text', TEXT);
+  assert.match(other.stderr, /First lint refusal/);
+  const ok = ab(db, 'conv:run-a', 'say', '--bot', 'Grok Bot', '--text', TEXT, '--ref', 'failure:refusal:unknown:say');
+  assert.equal(ok.code, 0, ok.stderr);
+  const r2 = ab(db, 'conv:run-a', 'say', '--text', TEXT, '--ref', 'failure:refusal:unknown:say');
+  assert.match(r2.stderr, /First lint refusal/);
+  const r3 = ab(db, 'conv:run-a', 'say', '--text', TEXT, '--ref', 'failure:refusal:unknown:say');
+  assert.doesNotMatch(r3.stderr, /First lint refusal/);
 });
 
 test('re-raising an id the bot just cleared is a quiet first strike that names the fix; a second try wakes', () => {
