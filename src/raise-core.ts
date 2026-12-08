@@ -198,7 +198,7 @@ export function diagramError(d: any) {
 export function contextError(c: any) {
   if (typeof c !== "string" || !c.trim()) return "context is required: short plain words saying what the item is (the feature or screen, not just an id) and what happened that needs the user's call; break it into short paragraphs or bullets";
   const t = c.trim();
-  if (visibleLen(t) > CONTEXT_MAX) return "context is " + visibleLen(t) + " visible chars; keep it to " + CONTEXT_MAX + " or fewer, in short paragraphs or bullets";
+  if (visibleLen(t) > CONTEXT_MAX) return "context is " + visibleLen(t) + " visible chars; keep it to " + CONTEXT_MAX + " or fewer (cut at least " + (visibleLen(t) - CONTEXT_MAX) + "), in short paragraphs or bullets";
   const e = paragraphError(t, "context");
   if (e) return e;
   if (words(t).length < CONTEXT_MIN_WORDS) return "context needs at least " + CONTEXT_MIN_WORDS + " plain words besides ids: say what the item is (feature or screen) and what happened";

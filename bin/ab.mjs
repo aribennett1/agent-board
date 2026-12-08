@@ -443,16 +443,22 @@ const strikeFile = () => {
 // So a refusal stays quiet while each one names a rule not seen yet for this card, up to MAX_QUIET_STRIKES; the same rule twice,
 // or one more refusal past the cap, wakes as before. The strike file holds one rule per line.
 const MAX_QUIET_STRIKES = 3;
-function firstLintStrike(rule) {
+// A length refusal retried shorter but still over is progress too, not a repeat: Engineer's push card context was refused at
+// 816 visible chars (limit 800) right after an over-length try, woke triage, and raised fine 1s later (Dec 8 2026 8:22 AM ET).
+// So a length rule ("is N visible chars") counts as a repeat only when N did not shrink. Still capped by MAX_QUIET_STRIKES.
+const lengthOf = (msg) => { const m = /\bis (\d+) visible chars\b/.exec(String(msg ?? "")); return m ? Number(m[1]) : null; };
+function firstLintStrike(rule, msg) {
   try {
     const f = strikeFile(); if (!f) return false;
     let prior = 0; try { prior = fs.statSync(f).mtimeMs; } catch { /* none */ }
     const fresh = prior && Date.now() - prior < STRIKE_MS;
-    const seen = fresh ? fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => l.split(" ")[2] ?? "") : [];
-    if (fresh && (seen.includes(String(rule)) || seen.length >= MAX_QUIET_STRIKES)) { fs.rmSync(f, { force: true }); return false; }
+    const seen = fresh ? fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => { const p = l.split(" "); return { rule: p[2] ?? "", len: p[3] ? Number(p[3]) : null }; }) : [];
+    const len = lengthOf(msg);
+    const repeat = seen.some((x) => x.rule === String(rule) && !(len !== null && x.len !== null && len < x.len));
+    if (fresh && (repeat || seen.length >= MAX_QUIET_STRIKES)) { fs.rmSync(f, { force: true }); return false; }
     fs.mkdirSync(path.dirname(f), { recursive: true });
-    if (fresh) fs.appendFileSync(f, new Date().toISOString() + " " + cmd + " " + rule + "\n");
-    else fs.writeFileSync(f, new Date().toISOString() + " " + cmd + " " + rule + "\n");
+    const line = new Date().toISOString() + " " + cmd + " " + rule + (len !== null ? " " + len : "") + "\n";
+    if (fresh) fs.appendFileSync(f, line); else fs.writeFileSync(f, line);
     return true;
   } catch { return false; }
 }
@@ -488,7 +494,7 @@ const die = (code, msg, rule) => {
   if (CHECK_ONLY) { console.error("ab: " + msg); console.log(JSON.stringify({ ok: false, check: true, rule: rule ?? null, error: msg })); process.exit(code === 0 ? 0 : 1); }
   // A raise of an id the bot just cleared (QA cleared qa-2279-waiting-on to reword it and re-raised it 11s later, then raised a new
   // id 5s after the refusal, Dec 7 2026 1:23 PM ET) is a slip the bot fixes itself: quiet first strike per card, like lint.
-  const quiet = !!rule && (code === 2 || rule === "cleared") && firstLintStrike(rule);
+  const quiet = !!rule && (code === 2 || rule === "cleared") && firstLintStrike(rule, msg);
   if (rule) { setRefusalRule(rule); if (!quiet) refusalWake(msg, rule); }
   console.error("ab: " + msg);
   if (quiet) console.error("ab: " + (rule === "cleared" ? CLEARED_TAIL : QUIET_TAIL));

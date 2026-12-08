@@ -148,3 +148,21 @@ test('a retry refused for a different rule stays quiet; the same rule again wake
   assert.doesNotMatch(r3.stderr, /First lint refusal/);
   assert.equal(notices(db).length, 1);
 });
+
+test('a context refused for length again but shorter is progress and stays quiet; same length again wakes', () => {
+  const db = fresh();
+  const card = (n: number) => JSON.stringify({ id: 'engineer-len-1', title: 'Checkout image compression', group: '#2104', link: 'https://github.com/ROWSHR/rows-backend/pull/2104', priority: 'medium',
+    context: ('The checkout screen uploads full size product photos which makes the page slow on phones. ').repeat(n),
+    question: 'Ship the smaller checkout photos now?', what_happens_after: 'Engineer pushes the change.', options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }] });
+  const r1 = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', card(10));
+  assert.equal(r1.code, 2);
+  assert.match(r1.stderr, /cut at least \d+/);
+  assert.match(r1.stderr, /First lint refusal/);
+  const r2 = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', card(9));
+  assert.equal(r2.code, 2);
+  assert.match(r2.stderr, /First lint refusal/);
+  assert.equal(notices(db).length, 0);
+  const r3 = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', card(9));
+  assert.doesNotMatch(r3.stderr, /First lint refusal/);
+  assert.equal(notices(db).length, 1);
+});
