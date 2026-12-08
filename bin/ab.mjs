@@ -371,7 +371,7 @@ import { dismissNote, noteError, NOTE_USAGE, postNote, restoreNote } from "../sr
 import { parseSpikeVerdict, saveSpikeVerdict, SPIKE_VERDICT_USAGE } from "../src/spike-verdict.ts";
 import { importQaFindings, parseQaEscape, parseQaFinding, parseQaRecord, QA_ESCAPE_USAGE, QA_FINDING_USAGE, QA_RECORD_USAGE, saveQaEscape, saveQaFinding, saveQaRecord } from "../src/qa-record.ts";
 import { turnHooks } from "../src/telemetry-turns.ts";
-import { sectionBytes } from "../src/telemetry-exec.ts";
+import { sectionBytes, cardBlockBytes } from "../src/telemetry-exec.ts";
 import { migratePrNotes, parsePrNote, savePrNote } from "../src/pr-note.ts";
 import { afterError, groupLinkError, optionsShapeError, lintRaise, sqlBoardIO, writeLog, writeRaise, ALLOWED, BOARD_BOTS, BULK_RE, EMPTY_BOARD, ID_RE, PRIORITIES, SAY_MAX, SAY_MIN_WORDS, assistantFieldError, bulkProblems, contextParaError, detailsError, detailsText, findingNumberOf, isBlank, isPerFindingReviewCard, isPriority, isPushCard, nonBlank, paragraphError, postApprovalError, priorityOf, raiseShapeError, rawTicketError, sameSha, sanitizeSvg, splitLongParagraphs, storedChecks, visibleLen, storedProblems, svgError, titleError, words } from "../src/raise-core.ts";
 import { detailKeyOf, parseSayRef } from "../src/item-keys.ts";
@@ -2122,7 +2122,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const reads = new Map(sql().prepare("SELECT item_key, read_at FROM ui_item_read").all().map((r) => [r.item_key, r.read_at]));
   const r = buildContext(b, { bot, now: new Date(), timeZone: process.env.AGENT_BOARD_TIMEZONE || "America/New_York", full, last, clip: clipN, asks: asksN, isOpen: (d) => isOpen(d, b), isRead: (a) => (reads.get(a.item_key) ?? "") >= a.at });
   console.log(r.text);
-  { const sec = sectionBytes(r.text); cliObserve({ meta: { mode: full ? "full" : "clipped", section_names: sec.names, section_bytes: sec.bytes, last: last ?? null, clip: clipN ?? null, asks: asksN ?? null, mark: !noMark }, metrics: { records_read_keys: r.read_keys.length, records_open_cards: (b.decisions ?? []).filter((d) => isOpen(d, b)).length } }); }
+  { const sec = sectionBytes(r.text); cliObserve({ meta: { mode: full ? "full" : "clipped", section_names: sec.names, section_bytes: sec.bytes, last: last ?? null, clip: clipN ?? null, asks: asksN ?? null, mark: !noMark }, metrics: { records_read_keys: r.read_keys.length, records_open_cards: (b.decisions ?? []).filter((d) => isOpen(d, b)).length, ...cardBlockBytes(r.text) } }); }
   if (!noMark) for (const k of r.read_keys) markRead(k);
 } else if (cmd === "prune") {
   const dryRun = args.includes("--dry-run");

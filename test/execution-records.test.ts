@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { _resetTelemetryForTests, closeTelemetry, openTelemetryDb } from '../src/telemetry.ts';
-import { argsShape, flagSet, ghOperation, sectionBytes, withCycle } from '../src/telemetry-exec.ts';
+import { argsShape, flagSet, ghOperation, sectionBytes, cardBlockBytes, withCycle } from '../src/telemetry-exec.ts';
 import { ghEventMeta, subprocessEvent } from '../src/telemetry-board.ts';
 import { recordProvenance } from '../src/provenance.ts';
 import { collectClaudeCode } from '../src/claude-code-usage.ts';
@@ -130,4 +130,17 @@ test('Claude Code: metadata only, read incrementally, PR from the /tmp/pr-N chec
   const dump = JSON.stringify(db.prepare('SELECT * FROM claude_code_messages').all()) + JSON.stringify(db.prepare('SELECT * FROM claude_code_sessions').all());
   assert.ok(!dump.includes('PRIVATE'), 'no message text is stored');
   db.close();
+});
+
+test('context section and card-block bytes split open from closed cards (synthetic text)', () => {
+  const text = ['ab context for <bot> (1:00 PM ET, full).', '', 'OPEN CARDS (1) + 2 closed',
+    '• card-a [high quick] Open one raised Jan 1', '    Context: aaaa',
+    '• card-b [low fyi, closed] Closed one raised Jan 1', '    Context: bbbbbbbb', '    Answer: x',
+    '• card-c [low fyi, closed] Closed two raised Jan 1', "ERIC'S LATEST MESSAGES TO YOU (1)", '  hi'].join('\n');
+  const s = sectionBytes(text);
+  assert.deepEqual(s.names, ['(header)', 'OPEN CARDS', "ERIC'S LATEST MESSAGES TO YOU"]);
+  const c = cardBlockBytes(text);
+  assert.equal(c.open_cards, 1); assert.equal(c.closed_cards, 2);
+  assert.ok(c.closed_card_bytes > c.open_card_bytes);
+  assert.equal(c.open_card_bytes, Buffer.byteLength('• card-a [high quick] Open one raised Jan 1\n    Context: aaaa\n'));
 });

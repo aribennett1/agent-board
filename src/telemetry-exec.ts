@@ -44,13 +44,27 @@ export function sectionBytes(text: string): { names: string[]; bytes: number[] }
   const bytes: number[] = [0];
   for (const line of String(text).split('\n')) {
     const m = /^([A-Z][A-Z0-9 '&/,.-]{2,60}?)(?:\s*\(|:?\s*$)/.exec(line);
-    if (m && line === line.toUpperCase() && /[A-Z]{3}/.test(m[1])) {
+    if (m && !line.startsWith('•') && /[A-Z]{3}/.test(m[1])) {
       const name = m[1].trim();
       if (names.length < 20) { names.push(name); bytes.push(0); } else if (names[names.length - 1] !== '(other)') { names.push('(other)'); bytes.push(0); }
     }
     bytes[bytes.length - 1] += Buffer.byteLength(line) + 1;
   }
   return { names, bytes };
+}
+
+/** Bytes of `ab context` card blocks (a `• id [... closed]` line and its indented lines), split open vs closed. */
+export function cardBlockBytes(text: string): { open_cards: number; open_card_bytes: number; closed_cards: number; closed_card_bytes: number } {
+  const r = { open_cards: 0, open_card_bytes: 0, closed_cards: 0, closed_card_bytes: 0 };
+  let closed: boolean | null = null;
+  for (const line of String(text).split('\n')) {
+    if (line.startsWith('• ')) { closed = /, closed\]/.test(line.slice(0, 200)); if (closed) r.closed_cards++; else r.open_cards++; }
+    else if (line && !/^\s/.test(line) && /^[A-Z][A-Z' ]{2,}/.test(line)) closed = null;
+    if (closed === null) continue;
+    const n = Buffer.byteLength(line) + 1;
+    if (closed) r.closed_card_bytes += n; else r.open_card_bytes += n;
+  }
+  return r;
 }
 
 /** Incremental sha256 of everything written to a stream (equality only). */
