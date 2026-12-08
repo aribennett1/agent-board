@@ -433,6 +433,7 @@ CREATE TABLE IF NOT EXISTS claude_code_messages (
   is_sidechain INTEGER NOT NULL DEFAULT 0,
   version TEXT,
   entrypoint TEXT,
+  ingested_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),  -- DB-generated: the export's hourly key
   UNIQUE (session_id, message_id)
 );
 CREATE INDEX IF NOT EXISTS claude_code_messages_at ON claude_code_messages(occurred_at);
