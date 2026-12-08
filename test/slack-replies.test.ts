@@ -132,3 +132,24 @@ test('a post that went into an existing thread is read by the thread root, not i
   assert.deepEqual(sent[0].replies.map((r) => r.text), ['B please'], 'the old root and the post itself are not replies');
   assert.equal(sent[0].thread_ts, ROOT);
 });
+
+test('a read that throws is retried, and one that keeps throwing stops the pass with one network report instead of failing every thread', async () => {
+  const db = open(':memory:');
+  const cards = ['a', 'b', 'c'].map((x) => ({ id: `planner-rows-900${x}-slack`, title: 'Q', raised_by: 'Planner', kind: 'slack_draft', slack_posted: { channel: 'C01234567', ts: POSTED, by: 'Planner' } }));
+  db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify({ decisions: cards, asks: [] }));
+  const reply = { ts: `${Number(POSTED) + 60}`, user: 'UALICE0001', text: 'Yes' };
+  let throws = 1, calls = 0;
+  const fetchImpl: SlackFetch = async () => {
+    calls++;
+    if (throws-- > 0) throw new TypeError('fetch failed');
+    return { ok: true, status: 200, json: async () => ({ ok: true, messages: [reply] }) };
+  };
+  const sent: SlackReplyPayload[] = [];
+  const deps = { token: TOKEN, fetchImpl, send: async (p: SlackReplyPayload) => (sent.push(p), true), retryDelaysMs: [0, 0] };
+  assert.equal((await checkSlackReplies(db, NOW, deps)).length, 3, 'one blip is retried and every thread is still read');
+  assert.equal(calls, 4);
+  throws = 99; calls = 0;
+  db.prepare('DELETE FROM slack_reply_seen').run();
+  assert.deepEqual(await checkSlackReplies(db, NOW, deps), []);
+  assert.equal(calls, 3, 'the first thread is tried three times, then the pass stops');
+});

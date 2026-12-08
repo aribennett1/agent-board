@@ -3,7 +3,7 @@ import { hydrateRows } from './review-rows.ts';
 import { makeBotSend, shabbosGate, wakeBot } from './bot-wake.ts';
 import type { DeliverOpts } from './deliver.ts';
 import { isBoardBot, type BoardBot } from '../ui/src/raisedBy.ts';
-import { startPoller } from './gh.ts';
+import { errText, retryTransientRead, startPoller } from './gh.ts';
 import { reportFailure } from './failure-hook.ts';
 
 // Wakes the bot that posted a product Slack message when someone replies in its thread.
@@ -14,7 +14,9 @@ import { reportFailure } from './failure-hook.ts';
 //   the last 14 days is read with conversations.replies (asked by the thread's root: a post that went into an existing thread, card.slack.thread_ts,
 //   is a reply itself, and Slack answers thread_not_found when asked by a reply's ts); a reply that is not from a bot and is newer than the last one handed over
 //   wakes the posting bot through wakeBot as an act wake (so src/rewake.ts follows the item decision:<card> to proof). slack_reply_seen holds the newest ts handed over.
-// - A failed read or a refused wake leaves the reply for the next check. Nothing runs Friday 1 PM to Saturday 9 PM ET.
+// - A failed read or a refused wake leaves the reply for the next check. A read that throws (a network blip, not a Slack error answer) is tried again
+//   after 2 s and 5 s; if it still throws, the pass stops there with one failure report (ref network) and the next check reads every thread again
+//   (Dec 8 2026 2:12 PM ET: one blip failed three threads in one pass and woke triage with no cause in the error). Nothing runs Friday 1 PM to Saturday 9 PM ET.
 
 type Json = Record<string, any>;
 
@@ -37,7 +39,7 @@ export type SlackReplyPayload = {
   instruction: string;
   read_more: string;
 };
-export type SlackReplyDeps = { token: string | null; fetchImpl?: SlackFetch; send: (p: SlackReplyPayload) => Promise<boolean> };
+export type SlackReplyDeps = { token: string | null; fetchImpl?: SlackFetch; send: (p: SlackReplyPayload) => Promise<boolean>; retryDelaysMs?: number[] };
 
 export const loadSlackToken = (env: Record<string, string | undefined> = process.env): string | null => env.SLACK_USER_TOKEN?.trim() || env.AB_SLACK_BOT_TOKEN?.trim() || null;
 
@@ -92,18 +94,20 @@ export async function checkSlackReplies(db: DatabaseSync, now: Date, deps: Slack
     let msgs: Json[] = [];
     try {
       const url = `https://slack.com/api/conversations.replies?channel=${encodeURIComponent(p.channel)}&ts=${encodeURIComponent(root)}&oldest=${encodeURIComponent(seen)}&limit=50`;
-      const r = await fetchImpl(url, { method: 'GET', headers: { Authorization: `Bearer ${deps.token}` } });
-      const j = r.ok ? await r.json() : null;
+      const { r, j } = await retryTransientRead(async () => {
+        const r = await fetchImpl(url, { method: 'GET', headers: { Authorization: `Bearer ${deps.token}` } });
+        return { r, j: r.ok ? await r.json() : null };
+      }, deps.retryDelaysMs, () => true);
       if (!j?.ok) {
         console.error(`slack-replies: could not read the thread for ${d.id}: ${j?.error ?? `HTTP ${r.status}`}`);
         void reportFailure(db, { kind: 'slack-replies', ref: d.id, error: j?.error ?? `HTTP ${r.status}` });
         continue;
       }
       msgs = j.messages ?? [];
-    } catch {
-      console.error(`slack-replies: could not read the thread for ${d.id}`);
-      void reportFailure(db, { kind: 'slack-replies', ref: d.id, error: 'could not read the thread' });
-      continue;
+    } catch (e) {
+      console.error(`slack-replies: could not reach Slack reading ${d.id}, even after retries: ${errText(e)}; every thread is read again next check`);
+      void reportFailure(db, { kind: 'slack-replies', ref: 'network', error: `could not reach Slack after retries: ${errText(e)}`, detail: `first card: ${d.id}` });
+      break;
     }
     const fresh = msgs.filter((m) => typeof m?.ts === 'string' && Number(m.ts) > Number(seen) && m.ts !== p.ts && !m.bot_id && m.subtype !== 'bot_message' && !(self && m.user === self));
     if (!fresh.length) continue;
