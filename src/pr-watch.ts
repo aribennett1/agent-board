@@ -15,6 +15,7 @@ import { errText, getLastRateRemaining, ghProbe, ghRun, retryTransientRead, star
 import { reportFailure } from './failure-hook.ts';
 import { AUTHOR, TAKEN_OVER_AUTHORS, TAKEN_OVER_REPO } from './pr-authors.ts';
 import { BLOCKER_KINDS, FYI_BLOCKERS, githubBlockers, isBlockerKind, stuckDraftOf, type BlockerKind } from './pr-blockers.ts';
+import { itemKey as makeItemKey } from './item-keys.ts';
 
 // The ONE detector-to-queue path for PR problems on Eric's open PRs (drafts included): changes requested, comments, failing checks. pr_watch_seen is the
 // queue (identity = comment/review URL id, or `${headSha}:${checkName}`), and only this file's dispatch (wakeBot in runPrWatch) wakes Engineer about them
@@ -82,7 +83,7 @@ function blockerRef(repo: string, number: number, prLink: string, f: { kind: Kin
 }
 
 /** The wake-target item key of a merge blocker row (failed checks keep their existing `chk:` key). */
-const blockerItemKey = (pr: string, kind: string, extId: string) => `blk:${pr.replace('#', '/')}:${kind}:${extId}`;
+const blockerItemKey = (pr: string, kind: string, extId: string) => makeItemKey('blk', `${pr.replace('#', '/')}:${kind}:${extId}`);
 
 export const PR_WATCH_ACTIVE_MS = 60_000;
 export const PR_WATCH_IDLE_MS = 3 * 60_000;
@@ -625,7 +626,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
         const what = r.kind === 'failed_check' ? `failed check "${d.check ?? r.snippet}"` : BLOCKER_WORDS[r.kind] ?? r.kind;
         if (r.kind === 'base_behind') return { ...base, key: blockerItemKey(r.pr, r.kind, r.ext_id), kind: r.kind, ref: `${r.pr} ${r.snippet}`, label: `#${num} behind base` };
         const cardId = deps.dryRun ? blockerPlaceholderId(bref) : ensureBlockerPlaceholder(db, bref, now);
-        const key = r.kind === 'failed_check' ? `chk:${repo}/${num}:${d.check ?? r.snippet}` : blockerItemKey(r.pr, r.kind, r.ext_id);
+        const key = r.kind === 'failed_check' ? makeItemKey('chk', `${repo}/${num}:${d.check ?? r.snippet}`) : blockerItemKey(r.pr, r.kind, r.ext_id);
         return { ...base, key, kind: r.kind === 'failed_check' ? 'check' : r.kind, ref: `${r.pr} ${what} at ${at7} -> card ${cardId} (re-raise this id)`, label: `#${num} ${what}`.trim(), link: r.kind === 'failed_check' ? (d.run ?? r.url ?? null) : base.link };
       }
       const id = commentIdOf(r.url) ?? `x${createHash('sha256').update(r.ext_id).digest('hex').slice(0, 10)}`;
@@ -791,7 +792,7 @@ function clearGoneBlockers(db: DatabaseSync, pr: string, present: Set<string>, a
   const waiting = db.prepare("SELECT key, kind, bot, item_key, pr, label, link, ask_ids, woken_at, retries, notification_id, wake_kind, item_kind, item_ref, comment_id, branch_sha_at_wake FROM wake_targets WHERE state = 'waiting' AND kind = 'pr' AND pr = ? AND bot = 'Engineer'").all(pr) as WakeTargetRow[];
   for (const r of gone) {
     const d: Json = r.detail ? JSON.parse(r.detail) : {};
-    const itemKey = r.kind === 'failed_check' ? `chk:${repo}/${num}:${d.check ?? r.snippet}` : blockerItemKey(pr, r.kind, r.ext_id);
+    const itemKey = r.kind === 'failed_check' ? makeItemKey('chk', `${repo}/${num}:${d.check ?? r.snippet}`) : blockerItemKey(pr, r.kind, r.ext_id);
     // A failed check whose name fails again on a newer head is still failing: its target stays.
     if (r.kind === 'failed_check' && [...present].some((k) => k.startsWith('failed_check\n') && k.endsWith(`:${d.check ?? r.snippet}`))) continue;
     const t = waiting.find((w) => w.item_key === itemKey);

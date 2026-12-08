@@ -3,11 +3,20 @@ import { ID_RE } from './raise-core.ts';
 // Shared item-key and `ab say --ref` parsing, used by the CLI and by docs/BOT-RULES.md (via src/bot-rules.ts).
 // A wake names each item with one of these keys; bots paste that same key as `ab say --ref` or `ab reply`.
 
-export const ITEM_KEY_KINDS = ['decision', 'ticket', 'pr', 'mypr', 'waiting', 'page', 'prc', 'chk', 'rev', 'attn', 'failure', 'resource'] as const;
+export const ITEM_KEY_KINDS = ['decision', 'ticket', 'pr', 'mypr', 'waiting', 'page', 'prc', 'chk', 'rev', 'attn', 'failure', 'resource', 'blk'] as const;
 export type ItemKeyKind = (typeof ITEM_KEY_KINDS)[number];
 
 /** `decision:<id>`, `pr:<repo>/<n>`, `prc:<repo>/<n>:<comment>`, `chk:<repo>/<n>:<name>`, and the other kinds in ITEM_KEY_KINDS. */
 export const ITEM_KEY_RE = new RegExp(`^(${ITEM_KEY_KINDS.join('|')}):.+$`);
+
+/**
+ * Build a wake item key. Every producer goes through here so a key can never use a prefix `ab say --ref` refuses:
+ * pr-watch minted `blk:` keys that were missing from ITEM_KEY_KINDS, so Engineer's proof `ab say --ref blk:…` was refused bad_ref (Dec 7 2026 9:22 PM ET).
+ */
+export function itemKey(kind: ItemKeyKind, rest: string): string {
+  if (!(ITEM_KEY_KINDS as readonly string[]).includes(kind)) throw new Error(`itemKey: unknown kind ${kind}; add it to ITEM_KEY_KINDS`);
+  return `${kind}:${rest}`;
+}
 
 export const isHttpRef = (v: string) => /^https?:\/\//.test(v) && !/\s/.test(v);
 

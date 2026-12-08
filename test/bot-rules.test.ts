@@ -98,3 +98,17 @@ test('namesComment treats a prc: wake key as naming that comment', () => {
   assert.equal(namesComment('prc:rows-backend/1917:99', url, '31', 1917), false);
   assert.equal(namesComment(url, url, '31', 1917), true);
 });
+
+test('pr-watch blocker keys (blk:) are proof refs ab say accepts, and itemKey refuses a kind ab say would refuse', async () => {
+  const { itemKey } = await import('../src/item-keys.ts');
+  const key = 'blk:rows-backend/1821:conflict:48971335a60f1ee46fbeb87fb2ab8be414c8fd65:conflict';
+  assert.deepEqual(parseSayRef(key), { kind: 'item', key });
+  assert.equal(itemKey('blk', 'rows-backend/1821:conflict:abc'), 'blk:rows-backend/1821:conflict:abc');
+  assert.throws(() => itemKey('nope' as any, 'x'), /unknown kind/);
+});
+
+test('every wake item key prefix pr-watch mints is in ITEM_KEY_KINDS', () => {
+  const src = readFileSync(join(ROOT, 'src/pr-watch.ts'), 'utf8');
+  for (const m of src.matchAll(/makeItemKey\('([a-z]+)'/g)) assert.ok((ITEM_KEY_KINDS as readonly string[]).includes(m[1]), m[1]);
+  assert.doesNotMatch(src, /`(blk|chk):\$\{/, 'build pr-watch item keys with makeItemKey, not a raw template');
+});
