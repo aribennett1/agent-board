@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { open } from '../src/db.ts';
 import { loadReviewPushConfig } from '../src/config.ts';
 import { postNotice } from '../src/notices.ts';
-import { runPrOpenedWatch, qaProofOf, headAtOf, type OpenedPayload } from '../src/pr-opened-watch.ts';
+import { runPrOpenedWatch, qaProofOf, headAtOf, isStartNotice, type OpenedPayload } from '../src/pr-opened-watch.ts';
 
 type Json = Record<string, any>;
 const cfg = loadReviewPushConfig({});
@@ -257,4 +257,66 @@ test('first run with the real proof check: a PR QA proved with ab say after its 
   await runPrOpenedWatch(e.db, { gh, send: async (p) => (e.sent.push(p), true), now: () => NOW, config: cfg });
   assert.deepEqual(e.sent.map((s) => s.prs[0].number), [31]);
   assert.deepEqual(e.ledger().map((l) => [l.pr, l.how]), [[30, 'seeded'], [31, 'catch_up']]);
+});
+
+// Real QA say texts from the board (ui_notifications / archive_ui_notifications, Dec 2026).
+const STARTS = [
+  'Started QA review of [#2328](https://github.com/ROWSHR/rows-backend/pull/2328) ([ROWS-6384](https://linear.app/rows/issue/ROWS-6384) pay period start time) at 7f77df3. CI still running.',
+  'Started QA re-review of #2312 (ROWS-6085 policy assignment activity) from b51c02e to the new head.',
+  'Starting a full review of the durations-in-seconds change.',
+  'Starting re-review of #1679 new commits 2dca0ab..f1252ed.',
+  'Starting first review of #2180 at 779e344.',
+  'Started looking at the new commits on #1782; I\'ll post the result here shortly.',
+  'Started the API contract check on #2361 (durations in seconds) at 4b3523b against #1942\'s head.',
+  'Re-reviewing #1821 at d034c35 (changes since 950d109) and checking the three answered threads.',
+  'Re-reviewing new commits afe90da to 6aeaef5.',
+  'Re-reviewing 669d06c..ef89d35',
+  'reviewing new commits: first look at 2356524',
+  'Reviewing #2354 at bd729b8.',
+  'Re-checking #2153 at 10c6535 (new commits only).',
+  'Looking at #2163 now (first look at 545b1eb).',
+  'Being reviewed now',
+  'QA is checking this head against its last reviewed version now',
+  'QA started on #2287 (1:09 PM wake): checking author, range, threads and CI.',
+  'QA review of #2262 started at head f4a1db4: whole diff against its base, clean-context pass first.',
+  'Re-review of the new commits on #1976 (883b1c8 to 81ad31b) has started.',
+  '#2112 at ec4b6be: Cally\'s debug toolbar history lock. Review started.',
+  'New push on #2084 (23de200 to 6304f2c). Re-reviewing just the new commits now.',
+  'New commits on #2077 (ffcf820 to a6d4a13). I\'m re-reviewing just those now.',
+  'Still reviewing the geofence per-punch flags change. One likely problem found so far, checking it now.',
+  'Also started: reviewing Planner\'s reset plan for ROWS-5264, edits to deduction pay codes. Next update by 1:30 PM ET.',
+  'Can\'t re-review #1980 at 054a566 yet. Grok Bot usage ran out, so my helpers got stopped. I\'ll pick it up once usage is back.',
+];
+const RESULTS = [
+  'QA reviewed head 4b3523b. Notes: /workspace/plans/ROWS-6543/qa-pr-review-4b3523b.md',
+  '[#2328](https://github.com/ROWSHR/rows-backend/pull/2328) at 7f77df3: no code findings. Not ready: CI still running.',
+  'Re-reviewed #1897 at dae10ca. Both Bugbot Mediums are fixed and tested.',
+  'Re-review of #2083 at 5e14f1f: one test now expects four-decimal storage, matching the PR. No findings.',
+  'Rechecked #1980 at 054a566. The only change is the Home query-budget test going from 77 to 80 for the attendance lookups on started shifts.',
+  'Finished reviewing the geofence per-punch flags change. It matches the plan; one missing test and one small cleanup sent to Engineer.',
+  'QA checked the open review threads at head c6b2b8d and closed them. Notes: /workspace/plans/pr-2122/notes.md',
+  'The auto-post of c1 on #2084 failed because the draft started at line 252, which is not in the PR hunk.',
+  'Live recheck at a26f518: still out of draft, 0 open threads, zedatrix already approved this head, but test is in progress. No approval yet.',
+  '#2141 at d11e032 (Cally, ROWS-6023): no findings, and I approved with an empty body.',
+];
+
+test('isStartNotice: start, in-progress and not-yet says are start notices; result says are not', () => {
+  for (const t of STARTS) assert.equal(isStartNotice(t), true, t);
+  for (const t of RESULTS) assert.equal(isStartNotice(t), false, t);
+});
+
+test('qaProofOf: a start notice after the head is not proof; a result say after it is', async () => {
+  const db = open(':memory:');
+  const headAt = async () => '2026-12-09T20:00:00Z';
+  const say = (n: number, text: string, at: string) => postNotice(db, { bot: 'QA', text, link: `pr:rows-backend/${n}`, at });
+  say(40, 'Started QA review of #2328 at 7f77df3. CI still running.', '2026-12-09T20:05:00.000Z');
+  say(40, 'Being reviewed now', '2026-12-09T20:06:00.000Z');
+  say(41, 'Started QA review of #41 at h41.', '2026-12-09T20:05:00.000Z');
+  say(41, '#41 at h41: no code findings.', '2026-12-09T20:07:00.000Z');
+  say(42, 'QA reviewed head h42. No findings.', '2026-12-09T19:00:00.000Z'); // result, but for an older head
+  say(42, 'Re-reviewing #42 at h42.', '2026-12-09T20:30:00.000Z');
+  const has = qaProofOf(db, headAt, () => []);
+  assert.equal(await has('ROWSHR/rows-backend', 40, 'h40'), false, 'only start notices: not reviewed');
+  assert.equal(await has('ROWSHR/rows-backend', 41, 'h41'), true);
+  assert.equal(await has('ROWSHR/rows-backend', 42, 'h42'), false, 'a newer start notice does not carry an older result forward');
 });

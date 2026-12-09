@@ -64,9 +64,23 @@ export const headAtOf = (gh: Gh): HeadAt => async (repoFull, head) => {
   }
 };
 
+// A QA say that only announces work ("Started QA review of #2328…", "Re-reviewing #1821 at d034c35…", "Being reviewed now", "QA is checking this head…",
+// "Review started.", "New push on #2084 (…). Re-reviewing just the new commits now.", "Can't re-review #1980 at 054a566 yet.") is not proof; only a result say is
+// (QA, Dec 9 2026 5:19 PM ET). Its first or last sentence, links read as their text, opens with an in-progress review verb, says a review started, or says it can't review yet.
+const IN_PROGRESS = /^(?:also\b[\s:]*|qa\s+(?:is\s+)?|still\s+|now\s+|i'?m\s+|i\s+am\s+)*(?:start(?:ed|ing)?\b|re-?reviewing\b|reviewing\b|re-?checking\b|checking\b|looking\s+(?:at|into)\b|picking\s+up\b|being\s+reviewed\b)/i;
+const REVIEW_STARTED = /\b(?:re-?)?review\b[^.;:]{0,60}\b(?:has\s+)?started\b/i;
+const NOT_YET = /^can(?:'|no)?t\s+(?:re-?)?(?:review|check)\b/i;
+/** True when a QA say only announces a review (started, under way, or not possible yet) rather than giving its result. */
+export function isStartNotice(text: string): boolean {
+  const plain = String(text ?? '').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').trim();
+  const sentences = plain.split(/(?<=[.!?])\s+|\n+/).map((x) => x.trim()).filter(Boolean);
+  const ends = [...new Set([sentences[0] ?? '', sentences[sentences.length - 1] ?? ''])];
+  return ends.some((x) => IN_PROGRESS.test(x) || REVIEW_STARTED.test(x) || NOT_YET.test(x));
+}
+
 /**
  * QA has proof for a PR head when a qa_reviews row covers it, a drafted review of the PR is on the board, or QA said something on the PR
- * (ab say --ref pr:<repo>/<n>, mypr:<repo>/<n> or the PR link) at or after the head commit's time.
+ * (ab say --ref pr:<repo>/<n>, mypr:<repo>/<n> or the PR link) at or after the head commit's time, and that say is a result, not a start notice.
  */
 export const qaProofOf = (db: DatabaseSync | null, headAt: HeadAt, records: (repoFull: string, pr: number) => { sha: string }[] = qaRecordsOf): HasProof => {
   let says: Map<string, number> | null = null; // repo#n -> newest QA say (ms), read once per pass
@@ -74,6 +88,7 @@ export const qaProofOf = (db: DatabaseSync | null, headAt: HeadAt, records: (rep
     if (!says) {
       says = new Map();
       for (const n of db ? allPosts(db, { bot: 'QA', kinds: ['notice'] }) : []) {
+        if (isStartNotice(n.text ?? '')) continue;
         const k = prOf(n.link), t = Date.parse(n.at);
         if (k && !Number.isNaN(t) && t > (says.get(k) ?? -1)) says.set(k, t);
       }
