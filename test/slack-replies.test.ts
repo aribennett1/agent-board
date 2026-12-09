@@ -153,3 +153,20 @@ test('a read that throws is retried, and one that keeps throwing stops the pass 
   assert.deepEqual(await checkSlackReplies(db, NOW, deps), []);
   assert.equal(calls, 3, 'the first thread is tried three times, then the pass stops');
 });
+
+test('missing_scope on a DM is reported once with the scope to add, then DMs are skipped until the retry window passes', async () => {
+  const e = setup([{ ts: `${Number(POSTED) + 600}`, user: 'UALICE0001', text: 'Yes' }]);
+  const row = e.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string };
+  const doc = JSON.parse(row.json);
+  doc.decisions[0].slack_posted.channel = 'D0FAKEDM01';
+  e.db.prepare("UPDATE ui_doc SET json = ? WHERE key = 'board'").run(JSON.stringify(doc));
+  e.setRespond({ ok: false, error: 'missing_scope' });
+  const tok = 'xoxb-scope-test-token';
+  assert.deepEqual(await e.check(NOW, tok), []);
+  assert.equal(e.calls.length, 1);
+  assert.deepEqual(await e.check(new Date(NOW.getTime() + 600_000), tok), []);
+  assert.equal(e.calls.length, 1, 'skipped inside the retry window');
+  e.setRespond(null);
+  assert.deepEqual(await e.check(new Date(NOW.getTime() + 7 * 3_600_000), tok), ['planner-rows-9001-slack'], 'read again after the window');
+  assert.equal(e.calls.length, 2);
+});

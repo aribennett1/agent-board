@@ -59,6 +59,14 @@ async function selfOf(token: string, fetchImpl: SlackFetch): Promise<string | nu
 
 let saidOff = false;
 
+// A token without the history scope for a channel kind (DMs need im:history, group DMs mpim:history) gets missing_scope on every
+// read there. One report names the scope to add, then that kind is skipped for SCOPE_RETRY_MS so it stops failing every check;
+// after the scope is added (and the Slack app reinstalled) the next retry reads those threads again (Dec 9 2026: Planner's DM to
+// Alex Glover, planner-rows-6296-slack-alex-dev-merge, failed because SLACK_USER_TOKEN has channels/groups:history but not im:history).
+export const SCOPE_RETRY_MS = 6 * 3_600_000;
+const scopeGaps = new Map<string, number>();
+const scopeFor = (channel: string) => (channel.startsWith('D') ? 'im:history' : channel.startsWith('G') ? 'mpim:history' : 'channels:history');
+
 const clip = (s: unknown) => {
   const t = String(s ?? '').replace(/\s+/g, ' ').trim();
   return t.length <= TEXT_CLIP ? t : `${t.slice(0, TEXT_CLIP - 1).trimEnd()}…`;
@@ -90,6 +98,9 @@ export async function checkSlackReplies(db: DatabaseSync, now: Date, deps: Slack
     const bot = p?.by ?? d?.raised_by;
     if (!p?.ts || !p.channel || !isBoardBot(bot) || now.getTime() - Number(p.ts) * 1000 > MAX_AGE_MS) continue;
     const root = String(d?.slack?.thread_ts || p.thread_ts || p.ts);
+    const scope = scopeFor(String(p.channel));
+    const gapAt = scopeGaps.get(`${deps.token}|${scope}`);
+    if (gapAt !== undefined && now.getTime() - gapAt < SCOPE_RETRY_MS) continue;
     const seen = (db.prepare('SELECT last_ts FROM slack_reply_seen WHERE card_id = ?').get(d.id) as { last_ts: string } | undefined)?.last_ts ?? p.ts;
     let msgs: Json[] = [];
     try {
@@ -98,6 +109,13 @@ export async function checkSlackReplies(db: DatabaseSync, now: Date, deps: Slack
         const r = await fetchImpl(url, { method: 'GET', headers: { Authorization: `Bearer ${deps.token}` } });
         return { r, j: r.ok ? await r.json() : null };
       }, deps.retryDelaysMs, () => true);
+      if (j?.error === 'missing_scope') {
+        const first = !scopeGaps.has(`${deps.token}|${scope}`);
+        scopeGaps.set(`${deps.token}|${scope}`, now.getTime());
+        console.error(`slack-replies: the Slack token lacks ${scope}, so replies in ${d.id}'s thread (and others like it) are not watched; retrying in 6 h`);
+        if (first) void reportFailure(db, { kind: 'slack-replies', ref: `scope:${scope}`, error: `missing_scope: the Slack token needs ${scope} to watch replies there; add it to the Slack app's user scopes and reinstall`, detail: `first card: ${d.id}` });
+        continue;
+      }
       if (!j?.ok) {
         console.error(`slack-replies: could not read the thread for ${d.id}: ${j?.error ?? `HTTP ${r.status}`}`);
         void reportFailure(db, { kind: 'slack-replies', ref: d.id, error: j?.error ?? `HTTP ${r.status}` });
