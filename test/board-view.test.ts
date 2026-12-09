@@ -201,6 +201,17 @@ test('a stuck card about another item never shows that item\'s answer as already
   assert.equal(v.decisions[0].already_decided, undefined);
 });
 
+test('a Slack draft with a new message is a new ask, not the earlier Send (ROWS-6384 follow-up showed Planner\'s Dec 8 Send, Dec 9 2026)', () => {
+  const q = 'Send this message to #rowsone-product?';
+  const draft = (text: string) => ({ kind: 'slack_draft', question: q, group: 'ROWS-6384', card_ref: 'https://linear.app/x/ROWS-6384', slack: { channel_id: 'C1', channel: '#rowsone-product', text } });
+  const sent = answered('planner-noah-pay-date', { ...draft('First question, A or B?'), slack_posted: { channel: 'C1', ts: '1.2', via: 'board' } });
+  const followUp = liveView({ ...BOARD, decisions: [sent, card('engineer-midnight-paydate', draft('Follow-up: OK with Wednesday?'))], asks: [], details: {} });
+  assert.deepEqual(followUp.decisions.map((d: any) => d.id), ['engineer-midnight-paydate']);
+  assert.equal(followUp.decisions[0].already_decided, undefined);
+  const repeat = liveView({ ...BOARD, decisions: [sent, card('engineer-same-ask', draft('First  question, A or B?'))], asks: [], details: {} });
+  assert.equal(repeat.decisions[0].already_decided.answer, 'A');
+});
+
 test('done pages per bot carry everything their topics render, newest first', () => {
   const qa = doneView(BOARD, { bot: 'QA' });
   assert.deepEqual(qa.topics, ['decision:qa-finished']);

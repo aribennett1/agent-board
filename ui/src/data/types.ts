@@ -147,7 +147,7 @@ export type Decision = {
   ref?: string;
   slack?: SlackDraft;
   // Where the board posted his Send (via "board"), or where a bot says it posted the message some other way.
-  slack_posted?: { channel: string; ts: string; permalink?: string; via?: "board" };
+  slack_posted?: { channel: string; ts: string; permalink?: string; via?: "board"; text?: string };
   // The board's last Send failed: the message is shown on the card, which stays open for another tap.
   slack_error?: { message: string; at: string; maybe_posted?: boolean };
   // A GitHub comment card the board posted itself (via "board"): where it is on GitHub. send_error: the last Post failed; the card stays open.

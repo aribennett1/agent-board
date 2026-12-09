@@ -330,6 +330,13 @@ export type { Ask };
 
 const normQ = (s: unknown) => String(s ?? "").trim().toLowerCase().replace(/\s+/g, " ");
 
+/** A Slack draft asks "Send this message?" and the message is the question: two drafts are the same ask only when they
+ * carry the same message to the same channel. Engineer's Dec 9 follow-up in the ROWS-6384 thread showed Planner's Dec 8
+ * Send as "You already decided" (Eric, Dec 9 2026). */
+const sameSlackMessage = (p: Decision, d: Decision) =>
+  p.kind === "slack_draft" && d.kind === "slack_draft" && !!d.slack?.text && p.slack?.channel_id === d.slack.channel_id &&
+  [p.slack?.text, p.slack_posted?.text].some((t) => normQ(t) === normQ(d.slack!.text));
+
 /** An earlier answered card that asked `d`'s question about the same item, shown as "You already decided X". Cards that
  * link different items (card_ref) are different questions even with the same words: the script's stuck cards all ask
  * "How should Engineer's stuck item be handled?", and #1758's card showed #1838's answer (Eric, Dec 4 2026). */
@@ -337,7 +344,9 @@ export function priorDecision(d: Decision, all: Decision[]): AlreadyDecided | un
   const p = all.find((p) => p.id !== d.id && p.answer &&
     ((p.group && d.group && p.group === d.group) || (!d.group && !p.group)) &&
     (!p.card_ref || !d.card_ref || p.card_ref === d.card_ref) &&
-    (normQ(p.question) === normQ(d.question) || (p.title && d.title && normQ(p.title) === normQ(d.title))) &&
+    (d.kind === "slack_draft" || p.kind === "slack_draft"
+      ? sameSlackMessage(p, d)
+      : normQ(p.question) === normQ(d.question) || (p.title && d.title && normQ(p.title) === normQ(d.title))) &&
     (!d.sha || !p.sha || sameSha(d.sha, p.sha)));
   return p?.answer ? { answer: choiceText(p.answer), source: p.title ?? "earlier card", at: p.answer.answered_at } : undefined;
 }
