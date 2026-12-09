@@ -23,6 +23,7 @@ export { ACT_HEADER, ACT_PROOF, FYI_HEADER, WAKE_OF, wakeOf, withWake, type Wake
 //        pr.watch                                                           comments and reviews from teammates / Bugbot on Eric's PRs, and failed checks
 //        pr.attention                                                       legacy (src/attention.ts was retired; old logged wakes still read)
 //        pr.review_push                                                     new commits on a PR QA reviews: refresh the draft review
+//        pr.opened                                                          one of Eric's PRs was opened or reopened: QA reviews it
 //        slack.reply                                                        a product reply in a thread the bot posted
 //        board.nudge                                                        Eric pressed Nudge: it asks the bot to act now
 //        resource.alert, task.answered, task.message                        untracked: no per-item proof exists for them

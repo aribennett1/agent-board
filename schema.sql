@@ -360,6 +360,18 @@ CREATE TABLE IF NOT EXISTS review_push_seen (
   PRIMARY KEY (repo, pr)
 );
 
+-- Eric's open PRs QA was told about (src/pr-opened-watch.ts): state 'open' while GitHub lists the PR open, 'closed' once it is gone (a reopen is then a new open).
+-- how: opened | reopened | catch_up (the one-time first-run wake for a draft with no QA proof) | seeded (open at first run, not woken).
+CREATE TABLE IF NOT EXISTS pr_opened_seen (
+  repo TEXT NOT NULL,
+  pr INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('open', 'closed')),
+  how TEXT NOT NULL,
+  head_sha TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (repo, pr)
+);
+
 -- Product Slack threads the reply checker has read (src/slack-replies.ts): last_ts is the newest reply already handed to the posting bot.
 CREATE TABLE IF NOT EXISTS slack_reply_seen (
   card_id TEXT PRIMARY KEY,

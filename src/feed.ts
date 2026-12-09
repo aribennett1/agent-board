@@ -233,7 +233,7 @@ const hasOpen = (d: Json) => comments(d).some((c) => c?.status !== 'posted' && c
 const hasTurn = (d: Json) => comments(d).some(findingOnEricsTurn);
 
 /** The stored QA drafts (board.reviews), [] when there are none. */
-function boardReviews(db: DatabaseSync): Json[] {
+export function boardReviews(db: DatabaseSync): Json[] {
   const row = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
   let reviews: unknown = [];
   try { reviews = row ? hydrateRows(JSON.parse(row.json))?.reviews : []; } catch { reviews = []; }

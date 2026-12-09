@@ -15,6 +15,7 @@ import { makeRewakeSend, startRewakeTimer } from './rewake.ts';
 import { completeAckedWakes, retryFailedWakes, shabbosGate } from './bot-wake.ts';
 import { makePrWatchSend, startPrWatchTimer } from './pr-watch.ts';
 import { makeReviewPushSend, startReviewPushTimer } from './review-push-watch.ts';
+import { makePrOpenedSend, startPrOpenedTimer } from './pr-opened-watch.ts';
 import { loadSlackToken, makeSlackReplySend, startSlackReplyTimer } from './slack-replies.ts';
 import { makeRunAb, mountUi, uiBuild, type UiOptions } from './ui-routes.ts';
 import { hideChangedDrafts, retireClosedDrafts } from './review-stale-drafts.ts';
@@ -231,6 +232,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   startPrWatchTimer(db, makePrWatchSend(db, { envFile }));
   // New commits on teammate PRs Eric is asked to review: one batched QA wake per tick, once per head SHA (src/review-push-watch.ts). AB_REVIEW_PUSH_WATCH=0 turns it off.
   { const runAb = makeRunAb(cfg.dbPath); startReviewPushTimer(db, makeReviewPushSend(db, { envFile }), { hide: (repo, pr, sha) => hideChangedDrafts({ db, runAb }, repo, pr, sha), retire: (repo, pr, state) => retireClosedDrafts({ runAb }, repo, pr, state) }); }
+  // Eric's PRs opened or reopened (and, once at first run, his open PRs QA has no proof for): one QA wake per open (src/pr-opened-watch.ts). AB_PR_OPENED_WATCH=0 turns it off.
+  startPrOpenedTimer(db, makePrOpenedSend(db, { envFile }));
   // Replies to product Slack threads a bot posted in: wakes that bot. Reads with SLACK_USER_TOKEN, else AB_SLACK_BOT_TOKEN; off with neither, and Eric's own messages never wake a bot (src/slack-replies.ts).
   startSlackReplyTimer(db, { token: loadSlackToken(), send: makeSlackReplySend(db, { envFile }) });
   // Post answers the board could not finish (restart mid-post, a board write that failed): adopt or post, QA only on failure (src/review-auto-post.ts).
