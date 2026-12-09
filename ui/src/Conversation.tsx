@@ -76,6 +76,8 @@ export type Answerers = {
   onAnswerPlan: (itemKey: string, label: string, text: string, toBot?: string) => Promise<boolean>;
   onAnswerDecision: (d: Decision, pick: AppChoice, toBot?: string) => void;
   onAnswerFinding?: OnAnswerFinding;
+  /** A plain note on a topic's item, for a topic with no open question left (answered, or still counted as his turn). */
+  onMessage?: (itemKey: string, text: string, toBot?: string) => Promise<boolean>;
 };
 
 /** Home keeps DecisionCard actions (priority, explain, not relevant) on decision questions. */
@@ -443,7 +445,8 @@ function TopicCard({ t, a, onOpen, sent, sentTo, markSent, holds, brief, detail,
   ].filter((s): s is string => Boolean(s?.trim()));
   const showSummary = Boolean(t.summary) && !summaryCoveredByBody(t.summary!, shownBodies);
   const ballText = open.length ? "Your turn" : t.ball === "Done" ? "Done" : t.ball === "You" ? "Assistant" : t.ball;
-  const openTopic = () => onOpen(t.keys.find((k) => k === t.key) ?? t.keys[0]);
+  const topicKey = t.keys.find((k) => k === t.key) ?? t.keys[0];
+  const openTopic = () => onOpen(topicKey);
   const bodyJsx = (
     <>
       {showSummary && <p className="topic-summary">{t.summary}</p>}
@@ -467,6 +470,11 @@ function TopicCard({ t, a, onOpen, sent, sentTo, markSent, holds, brief, detail,
         </div>
       )}
       {open.length === 0 && <p className="topic-status">{t.ball === "You" ? "Assistant has your answers." : t.statusLine}</p>}
+      {/* Nothing left to press on the card (answered, or held as just sent): he can still write to its bot (Dec 9 2026,
+          "It's showing me a card that I can't do anything with"). */}
+      {open.length === 0 && a.onMessage && (
+        <NoteBox draftKey={`${t.key}#reply`} label={`Reply to ${t.raisedBy ?? "the assistant"}`} button="Send" onSend={(text) => a.onMessage!(topicKey, text, t.raisedBy)} />
+      )}
       {open.length > 0 && (
         <section className="your-turn" aria-label={`Your turn on ${t.label}`}>
           <h4>

@@ -84,6 +84,16 @@ test('waiting:eric on an answered card puts the card back on Home and In flight 
   assert.deepEqual(e.inFlight().filter((x) => x.state === 'you'), []);
 });
 
+test('waiting:eric with a --question keeps an answered card closed: the question alone is his turn (ROWS-5016, Dec 9 2026)', async () => {
+  const e = await answered();
+  const r = e.cli('reply', 'decision:grok-rings-card', 'One more thing on the rings.', '--status', 'waiting:eric',
+    '--question', 'Green or gray rings?', '--option', 'Green', '--option', 'Gray', '--context', 'The ring color for a missing review.');
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).reopened, undefined);
+  assert.equal(e.card().answer.custom_text, 'Only for my PRs', 'his answer stays, so the card is not asked twice');
+  assert.equal(e.card().reopened, undefined);
+});
+
 test('old waiting:eric tags already in a thread never reopen an answered card', () => {
   const d = { id: 'old', title: 'Old card', question: 'Q?', options: [], created_at: '2026-11-30T10:00:00.000Z', answer: { answer: 'a', answered_at: '2026-11-30T11:00:00.000Z' } };
   const details = { 'decision:old': { thread: [{ from: 'bot', at: '2026-12-01T09:00:00.000Z', text: 'x', status: 'waiting:eric' }] } };

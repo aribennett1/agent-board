@@ -977,39 +977,35 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
     openFocus(`${key.slice(0, i)}/${key.slice(i + 1)}`);
   };
   const [, setConvoTick] = useState(0);
+  // Sends a note on an item and keeps it in this browser until the server has it (`mine` is what is remembered).
+  const noteOnItem = async (key: string, msg: string, toBot?: string, mine: { text: string; reply?: string } = { text: msg }) => {
+    const ref = itemIndex[key]?.ref;
+    if (!ref) return false;
+    const ok = await sendNote(ref, msg, toBot);
+    if (ok) {
+      rememberMyNote(key, { at: new Date().toISOString(), ...mine });
+      setConvoTick((n) => n + 1);
+    }
+    return ok;
+  };
   // A plan question answered on its own (t103u): "PROJ-2512 Q3: his words", sent as an item message.
   const answeredPlans = useRef(new Set<string>());
   const answerPlan = async (key: string, label: string, text: string, toBot?: string) => {
-    const ref = itemIndex[key]?.ref;
-    if (!ref) return false;
     const guard = `${key}|${label}`;
     if (answeredPlans.current.has(guard)) return false;
     answeredPlans.current.add(guard);
     const prefix = key.startsWith("ticket:") ? `${key.slice(7)} ` : "";
-    const msg = `${prefix}${label}: ${text}`;
-    const ok = await sendNote(ref, msg, toBot);
-    if (ok) {
-      rememberMyNote(key, { at: new Date().toISOString(), text: msg });
-      setConvoTick((n) => n + 1);
-    } else {
-      answeredPlans.current.delete(guard);
-    }
+    const ok = await noteOnItem(key, `${prefix}${label}: ${text}`, toBot);
+    if (!ok) answeredPlans.current.delete(guard);
     return ok;
   };
   const answeredThreads = useRef(new Set<string>());
   const answerThread = async (key: string, q: ReplyQuestion, text: string, toBot?: string) => {
-    const ref = itemIndex[key]?.ref;
-    if (!ref) return false;
     const guard = `${key}|${q.id}`;
     if (answeredThreads.current.has(guard)) return false;
     answeredThreads.current.add(guard);
-    const ok = await sendNote(ref, `Answer to "${q.text}": ${text}`, toBot);
-    if (ok) {
-      rememberMyNote(key, { at: new Date().toISOString(), text, reply: q.id });
-      setConvoTick((n) => n + 1);
-    } else {
-      answeredThreads.current.delete(guard);
-    }
+    const ok = await noteOnItem(key, `Answer to "${q.text}": ${text}`, toBot, { text, reply: q.id });
+    if (!ok) answeredThreads.current.delete(guard);
     return ok;
   };
 
@@ -1043,7 +1039,13 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
                 <CardSvg src={d.svg} />
                 <CardVideo src={d.video} />
                 <p className="panel-empty">Answered: {String(d.answer.answer_label ?? d.answer.answer)}</p>
-                <ItemDetails detail={details[detailKey("decision", d.id)]} actions={[]} onSend={(t) => sendNote(decisionItem(d), t)} />
+                <ItemDetails
+                  detail={details[detailKey("decision", d.id)]}
+                  itemKey={detailKey("decision", d.id)}
+                  asks={(board.asks ?? []).filter((a) => a.item_key === detailKey("decision", d.id))}
+                  actions={[]}
+                  onSend={(t) => sendNote(decisionItem(d), t)}
+                />
               </>
             ) : (
               <ErrorBoundary name={`card:${d.id}`}>
@@ -1168,6 +1170,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
               onOpen={openItem}
               onAnswerThread={answerThread}
               onAnswerPlan={answerPlan}
+              onMessage={noteOnItem}
               onAnswerDecision={choose}
               onAnswerFinding={answerFinding}
               chrome={{

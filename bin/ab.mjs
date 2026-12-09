@@ -1853,7 +1853,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   }
   all[key] = { ...(all[key] ?? {}), thread: [...prior, entry], updated_at: at };
   f.b.details = all;
-  const reopened = reopenForEric(f.b, card, status, at);
+  const reopened = reopenForEric(f.b, card, status, at, entry.question);
   const u = save(f, f.b); const live = await waitServed((b) => b.updated_at === u);
   log({ op: "reply", key, at, reopened, image: entry.image, video: entry.video, question: entry.question?.id }, { text: entry.text });
   console.log(JSON.stringify({ ok: true, live, key, at, ...(reopened ? { reopened: true } : {}), replies: all[key].thread.length, image: entry.image, video: entry.video, question: entry.question?.id }));

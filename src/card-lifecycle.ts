@@ -341,9 +341,11 @@ export function replyStatusError(d: Json | null | undefined, status: unknown, qu
  * A bot reply tagged waiting:eric on an answered card puts the card back on his turn (Home and In flight) at `at`: the old
  * answer moves to reopened.answer, its asks are retired (retireAnswerAsks) and updated_at / reraised_at move so an older
  * answer or claim never closes the card again. His next answer closes it as usual. Only new replies do this, never history.
+ * A reply that asks a question (`question`) never reopens: the question is already his turn, and a reopen asked the same
+ * thing twice on one card, where answering the question left the card open (ROWS-5016, Dec 9 2026).
  */
-export function reopenForEric(board: Json, d: Json | undefined, status: unknown, at: string): boolean {
-  if (!d?.answer || d.superseded_by || str(status).toLowerCase() !== 'waiting:eric') return false;
+export function reopenForEric(board: Json, d: Json | undefined, status: unknown, at: string, question?: unknown): boolean {
+  if (!d?.answer || d.superseded_by || question || str(status).toLowerCase() !== 'waiting:eric') return false;
   d.reopened = { at, answer: d.answer };
   delete d.answer;
   delete d.settled;

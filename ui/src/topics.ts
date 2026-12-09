@@ -85,7 +85,17 @@ type Labels = Record<string, { label: string; link?: string }>;
 const byAt = <T extends { at: string }>(a: T, b: T) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0);
 export const qLabelOf = (text: string) => /^(?:[A-Z]+-\d+\s+)?(Q\d+[a-z]?)\b\s*(?:[:.=]|$)/i.exec(text.trim())?.[1]?.toUpperCase().replace(/^Q(\d+)([A-Z]?)$/, (_, n, l) => `Q${n}${l.toLowerCase()}`);
 const CLARIFY = /\?|\bwhat (?:do|does) (?:you|it|this) mean\b|\bexplain\b|\bdon'?t (?:understand|know what)\b|\bnot (?:entirely )?sure\b|\bwhat on earth\b|\bconfus/i;
-export const isClarifying = (text: string) => CLARIFY.test(text.replace(/https?:\/\/\S+/gi, "").replace(/^(?:[A-Z]+-\d+\s+)?Q\d+[a-z]?\s*[:.]\s*/i, ""));
+// A clarifying reply is short, or only questions. A longer reply that also says what to do is an answer, even with a
+// "?" in it (Eric, Dec 9 2026: "Yes we should make the new job primary ... does that make sense? Or even better just call
+// the rehire existing flow" stayed open on ROWS-5016 and the card sat on his turn with nothing to press).
+const CLARIFY_MAX = 200;
+const onlyQuestions = (t: string) => t.split(/(?<=[.!?])\s+/).every((s) => !s.trim() || s.trim().endsWith("?"));
+// His words in a thread answer, without the 'Answer to "<question>":' the reply thread puts in front.
+const answerWords = (text: string) => text.replace(/^Answer to "[^"]*":\s*/, "");
+export const isClarifying = (text: string) => {
+  const t = answerWords(text).replace(/https?:\/\/\S+/gi, "").replace(/^(?:[A-Z]+-\d+\s+)?Q\d+[a-z]?\s*[:.]\s*/i, "").trim();
+  return CLARIFY.test(t) && (t.length <= CLARIFY_MAX || onlyQuestions(t));
+};
 // Only a reply that opens with "Got it" / "Got your" counts as an acknowledgement of an answer.
 const ACK = /^\s*\**\s*got (?:it|your)\b/i;
 // "Q1–Q5", "Q1-Q5", "Q2 and Q3", "Q4": the labels a bot acknowledgement covers.
@@ -176,7 +186,7 @@ export function buildTopics(
       if (label) seenLabels.add(label);
       const replies = tAsks.filter((a) => a.reply_to === q.id && !isClarifying(a.text));
       const viaLabel = label ? answerFor(label, e.at) : null;
-      const reply = replies.length ? replies[replies.length - 1].text.replace(/^Answer to "[^"]*":\s*/, "") : viaLabel;
+      const reply = replies.length ? answerWords(replies[replies.length - 1].text) : viaLabel;
       if (reply) answered.push({ uid: `${e.key}#${q.id}`, label, text: q.text, answer: reply });
       else
         open.push({
