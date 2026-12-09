@@ -5,15 +5,17 @@ import { errText, ghRun } from './gh.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { addNote, addTask, deliver, getTask, setState, tx, type Clock, type Sender, type Wake } from './board.ts';
+import { addNote, addTask, deliver, expireStaleOpenWakes, getTask, setState, tx, type Clock, type Sender, type Wake } from './board.ts';
 
 /** args 'shell' = run cmd through sh (push wrapper). */
 export type Runner = (cmd: string, args: string[] | 'shell', cwd: string) => { code: number; out: string };
 export type SdmEntry = { result: string; reason: string };
-export type Status = 'pushed' | 'up_to_date' | 'conflict' | 'check_failed' | 'push_failed' | 'local_commits' | 'skipped' | 'error';
+export type Status = 'pushed' | 'up_to_date' | 'conflict' | 'check_failed' | 'push_failed' | 'skipped' | 'error';
 export type Result = { branch: string; base?: string; status: Status; sha?: string; files?: string[]; check?: string; output?: string; worktree?: string; sdm?: SdmEntry };
 
 export const TASK = 'dev-merge';
+/** An open dev_merge wake younger than this absorbs a new report; an older one is closed and a new wake goes out. */
+export const DEV_MERGE_WAKE_ABSORB_MS = 2 * 3_600_000;
 /** Append-only log written by hooks/bin/push --scheduled-dev-merge. */
 export const DEFAULT_SDM_LOG = '/home/box/.local/state/eric-hooks/scheduled-dev-merge.jsonl';
 
@@ -113,8 +115,9 @@ const withBase = (cmd: string, base: string) => cmd.replaceAll('{base}', base);
 
 /**
  * Merge each PR's own base, origin/<base>, into its branch (in the existing bot worktree
- * if one has it checked out and is clean at origin; otherwise a temp worktree). On a
- * conflict, abort and report. Otherwise push (no force, no Pint/PHPStan/tests/CI/stamps).
+ * if one has it checked out and is clean at origin; otherwise a temp worktree, detached at
+ * origin/<branch> when the bot's copy has unpushed or uncommitted work). On a conflict,
+ * abort and report. Otherwise push (no force, no Pint/PHPStan/tests/CI/stamps).
  * Stacked PRs run root to leaf. When a branch is not cleanly up to date or pushed,
  * every branch stacked on it is skipped.
  */
@@ -168,26 +171,36 @@ export function devMerge(
     }
     let r: Result;
     let inUse: string | undefined;
+    /** Why the bot's own copy of the branch is left alone; set when the merge runs at origin/<branch> instead. */
+    let leftAlone: string | undefined;
     try {
-      // Never carry local commits: the worktree is always the local branch == origin/<branch>.
+      // Never carry local commits: the merge is always made on origin/<branch>, so only the clean base merge is pushed.
       if (run('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], o.repo).code !== 0) {
         git(['worktree', 'add', '-b', branch, wt, `origin/${branch}`], o.repo);
       } else if ((inUse = checkedOutAt(branch))) {
-        // Already checked out elsewhere (maybe o.repo itself): merge in place, but only into a clean tree sitting at origin/<branch>.
-        if (git(['status', '--porcelain'], inUse)) return { branch, base, status: 'skipped', output: `worktree ${inUse} has uncommitted changes, left untouched` };
-        if (git(['rev-parse', 'HEAD'], inUse) !== git(['rev-parse', `origin/${branch}`], o.repo)) {
+        // Checked out elsewhere (maybe o.repo itself): merge in place only into a clean tree sitting at origin/<branch>.
+        if (git(['status', '--porcelain'], inUse)) leftAlone = `worktree ${inUse} has uncommitted changes`;
+        else if (git(['rev-parse', 'HEAD'], inUse) !== git(['rev-parse', `origin/${branch}`], o.repo)) {
           const [behind, ahead] = git(['rev-list', '--left-right', '--count', `origin/${branch}...HEAD`], inUse).split(/\s+/);
-          return { branch, base, status: 'skipped', output: `worktree ${inUse} is not at origin/${branch} (ahead ${ahead} / behind ${behind}), left untouched` };
+          leftAlone = `worktree ${inUse} is not at origin/${branch} (ahead ${ahead} / behind ${behind})`;
         }
       } else {
         const ahead = Number(git(['rev-list', '--count', `origin/${branch}..refs/heads/${branch}`], o.repo));
-        if (ahead) return { branch, base, status: 'local_commits', output: `local commits not on remote (${ahead})` };
-        git(['worktree', 'add', wt, branch], o.repo);
-        git(['merge', '--ff-only', `origin/${branch}`], wt);
+        if (ahead) leftAlone = `local ${branch} has ${ahead} commit(s) not on origin`;
+        else {
+          git(['worktree', 'add', wt, branch], o.repo);
+          git(['merge', '--ff-only', `origin/${branch}`], wt);
+        }
       }
+      // Unpushed or uncommitted work is not skipped any more (Eric, Dec 9 2026 2:52 PM ET): merge the base into
+      // origin/<branch> in a detached temp worktree and push only that clean merge. The bot's copy is untouched;
+      // it pulls origin before its next push. Its own commits still go through their own push path.
+      if (leftAlone) git(['worktree', 'add', '--detach', wt, `origin/${branch}`], o.repo);
       // Fresh base tip: a parent pushed earlier in this run is what its child merges.
       git(['fetch', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`], o.repo);
-      r = { branch, base, ...(inUse ? mergeAndPush(inUse, branch, base, true) : mergeAndPush(wt, branch, base)) };
+      const inPlace = !!inUse && !leftAlone;
+      r = { branch, base, ...mergeAndPush(inPlace ? inUse! : wt, branch, base, { inPlace, detached: !!leftAlone }) };
+      if (leftAlone) r.output = [r.output, `${leftAlone}, left untouched; merged at origin/${branch} instead (pull before the next push)`].filter(Boolean).join('\n');
     } catch (e) {
       r = { branch, base, status: 'error', output: (e as Error).message };
     }
@@ -205,7 +218,7 @@ export function devMerge(
     if (!placed.has(branch)) results.push({ branch, base: baseOf(branch), status: 'error', output: 'PR bases form a cycle' });
   }
 
-  function mergeAndPush(wt: string, branch: string, base: string, inPlace = false): Omit<Result, 'branch'> {
+  function mergeAndPush(wt: string, branch: string, base: string, { inPlace = false, detached = false } = {}): Omit<Result, 'branch'> {
     const before = git(['rev-parse', 'HEAD'], wt);
     const m = run('git', ['merge', '--no-edit', `origin/${base}`], wt);
     if (m.code !== 0) {
@@ -225,7 +238,8 @@ export function devMerge(
       return res;
     };
     const hooks = o.hooksDir ?? join(resolve(wt, git(['rev-parse', '--git-common-dir'], wt)), 'eric-hooks', 'bin');
-    const pushLine = o.pushCmd ?? `'${join(hooks, 'push')}' --scheduled-dev-merge -u origin HEAD`;
+    // A detached temp worktree (the bot's copy has local work) names the branch in the refspec.
+    const pushLine = o.pushCmd ?? `'${join(hooks, 'push')}' --scheduled-dev-merge ${detached ? `origin HEAD:refs/heads/${branch}` : '-u origin HEAD'}`;
     if (!o.pushCmd && !existsSync(join(hooks, 'push'))) {
       return undo({ status: 'push_failed', output: `no push hook at ${join(hooks, 'push')}; pass --push-cmd to push without hooks` });
     }
@@ -249,7 +263,6 @@ const BODY: Record<Status, (r: Result, base: string) => string> = {
   conflict: (r, base) => `conflict merging origin/${base}, nothing pushed.\nfiles: ${r.files?.join(', ') || '(none listed)'}${r.output ? `\n${r.output}` : ''}`,
   check_failed: (r, base) => `check ${r.check} failed after merging origin/${base}, nothing pushed.\n${r.output}`,
   push_failed: (r) => `push failed.\n${r.output}`,
-  local_commits: (r) => `${r.output}, skipped, nothing pushed.`,
   skipped: (r) => `${r.output}, skipped, nothing pushed.`,
   error: (r) => `error: ${r.output}`,
 };
@@ -266,6 +279,9 @@ function report(db: DatabaseSync, results: Result[], o: Clock & { send: Sender }
     const now = o.now().toISOString();
     const events = (db.prepare('SELECT id FROM events WHERE task_id = ? AND processed_at IS NULL').all(TASK) as { id: number }[]).map((e) => e.id);
     db.prepare('UPDATE events SET processed_at = ? WHERE task_id = ? AND processed_at IS NULL').run(now, TASK);
+    // A recent open wake absorbs this report; an older one is closed first so it cannot swallow every later run
+    // (wake #205, Dec 8 3:48 PM ET, stayed open and hid the Dec 9 8:01 AM run's 12 skipped branches).
+    expireStaleOpenWakes(db, o, { task: TASK, olderThanMs: DEV_MERGE_WAKE_ABSORB_MS });
     if (db.prepare(`SELECT 1 FROM wakes WHERE task_id = ? AND bot = 'engineer' AND done_at IS NULL AND send_ok = 1`).get(TASK)) return null; // absorbed
     const cycle = getTask(db, TASK)!.cycle;
     const r = db.prepare('INSERT INTO wakes (task_id, bot, reason, event_ids, cycle, sent_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')

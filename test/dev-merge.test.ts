@@ -163,7 +163,11 @@ test('an unsafe base branch name is rejected before anything runs', () => {
   assert.throws(() => devMerge(f.db, { ...f.run, branches: ['clean'], repo: f.repo, base: '--evil' }), /invalid base branch/);
 });
 
-test('local branch with a commit not on origin → local_commits, nothing run, tip unchanged, one wake', () => {
+/** The fake push line for a merge made at origin/<branch> in the detached temp worktree. */
+const detachedPush = (f: ReturnType<typeof fixture>, branch: string) =>
+  `push ${join(realpathSync(f.dir), 'wt', branch)} --scheduled-dev-merge origin HEAD:refs/heads/${branch}`;
+
+test('local branch with a commit not on origin → merged at origin in a detached worktree and pushed; local tip untouched', () => {
   const f = fixture();
   git(f.repo, 'branch', 'clean', 'origin/clean');
   git(f.repo, 'checkout', '-q', 'clean');
@@ -171,14 +175,16 @@ test('local branch with a commit not on origin → local_commits, nothing run, t
   git(f.repo, 'checkout', '-q', 'dev');
   const tip = git(f.repo, 'rev-parse', 'clean');
   const { results, wake } = f.merge(['clean', 'conflict']);
-  assert.deepEqual(results.map((r) => r.status), ['local_commits', 'conflict']);
-  assert.equal(results[0].output, 'local commits not on remote (1)');
+  assert.deepEqual(results.map((r) => r.status), ['pushed', 'conflict']);
+  assert.match(results[0].output!, /local clean has 1 commit\(s\) not on origin, left untouched; merged at origin\/clean instead/);
   assert.equal(git(f.repo, 'rev-parse', 'clean'), tip);
-  assert.deepEqual(f.log(), []);
-  assert.equal(f.notes().length, 2);
-  assert.match(f.notes()[0].body, /^clean: local commits not on remote \(1\)/);
+  // The pushed merge is origin/clean + origin/dev only: the local commit is not in it.
+  assert.equal(git(f.repo, 'rev-parse', `${results[0].sha}^1`), git(f.repo, 'rev-parse', 'origin/clean'));
+  assert.equal(git(f.repo, 'rev-parse', `${results[0].sha}^2`), git(f.repo, 'rev-parse', 'origin/dev'));
+  assert.deepEqual(f.log(), [detachedPush(f, 'clean')]);
+  assert.ok(!existsSync(join(f.dir, 'wt', 'clean')));
+  assert.equal(f.notes().length, 1);
   assert.equal(wake?.bot, 'engineer');
-  assert.equal(f.sent.length, 1);
 });
 
 test('local branch behind origin with no extra commits → fast-forwarded, merged, pushed', () => {
@@ -334,30 +340,54 @@ test('branch checked out in another worktree, clean and at origin → merged in 
   assert.equal(git(wt, 'status', '--porcelain'), '');
 });
 
-test('in-use worktree with an untracked file → skipped, nothing touched', () => {
+test('in-use worktree with an untracked file → merged at origin instead, bot worktree untouched', () => {
   const f = fixture();
   const wt = inUseWorktree(f);
   const tip = git(wt, 'rev-parse', 'HEAD');
   writeFileSync(join(wt, 'scratch.txt'), 'mine\n');
-  const { results } = f.merge(['clean']);
-  assert.equal(results[0].status, 'skipped');
-  assert.match(results[0].output!, /has uncommitted changes, left untouched/);
-  assert.match(f.notes()[0].body, /^clean: worktree .* left untouched, skipped, nothing pushed\./);
+  const { results, wake } = f.merge(['clean']);
+  assert.equal(results[0].status, 'pushed');
+  assert.match(results[0].output!, /has uncommitted changes, left untouched; merged at origin\/clean instead \(pull before the next push\)/);
+  assert.equal(git(f.repo, 'rev-parse', `${results[0].sha}^1`), tip);
   assert.equal(git(wt, 'rev-parse', 'HEAD'), tip);
-  assert.deepEqual(f.log(), []);
+  assert.deepEqual(f.log(), [detachedPush(f, 'clean')]);
   assert.ok(existsSync(join(wt, 'scratch.txt')));
+  assert.equal(f.notes().length, 0);
+  assert.equal(wake, null);
 });
 
-test('in-use worktree with a local commit → skipped with ahead/behind, untouched', () => {
+test('in-use worktree with a local commit → merged at origin instead, local commit not pushed', () => {
   const f = fixture();
   const wt = inUseWorktree(f);
   commit(wt, 'local.txt', 'mine\n');
   const tip = git(wt, 'rev-parse', 'HEAD');
   const { results } = f.merge(['clean']);
-  assert.equal(results[0].status, 'skipped');
-  assert.match(results[0].output!, /is not at origin\/clean \(ahead 1 \/ behind 0\), left untouched/);
+  assert.equal(results[0].status, 'pushed');
+  assert.match(results[0].output!, /is not at origin\/clean \(ahead 1 \/ behind 0\), left untouched; merged at origin\/clean instead/);
+  assert.equal(git(f.repo, 'rev-parse', `${results[0].sha}^1`), git(f.repo, 'rev-parse', 'origin/clean'));
   assert.equal(git(wt, 'rev-parse', 'HEAD'), tip);
-  assert.deepEqual(f.log(), []);
+  assert.deepEqual(f.log(), [detachedPush(f, 'clean')]);
+});
+
+test('stack whose root has local work → root merged at origin, children still run (not skipped)', () => {
+  const f = fixture();
+  const wt = inUseWorktree(f, 'stack-a');
+  commit(wt, 'local.txt', 'mine\n');
+  const { results } = f.merge(['stack-a', 'stack-b'], { bases: { 'stack-b': 'stack-a', 'stack-a': 'dev' } });
+  assert.deepEqual(results.map((r) => [r.branch, r.status]), [['stack-a', 'pushed'], ['stack-b', 'up_to_date']]); // fake push: origin/stack-a did not move
+});
+
+test('a dev_merge wake older than 2 h no longer absorbs a new report: it is closed and a new wake goes out', () => {
+  const f = fixture();
+  const first = f.merge(['conflict']);
+  assert.ok(first.wake);
+  f.advance(3 * 3_600_000);
+  const second = f.merge(['conflict']);
+  assert.ok(second.wake && second.wake.id !== first.wake!.id);
+  assert.ok((f.db.prepare('SELECT done_at FROM wakes WHERE id = ?').get(first.wake!.id) as { done_at: string | null }).done_at);
+  // Under 2 h the open wake still absorbs.
+  f.advance(3_600_000);
+  assert.equal(f.merge(['conflict']).wake, null);
 });
 
 test('push failure in an in-use worktree → push_failed, worktree back at origin tip and clean', () => {

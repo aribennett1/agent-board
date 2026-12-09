@@ -187,11 +187,13 @@ function isRealWork(db: DatabaseSync, e: Event): boolean {
 /**
  * Closes open liveness wakes that have been sitting longer than STALE_OPEN_WAKE_MS, without sending a late re-wake.
  * planWake absorbs a new wake when an open send_ok wake exists for that task+bot; a days-old leftover would swallow every later wake.
- * Returns how many it closed.
+ * `only` narrows it to one task with its own age limit (dev-merge: 2 h, src/dev-merge.ts report). Returns how many it closed.
  */
-export function expireStaleOpenWakes(db: DatabaseSync, c: Clock): number {
-  const cutoff = ago(c, STALE_OPEN_WAKE_MS);
-  const rows = db.prepare(`SELECT id FROM wakes WHERE done_at IS NULL AND sent_at <= ?`).all(cutoff) as { id: number }[];
+export function expireStaleOpenWakes(db: DatabaseSync, c: Clock, only?: { task: string; olderThanMs: number }): number {
+  const cutoff = ago(c, only?.olderThanMs ?? STALE_OPEN_WAKE_MS);
+  const rows = (only
+    ? db.prepare(`SELECT id FROM wakes WHERE done_at IS NULL AND sent_at <= ? AND task_id = ?`).all(cutoff, only.task)
+    : db.prepare(`SELECT id FROM wakes WHERE done_at IS NULL AND sent_at <= ?`).all(cutoff)) as { id: number }[];
   const now = iso(c);
   for (const r of rows) giveUp(db, r.id, now);
   return rows.length;
