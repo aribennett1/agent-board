@@ -4,21 +4,27 @@ import type { DeliverOpts } from './deliver.ts';
 import { makeBotSend, NOTICE_TAIL, shabbosGate, wakeBot, type WakeEntry } from './bot-wake.ts';
 import { tx } from './board.ts';
 import { loadDbPath, loadReviewPushConfig, type ReviewPushConfig } from './config.ts';
+import { allPosts } from './bot-posts.ts';
 import { boardReviews, qaRecordsOf } from './feed.ts';
 import { reportFailure } from './failure-hook.ts';
 import { errText, ghRun, startPoller } from './gh.ts';
 import { prAuthors } from './pr-authors.ts';
 import { shaCovers } from './pr-status.ts';
-import { DEFAULT_TELEMETRY_DB } from './telemetry.ts';
+import { DEFAULT_TELEMETRY_DB, prOf } from './telemetry.ts';
 
 // Wakes QA (event pr.opened) once each time one of Eric's PRs opens, draft or not: his own and the ones he took over (src/pr-authors.json).
-// - Same machinery as the QA push watch (src/review-push-watch.ts): one batched act wake per tick through QA's own webhook (wakeBot), the same config
+// - Same machinery as the QA push watch (src/review-push-watch.ts): an act wake through QA's own webhook (wakeBot), the same config
 //   (repo, QA agent id, interval), the same Shabbos gate and poller. Reads GitHub only (`gh pr list --author`, one call per author).
+// - One wake per PR, opens and catch-up alike: one batched wake of 24 PRs reached QA cut off after #2328, the rest without title, draft or base (QA, Dec 9 2026 5:05 PM ET).
+//   Each PR's ledger row is written in its own wake's delivery transaction; the first failed send stops the pass and the rest retry next tick.
 // - pr_opened_seen holds each PR's state: 'open' while GitHub lists it, 'closed' once it is gone. A PR with no row, or a closed one that is listed again (a reopen),
-//   is an open: it wakes QA. Rows change only after the wake was delivered, so a failed delivery or a gh error retries next tick and a PR is never woken twice for one open.
+//   is an open: it wakes QA. A woken PR's row changes only after its wake was delivered, so a failed delivery or a gh error retries next tick and a PR is never woken twice for one open.
 //   A PR closed and reopened inside one interval (3 min) looks like it never closed and is not woken again.
-// - First run (no pr_watch_meta 'pr_opened_seeded:<repo>' marker): the PRs open right now are recorded as seeded and not woken, except the open PRs, drafts or not, QA has no proof for (no qa_reviews row covering the head, no drafted review on the board): those get one catch_up wake.
-//   The first run ends when its ledger write (rows and marker, one transaction) lands, so a restart never repeats the catch-up.
+// - First run (no pr_watch_meta 'pr_opened_seeded:<repo>' marker): the PRs open right now are recorded as seeded and not woken, except the open PRs, drafts or not, QA has no proof for (no qa_reviews row covering the head, no drafted review on the board): those get a catch_up wake.
+//   QA proof also counts an ab say by QA on the PR (pr:<repo>/<n>, mypr:<repo>/<n> or its link) at or after the head commit's time: QA proves reviews that way, and
+//   the first catch-up flagged all 24 open PRs for want of it (QA, Dec 9 2026 5:05 PM ET).
+//   A PR already in the ledger is not caught up again, so a retried first run wakes only the PRs whose wake failed. The first run ends when the marker lands,
+//   after every catch-up wake was delivered, so a restart never repeats the catch-up.
 
 type Json = Record<string, any>;
 
@@ -41,18 +47,48 @@ export type OpenedPayload = {
 };
 export type OpenedSend = (payload: OpenedPayload) => Promise<boolean>;
 /** True when QA already has a review on record for this PR head. */
-export type HasProof = (repoFull: string, pr: number, head: string) => boolean;
+export type HasProof = (repoFull: string, pr: number, head: string) => Promise<boolean>;
+/** The head commit's time (ISO), or null when GitHub could not say. */
+export type HeadAt = (repoFull: string, head: string) => Promise<string | null>;
 export type OpenedDeps = { gh?: Gh; send: OpenedSend; now?: () => Date; config?: ReviewPushConfig; hasProof?: HasProof; dryRun?: boolean };
 export type OpenedResult = { skipped?: 'shabbos'; seen: number; seeding: boolean; woke: OpenedPr[]; closed: number; failed: number; delivered: boolean };
 
 const LIMIT = 100;
 const defaultGh: Gh = (args) => ghRun(args, 'pr-opened-watch', 'pr list');
 
-/** QA has proof for a PR head when a qa_reviews row covers it or a drafted review of the PR is on the board. */
-export const qaProofOf = (db: DatabaseSync | null, records: (repoFull: string, pr: number) => { sha: string }[] = qaRecordsOf): HasProof => (repoFull, pr, head) => {
-  const repo = repoFull.split('/').pop();
-  if (db && boardReviews(db).some((d) => String(d.repo).split('/').pop() === repo && d.pr === pr)) return true;
-  return records(repoFull, pr).some((r) => shaCovers(r.sha, head));
+/** The head commit's committer time from GitHub; null (no say counts) when the lookup fails. */
+export const headAtOf = (gh: Gh): HeadAt => async (repoFull, head) => {
+  try { return (await gh(['api', `repos/${repoFull}/commits/${head}`, '--jq', '.commit.committer.date'])).trim() || null; } catch (e) {
+    console.error(`pr-opened-watch: could not read the time of ${head.slice(0, 7)}: ${errText(e)}`);
+    return null;
+  }
+};
+
+/**
+ * QA has proof for a PR head when a qa_reviews row covers it, a drafted review of the PR is on the board, or QA said something on the PR
+ * (ab say --ref pr:<repo>/<n>, mypr:<repo>/<n> or the PR link) at or after the head commit's time.
+ */
+export const qaProofOf = (db: DatabaseSync | null, headAt: HeadAt, records: (repoFull: string, pr: number) => { sha: string }[] = qaRecordsOf): HasProof => {
+  let says: Map<string, number> | null = null; // repo#n -> newest QA say (ms), read once per pass
+  const newestSay = (key: string) => {
+    if (!says) {
+      says = new Map();
+      for (const n of db ? allPosts(db, { bot: 'QA', kinds: ['notice'] }) : []) {
+        const k = prOf(n.link), t = Date.parse(n.at);
+        if (k && !Number.isNaN(t) && t > (says.get(k) ?? -1)) says.set(k, t);
+      }
+    }
+    return says.get(key);
+  };
+  return async (repoFull, pr, head) => {
+    const repo = repoFull.split('/').pop()!;
+    if (db && boardReviews(db).some((d) => String(d.repo).split('/').pop() === repo && d.pr === pr)) return true;
+    if (records(repoFull, pr).some((r) => shaCovers(r.sha, head))) return true;
+    const said = newestSay(`${repo}#${pr}`);
+    if (said === undefined) return false;
+    const at = Date.parse((await headAt(repoFull, head)) ?? '');
+    return !Number.isNaN(at) && said >= at;
+  };
 };
 
 const messageText = (prs: OpenedPr[]) => `${prs.length} of Eric's PR(s) to review:\n${prs.map((p) => `- #${p.number} ${p.title} ${p.url} (${p.reason === 'catch_up' ? 'open with no QA review yet' : p.reason}${p.draft ? ', draft' : ''}, head ${p.head_sha.slice(0, 7)}, base ${p.base})`).join('\n')}`;
@@ -86,12 +122,14 @@ export async function runPrOpenedWatch(db: DatabaseSync | null, deps: OpenedDeps
   const state = new Map(rows.map((r) => [r.pr, r.state]));
   const marker = `pr_opened_seeded:${cfg.repo}`;
   try { result.seeding = !db?.prepare('SELECT 1 FROM pr_watch_meta WHERE key = ?').get(marker); } catch { result.seeding = true; }
-  const hasProof = deps.hasProof ?? qaProofOf(db);
+  const hasProof = deps.hasProof ?? qaProofOf(db, headAtOf(gh));
   const how = new Map<number, string>();
   for (const p of open) {
     const n = Number(p.number);
     const prev = state.get(n);
-    const reason: OpenedReason | null = result.seeding ? (!hasProof(cfg.repo, n, String(p.headRefOid)) ? 'catch_up' : null) : prev === undefined ? 'opened' : prev === 'closed' ? 'reopened' : null;
+    const reason: OpenedReason | null = result.seeding
+      ? (prev === undefined && !(await hasProof(cfg.repo, n, String(p.headRefOid))) ? 'catch_up' : null)
+      : prev === undefined ? 'opened' : prev === 'closed' ? 'reopened' : null;
     how.set(n, reason ?? (result.seeding ? 'seeded' : 'open'));
     if (reason) result.woke.push({ number: n, url: String(p.url), title: String(p.title ?? ''), head_sha: String(p.headRefOid), base: String(p.baseRefName ?? ''), draft: !!p.isDraft, author: String(p.author?.login ?? ''), reason });
   }
@@ -100,27 +138,32 @@ export async function runPrOpenedWatch(db: DatabaseSync | null, deps: OpenedDeps
   result.closed = gone.length;
   if (deps.dryRun || !db) return result;
 
-  const record = () => tx(db, () => {
-    const up = db.prepare("INSERT INTO pr_opened_seen (repo, pr, state, how, head_sha, updated_at) VALUES (?, ?, 'open', ?, ?, ?) ON CONFLICT (repo, pr) DO UPDATE SET state = 'open', how = CASE WHEN pr_opened_seen.state = 'open' THEN pr_opened_seen.how ELSE excluded.how END, head_sha = excluded.head_sha, updated_at = excluded.updated_at");
-    for (const p of open) up.run(cfg.repo, Number(p.number), how.get(Number(p.number)) ?? 'open', String(p.headRefOid), at);
-    if (result.seeding) db.prepare('INSERT OR IGNORE INTO pr_watch_meta (key, value) VALUES (?, ?)').run(marker, at);
-    for (const n of gone) db.prepare("UPDATE pr_opened_seen SET state = 'closed', updated_at = ? WHERE repo = ? AND pr = ?").run(at, cfg.repo, n);
-  });
-  const write = () => {
-    try { record(); } catch (e) {
-      console.error(`pr-opened-watch: could not record: ${errText(e)}`);
-      void reportFailure(db, { kind: 'pr-opened-watch', ref: cfg.repo, error: e });
-    }
-  };
-  const changed = result.seeding || gone.length > 0 || open.some((p) => state.get(Number(p.number)) !== 'open');
-  if (!result.woke.length) { if (changed) write(); return result; }
+  const up = (p: Json) => db.prepare("INSERT INTO pr_opened_seen (repo, pr, state, how, head_sha, updated_at) VALUES (?, ?, 'open', ?, ?, ?) ON CONFLICT (repo, pr) DO UPDATE SET state = 'open', how = CASE WHEN pr_opened_seen.state = 'open' THEN pr_opened_seen.how ELSE excluded.how END, head_sha = excluded.head_sha, updated_at = excluded.updated_at")
+    .run(cfg.repo, Number(p.number), how.get(Number(p.number)) ?? 'open', String(p.headRefOid), at);
+  const byNumber = new Map(open.map((p) => [Number(p.number), p]));
+  for (const [i, p] of result.woke.entries()) {
+    const payload: OpenedPayload = { event: 'pr.opened', to_bot: 'QA', agent_id: cfg.agentId, repo: cfg.repo, text: messageText([p]), prs: [p], instruction: INSTRUCTION, read_more: 'ab context --bot QA' };
+    const items: WakeEntry[] = [{ key: `mypr:${repoName}/${p.number}`, kind: 'pr_opened', ref: `${repoName}#${p.number} ${p.reason === 'catch_up' ? 'is open with no QA review' : p.reason} (head ${p.head_sha.slice(0, 7)}): review it`, pr: `${repoName}#${p.number}`, link: p.url, label: `#${p.number} ${p.reason}`, sha: p.head_sha }];
+    const ok = await wakeBot({ db, kind: 'act', items, send: deps.send, payload, task: TASK, bot: 'qa', at, refs: [`#${p.number}@${p.head_sha.slice(0, 7)}:${p.reason}`], onDelivered: () => up(byNumber.get(p.number)!), okLine: `pr-opened-watch: woke QA for #${p.number} (${p.reason})`, failLine: `pr-opened-watch: QA's webhook did not accept the wake for #${p.number}; it and ${result.woke.length - i - 1} more PR(s) retry next tick` });
+    if (!ok) { result.failed++; break; }
+  }
+  result.delivered = result.woke.length > 0 && !result.failed;
 
-  const payload: OpenedPayload = { event: 'pr.opened', to_bot: 'QA', agent_id: cfg.agentId, repo: cfg.repo, text: messageText(result.woke), prs: result.woke, instruction: INSTRUCTION, read_more: 'ab context --bot QA' };
-  const items: WakeEntry[] = result.woke.map((p) => ({ key: `mypr:${repoName}/${p.number}`, kind: 'pr_opened', ref: `${repoName}#${p.number} ${p.reason === 'catch_up' ? 'is open with no QA review' : p.reason} (head ${p.head_sha.slice(0, 7)}): review it`, pr: `${repoName}#${p.number}`, link: p.url, label: `#${p.number} ${p.reason}`, sha: p.head_sha }));
-  const ok = await wakeBot({ db, kind: 'act', items, send: deps.send, payload, task: TASK, bot: 'qa', at, refs: result.woke.map((p) => `#${p.number}@${p.head_sha.slice(0, 7)}:${p.reason}`), okLine: `pr-opened-watch: woke QA for ${result.woke.length} PR(s)`, failLine: `pr-opened-watch: QA's webhook did not accept the wake; ${result.woke.length} PR(s) retry next tick` });
-  if (!ok) { result.failed++; return result; }
-  write();
-  result.delivered = true;
+  // The rest of the ledger: PRs not woken (seeded or still open), closed ones, and the first-run marker once every catch-up wake was delivered.
+  const woken = new Set(result.woke.map((p) => p.number));
+  const rest = open.filter((p) => !woken.has(Number(p.number)));
+  const mark = result.seeding && !result.failed;
+  if (!mark && !gone.length && !rest.some((p) => state.get(Number(p.number)) !== 'open')) return result;
+  try {
+    tx(db, () => {
+      for (const p of rest) up(p);
+      if (mark) db.prepare('INSERT OR IGNORE INTO pr_watch_meta (key, value) VALUES (?, ?)').run(marker, at);
+      for (const n of gone) db.prepare("UPDATE pr_opened_seen SET state = 'closed', updated_at = ? WHERE repo = ? AND pr = ?").run(at, cfg.repo, n);
+    });
+  } catch (e) {
+    console.error(`pr-opened-watch: could not record: ${errText(e)}`);
+    void reportFailure(db, { kind: 'pr-opened-watch', ref: cfg.repo, error: e });
+  }
   return result;
 }
 
@@ -147,7 +190,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   try { tel = new DatabaseSync(process.env.TELEMETRY_DB?.trim() || DEFAULT_TELEMETRY_DB, { readOnly: true }); } catch { /* no QA records */ }
   const records = (repoFull: string, pr: number) => { try { return (tel?.prepare('SELECT sha FROM qa_reviews WHERE repo = ? AND pr = ? GROUP BY sha').all(repoFull, pr) ?? []) as { sha: string }[]; } catch { return []; } };
   const cfg = loadReviewPushConfig();
-  const r = await runPrOpenedWatch(db, { config: cfg, dryRun: true, send: async () => false, hasProof: qaProofOf(db, records) });
+  const r = await runPrOpenedWatch(db, { config: cfg, dryRun: true, send: async () => false, hasProof: qaProofOf(db, headAtOf(defaultGh), records) });
   if (r.skipped) console.log(`quiet hours (${r.skipped}): nothing would run`);
   console.log(`${r.seen} open PR(s) of ${cfg.login}'s${r.seeding ? ' (first run: open PRs with no QA proof would wake QA)' : ''}`);
   for (const p of r.woke) console.log(`WAKE QA  #${p.number} [${p.reason}${p.draft ? ', draft' : ''}] ${p.title}\n         ${p.url}\n         head=${p.head_sha} base=${p.base} author=${p.author}`);
