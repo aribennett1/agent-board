@@ -710,6 +710,9 @@ export function Conversation({ topics, onOpen, briefs, details, chrome, reviewKe
       return next;
     });
   const live = topics.map((t) => ({ ...t, open: t.open.filter((q) => !holds(t)(q)) }));
+  // The list and the badge agree: a topic whose open questions are all just sent from here (badge "Assistant") leaves
+  // his turn list for In progress, as the count already does (Dec 9 2026: a card said "Assistant" yet was still listed).
+  const listed = topics.map((t, i) => (t.group === "you" && live[i].open.length === 0 ? { ...t, group: "progress" as const } : t));
   const card = (t: Topic, row?: boolean) => {
     const k = row ? reviewKey?.(t) : undefined;
     const qa = row ? { dev: k ? authorOf(k) : "–", pr: k?.number !== undefined ? `#${k.number}` : "–" } : undefined;
@@ -731,7 +734,7 @@ export function Conversation({ topics, onOpen, briefs, details, chrome, reviewKe
           open={live.filter((t) => nameOf(t) === n).reduce((c, t) => c + t.open.length, 0)}
           collapsed={collapsed.includes(n)}
           onToggle={() => toggle(n)}
-          topics={topics.filter((t) => nameOf(t) === n)}
+          topics={listed.filter((t) => nameOf(t) === n)}
           card={card}
           reviewKey={n === "QA" ? reviewKey : undefined}
         />

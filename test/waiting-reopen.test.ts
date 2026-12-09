@@ -26,8 +26,9 @@ const CARD = JSON.stringify({
 function setup() {
   const dbPath = join(mkdtempSync(join(tmpdir(), 'ab-waiting-')), 'board.db');
   const db = open(dbPath);
+  const up: Json[] = [];
   const app = createApp(db, { now: () => new Date() }, {
-    ui: { webhook: HOOK, dbPath, timeZone: 'UTC', fetchImpl: async () => ({ ok: true, status: 200 }) },
+    ui: { webhook: HOOK, dbPath, timeZone: 'UTC', fetchImpl: async (_u: string, init: any) => (up.push(JSON.parse(init.body)), { ok: true, status: 200 }) },
   } as any);
   const env = { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1', AB_FILE: '' };
   const cli = (...args: string[]) => spawnSync(process.execPath, ['bin/ab.mjs', ...args], { env, encoding: 'utf8' });
@@ -38,7 +39,11 @@ function setup() {
   const board = () => JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as any).json) as Json;
   const card = () => (board().decisions as Json[]).find((d) => d.id === 'grok-rings-card')!;
   const inFlight = () => taskTable({ now: new Date(), decisions: board().decisions, details: board().details ?? {}, mine: [], planner: [], targets: [], outbox: [], entries: [] });
-  return { cli, answer, card, inFlight };
+  const message = (client: string, text: string) => app.request('/__ab/webhook', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Host: 'board.test', 'X-Client-Id': client },
+    body: JSON.stringify({ event: 'item.message', message_id: `m-${client}`, item_id: 'grok-rings-card', item_section: 'decision', item_title: 'Reviewer rings on PR rows', text, sent_at: new Date().toISOString(), to_bot: 'Planner' }),
+  });
+  return { cli, answer, message, card, board, inFlight, up };
 }
 
 async function answered() {
@@ -92,6 +97,26 @@ test('waiting:eric with a --question keeps an answered card closed: the question
   assert.equal(JSON.parse(r.stdout).reopened, undefined);
   assert.equal(e.card().answer.custom_text, 'Only for my PRs', 'his answer stays, so the card is not asked twice');
   assert.equal(e.card().reopened, undefined);
+});
+
+test('his answer to a question asked on an answered card is stored as its answer, not a closed-card note (planner-rows-6296-plan-qa1, Dec 9 2026)', async () => {
+  const e = await answered();
+  const q = 'Is the plan itself OK to send to Engineer?';
+  const r = e.cli('reply', 'decision:grok-rings-card', 'Got it: nobody touches the branch.', '--status', 'waiting:eric', '--question', q, '--option', 'OK, send to Engineer', '--option', 'Changes needed', '--context', 'Your answer settled the branch question, not the plan.');
+  assert.equal(r.status, 0, r.stderr);
+  const qid = (e.board().details['decision:grok-rings-card'].thread as Json[]).find((t) => t.question)!.question.id;
+  e.up.length = 0;
+  for (const [client, words] of [['c-explain', 'Please explain this better'], ['c-ok', 'OK, send to Engineer']]) {
+    assert.equal((await e.message(client, `Answer to "${q}": ${words}`)).status, 200);
+    await tick();
+  }
+  const asks = (e.board().asks as Json[]).filter((a) => a.item_key === 'decision:grok-rings-card' && a.reply_to === qid);
+  assert.deepEqual(asks.map((a) => [a.kind, a.text]), [['answer', 'Please explain this better'], ['answer', 'OK, send to Engineer']]);
+  assert.ok(e.up.every((p) => !/ANSWER ON A CLOSED CARD/.test(String(p.text))), 'the bot hears his words, not a closed-card note');
+  assert.equal(e.card().answer.custom_text, 'Only for my PRs', 'a message never replaces the card answer');
+  // a plain note from the reply box is conversation too
+  assert.equal((await e.message('c-yes', 'Yes')).status, 200);
+  assert.ok(!/ANSWER ON A CLOSED CARD/.test(String(e.up.at(-1)!.text)));
 });
 
 test('old waiting:eric tags already in a thread never reopen an answered card', () => {

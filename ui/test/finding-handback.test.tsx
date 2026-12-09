@@ -121,9 +121,12 @@ describe("Conversation after a bot hands a note back", () => {
     fireEvent.change(screen.getByLabelText("Or write your own words"), { target: { value: NOTE } });
     fireEvent.click(screen.getByRole("button", { name: "Send to assistant" }));
     await waitFor(() => expect(screen.queryByRole("button", { name: "Post" })).toBeNull());
+    // Answered: the topic leaves his list for In progress, and the count agrees.
+    expect(screen.getByText("0 open")).toBeTruthy();
+    expect(screen.getByText("Nothing needs you here.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /In progress \(1\)/ }));
     expect(screen.getByText(/Assistant has your answers/)).toBeTruthy();
     expect(screen.getByText(new RegExp(`you said.*${NOTE.replace(/[?]/g, "\\?")}`))).toBeTruthy();
-    expect(screen.getByText("0 open")).toBeTruthy();
 
     const reply = "No, it hasn't gone up. The draft is still waiting on your Post or Don't post.";
     // sentAt is this machine's now; the reply must be after that, the way a live bot reply is.

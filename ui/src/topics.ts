@@ -314,6 +314,11 @@ export function buildTopics(
   return topics.sort((a, b) => rank[a.group] - rank[b.group] || (started(a) < started(b) ? -1 : started(a) > started(b) ? 1 : 0) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 }
 
+/** This browser's thread answers the board does not have yet. Only the server's copy of the same answer replaces one: an
+ * older "Please explain this better" to the same question must not (planner-rows-6296-plan-qa1, Dec 9 2026). */
+export const localAnswersNotOnServer = (local: Ask[], server: Ask[]) =>
+  local.filter((l) => !server.some((a) => a.reply_to === l.reply_to && a.text.trim() === l.text.trim()));
+
 export const openCount = (topics: Topic[]) => topics.reduce((n, t) => n + t.open.length, 0);
 export function summaryLine(topics: Topic[]) {
   const n = openCount(topics);

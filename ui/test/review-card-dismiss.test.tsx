@@ -29,25 +29,25 @@ const topic = (over: Partial<Topic> = {}): Topic => ({
 });
 
 const answers = { onAnswerThread: vi.fn(async () => true), onAnswerPlan: vi.fn(async () => true), onAnswerDecision: vi.fn(), onAnswerFinding: vi.fn(async () => true) };
-const show = (chrome: Record<string, unknown>) =>
+// Nothing open on it, so the card sits under In progress, not on his list.
+const show = (chrome: Record<string, unknown>) => {
   render(<Conversation topics={[topic()]} details={{}} onOpen={() => {}} reviewKey={() => ({ number: 2084 })} chrome={chrome as never} {...answers} />);
+  fireEvent.click(screen.getByRole("button", { name: /In progress \(1\)/ }));
+};
 
 describe("Not relevant anymore on a review card", () => {
   it("is on the card even with no open finding, and sends the card to onNotRelevant", () => {
     const onNotRelevant = vi.fn();
     show({ onNotRelevant, cardOf: (k: string) => (k === `decision:${card.id}` ? card : undefined) });
-    fireEvent.click(screen.getByRole("button", { name: /Expand Review comments/ }));
     fireEvent.click(screen.getByRole("button", { name: "Not relevant anymore" }));
     expect(onNotRelevant).toHaveBeenCalledWith(card);
   });
 
   it("shows Clearing... while it is in flight, and is absent when the card is not a review card", () => {
     show({ onNotRelevant: vi.fn(), notRelevant: { [card.id]: { status: "clearing", sent: true } }, cardOf: () => card });
-    fireEvent.click(screen.getByRole("button", { name: /Expand Review comments/ }));
     expect(screen.getByText("Clearing...")).toBeTruthy();
     cleanup();
     show({ onNotRelevant: vi.fn(), cardOf: () => ({ ...card, post_comments: undefined }) });
-    fireEvent.click(screen.getByRole("button", { name: /Expand Review comments/ }));
     expect(screen.queryByRole("button", { name: "Not relevant anymore" })).toBeNull();
   });
 });

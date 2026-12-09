@@ -40,7 +40,7 @@ import { NotesTab } from "./NotesTab";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { MyPrs, MyTickets, PlannerTickets } from "./LiveLists";
 import { counts as feedCounts, plannerCount, type FeedPr, type FeedTicket } from "./liveLists";
-import { buildTopics, openCount, priorDecision, type Topic } from "./topics";
+import { buildTopics, localAnswersNotOnServer, openCount, priorDecision, type Topic } from "./topics";
 import type { Ask, ReplyQuestion } from "./data/types";
 import {
   allFindingsAnswered,
@@ -957,7 +957,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
     ...board,
     asks: [
       ...serverAsks,
-      ...localAnswers.filter((l) => !serverAsks.some((a) => a.reply_to === l.reply_to)),
+      ...localAnswersNotOnServer(localAnswers, serverAsks),
       ...localNotes.filter((l) => !serverAsks.some((a) => a.item_key === l.item_key && a.text.trim() === l.text.trim())),
       ...findingAsks,
     ],

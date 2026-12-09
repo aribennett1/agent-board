@@ -5,8 +5,8 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Conversation } from "../src/Conversation";
-import type { Board, Decision } from "../src/data/types";
-import { buildTopics, isClarifying } from "../src/topics";
+import type { Ask, Board, Decision } from "../src/data/types";
+import { buildTopics, isClarifying, localAnswersNotOnServer } from "../src/topics";
 
 afterEach(() => cleanup());
 
@@ -52,10 +52,48 @@ describe("a topic card with nothing left to answer", () => {
   it("still has a reply box that writes to the card's bot", async () => {
     const onMessage = vi.fn(async () => true);
     const [t] = topicsFor(LONG);
-    render(<Conversation topics={[{ ...t, group: "you" }]} details={{}} onOpen={() => {}} onAnswerThread={async () => true} onAnswerPlan={async () => true} onAnswerDecision={() => {}} onMessage={onMessage} />);
+    render(<Conversation topics={[t]} details={{}} onOpen={() => {}} onAnswerThread={async () => true} onAnswerPlan={async () => true} onAnswerDecision={() => {}} onMessage={onMessage} />);
+    fireEvent.click(screen.getByRole("button", { name: /In progress \(1\)/ }));
     const box = await screen.findByLabelText("Reply to Planner");
     fireEvent.change(box, { target: { value: "One more thing: keep the helper small." } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(onMessage).toHaveBeenCalledWith(`decision:${card.id}`, "One more thing: keep the helper small.", "Planner"));
+  });
+});
+
+// planner-rows-6296-plan-qa1, Dec 9 2026: Planner asked a follow-up on the answered card. Eric first asked for a clearer
+// explanation, then picked "OK, send to Engineer"; the card stayed on his list, counted open, with the chip on "Assistant".
+describe("a follow-up question on an answered card, answered after a clarifying reply", () => {
+  const FQ = "Is the plan itself OK to send to Engineer?";
+  const plan: Decision = { ...card, id: "planner-rows-6296-plan-qa1", title: "Company-today plan reworked after QA review", answer: { answer: "custom", answer_label: "Ask Alex first", answered_by: "app", answered_at: "2026-12-09T21:23:19.345Z" } } as Decision;
+  const key = `decision:${plan.id}`;
+  const thread = [{ at: "2026-12-09T21:25:07.769Z", from: "bot" as const, text: "Got it: nobody touches Alex's branch.", status: "waiting:eric", question: { id: "plan-ok", text: FQ, options: [{ id: "o1", label: "OK, send to Engineer" }, { id: "o4", label: "Changes needed" }] } }];
+  const ask = (id: string, at: string, text: string) => ({ id, at, item_key: key, label: plan.title!, kind: "answer" as const, text, reply_to: "plan-ok" });
+  const explain = ask("a1", "2026-12-09T21:26:46.314Z", "Please explain this better");
+  const topicsOf = (asks: Ask[]) => buildTopics({ decisions: [plan], details: { [key]: { thread } }, asks, ticket_summaries: {} } as never, {}, () => false);
+
+  it("is open after only the clarifying reply, and answered (off his list) once he picks", () => {
+    expect(topicsOf([explain])[0].open.map((q) => q.text)).toEqual([FQ]);
+    const [t] = topicsOf([explain, ask("a2", "2026-12-09T21:33:19.039Z", "OK, send to Engineer")]);
+    expect(t.open).toEqual([]);
+    expect(t.group).toBe("progress");
+  });
+
+  it("keeps this browser's answer until the board has that same answer, not just an older reply to the question", () => {
+    const mine = ask("local-1", "2026-12-09T21:33:19.039Z", "OK, send to Engineer");
+    expect(localAnswersNotOnServer([mine], [explain])).toEqual([mine]);
+    expect(localAnswersNotOnServer([mine], [explain, { ...mine, id: "16e9d271" }])).toEqual([]);
+    expect(topicsOf([explain, ...localAnswersNotOnServer([mine], [explain])])[0].open).toEqual([]);
+  });
+
+  it("leaves his list and the count the moment he answers it here", async () => {
+    const onAnswerThread = vi.fn(async () => true);
+    render(<Conversation topics={topicsOf([explain])} details={{ [key]: { thread } }} onOpen={() => {}} onAnswerThread={onAnswerThread} onAnswerPlan={async () => true} onAnswerDecision={() => {}} onMessage={async () => true} />);
+    expect(screen.getByText("1 open")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "OK, send to Engineer" }));
+    await waitFor(() => expect(onAnswerThread).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByText("0 open")).toBeTruthy());
+    expect(screen.getByText("Nothing needs you here.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /In progress \(1\)/ })).toBeTruthy();
   });
 });
