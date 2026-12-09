@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { cardEverExisted, settleCards, writeCard, type NewCard } from './card-write.ts';
 import { NOTICE_TAIL } from './bot-wake.ts';
+import { PARA_MAX } from './raise-core.ts';
 import { isHomeQuestion, isPrCommentPlaceholder, isStatement } from './card-lifecycle.ts';
 
 // One PR comment (or review) on one of Eric's PRs, as the board names it: the id of the comment on GitHub, the key of its wake item, the id of
@@ -185,10 +186,12 @@ const BLOCKER_TITLE: Record<string, string> = {
 export function ensureBlockerPlaceholder(db: DatabaseSync, b: BlockerRef, now: Date): string {
   const cardId = blockerPlaceholderId(b);
   const what = BLOCKER_TITLE[b.kind] ?? 'A merge blocker';
+  // The blocker text is one long sentence (a resolved_unfixed snippet with three file paths ran 299-300 chars), so the board can't
+  // split it at a sentence end: clipping at 300 got every such placeholder refused long_paragraph (pr-watch, Dec 9 2026). Clip to PARA_MAX.
   const card: NewCard = {
     id: cardId, raised_by: 'Engineer', priority: 'medium', kind: 'statement', card_ref: b.prLink, group: `${b.repo}#${b.number}`,
     title: `${what} on #${b.number}`,
-    context: `${what} on [#${b.number}](${b.prLink}) at ${short(b.sha)}:\n\n${clip(b.text, 300)}${b.url && b.url !== b.prLink ? `\n\n[See it on GitHub](${b.url})` : ''}\n\nEngineer is on it and will replace this card with what it did.\n\n${NOTICE_TAIL}`,
+    context: `${what} on [#${b.number}](${b.prLink}) at ${short(b.sha)}:\n\n${clip(b.text, PARA_MAX)}${b.url && b.url !== b.prLink ? `\n\n[See it on GitHub](${b.url})` : ''}\n\nEngineer is on it and will replace this card with what it did.\n\n${NOTICE_TAIL}`,
     question: `Engineer is handling a merge blocker on #${b.number}. Nothing is needed from you yet.`,
     what_happens_after: 'Engineer replaces this card with its fix or with a question for you.',
   };
