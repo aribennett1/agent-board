@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { createHash } from 'node:crypto';
 import { hydrateRows } from './review-rows.ts';
 import { makeBotSend, shabbosGate, wakeBot } from './bot-wake.ts';
 import type { DeliverOpts } from './deliver.ts';
@@ -64,7 +65,10 @@ let saidOff = false;
 // after the scope is added (and the Slack app reinstalled) the next retry reads those threads again (Dec 9 2026: Planner's DM to
 // Alex Glover, planner-rows-6296-slack-alex-dev-merge, failed because SLACK_USER_TOKEN has channels/groups:history but not im:history).
 export const SCOPE_RETRY_MS = 6 * 3_600_000;
-const scopeGaps = new Map<string, number>();
+// Kept in slack_scope_gaps, not memory: every push restarts the live server, and an in-memory gap re-reported the same known
+// missing scope after each restart (the failure hook only dedupes for 10 minutes) (Dec 9 2026, scope:im:history woke Grok Bot again at 4:41 PM ET).
+const gapKey = (token: string, scope: string) => `${createHash('sha256').update(token).digest('hex').slice(0, 16)}|${scope}`;
+const gapAt = (db: DatabaseSync, key: string) => (db.prepare('SELECT at_ms FROM slack_scope_gaps WHERE gap = ?').get(key) as { at_ms: number } | undefined)?.at_ms;
 const scopeFor = (channel: string) => (channel.startsWith('D') ? 'im:history' : channel.startsWith('G') ? 'mpim:history' : 'channels:history');
 
 const clip = (s: unknown) => {
@@ -99,8 +103,9 @@ export async function checkSlackReplies(db: DatabaseSync, now: Date, deps: Slack
     if (!p?.ts || !p.channel || !isBoardBot(bot) || now.getTime() - Number(p.ts) * 1000 > MAX_AGE_MS) continue;
     const root = String(d?.slack?.thread_ts || p.thread_ts || p.ts);
     const scope = scopeFor(String(p.channel));
-    const gapAt = scopeGaps.get(`${deps.token}|${scope}`);
-    if (gapAt !== undefined && now.getTime() - gapAt < SCOPE_RETRY_MS) continue;
+    const gap = gapKey(deps.token, scope);
+    const lastGap = gapAt(db, gap);
+    if (lastGap !== undefined && now.getTime() - lastGap < SCOPE_RETRY_MS) continue;
     const seen = (db.prepare('SELECT last_ts FROM slack_reply_seen WHERE card_id = ?').get(d.id) as { last_ts: string } | undefined)?.last_ts ?? p.ts;
     let msgs: Json[] = [];
     try {
@@ -110,8 +115,8 @@ export async function checkSlackReplies(db: DatabaseSync, now: Date, deps: Slack
         return { r, j: r.ok ? await r.json() : null };
       }, deps.retryDelaysMs, () => true);
       if (j?.error === 'missing_scope') {
-        const first = !scopeGaps.has(`${deps.token}|${scope}`);
-        scopeGaps.set(`${deps.token}|${scope}`, now.getTime());
+        const first = lastGap === undefined;
+        db.prepare('INSERT INTO slack_scope_gaps (gap, at_ms) VALUES (?, ?) ON CONFLICT(gap) DO UPDATE SET at_ms = excluded.at_ms').run(gap, now.getTime());
         console.error(`slack-replies: the Slack token lacks ${scope}, so replies in ${d.id}'s thread (and others like it) are not watched; retrying in 6 h`);
         if (first) void reportFailure(db, { kind: 'slack-replies', ref: `scope:${scope}`, error: `missing_scope: the Slack token needs ${scope} to watch replies there; add it to the Slack app's user scopes and reinstall`, detail: `first card: ${d.id}` });
         continue;
@@ -122,6 +127,7 @@ export async function checkSlackReplies(db: DatabaseSync, now: Date, deps: Slack
         continue;
       }
       msgs = j.messages ?? [];
+      if (lastGap !== undefined) db.prepare('DELETE FROM slack_scope_gaps WHERE gap = ?').run(gap);
     } catch (e) {
       console.error(`slack-replies: could not reach Slack reading ${d.id}, even after retries: ${errText(e)}; every thread is read again next check`);
       void reportFailure(db, { kind: 'slack-replies', ref: 'network', error: `could not reach Slack after retries: ${errText(e)}`, detail: `first card: ${d.id}` });

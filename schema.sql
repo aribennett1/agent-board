@@ -379,6 +379,12 @@ CREATE TABLE IF NOT EXISTS slack_reply_seen (
   updated_at TEXT NOT NULL
 );
 
+-- slack-replies: a Slack token missing a history scope (gap = '<token hash>|<scope>'), kept across restarts so a known gap is not re-reported
+CREATE TABLE IF NOT EXISTS slack_scope_gaps (
+  gap TEXT PRIMARY KEY,
+  at_ms INTEGER NOT NULL
+);
+
 -- One append-only ledger of everything that happens to a ticket, written by code at each call site (src/ticket-events.ts), never by a bot.
 -- ticket: ROWS-n upper case. bot: Planner, QA, Engineer, Grok Bot, Eric, script or NULL. detail: small JSON (card id, text clip, link, pr, http).
 -- source_key makes a write idempotent (the one-time backfill and any replay never double-write).

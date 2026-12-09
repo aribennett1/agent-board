@@ -166,7 +166,9 @@ test('missing_scope on a DM is reported once with the scope to add, then DMs are
   assert.equal(e.calls.length, 1);
   assert.deepEqual(await e.check(new Date(NOW.getTime() + 600_000), tok), []);
   assert.equal(e.calls.length, 1, 'skipped inside the retry window');
+  assert.equal((e.db.prepare('SELECT COUNT(*) n FROM slack_scope_gaps').get() as { n: number }).n, 1, 'the gap survives a server restart');
   e.setRespond(null);
   assert.deepEqual(await e.check(new Date(NOW.getTime() + 7 * 3_600_000), tok), ['planner-rows-9001-slack'], 'read again after the window');
   assert.equal(e.calls.length, 2);
+  assert.equal((e.db.prepare('SELECT COUNT(*) n FROM slack_scope_gaps').get() as { n: number }).n, 0, 'a read that works clears the gap');
 });
