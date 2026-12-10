@@ -7,7 +7,7 @@ import { recordEvent } from './ticket-events.ts';
 import { clearNotices, postNotice, NOTICE_TAIL } from './notices.ts';
 import { reportWakeFailure } from './failure-hook.ts';
 import { withWake, type WakeItem, type WakeKind } from './wake-kind.ts';
-import { hasWakeLink } from './routing.ts';
+import { hasWakeLink, pausedBot } from './routing.ts';
 
 export { ACT_HEADER, ACT_PROOF, FYI_HEADER, WAKE_OF, wakeOf, withWake, type WakeItem, type WakeKind } from './wake-kind.ts';
 
@@ -183,9 +183,16 @@ export async function sendWake<P>(a: WakeAttempt<P>): Promise<boolean> {
   const key = a.idempotencyKey ?? idemKey(a);
   const refs = JSON.stringify(a.refs), targets = a.targets ? JSON.stringify(a.targets) : null, body = JSON.stringify(a.payload);
   const open = db.prepare('SELECT id, state, targets FROM wake_outbox WHERE idem_key = ? AND completed_at IS NULL').get(key) as Outbox | undefined;
+  const p = a.payload as Record<string, unknown>;
+  // A paused bot: hold the wake (state 'paused', nothing sent, no failure, no retry). The caller's next identical wake after unpausing reuses this row.
+  if (open?.state !== 'acked' && pausedBot(db, String(p.to_bot ?? a.bot))) {
+    if (open) db.prepare("UPDATE wake_outbox SET state = 'paused', refs = ?, targets = ?, payload = ?, last_error = 'held: bot paused', updated_at = ? WHERE id = ?").run(refs, targets, body, a.at, open.id);
+    else db.prepare("INSERT INTO wake_outbox (idem_key, task, bot, kind, refs, targets, payload, state, attempts, last_error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'paused', 0, 'held: bot paused', ?, ?)").run(key, a.task, a.bot, a.kind ?? null, refs, targets, body, a.at, a.at);
+    console.log(`${a.task}: ${String(p.to_bot ?? a.bot)} is paused; wake held, not sent`);
+    return false;
+  }
   let ok = open?.state === 'acked';
   let row = open?.id ?? 0;
-  const p = a.payload as Record<string, unknown>;
   const event = (ok: boolean) => recordEvent(db, { ticket: [a.refs, a.targets?.flatMap((t) => [t.item_key, t.label, t.link]), p.item_key, p.link], bot: a.bot, kind: 'wake.sent', at: a.at, detail: { ok, task: a.task, refs: a.refs }, source_key: `wake:${a.task}:${a.bot}:${a.at}` });
   if (!ok) {
     if (open) db.prepare("UPDATE wake_outbox SET state = 'sending', attempts = attempts + 1, refs = ?, targets = ?, payload = ?, updated_at = ? WHERE id = ?").run(refs, targets, body, a.at, open.id);
@@ -307,6 +314,7 @@ export async function retryFailedWakes(db: DatabaseSync, at: string, opts: Retry
   const result: RetryFailedWakesResult = { retried: 0, expired: 0, givenUp: 0 };
   const open: FailedRow[] = [];
   for (const r of rows) {
+    if (pausedBot(db, r.bot)) continue; // held while paused: no retry, no expiry, no give-up notice
     const reason = expireReason(db, r, nowMs);
     if (reason) {
       expireRow(db, r.id, at, reason);

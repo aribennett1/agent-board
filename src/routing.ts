@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { WebhookConfig } from './config.ts';
 import { hydrateRows } from './review-rows.ts';
@@ -97,4 +98,16 @@ export function hasWakeLink(db: DatabaseSync, bot: BoardBot, envFile?: string): 
   const route = routeWebhook(db, { event: 'bot.rewake', to_bot: bot }, () => [], null, envFile);
   if (bot === 'Grok Bot') return !!route.webhook;
   return route.via === 'bot' && !!route.webhook;
+}
+
+/**
+ * A paused bot (Eric, Dec 10 2026 10:34 AM ET: "pause engineer until we revamp him") gets no wakes: the file paused/<bot> next to the
+ * board DB (AB_PAUSED_DIR overrides the folder) holds them. Held wakes are recorded as wake_outbox state 'paused', never a miss, strike,
+ * missing-link card or retry. Deleting the file unpauses the bot; the watchers and re-wakes resend what is still pending.
+ */
+export function pausedBot(db: DatabaseSync, bot: string): boolean {
+  let loc: string | null = null;
+  try { loc = db.location(); } catch { /* a closed or in-memory DB has no folder */ }
+  const dir = process.env.AB_PAUSED_DIR || (loc ? join(dirname(loc), 'paused') : '');
+  return !!dir && existsSync(join(dir, bot.trim().toLowerCase().replace(/\s+/g, '-')));
 }

@@ -6,7 +6,7 @@ import { afterShabbos, etTime, inShabbos, NOTICE_TAIL, recordWakeTarget, wakeBot
 import { cardNamesComment, namesComment, placeholderId } from './pr-comment-card.ts';
 import { forgetClosedCard, openCard, openCardIds, settleCards, writeCard } from './card-write.ts';
 import { alertNoWakeLink, noWakeLinkCardId } from './wake-alert.ts';
-import { hasWakeLink } from './routing.ts';
+import { hasWakeLink, pausedBot } from './routing.ts';
 import { createHash } from 'node:crypto';
 import { hiddenFromEric } from './card-lifecycle.ts';
 import { BOARD_BOTS, type BoardBot } from '../ui/src/raisedBy.ts';
@@ -611,6 +611,7 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
   for (const t of db.prepare(`SELECT ${TARGET_COLS} FROM wake_targets WHERE state = 'waiting' ORDER BY rowid`).all() as Target[]) {
     const acted = targetHandled(db, b, t);
     if (acted) { endTarget(db, t, 'acted', at); continue; }
+    if (pausedBot(db, t.bot)) continue; // a paused bot: no reminder, no stuck or unresponsive card, no retry used
     const dueAt = Date.parse(t.woken_at) + retryMsOf(t.wake_kind);
     if (inShabbos(now) || now.getTime() < dueAt) continue;
     // Busy right now (an ab call in the last 10 minutes): hold the reminder or stuck card and check again next tick, up to MAX_BUSY_HOLD_MS.
@@ -669,6 +670,7 @@ export async function runRewakes(db: DatabaseSync, now: Date, send: RewakeSend):
     const it = itemOf(b, a);
     if (handledAfter(db, b, a, it, bot, a.at)) { final(db, a.id, bot, it.key, 'handled', at); continue; }
     if (isClosed(db, b, a, it)) { final(db, a.id, bot, it.key, 'closed', at); continue; }
+    if (pausedBot(db, bot)) continue; // picked up after the bot is unpaused
     if (inShabbos(now)) continue;
     const k = `${bot}\u0000${it.key}`;
     const g = due.get(k) ?? { bot, it, asks: [] };

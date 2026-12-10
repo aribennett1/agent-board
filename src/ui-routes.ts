@@ -14,7 +14,7 @@ import type { PlannerGlanceConfig, WebhookConfig } from './config.ts';
 import { hasOpenTickets, plannerGlance } from './planner-glance.ts';
 import { MAX_NUDGE_TEXT, nudgeTask, nudgeTicket } from './board-nudge.ts';
 import { ericEvent, payloadTickets, readTimeline, recordEvent } from './ticket-events.ts';
-import { BOT_KEY, routeWebhook } from './routing.ts';
+import { BOT_KEY, pausedBot, routeWebhook } from './routing.ts';
 import { alertNoWakeLink } from './wake-alert.ts';
 import { slimPayload } from './context.ts';
 import { itemOfEvent, wakeOf, withWake } from './wake-kind.ts';
@@ -277,6 +277,15 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
   const forward = async (p: Json, how: { msgId?: string | null; local?: boolean; outcome?: string } = {}): Promise<{ status: number | null; hook: boolean }> => {
     const route = routeWebhook(db, p, () => derivedDecisions(db), o.webhook ?? null, o.envFile);
     const hook = route.webhook;
+    // A paused bot: his answer is already stored on the board; hold the wake (rewake sends it once the bot is unpaused).
+    if (route.bot && pausedBot(db, route.bot)) {
+      const at = clock.now().toISOString();
+      const ref = String(p.decision_id ?? p.item_key ?? p.item_id ?? p.event);
+      db.prepare("INSERT INTO wake_outbox (idem_key, task, bot, kind, refs, state, attempts, last_error, created_at, updated_at, completed_at) VALUES (?, 'forward', ?, ?, ?, 'paused', 0, 'held: bot paused', ?, ?, ?)")
+        .run(`forward:${route.bot}:${ref}:${at}`, route.bot, wakeOf(p), JSON.stringify([ref]), at, at, at);
+      webhookDelivery({ kind: `forward.${String(p.event)}`, event: p.event, recipient: route.bot, via: route.via, http: null, ok: null, startedAt: Date.now(), outcome: 'paused', refs: [p.item_key, p.link, p.card_ref], meta: { actor: 'human', decision_id: isStr(p.decision_id) ? p.decision_id : null, local: !!how.local } });
+      return { status: 202, hook: true };
+    }
     // The answer fell back to Grok Bot's hook because the bot has no key: keep the fallback, but say so loudly.
     if (route.via === 'default' && route.bot && BOT_KEY[route.bot]) {
       try { alertNoWakeLink(db, route.bot, clock.now()); } catch (e) { console.error(`wake-alert failed: ${(e as Error).message}`); }
