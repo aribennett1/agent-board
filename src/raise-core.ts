@@ -906,6 +906,18 @@ export type RaiseOpts = {
 };
 
 /**
+ * The tail of a cleared-id refusal. A cleared PR-comment placeholder (engineer-prc-<pr>-<comment>[-n]) has no card left to `ab reply` on, so
+ * the generic tail sent Engineer nowhere and it retried: name the route that works, a note on the comment's wake item (ab say --ref prc:...).
+ * Engineer re-raised engineer-prc-2365-4865303493 after the Dec 10 2026 Engineer-revamp clear and woke Grok Bot, 4:28 PM ET.
+ */
+function clearedTail(d: Json): string {
+  const m = /^engineer-prc-(\d{3,6})-(r?\d+)(?:-\d+)?$/.exec(String(d.id));
+  if (!m) return TERMINAL_TAIL;
+  const repo = /github\.com\/[^/]+\/([^/]+)\/pull\//.exec(String(d.card_ref ?? d.link ?? ''))?.[1] ?? /^([\w.-]+)#\d+$/.exec(String(d.group ?? ''))?.[1] ?? 'rows-backend';
+  return 'Terminal (exit 4): do not retry, and do not raise the same ask under another id. This PR comment\'s card was taken down on purpose. To report what you did on the comment, run ab say --ref prc:' + repo + '/' + m[1] + ':' + m[2] + ' "text".';
+}
+
+/**
  * The board part of a raise, atomic (see the header): refuses a cleared or archived id, applies the shared reraise() lifecycle, the shape rules that
  * need the stored card (author, group, link kept on a re-raise), stamps created_at / updated_at / reraised_at and stores the board. d must have
  * passed lintRaise. Returns the stored card, or the refusal with the exit code `ab` gives it (board untouched).
@@ -914,7 +926,7 @@ export function writeRaise(io: BoardIO, d: Json, o: RaiseOpts): RaiseOk | Fail {
   const now = () => (o.now ?? new Date()).toISOString();
   const title = d.title.trim();
   return io.tx((): RaiseOk | Fail => {
-    if (io.isCleared(d.id)) return refuse('cleared', 'refusing: ' + d.id + ' was cleared before. ' + TERMINAL_TAIL, 4);
+    if (io.isCleared(d.id)) return refuse('cleared', 'refusing: ' + d.id + ' was cleared before. ' + clearedTail(d), 4);
     const f = io.load();
     if ('error' in f) return refuse(undefined, f.error);
     const b = f.b;

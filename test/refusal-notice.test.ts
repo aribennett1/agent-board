@@ -264,3 +264,17 @@ test('legacy (AB_LEGACY_STRIKES=1): a long paragraph refused again but shorter i
   assert.doesNotMatch(r3.stderr, /First refusal of this card/);
   assert.equal(notices(db).length, 1);
 });
+
+test('re-raising a cleared PR-comment placeholder names ab say --ref prc:..., not ab reply on a card that is gone (Engineer, Dec 10 2026)', () => {
+  const db = fresh();
+  const card = JSON.stringify({ id: 'engineer-prc-2365-4865303493', title: 'Bugbot note on interior time off', group: '#2365', link: 'https://github.com/ROWSHR/rows-backend/pull/2365', priority: 'medium',
+    context: 'Bugbot says the late and early grace gates keep only the first piece of the shift once interior time off is removed from it.',
+    question: 'Should Engineer fix the grace gates for interior time off in the Baylor eligibility check?', what_happens_after: 'Engineer replaces this card with its fix.', options: [{ id: 'ok', label: 'OK' }, { id: 'hold', label: 'Hold' }] });
+  const first = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', card);
+  assert.equal(first.code, 0, first.stderr);
+  assert.equal(ab(db, 'Grok Bot', 'clear', 'engineer-prc-2365-4865303493', '--reason', 'revamp').code, 0);
+  const r = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', card);
+  assert.equal(r.code, 4);
+  assert.match(r.stderr, /ab say --ref prc:rows-backend\/2365:4865303493 "text"/);
+  assert.doesNotMatch(r.stderr, /use ab reply <id>/);
+});
