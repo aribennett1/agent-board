@@ -479,20 +479,29 @@ const blockedFile = () => { const f = strikeFile(); return f ? f + ".blocked" : 
 const hashesFile = () => { const f = strikeFile(); return f ? f + ".hashes" : null; };
 const freshFile = (f) => { try { return Date.now() - fs.statSync(f).mtimeMs < STRIKE_MS; } catch { return false; } };
 const cardBlocked = () => { const f = blockedFile(); return !!f && freshFile(f); };
-function firstLintStrike(rule, msg) {
+// One more quiet try for a retry that fixed every problem the last refusal listed but trips a NEW rule that only its new words caused
+// (Engineer's #2374 follow-up ticket card: refused vague_question, the fixed question said "lookups" and was refused missing_diagram,
+// which woke triage though Engineer fixed it 10 s later; Eric "Both fixes", Dec 10 2026 4:15 PM ET). The first refusal lists every problem
+// on the card (allRaiseProblems), so a rule it did not list was not in the earlier words. One grace per card; terminal rules never get it.
+function firstLintStrike(rule, msg, rules = [rule]) {
   try {
     const f = strikeFile(); if (!f) return false;
     const fresh = freshFile(f);
-    const seen = fresh ? fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => { const p = l.split(" "); return { rule: p[2] ?? "", len: p[3] ? Number(p[3]) : null }; }) : [];
+    const seen = fresh ? fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => {
+      const p = l.split(" "); const r = p.find((x) => x.startsWith("r="));
+      return { rule: p[2] ?? "", len: p[3] && !p[3].startsWith("r=") ? Number(p[3]) : null, rules: r ? r.slice(2).split(",").filter(Boolean) : [p[2] ?? ""] };
+    }) : [];
     const len = lengthOf(msg);
-    const repeat = LEGACY_STRIKES ? seen.some((x) => x.rule === String(rule) && !(len !== null && x.len !== null && len < x.len)) : seen.length > 0;
-    if (fresh && (repeat || seen.length >= MAX_QUIET_STRIKES)) {
+    const listed = new Set(seen.flatMap((x) => x.rules));
+    const newWordsOnly = !LEGACY_STRIKES && seen.length === 1 && !TERMINAL_RULES.has(String(rule)) && !seen.some((x) => TERMINAL_RULES.has(x.rule)) && rules.every((r) => !listed.has(String(r)));
+    const repeat = LEGACY_STRIKES ? seen.some((x) => x.rule === String(rule) && !(len !== null && x.len !== null && len < x.len)) : seen.length > 0 && !newWordsOnly;
+    if (fresh && (repeat || seen.length >= MAX_QUIET_STRIKES + (newWordsOnly ? 1 : 0))) {
       fs.rmSync(f, { force: true });
       if (!LEGACY_STRIKES) { const b = blockedFile(); if (b) fs.writeFileSync(b, new Date().toISOString() + " " + cmd + " " + rule + "\n"); }
       return false;
     }
     fs.mkdirSync(path.dirname(f), { recursive: true });
-    const line = new Date().toISOString() + " " + cmd + " " + rule + (len !== null ? " " + len : "") + "\n";
+    const line = new Date().toISOString() + " " + cmd + " " + rule + (len !== null ? " " + len : "") + " r=" + [...new Set(rules.map(String))].join(",") + "\n";
     if (fresh) fs.appendFileSync(f, line); else fs.writeFileSync(f, line);
     return true;
   } catch { return false; }
@@ -545,7 +554,7 @@ const die = (code, msg, rule) => {
     process.exit(4);
   }
   // First refusal of a card (lint, or a terminal one: a cleared or answered id the bot re-raised, Dec 7-8 2026) is quiet: no wake, no notice.
-  const quiet = !!tag && (code === 2 || TERMINAL_RULES.has(tag)) && firstLintStrike(tag, msg);
+  const quiet = !!tag && (code === 2 || TERMINAL_RULES.has(tag)) && firstLintStrike(tag, msg, [tag, ...others.map(([r]) => r)]);
   if (tag) setRefusalRule(tag);
   // Deterministic refusal facts for telemetry (class, field path, quiet first strike or escalation, payload hash): no message text.
   if (errors) cliObserve({ meta: { error_class: errors[0].class, error_field: errors[0].field, error_count: errors.length, escalated: !!rule && !quiet, payload_hash: payloadHash ?? undefined } });

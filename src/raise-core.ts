@@ -282,10 +282,18 @@ export function textBlockProblems(d: any) {
 export function isReviewOrEditCard(d: any) {
   return Boolean(d.post_comments || d.answers_comment || d.current_text);
 }
+// A card that only asks whether to create a ticket, or post or edit a note, needs no diagram even when its words name a flow
+// ("Create a follow-up Linear ticket for the UTC lookups?" was refused missing_diagram; Eric "Both fixes", Dec 10 2026 4:15 PM ET).
+const ASKER = String.raw`^\s*(?:(?:should|shall|can|may)\s+(?:i|we|engineer|qa|planner)|(?:do\s+you\s+)?want\s+(?:me|us|engineer|qa|planner)\s+to)\s+(?:go\s+ahead\s+and\s+|also\s+|just\s+)?`;
+const FILE_OR_POST_ASK = new RegExp(ASKER + String.raw`(?:(?:create|open|file|make|add|raise|log)\b[^?,;]*?\b(?:ticket|issue)s?|(?:post|edit|update|reword|send|leave)\b[^?,;]*?\b(?:note|comment|reply|message)s?)\b`, "i");
+export function onlyAsksToFileOrPost(q: unknown) {
+  return typeof q === "string" && FILE_OR_POST_ASK.test(q) && q.split("?").filter((x) => x.trim()).length <= 1;
+}
 export function diagramError(d: any) {
   if (d.section === "assistant" || isReviewOrEditCard(d) || isSlackDraft(d)) return null;
   if (d.tier && d.tier !== "decision") return null;
   if (typeof d.svg === "string" && d.svg.trim()) return null;
+  if (onlyAsksToFileOrPost(d.question)) return null;
   const t = [d.title, d.question, d.context].filter(Boolean).join(" ");
   if (!/\b(timeline|end dates?|start dates?|same-day|reopen|ssn|overlap|midnight|merg(?:e|ing)|match(?:es|ing)?|lookups?|badge|lock(?:ing)?|concurrent|race)\b/i.test(t)) return null;
   return "add an svg diagram: this decision is about a relationship, flow or timeline (a small chart, comic panels, or both)";

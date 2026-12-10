@@ -193,6 +193,23 @@ test('one correction only: a retry refused for a different rule wakes Grok Bot a
   assert.equal(notices(db).length, 1, 'a blocked card adds no second notice');
 });
 
+test('a retry that fixes every listed problem but trips a NEW rule only its new words caused stays quiet once more; a third failing try wakes (Eric "Both fixes", Dec 10 2026)', () => {
+  const db = fresh();
+  const base = { id: 'engineer-utc-1', title: 'UTC gap on time-off', context: 'The time-off page compares request dates in UTC, so a late-evening request can land on the wrong day for some people.', options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }], priority: 'medium', what_happens_after: 'Engineer files the ticket or drops it.' };
+  const r1 = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', JSON.stringify(base));
+  assert.equal(r1.code, 2);
+  assert.match(r1.stderr, /First refusal of this card/);
+  // The fixed question names a flow word ("overlap"), which trips the diagram rule: a rule the first refusal never listed.
+  const r2 = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', JSON.stringify({ ...base, question: 'Which day should a late-evening request count on when it falls in the overlap?' }));
+  assert.equal(r2.code, 2, r2.stderr);
+  assert.match(r2.stderr, /missing_diagram|svg diagram/);
+  assert.match(r2.stderr, /First refusal of this card|Nobody was woken/);
+  assert.equal(notices(db).length, 0, 'the new-words grace posts no notice');
+  const r3 = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', JSON.stringify({ ...base, question: 'Which day should a late-evening request count on when it falls in the overlap window?' }));
+  assert.equal(r3.code, 2);
+  assert.equal(notices(db).length, 1, 'the grace is one try only');
+});
+
 test('legacy (AB_LEGACY_STRIKES=1): a retry refused for a different rule stays quiet; the same rule again wakes', () => {
   legacy = true;
   const db = fresh();
