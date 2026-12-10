@@ -99,17 +99,34 @@ export async function ghWrite(args: string[], caller: string, subcommand: string
   throw new GhApiError(text, status ? Number(status) : null, !!r.err.killed);
 }
 
+/** A pass that fails only on a transient GitHub/network blip (TRANSIENT_NET, already retried inside the pass) is logged but
+ * reported only when the next pass fails too; any other error, or a second failure in a row, is reported at once
+ * (pr-watch "HTTP 503: 503 Service Unavailable" one-off while githubstatus.com showed all green, Dec 10 2026 10:48 AM ET). */
+function pollerFailureGate(name: string): { ok: () => void; failed: (e: unknown) => void } {
+  let lastFailed = false;
+  return {
+    ok: () => { lastFailed = false; },
+    failed: (e) => {
+      console.error(`${name} pass failed: ${errText(e)}`);
+      const quiet = !lastFailed && TRANSIENT_NET.test(errText(e));
+      lastFailed = true;
+      if (!quiet) void reportFailure(null, { kind: 'poller', ref: name, error: e });
+    },
+  };
+}
+
 /** Runs `tick` now and every everyMs; overlapping runs are skipped and a failed run is logged. Returns a stop function. */
 export function startPoller(name: string, tick: () => Promise<unknown>, everyMs: number): () => void {
   let running = false;
+  const gate = pollerFailureGate(name);
   const run = async () => {
     if (running) return;
     running = true;
     try {
       await withCycle(name, `${name}:${randomUUID()}`, tick);
+      gate.ok();
     } catch (e) {
-      console.error(`${name} pass failed: ${errText(e)}`);
-      void reportFailure(null, { kind: 'poller', ref: name, error: e });
+      gate.failed(e);
     } finally {
       running = false;
     }
@@ -124,12 +141,13 @@ export function startPoller(name: string, tick: () => Promise<unknown>, everyMs:
 export function startAdaptivePoller(name: string, tick: () => Promise<unknown>, nextDelayMs: () => number): () => void {
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const gate = pollerFailureGate(name);
   const run = async () => {
     try {
       await withCycle(name, `${name}:${randomUUID()}`, tick);
+      gate.ok();
     } catch (e) {
-      console.error(`${name} pass failed: ${errText(e)}`);
-      void reportFailure(null, { kind: 'poller', ref: name, error: e });
+      gate.failed(e);
     }
     if (stopped) return;
     let delay = 60_000;

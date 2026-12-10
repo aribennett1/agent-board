@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { open } from '../src/db.ts';
 import { failureHookOff, scratchBoard, reportFailure, reportWakeFailure, scrub, wireFailureHook, DEDUPE_MS } from '../src/failure-hook.ts';
 import { sendWake } from '../src/bot-wake.ts';
-import { startPoller } from '../src/gh.ts';
+import { startAdaptivePoller, startPoller } from '../src/gh.ts';
 import { createApp } from '../src/server.ts';
 
 // Synthetic fixtures only: a temp .env with a dummy Grok Bot webhook, a recording fetch, in-memory DBs.
@@ -112,6 +112,18 @@ test('wiring: startPoller reports a failing pass', async () => {
   assert.equal(calls.length, 1);
   assert.deepEqual([calls[0].body.failure_kind, calls[0].body.ref, calls[0].body.error], ['poller', 'demo-poller', 'pass exploded']);
   assert.equal(outbox(db).length, 1);
+});
+
+test('wiring: a poller pass failing on one transient blip (HTTP 503) is not reported; a second failure in a row is', async () => {
+  const { calls } = setup();
+  let runs = 0;
+  const stop = startAdaptivePoller('blip-poller', async () => { runs++; if (runs <= 2) throw new Error('HTTP 503: 503 Service Unavailable'); }, () => 20);
+  await loud(async () => { await new Promise((r) => setTimeout(r, 15)); });
+  assert.equal(calls.length, 0);
+  await loud(async () => { await new Promise((r) => setTimeout(r, 80)); });
+  stop();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.ref, 'blip-poller');
 });
 
 test('wiring: the server onError reports a throwing route as a 500', async () => {
