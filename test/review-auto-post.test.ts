@@ -820,3 +820,27 @@ test('ab review-status refuses a finding number that two cards share unless --ca
   assert.equal(b.decisions[1].post_comments[0].status, 'posted');
   assert.equal(b.decisions[1].post_comments[0].posted_comment_id, '9901');
 });
+
+test('a prc reply needs only its body: a finding with no path or line still posts as a reply in its thread', async () => {
+  const g = replyGh();
+  const card = prcCard('engineer-prc-2001-501-2', 501);
+  const { path: _p, line: _l, ...bare } = card.post_comments[0]; card.post_comments[0] = bare as typeof card.post_comments[0];
+  const e = setup(prcBoard(card), { gh: g });
+  await e.app.autoPost.sweep(); await e.app.autoPost.idle();
+  assert.equal(g.posts().length, 1);
+  assert.ok(g.posts()[0].args.includes('repos/ROWSHR/rows-backend/pulls/2001/comments/501/replies'));
+  assert.equal(finding(e, 'engineer-prc-2001-501-2').status, 'posted');
+});
+
+test('an identical reply already in that thread is adopted; the same text as a top-level comment is not', async () => {
+  const mine = { user: { login: 'eric-gh' }, body: 'This is intended, see the plan (501).', html_url: 'https://github.com/ROWSHR/rows-backend/pull/2001#discussion_r88' };
+  const adopted = replyGh(); adopted.state.existing = [{ ...mine, id: 88, in_reply_to_id: 501 }];
+  const a = setup(prcBoard(prcCard('engineer-prc-2001-501-2', 501)), { gh: adopted });
+  await a.app.autoPost.sweep(); await a.app.autoPost.idle();
+  assert.equal(adopted.posts().length, 0);
+  assert.equal(finding(a, 'engineer-prc-2001-501-2').posted_comment_id, '88');
+  const stray = replyGh(); stray.state.existing = [{ ...mine, id: 89, in_reply_to_id: null, path: PATH }];
+  const b = setup(prcBoard(prcCard('engineer-prc-2001-501-2', 501)), { gh: stray });
+  await b.app.autoPost.sweep(); await b.app.autoPost.idle();
+  assert.equal(stray.posts().length, 1);
+});
