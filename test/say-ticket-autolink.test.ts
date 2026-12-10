@@ -29,7 +29,8 @@ test('raise links bare PR numbers and tickets in board-only card text to the car
   linkCardRefs(d);
   assert.equal(d.question, 'Rebase on [#2035](https://github.com/ROWSHR/rows-api/pull/2035) for [ROWS-3](https://linear.app/rows/issue/ROWS-3)?');
   assert.equal(d.options[0].label, 'Wait for PR [#2035](https://github.com/ROWSHR/rows-api/pull/2035)');
-  assert.match(cardTicketLinkError(d) ?? '', /post_comments\[0\]\.body: link PRs as \[#2036]/);
+  assert.equal(d.post_comments[0].body, 'see [#2036](https://github.com/ROWSHR/rows-api/pull/2036)');
+  assert.equal(cardTicketLinkError(d), null);
   const e: any = { context: 'Stacked on #2035.' };
   linkCardRefs(e);
   assert.match(e.context, /rows-backend\/pull\/2035/);
@@ -40,5 +41,14 @@ test('slack-draft text links bare tickets and PRs instead of refusing (Dec 2 202
   const d: any = { slack: { channel_id: 'C1', text: 'Heads up: ROWS-4404 and ROWS-4403 land in #1821.' } };
   linkCardRefs(d);
   assert.equal(d.slack.text, 'Heads up: [ROWS-4404](https://linear.app/rows/issue/ROWS-4404) and [ROWS-4403](https://linear.app/rows/issue/ROWS-4403) land in [#1821](https://github.com/ROWSHR/rows-backend/pull/1821).');
+  assert.equal(cardTicketLinkError(d), null);
+});
+
+test('GitHub post_text a card posts on one tap links bare PRs instead of refusing (Dec 10 2026 Engineer build refusal on rows-backend#2378)', async () => {
+  const { linkCardRefs, cardTicketLinkError } = await import('../src/ticket-links.ts');
+  const d: any = { group: 'rows-backend#2378', post_text: 'Same as #2091.', options: [{ id: 'post', label: 'Post', post_text: 'Handled like #2091, see ROWS-12.' }] };
+  linkCardRefs(d);
+  assert.equal(d.options[0].post_text, 'Handled like [#2091](https://github.com/ROWSHR/rows-backend/pull/2091), see [ROWS-12](https://linear.app/rows/issue/ROWS-12).');
+  assert.equal(d.post_text, 'Same as [#2091](https://github.com/ROWSHR/rows-backend/pull/2091).');
   assert.equal(cardTicketLinkError(d), null);
 });

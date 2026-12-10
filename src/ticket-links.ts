@@ -182,7 +182,7 @@ export function visibleFields(d: Json): [string, string][] {
   return out;
 }
 
-/** Board-only card text (never text posted to GitHub or Slack) gets bare ticket ids and PR numbers linked instead of refused.
+/** Card text, including the GitHub and Slack text Eric reviews before Post / Send, gets bare ticket ids and PR numbers linked instead of refused.
  *  A bare PR number takes the card's own repo (group repo#N or card_ref), else rows-backend (Dec 1 2026: an Engineer raise was refused for a bare #2035). */
 export function linkCardRefs(d: Json): void {
   const groupRepo = typeof d.group === 'string' ? /^([A-Za-z0-9._-]+)#\d+$/.exec(d.group.trim())?.[1] : undefined;
@@ -208,7 +208,11 @@ export function linkCardRefs(d: Json): void {
       return x;
     });
   }
-  if (Array.isArray(d.options)) for (const o of d.options) { const r = obj(o); if (r) { set(r, 'label'); set(r, 'summary'); } }
+  if (Array.isArray(d.options)) for (const o of d.options) { const r = obj(o); if (r) { set(r, 'label'); set(r, 'summary'); set(r, 'post_text'); } }
+  // GitHub comment text Eric posts with one tap: a markdown link renders the same as GitHub's own #N autolink, so it is linked,
+  // not refused (Engineer build refused ticket_link for a bare #2091 in options[0].post_text on rows-backend#2378, Dec 10 2026 12:44 PM ET).
+  set(d, 'post_text');
+  if (Array.isArray(d.post_comments)) for (const c of d.post_comments) { const r = obj(c); if (r) { set(r, 'body'); set(r, 'summary'); } }
   // Slack draft text is linked the same way: Eric reviews it on the card before Send, and the rule wants links there anyway
   // (Engineer slack-draft refused ticket_link for bare ROWS-4404 / ROWS-4403 / #1821, Dec 2 2026 3:16 PM ET).
   const slack = obj(d.slack);
