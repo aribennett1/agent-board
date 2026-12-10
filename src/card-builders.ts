@@ -63,7 +63,10 @@ const PUSH_OPTIONS = (sha: string): BuildOption[] => [
 ];
 
 export const slug = (s: string) => String(s ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-const prRepo = (r: Records) => (r.repo && r.repo.toLowerCase() !== 'rows-backend' ? r.repo : 'rows-backend');
+const repoOf = (repo?: string) => (repo && repo.toLowerCase() !== 'rows-backend' ? repo : 'rows-backend');
+const prRepo = (r: Records) => repoOf(r.repo);
+/** The group a PR's cards and stamp use: "#2374" for rows-backend, "repo#N" for any other repo. */
+export const prGroupOf = (pr: number, repo?: string): string => (repoOf(repo) === 'rows-backend' ? '#' + pr : repoOf(repo) + '#' + pr);
 
 /** The card id: <bot prefix><pr-N | rows-N | bots>-<topic>, kebab, 81 chars or fewer. */
 export function cardId(kind: BuildKind, r: Records): string {
@@ -93,7 +96,7 @@ export function buildCard(kind: BuildKind, prose: Prose, r: Records): Built {
   const errors: RaiseError[] = [];
   for (const k of Object.keys(prose ?? {})) if (!PROSE_KEYS.has(k)) errors.push(raiseError('unknown_field', 'unknown prose field ' + k + ' (the builder fills it, or ab schema ' + kind + ' lists the prose fields)'));
   if (r.priority !== undefined && !isPriority(r.priority)) errors.push(raiseError('bad_priority', 'priority must be ' + PRIORITIES.join(', ')));
-  const group = r.pr ? (prRepo(r) === 'rows-backend' ? '#' + r.pr : prRepo(r) + '#' + r.pr) : r.ticket ? r.ticket.toUpperCase() : 'bots';
+  const group = r.pr ? prGroupOf(r.pr, r.repo) : r.ticket ? r.ticket.toUpperCase() : 'bots';
   const card_ref = r.pr ? 'https://github.com/ROWSHR/' + prRepo(r) + '/pull/' + r.pr : r.ticket ? 'https://linear.app/rows/issue/' + r.ticket.toUpperCase() : undefined;
   const id = cardId(kind, r);
   let card: Json;

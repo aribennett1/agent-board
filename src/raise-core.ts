@@ -695,7 +695,7 @@ export const isPushCard = (d: any) => {
 export function unstampedPushError(d: any, b: any): string | null {
   if (!isPushCard(d) || isBlank(d.group) || isBlank(d.sha)) return null;
   const sha = d.sha.trim().slice(0, 9), stamp = b?.stamps?.[d.group];
-  const fix = ' Once they pass, run ab stamp ' + d.group + ' <sha> and raise the push card again. Nothing was written.';
+  const fix = ' Use ab push-card --bot <name> --pr N --worktree <path> < prose.json: it runs the checks, stamps ' + d.group + ' and raises the card in one step. Do not stamp by hand. Nothing was written.';
   if (!stamp) return 'commit ' + sha + " isn't stamped; run the local checks first (hooks/bin/ci)." + fix;
   const stale = cardStale(d, { stamps: b.stamps, heads: b.heads });
   return stale.stale ? 'commit ' + sha + " isn't stamped (" + stale.reason + '); run the local checks first (hooks/bin/ci).' + fix : null;

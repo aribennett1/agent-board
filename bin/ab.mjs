@@ -253,6 +253,9 @@
 //   ab brief '<json>' | ab brief < brief.json       stores a ticket brief on board.briefs[group]: {group, title, summary,
 //                                                      ticket?, svg?, pr_stand?, decisions?, gaps?, plan_link?, ticket_link?}.
 //                                                      Concise plain words and an optional diagram; never a raw ticket dump.
+//   ab push-card --bot <name> --pr N [--repo R] [--worktree <path>] [--base <ref>] [--priority p] [--id id] [--topic words] < prose.json
+//                                                      the one way a bot asks Eric to push a commit: hooks/bin/ci on the worktree's HEAD (no skip variables), then ab stamp,
+//                                                      then ab build push --raise; stops at the first failure with a structured error (step, errors[]). Do not run ab stamp by hand.
 //   ab stamp <group> <sha>                          records the stamped SHA for a group (push-OK and open undo-pass cards go stale when they differ).
 //   ab heads <group> <sha>                          records the current PR head SHA for a group.
 //   ab show <card> [--json] | ab thread <card>      prints the card's id, bot, title/status line, then each reply in order as
@@ -370,6 +373,7 @@ import { rulesMarkdown } from "../src/bot-rules.ts";
 import { raiseError } from "../src/card-errors.ts";
 import { FIX_SHA_RE, fixReplyError } from "../src/fix-claim.ts";
 import { hiddenCardIds } from "../src/notice-card-ids.ts";
+import { PUSH_CARD_USAGE, runPushCard } from "../src/push-card.ts";
 import { ericsTurn, onEricsTurn } from "../src/board-view.ts";
 import { BUILD_KINDS, buildCard, cardSchema, slackDraftCard, undoHunksOf } from "../src/card-builders.ts";
 import { TERMINAL_TAIL, isUndoPassCard, UNDO_PASS_YES } from "../src/card-lifecycle.ts";
@@ -2477,6 +2481,27 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (!doRaise) { console.log(JSON.stringify({ ok: true, card: built.card }, null, 2)); process.exit(0); }
   const r = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "raise", "--bot", bot], { input: JSON.stringify(built.card), stdio: ["pipe", "inherit", "inherit"], env: process.env });
   process.exit(r.status ?? 1);
+} else if (cmd === "push-card") {
+  // ab push-card --bot <name> --pr N [--repo R] [--worktree <path>] [--base <ref>] [--priority p] [--id id] [--topic words] < prose.json
+  // The one way a bot asks Eric to push a commit: hooks/bin/ci (every skip variable removed) on HEAD of the worktree, then ab stamp, then ab build push --raise,
+  // stopping at the first failure with {"ok":false,"exit","step","error","errors"} (src/push-card.ts). A bad card is found before the checks run.
+  const take = (n) => flag(args, n);
+  const bot = take("--bot") ?? callerBot(), prS = take("--pr"), repo = take("--repo"), worktree = take("--worktree") ?? process.cwd(), base = take("--base");
+  const priority = take("--priority"), id = take("--id"), topic = take("--topic");
+  const stop = (step, exit, errors) => { console.error("ab: push-card stopped at " + step + ": " + errors[0].message); console.log(JSON.stringify({ ok: false, exit, step, error: errors[0], errors })); process.exit(exit); };
+  if (args.length) stop("usage", 2, [raiseError("usage_build", PUSH_CARD_USAGE)]);
+  if (!BOARD_BOTS.has(bot)) stop("usage", 2, [raiseError("no_bot", "push-card: --bot must be " + [...BOARD_BOTS].join(", "))]);
+  if (!/^#?\d+$/.test(prS ?? "")) stop("usage", 2, [raiseError("missing_group", "push-card: --pr N is required (a push card is about one PR). " + PUSH_CARD_USAGE)]);
+  const exec = (c, a, o = {}) => {
+    const r = spawnSync(c, a, { cwd: o.cwd, input: o.input, env: o.env ?? process.env, encoding: "utf8", stdio: o.show ? ["ignore", 2, 2] : "pipe", maxBuffer: 64 << 20 });
+    return { status: r.status, stdout: r.stdout ?? "", stderr: (r.stderr ?? "") + (r.error ? String(r.error.message) : "") };
+  };
+  const prose = fs.readFileSync(0, "utf8");
+  const res = runPushCard({ bot, pr: Number(prS.replace("#", "")), repo, worktree, base, priority, id, topic, prose }, exec,
+    { ab: [process.execPath, fileURLToPath(import.meta.url)], ci: process.env.ERIC_CI || "/workspace/eric-skills/hooks/bin/ci" });
+  if (!res.ok) stop(res.step, res.exit, res.errors);
+  if (res.raiseStderr) process.stderr.write(res.raiseStderr);
+  console.log(JSON.stringify({ ok: true, sha: res.sha, group: res.group, steps: res.steps, raised: res.raised }));
 } else if (cmd === "undo-pass") {
   // ab undo-pass <sha>: read-only. Eric's "Pass once and push" on an undo-pass card IS the one-time pass: revert-check (eric-skills
   // hooks/bin/revert-check) runs this and skips exactly the listed hunks on exactly this commit. Only his answer counts (app or chat,
@@ -2491,5 +2516,5 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (args.length) die(2, "usage: ab rules");
   process.stdout.write(rulesMarkdown());
 } else {
-  die(2, "usage: ab raise|build|schema|say|note|assistant|slack-draft|slack-posted|posted|send-error|post-hold|fix-sha|answer|heal-answers|read|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh|undo-pass (see header of " + process.argv[1] + ")");
+  die(2, "usage: ab raise|build|schema|say|note|assistant|slack-draft|slack-posted|posted|send-error|post-hold|fix-sha|answer|heal-answers|read|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh|undo-pass|push-card (see header of " + process.argv[1] + ")");
 }
