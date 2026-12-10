@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { fixReplyError } from './fix-claim.ts';
 import { cardStale } from './ui-modules.ts';
 import { cardNamesComment, PRC_ID } from './pr-comment-card.ts';
-import { githubDraftOf, isPrCommentPlaceholder, reraise, retireAnswerAsks, TERMINAL_TAIL } from './card-lifecycle.ts';
+import { githubDraftOf, isPrCommentPlaceholder, isUndoPassCard, reraise, retireAnswerAsks, TERMINAL_TAIL, UNDO_PASS_YES } from './card-lifecycle.ts';
 import { applyCodeFences } from './code-fences.ts';
 import { contextInBodyError, missingContextError } from './comment-context.ts';
 import { carryDeclined, declinedForPr } from './declined.ts';
@@ -104,7 +104,7 @@ export function stampAuthors(b: Json, prevJson: () => string | undefined): void 
   const newEntry = loose.find(([k, e]) => !((prev.details?.[k]?.thread ?? []) as Json[]).some((o) => o?.at === e.at && o?.from === 'bot'));
   if (newEntry) throw new NoAuthorError('bot: the reply on ' + newEntry[0] + ' names no bot. Pass --bot <' + [...BOARD_BOTS].join('|') + '> (or set AGENT_BOT); nothing was written');
 }
-export const ALLOWED = new Set(["id", "title", "card_ref", "context", "question", "what_happens_after", "details", "options", "multiSelect", "allowCustom", "priority", "pinned", "created_at", "section", "rule", "seen", "proposed_fix", "bot", "fixes", "svg", "tier", "estimate", "unblocks", "sha", "group", "glance", "joke", "recommendation", "draft", "superseded_by", "stale_reason", "severity", "answers_comment", "post_text", "current_text", "post_comments", "already_decided", "raised_by", "kind", "slack", "repeat_of", "fix_sha"]);
+export const ALLOWED = new Set(["id", "title", "card_ref", "context", "question", "what_happens_after", "details", "options", "multiSelect", "allowCustom", "priority", "pinned", "created_at", "section", "rule", "seen", "proposed_fix", "bot", "fixes", "svg", "tier", "estimate", "unblocks", "sha", "group", "glance", "joke", "recommendation", "draft", "superseded_by", "stale_reason", "severity", "answers_comment", "post_text", "current_text", "post_comments", "already_decided", "raised_by", "kind", "slack", "repeat_of", "fix_sha", "undo_pass"]);
 // Priority: missing (or anything else in a hand-edited file) means medium.
 export const PRIORITIES = ["high", "medium", "low"];
 export const isPriority = (v: any) => typeof v === "string" && PRIORITIES.includes(v);
@@ -557,6 +557,8 @@ export function triageError(d: any) {
   }
   if (d.severity !== undefined && !["high", "medium", "low"].includes(d.severity)) return "severity must be high, medium or low";
   if (isPushCard(d) && (isBlank(d.sha) || !/^[0-9a-f]{7,40}$/i.test(d.sha.trim()))) return "push cards must include sha (7-40 hex commit SHA)";
+  const undo = undoPassError(d);
+  if (undo) return undo;
   if (d.sha !== undefined && (isBlank(d.sha) || !/^[0-9a-f]{7,40}$/i.test(d.sha.trim()))) return "sha must be a 7-40 hex commit prefix when set";
   if (d.joke !== undefined && isBlank(d.joke)) return "joke must be a non-blank string when set";
   if (d.draft !== undefined && typeof d.draft !== "string") return "draft must be a string";
@@ -641,7 +643,22 @@ export const sameSha = (a: any, b: any) => {
   const n = Math.min(x.length, y.length);
   return n >= 7 && x.slice(0, n) === y.slice(0, n);
 };
+/** An undo-pass card (kind undo_pass) carries what revert-check needs: the exact sha, a PR group, the flagged hunks and the two fixed options. */
+export function undoPassError(d: any): string | null {
+  if (d.undo_pass !== undefined && !isUndoPassCard(d)) return "undo_pass is only for kind undo_pass cards (ab build undo-pass)";
+  if (!isUndoPassCard(d)) return null;
+  const how = " (build it with ab build undo-pass --pr N --worktree <path>)";
+  if (isBlank(d.sha) || !/^[0-9a-f]{7,40}$/i.test(d.sha.trim())) return "undo-pass cards must include sha (7-40 hex commit SHA)" + how;
+  if (!/^(?:[\w.-]+)?#\d+$/.test(String(d.group ?? ""))) return "undo-pass cards need a PR group (#1234 or repo#1234)" + how;
+  const hunks = d.undo_pass?.hunks;
+  if (!Array.isArray(hunks) || !hunks.length || hunks.some((h: any) => isBlank(h?.path) || isBlank(h?.lines) || !Array.isArray(h?.sample_lines))) return "undo_pass.hunks must list each flagged hunk as {path, lines, sample_lines}" + how;
+  const ids = (d.options ?? []).map((o: any) => o?.id).join(",");
+  if (ids !== UNDO_PASS_YES + ",hold") return "undo-pass cards have exactly the options " + UNDO_PASS_YES + " and hold" + how;
+  return null;
+}
 export const isPushCard = (d: any) => {
+  // An undo-pass card asks to push a commit that is not stamped yet (Eric's pass is what clears it), so no push rule applies to it.
+  if (isUndoPassCard(d)) return false;
   // Bot-setup cards (no group, or group "bots"/"setup") are about the board itself, never a git push on a PR:
   // "grok-pr-..." ids plus "push them to the board" tripped the sha rule (Grok Bot raise refused, Dec 1 7:50 PM).
   if (isSetupGroup(d.group)) return false;

@@ -53,6 +53,12 @@ describe("sameSha and cardStale", () => {
     expect(cardStale(push, { heads: { "pr:app/206": "834f5f3c8215" } }).stale).toBe(true);
     expect(cardStale(push, { stamps: { "pr:app/206": "fc39d5f2b83ae3c313b4c5146e3027e8a60b5020" } }).stale).toBe(false);
   });
+
+  it("never hides an undo-pass card for its unstamped commit; only superseded_by (ab stamp / ab heads to another sha) does", () => {
+    const undo = at("2026-12-10T18:30:00.000Z", { id: "engineer-pr-2378-undo-pass", kind: "undo_pass", group: "#2378", sha: "abcdef1234567890", tier: "quick" });
+    expect(cardStale(undo, { stamps: { "#2378": "1111111aaaa" }, heads: { "#2378": "2222222bbbb" } })).toEqual({ stale: false });
+    expect(cardStale({ ...undo, superseded_by: "sha-changed", stale_reason: "PR head is now 3333333cc" })).toEqual({ stale: true, reason: "PR head is now 3333333cc" });
+  });
 });
 
 describe("isActionable", () => {

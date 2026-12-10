@@ -1,5 +1,5 @@
 import type { Board, Decision, Tier } from "./data/types";
-import { isYourTurn } from "./cardLifecycle";
+import { isUndoPassCard, isYourTurn } from "./cardLifecycle";
 
 export const TIERS: Tier[] = ["blocking", "quick", "decision", "fyi"];
 
@@ -38,6 +38,9 @@ export function isPushCard(d: Pick<Decision, "title" | "question" | "sha">): boo
 
 export function cardStale(d: Decision, ctx: StaleContext = {}): { stale: boolean; reason?: string } {
   if (d.superseded_by) return { stale: true, reason: d.stale_reason || `Superseded by ${d.superseded_by}` };
+  // An undo-pass card names a commit that cannot be stamped until Eric says yes, so the older stamp or PR head never hides it.
+  // It goes stale only when ab stamp / ab heads records a different sha (superseded_by "sha-changed", above).
+  if (isUndoPassCard(d)) return { stale: false };
   const key = d.group;
   if (d.sha && key && ctx.stamps?.[key] && !sameSha(d.sha, ctx.stamps[key])) {
     return { stale: true, reason: `Stamped SHA moved to ${ctx.stamps[key].slice(0, 9)}` };

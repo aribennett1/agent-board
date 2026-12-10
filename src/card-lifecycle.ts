@@ -32,6 +32,7 @@ export const CARD_KINDS = [
   'github_post',
   'comment_edit',
   'push',
+  'undo_pass',
   'assistant',
   'thread_question',
   'plan_question',
@@ -58,11 +59,21 @@ const ms = (v: unknown) => {
 };
 
 /**
+ * An undo-pass card (`ab build undo-pass`): asks Eric to let the undo check (eric-skills hooks/bin/revert-check) pass the hunks it flagged on
+ * one exact commit, once, and push it. That commit cannot be stamped until he says yes, so it is never a push card (no stamp needed to raise
+ * it, never hidden for an unstamped sha) and goes stale only when a different sha is stamped or becomes the PR head (`ab stamp` / `ab heads`).
+ */
+export const isUndoPassCard = (d: Json | null | undefined): boolean => d?.kind === 'undo_pass';
+/** The option id of "Pass once and push": `ab undo-pass <sha>` reads only cards answered with it, and revert-check passes their hunks. */
+export const UNDO_PASS_YES = 'pass-once-and-push';
+
+/**
  * Which kind a decision card is (thread and plan questions live in an item's details, not in decisions). For naming
  * and tests only: no lifecycle rule below branches on it.
  */
 export function cardKindOf(d: Json): CardKind {
   if (d.section === 'assistant') return 'assistant';
+  if (isUndoPassCard(d)) return 'undo_pass';
   if (d.kind === 'slack_draft' || d.slack) return 'slack_draft';
   if (Array.isArray(d.post_comments) && d.post_comments.length > 0) return 'review_findings';
   if (str(d.current_text) && str(d.post_text)) return 'comment_edit';

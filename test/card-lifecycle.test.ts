@@ -116,6 +116,19 @@ const FIXTURES: Record<CardKind, Fixture> = {
     }))),
     note: () => writtenAnswer('engineer-push-79', 'Squash it first.'),
   },
+  undo_pass: {
+    // The group's stamp is an older commit: the undo-pass card's commit cannot be stamped until Eric passes it, and it still shows.
+    key: 'decision:engineer-undo-80', uid: 'decision:engineer-undo-80', card: card('engineer-undo-80'),
+    raise: (db, v) => (ab(db, 'stamp', '#80', 'fff0001'), ab(db, 'raise', '--bot', 'Engineer', JSON.stringify({
+      ...base('engineer-undo-80', v, { group: '#80', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/80' }),
+      kind: 'undo_pass', sha: v === 1 ? 'abc1234' : 'def5678',
+      title: v === 1 ? 'Lunch fix needs a one-time undo pass' : 'Smaller lunch fix needs a one-time undo pass',
+      question: v === 1 ? 'Let the undo check pass this hunk once on the PR 80 branch?' : 'Let the undo check pass this smaller hunk once on the PR 80 branch?',
+      options: [{ id: 'pass-once-and-push', label: 'Pass once and push' }, { id: 'hold', label: 'Hold' }],
+      undo_pass: { pr: 80, hunks: [{ path: 'app/Lunch.php', lines: '-4,2 +4,3', sample_lines: ['-  $skip = false;'] }] },
+    }))),
+    note: () => writtenAnswer('engineer-undo-80', 'Explain the second hunk.'),
+  },
   assistant: {
     key: 'decision:eggbot-rule-9', uid: 'decision:eggbot-rule-9', card: card('eggbot-rule-9'),
     raise: (db, v) => ab(db, 'assistant', '--bot', 'dr eggbot', JSON.stringify({

@@ -142,10 +142,12 @@ export type Decision = {
   id: string;
   // slack_draft: a Slack message preview with Send to Slack / Don't send. Missing means an ordinary decision.
   // statement: a bot's update that needs no answer (ab say): `text` and `ref`, no question or options; never his turn.
-  kind?: "slack_draft" | "statement";
+  // undo_pass: "let the undo check pass these hunks once and push <sha>" (ab build undo-pass); `undo_pass` lists the hunks.
+  kind?: "slack_draft" | "statement" | "undo_pass";
   text?: string;
   ref?: string;
   slack?: SlackDraft;
+  undo_pass?: { pr: number; hunks: { path: string; lines: string; sample_lines: string[] }[] };
   // Where the board posted his Send (via "board"), or where a bot says it posted the message some other way.
   slack_posted?: { channel: string; ts: string; permalink?: string; via?: "board"; text?: string };
   // The board's last Send failed: the message is shown on the card, which stays open for another tap.

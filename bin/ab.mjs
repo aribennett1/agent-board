@@ -20,10 +20,17 @@
 //     post_text with answers_comment for a reply in a thread, or options:[{id:"post",label:"Post",post_text:"..."}] for a NEW top-level PR comment
 //     (a top-level post_text without answers_comment is refused by post_approval_fields); old cards with those options still work. Cards that edit an existing comment
 //     (current_text + post_text) are unchanged. If the post fails the card shows the error and stays open.
-//   ab build <push|decision|review|slack> --bot <name> [--pr N] [--repo R] [--ticket ROWS-N] [--topic words] [--worktree path | --sha S] [--priority p] [--id id] [--raise] < prose.json
+//   ab build <push|undo-pass|decision|review|slack> --bot <name> [--pr N] [--repo R] [--ticket ROWS-N] [--topic words] [--worktree path | --sha S] [--flagged file] [--priority p] [--id id] [--raise] < prose.json
 //                                                      Builds a card from prose only and preflights it with the raise lint (every problem at once, structured,
 //                                                      exit 2, nothing written, nobody woken). --worktree reads the sha from git HEAD. --raise posts it via ab raise.
-//   ab schema [push|decision|review|slack] [--json]     The one card schema: limits from the validator's constants, the prose you write, the
+//                                                      undo-pass: "let the undo check pass these hunks once and push <sha>", for a commit revert-check flags on
+//                                                      purpose (it cannot be stamped until Eric says yes, so it is not a push card). The hunks come from
+//                                                      revert-check --json, run in --worktree (REVERT_CHECK, default /workspace/eric-skills/hooks/bin/revert-check)
+//                                                      or read from --flagged <file>; the question and options (Pass once and push / Hold) are fixed.
+//   ab undo-pass <sha>                              read-only: the hunks Eric passed once on <sha> (an undo-pass card he answered "Pass once and
+//                                                      push" in the app or chat) as {"ok","sha","passes":[{id,pr,group,sha,answered_at,answered_by,hunks}]}.
+//                                                      revert-check runs this and lets exactly those hunks through on exactly that commit.
+//   ab schema [push|undo-pass|decision|review|slack] [--json]     The one card schema: limits from the validator's constants, the prose you write, the
 //                                                      fields the builder fills, and a built example that passes lint.
 //   ab say --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." (or --text - to read stdin) [--title "short complete line"] [--ref <card id, PR/ticket link, or wake item key>] [--next "1:15 PM ET"]
 //                                                      A STATEMENT: a bot's response that needs no answer, stored as a sidebar NOTIFICATION (the same notice
@@ -246,7 +253,7 @@
 //   ab brief '<json>' | ab brief < brief.json       stores a ticket brief on board.briefs[group]: {group, title, summary,
 //                                                      ticket?, svg?, pr_stand?, decisions?, gaps?, plan_link?, ticket_link?}.
 //                                                      Concise plain words and an optional diagram; never a raw ticket dump.
-//   ab stamp <group> <sha>                          records the stamped SHA for a group (push-OK cards go stale when they differ).
+//   ab stamp <group> <sha>                          records the stamped SHA for a group (push-OK and open undo-pass cards go stale when they differ).
 //   ab heads <group> <sha>                          records the current PR head SHA for a group.
 //   ab show <card> [--json] | ab thread <card>      prints the card's id, bot, title/status line, then each reply in order as
 //                                                      "[at <iso>] <who>: <text>" (the exact stored at, the one ab reply --at matches).
@@ -364,8 +371,8 @@ import { raiseError } from "../src/card-errors.ts";
 import { FIX_SHA_RE } from "../src/fix-claim.ts";
 import { hiddenCardIds } from "../src/notice-card-ids.ts";
 import { ericsTurn, onEricsTurn } from "../src/board-view.ts";
-import { BUILD_KINDS, buildCard, cardSchema, slackDraftCard } from "../src/card-builders.ts";
-import { TERMINAL_TAIL } from "../src/card-lifecycle.ts";
+import { BUILD_KINDS, buildCard, cardSchema, slackDraftCard, undoHunksOf } from "../src/card-builders.ts";
+import { TERMINAL_TAIL, isUndoPassCard, UNDO_PASS_YES } from "../src/card-lifecycle.ts";
 
 if (process.env.AB_FILE) { console.error("ab: AB_FILE file mode was retired: ab only uses the SQLite board (AGENT_BOARD_DB). Unset AB_FILE."); process.exit(2); }
 
@@ -2107,7 +2114,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   f.b[key] = { ...(f.b[key] ?? {}), [group]: sha };
   const superseded = [];
   for (const prev of f.b.decisions ?? []) {
-    if (!prev.answer && !prev.superseded_by && isPushCard(prev) && prev.group === group && prev.sha && !sameSha(prev.sha, sha)) {
+    if (!prev.answer && !prev.superseded_by && (isPushCard(prev) || isUndoPassCard(prev)) && prev.group === group && prev.sha && !sameSha(prev.sha, sha)) {
       prev.superseded_by = "sha-changed";
       prev.stale_reason = (cmd === "stamp" ? "Stamped SHA moved to " : "PR head is now ") + String(sha).slice(0, 9);
       superseded.push(prev.id);
@@ -2428,7 +2435,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   // structured errors (exit 2, nothing written, nobody woken). --raise posts the built card through ab raise.
   const kind = args[0];
   const take = (n) => flag(args, n);
-  const bot = take("--bot") ?? callerBot(), prS = take("--pr"), repo = take("--repo"), ticket = take("--ticket"), topic = take("--topic"), shaFlag = take("--sha"), worktree = take("--worktree"), priority = take("--priority"), idFlag = take("--id");
+  const bot = take("--bot") ?? callerBot(), prS = take("--pr"), repo = take("--repo"), ticket = take("--ticket"), topic = take("--topic"), shaFlag = take("--sha"), worktree = take("--worktree"), priority = take("--priority"), idFlag = take("--id"), flagged = take("--flagged");
   const doRaise = args.includes("--raise");
   // A refused build goes through die like a raise: one quiet correction per card, then terminal (exit 4), so it is never an open loop.
   strikeItem = idFlag ?? ["build", kind, prS ?? ticket ?? topic ?? ""].join("-");
@@ -2442,17 +2449,40 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     try { sha = String(execFileSync("git", ["-C", worktree, "rev-parse", "HEAD"], { encoding: "utf8" })).trim(); }
     catch { bail([raiseError("bad_triage", "build: cannot read HEAD in --worktree " + worktree)]); }
   }
+  // undo-pass: the flagged hunks come from revert-check itself (run in --worktree, or its --json output in --flagged), never typed by the bot.
+  let hunks;
+  if (kind === "undo-pass" && sha) {
+    let report;
+    try {
+      if (flagged !== undefined) report = JSON.parse(fs.readFileSync(flagged, "utf8"));
+      else if (worktree !== undefined) {
+        const rc = spawnSync(process.env.REVERT_CHECK || "/workspace/eric-skills/hooks/bin/revert-check", ["--json", "--repo", worktree, sha], { cwd: worktree, encoding: "utf8", timeout: 300000 });
+        report = JSON.parse(rc.stdout);
+      }
+    } catch (e) { bail([raiseError("bad_triage", "build: cannot read the revert-check report (" + String(e?.message ?? e).slice(0, 200) + "); pass --flagged <revert-check --json output>")]); }
+    if (report) { const got = undoHunksOf(report, sha); if ("error" in got) bail([raiseError("bad_triage", "build: " + got.error)]); hunks = got.hunks; }
+  }
   let prose;
   try { prose = JSON.parse(fs.readFileSync(0, "utf8")); } catch (e) { bail([raiseError("not_json", "build: prose on stdin is not valid JSON (" + e.message + ")")]); }
   if (!prose || typeof prose !== "object" || Array.isArray(prose)) bail([raiseError("not_object", "build: prose must be a JSON object")]);
-  const built = buildCard(kind, prose, { bot, pr: prS ? Number(prS.replace("#", "")) : undefined, repo, ticket, topic, sha, priority, id: idFlag });
+  const built = buildCard(kind, prose, { bot, pr: prS ? Number(prS.replace("#", "")) : undefined, repo, ticket, topic, sha, priority, id: idFlag, hunks });
   if (!built.ok) bail(built.errors);
   if (!doRaise) { console.log(JSON.stringify({ ok: true, card: built.card }, null, 2)); process.exit(0); }
   const r = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "raise", "--bot", bot], { input: JSON.stringify(built.card), stdio: ["pipe", "inherit", "inherit"], env: process.env });
   process.exit(r.status ?? 1);
+} else if (cmd === "undo-pass") {
+  // ab undo-pass <sha>: read-only. Eric's "Pass once and push" on an undo-pass card IS the one-time pass: revert-check (eric-skills
+  // hooks/bin/revert-check) runs this and skips exactly the listed hunks on exactly this commit. Only his answer counts (app or chat,
+  // never a script), only on a card for this sha, and only that option: Hold, a note or an unanswered card pass nothing.
+  const sha = args[0];
+  if (!sha || !/^[0-9a-f]{7,40}$/i.test(sha) || args.length > 1) die(2, "usage: ab undo-pass <sha>");
+  const passes = (load().b.decisions ?? [])
+    .filter((d) => isUndoPassCard(d) && sameSha(d.sha, sha) && d.answer?.answer === UNDO_PASS_YES && ["app", "chat"].includes(d.answer?.answered_by))
+    .map((d) => ({ id: d.id, pr: d.undo_pass?.pr ?? null, group: d.group, sha: d.sha, answered_at: d.answer.answered_at, answered_by: d.answer.answered_by, answer_label: d.answer.answer_label, hunks: d.undo_pass?.hunks ?? [] }));
+  console.log(JSON.stringify({ ok: true, sha, passes }));
 } else if (cmd === "rules") {
   if (args.length) die(2, "usage: ab rules");
   process.stdout.write(rulesMarkdown());
 } else {
-  die(2, "usage: ab raise|build|schema|say|note|assistant|slack-draft|slack-posted|posted|send-error|post-hold|fix-sha|answer|heal-answers|read|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh (see header of " + process.argv[1] + ")");
+  die(2, "usage: ab raise|build|schema|say|note|assistant|slack-draft|slack-posted|posted|send-error|post-hold|fix-sha|answer|heal-answers|read|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh|undo-pass (see header of " + process.argv[1] + ")");
 }

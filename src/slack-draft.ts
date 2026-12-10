@@ -18,7 +18,9 @@ export function isSlackDraft(d: { kind?: unknown; slack?: unknown }): boolean {
 }
 
 export function slackDraftError(d: { kind?: unknown; slack?: unknown }): string | null {
-  if (d.kind !== undefined && d.kind !== 'slack_draft') return 'kind must be slack_draft when set';
+  // undo_pass (ab build undo-pass) is the other kind a raise may carry; its own rules are undoPassError (src/raise-core.ts).
+  if (d.kind !== undefined && d.kind !== 'slack_draft' && d.kind !== 'undo_pass') return 'kind must be slack_draft or undo_pass when set';
+  if (d.kind === 'undo_pass' && d.slack != null) return 'an undo_pass card has no slack object';
   if (d.kind === 'slack_draft' && (d.slack == null || typeof d.slack !== 'object' || Array.isArray(d.slack))) {
     return 'slack_draft cards need a slack object: {channel_id, channel, text, thread_ts?, permalink?}';
   }
