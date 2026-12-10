@@ -69,7 +69,7 @@ A Slack message for the owner to send belongs on `ab slack-draft`, not a regular
 
 Optional: `--image`, `--video`, `--svg`, `--question` with at least two `--option`s and `--context` (700 characters or fewer), `--status working|done|passed:assistant|passed:ops|waiting:<who>`, or `--at <iso>` to replace an existing reply's text. `--progress "one short line"` (90 characters or fewer) sets what the Where it's up to column shows.
 
-On a card Eric already answered, a reply must carry `--status` (else refused, rule `reply_needs_status`) unless it asks a `--question`. `--status waiting:eric` puts that card back on his turn (Home and In flight) until he answers again; with a `--question` it does not reopen the card, the question alone is his turn.
+On a card Eric already answered, a reply must carry `--status` (else refused, rule `reply_needs_status`) unless it asks a `--question`. `--status waiting:eric` puts that card back on his turn (Home and In flight) until he answers again, and is refused (rule `waiting_card_hidden`) when the card still would not be on his Home (stale SHA, settled, his note with you); with a `--question` it does not reopen the card, the question alone is his turn.
 
 The same Slack-draft rule applies: `ab reply` refuses a Slack message draft on a regular decision card; use `ab slack-draft`. `ab reply --check` runs the reply rules, writes nothing and leaves no refusal notice.
 

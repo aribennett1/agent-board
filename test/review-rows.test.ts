@@ -338,12 +338,19 @@ test('a synthesized QA card has a stable created_at from the comments, or none; 
   for (const d of [bare1, bare2]) assert.ok(!('created_at' in d) && !('updated_at' in d));
 });
 
-test('an existing card that omits a pending comment gets a reference, not a second card', () => {
-  const b = cardless([c1, c2], { card: { id: 'qa-2084-x', title: 't', question: 'q', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2084', options: [], post_comments: [{ label: '#2 c2', n: 2, review: 'c2' }] } });
+test('an existing card still on his turn that omits a pending comment gets a reference, not a second card', () => {
+  const c3 = { ...c1, id: 'c3', line: 30, body: 'third' };
+  const b = cardless([c1, c2, c3], { card: { id: 'qa-2084-x', title: 't', question: 'q', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2084', options: [], post_comments: [{ label: '#2 c2', n: 2, review: 'c2' }, { label: '#3 c3', n: 3, review: 'c3' }] } });
   hydrateRows(b);
   assert.equal(b.decisions.length, 1);
-  assert.deepEqual(b.decisions[0].post_comments.map((f: any) => f.review), ['c2', 'c1']);
-  assert.equal(b.decisions[0].post_comments[1].status, 'pending');
+  assert.deepEqual(b.decisions[0].post_comments.map((f: any) => f.review), ['c2', 'c3', 'c1']);
+  assert.equal(b.decisions[0].post_comments[2].status, 'pending');
+});
+
+test('a card whose findings are all settled is not reused: the new pending comment goes on a fresh card', () => {
+  const b = cardless([c1, c2], { card: { id: 'qa-2084-x', title: 't', question: 'q', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2084', options: [], post_comments: [{ label: '#2 c2', n: 2, review: 'c2' }] } });
+  hydrateRows(b);
+  assert.deepEqual(b.decisions.map((d: any) => [d.id, d.post_comments.map((f: any) => f.review)]), [['qa-2084-x', ['c2']], ['qa-2084-drafts', ['c1']]]);
 });
 
 test('a review whose comments are all settled gets no synthesized card', () => {
@@ -383,11 +390,11 @@ test('two findings on one card never share a number: a stored duplicate is renum
   assert.equal(drafts(b).post_comments[0].answered, undefined, 'the settled c1 is untouched');
 });
 
-test('a new comment added in front of settled ones gets the next free number, not its row position', () => {
+test('a new comment added in front of settled ones goes on a fresh card, never under the settled card\'s numbers', () => {
   const b = hydrateRows(heldBoard([{ label: '#1 c1: Drop it', n: 1, review: 'c1' }, { label: '#2 c2: Middleware', n: 2, review: 'c2' }]));
-  const c3 = drafts(b).post_comments.find((f: any) => f.review === 'c3');
-  assert.equal(c3.n, 3);
-  assert.match(c3.label, /^#3 c3/);
+  assert.equal(drafts(b).post_comments.some((f: any) => f.review === 'c3'), false);
+  const fresh = b.decisions.find((d: any) => d.id !== 'qa-2266-drafts');
+  assert.deepEqual(fresh.post_comments.map((f: any) => [f.n, f.review]), [[1, 'c3']]);
 });
 
 // qa-2084-drafts, Dec 8 2026: PR #2084 merged at 9:51 AM ET with c5 and c6 still pending. QA's "Card cleared" did not stick: every read derived the card again from the pending rows.

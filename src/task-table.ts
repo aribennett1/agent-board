@@ -2,8 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { BOARD_BOTS, raisedByOf, type BoardBot } from '../ui/src/raisedBy.ts';
 import { waitPhrase } from '../ui/src/waitPhrase.ts';
 import { isHomeQuestion } from './card-lifecycle.ts';
-import { withSettled } from './board-view.ts';
-import { needsYou, staleContext } from './ui-modules.ts';
+import { onEricsTurn } from './board-view.ts';
 import { lastTaskNudges } from './board-nudge.ts';
 import { lastNudges } from './planner-glance.ts';
 import { latestStatus, ms, signedOff, threadEntries, type Entry, type Json } from './bot-status.ts';
@@ -27,7 +26,7 @@ export type TaskRow = {
 export type TaskTableInput = {
   now: Date;
   decisions: Json[]; details: Json;
-  /** Asks and SHA stamps/heads: same your-turn inputs Home and the QA list use (withSettled + needsYou). */
+  /** Asks and SHA stamps/heads: same your-turn inputs Home and the QA list use (onEricsTurn, src/board-view.ts). */
   asks?: Json[];
   stamps?: Record<string, string>;
   heads?: Record<string, string>;
@@ -71,7 +70,8 @@ const keysOf = (link: string | null, ref: string | null, ...more: string[]) => [
 
 /** Cards In flight counts as waiting on Eric: the same rule Home and the QA list use. */
 export function yourTurnCards(i: Pick<TaskTableInput, 'decisions' | 'asks' | 'stamps' | 'heads'>): Json[] {
-  return (needsYou(withSettled({ decisions: i.decisions ?? [], asks: i.asks ?? [] }), {}, staleContext({ stamps: i.stamps, heads: i.heads })) as Json[])
+  const b = { asks: i.asks ?? [], stamps: i.stamps, heads: i.heads };
+  return (i.decisions ?? []).filter((d) => onEricsTurn(d, b))
     .filter((d) => isHomeQuestion(d) && d.section !== 'assistant');
 }
 

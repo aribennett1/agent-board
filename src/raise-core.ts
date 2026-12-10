@@ -8,7 +8,7 @@ import { contextInBodyError, missingContextError } from './comment-context.ts';
 import { carryDeclined, declinedForPr } from './declined.ts';
 import { carryPendingBot, findingNumber } from './finding-notes.ts';
 import { applyQuietSwap, quietSwapText } from './quiet-swap.ts';
-import { hydrateRows, storeRows } from './review-rows.ts';
+import { hiddenPendingRows, hydrateRows, rowVisibilityLabel, storeRows, type HiddenRow } from './review-rows.ts';
 import { writeDecision } from './review-decline.ts';
 import { isSlackDraft, misplacedSlackDraftError, normalizeSlack, slackDraftError } from './slack-draft.ts';
 import { cardTicketLinkError, linkCardRefs } from './ticket-links.ts';
@@ -958,7 +958,12 @@ export function writeLog(db: DatabaseSync, line: Json, ev: Json = {}): string {
 }
 
 /** SQL storage: the board document in ui_doc, tombstones, the archive and the read marks, with the transaction a raise needs. */
-export function sqlBoardIO(db: DatabaseSync, o: { onDeclined?: RaiseOpts['onDeclined']; now?: () => Date; where?: string } = {}): BoardIO {
+/** The post-write check's default report: a review row on Eric's turn that no card on his Home shows (hydrateRows rules this out, so it is a board bug). */
+export const reportHiddenRows = (gaps: HiddenRow[]): void => {
+  for (const g of gaps) console.error(`ab: visibility check: ${g.repo}#${g.pr} ${g.row} is ${rowVisibilityLabel({ state: 'hidden', card: g.card, why: g.why })}`);
+};
+
+export function sqlBoardIO(db: DatabaseSync, o: { onDeclined?: RaiseOpts['onDeclined']; now?: () => Date; where?: string; onHiddenRows?: (gaps: HiddenRow[]) => void } = {}): BoardIO {
   return {
     tx: (fn) => {
       let r: ReturnType<typeof fn> | undefined;
@@ -983,7 +988,12 @@ export function sqlBoardIO(db: DatabaseSync, o: { onDeclined?: RaiseOpts['onDecl
         stampAuthors(b, () => (db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined)?.json);
         db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at").run(JSON.stringify(b), b.updated_at);
         return b.updated_at;
-      } finally { hydrateRows(b); }
+      } finally {
+        hydrateRows(b);
+        // Post-write check: every review row on his turn is on a card Home shows (ericsTurn open).
+        const gaps = hiddenPendingRows(b);
+        if (gaps.length) (o.onHiddenRows ?? reportHiddenRows)(gaps);
+      }
     },
     isCleared(id) {
       const row = db.prepare('SELECT json FROM ui_tombstones WHERE card_id = ? ORDER BY id DESC LIMIT 1').get(id) as { json: string } | undefined;

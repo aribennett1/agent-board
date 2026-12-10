@@ -2,6 +2,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { etTime } from './bot-wake.ts';
 import { isCleared, isStatement } from './card-lifecycle.ts';
+import { onEricsTurn } from './board-view.ts';
 import type { PlannerGlanceConfig } from './config.ts';
 import { BOARD_BOTS, type BoardBot } from '../ui/src/raisedBy.ts';
 import { readTimeline } from './ticket-events.ts';
@@ -251,7 +252,7 @@ export function plannerGlance(db: DatabaseSync, cfg: PlannerGlanceConfig, b: Jso
     const engineer = cards.some(isEngineer);
     const approve = cards.find((d) => new RegExp(`^planner-${id}-approve`, 'i').test(String(d.id)));
     const sentToQa = !!approve?.answer && /\bqa\b/i.test(answerText(approve)) && !/\b(don'?t|do not|not)\b/i.test(answerText(approve));
-    const openCards = cards.filter((d) => isPlanner(d) && !d.answer && !d.superseded_by && !isCleared(d));
+    const openCards = cards.filter((d) => isPlanner(d) && onEricsTurn(d, b)); // the one rule Home uses (src/board-view.ts)
     const posted = cards.filter((d) => d.slack_posted?.ts).sort((x, y) => Number(y.slack_posted.ts) - Number(x.slack_posted.ts))[0]?.slack_posted;
     const threadOf = (d: Json) => ((b.details?.[`decision:${d.id}`]?.thread ?? []) as Json[]).filter((t) => t?.from === 'bot');
     const sentWaiting = cards.filter(isSent).some((d) => {

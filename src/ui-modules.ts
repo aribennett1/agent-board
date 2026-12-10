@@ -46,3 +46,6 @@ export const applyDelta = delta.applyDelta;
 export const unflattenBoard = delta.unflattenBoard;
 export const allFindingsAnswered = findings.allFindingsAnswered;
 export const isPerFindingReview = findings.isPerFindingReview;
+export const answersFromAsks = findings.answersFromAsks;
+export const isFindingSettled = findings.isFindingSettled;
+export const reviewFindings = findings.reviewFindings;

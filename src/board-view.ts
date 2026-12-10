@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { allFindingsAnswered, buildTopics, diffBoard, fingerprint, flattenBoard, isPerFindingReview, needsYou, prPath, priorDecision, slug, staleContext } from './ui-modules.ts';
+import { allFindingsAnswered, buildTopics, cardStale, diffBoard, fingerprint, flattenBoard, isPerFindingReview, needsYou, prPath, priorDecision, slug, staleContext } from './ui-modules.ts';
+import { isStatement, noteOf } from './card-lifecycle.ts';
 
 // What GET /__ab/board sends by default: only what Eric can see without opening "Show done". Done topics (the same
 // test the Home tab uses, by running its own topics.ts), cards that no topic shows, details nothing points at,
@@ -45,11 +46,41 @@ type Split = { decisions: Json[]; topics: Topic[]; hidden: Topic[]; hiddenKeys: 
  */
 export function withSettled(b: Json): Json[] {
   const asks = arr(b.asks);
-  return arr(b.decisions).map((d) => {
-    const { settled: _stale, repeat_of: _capture, ...rest } = d; // repeat_of is capture-only: the UI never renders it
-    return !d.answer && isPerFindingReview(rest) && allFindingsAnswered(rest, asks) ? { ...rest, settled: true } : rest;
-  });
+  return arr(b.decisions).map((d) => settledCard(d, asks));
 }
+
+/** One card as withSettled returns it: `settled: true` decided from every ask on the board, never from a stored flag. */
+export function settledCard(d: Json, asks: Json[]): Json {
+  const { settled: _stale, repeat_of: _capture, ...rest } = d; // repeat_of is capture-only: the UI never renders it
+  return !d.answer && isPerFindingReview(rest) && allFindingsAnswered(rest, asks) ? { ...rest, settled: true } : rest;
+}
+
+/**
+ * Where a card stands for Eric: open (on his turn and on Home), held (his note is parked with the bot: the bot's turn), or closed
+ * with why. `why` is shown wherever a card is not visible (ab show, ab reviews, ab check, the notice card-id refusal), so a card
+ * that is hidden (a stale SHA included, for every card kind) always says so.
+ */
+export type EricsTurn = { open: true } | { open: false; held: boolean; why: string };
+
+/** ericsTurn for a card already run through settledCard (splitBoard settles every card once). */
+function turnOfSettled(c: Json, b: Json): EricsTurn {
+  if ((needsYou([c], {}, staleContext(b)) as Json[]).length) return { open: true };
+  const stale = cardStale(c, staleContext(b));
+  if (isStatement(c)) return { open: false, held: false, why: 'a statement (needs no answer)' };
+  if (stale.stale) return { open: false, held: false, why: `stale: ${stale.reason}` };
+  if (c.answer) return { open: false, held: false, why: 'answered' };
+  if (c.settled) return { open: false, held: false, why: 'every finding answered' };
+  if (noteOf(c)) return { open: false, held: true, why: 'his note is with the bot' };
+  return { open: false, held: false, why: 'cleared' };
+}
+
+/**
+ * THE test of "waiting on Eric and visible to him" for one card on board `b` (asks, stamps, heads): the same chain Home uses
+ * (withSettled, needsYou, isActionable: isCleared, findingOnEricsTurn, cardStale). bin/ab.mjs, ab reviews, the review card
+ * reuse rule, the In flight table and the notice card-id check all ask this, so none of them can drift from Home.
+ */
+export const ericsTurn = (d: Json, b: Json): EricsTurn => turnOfSettled(settledCard(d, arr(b.asks)), b);
+export const onEricsTurn = (d: Json, b: Json): boolean => ericsTurn(d, b).open;
 
 /** A topic still has a card or a PR/ticket item; leftover asks for a card that left the board do not count. */
 function topicHasItem(t: Topic, knownIds: Set<string>): boolean {
@@ -61,7 +92,7 @@ function topicHasItem(t: Topic, knownIds: Set<string>): boolean {
 export function splitBoard(b: Json): Split {
   const decisions = withSettled(b);
   const knownIds = new Set(decisions.map((d) => String(d.id)));
-  const openIds = new Set((needsYou(decisions, {}, staleContext(b)) as Json[]).map((d) => String(d.id)));
+  const openIds = new Set(decisions.filter((d) => turnOfSettled(d, b).open).map((d) => String(d.id)));
   const glance = glanceKeys(b);
   const topics = buildTopics({ ...b, decisions, asks: arr(b.asks), details: b.details ?? {} }, labelsOf(b, glance), (d: Json) => openIds.has(String(d.id))) as Topic[];
   const isOpenKey = (k: string) => k.startsWith('decision:') && openIds.has(k.slice('decision:'.length));

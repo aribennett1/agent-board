@@ -343,7 +343,7 @@ import { healAnswers, recordResponse } from "../src/answered.ts";
 import { clearNote, NOT_RELEVANT_REASON, githubDraftOf, isRevise, isStatement, reaskItem, retireAnswerAsks, reviseAskId, carryItem, reopenForEric, replyStatusError } from "../src/card-lifecycle.ts";
 import { relatedForSupersede } from "../src/pr-comment-card.ts";
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
-import { backfillAnswers, closeReview, declinedHit, dismissCardRows, hydrateRows, isDeclinedRow, clearFailedPostOnReanchor, keepsApproved, migrateCards } from "../src/review-rows.ts";
+import { backfillAnswers, closeReview, declinedHit, dismissCardRows, hiddenPendingRows, hydrateRows, isDeclinedRow, clearFailedPostOnReanchor, keepsApproved, migrateCards, rowVisibility, rowVisibilityLabel } from "../src/review-rows.ts";
 import { writeDecision } from "../src/review-decline.ts";
 import { adoptBot, boardOp, cliObserve, hashOf, instrumentCli, openTelemetryDb, setRefusalRule, telemetryDbPath, telemetryDisabled } from "../src/telemetry.ts";
 import { logEvent } from "../src/ticket-events.ts";
@@ -363,6 +363,7 @@ import { rulesMarkdown } from "../src/bot-rules.ts";
 import { raiseError } from "../src/card-errors.ts";
 import { FIX_SHA_RE } from "../src/fix-claim.ts";
 import { hiddenCardIds } from "../src/notice-card-ids.ts";
+import { ericsTurn, onEricsTurn } from "../src/board-view.ts";
 import { BUILD_KINDS, buildCard, cardSchema, slackDraftCard } from "../src/card-builders.ts";
 import { TERMINAL_TAIL } from "../src/card-lifecycle.ts";
 
@@ -818,41 +819,8 @@ async function waitServed(pred, ms = 4000) {
   return false;
 }
 function flag(args, name) { const k = args.indexOf(name); if (k < 0) return undefined; const v = args[k + 1]; args.splice(k, 2); return v; }
-function cardStale(d, b) {
-  if (d.superseded_by) return true;
-  const group = d.group;
-  if (d.sha && group && b?.stamps?.[group] && !sameSha(d.sha, b.stamps[group])) return true;
-  if (d.sha && isPushCard(d) && group && b?.heads?.[group] && !sameSha(d.sha, b.heads[group])) return true;
-  return false;
-}
-// A per-comment review card is done when every finding is posted or skipped, or he tapped
-// Post / Don't post (including Don't post any). Those cards must not stay "open" for check.
-function allFindingsSettled(d, b = {}) {
-  const comments = d.post_comments;
-  if (!Array.isArray(comments) || comments.length === 0) return false;
-  const cardId = d.id, prefix = cardId + ":", itemKey = "decision:" + cardId;
-  const ans = new Map();
-  for (const a of b.asks ?? []) {
-    if (a.item_key !== itemKey && !(typeof a.ref === "string" && a.ref.startsWith(prefix))) continue;
-    if (a.ref === cardId + ":all" || /^Don't post any\b/i.test(a.text ?? "")) { ans.set("all", "Don't post any"); continue; }
-    const refN = a.ref && a.ref.startsWith(prefix) ? a.ref.slice(prefix.length) : undefined;
-    const textN = /^Finding #(\d+)\b/.exec(a.text ?? "")?.[1];
-    const n = refN && refN !== "all" ? refN : textN;
-    if (!n) continue;
-    const after = (a.text ?? "").includes(": ") ? a.text.slice(a.text.indexOf(": ") + 2) : a.text;
-    ans.set(String(n), String(after ?? "").trim());
-  }
-  if (ans.get("all")) return true;
-  return comments.every((c, i) => {
-    const n = (Number.isInteger(c.n) && c.n > 0 ? c.n : (/#(\d+)\b/.exec(c.label ?? "")?.[1])) ?? (i + 1);
-    if (c.status === "posted" || c.status === "skipped" || c.answered) return true;
-    const said = (ans.get(String(n)) ?? "").trim();
-    return /^don't post(?: any)?$/i.test(said) || /^post$/i.test(said);
-  });
-}
-// Open Home and Dr. Assistant cards: unanswered, not superseded or stale, and not a fully settled review card.
-// A statement (ab say) needs no answer, so it is never open: check, context, prune and read all see it as closed.
-const isOpen = (d, b = {}) => !isStatement(d) && !d.answer && !cardStale(d, b) && !allFindingsSettled(d, b);
+// Open Home and Dr. Assistant cards: the one rule Home uses (onEricsTurn, src/board-view.ts). A statement (ab say) is never open.
+const isOpen = (d, b = {}) => onEricsTurn(d, b);
 
 
 const [cmd, ...args] = process.argv.slice(2);
@@ -1431,7 +1399,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   // ab reviews --pr N [--repo R]: that PR's drafted-review rows with their status; a declined row shows when Eric declined it and his note.
   const n = Number(flag(args, "--pr")); const repoF = flag(args, "--repo");
   if (!Number.isInteger(n) || n < 1) die(2, "reviews: --pr must be a positive integer (ab reviews --pr N [--repo R])");
-  const hits = (load().b.reviews ?? []).filter((r) => r.pr === n && (repoF === undefined || r.repo === repoF));
+  const rb = load().b;
+  const hits = (rb.reviews ?? []).filter((r) => r.pr === n && (repoF === undefined || r.repo === repoF));
   cliObserve({ meta: { mode: "pr", pr_filter: n, repo_filter: repoF ?? null }, metrics: { records: hits.length, rows: hits.reduce((k, r) => k + (r.comments ?? []).length, 0) } });
   if (!hits.length) die(5, "reviews: no drafted review for PR " + n);
   const clipText = (t, k) => { const x = String(t ?? "").replace(/\s+/g, " ").trim(); return x.length > k ? x.slice(0, k - 1) + "…" : x; };
@@ -1439,7 +1408,10 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     console.log(r.repo + "#" + r.pr + " " + clipText(r.verdict, 100) + (r.done ? " (done)" : ""));
     for (const c of r.comments ?? []) {
       const dec = isDeclinedRow(c) ? " by " + (c.declined.by ?? "Eric") + " " + c.declined.at + (c.declined.note ? ' note: "' + clipText(c.declined.note, 300) + '"' : "") : "";
-      console.log("  " + c.id + " " + (isDeclinedRow(c) ? "declined" : c.status) + dec + " " + c.path + ":" + (c.line ?? "-") + " " + clipText(c.title || c.body, 80));
+      // Whether Eric can see it: the same rule as Home (rowVisibility -> ericsTurn), so a pending row on a hidden card says so.
+      const v = r.closed ? { state: "settled" } : rowVisibility(rb, r, c);
+      const seen = rowVisibilityLabel(v) ? " [" + rowVisibilityLabel(v) + "]" : "";
+      console.log("  " + c.id + " " + (isDeclinedRow(c) ? "declined" : c.status) + dec + seen + " " + c.path + ":" + (c.line ?? "-") + " " + clipText(c.title || c.body, 80));
     }
   }
 } else if (cmd === "reviews") {
@@ -1937,6 +1909,12 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   all[key] = { ...(all[key] ?? {}), thread: [...prior, entry], updated_at: at };
   f.b.details = all;
   const reopened = reopenForEric(f.b, card, status, at, entry.question);
+  // waiting:eric must leave the card where he sees it (the one rule Home uses): a stale, settled or note-held card would claim
+  // "waiting on Eric" while he has nothing to see. Nothing is written.
+  if (card && !entry.question && String(status ?? "").toLowerCase() === "waiting:eric") {
+    const t = ericsTurn(card, f.b);
+    if (!t.open) dieRefuse(2, "reply: --status waiting:eric on " + card.id + ", but that card is not visible to Eric (" + t.why + ")", "waiting_card_hidden");
+  }
   const u = save(f, f.b); const live = await waitServed((b) => b.updated_at === u);
   log({ op: "reply", key, at, reopened, image: entry.image, video: entry.video, question: entry.question?.id }, { text: entry.text });
   console.log(JSON.stringify({ ok: true, live, key, at, ...(reopened ? { reopened: true } : {}), replies: all[key].thread.length, image: entry.image, video: entry.video, question: entry.question?.id }));
@@ -1949,10 +1927,12 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const d = (b.decisions ?? []).find((x) => x.id === id);
   const replies = b.details?.[key]?.thread ?? [];
   if (!d && !replies.length) die(2, cmd + ": no card " + id + " on the board");
-  const status = d ? (isOpen(d, b) ? "open" : "closed") : "n/a";
-  if (args.includes("--json")) console.log(JSON.stringify({ id, bot: d?.raised_by ?? d?.bot ?? null, title: d?.title ?? null, status, replies }));
+  const turn = d ? ericsTurn(d, b) : null;
+  const status = turn ? (turn.open ? "open" : "closed") : "n/a";
+  const why = turn && !turn.open ? turn.why : undefined;
+  if (args.includes("--json")) console.log(JSON.stringify({ id, bot: d?.raised_by ?? d?.bot ?? null, title: d?.title ?? null, status, ...(why ? { why } : {}), replies }));
   else {
-    console.log(`${id} bot: ${d?.raised_by ?? d?.bot ?? "?"} | ${d?.title ?? "(no title)"} [${status}]`);
+    console.log(`${id} bot: ${d?.raised_by ?? d?.bot ?? "?"} | ${d?.title ?? "(no title)"} [${status}${why ? ": " + why : ""}]`);
     for (const t of replies) console.log(`[at ${t.at}] ${t.from}: ${t.text ?? ""}`);
   }
 } else if (cmd === "read") {
@@ -2195,6 +2175,10 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     if (!srv) problems.push("live board not reachable at " + URL_ + " (dev server down?)");
     else if (srv.updated_at !== fileB.updated_at) problems.push("served board is stale: file " + fileB.updated_at + " vs served " + srv.updated_at);
   }
+  // Review rows on his turn that no card on Home shows (the post-write check, src/review-rows.ts hiddenPendingRows), and unanswered cards
+  // Home hides only because their SHA moved (any kind, not just push): both are named here so nothing is hidden with no signal.
+  for (const g of hiddenPendingRows(fileB)) problems.push("review row " + g.repo + "#" + g.pr + " " + g.row + " is " + rowVisibilityLabel({ state: "hidden", card: g.card, why: g.why }));
+  const staleHidden = fileB.decisions.filter((d) => !d.answer && !d.superseded_by).map((d) => ({ id: d.id, t: ericsTurn(d, fileB) })).filter((x) => !x.t.open && x.t.why.startsWith("stale:")).map((x) => ({ id: x.id, why: x.t.why }));
   let missing = [], boardOnly = [];
   if (chatArg !== undefined) {
     const chat = chatArg.split(",").map((s) => s.trim()).filter(Boolean);
@@ -2205,7 +2189,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     for (const id of boardOnly) problems.push("board decision " + id + " has no open chat card: card it from `ab raise` output, or ab clear it");
   }
   // Compact by default: one line, and served_open only when it differs from open_on_board. --full is the complete pretty view.
-  const out = { ok: problems.length === 0, open_on_board: fileOpen, served_open: srvOpen, counts, priority_open: priorityOpen, open_priority: openPriority, assistant_open: assistantOpen, problems };
+  const out = { ok: problems.length === 0, open_on_board: fileOpen, served_open: srvOpen, counts, priority_open: priorityOpen, open_priority: openPriority, assistant_open: assistantOpen, ...(staleHidden.length ? { stale_hidden: staleHidden } : {}), problems };
   if (args.includes("--full")) console.log(JSON.stringify(out, null, 2));
   else {
     const same = srvOpen && srvOpen.length === fileOpen.length && srvOpen.every((id, i) => id === fileOpen[i]);

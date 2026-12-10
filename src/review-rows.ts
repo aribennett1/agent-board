@@ -14,7 +14,9 @@
 //   board.decisions (cleared, pruned) is dropped from the record.
 // A card on a PR with no drafted review stays in board.decisions: it is the only copy.
 
-import { githubDraftOf, postFailed, releaseHandedBack } from './card-lifecycle.ts';
+import { findingOnEricsTurn, githubDraftOf, postFailed, releaseHandedBack } from './card-lifecycle.ts';
+import { ericsTurn, type EricsTurn } from './board-view.ts';
+import { answersFromAsks, isFindingSettled, reviewFindings } from './ui-modules.ts';
 
 type Json = Record<string, any>;
 
@@ -144,47 +146,149 @@ function prLink(b: Json, r: Json): string | null {
   return at.exec(seen)?.[0] ?? null;
 }
 
+/** Per-call lookups for the visibility rule: asks indexed by the card they answer, each card's ericsTurn once. Never kept across calls (the board mutates). */
+type Vis = { b: Json; asksOf: Map<string, Json[]>; turns: Map<Json, EricsTurn> };
+function vis(b: Json): Vis {
+  const asksOf = new Map<string, Json[]>();
+  const add = (id: string, a: Json) => { const l = asksOf.get(id); if (l) l.push(a); else asksOf.set(id, [a]); };
+  for (const a of Array.isArray(b.asks) ? b.asks : []) {
+    const k = String(a?.item_key ?? '');
+    if (k.startsWith('decision:')) add(k.slice('decision:'.length), a);
+    else if (typeof a?.ref === 'string' && a.ref.includes(':')) add(a.ref.slice(0, a.ref.lastIndexOf(':')), a);
+  }
+  return { b, asksOf, turns: new Map() };
+}
+/** Ids a fresh card must not take: any card on the board, and any id an ask names (a card that left the board keeps its answers under its id). */
+const usedIds = (v: Vis) => new Set<string>([...(Array.isArray(v.b.decisions) ? v.b.decisions : []).map((x: Json) => String(x?.id)), ...v.asksOf.keys()]);
+const turnOf = (v: Vis, d: Json): EricsTurn => { let t = v.turns.get(d); if (!t) v.turns.set(d, (t = ericsTurn(d, v.b))); return t; };
+
+/** The cards of review `r` that hold row `rowId` (by reference, or an inline finding that is the same comment), live ones first. */
+function holders(b: Json, r: Json, rowId: string): Json[] {
+  const rows: Json[] = Array.isArray(r?.comments) ? r.comments : [];
+  return cards(b).filter((d) => (d.id === r.card?.id || draftFor(b, d) === r)
+    && d.post_comments.some((f: Json) => f?.review === rowId || (typeof f?.review !== 'string' && f?.path && f.body && matchRow(rows, f)?.id === rowId)))
+    .sort((x, y) => Number(!!x.superseded_by) - Number(!!y.superseded_by));
+}
+
+/** He settled row `rowId` on card `d` itself (Post / Don't post / Don't post any as an ask on that card), even if the row does not record it. */
+function tappedOn(v: Vis, d: Json, rowId: string): boolean {
+  const asks = v.asksOf.get(String(d.id));
+  if (!asks?.length) return false;
+  const fs = reviewFindings(d);
+  const f = fs.find((x: Json) => x.review === rowId);
+  const ans = answersFromAsks(asks, String(d.id), fs);
+  return ans.has('all') || (!!f && isFindingSettled(f, ans.get(String(f.n))));
+}
+
+/** Row `c` of review `r` is on Eric's turn: findingOnEricsTurn on the row, and no card holding it has his tap on it. */
+function rowOnTurn(v: Vis, r: Json, c: Json, held = holders(v.b, r, String(c.id))): boolean {
+  return findingOnEricsTurn(c) && !held.some((d) => tappedOn(v, d, String(c.id)));
+}
+
+export type RowVisibility = { state: 'settled' } | { state: 'visible'; card: string } | { state: 'held'; card: string } | { state: 'hidden'; card: string | null; why: string };
+
 /**
- * Every review with an unsettled comment is on a QA card Eric can answer. The card already there (its own, or any card on the PR)
- * gets a bare reference to each unsettled comment it lacks; with none, one is derived with every comment (never written to r.card: storeRows folds it in on the next write).
+ * Where a drafted-review row stands for Eric: settled (not on his turn: posted, skipped, answered, code changed, his note parked),
+ * visible (on his turn on a card he can see), held (its card has his note, the bot's turn), or hidden (on his turn, but its card
+ * is not on Home: answered, settled, stale or superseded, or no card at all). One rule (ericsTurn) for ab reviews, the post-write
+ * check and the notice card-id check. Call on a hydrated board.
+ */
+export function rowVisibility(b: Json, r: Json, c: Json, v: Vis = vis(b)): RowVisibility {
+  const held = holders(b, r, String(c.id));
+  if (!rowOnTurn(v, r, c, held)) return { state: 'settled' };
+  for (const d of held) {
+    const t = turnOf(v, d);
+    if (t.open) return { state: 'visible', card: String(d.id) };
+    if (t.held) return { state: 'held', card: String(d.id) };
+  }
+  const d = held[0];
+  if (!d) return { state: 'hidden', card: null, why: 'no card holds it' };
+  const t = turnOf(v, d);
+  return { state: 'hidden', card: String(d.id), why: d.superseded_by ? `superseded by ${d.superseded_by}` : t.open ? 'open' : t.why };
+}
+
+/** The one wording of a row's visibility (ab reviews, ab check, the post-write check, the notice card-id refusal). Empty when settled. */
+export function rowVisibilityLabel(v: RowVisibility): string {
+  if (v.state === 'visible') return `visible to Eric on ${v.card}`;
+  if (v.state === 'held') return `with the bot: his note on ${v.card}`;
+  if (v.state === 'hidden') return `pending, NOT visible to Eric (${v.card ? `card ${v.card} ${v.why}` : v.why})`;
+  return '';
+}
+
+export type HiddenRow = { repo: string; pr: number; row: string; card: string | null; why: string };
+
+/** Every row on Eric's turn that he cannot see (rowVisibility hidden), on reviews that still ask him (not closed). Empty after hydrateRows by construction. */
+export function hiddenPendingRows(b: Json): HiddenRow[] {
+  const v = vis(b);
+  const out: HiddenRow[] = [];
+  for (const r of Array.isArray(b.reviews) ? b.reviews : []) {
+    if (!r || r.closed) continue;
+    for (const c of Array.isArray(r.comments) ? r.comments : []) {
+      if (!c?.id) continue;
+      const x = rowVisibility(b, r, c, v);
+      if (x.state === 'hidden') out.push({ repo: r.repo, pr: r.pr, row: String(c.id), card: x.card, why: x.why });
+    }
+  }
+  return out;
+}
+
+/**
+ * Every review with an unsettled comment is on a QA card Eric can answer. Only a card on his turn (ericsTurn open) or holding his
+ * parked note is reused: it gets a bare reference to each row it must show. A card that is answered, settled, stale or superseded is
+ * never reused (rows appended to one were hidden from him: qa-1679-drafts c4/c5, #2003), so the rows on his turn go on a fresh
+ * card qa-<pr>-drafts-<head sha>. A fresh id is never one an ask names, so no earlier tap (keyed by card id and finding number)
+ * carries over onto it. Derived here, never written to r.card: storeRows folds it in on the next write.
  */
 function ensureCards(b: Json) {
+  const v = vis(b);
   for (const r of Array.isArray(b.reviews) ? b.reviews : []) {
     if (r?.closed) continue; // its PR merged or closed: nothing is left for Eric to answer (closeReview)
     const rows: Json[] = Array.isArray(r?.comments) ? r.comments.filter((c: Json) => c?.id) : [];
     if (!rows.some((c) => !settled(c.status))) continue;
     const pr = { repo: r.repo, pr: r.pr };
     const mine = cards(b).filter((d) => !d.superseded_by && (d.id === r.card?.id || draftFor(b, d) === r));
-    let d = mine.find((x) => x.id === r.card?.id) ?? mine[0];
+    const live = mine.filter((x) => { const t = turnOf(v, x); return t.open || t.held; });
+    // Covered: referenced by id, or an inline finding storeRows will link to it.
+    const coveredBy = (list: Json[]) => {
+      const out = new Set<string>();
+      for (const x of list) for (const f of x.post_comments) {
+        if (typeof f?.review === 'string') out.add(f.review);
+        else if (f?.path && f.body) { const m = matchRow(rows, f, out); if (m) out.add(m.id); }
+      }
+      return out;
+    };
+    const anyCard = coveredBy(mine), liveCard = coveredBy(live);
+    // A row needs a reference: on his turn and on no live card, or still open and on no card at all.
+    const needs = rows.filter((c) => !liveCard.has(c.id) && (rowOnTurn(v, r, c) || (!settled(c.status) && !anyCard.has(c.id))));
     const label = (c: Json) => `#${rows.indexOf(c) + 1} ${c.id}: ${c.title ?? norm(c.body).slice(0, 60)}`;
-    const fresh = !d;
+    let d = live.find((x) => x.id === r.card?.id && turnOf(v, x).open) ?? live.find((x) => turnOf(v, x).open);
+    const fresh = !mine.length;
     if (!d) {
-      const taken = new Set((Array.isArray(b.decisions) ? b.decisions : []).map((x: Json) => x?.id));
-      let id = `qa-${r.pr}-drafts`;
-      for (let n = 2; taken.has(id); n++) id = `qa-${r.pr}-drafts-${n}`;
+      if (!needs.length) continue;
+      const taken = usedIds(v);
+      const head = [...needs].reverse().map((c) => String(c.head ?? '')).find((h) => /^[0-9a-f]{7,}$/i.test(h));
+      const base = head && !fresh ? `qa-${r.pr}-drafts-${head.slice(0, 7).toLowerCase()}` : `qa-${r.pr}-drafts`;
+      let id = base;
+      for (let n = 2; taken.has(id); n++) id = `${base}-${n}`;
       const link = prLink(b, r);
       // A stable stamp from the review itself (never the clock): the earliest ISO time on its comments, else none.
       const iso = (v: unknown) => typeof v === 'string' && /^\d{4}-\d\d-\d\dT/.test(v) && !Number.isNaN(Date.parse(v)) ? v : null;
       const at = rows.flatMap((c) => [c.revision_at, c.pending_bot?.at, c.answered_at].map(iso)).filter((v): v is string => !!v)
         .sort((a, z) => Date.parse(a) - Date.parse(z))[0];
+      const shown = fresh ? rows : needs;
       d = {
-        id, title: `Review comments: ${rows[0].title ?? 'unreviewed draft'}`,
-        question: rows.length === 1 ? `Should the #${r.pr} ${rows[0].title ?? 'review'} comment be posted inline on GitHub?` : `Which #${r.pr} review comments should be posted inline on GitHub?`,
+        id, title: `Review comments: ${shown[0].title ?? 'unreviewed draft'}`,
+        question: shown.length === 1 ? `Should the #${r.pr} ${shown[0].title ?? 'review'} comment be posted inline on GitHub?` : `Which #${r.pr} review comments should be posted inline on GitHub?`,
         what_happens_after: 'Each comment you mark Post is posted once, inline on the PR. A comment you mark Don\'t post is closed.',
         priority: 'medium', group: link ? `#${r.pr}` : `pr:${pr.repo}/${pr.pr}`, raised_by: 'QA', options: [], post_comments: [],
         ...(link ? { card_ref: link } : {}), ...(at ? { created_at: at, updated_at: at } : {}),
       };
       derived.add(d); derivedFrom.add(r);
       b.decisions = [...(Array.isArray(b.decisions) ? b.decisions : []), d];
+      for (const c of shown) d.post_comments.push({ label: label(c), n: rows.indexOf(c) + 1, review: c.id });
+      continue;
     }
-    // Covered: referenced by id, or an inline finding storeRows will link to it.
-    const covered = new Set<string>();
-    for (const x of mine) for (const f of x.post_comments) {
-      if (typeof f?.review === 'string') covered.add(f.review);
-      else if (f?.path && f.body) { const m = matchRow(rows, f, covered); if (m) covered.add(m.id); }
-    }
-    for (const c of rows) if (!covered.has(c.id) && (fresh || !settled(c.status)))
-      d.post_comments.push({ label: label(c), n: rows.indexOf(c) + 1, review: c.id });
+    for (const c of needs) d.post_comments.push({ label: label(c), n: rows.indexOf(c) + 1, review: c.id });
   }
 }
 
@@ -221,7 +325,15 @@ export function hydrateRows(b: Json): Json {
     derived.add(d); derivedFrom.add(r); all.push(d);
   }
   if (Array.isArray(b.decisions) || all.length) b.decisions = all;
+  // Rows are copied onto the cards before ensureCards too: whether a card is still on his turn reads its findings' state.
+  copyRows(b, thread);
   ensureCards(b);
+  copyRows(b, thread);
+  return b;
+}
+
+/** Numbers each card's findings uniquely, hands parked notes back, and copies each row onto the findings that point at it. Idempotent. */
+function copyRows(b: Json, thread: (k: string) => unknown) {
   for (const d of cards(b)) {
     uniqueNumbers(d);
     const p = cardPr(d);
@@ -238,7 +350,6 @@ export function hydrateRows(b: Json): Json {
       snapshots.set(f, shared(f));
     }
   }
-  return b;
 }
 
 /** A row built from a card finding that has no row yet. */

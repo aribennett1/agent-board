@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { isCleared, isStatement, noteOf } from './card-lifecycle.ts';
+import { isStatement, noteOf } from './card-lifecycle.ts';
+import { ericsTurn } from './board-view.ts';
 import { isSlackDraft } from './slack-draft.ts';
 import { qaRecordsIfKnown, qaRecordsOf } from './feed.ts';
 import { classifyAllMine, PR_STALLED_AFTER_MS, type MyPrCard, type MyPrCtx, type MyPrRow, type MyPrStatus } from './my-pr-status.ts';
@@ -7,6 +8,7 @@ import { readPrNotes, prKey } from './pr-note.ts';
 import { shaCovers } from './pr-status.ts';
 import { ticketIn } from './ticket-pr-link.ts';
 import { prIdentity } from './ui-modules.ts';
+import { hydrateRows } from './review-rows.ts';
 
 // Reads what the board knows about each of Eric's open PRs (cards, Planner glance, Engineer's notes and wakes, the QA ledger) and
 // hands it to the pure model (src/my-pr-status.ts). Runs on every board read; nothing it works out is stored.
@@ -20,7 +22,7 @@ const isEngineer = (d: Json) => d.raised_by === 'Engineer' || /^engineer-/i.test
 const sentWithoutRecord = (d: Json) => isSlackDraft(d) && !d.slack_posted?.at && (d.answer?.action === 'send' || d.answer?.answer === 'send') && !!d.answer?.answered_at;
 
 /** Cards (open or not) tied to the PR: their card_ref, group or glance names it, or their group or id names its ticket (ROWS-n in the PR title or branch). */
-function tiedCards(pr: Json, decisions: Json[], cleared: Set<string>, replyTs: (id: string) => string | undefined, handled: (id: string) => boolean): MyPrCard[] {
+function tiedCards(pr: Json, board: Json, decisions: Json[], cleared: Set<string>, replyTs: (id: string) => string | undefined, handled: (id: string) => boolean): MyPrCard[] {
   const me = `${pr.repo}/${pr.number}`.toLowerCase();
   const ticket = ticketIn(pr.title, pr.branch);
   const tied = decisions.filter((d) => {
@@ -36,13 +38,14 @@ function tiedCards(pr: Json, decisions: Json[], cleared: Set<string>, replyTs: (
     const postedAt = d.slack_posted?.at ? String(d.slack_posted.at) : sent ? String(d.answer.answered_at) : undefined;
     const link = d.slack_posted?.permalink ?? (sent ? follow?.slack?.permalink : undefined);
     const ts = d.slack_posted?.ts ?? (sent ? follow?.slack?.thread_ts : undefined);
-    // His revise note is parked with the bot: isCleared is true for it, but the card is still open work (the bot's).
-    const parked = noteOf(d);
-    const live = !d.answer && !d.superseded_by && !d.settled && !cleared.has(d.id);
+    // Open: the one rule Home uses (ericsTurn, src/board-view.ts). His note parked with the bot (held) is still open work, the bot's.
+    const turn = ericsTurn(d, board);
+    const live = !cleared.has(d.id) && (turn.open || turn.held);
+    const parked = turn.open ? undefined : noteOf(d);
     const chosen = d.answer && typeof d.answer.answer === 'string' && !['custom', 'send', 'decline'].includes(d.answer.answer) && d.answer.answered_at;
     return {
       id: String(d.id), title: String(d.title ?? d.id), raised_by: d.raised_by,
-      open: live && (!!parked || !isCleared(d)),
+      open: live,
       ...(live && parked ? { parked: { at: parked.at }, ...(handled(String(d.id)) ? { deferred: true } : {}) } : {}),
       at: newest([d.created_at, d.updated_at, d.answer?.answered_at, d.slack_posted?.at]) ?? '',
       ...(isSlackDraft(d) ? { draft: true } : {}),
@@ -79,24 +82,24 @@ function followUpOf(db: DatabaseSync, row: Json, cards: MyPrCard[], now: Date): 
 }
 
 /** The board's cards and the board-side lookups tiedCards needs (cleared cards, Slack replies, handled re-wakes). */
-function boardCardLookups(db: DatabaseSync, list: unknown) {
-  const decisions: Json[] = (Array.isArray(list) ? list : []).filter((d: Json) => d && typeof d === 'object');
+function boardCardLookups(db: DatabaseSync, board: Json) {
+  const decisions: Json[] = (Array.isArray(board?.decisions) ? board.decisions : []).filter((d: Json) => d && typeof d === 'object');
   const cleared = new Set((db.prepare('SELECT decision_id FROM ui_derived_state WHERE cleared_at IS NOT NULL').all() as { decision_id: string }[]).map((r) => r.decision_id));
   const replyOf = db.prepare('SELECT last_ts FROM slack_reply_seen WHERE card_id = ?');
   const replyTs = (id: string) => (replyOf.get(id) as { last_ts: string } | undefined)?.last_ts;
   // A parked revise whose re-wake the bot already handled (and none is pending or woken): the bot deferred the card.
   const rewakeStates = db.prepare("SELECT state FROM ask_rewakes WHERE item_key IN (?, 'decision:' || ?)");  // the rewake ledger keys cards as decision:<id>
   const handled = (id: string) => { const st = (rewakeStates.all(id, id) as { state: string }[]).map((r) => r.state); return st.includes('handled') && !st.some((x) => x === 'pending' || x === 'woken'); };
-  return { decisions, cleared, replyTs, handled };
+  return { board: board ?? {}, decisions, cleared, replyTs, handled };
 }
 
 /** The board cards tied to one PR (its card_ref, group or ticket), the same ones withMyStatus gives classifyMine. pr: {repo, number, title?, branch?}. */
 export function tiedCardsOf(db: DatabaseSync, pr: Json): MyPrCard[] {
   const row = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
-  let list: unknown = [];
-  try { list = row ? JSON.parse(row.json).decisions : []; } catch { /* an unreadable board ties nothing */ }
-  const { decisions, cleared, replyTs, handled } = boardCardLookups(db, list);
-  return tiedCards(pr, decisions, cleared, replyTs, handled);
+  let board: Json = {};
+  try { board = row ? hydrateRows(JSON.parse(row.json)) : {}; } catch { /* an unreadable board ties nothing */ }
+  const { decisions, cleared, replyTs, handled } = boardCardLookups(db, board);
+  return tiedCards(pr, board, decisions, cleared, replyTs, handled);
 }
 
 /** "<repo_full>#<n>" of every PR the ready watch (src/pr-ready-watch.ts) saw merged. A board DB without the table has none. */
@@ -108,14 +111,14 @@ function mergedSet(db: DatabaseSync): Set<string> {
 /** `qaRecords` is a test hook: QA's recorded reviews of a PR, or undefined when they are unknown (the QA line and blocker are then left out). */
 export function withMyStatus(db: DatabaseSync, b: Json, mine: Json[], others: Json[], stages: Json[], now: Date, qaRecords: (repoFull: string, pr: number) => MyPrCtx['qa'] = qaRecordsIfKnown): Json[] {
   if (!mine.length) return mine;
-  const { decisions, cleared, replyTs, handled } = boardCardLookups(db, b.decisions);
+  const { board, decisions, cleared, replyTs, handled } = boardCardLookups(db, b);
   const notes = readPrNotes(db);
   const wakes = new Map((db.prepare("SELECT pr, woken_at FROM wake_targets WHERE kind = 'pr' AND bot = 'Engineer'").all() as { pr: string; woken_at: string }[]).map((r) => [r.pr.toLowerCase(), r.woken_at]));
   const ledgerOf = db.prepare('SELECT last_sha, skipped FROM review_push_seen WHERE repo = ? AND pr = ?');
   const mergedPrs = mergedSet(db);
   const ctxOf = (p: MyPrRow): MyPrCtx => {
     const row = p as Json;
-    const cards = tiedCards(row, decisions, cleared, replyTs, handled);
+    const cards = tiedCards(row, board, decisions, cleared, replyTs, handled);
     const stage = stages.find((s) => s.id === ticketIn(row.title, row.branch));
     const ledger = ledgerOf.get(row.repo_full, row.number) as { last_sha: string; skipped: number } | undefined;
     const head = String(row.head_sha ?? '');

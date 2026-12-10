@@ -25,6 +25,7 @@ const FIELD: Record<string, string> = {
   unknown_repeat_of: 'repeat_of', nothing_to_answer: 'what_happens_after', ticket_link: 'context', not_object: '$', unknown_field: '$',
   bad_flag: '$', bad_triage: 'glance', post_approval_fields: 'post_text', edit_card_fields: 'current_text', no_finding_context: 'post_comments',
   card_not_open: 'text', unstamped_commit: 'sha', fix_reply_no_sha: 'fix_sha', assistant_fields: '$', assistant_misuse: 'section', video_in_json: 'video', bad_video: 'video', not_posted: '$',
+  waiting_card_hidden: 'id',
 };
 
 const HINT: Record<string, string> = {
@@ -54,6 +55,7 @@ const HINT: Record<string, string> = {
   unstamped_commit: 'Run hooks/bin/ci for that commit, then ab stamp <group> <sha>, then raise the push card again; nothing was written.',
   fix_reply_no_sha: 'Add fix_sha with the commit that holds the fix (the board posts the reply only once it is on the PR branch), or write {commit} in the text if the fix is not built yet.',
   card_not_open: 'Remove the id, or name the open card that replaces it (ab decisions lists them); a notice may only name a card Eric can see waiting.',
+  waiting_card_hidden: 'The card is not on his Home (see the reason): raise a fresh card for what you need from him (ab build), or reply with --status working or done.',
 };
 
 /** The field path a refusal message names ("question has a paragraph…", "glance.outcomes.push has…", "details[2]…"), else the rule's field. */
