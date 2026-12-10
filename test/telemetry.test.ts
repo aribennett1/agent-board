@@ -278,7 +278,7 @@ test('ab CLI wrapper: stdout, stderr and exit code are identical with telemetry 
     assert.equal(on.stdout, off.stdout, `stdout for ${args[0]}`);
     assert.equal(on.stderr, off.stderr, `stderr for ${args[0]}`);
   }
-  const ev = rows("source = 'ab_cli'");
+  const ev = rows("source = 'ab_cli' AND kind != 'turn.started'"); // a bot turn's own start event is not one of the three calls
   assert.equal(ev.length, 3);
   const ctx = ev.find((e) => e.kind === 'ab.context')!;
   const out = runAb(['context', '--bot', 'QA'], { AB_TELEMETRY_DISABLE: '1' }).stdout;
