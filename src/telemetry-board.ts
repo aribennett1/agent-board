@@ -271,3 +271,21 @@ function lifecycle(list: string, link: string, p: Json, at: string, outcome: str
 }
 
 export type { TelemetryEvent };
+
+/**
+ * Wake dedup outcomes (src/bot-wake.ts wakeBot): delivered (a webhook call, so a bot turn may follow), suppressed (nothing new: no webhook, no model call)
+ * or in_flight (another worker is sending the same wake). One event per wake; the state keys tie it to later turns (turn.wake_link) and outcomes.
+ */
+export function wakeKeyEvent(kind: 'wake.delivered' | 'wake.suppressed' | 'wake.in_flight', f: { bot: string; task: string; kind: string; at: string; keys: { key: string; subject: string; sha: string | null; version: string }[] }): void {
+  safe(() => {
+    const a = attribute({ refs: f.keys.map((k) => k.subject) });
+    emit({
+      source: 'wake', kind, outcome: kind.slice(5),
+      event_uid: `wakekey:${kind}:${hashOf(`${f.bot}|${f.task}|${f.at}|${f.keys.map((k) => k.key).join(',')}`).slice(0, 24)}`,
+      occurred_at: f.at, bot: normalizeBot(f.bot), trigger: f.task, pr: a.pr, ticket: a.ticket, repo: a.pr ? a.repo : null,
+      sha: f.keys.find((k) => k.sha)?.sha ?? null, attribution: 'exact',
+      metrics: { items: f.keys.length },
+      meta: { wake_kind: f.kind, work_class: kind === 'wake.delivered' ? 'wake' : 'no_model_call', state_keys: f.keys.map((k) => k.key), state_versions: f.keys.map((k) => k.version) },
+    });
+  });
+}

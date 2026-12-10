@@ -10,6 +10,9 @@ import { REWAKE_AFTER_MS } from '../src/rewake.ts';
 import { open } from '../src/db.ts';
 import { abEnv } from './helpers.ts';
 
+// These tests cover the reminder mechanics, kept behind AB_LEGACY_REWAKE=1 (rollback). The default is no re-wakes: test/ecost-admin.test.ts.
+process.env.AB_LEGACY_REWAKE ??= '1';
+
 // The pinned task table, from synthetic in-memory rows. Everything here is made up.
 
 const NOW = new Date('2026-11-26T12:00:00.000Z');

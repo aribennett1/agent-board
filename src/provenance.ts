@@ -3,7 +3,8 @@
 // AI); a row is inserted only when a value changes, so history stays small and past runs can be joined to the config that
 // was active at the time (first_seen_at <= t <= last_seen_at). Hashes and versions only: never file contents.
 import type { DatabaseSync } from 'node:sqlite';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join, relative } from 'node:path';
 import { gitInfo, hashOf, SCHEMA_VERSION } from './telemetry.ts';
 
@@ -104,4 +105,84 @@ export function recordProvenance(db: DatabaseSync, opts: { roots?: ProvenanceRoo
     throw e;
   }
   return { seen: rows.length, changed };
+}
+
+// Per-invocation config (Eric, Dec 10 2026: record each run's instruction and skill versions as content hashes; text copies may stay on the box only,
+// under /workspace/agent-board-data, outside every git repo and backup, secrets scrubbed). The first ab call of a bot turn records these
+// (src/telemetry-turns.ts), so every turn joins to the exact instructions and skills it ran with, not the hourly provenance pass.
+export const SNAPSHOT_DIR = '/workspace/agent-board-data/config-snapshots';
+export const SECRET_SCAN = '/workspace/eric-skills/ops/secret-scan.js';
+export type InvocationConfig = { instructions_sha: string | null; skill_tree_sha: string | null; lesson_tree_sha: string | null; skill_files: number; snapshots: 'written' | 'present' | 'off' | 'no_scrubber' };
+
+type Pattern = { name: string; re: RegExp };
+let patterns: Pattern[] | null | undefined;
+/** The backup's own secret patterns (ops/secret-scan.js), loaded once. Null when that file cannot load: then no text copy is written (fail closed). */
+function secretPatterns(path: string): Pattern[] | null {
+  if (patterns !== undefined) return patterns;
+  try { patterns = (createRequire(import.meta.url)(path).TOKEN_PATTERNS as Pattern[]) ?? null; } catch { patterns = null; }
+  return patterns;
+}
+export const _resetSecretPatterns = (): void => { patterns = undefined; };
+
+export function scrubText(text: string, pats: Pattern[]): string {
+  let out = text;
+  for (const p of pats) out = out.replace(new RegExp(p.re.source, p.re.flags.includes('g') ? p.re.flags : `${p.re.flags}g`), `[redacted:${p.name}]`);
+  return out;
+}
+
+/** Hashes of the bot's instructions and of the skill and lesson trees; with a snapshot dir, scrubbed text copies keyed by the original sha (written once). */
+export function invocationConfig(bot: string, opts: { roots?: ProvenanceRoots; snapshotDir?: string | null; scanPath?: string } = {}): InvocationConfig {
+  const roots = opts.roots ?? DEFAULT_ROOTS();
+  const dir = opts.snapshotDir === undefined ? SNAPSHOT_DIR : opts.snapshotDir;
+  const texts: [string, string][] = [];
+  let instructions: string | null = null;
+  if (roots.agentsDir && existsSync(roots.agentsDir)) {
+    for (const id of readdirSync(roots.agentsDir)) {
+      try {
+        const p = JSON.parse(readFileSync(join(roots.agentsDir, id, 'profile.json'), 'utf8'));
+        if (String(p.name ?? '').toLowerCase() !== bot.toLowerCase()) continue;
+        const t = String(p.description ?? '');
+        instructions = hashOf(t);
+        texts.push([instructions, t]);
+        break;
+      } catch { /* not a bot dir */ }
+    }
+  }
+  const tree = (d: string | undefined, keep: boolean) => {
+    if (!d) return { sha: null as string | null, n: 0 };
+    const all: string[] = [];
+    for (const f of files(d)) {
+      let buf: Buffer;
+      try { buf = readFileSync(f); } catch { continue; }
+      const sha = hashOf(buf);
+      all.push(`${relative(d, f)}\0${sha}`);
+      if (keep) texts.push([sha, buf.toString('utf8')]);
+    }
+    if (!all.length) return { sha: null, n: 0 };
+    const sha = hashOf(all.join('\n'));
+    if (keep) texts.push([`${sha}.manifest`, all.join('\n').replace(/\0/g, ' ')]);
+    return { sha, n: all.length };
+  };
+  // Skills are not in git, so their text is copied; lessons are (eric-skills), so the tree hash is enough to find them.
+  const skills = tree(roots.trees.skill, true);
+  const lessons = tree(roots.trees.lesson, false);
+  let snapshots: InvocationConfig['snapshots'] = 'off';
+  if (dir) {
+    const pats = secretPatterns(opts.scanPath ?? SECRET_SCAN);
+    if (!pats) snapshots = 'no_scrubber';
+    else {
+      snapshots = 'present';
+      try {
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        for (const [name, text] of texts) {
+          const f = join(dir, name.endsWith('.manifest') ? name : `${name}.txt`);
+          if (existsSync(f)) continue;
+          writeFileSync(f, scrubText(text, pats), { mode: 0o600 });
+          chmodSync(f, 0o600);
+          snapshots = 'written';
+        }
+      } catch { /* a copy is a convenience; the hashes are the record */ }
+    }
+  }
+  return { instructions_sha: instructions, skill_tree_sha: skills.sha, lesson_tree_sha: lessons.sha, skill_files: skills.n, snapshots };
 }

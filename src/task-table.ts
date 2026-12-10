@@ -8,7 +8,7 @@ import { lastTaskNudges } from './board-nudge.ts';
 import { lastNudges } from './planner-glance.ts';
 import { latestStatus, ms, signedOff, threadEntries, type Entry, type Json } from './bot-status.ts';
 import { afterShabbos, etTime } from './bot-wake.ts';
-import { MAX_RETRIES, retryMsOf, targetHandled } from './rewake.ts';
+import { maxRetries, retryMsOf, targetHandled } from './rewake.ts';
 import type { WakeTargetRow } from './rewake.ts';
 import { lastAbCallAt, runStateOf } from './bot-activity.ts';
 
@@ -169,9 +169,9 @@ export function taskTable(i: TaskTableInput): TaskRow[] {
     const open = t.state !== 'gave-up';
     if (signedOff(t, latestStatus(byBot(bot)))) continue;
     const retries = Number(t.retries ?? 0);
-    // Red "You — Nudge or check" only after the 3 automatic re-wakes are used up (src/rewake.ts).
-    const stuck = open ? retries >= MAX_RETRIES : now - ms(t.woken_at) <= STUCK_GAVE_UP_MS;
-    const auto = open && retries < MAX_RETRIES;
+    // Red "You — Nudge or check" only once its wait is over and no automatic re-wake is left (none by default, src/rewake.ts maxRetries()).
+    const stuck = open ? retries >= maxRetries() && now >= ms(t.woken_at) + retryMsOf(t.wake_kind) : now - ms(t.woken_at) <= STUCK_GAVE_UP_MS;
+    const auto = open && retries < maxRetries();
     if (!stuck && !open) continue;
     if (open) openKeys.add(`${bot}|${t.item_key}`);
     const ref = ticketRef(t.item_key) ?? (t.kind === 'pr' ? prRef(t.link) : null);

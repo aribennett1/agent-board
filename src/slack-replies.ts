@@ -14,7 +14,7 @@ import { reportFailure } from './failure-hook.ts';
 // - Threads come from cards with slack_posted (ab slack-posted <card-id> --channel C… --ts …). Every 10 minutes each one posted in
 //   the last 14 days is read with conversations.replies (asked by the thread's root: a post that went into an existing thread, card.slack.thread_ts,
 //   is a reply itself, and Slack answers thread_not_found when asked by a reply's ts); a reply that is not from a bot and is newer than the last one handed over
-//   wakes the posting bot through wakeBot as an act wake (so src/rewake.ts follows the item decision:<card> to proof). slack_reply_seen holds the newest ts handed over.
+//   wakes the thread's owner (slackThreads: the newest open card posted there; closed cards never wake) once per thread, through wakeBot as an act wake (so src/rewake.ts follows the item decision:<card> to proof). slack_reply_seen holds the newest ts handed over.
 // - A failed read or a refused wake leaves the reply for the next check. A read that throws (a network blip, not a Slack error answer) is tried again
 //   after 2 s and 5 s; if it still throws, the pass stops there with one failure report (ref network) and the next check reads every thread again
 //   (Dec 8 2026 2:12 PM ET: one blip failed three threads in one pass and woke triage with no cause in the error). Nothing runs Friday 1 PM to Saturday 9 PM ET.
@@ -97,16 +97,17 @@ export async function checkSlackReplies(db: DatabaseSync, now: Date, deps: Slack
     void reportFailure(db, { kind: 'slack-replies', ref: 'token', error: 'could not tell whose token this is' });
     return [];
   }
-  for (const d of cards) {
-    const p = d?.slack_posted;
-    const bot = p?.by ?? d?.raised_by;
-    if (!p?.ts || !p.channel || !isBoardBot(bot) || now.getTime() - Number(p.ts) * 1000 > MAX_AGE_MS) continue;
+  for (const { owner: d, all: inThread } of slackThreads(db, cards, now)) {
+    const p = d.slack_posted;
+    const bot = p.by ?? d.raised_by;
     const root = String(d?.slack?.thread_ts || p.thread_ts || p.ts);
     const scope = scopeFor(String(p.channel));
     const gap = gapKey(deps.token, scope);
     const lastGap = gapAt(db, gap);
     if (lastGap !== undefined && now.getTime() - lastGap < SCOPE_RETRY_MS) continue;
-    const seen = (db.prepare('SELECT last_ts FROM slack_reply_seen WHERE card_id = ?').get(d.id) as { last_ts: string } | undefined)?.last_ts ?? p.ts;
+    const seenOf = db.prepare('SELECT last_ts FROM slack_reply_seen WHERE card_id = ?');
+    // The newest reply already handed over for ANY card in this thread: a reply is handed over once per thread, not once per card.
+    const seen = inThread.map((c) => (seenOf.get(c.id) as { last_ts: string } | undefined)?.last_ts ?? c.slack_posted.ts).reduce((x, y) => (Number(y) > Number(x) ? y : x));
     let msgs: Json[] = [];
     try {
       const url = `https://slack.com/api/conversations.replies?channel=${encodeURIComponent(p.channel)}&ts=${encodeURIComponent(root)}&oldest=${encodeURIComponent(seen)}&limit=50`;
@@ -133,7 +134,8 @@ export async function checkSlackReplies(db: DatabaseSync, now: Date, deps: Slack
       void reportFailure(db, { kind: 'slack-replies', ref: 'network', error: `could not reach Slack after retries: ${errText(e)}`, detail: `first card: ${d.id}` });
       break;
     }
-    const fresh = msgs.filter((m) => typeof m?.ts === 'string' && Number(m.ts) > Number(seen) && m.ts !== p.ts && !m.bot_id && m.subtype !== 'bot_message' && !(self && m.user === self));
+    const posted = new Set(inThread.map((c) => String(c.slack_posted.ts)));
+    const fresh = msgs.filter((m) => typeof m?.ts === 'string' && Number(m.ts) > Number(seen) && !posted.has(m.ts) && !m.bot_id && m.subtype !== 'bot_message' && !(self && m.user === self));
     if (!fresh.length) continue;
     const payload: SlackReplyPayload = {
       event: 'slack.reply', to_bot: bot, item_key: `decision:${d.id}`, card_id: d.id, channel: p.channel, thread_ts: root, permalink: p.permalink ?? null,
@@ -145,14 +147,43 @@ export async function checkSlackReplies(db: DatabaseSync, now: Date, deps: Slack
     const label = `a product reply in Slack on "${clip(d.title).slice(0, 80)}"`;
     const ok = await wakeBot({
       db, kind: 'act', send: deps.send, payload, task: SLACK_TASK, bot: bot.toLowerCase(), at, refs: [d.id, ...fresh.map((m) => m.ts)],
-      items: [{ key: payload.item_key, kind: 'slack_reply', ref: `${payload.item_key} – ${label}`, label, link: p.permalink ?? null }],
+      items: [{ key: payload.item_key, kind: 'slack_reply', ref: `${payload.item_key} – ${label}`, label, link: p.permalink ?? null, state: `${p.channel}:${root}:${fresh[fresh.length - 1].ts}` }],
       okLine: `slack-replies: woke ${bot} for ${fresh.length} new reply(ies) on ${d.id}`, failLine: `slack-replies: ${bot}'s webhook did not accept the wake for ${d.id}; retry next check`,
     });
     if (!ok) continue;
-    db.prepare('INSERT INTO slack_reply_seen (card_id, last_ts, updated_at) VALUES (?, ?, ?) ON CONFLICT(card_id) DO UPDATE SET last_ts = excluded.last_ts, updated_at = excluded.updated_at').run(d.id, fresh[fresh.length - 1].ts, at);
+    const mark = db.prepare('INSERT INTO slack_reply_seen (card_id, last_ts, updated_at) VALUES (?, ?, ?) ON CONFLICT(card_id) DO UPDATE SET last_ts = excluded.last_ts, updated_at = excluded.updated_at');
+    for (const c of inThread) mark.run(c.id, fresh[fresh.length - 1].ts, at);
     woke.push(d.id);
   }
   return woke;
+}
+
+/** Closed: replaced by another card, or cleared off the board (a tombstone not restored). Its thread replies wake nobody for it. */
+function closedCard(db: DatabaseSync, d: Json): boolean {
+  if (d.superseded_by) return true;
+  const t = db.prepare('SELECT json FROM ui_tombstones WHERE card_id = ? ORDER BY id DESC LIMIT 1').get(String(d.id)) as { json: string } | undefined;
+  try { return !!t && !JSON.parse(t.json).restored; } catch { return false; }
+}
+
+/**
+ * One owner per Slack thread (dr eggbot, Dec 10 2026: Planner and Engineer were both woken on one PTO-times thread, for cards already closed).
+ * Cards posted in the last 14 days are grouped by channel + thread root; the owner is the newest open card, and its bot is the only one woken.
+ * A thread whose cards are all closed is not read at all.
+ */
+export function slackThreads(db: DatabaseSync, cards: Json[], now: Date): { owner: Json; all: Json[] }[] {
+  const threads = new Map<string, Json[]>();
+  for (const d of cards) {
+    const p = d?.slack_posted;
+    if (!p?.ts || !p.channel || !isBoardBot(p.by ?? d?.raised_by) || now.getTime() - Number(p.ts) * 1000 > MAX_AGE_MS) continue;
+    const k = `${p.channel}|${String(d?.slack?.thread_ts || p.thread_ts || p.ts)}`;
+    threads.set(k, [...(threads.get(k) ?? []), d]);
+  }
+  const out: { owner: Json; all: Json[] }[] = [];
+  for (const all of threads.values()) {
+    const open = all.filter((d) => !closedCard(db, d)).sort((x, y) => Number(y.slack_posted.ts) - Number(x.slack_posted.ts));
+    if (open.length) out.push({ owner: open[0], all });
+  }
+  return out;
 }
 
 /** Sends through the posting bot's own webhook only. */

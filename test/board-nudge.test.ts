@@ -9,6 +9,9 @@ import { runRewakes } from '../src/rewake.ts';
 import { boardFeed } from '../src/ui-routes.ts';
 import { readTimeline } from '../src/ticket-events.ts';
 
+// These tests cover the reminder mechanics, kept behind AB_LEGACY_REWAKE=1 (rollback). The default is no re-wakes: test/ecost-admin.test.ts.
+process.env.AB_LEGACY_REWAKE ??= '1';
+
 type Json = Record<string, any>;
 const MIN = 60_000;
 let now = new Date('2026-11-26T23:00:00.000Z'); // Thursday 6:00 PM ET

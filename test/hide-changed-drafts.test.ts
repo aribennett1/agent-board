@@ -17,6 +17,9 @@ import { allFindingsAnswered, needsYou, staleContext } from '../src/ui-modules.t
 import { withSettled } from '../src/board-view.ts';
 import { abEnv } from './helpers.ts';
 
+// These tests cover the reminder mechanics, kept behind AB_LEGACY_REWAKE=1 (rollback). The default is no re-wakes: test/ecost-admin.test.ts.
+process.env.AB_LEGACY_REWAKE ??= '1';
+
 // Synthetic fixtures only; gh and the QA webhook are mocks, every ab call runs on a temp board.
 type Json = Record<string, any>;
 const OLD = 'aaaaaaa1111111', NEW = 'bbbbbbb2222222';

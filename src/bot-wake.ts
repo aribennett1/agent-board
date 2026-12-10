@@ -8,6 +8,7 @@ import { clearNotices, postNotice, NOTICE_TAIL } from './notices.ts';
 import { reportWakeFailure } from './failure-hook.ts';
 import { withWake, type WakeItem, type WakeKind } from './wake-kind.ts';
 import { hasWakeLink, pausedBot } from './routing.ts';
+import { wakeKeyEvent } from './telemetry-board.ts';
 
 export { ACT_HEADER, ACT_PROOF, FYI_HEADER, WAKE_OF, wakeOf, withWake, type WakeItem, type WakeKind } from './wake-kind.ts';
 
@@ -33,7 +34,8 @@ export { ACT_HEADER, ACT_PROOF, FYI_HEADER, WAKE_OF, wakeOf, withWake, type Wake
 // per item with its exact id, then ACT_PROOF, and the payload has `items: [{key, kind, ref, link, proof}]`. An fyi wake starts with FYI_HEADER.
 // wake_outbox.state 'completed' = delivered (webhook accepted), not acted; acted is wake_targets.state. A bot with 2+ delivered wakes and no board write since is
 // unresponsive (src/rewake.ts): re-waking stops and one grok-unresponsive-<bot> card goes to Eric.
-// Act items are re-woken after 10 minutes without proof and escalated to Eric after the 3rd miss; fyi items keep the 30 minute backstop.
+// No re-wakes when nothing changed (Eric, Dec 10 2026, grok-ecost-q5): an item with no proof goes straight to a card for Eric (src/rewake.ts), and a wake
+// whose every item was already delivered is not sent at all (wakeStateKey below).
 
 export { NOTICE_TAIL };
 
@@ -67,7 +69,7 @@ export function makeBotSend<P extends Record<string, any>>(db: DatabaseSync, opt
 /** What a wake was about: an ask Eric sent a bot (kind 'ask', item_key is the card or item) or a PR (kind 'pr', pr is repo#number). */
 export type WakeTarget = {
   kind: 'ask' | 'pr'; bot: BoardBot; item_key: string; pr?: string; label: string; link?: string | null; ask_ids?: string[];
-  /** Defaults to fyi (30 minutes); act items are re-woken after 10. */
+  /** Defaults to fyi. An act item with no proof goes to a card for Eric (src/rewake.ts); nothing is re-woken. */
   wake_kind?: WakeKind;
   /** The item as the bot read it: a re-wake repeats it. */
   item_kind?: string; item_ref?: string;
@@ -219,7 +221,11 @@ export async function sendWake<P>(a: WakeAttempt<P>): Promise<boolean> {
 }
 
 /** An item to hand a bot, with what wakeBot needs to follow it: the PR it is about (a PR item), its comment id and the head SHA at the wake. */
-export type WakeEntry = WakeItem & { label?: string; pr?: string; comment_id?: string; sha?: string | null; ask_ids?: string[] };
+export type WakeEntry = WakeItem & {
+  label?: string; pr?: string; comment_id?: string; sha?: string | null; ask_ids?: string[];
+  /** What changed, for the dedup key only (e.g. the newest Slack reply ts, a pushed head SHA): never shown to the bot. */
+  state?: string | null;
+};
 
 export type WakeBotArgs<P> = Omit<WakeAttempt<P>, 'targets' | 'kind' | 'payload'> & {
   kind: WakeKind;
@@ -231,16 +237,106 @@ export type WakeBotArgs<P> = Omit<WakeAttempt<P>, 'targets' | 'kind' | 'payload'
 
 /**
  * Sends one wake to one bot: the payload gets `wake`, `items` and the header (src/wake-kind.ts), goes out through the bot's own webhook, is logged,
- * and, when the webhook accepted it, every item becomes its own wake target (kind act: re-woken after 10 minutes; fyi: 30).
+ * and, when the webhook accepted it, every item becomes its own wake target (src/rewake.ts follows it to proof). A wake with nothing new is not sent.
  * Throws only when the board DB cannot record the wake (see sendWake); returns whether the webhook accepted it.
  */
 export async function wakeBot<P extends Record<string, any>>(a: WakeBotArgs<P>): Promise<boolean> {
-  const payload = withWake(a.payload, a.kind, a.items);
+  const payload = withWake(a.payload, a.kind, a.items.map(({ state: _s, ...e }) => e));
   const targets: WakeTarget[] | undefined = a.track === false ? undefined : a.items.map((e) => ({
     kind: e.pr ? 'pr' : 'ask', bot: (a.payload.to_bot ?? a.bot) as BoardBot, item_key: e.key, pr: e.pr, label: e.label ?? e.ref, link: e.link, ask_ids: e.ask_ids,
     wake_kind: a.kind, item_kind: e.kind, item_ref: e.ref, comment_id: e.comment_id, sha: e.sha,
   }));
-  return sendWake({ ...a, payload, targets, kind: a.kind });
+  const db = a.db;
+  const bot = String(a.payload.to_bot ?? a.bot);
+  if (!db || DEDUP_EXEMPT_TASKS.has(a.task) || !a.items.length) return sendWake({ ...a, payload, targets, kind: a.kind });
+  const keys = a.items.map((e) => wakeStateKey(bot, a.task, e));
+  const gate = claimWake(db, keys, a.at);
+  if (gate.verdict !== 'send') {
+    // Nothing new: no webhook, so no model call. An already-delivered wake runs the caller's "it was sent" writes (its rows were handed over);
+    // one another worker is sending right now does not (that send may still fail), so the caller keeps its rows for the next tick.
+    if (gate.verdict === 'delivered' && a.onDelivered) tx(db, () => a.onDelivered!(db));
+    wakeKeyEvent(gate.verdict === 'delivered' ? 'wake.suppressed' : 'wake.in_flight', { bot, task: a.task, kind: a.kind, at: a.at, keys });
+    console.log(`${a.task}: ${gate.verdict === 'delivered' ? 'not waking' : 'already waking'} ${bot}: nothing new since the last wake (${keys.length} item(s))`);
+    return gate.verdict === 'delivered';
+  }
+  let ok = false;
+  try {
+    ok = await sendWake({ ...a, payload, targets, kind: a.kind });
+  } finally {
+    settleClaims(db, keys, gate.prev, ok, a.at);
+  }
+  if (ok) wakeKeyEvent('wake.delivered', { bot, task: a.task, kind: a.kind, at: a.at, keys });
+  return ok;
+}
+
+// Wake dedup (Eric, Dec 10 2026 10:12 AM ET, card grok-ecost-q5: "No reminders when nothing changed"). Every watcher wake goes through wakeBot, so the
+// rule lives here once: an item's key is bot + subject (PR and item) + head SHA + trigger (the watcher) + state version (kind, comment id, ask ids,
+// the caller's `state`). A wake whose every item key was already delivered is not sent; the same failure fingerprint at the same SHA never wakes twice.
+// Items with no SHA (a Slack thread) may wake again after DEDUP_TTL_MS. Exempt: Eric's Nudge (a person acted), the failure hook (its own error-fingerprint dedup,
+// src/failure-hook.ts), the resource watch (its own spike rules) and the legacy re-wake (the
+// re-wake is the retry itself). Claims make two workers sending the same wake send it once: the second sees 'claimed' and leaves its rows pending.
+export const DEDUP_EXEMPT_TASKS = new Set(['rewake', 'board-nudge', 'failure-hook', 'resource-watch']);
+export const DEDUP_TTL_MS = 24 * 3_600_000;
+/** A claim older than this is a crashed worker's: it no longer blocks a send. */
+export const CLAIM_STALE_MS = 5 * 60_000;
+export type WakeStateKey = { key: string; bot: string; subject: string; sha: string | null; trigger: string; version: string };
+
+const h16 = (x: unknown): string => createHash('sha256').update(JSON.stringify(x)).digest('hex').slice(0, 32);
+
+export function wakeStateKey(bot: string, task: string, e: WakeEntry): WakeStateKey {
+  const b = bot.toLowerCase();
+  const subject = e.pr ? `${e.pr}|${e.key}` : e.key;
+  const sha = e.sha ?? null;
+  const version = h16([e.kind ?? null, e.comment_id ?? null, uniq(e.ask_ids ?? []), e.state ?? null]).slice(0, 16);
+  return { key: h16([b, subject, sha, task, version]), bot: b, subject, sha, trigger: task, version };
+}
+
+type KeyRow = { state_key: string; state: string; first_at: string; updated_at: string; suppressed: number };
+type Gate = { verdict: 'send' | 'delivered' | 'in_flight'; prev: Map<string, KeyRow | undefined> };
+
+/** In one write transaction (so concurrent workers serialize): is every item already delivered or being sent? If not, claim every key. */
+export function claimWake(db: DatabaseSync, keys: WakeStateKey[], at: string): Gate {
+  return tx(db, () => {
+    const now = Date.parse(at);
+    const get = db.prepare('SELECT state_key, state, first_at, updated_at, suppressed FROM wake_state_keys WHERE state_key = ?');
+    const prev = new Map<string, KeyRow | undefined>();
+    let delivered = 0, inFlight = 0;
+    for (const k of keys) {
+      const r = get.get(k.key) as KeyRow | undefined;
+      prev.set(k.key, r);
+      if (!r) continue;
+      if (r.state === 'claimed' && now - Date.parse(r.updated_at) < CLAIM_STALE_MS) inFlight++;
+      else if (r.state === 'delivered' && (k.sha || now - Date.parse(r.updated_at) < DEDUP_TTL_MS)) delivered++;
+    }
+    if (delivered + inFlight === keys.length) {
+      if (!inFlight) for (const k of keys) db.prepare('UPDATE wake_state_keys SET suppressed = suppressed + 1 WHERE state_key = ?').run(k.key);
+      return { verdict: inFlight ? 'in_flight' : 'delivered', prev };
+    }
+    const up = db.prepare(`INSERT INTO wake_state_keys (state_key, bot, subject, sha, trigger, state_version, state, first_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'claimed', ?, ?)
+      ON CONFLICT(state_key) DO UPDATE SET state = 'claimed', updated_at = excluded.updated_at`);
+    for (const k of keys) up.run(k.key, k.bot, k.subject, k.sha, k.trigger, k.version, at, at);
+    return { verdict: 'send', prev };
+  });
+}
+
+/** After the send: delivered keys stay; a failed send puts every key back as it was, so the next tick sends again (nothing is lost). */
+function settleClaims(db: DatabaseSync, keys: WakeStateKey[], prev: Map<string, KeyRow | undefined>, ok: boolean, at: string): void {
+  tx(db, () => {
+    for (const k of keys) {
+      if (ok) { db.prepare("UPDATE wake_state_keys SET state = 'delivered', updated_at = ? WHERE state_key = ?").run(at, k.key); continue; }
+      const p = prev.get(k.key);
+      if (!p) db.prepare("DELETE FROM wake_state_keys WHERE state_key = ? AND state = 'claimed'").run(k.key);
+      else db.prepare('UPDATE wake_state_keys SET state = ?, updated_at = ? WHERE state_key = ?').run(p.state, p.updated_at, k.key);
+    }
+  });
+}
+
+/** A queued or retried wake whose PR item was since delivered at a different head SHA is stale: drop it rather than wake about an old commit. */
+export function staleShaWake(db: DatabaseSync, bot: string, task: string, targets: WakeTarget[], createdAt: string): boolean {
+  const withSha = targets.filter((t) => t.sha && t.pr);
+  if (!withSha.length) return false;
+  const q = db.prepare("SELECT 1 FROM wake_state_keys WHERE bot = ? AND subject = ? AND trigger = ? AND state = 'delivered' AND sha IS NOT NULL AND sha != ? AND first_at > ? LIMIT 1");
+  return withSha.every((t) => !!q.get(bot.toLowerCase(), `${t.pr}|${t.item_key}`, task, t.sha!, createdAt));
 }
 
 /** Backoff after a failed send: 1, 5, 15, then 60 minutes. A fifth failure expires the row and posts a notice. */
@@ -288,6 +384,11 @@ function expireReason(db: DatabaseSync, r: FailedRow, nowMs: number): string | n
       const row = db.prepare('SELECT state FROM wake_targets WHERE key = ?').get(targetKey(t)) as { state: string } | undefined;
       return row?.state === 'acted';
     })) return 'expired: already acted';
+  }
+  if (r.targets) {
+    let targets: WakeTarget[] = [];
+    try { targets = JSON.parse(r.targets); } catch { /* none */ }
+    if (Array.isArray(targets) && staleShaWake(db, r.bot, r.task, targets, r.created_at)) return 'expired: stale sha';
   }
   if (db.prepare("SELECT 1 FROM wake_outbox WHERE id != ? AND task = ? AND bot = ? AND refs = ? AND state = 'completed' AND created_at > ?").get(r.id, r.task, r.bot, r.refs, r.created_at)) {
     return 'expired: already delivered';

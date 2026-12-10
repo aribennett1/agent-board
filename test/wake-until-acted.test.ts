@@ -4,6 +4,9 @@ import { open } from '../src/db.ts';
 import { sendWake, NOTICE_TAIL } from '../src/bot-wake.ts';
 import { ACT_RETRY_MS, REWAKE_AFTER_MS, runRewakes, stuckCardId, type BotRewakePayload, type RewakePayload } from '../src/rewake.ts';
 
+// These tests cover the reminder mechanics, kept behind AB_LEGACY_REWAKE=1 (rollback). The default is no re-wakes: test/ecost-admin.test.ts.
+process.env.AB_LEGACY_REWAKE ??= '1';
+
 type Json = Record<string, any>;
 const T0 = Date.parse('2026-11-26T10:00:00.000Z'); // Thursday 5 AM ET
 const MIN = 60_000;

@@ -13,6 +13,9 @@ import { ACT_RETRY_MS, REWAKE_AFTER_MS, makeRewakeSend, noWakeLinkCardId, runRew
 import { cardEverExisted, writeCard } from '../src/card-write.ts';
 import { abEnv } from './helpers.ts';
 
+// These tests cover the reminder mechanics, kept behind AB_LEGACY_REWAKE=1 (rollback). The default is no re-wakes: test/ecost-admin.test.ts.
+process.env.AB_LEGACY_REWAKE ??= '1';
+
 // Must-act wakes: act vs fyi tagging and header, per-item targets and proof, 30 minute retries for act and fyi, the third-miss card to Eric, and the
 // placeholder card for a new PR comment. Synthetic fixtures only; every DB is a temp or in-memory one.
 
