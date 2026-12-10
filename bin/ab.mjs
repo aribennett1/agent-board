@@ -329,6 +329,8 @@ import { approvalState, changesFacts, ciReport, myReviewComments, prData, review
 import { buildContext, cardDetail, contextRev, paginate, PAGE_BYTES } from "../src/context.ts";
 import { searchDecisions } from "../src/decision-search.ts";
 import { duplicateQuestion } from "../src/duplicate-question.ts";
+import { launchDelegate } from "../src/delegate.ts";
+import { waitCi, waitTest } from "../src/wait-result.ts";
 import { applyPrune, boardAfter, countsOf, planPrune } from "../src/prune.ts";
 import { cardTicketLinkError, linkBarePrs, linkBareTickets, refRepo, ticketLinkError } from "../src/ticket-links.ts";
 import { applyCodeFences, fenceBareCode } from "../src/code-fences.ts";
@@ -2383,9 +2385,43 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (!doRaise) { console.log(JSON.stringify({ ok: true, card: built.card }, null, 2)); process.exit(0); }
   const r = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "raise", "--bot", bot], { input: JSON.stringify(built.card), stdio: ["pipe", "inherit", "inherit"], env: process.env });
   process.exit(r.status ?? 1);
+} else if (cmd === "delegate") {
+  const take = (n) => flag(args, n);
+  const bot = take("--bot"), worktree = take("--worktree"), agent = take("--agent"), model = take("--model"), prRaw = take("--pr"), ticket = take("--ticket");
+  if (!BOARD_BOTS.has(bot)) die(2, "delegate: --bot must be " + [...BOARD_BOTS].join(", "));
+  if (!worktree) die(2, "delegate: --worktree <path> is required");
+  if (agent !== "claude" && agent !== "cursor") die(2, "delegate: --agent must be claude or cursor");
+  if (!prRaw && !ticket) die(2, "delegate: --pr N or --ticket ROWS-N is required");
+  let brief;
+  try { brief = fs.readFileSync(0, "utf8"); } catch { die(2, "delegate: brief on stdin is required"); }
+  if (!nonBlank(brief)) die(2, "delegate: brief on stdin is required");
+  const pr = prRaw ? (/^\d+$/.test(prRaw) ? `rows-backend#${prRaw}` : prRaw) : null;
+  if (ticket && !/^ROWS-\d+$/i.test(ticket)) die(2, "delegate: --ticket must look like ROWS-1234");
+  const { run_id, pid } = launchDelegate({ db: sql(), dbPath: DB_PATH, bot, worktree, agent, model, brief, pr, ticket: ticket ? ticket.toUpperCase() : null });
+  console.log(JSON.stringify({ ok: true, run_id, pid }));
+} else if (cmd === "wait") {
+  const take = (n) => flag(args, n);
+  const bot = take("--bot"), prRaw = take("--pr"), repo = take("--repo") || "rows-backend", ticket = take("--ticket"), worktree = take("--worktree"), sha = take("--sha");
+  if (!BOARD_BOTS.has(bot)) die(2, "wait: --bot must be " + [...BOARD_BOTS].join(", "));
+  const dash = args.indexOf("--");
+  if (prRaw !== undefined) {
+    const n = Number(String(prRaw).replace("#", ""));
+    if (!Number.isFinite(n)) die(2, "wait: --pr must be a number");
+    const r = await waitCi({ db: sql(), bot, repo, pr: n, sha: sha ?? null });
+    console.log(JSON.stringify({ ok: r.ok, summary: r.summary }));
+    process.exit(r.ok ? 0 : 1);
+  }
+  if (dash >= 0) {
+    const cmdParts = args.slice(dash + 1);
+    if (!cmdParts.length) die(2, "wait: provide a command after --");
+    const r = await waitTest({ db: sql(), bot, cmd: cmdParts, worktree, sha: sha ?? null, subject: ticket ? ticket.toUpperCase() : undefined });
+    console.log(JSON.stringify({ ok: r.ok, summary: r.summary }));
+    process.exit(r.ok ? 0 : 1);
+  }
+  die(2, "wait: usage: ab wait --bot <Name> --pr N [--repo R] [--sha S] | ab wait --bot <Name> [--worktree path] [--ticket ROWS-N] [--sha S] -- <cmd...>");
 } else if (cmd === "rules") {
   if (args.length) die(2, "usage: ab rules");
   process.stdout.write(rulesMarkdown());
 } else {
-  die(2, "usage: ab raise|build|schema|say|note|assistant|slack-draft|slack-posted|posted|send-error|answer|heal-answers|read|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh (see header of " + process.argv[1] + ")");
+  die(2, "usage: ab raise|build|schema|delegate|wait|say|note|assistant|slack-draft|slack-posted|posted|send-error|answer|heal-answers|read|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh (see header of " + process.argv[1] + ")");
 }

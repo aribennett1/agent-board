@@ -276,6 +276,36 @@ export type { TelemetryEvent };
  * Wake dedup outcomes (src/bot-wake.ts wakeBot): delivered (a webhook call, so a bot turn may follow), suppressed (nothing new: no webhook, no model call)
  * or in_flight (another worker is sending the same wake). One event per wake; the state keys tie it to later turns (turn.wake_link) and outcomes.
  */
+export function delegateEvent(kind: 'delegate.started' | 'delegate.finished', f: {
+  run_id: string; bot: string; agent: string; parentInvocation: string | null; outcome?: string; exitStatus?: number | null;
+  commits?: number; files_changed?: number; cost_cents?: number | null; pr?: string | null; ticket?: string | null; at: string;
+}): void {
+  safe(() => {
+    emit({
+      source: 'ab_cli', kind, outcome: f.outcome ?? 'started',
+      event_uid: `${kind}:${f.run_id}`,
+      occurred_at: f.at, bot: normalizeBot(f.bot), parent_invocation_id: f.parentInvocation, invocation_id: f.run_id,
+      pr: f.pr ?? null, ticket: f.ticket ?? null, attribution: 'exact',
+      metrics: { exit_status: f.exitStatus ?? null, commits: f.commits ?? null, files_changed: f.files_changed ?? null, cost_cents: f.cost_cents ?? null },
+      meta: { agent: f.agent, work_class: kind === 'delegate.started' ? 'delegate' : 'delegate_done' },
+    });
+  });
+}
+
+export function waitEvent(kind: 'wait.finished' | 'wait.repeat_card', f: {
+  bot: string; task: string; subject: string; sha: string | null; ok?: boolean; fingerprint?: string; card_id?: string; woke?: boolean; at: string;
+}): void {
+  safe(() => {
+    emit({
+      source: 'ab_cli', kind, outcome: kind === 'wait.repeat_card' ? 'repeat_card' : f.ok ? 'ok' : 'fail',
+      event_uid: `${kind}:${hashOf([f.task, f.subject, f.sha ?? '', f.fingerprint ?? '', f.at].join('\0')).slice(0, 24)}`,
+      occurred_at: f.at, bot: normalizeBot(f.bot), trigger: f.task, pr: /#\d+$/.test(f.subject) ? f.subject : null,
+      ticket: /^ROWS-/i.test(f.subject) ? f.subject.toUpperCase() : null, sha: f.sha, attribution: 'exact',
+      meta: { subject: f.subject, fingerprint: f.fingerprint ?? null, card_id: f.card_id ?? null, woke: f.woke ?? null },
+    });
+  });
+}
+
 export function wakeKeyEvent(kind: 'wake.delivered' | 'wake.suppressed' | 'wake.in_flight', f: { bot: string; task: string; kind: string; at: string; keys: { key: string; subject: string; sha: string | null; version: string }[] }): void {
   safe(() => {
     const a = attribute({ refs: f.keys.map((k) => k.subject) });

@@ -478,3 +478,41 @@ CREATE TABLE IF NOT EXISTS wake_state_keys (
   suppressed INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS wake_state_keys_subject ON wake_state_keys(bot, subject);
+
+-- Coding-agent delegate runs (src/delegate.ts): parent invocation, child run id, git attribution, one wake when finished.
+CREATE TABLE IF NOT EXISTS delegate_runs (
+  run_id TEXT PRIMARY KEY,
+  parent_invocation_id TEXT,
+  bot TEXT NOT NULL,
+  agent TEXT NOT NULL,
+  model TEXT,
+  worktree TEXT NOT NULL,
+  pr TEXT,
+  ticket TEXT,
+  brief_sha256 TEXT NOT NULL,
+  start_sha TEXT,
+  pid INTEGER,
+  started_at TEXT NOT NULL,
+  ended_at TEXT,
+  exit_status INTEGER,
+  outcome TEXT NOT NULL DEFAULT 'running',
+  files_changed INTEGER,
+  commits INTEGER,
+  cost_cents INTEGER,
+  tokens_json TEXT,
+  wake_sent INTEGER NOT NULL DEFAULT 0,
+  log_path TEXT NOT NULL
+);
+
+-- Repeated failure on the same sha (src/wait-result.ts): second identical fingerprint raises one card, no re-wake.
+CREATE TABLE IF NOT EXISTS wait_failure_seen (
+  key TEXT PRIMARY KEY,
+  bot TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  sha TEXT,
+  fingerprint TEXT NOT NULL,
+  fail_count INTEGER NOT NULL DEFAULT 0,
+  card_id TEXT,
+  first_at TEXT NOT NULL,
+  last_at TEXT NOT NULL
+);

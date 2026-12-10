@@ -32,6 +32,8 @@ export const WAKE_OF: Record<string, WakeKind> = {
   'board.nudge': 'act', // Eric pressed Nudge
   'resource.alert': 'act', // untracked: triage, no per-item proof exists
   'board.failure': 'act', // something on the board failed (src/failure-hook.ts): Grok Bot triages and works out how to prevent it
+  'delegate.result': 'act', // a delegated coding-agent run finished (src/delegate.ts)
+  'wait.result': 'act', // CI or local tests finished (src/wait-result.ts)
   'task.answered': 'act',
   'task.message': 'act',
   'decision.not_relevant': 'fyi', // the card is closed
@@ -39,7 +41,7 @@ export const WAKE_OF: Record<string, WakeKind> = {
 };
 
 /** Events whose `text` is the script's own summary (Eric's words in `text` are never touched). */
-const TEXT_WAKES = new Set(['pr.watch', 'pr.review_push', 'pr.opened', 'pr.ready_check', 'resource.alert']);
+const TEXT_WAKES = new Set(['pr.watch', 'pr.review_push', 'pr.opened', 'pr.ready_check', 'resource.alert', 'delegate.result', 'wait.result']);
 
 export const wakeOf = (p: Json): WakeKind => WAKE_OF[String(p?.event)] ?? 'act';
 
