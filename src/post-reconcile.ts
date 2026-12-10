@@ -22,7 +22,7 @@ export function reconcilePosts(db: DatabaseSync, now: Date = new Date()): number
     for (const t of board ? postedAnswers(board) : []) {
       const at: string = t.c.answered.at;
       const age = now.getTime() - Date.parse(at);
-      if (!(age > MIN_AGE_MS) || t.c.auto_post?.state === 'failed' || attempted(t.repo, t.pr, t.rowId, at)) continue;
+      if (!(age > MIN_AGE_MS) || t.c.auto_post?.state === 'failed' || t.c.auto_post?.state === 'holding' || attempted(t.repo, t.pr, t.rowId, at)) continue;
       emit({
         source: 'board_mutation', kind: 'review.post_unconfirmed', outcome: 'observed', bot: 'QA', repo: t.repo, pr: String(t.pr),
         event_uid: `postlost:${t.repo}#${t.pr}:${t.rowId}:${at}`,

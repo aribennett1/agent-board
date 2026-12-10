@@ -209,8 +209,8 @@ export function parkNote(x: Json | undefined, at: unknown, note: unknown): boole
 }
 
 /**
- * The board tried to post his answer to GitHub and failed for this very answer (auto_post.for is answered.at), so it is not posted and
- * it is on his turn again (the UI offers Retry). A fresh Post tap re-stamps answered.at, which ends this state.
+ * The board tried to post his answer to GitHub and GitHub refused it for good for this very answer (auto_post.for is answered.at): it went back to the
+ * bot that wrote it to re-anchor and re-queue. It is never his turn again (Eric, Dec 10 2026 12:08 PM ET: "I click post, so I gave you my approval").
  */
 export const postFailed = (f: Json | null | undefined): boolean =>
   !!f && f.answered?.action === 'post' && f.auto_post?.state === 'failed' && !!f.auto_post.for && f.auto_post.for === f.answered.at && f.status !== 'posted' && f.status !== 'skipped';
@@ -222,8 +222,9 @@ export const postFailed = (f: Json | null | undefined): boolean =>
  */
 export const hiddenFromEric = (f: Json | null | undefined): boolean => !!f && !!f.code_changed && !doneItem(f);
 
-/** A finding is on his turn: not posted or skipped, not hidden (code changed), not answered on its row, and no live parked note (or a failed post, see postFailed). */
-export const findingOnEricsTurn = (f: Json | null | undefined): boolean => !!f && !doneItem(f) && !hiddenFromEric(f) && (postFailed(f) || (!f.answered && !noteOf(f)));
+/** A finding is on his turn: not posted or skipped, not hidden (code changed), not answered on its row, and no live parked note. Once he tapped Post it is the board's
+ *  (queued, held for a commit, or handed back to the bot), never his again. */
+export const findingOnEricsTurn = (f: Json | null | undefined): boolean => !!f && !doneItem(f) && !hiddenFromEric(f) && !f.answered && !noteOf(f);
 
 /** True when a thread has a plain bot message (no --status) after `at`: the bot answered the note without rewriting. */
 export const botRepliedAfter = (thread: unknown, at: unknown): boolean => {

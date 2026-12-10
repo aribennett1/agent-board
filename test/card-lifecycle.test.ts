@@ -90,7 +90,7 @@ const FIXTURES: Record<CardKind, Fixture> = {
       title: v === 1 ? 'Reply on PR 77' : 'Reply on PR 77, shorter',
       question: v === 1 ? 'Post this reply on PR 77?' : 'Post this shorter reply on PR 77?',
       options: [{ id: 'post', label: 'Post it' }, { id: 'skip', label: "Don't post" }],
-      post_text: v === 1 ? 'Thanks, fixed in the latest commit.' : 'Fixed, thanks.', answers_comment: answersComment(77),
+      fix_sha: 'abc1234', post_text: v === 1 ? 'Thanks, fixed in the latest commit.' : 'Fixed, thanks.', answers_comment: answersComment(77),
     })),
     note: () => writtenAnswer('qa-reply-77', 'Mention the test too.'),
   },

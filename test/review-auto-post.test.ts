@@ -91,7 +91,15 @@ function setup(board: Json, o: { gh?: ReturnType<typeof mockGh>; flag?: string; 
   });
   const tap = async (p: Json) => { const r = await send(p); await app.autoPost.idle(); return r; };
   const rowOf = (id: string) => stored().reviews[0].comments.find((c: Json) => c.id === id);
-  return { ...e, db, dbPath, app, gh: g, qa, stored, send, tap, rowTap, cardTap, rowOf };
+  // Make every queued row due now (its backoff is up) and run the 60 s sweep.
+  const sweep = async () => {
+    const b = stored();
+    for (const c of b.reviews[0].comments) if (c.auto_post) Object.assign(c.auto_post, { at: '2000-01-01T00:00:00.000Z', ...(c.auto_post.next_at ? { next_at: '2000-01-01T00:00:00.000Z' } : {}) });
+    db.prepare("UPDATE ui_doc SET json = ? WHERE key = 'board'").run(JSON.stringify(b));
+    await app.autoPost.sweep(); await app.autoPost.idle();
+  };
+  const notices = () => (db.prepare('SELECT text FROM ui_notifications').all() as { text: string }[]).map((n) => n.text);
+  return { ...e, db, dbPath, app, gh: g, qa, stored, send, tap, rowTap, cardTap, rowOf, sweep, notices };
 }
 
 test('a Post on a Reviews row posts the stored body byte for byte as one inline comment and does not wake QA', async () => {
@@ -214,31 +222,88 @@ test('a POST that landed despite the timeout is adopted on the retry, never post
   assert.equal(e.qa.length, 0);
 });
 
-test('a network failure that outlasts the retries still wakes QA with reason network', async () => {
-  const gh = mockGh({ fail: (c) => (c.args.includes('POST') ? new Error('dial tcp 198.18.0.1:443: i/o timeout') : null) });
+// Post is Eric's approval (Eric, Dec 10 2026 12:08 PM ET): an outage keeps the comment queued with backoff, never a QA wake or a card for him.
+test('a network outage that outlasts the quick retries stays queued and posts once GitHub is back; QA is not woken', async () => {
+  let down = true;
+  const gh = mockGh({ fail: (c) => (down && c.args.includes('POST') ? new Error('dial tcp 198.18.0.1:443: i/o timeout') : null) });
   const e = setup(rowBoard([row('c1')]), { gh });
   await e.tap(e.rowTap('c1'));
   assert.equal(gh.posts().length, 3);
-  assert.equal(e.qa.length, 1);
-  assert.equal(e.qa[0].auto_post_failed.reason, 'network');
+  let c = e.rowOf('c1');
+  assert.equal(c.auto_post.state, 'posting');
+  assert.equal(c.auto_post.reason, 'network');
+  assert.ok(Date.parse(c.auto_post.next_at) > 0);
+  assert.equal(e.qa.length, 0);
+  for (let i = 0; i < 4; i++) await e.sweep();
+  c = e.rowOf('c1');
+  assert.equal(c.auto_post.state, 'posting', 'still queued after a long outage');
+  assert.equal(c.status, 'pending');
+  assert.equal(e.qa.length, 0);
+  assert.deepEqual(e.notices(), []);
+  down = false;
+  await e.sweep();
+  assert.equal(e.rowOf('c1').status, 'posted');
+  assert.equal(e.qa.length, 0);
 });
 
-test('a body with an unfilled placeholder like {commit} is never posted; it is handed back', async () => {
+test('a 503 then success: queued, then posted by the sweep, once', async () => {
+  let fails = 3;
+  const gh = mockGh({ fail: (c) => (c.args.includes('POST') && fails-- > 0 ? new GhApiError('HTTP 503 Service Unavailable', 503) : null) });
+  const e = setup(rowBoard([row('c1')]), { gh });
+  await e.tap(e.rowTap('c1'));
+  assert.equal(e.rowOf('c1').auto_post.state, 'posting');
+  await e.sweep();
+  assert.equal(e.rowOf('c1').status, 'posted');
+  await e.sweep();
+  assert.equal(gh.state.posts, 1, 'posted once');
+  assert.equal(e.qa.length, 0);
+});
+
+test('a body with an unfilled placeholder like {commit} is never posted; it is held for the commit and the bot hears it once', async () => {
   const e = setup(rowBoard([row('c1', { body: 'Fixed in {commit}: added the period-edge test.' })]));
   await e.tap(e.rowTap('c1'));
   assert.equal(e.gh.posts().length, 0);
-  assert.equal(e.rowOf('c1').status, 'pending');
+  assert.equal(e.rowOf('c1').auto_post.state, 'holding');
+  assert.equal(e.rowOf('c1').auto_post.reason, 'needs_sha');
   assert.equal(e.qa.length, 1);
-  assert.match(e.qa[0].auto_post_failed.detail, /\{commit\}/);
+  await e.sweep();
+  assert.equal(e.gh.posts().length, 0);
+  assert.equal(e.qa.length, 1);
 });
 
-test('an auth failure is reason auth and wakes QA', async () => {
-  const gh = mockGh({ fail: (c) => (c.args[1] === 'user' ? new GhApiError('To get started with GitHub CLI, please run: gh auth login', null) : null) });
+test('an auth failure stays queued, wakes nobody, and leaves one notice however many retries fail', async () => {
+  let down = true;
+  const gh = mockGh({ fail: (c) => (down && c.args[1] === 'user' ? new GhApiError('To get started with GitHub CLI, please run: gh auth login', null) : null) });
   const e = setup(rowBoard([row('c1')]), { gh });
   await e.tap(e.rowTap('c1'));
+  assert.equal(e.rowOf('c1').auto_post.state, 'posting');
   assert.equal(e.rowOf('c1').auto_post.reason, 'auth');
-  assert.equal(e.qa[0].auto_post_failed.reason, 'auth');
+  await e.sweep();
+  await e.sweep();
+  assert.equal(e.qa.length, 0);
+  assert.equal(e.notices().length, 1);
+  assert.match(e.notices()[0], /^GitHub sign-in needed:/);
   assert.equal(e.gh.posts().length, 0);
+  down = false;
+  await e.sweep();
+  assert.equal(e.rowOf('c1').status, 'posted');
+});
+
+test('on deploy, rows that already failed are moved into the outbox: a {commit} reply holds for its commit, a network failure is retried', async () => {
+  const at = '2026-11-26T09:00:00.000Z';
+  const failed = (reason: string) => ({ state: 'failed', at, for: at, attempt: 1, reason });
+  const e = setup(rowBoard([
+    row('c1', { body: 'Fixed in {commit}: added the test.', answered: { at, action: 'post' }, auto_post: failed('unprocessable') }),
+    row('c2', { answered: { at, action: 'post' }, auto_post: failed('network') }),
+    row('c3', { body: BODY2, answered: { at, action: 'post' }, auto_post: failed('line_not_in_diff') }),
+  ]));
+  await e.sweep();
+  assert.equal(e.rowOf('c1').auto_post.state, 'holding');
+  assert.equal(e.rowOf('c1').auto_post.reason, 'needs_sha');
+  assert.equal(e.rowOf('c2').status, 'posted');
+  assert.equal(e.rowOf('c3').auto_post.state, 'failed', 'a refusal that went back to its bot is not looped');
+  assert.equal(e.gh.posts().length, 1, 'only the network one is posted; the {commit} text never');
+  assert.equal(e.qa.length, 0);
 });
 
 test('a body that opens a context section is refused: nothing posted, QA woken with context_in_body', async () => {
@@ -278,27 +343,28 @@ test('after a failure a second Post of the same answer does not wake QA again; a
   down = false;
   await e.tap(e.rowTap('c1'));
   assert.equal(e.rowOf('c1').status, 'posted');
-  assert.equal(e.rowOf('c1').auto_post.attempt, 2);
+  assert.equal(e.rowOf('c1').auto_post.attempt, 1, 'attempts count per answer');
   assert.equal(e.qa.length, 1);
 });
 
-test('after a failure and a re-anchor, a fresh Post is auto-posted again, not skipped as handed to QA', async () => {
+test('after a refusal, a re-anchor by the bot re-queues his approved Post at the new line; Eric never taps again', async () => {
   let down = true;
   const gh = mockGh({ fail: (c) => (down && c.args.includes('POST') ? new GhApiError('gh: Unprocessable Entity (HTTP 422) line is not part of the diff', 422) : null) });
   const e = setup(rowBoard([row('c1')]), { gh });
   await e.tap(e.rowTap('c1'));
   assert.equal(e.rowOf('c1').auto_post.state, 'failed');
   assert.equal(e.qa.length, 1);
-  // QA moves the anchor (review-status --line): the failed answer is dropped from the row.
+  // QA moves the anchor (review-status --line): his answer is kept and the post is queued again.
   const b = e.stored();
   const c = b.reviews[0].comments[0];
   const next = { ...c, line: 21 };
   assert.equal(clearFailedPostOnReanchor(c, next), true);
+  assert.deepEqual(next.answered, c.answered);
+  assert.equal(next.auto_post.state, 'posting');
   b.reviews[0].comments[0] = next;
   e.db.prepare("UPDATE ui_doc SET json = ? WHERE key = 'board'").run(JSON.stringify(b));
-  assert.equal(e.rowOf('c1').answered, undefined);
   down = false;
-  await e.tap(e.rowTap('c1'));
+  await e.sweep();
   assert.equal(e.rowOf('c1').status, 'posted');
   assert.equal(gh.posts().filter((x) => x.input?.includes('"line":21') || x.args.join(' ').includes('line=21')).length, 1);
   assert.equal(e.qa.length, 1, 'QA is not woken again');

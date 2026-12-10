@@ -55,11 +55,15 @@ function setup(o: { gh?: ReturnType<typeof mockGh>; card?: Json } = {}) {
   db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify({ updated_at: 'x', asks: [], glance: { waiting: [], tickets: [], others: [], mine: [] }, decisions: [o.card ?? card()] }));
   const g = o.gh ?? mockGh();
   const bot: Json[] = [];
-  const app = createApp(db, e.clock, { ui: { dbPath, webhook: HOOK, fetchImpl: async (_u, init) => (bot.push(JSON.parse(init.body)), { ok: true, status: 200 }), githubSend: { gh: g.gh } } });
+  const app = createApp(db, e.clock, { ui: { dbPath, webhook: HOOK, fetchImpl: async (_u, init) => (bot.push(JSON.parse(init.body)), { ok: true, status: 200 }), githubSend: { gh: g.gh, quickRetry: false } } });
   const stored = () => JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string }).json);
   const send = (body: Json) => app.request('/__ab/webhook', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ event: 'decision.answered', decision_id: 'qa-1917-status-comment', answered_at: nextAt(), ...body }) });
   const tap = (text: string | null = EDITED) => send({ answer: 'send', answer_label: 'Post to GitHub', action: 'send', ...(text !== null ? { text } : {}) });
-  return { g, bot, tap, send, cardNow: () => stored().decisions[0], stored };
+  // Make a queued reply due now (its backoff is up), as the 60 s sweep would find it later.
+  const due = () => { const b = stored(); const h = b.decisions[0].post_hold; if (h) h.next_at = '2000-01-01T00:00:00.000Z'; db.prepare("UPDATE ui_doc SET json = ? WHERE key = 'board'").run(JSON.stringify(b)); };
+  const sweep = async () => { due(); return app.githubSend.sweep(); };
+  const notices = () => (db.prepare('SELECT text FROM ui_notifications').all() as { text: string }[]).map((n) => n.text);
+  return { g, bot, tap, send, cardNow: () => stored().decisions[0], stored, sweep, sweepNotDue: () => app.githubSend.sweep(), notices };
 }
 
 test('Post sends exactly the edited text once as a PR comment, records it on the card, closes it, and wakes nobody', async () => {
@@ -110,23 +114,92 @@ test('an identical comment already on GitHub is adopted instead of posted again'
   assert.equal(e.cardNow().posted.id, '41');
 });
 
-test('a failure answers 422, shows the error on the card, keeps it open, and the next tap posts', async () => {
+// Post is Eric's approval (Eric, Dec 10 2026 12:08 PM ET): after it, a GitHub error never comes back to him as a card, banner or 422.
+test('tap with GitHub down: the card leaves his list at once, the reply is queued, and the sweep posts it once GitHub answers', async () => {
   let down = true;
-  const g = mockGh({ fail: (args) => (down && args.includes('POST') ? new GhApiError('HTTP 403 forbidden', 403) : null) });
+  const g = mockGh({ fail: (args) => (down && args.includes('POST') ? new GhApiError('HTTP 503 Service Unavailable', 503) : null) });
   const e = setup({ gh: g });
   const r = await e.tap();
-  assert.equal(r.status, 422);
-  assert.equal(((await r.json()) as Json).error, 'github_send_failed');
+  assert.equal(r.status, 200, 'never refused back to him');
   const c = e.cardNow();
-  assert.match(c.send_error.message, /GitHub refused it/);
+  assert.equal(c.answer?.answer_label, 'Post to GitHub', 'his Post is recorded, so the card is off his list');
+  assert.equal(c.send_error, undefined, 'no error on the card');
+  assert.equal(c.post_hold.reason, 'retry');
+  assert.equal(c.post_hold.text, EDITED);
+  assert.equal(c.post_hold.attempt, 1);
+  assert.ok(Date.parse(c.post_hold.next_at) > 0);
+  assert.equal(e.bot.length, 0);
+  assert.deepEqual(e.notices(), []);
+  down = false;
+  assert.equal(await e.sweep(), 1);
+  assert.equal(e.cardNow().posted.text, EDITED);
+  assert.equal(e.cardNow().post_hold, undefined);
+  assert.equal(g.comments.length, 1);
+});
+
+test('a long outage stays queued: every sweep backs off further, nothing is shown, nobody is woken', async () => {
+  const g = mockGh({ fail: (args) => (args.includes('POST') ? new Error('dial tcp 140.82.112.6:443: i/o timeout') : null) });
+  const e = setup({ gh: g });
+  assert.equal((await e.tap()).status, 200);
+  for (let i = 0; i < 6; i++) await e.sweep();
+  const c = e.cardNow();
+  assert.equal(c.post_hold.reason, 'retry');
+  assert.equal(c.post_hold.attempt, 7);
   assert.equal(c.posted, undefined);
-  assert.equal(c.answer, undefined, 'the card stays open');
+  assert.equal(c.send_error, undefined);
+  assert.equal(e.bot.length, 0);
+  assert.deepEqual(e.notices(), []);
+  assert.equal(g.posts().length, 7);
+  // Not due yet: a sweep before next_at leaves it alone.
+  await e.sweepNotDue();
+  assert.equal(g.posts().length, 7);
+});
+
+test('a POST that landed despite a timeout is adopted on the retry, never posted twice', async () => {
+  let first = true;
+  const g = mockGh({ fail: (args) => (args.includes('POST') && first ? ((first = false), g.comments.push({ id: 9100, html_url: 'https://github.example.test/c/9100', user: { login: 'eric-login' }, body: EDITED }), new Error('i/o timeout')) : null) });
+  const e = setup({ gh: g });
+  await e.tap();
+  assert.equal(e.cardNow().post_hold.reason, 'retry');
+  await e.sweep();
+  assert.equal(g.posts().length, 1, 'one POST only');
+  assert.equal(e.cardNow().posted.id, '9100');
+  await e.sweep();
+  assert.equal(g.posts().length, 1);
+});
+
+test('a 422 goes back to the bot that wrote the card once; Eric sees no card, error or notice', async () => {
+  const g = mockGh({ fail: (args) => (args.includes('POST') ? new GhApiError('gh: Unprocessable Entity (HTTP 422) {"message":"Validation Failed"}', 422) : null) });
+  const e = setup({ gh: g });
+  assert.equal((await e.tap()).status, 200);
+  const c = e.cardNow();
+  assert.equal(c.answer?.answer_label, 'Post to GitHub');
+  assert.equal(c.send_error, undefined);
+  assert.equal(c.post_hold.reason, 'returned');
+  assert.equal(e.bot.length, 1);
+  assert.equal(e.bot[0].decision_id, 'qa-1917-status-comment');
+  assert.match(e.bot[0].post_failed.detail, /422|Validation/);
+  await e.sweep();
+  await e.sweep();
+  assert.equal(g.posts().length, 1, 'a handed-back reply is not retried');
+  assert.equal(e.bot.length, 1, 'handed back once');
+  assert.deepEqual(e.notices().filter((n) => /GitHub|post/i.test(n)), [], 'no notice about the post (the test env has no wake link, which has its own notice)');
+});
+
+test('an auth failure stays queued and leaves one notice, however many retries fail', async () => {
+  let down = true;
+  const g = mockGh({ fail: (args) => (down && args.includes('POST') ? new GhApiError('HTTP 401 Bad credentials', 401) : null) });
+  const e = setup({ gh: g });
+  assert.equal((await e.tap()).status, 200);
+  await e.sweep();
+  await e.sweep();
+  assert.equal(e.cardNow().post_hold.reason, 'retry');
+  assert.equal(e.notices().length, 1);
+  assert.match(e.notices()[0], /^GitHub sign-in needed:/);
   assert.equal(e.bot.length, 0);
   down = false;
-  assert.equal((await e.tap()).status, 200);
-  assert.equal(e.cardNow().send_error, undefined);
-  assert.equal(g.posts().length, 2, 'one refused, one posted');
-  assert.equal(g.comments.length, 1);
+  await e.sweep();
+  assert.equal(e.cardNow().posted.via, 'board');
 });
 
 test("Don't post is saved on the card and wakes nobody", async () => {
@@ -157,4 +230,18 @@ test('ab raise accepts a GitHub comment card with just a post option, and still 
   const happens = (id: string) => ({ id, happens: 'The board posts the text you leave in the field.' });
   assert.equal(raise('qa-9-new', [{ id: 'post', label: 'Post', post_text: 'Hello there.' }], [happens('post')]).status, 0);
   const old = raise('qa-9-old', [{ id: 'post', label: 'Post as written', post_text: 'Hello there.' }, { id: 'edit', label: 'Edit, then post' }, { id: 'skip', label: "Don't post" }], [happens('post'), happens('edit'), happens('skip')], false); assert.equal(old.status, 0, old.stderr);
+});
+
+test("gh's 'unexpected end of JSON input' (engineer-prc-2374, Dec 10 2026 12:14 PM ET) is transient: queued, retried, never shown", async () => {
+  let bad = true;
+  const g = mockGh();
+  const inner = g.gh;
+  const gh: GhRunner = async (args, input) => { if (bad && args.includes('POST')) { bad = false; return ''; } return inner(args, input); };
+  const e = setup({ gh: { ...g, gh } });
+  assert.equal((await e.tap()).status, 200);
+  assert.equal(e.cardNow().post_hold.reason, 'retry');
+  assert.equal(e.cardNow().send_error, undefined);
+  assert.equal(e.bot.length, 0);
+  await e.sweep();
+  assert.equal(e.cardNow().posted.via, 'board');
 });

@@ -5,14 +5,22 @@
 //   anything else is a PR comment (POST issues/{pr}/comments). The repo and PR come from answers_comment, else the card's PR link or group.
 // - Safe to repeat: a card with posted via board is never posted again; one post per card at a time (in-process lock); before every POST the
 //   thread's comments are listed and an identical one by the same user is adopted instead of posting twice.
-// - State lives on the card, written through `ab` (posted / send-error): posted {url, id, by, via: board, text, at} on success,
-//   send_error {message, at, maybe_posted?} on failure (the card stays open and answerable).
+// - A reply that claims a fix ("Done", "Fixed in {commit}") must name a commit that is on the PR branch on GitHub (src/fix-claim.ts). With no commit
+//   yet the Post is saved, Engineer is woken once to build it (ab fix-sha), and nothing is posted; with a commit GitHub does not have on the branch
+//   yet the reply is held (card.post_hold) and the sweep posts it by itself once the commit lands.
+// - Post is Eric's approval, so a GitHub error never comes back to him (src/post-retry.ts): transient errors keep the reply queued (post_hold reason retry,
+//   with backoff in next_at) and the sweep retries it forever; an auth failure also leaves one deduped notice; any other 4xx goes back once to the bot
+//   that wrote the card (post_hold reason returned) with post_failed in the payload. Only his own input errors (blank text, no PR) are refused (422).
+// - State lives on the card, written through `ab`: posted {url, id, by, via: board, text, at} on success; post_hold while queued or handed back.
 
 import type { DatabaseSync } from 'node:sqlite';
-import { githubDraftOf } from './card-lifecycle.ts';
+import { githubDraftOf, hiddenFromEric } from './card-lifecycle.ts';
 import { classify, type GhRunner, OWNER, realGh, sameBody } from './review-auto-post.ts';
 import { cardPr, hydrateRows } from './review-rows.ts';
 import { errText } from './gh.ts';
+import { holdMessage, onPrBranch, resolveFix } from './fix-claim.ts';
+import { AUTH_NOTICE_PREFIX, authNoticeText, backoffMs, isDue, nextTryAt, postErrorKind, retryAfterHintMs } from './post-retry.ts';
+import { NOTICE_TAIL, postNoticeOnce } from './notices.ts';
 
 type Json = Record<string, any>;
 
@@ -20,6 +28,7 @@ const MAX_TEXT = 65_000; // GitHub's comment limit is 65536 characters
 
 export type PostOutcome =
   | { ok: true; id: string; url: string; text: string; adopted: boolean; duplicate: boolean; card_id: string }
+  | { ok: true; held: 'needs_sha' | 'not_on_branch' | 'retry' | 'returned'; card_id: string }
   | { ok: false; error: string }
   | { ok: null; skipped: 'inflight' };
 
@@ -28,6 +37,11 @@ export type GithubSendDeps = {
   /** Runs `ab` (the same runner the UI routes use); posted and send-error write the card. */
   runAb: (args: string[], stdin?: string) => Promise<{ code: number | null }>;
   gh?: GhRunner;
+  /** Hands a reply GitHub refused for good back to the bot that wrote it (the routes' forward). */
+  wake?: (payload: Json) => Promise<unknown>;
+  now?: () => Date;
+  /** Retry a queued reply in-process once its first short backoff is up (off in tests). */
+  quickRetry?: boolean;
 };
 
 class Fail extends Error {
@@ -58,6 +72,7 @@ export function makeGithubSend(deps: GithubSendDeps) {
   const gh = deps.gh ?? realGh;
   const inflight = new Set<string>();
   let me: string | null = null;
+  const now = deps.now ?? (() => new Date());
 
   const cardOf = (id: string): Json | undefined => {
     const row = deps.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
@@ -71,6 +86,26 @@ export function makeGithubSend(deps: GithubSendDeps) {
     return me;
   }
 
+  /** Null when the reply's commit is on the PR branch; otherwise the reply is held (and, with no commit at all, the bot is told to build one) or, on a closed PR, refused. */
+  async function holdUnlessOnBranch(card: Json, dest: { repo: string; pr: number }, fx: ReturnType<typeof resolveFix>, body: string): Promise<PostOutcome | null> {
+    const hold = async (reason: 'needs_sha' | 'not_on_branch', sha: string | null): Promise<PostOutcome> => {
+      const prior = card.post_hold;
+      const same = prior && prior.reason === reason && (prior.sha ?? null) === sha && prior.text === body;
+      if (!same) await writeCard(['post-hold', card.id, '--reason', reason, '--message', holdMessage(reason, sha), '--text', body, ...(sha ? ['--sha', sha] : [])]);
+      // No commit yet: the bot that wrote it hears his Post once, to build and push (ab fix-sha); later sweeps wake nobody.
+      if (reason === 'needs_sha' && prior?.reason !== 'needs_sha') await wakeBot(card, body, {});
+      return { ok: true, held: reason, card_id: card.id };
+    };
+    if (!fx.sha) return hold('needs_sha', null);
+    const check = await onPrBranch(gh, OWNER, dest.repo, dest.pr, fx.sha);
+    if (check.state === 'on_branch') return null;
+    if (check.state === 'closed') {
+      // Permanent, so it goes back to the bot like any other refusal; never to Eric.
+      return afterGithubError(card, body, Object.assign(new Error(`HTTP 410: the PR closed before commit ${fx.sha.slice(0, 7)} reached it`), { status: 410 }));
+    }
+    return hold('not_on_branch', fx.sha);
+  }
+
   /** Posts the answer's text for a Post on a github_post card. Never throws. */
   async function post(cardId: string, text: string): Promise<PostOutcome> {
     if (inflight.has(cardId)) return { ok: null, skipped: 'inflight' };
@@ -80,12 +115,20 @@ export function makeGithubSend(deps: GithubSendDeps) {
       if (!card || githubDraftOf(card) === null) return { ok: false, error: 'This comment is no longer on the board' };
       const p = card.posted;
       if (p?.via === 'board' && p.url) return { ok: true, id: String(p.id ?? ''), url: p.url, text: p.text ?? '', adopted: false, duplicate: true, card_id: cardId };
+      let queued: string | null = card.post_hold?.text ?? null;
       try {
         const dest = destinationOf(card);
         if (!dest) throw new Fail('The card does not say which PR this goes on');
-        const body = text.trim();
+        let body = text.trim();
         if (!body) throw new Fail('The comment is blank');
         if (body.length > MAX_TEXT) throw new Fail(`The comment is ${body.length} characters; GitHub takes at most ${MAX_TEXT}`);
+        const fx = resolveFix(body, card.fix_sha);
+        if (fx.needs) {
+          const held = await holdUnlessOnBranch(card, dest, fx, body);
+          if (held) return held;
+          body = fx.body;
+        }
+        queued = body;
         const base = `repos/${OWNER}/${dest.repo}`;
         const login = await whoami();
         const list = dest.replyTo ? `${base}/pulls/${dest.pr}/comments?per_page=100` : `${base}/issues/${dest.pr}/comments?per_page=100`;
@@ -102,20 +145,54 @@ export function makeGithubSend(deps: GithubSendDeps) {
         }
         const bot = typeof card.raised_by === 'string' ? card.raised_by : null;
         const saved = await writeCard(['posted', cardId, '--url', url, '--id', id, ...(bot ? ['--bot', bot] : []), '--board', '--text', body]);
-        // Not recorded: the next Post finds the comment on GitHub and records it then.
-        if (!saved) throw new Fail('Posted to GitHub, but the board could not record it. Tap Post again to finish', true);
+        // Not recorded: stays queued; the next try finds the comment on GitHub and records it then.
+        if (!saved) throw new Fail('Posted to GitHub, but the board could not record it', true);
         return { ok: true, id, url, text: body, adopted, duplicate: false, card_id: cardId };
       } catch (e) {
-        const f = e instanceof Fail ? e : new Fail(`GitHub refused it: ${classify(e).detail}`, classify(e).reason === 'network');
-        const msg = f.maybePosted ? `${f.message}. It may have been posted; tap Post again and the board will check GitHub first.` : f.message;
-        await writeCard(['send-error', cardId, '--message', msg, ...(f.maybePosted ? ['--maybe-posted'] : [])]);
-        return { ok: false, error: msg };
+        // His own input (blank, no PR, too long) is the only thing refused back to him; everything after his Post is the board's.
+        if (e instanceof Fail && !e.maybePosted && !queued) {
+          await writeCard(['send-error', cardId, '--message', e.message]);
+          return { ok: false, error: e.message };
+        }
+        return afterGithubError(card, queued ?? text.trim(), e);
       }
     } catch (e) {
       return { ok: false, error: errText(e) };
     } finally {
       inflight.delete(cardId);
     }
+  }
+
+  /** Tells the bot that wrote the card about his Post (a reply that needs its fix commit, or one GitHub refused for good). */
+  async function wakeBot(card: Json, body: string, extra: Json): Promise<void> {
+    try {
+      await deps.wake?.({ event: 'decision.answered', decision_id: card.id, answer: 'send', answer_label: 'Post to GitHub', action: 'send', text: body, answered_at: now().toISOString(),
+        ...(typeof card.raised_by === 'string' ? { to_bot: card.raised_by } : {}), ...extra });
+    } catch (err) { console.error(`github-post: could not wake the bot for ${card.id}: ${errText(err)}`); }
+  }
+
+  /** A GitHub error after his Post: queue and back off (transient, auth), or hand it back to the card's bot once (permanent). Never refused to him. */
+  async function afterGithubError(card: Json, body: string, e: unknown): Promise<PostOutcome> {
+    const kind = e instanceof Fail ? 'transient' : postErrorKind(e);
+    const prior = card.post_hold;
+    if (kind === 'permanent') {
+      const detail = classify(e).detail;
+      await writeCard(['post-hold', card.id, '--reason', 'returned', '--message', 'Went back to the bot that wrote it to fix.', '--text', body]);
+      if (prior?.reason !== 'returned') await wakeBot(card, body, { post_failed: { detail, next: 'GitHub refused this reply for good. Fix it (anchor, text) and re-raise the card; Eric already approved it, do not ask him again.' } });
+      return { ok: true, held: 'returned', card_id: card.id };
+    }
+    if (kind === 'auth') {
+      const dest = destinationOf(card);
+      try { postNoticeOnce(deps.db, { bot: 'Grok Bot', text: `${authNoticeText(dest ? `${dest.repo}#${dest.pr}` : card.id)} ${NOTICE_TAIL}`, link: null, at: now().toISOString() }, { prefix: AUTH_NOTICE_PREFIX, withinMs: 24 * 3600_000 }); }
+      catch (err) { console.error(`github-post: auth notice failed: ${errText(err)}`); }
+    }
+    const attempt = (prior?.reason === 'retry' && Number.isInteger(prior.attempt) ? prior.attempt : 0) + 1;
+    const nowMs = now().getTime();
+    await writeCard(['post-hold', card.id, '--reason', 'retry', '--message', 'Queued; the board posts it by itself once GitHub answers.', '--text', body,
+      '--attempt', String(attempt), '--next', nextTryAt(nowMs, attempt, e)]);
+    const wait = backoffMs(attempt, retryAfterHintMs(e, nowMs));
+    if (deps.quickRetry !== false && wait < 60_000) setTimeout(() => { void post(card.id, body); }, wait).unref?.();
+    return { ok: true, held: 'retry', card_id: card.id };
   }
 
   return {
@@ -128,6 +205,24 @@ export function makeGithubSend(deps: GithubSendDeps) {
       return { cardId: card.id, text: String(p.text ?? p.custom_text ?? '').trim() || draft };
     },
     post,
+    /** The 60 s sweep: posts every held reply whose commit has reached the PR branch, and retries every queued one whose backoff is up. Handed-back ones wait for their bot. */
+    async sweep(): Promise<number> {
+      const row = deps.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
+      let held: Json[] = [];
+      try { held = row ? (hydrateRows(JSON.parse(row.json)).decisions ?? []).filter((d: Json) => d?.post_hold?.text && !d.posted && githubDraftOf(d) !== null && d.post_hold.reason !== 'returned' && (d.post_hold.reason !== 'retry' || isDue(now().getTime(), d.post_hold))) : []; } catch { /* unreadable board: next minute */ }
+      // Posts he tapped before the outbox (Dec 10 2026) failed with send_error and stayed on his list: record his Post and queue the draft.
+      // His edited text was never stored, so the draft is what goes; the board still adopts an identical comment already on GitHub.
+      let stale: Json[] = [];
+      try { stale = row ? (hydrateRows(JSON.parse(row.json)).decisions ?? []).filter((d: Json) => d?.send_error && !d.posted && !d.post_hold && !d.answer && !hiddenFromEric(d) && githubDraftOf(d)) : []; } catch { /* next minute */ }
+      for (const d of stale) {
+        const text = githubDraftOf(d)!;
+        const asked = await deps.runAb(['ask', '-'], JSON.stringify({ event: 'decision.answered', decision_id: d.id, answer: 'send', answer_label: 'Post to GitHub', action: 'send', text, answered_at: String(d.send_error.at ?? now().toISOString()) })).then((r) => r.code === 0, () => false);
+        if (asked) held.push({ ...d, post_hold: { text } });
+      }
+      let posted = 0;
+      for (const d of held) if ('url' in (await post(d.id, d.post_hold.text))) posted++;
+      return posted;
+    },
     /** Don't post on such a card is only saved: nobody is woken. */
     declinesQuietly(p: Json): boolean {
       return p?.event === 'decision.answered' && p.action === 'decline' && typeof p.decision_id === 'string' && githubDraftOf(cardOf(p.decision_id) ?? {}) !== null;

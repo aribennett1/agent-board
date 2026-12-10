@@ -178,6 +178,7 @@ export function cardSchema(kind?: BuildKind): Json {
     raised_by: 'required: which bot wrote the card. Filled from --bot, else AGENT_BOT, else the id prefix (engineer-, qa-, planner-, eggbot-, grok-); refused (no_bot, nothing written) only when none says',
     id: 'filled: <bot prefix><pr-N | rows-N | bots>-<topic>, ' + String(ID_RE),
     links: 'ticket and PR mentions in text are markdown links',
+    fix_replies: 'a reply to a reviewer that says the fix is done (Done, Fixed, Addressed, pushed) needs fix_sha (the commit; on a post_comments finding, post_comments[i].fix_sha), or {commit} in the text when the fix is not built yet. The board never posts it until that commit is on the PR branch on GitHub, then posts it by itself with "Fixed in <sha>". After you push, run ab fix-sha <card id> <sha> [--finding N]',
     options: 'at least two, unique ids, none preselected, no bulk accept (or free text: allowCustom true and no options); glance outcomes cover every option',
   };
   const kinds = kind ? [kind] : [...BUILD_KINDS];

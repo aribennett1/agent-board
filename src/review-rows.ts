@@ -358,16 +358,16 @@ export function migrateCards(b: Json): { migrated: number; skipped: number; done
 const anchorKey = (r: Json | undefined) => `${r?.path ?? ''}\u0000${r?.line ?? ''}\u0000${r?.start_line ?? ''}`;
 
 /**
- * A comment whose post failed and whose anchor (path, line, start_line) then moved is a fresh pending comment on his turn: a failed post must not
- * keep the old answer or the QA hand-off (they would block a new post). Deletes answered and auto_post from `next` and returns true only then.
+ * A comment whose post failed and whose anchor (path, line, start_line) then moved was re-anchored by its bot: his Post still stands, so it is queued
+ * again (auto_post posting, due now) with his answer kept, never put back on his turn. Returns true only then.
  * Not for a post that succeeded or is still in flight, and not when the anchor did not move.
  */
 export function clearFailedPostOnReanchor(prev: Json | undefined, next: Json): boolean {
   // A hidden comment (code_changed) re-raised at a newer head counts as moved even when its lines are the same.
   const rechecked = !!prev?.code_changed && !!next.head && next.head !== prev.head;
   if (!postFailed(prev) || (anchorKey(prev) === anchorKey(next) && !rechecked)) return false;
-  delete next.answered;
-  delete next.auto_post;
+  next.answered = prev!.answered;
+  next.auto_post = { state: 'posting', at: new Date(0).toISOString(), attempt: 0, for: prev!.answered.at, next_at: new Date(0).toISOString() };
   return true;
 }
 

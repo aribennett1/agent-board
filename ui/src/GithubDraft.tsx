@@ -23,6 +23,7 @@ export function GithubDraftBlock({ decision, onAnswer }: { decision: Decision; o
       onDecline={() => onAnswer({ action: "decline" })}
       error={decision.send_error?.message}
       status={
+        (!posted && decision.post_hold && <>{decision.post_hold.message}</>) ||
         posted && (
           <>
             Posted to GitHub

@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { fixReplyError } from './fix-claim.ts';
 import { cardStale } from './ui-modules.ts';
 import { cardNamesComment, PRC_ID } from './pr-comment-card.ts';
 import { githubDraftOf, isPrCommentPlaceholder, reraise, retireAnswerAsks, TERMINAL_TAIL } from './card-lifecycle.ts';
@@ -103,7 +104,7 @@ export function stampAuthors(b: Json, prevJson: () => string | undefined): void 
   const newEntry = loose.find(([k, e]) => !((prev.details?.[k]?.thread ?? []) as Json[]).some((o) => o?.at === e.at && o?.from === 'bot'));
   if (newEntry) throw new NoAuthorError('bot: the reply on ' + newEntry[0] + ' names no bot. Pass --bot <' + [...BOARD_BOTS].join('|') + '> (or set AGENT_BOT); nothing was written');
 }
-export const ALLOWED = new Set(["id", "title", "card_ref", "context", "question", "what_happens_after", "details", "options", "multiSelect", "allowCustom", "priority", "pinned", "created_at", "section", "rule", "seen", "proposed_fix", "bot", "fixes", "svg", "tier", "estimate", "unblocks", "sha", "group", "glance", "joke", "recommendation", "draft", "superseded_by", "stale_reason", "severity", "answers_comment", "post_text", "current_text", "post_comments", "already_decided", "raised_by", "kind", "slack", "repeat_of"]);
+export const ALLOWED = new Set(["id", "title", "card_ref", "context", "question", "what_happens_after", "details", "options", "multiSelect", "allowCustom", "priority", "pinned", "created_at", "section", "rule", "seen", "proposed_fix", "bot", "fixes", "svg", "tier", "estimate", "unblocks", "sha", "group", "glance", "joke", "recommendation", "draft", "superseded_by", "stale_reason", "severity", "answers_comment", "post_text", "current_text", "post_comments", "already_decided", "raised_by", "kind", "slack", "repeat_of", "fix_sha"]);
 // Priority: missing (or anything else in a hand-edited file) means medium.
 export const PRIORITIES = ["high", "medium", "low"];
 export const isPriority = (v: any) => typeof v === "string" && PRIORITIES.includes(v);
@@ -610,6 +611,7 @@ export const storedChecks = (d: any) => [
   ...bulkProblems(d.options).map((e: any) => ["bulk_options", e]),
   ...(d.section === "assistant" ? [["assistant_fields", assistantFieldError(d)]] : [["bad_triage", triageError(d)]]),
   ["post_approval_fields", postApprovalError(d)],
+  ["fix_reply_no_sha", isSlackDraft(d) ? null : fixReplyError(d)],
   ["edit_card_fields", editCardError(d)],
 ].filter(([, e]) => e);
 export const storedProblems = (d: any) => storedChecks(d).map(([, e]) => e);

@@ -24,7 +24,7 @@ const FIELD: Record<string, string> = {
   link_mismatch: 'card_ref', bad_details: 'details', bad_slack_draft: 'slack', use_slack_draft: 'options', review_card_needs_pr: 'group',
   unknown_repeat_of: 'repeat_of', nothing_to_answer: 'what_happens_after', ticket_link: 'context', not_object: '$', unknown_field: '$',
   bad_flag: '$', bad_triage: 'glance', post_approval_fields: 'post_text', edit_card_fields: 'current_text', no_finding_context: 'post_comments',
-  card_not_open: 'text', unstamped_commit: 'sha', assistant_fields: '$', assistant_misuse: 'section', video_in_json: 'video', bad_video: 'video', not_posted: '$',
+  card_not_open: 'text', unstamped_commit: 'sha', fix_reply_no_sha: 'fix_sha', assistant_fields: '$', assistant_misuse: 'section', video_in_json: 'video', bad_video: 'video', not_posted: '$',
 };
 
 const HINT: Record<string, string> = {
@@ -52,6 +52,7 @@ const HINT: Record<string, string> = {
   no_bot: 'Pass --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> once (or set AGENT_BOT); a card id with a bot prefix fills it on its own.',
   bad_bot: 'Use one of Planner, QA, Engineer, dr eggbot, Grok Bot, spelled exactly.',
   unstamped_commit: 'Run hooks/bin/ci for that commit, then ab stamp <group> <sha>, then raise the push card again; nothing was written.',
+  fix_reply_no_sha: 'Add fix_sha with the commit that holds the fix (the board posts the reply only once it is on the PR branch), or write {commit} in the text if the fix is not built yet.',
   card_not_open: 'Remove the id, or name the open card that replaces it (ab decisions lists them); a notice may only name a card Eric can see waiting.',
 };
 
@@ -62,7 +63,7 @@ export function fieldOf(code: string, message: string): string {
   return FIELD[code] ?? '$';
 }
 const KNOWN_FIELDS = new Set(['title', 'context', 'question', 'what_happens_after', 'details', 'options', 'priority', 'group', 'card_ref', 'glance', 'svg',
-  'tier', 'estimate', 'sha', 'recommendation', 'slack', 'post_comments', 'post_text', 'current_text', 'repeat_of', 'fixes']);
+  'tier', 'estimate', 'sha', 'recommendation', 'slack', 'post_comments', 'post_text', 'current_text', 'repeat_of', 'fixes', 'fix_sha']);
 
 /** One structured error. `code` is the rule id (ab telemetry meta.rule); a refusal with no rule gets "usage_<cmd>", never "unclassified". */
 export function raiseError(code: string, message: string): RaiseError {

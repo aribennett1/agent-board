@@ -8,6 +8,12 @@
 // - When the PR head moved since the comment was drafted (row.head), the anchored code is re-found on the current head (src/anchor-relocate.ts):
 //   moved -> the exact text is posted at the new lines and a notice says so; not found or changed -> nothing is posted (reason anchor_changed, QA re-raises).
 // - The body is exactly the stored text. A body that opens a context section is refused (reason context_in_body).
+// - Retries follow src/post-retry.ts: a network blip is tried again after 5 s and 20 s in process (each try re-lists the comments, so a POST that landed despite
+//   the error is adopted, never doubled); after that the row stays queued as 'posting' with auto_post.next_at and the sweep retries forever with backoff (cap
+//   15 min). Eric never sees these. A permanent 4xx (line not in diff, comment gone, anchor moved) is 'failed' and goes back to the bot once; it is not his turn.
+// - A reply that claims a fix ("Fixed in {commit}: added the test") is never posted as written (src/fix-claim.ts). With no commit yet, Post wakes the bot once
+//   to build and push, and the row shows auto_post {state: holding, reason: needs_sha}; once the bot supplies the commit (ab fix-sha) and it is on the PR
+//   branch on GitHub, the sweep posts the text with the sha filled in. A commit not yet on the branch keeps the row holding (reason not_on_branch).
 // - AUTO_POST_REVIEWS=0 turns it off (Post wakes QA as before).
 
 import type { DatabaseSync } from 'node:sqlite';
@@ -15,18 +21,20 @@ import { postFailed } from './card-lifecycle.ts';
 import { contextInBodyError } from './comment-context.ts';
 import { relocateAnchor, type Relocation } from './anchor-relocate.ts';
 import { GhApiError, errText, ghWrite } from './gh.ts';
-import { NOTICE_TAIL, postNotice } from './notices.ts';
+import { AUTH_NOTICE_PREFIX, authNoticeText, isDue, nextTryAt, postErrorKind } from './post-retry.ts';
+import { NOTICE_TAIL, postNotice, postNoticeOnce } from './notices.ts';
 import { answerTargets, hydrateRows, postedAnswers, type AnswerTarget } from './review-rows.ts';
 import { withTelemetryDb } from './telemetry.ts';
 import { reportFailure } from './failure-hook.ts';
+import { onPrBranch, resolveFix, unfilledBlank } from './fix-claim.ts';
 
 type Json = Record<string, any>;
 
 export const OWNER = 'ROWSHR';
-export const REASONS = ['line_not_in_diff', 'unprocessable', 'auth', 'not_found', 'rate_limited', 'network', 'context_in_body', 'missing_anchor', 'anchor_changed', 'unknown'] as const;
+export const REASONS = ['line_not_in_diff', 'unprocessable', 'auth', 'not_found', 'rate_limited', 'network', 'context_in_body', 'missing_anchor', 'anchor_changed', 'unfilled_blank', 'unknown'] as const;
 export type Reason = (typeof REASONS)[number];
 export type AutoPostFailure = { reason: Reason; detail: string; http: number | null; head?: string };
-export type Outcome = { ok: true; id: string; url: string; adopted: boolean } | { ok: false; failure: AutoPostFailure } | { ok: null; skipped: 'inflight' | 'settled' };
+export type Outcome = { ok: true; id: string; url: string; adopted: boolean } | { ok: false; failure: AutoPostFailure } | { ok: null; skipped: 'inflight' | 'settled' | 'retrying' | 'holding' };
 
 /** Runs gh with `args` (JSON request body on stdin when given); resolves stdout, rejects with a GhApiError. Injectable for tests. */
 export type GhRunner = (args: string[], input?: string) => Promise<string>;
@@ -56,6 +64,8 @@ export function classify(e: unknown): AutoPostFailure {
 }
 
 const sameCommit = (a: string, b: string) => { const x = a.toLowerCase(), y = b.toLowerCase(); return x.startsWith(y) || y.startsWith(x); };
+/** The fix a finding's reply claims. A QA draft only counts a leftover {commit}; a reply to a thread (it has a url) also counts words like "Fixed". */
+const fixOf = (c: Json) => resolveFix(String(c.body ?? ''), c.fix_sha, typeof c.url === 'string' && c.url !== '');
 const spanText = (start: number, end: number) => (start < end ? `lines ${start}-${end}` : `line ${start}`);
 
 class Fail extends Error {
@@ -142,11 +152,16 @@ export function makeAutoPost(deps: AutoPostDeps) {
     try { return row ? hydrateRows(JSON.parse(row.json)) : null; } catch { return null; }
   };
   const handedToQa = (t: AnswerTarget) => postFailed(t.c);
+  const botOfCard = (id: string): string | undefined => { const d = (board()?.decisions ?? []).find((x: Json) => x?.id === id); return typeof d?.raised_by === 'string' ? d.raised_by : undefined; };
+  // A post that failed before the board queued GitHub trouble (deploy of Dec 10 2026): a fix reply goes to holding, a GitHub blip back in the queue. Once each.
+  const REQUEUE = new Set(['network', 'rate_limited', 'auth']);
+  const migrates = (t: AnswerTarget) => postFailed(t.c) && (fixOf(t.c).needs || REQUEUE.has(String(t.c.auto_post?.reason)));
   const keyOf = (t: AnswerTarget) => `${t.repo}#${t.pr}:${t.rowId}`;
-  const setState = (t: AnswerTarget, state: 'posting' | 'posted' | 'failed', attempt: number, flags: string[] = [], status?: 'posted') =>
+  const setState = (t: AnswerTarget, state: 'posting' | 'posted' | 'failed' | 'holding', attempt: number, flags: string[] = [], status?: 'posted') =>
     deps.runAb(['review-status', `${t.repo}#${t.pr}`, t.ref, ...(status ? [status] : []), '--auto-post', state, '--auto-attempt', String(attempt), ...flags]).then((r) => r.code === 0, () => false);
 
   const fileAt = fileAtVia(gh);
+  const authNotice = (where: string) => { try { postNoticeOnce(deps.db, { bot: 'Grok Bot', text: `${authNoticeText(where)} ${NOTICE_TAIL}`, link: null, at: now().toISOString() }, { prefix: AUTH_NOTICE_PREFIX, withinMs: 24 * 3600_000 }); } catch (e) { console.error(`review-auto-post: auth notice failed: ${errText(e)}`); } };
   const notice = (text: string, link: string | null) => { try { postNotice(deps.db, { bot: 'Grok Bot', text: `${text} ${NOTICE_TAIL}`, link, at: now().toISOString() }); } catch (e) { console.error(`review-auto-post: notice failed: ${errText(e)}`); } };
 
   /** Where the comment lands on the current head: its own lines, or (the code shifted) the lines the same code is at now. Throws anchor_changed when it can't be found. */
@@ -168,6 +183,26 @@ export function makeAutoPost(deps: AutoPostDeps) {
     return me;
   }
 
+  /** Marks the row holding (only when what Eric sees would change). */
+  const hold = async (t: AnswerTarget, c: Json, reason: 'needs_sha' | 'not_on_branch', sha: string | null) => {
+    const a = c.auto_post;
+    if (a?.state === 'holding' && a.for === c.answered?.at && a.reason === reason && (a.sha ?? null) === sha) return;
+    await setState(t, 'holding', 1, ['--auto-reason', reason, ...(sha ? ['--auto-sha', sha] : [])]);
+  };
+
+  /** Null when the reply's commit is on the PR branch. Otherwise the row is left holding and nothing is posted; on a closed PR the post fails to the bot. */
+  async function holdUnlessOnBranch(t: AnswerTarget, c: Json, fx: ReturnType<typeof resolveFix>): Promise<Outcome | null> {
+    if (!fx.sha) { await hold(t, c, 'needs_sha', null); return { ok: null, skipped: 'holding' }; }
+    const check = await onPrBranch(gh, OWNER, t.repo.replace(/^ROWSHR\//i, ''), t.pr, fx.sha);
+    if (check.state === 'on_branch') return null;
+    if (check.state === 'closed') {
+      await setState(t, 'failed', 1, ['--auto-reason', 'not_found']);
+      return { ok: false, failure: { reason: 'not_found', detail: `The PR closed before commit ${fx.sha.slice(0, 7)} reached it, so the reply was not posted.`, http: null } };
+    }
+    await hold(t, c, 'not_on_branch', fx.sha);
+    return { ok: null, skipped: 'holding' };
+  }
+
   /** Posts one answered comment (or adopts an identical one already on the PR). Never throws. */
   async function post(t: AnswerTarget): Promise<Outcome> {
     const key = keyOf(t);
@@ -181,8 +216,14 @@ export function makeAutoPost(deps: AutoPostDeps) {
     try {
       const fresh = (postedAnswers(board() ?? {}) as AnswerTarget[]).find((x) => keyOf(x) === key);
       if (!fresh) return { ok: null, skipped: 'settled' };
-      const c = fresh.c;
-      const attempt = (Number.isInteger(c.auto_post?.attempt) ? c.auto_post.attempt : 0) + 1;
+      const fx = fixOf(fresh.c);
+      if (fx.needs) {
+        const held = await holdUnlessOnBranch(t, fresh.c, fx);
+        if (held) return held;
+      }
+      const c = fx.needs ? { ...fresh.c, body: fx.body } : fresh.c;
+      // Tries count per answer: a fresh Post tap after a failure starts again at 1.
+      const attempt = (c.auto_post?.state !== 'holding' && c.auto_post?.for === c.answered?.at && Number.isInteger(c.auto_post?.attempt) ? c.auto_post.attempt : 0) + 1;
       await setState(t, 'posting', attempt);
       rec({ outcome: 'attempted' });
       // A network blip (timeout, dropped connection) is tried again before it fails: each try re-reads the PR's comments
@@ -192,9 +233,10 @@ export function makeAutoPost(deps: AutoPostDeps) {
         if (!a) throw new Fail('missing_anchor', 'the comment has no path, line or body');
         const ctx = contextInBodyError(c.body);
         if (ctx) throw new Fail('context_in_body', ctx);
-        // A reply drafted before the fix exists ("Fixed in {commit}: ...") is not ready text: hand it back instead of posting the braces (engineer-prc-2024-4874911938-2, Dec 10 2026).
-        const hole = /\{(?:commit|sha|hash|pr|link|url|test|branch|todo)\}/i.exec(c.body);
-        if (hole) throw new Fail('unprocessable', `the comment text still has the unfilled placeholder ${hole[0]}; fill it in before posting`);
+        // A {commit} blank was filled above (or the row is holding for its commit); any other blank ({pr}, {link}...) is never posted: it goes back to the bot
+        // with its own reason, never shown as a GitHub error (engineer-prc-2024-4874911938-2, Dec 10 2026).
+        const hole = unfilledBlank(c.body);
+        if (hole) throw new Fail('unfilled_blank', `the comment text still has the unfilled blank ${hole}; the bot fills it in before it can post`);
         const base = `repos/${OWNER}/${t.repo.replace(/^ROWSHR\//i, '')}/pulls/${t.pr}`;
         const login = await whoami();
         const existing = flatten(await gh(['api', '--paginate', '--slurp', `${base}/comments?per_page=100`]))
@@ -222,7 +264,15 @@ export function makeAutoPost(deps: AutoPostDeps) {
         return { ok: true, id, url, adopted };
       } catch (e) {
         const failure = e instanceof Fail ? e.failure : classify(e);
-        if (failure.reason === 'network' && tries < netRetryMs.length) { await new Promise((r) => setTimeout(r, netRetryMs[tries])); continue; }
+        const kind = e instanceof Fail ? 'permanent' : postErrorKind(e);
+        if (kind === 'transient' && tries < netRetryMs.length) { await new Promise((r) => setTimeout(r, netRetryMs[tries])); continue; }
+        // GitHub trouble (outage, rate limit, sign-in): it stays queued as 'posting' with its next try time (src/post-retry.ts), forever, and Eric sees nothing;
+        // only a sign-in problem tells him, once a day, because only he can fix it.
+        if (kind !== 'permanent') {
+          if (kind === 'auth') authNotice(`${t.repo}#${t.pr}`);
+          await setState(t, 'posting', attempt, ['--auto-reason', failure.reason, '--auto-next', nextTryAt(now().getTime(), attempt, e)]);
+          return { ok: null, skipped: 'retrying' };
+        }
         // anchor_changed: the post proved the code changed, so the comment is hidden in the same write (no Retry, no failed-post card).
         await setState(t, 'failed', attempt, ['--auto-reason', failure.reason, ...(failure.reason === 'anchor_changed' && failure.head ? ['--code-changed', failure.head] : [])]);
         rec({ outcome: 'failed', reason_code: failure.reason, http_status: failure.http });
@@ -242,7 +292,7 @@ export function makeAutoPost(deps: AutoPostDeps) {
     const base: Json = p && p.comment_id !== 'all' ? { path: c.path, line: c.line, body: c.body, severity: c.severity, ...p } : {
       event: 'review.answer', decision_id: t.cardId ? `${t.cardId}:${t.n}` : `review:${t.repo}#${t.pr}:${t.rowId}`, ...(t.cardId ? { card_id: t.cardId, finding: t.n } : {}),
       repo: t.repo, pr: t.pr, ...(p?.pr_link ? { pr_link: p.pr_link } : {}), comment_id: t.cardId ? String(t.n) : t.rowId, action: 'post',
-      severity: c.severity, path: c.path, line: c.line, body: c.body, answered_at: c.answered?.at, to_bot: 'QA',
+      severity: c.severity, path: c.path, line: c.line, body: c.body, answered_at: c.answered?.at, to_bot: (t.cardId && botOfCard(t.cardId)) || 'QA',
     };
     return { ...base, auto_post_failed: { reason: failure.reason, detail: failure.detail } };
   };
@@ -280,6 +330,14 @@ export function makeAutoPost(deps: AutoPostDeps) {
         const a = t.c.auto_post;
         return !handedToQa(t); // already handed to QA for this answer
       });
+      // A reply that claims a fix with no commit yet is never posted as written: this Post goes to the bot once (it builds and pushes, then ab fix-sha) and the row holds.
+      const needsFix = all.filter((t) => !settled(t) && fixOf(t.c).unresolved);
+      if (needsFix.length) {
+        const already = needsFix.every((t) => t.c.auto_post?.state === 'holding' && t.c.auto_post.for === t.c.answered?.at);
+        if (already) return { engaged: true, started: 0 };
+        for (const t of needsFix) { const j = hold(t, t.c, 'needs_sha', null).catch(() => {}).finally(() => jobs.delete(j)); jobs.add(j); }
+        return { engaged: false, started: 0 };
+      }
       if (todo.length) track(todo, p);
       return { engaged: true, started: todo.length };
     },
@@ -292,9 +350,12 @@ export function makeAutoPost(deps: AutoPostDeps) {
       const due = postedAnswers(b).filter((t) => {
         if (inflight.has(keyOf(t))) return false;
         const a = t.c.auto_post;
+        if (migrates(t)) return true;
         if (handedToQa(t)) return false;
         // Only a post this board started is resumed: an answer with no state was sent to QA (before deploy or with the flag off).
-        return (a?.state === 'posting' || a?.state === 'posted') && t0 - Date.parse(a.at) >= AGE_MIN_MS;
+        if (a?.state === 'posting') return isDue(t0, a); // queued: its next try time (src/post-retry.ts)
+        if (a?.state === 'holding') return !fixOf(t.c).unresolved && t0 - Date.parse(a.at) >= AGE_MIN_MS; // holding for a commit: nothing to check until the bot supplies one
+        return a?.state === 'posted' && t0 - Date.parse(a.at) >= AGE_MIN_MS;
       });
       await run(due, null);
       return due.length;

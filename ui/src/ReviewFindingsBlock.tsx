@@ -40,7 +40,7 @@ export function FindingStatusLine({
   );
 }
 
-import { hiddenFromEric, postFailed, revisionOf } from "./cardLifecycle";
+import { hiddenFromEric, revisionOf } from "./cardLifecycle";
 import { DraftEditor } from "./DraftEditor";
 import { postText } from "./entities";
 import { Markdown } from "./markdown";
@@ -51,7 +51,7 @@ import {
   allFindingsAnswered,
   findingAnswerLabel,
   isFindingSettled,
-  postFailText,
+  holdText,
   type FindingAction,
   type FindingAnswerMap,
   type FindingPick,
@@ -107,7 +107,6 @@ export function FindingDraft({
     if (!ok) setError(true);
     return ok;
   };
-  const failed = postFailed(finding);
   const fresh = notedRev !== null && notedRev !== rev;
   const rawSaid = fresh ? answered : (localSaid ?? answered);
   const youSaid = rawSaid
@@ -165,9 +164,9 @@ export function FindingDraft({
       ) : (
         <FindingStatusLine status={finding.status} postedUrl={finding.posted_url} note={finding.note} />
       )}
-      {failed && (
-        <p className="review-flag bad" role="alert">
-          {postFailText(finding)}
+      {holdText(finding) && (
+        <p className="finding-post-status" role="status">
+          {holdText(finding)}
         </p>
       )}
       {finding.context?.trim() ? (
@@ -191,7 +190,7 @@ export function FindingDraft({
           draft={postText(finding.body)}
           label="Will post"
           ariaLabel={`Comment #${finding.n} to post`}
-          sendLabel={busy === "post" ? "Posting..." : failed ? "Retry post" : "Post"}
+          sendLabel={busy === "post" ? "Posting..." : "Post"}
           declineLabel={busy === "skip" ? "Sending..." : "Don't post"}
           sendClassName="btn-github"
           busy={Boolean(busy)}

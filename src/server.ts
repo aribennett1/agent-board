@@ -173,8 +173,8 @@ export function createApp(db: DatabaseSync, clock: Clock, opts: AppOptions = {})
     return c.json({ ok: webhook === 'sent', webhook }, webhook === 'sent' ? 200 : webhook === 'disabled' ? 503 : 502);
   });
 
-  const { autoPost } = mountUi(app, db, clock, { assistantName: opts.assistantName, ...opts.ui });
-  return Object.assign(app, { autoPost });
+  const { autoPost, githubSend } = mountUi(app, db, clock, { assistantName: opts.assistantName, ...opts.ui });
+  return Object.assign(app, { autoPost, githubSend });
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
@@ -240,7 +240,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   // Replies to product Slack threads a bot posted in: wakes that bot. Reads with SLACK_USER_TOKEN, else AB_SLACK_BOT_TOKEN; off with neither, and Eric's own messages never wake a bot (src/slack-replies.ts).
   startSlackReplyTimer(db, { token: loadSlackToken(), send: makeSlackReplySend(db, { envFile }) });
   // Post answers the board could not finish (restart mid-post, a board write that failed): adopt or post, QA only on failure (src/review-auto-post.ts).
-  startPoller('review-auto-post', async () => { reconcilePosts(db); await app.autoPost.sweep(); }, 60_000);
+  startPoller('review-auto-post', async () => { reconcilePosts(db); await app.autoPost.sweep(); await app.githubSend.sweep(); }, 60_000);
   // The same minute: log (only) answers that Post never reached GitHub for: review.post_unconfirmed / review.answer_swallowed (src/post-reconcile.ts).
   // One 9 AM ET weekday notice of the PRs waiting on Eric. Off unless AB_MY_PR_DIGEST=1; wakes no bot (src/my-pr-digest.ts).
   startPoller('my-pr-digest', async () => void runMyPrDigest(db, new Date(), { planner: loadPlannerGlanceConfig(process.env, cfg.dbPath) }), DIGEST_EVERY_MS);

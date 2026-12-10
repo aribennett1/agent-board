@@ -57,7 +57,7 @@ export type PostCommentDraft = {
   // Eric's Post / Don't post on either view (the card or the Reviews tab), stored on the one shared row.
   answered?: ReviewAnswered;
   // The board's own GitHub post for the current answer (src/review-auto-post.ts). failed + for === answered.at means it did not post.
-  auto_post?: { state: "posting" | "posted" | "failed"; at: string; attempt?: number; for?: string; reason?: string };
+  auto_post?: { state: "posting" | "posted" | "failed" | "holding"; at: string; attempt?: number; for?: string; reason?: string; sha?: string; next_at?: string };
   // The Reviews-tab row this finding is (src/review-rows.ts): both views render that one row.
   review?: string;
   // The PR head the comment was last drafted against.
@@ -153,6 +153,8 @@ export type Decision = {
   // A GitHub comment card the board posted itself (via "board"): where it is on GitHub. send_error: the last Post failed; the card stays open.
   posted?: { url: string; id?: string; at?: string; by?: string; via?: "board"; text?: string };
   send_error?: { message: string; at: string; maybe_posted?: boolean };
+  // A reply that claims a fix, held until its commit is on the PR branch (src/fix-claim.ts); the board posts the stored text by itself then.
+  post_hold?: { reason: "needs_sha" | "not_on_branch" | "retry" | "returned"; message: string; text: string; at: string; sha?: string; attempt?: number; next_at?: string };
   // His note parked with the bot (a revise note on a draft card): the card is cleared from his turn and the board until
   // the bot re-raises it with a changed ask, which brings it back fresh (src/card-lifecycle.ts). Never an answer or a Send.
   pending_bot?: { at: string; note: string };
@@ -280,7 +282,7 @@ export type ReviewComment = {
   // Eric's Post / Don't post from either view; the bot then posts it and sets status.
   answered?: ReviewAnswered;
   // The board's own GitHub post for the current answer (src/review-auto-post.ts). failed + for === answered.at means it did not post.
-  auto_post?: { state: "posting" | "posted" | "failed"; at: string; attempt?: number; for?: string; reason?: string };
+  auto_post?: { state: "posting" | "posted" | "failed" | "holding"; at: string; attempt?: number; for?: string; reason?: string; sha?: string; next_at?: string };
   // The PR head the comment was last drafted against.
   head?: string;
   // The code under the comment changed on a newer PR head: hidden from Eric until QA re-raises or addresses it (hiddenFromEric).

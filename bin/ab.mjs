@@ -54,6 +54,8 @@
 //   ab posted <card-id> --url https://… [--id N] [--bot <name>] [--board] [--text "..."]
 //                                                      the board's own record that a GitHub comment card was posted (src/github-post.ts); bots never run it.
 //   ab send-error <card-id> [--message "..."] [--maybe-posted]
+//   ab fix-sha <card-id> <sha> [--finding N]       The commit that holds the fix a reply claims; the board posts the reply by itself once it is on the PR branch.
+//   ab post-hold <card-id> [--reason R --message M --text T]   Board-only outbox: a reply Eric approved, held for its fix commit, queued after a GitHub error, or handed back (no --message clears it).
 //                                                      the board's own record of a failed Send / Post (slack-error is the old name); no --message clears it.
 //   ab slack-draft --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --id <id> --channel-id C… --channel "#name"
 //                                                      --text "..." --why "..." --group ROWS-1234 --card-ref <url>
@@ -154,7 +156,7 @@
 //                                                      [--start-line N|none] [--line N] set a drafted row's anchor (QA's multi-line range:
 //                                                      ab review-status repo#N c1 --start-line 11 [--line 14]); none or 0 clears start_line.
 //                                                      start_line must be <= line; a posted row is refused. Status, body and note stay as they are.
-//                                                      Board-only (the server's own Post, src/review-auto-post.ts): --auto-post <posting|posted|failed>
+//                                                      Board-only (the server's own Post, src/review-auto-post.ts): --auto-post <posting|posted|failed|holding> [--auto-sha <sha>] [--auto-next <iso>]
 //                                                      [--auto-reason <code>] [--auto-attempt <n>] stores the auto-post state on the row, and
 //                                                      --comment-id <id> the GitHub comment id it posted.
 //                                                      Marks a drafted-review comment, or a finding on a per-comment ops
@@ -359,6 +361,7 @@ import { afterError, allRaiseProblems, botOfKey, wokenBotOf, callerBot, fillAuth
 import { detailKeyOf, isItemKey, parseSayRef } from "../src/item-keys.ts";
 import { rulesMarkdown } from "../src/bot-rules.ts";
 import { raiseError } from "../src/card-errors.ts";
+import { FIX_SHA_RE } from "../src/fix-claim.ts";
 import { hiddenCardIds } from "../src/notice-card-ids.ts";
 import { BUILD_KINDS, buildCard, cardSchema, slackDraftCard } from "../src/card-builders.ts";
 import { TERMINAL_TAIL } from "../src/card-lifecycle.ts";
@@ -1284,7 +1287,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (!d) die(5, "no decision " + id + " on the board");
   if (isSlackDraft(d)) die(2, "posted: " + id + " is a slack_draft card (use slack-posted)");
   d.posted = { url, ...(cid !== undefined ? { id: cid } : {}), at: new Date().toISOString(), ...(BOARD_BOTS.has(by) ? { by } : d.raised_by ? { by: d.raised_by } : {}), ...(viaBoard ? { via: "board", ...(postedText !== undefined ? { text: postedText } : {}) } : {}) };
-  if (viaBoard) delete d.send_error;
+  if (viaBoard) { delete d.send_error; delete d.post_hold; }
   save(f, f.b);
   log({ op: "posted", id, url });
   console.log(JSON.stringify({ ok: true, id, posted: d.posted }));
@@ -1302,6 +1305,51 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   save(f, f.b);
   log({ op: "send-error", id, cleared: message === undefined });
   console.log(JSON.stringify({ ok: true, id, [field]: d[field] ?? null }));
+} else if (cmd === "post-hold") {
+  // ab post-hold <card-id> [--reason needs_sha|not_on_branch|retry|returned --message "..." --text "..." [--sha S] [--attempt N --next ISO]]: Board-only.
+  // The board's outbox for a reply Eric already approved: held until its fix commit is on the PR branch (src/fix-claim.ts), queued after a GitHub error
+  // (retry, with backoff in --next), or handed back to its bot (returned). The board posts the stored text by itself. No --message clears the hold.
+  const message = flag(args, "--message"), reason = flag(args, "--reason"), text = flag(args, "--text"), holdSha = flag(args, "--sha"), id = args[0];
+  const holdAttempt = flag(args, "--attempt"), holdNext = flag(args, "--next");
+  if (!id || args.length !== 1) die(2, "usage: ab post-hold <card-id> [--reason needs_sha|not_on_branch|retry|returned --message \"...\" --text \"...\" [--sha S] [--attempt N --next ISO]]");
+  if (message !== undefined && (!["needs_sha", "not_on_branch", "retry", "returned"].includes(reason) || !nonBlank(text))) die(2, "post-hold: --reason needs_sha|not_on_branch|retry|returned and --text go with --message");
+  if (holdAttempt !== undefined && !/^\d+$/.test(holdAttempt)) die(2, "post-hold: --attempt must be a whole number");
+  if (holdNext !== undefined && Number.isNaN(Date.parse(holdNext))) die(2, "post-hold: --next must be an ISO time");
+  if (holdSha !== undefined && !FIX_SHA_RE.test(holdSha)) die(2, "post-hold: --sha must be a commit sha");
+  lock(); const f = load(); const d = f.b.decisions.find((x) => x.id === id);
+  if (!d) die(5, "no decision " + id + " on the board");
+  if (message === undefined) delete d.post_hold;
+  else {
+    delete d.send_error; // queued or handed back: no longer an error on the card
+    const was = d.post_hold;
+    const same = was && was.reason === reason && (was.sha ?? null) === (holdSha ?? null);
+    d.post_hold = { reason, message: message.slice(0, 300), text, at: same ? was.at : new Date().toISOString(), ...(holdSha ? { sha: holdSha.toLowerCase() } : {}), ...(holdAttempt !== undefined ? { attempt: Number(holdAttempt) } : {}), ...(holdNext ? { next_at: new Date(holdNext).toISOString() } : {}) };
+  }
+  save(f, f.b);
+  log({ op: "post-hold", id, cleared: message === undefined });
+  console.log(JSON.stringify({ ok: true, id, post_hold: d.post_hold ? { ...d.post_hold, text: undefined } : null }));
+} else if (cmd === "fix-sha") {
+  // ab fix-sha <card-id> <sha> [--finding N]: the commit that holds the fix a reply claims. Fills {commit} in the reply and lets the board post it, by itself,
+  // once the commit is on the PR branch on GitHub. Per-finding review cards take --finding N. Never posts anything itself.
+  const finding = flag(args, "--finding"), id = args[0], sha = args[1];
+  if (!id || !sha || args.length !== 2) die(2, "usage: ab fix-sha <card-id> <sha> [--finding N]");
+  if (!FIX_SHA_RE.test(sha)) die(2, "fix-sha: <sha> must be a commit sha (7 to 40 hex characters)");
+  lock(); const f = load(); const d = f.b.decisions.find((x) => x.id === id);
+  if (!d) die(5, "no decision " + id + " on the board");
+  if (Array.isArray(d.post_comments) && d.post_comments.length) {
+    const n = finding === undefined ? (d.post_comments.length === 1 ? findingNumber(d.post_comments[0], 0) : null) : Number(finding.replace(/^#?f?/, ""));
+    const c = n === null ? undefined : d.post_comments.find((x, i) => findingNumber(x, i) === n);
+    if (!c) die(2, "fix-sha: " + id + " has several findings; pass --finding N (one of " + d.post_comments.map((x, i) => findingNumber(x, i)).join(", ") + ")");
+    if (c.status === "posted" || c.status === "skipped") die(4, "fix-sha: finding " + n + " is already " + c.status);
+    c.fix_sha = sha.toLowerCase();
+  } else {
+    if (githubDraftOf(d) === null) die(2, "fix-sha: " + id + " is not a GitHub reply card");
+    if (d.posted) die(4, "fix-sha: " + id + " is already posted");
+    d.fix_sha = sha.toLowerCase();
+  }
+  save(f, f.b);
+  log({ op: "fix-sha", id, sha: sha.slice(0, 9) });
+  console.log(JSON.stringify({ ok: true, id, fix_sha: sha.toLowerCase() }));
 } else if (cmd === "restore") {
   const id = args[0];
   if (!id || args.length !== 1) die(2, "usage: ab restore <id>");
@@ -1504,12 +1552,14 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const answerQFlag = flag(args, "--answer-to-question"), bodyFlag = flag(args, "--body"), contextFlag = flag(args, "--context");
   const codeChangedFlag = flag(args, "--code-changed"), headFlag = flag(args, "--head");
   const autoFlag = flag(args, "--auto-post"), autoReason = flag(args, "--auto-reason"), autoAttempt = flag(args, "--auto-attempt"), commentIdFlag = flag(args, "--comment-id");
-  if (autoFlag !== undefined && !["posting", "posted", "failed"].includes(autoFlag)) die(2, "review-status: --auto-post must be posting, posted or failed");
+  if (autoFlag !== undefined && !["posting", "posted", "failed", "holding"].includes(autoFlag)) die(2, "review-status: --auto-post must be posting, posted, failed or holding");
+  const autoSha = flag(args, "--auto-sha"), autoNext = flag(args, "--auto-next");
+  if (autoNext !== undefined && Number.isNaN(Date.parse(autoNext))) die(2, "review-status: --auto-next must be an ISO time");
   if (autoAttempt !== undefined && !/^\d+$/.test(autoAttempt)) die(2, "review-status: --auto-attempt must be a whole number");
   if (codeChangedFlag !== undefined && !/^[0-9a-f]{7,40}$/i.test(codeChangedFlag)) die(2, "review-status: --code-changed must be the new head SHA");
   if (headFlag !== undefined && !/^[0-9a-f]{7,40}$/i.test(headFlag)) die(2, "review-status: --head must be a commit SHA");
   const stampAuto = (c) => {
-    if (autoFlag !== undefined) c.auto_post = { state: autoFlag, at: new Date().toISOString(), attempt: Number(autoAttempt ?? 1), ...(c.answered?.at ? { for: c.answered.at } : {}), ...(autoReason ? { reason: autoReason.slice(0, 40) } : {}) };
+    if (autoFlag !== undefined) c.auto_post = { state: autoFlag, at: new Date().toISOString(), attempt: Number(autoAttempt ?? 1), ...(c.answered?.at ? { for: c.answered.at } : {}), ...(autoReason ? { reason: autoReason.slice(0, 40) } : {}), ...(autoSha && FIX_SHA_RE.test(autoSha) ? { sha: autoSha.toLowerCase() } : {}), ...(autoNext ? { next_at: new Date(autoNext).toISOString() } : {}) };
     if (commentIdFlag !== undefined) c.posted_comment_id = commentIdFlag.slice(0, 40);
   };
   if (urlFlag !== undefined && !isHttp(urlFlag)) die(2, "review-status: --url must start with http:// or https://");
@@ -2410,5 +2460,5 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (args.length) die(2, "usage: ab rules");
   process.stdout.write(rulesMarkdown());
 } else {
-  die(2, "usage: ab raise|build|schema|say|note|assistant|slack-draft|slack-posted|posted|send-error|answer|heal-answers|read|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh (see header of " + process.argv[1] + ")");
+  die(2, "usage: ab raise|build|schema|say|note|assistant|slack-draft|slack-posted|posted|send-error|post-hold|fix-sha|answer|heal-answers|read|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh (see header of " + process.argv[1] + ")");
 }

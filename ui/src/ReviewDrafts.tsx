@@ -5,8 +5,7 @@ import type { ReviewAction } from "./delivery";
 import { clockTime, NoteBox } from "./ItemExpand";
 import { Markdown } from "./markdown";
 import { CardShell } from "./CardShell";
-import { findingOnEricsTurn, hiddenFromEric, postFailed } from "./cardLifecycle";
-import { postFailText } from "./reviewFindings";
+import { findingOnEricsTurn, hiddenFromEric } from "./cardLifecycle";
 
 // Per-comment state in the app: an answer in flight, the last answer that went through, or a failed send.
 export type ReviewLocal = {
@@ -57,11 +56,6 @@ export function commentStatus(
   locals: ReviewLocals,
 ): "pending" | "posted" | "skipped" {
   if (c.status === "posted" || c.status === "skipped") return c.status;
-  // The board could not post his answer: pending again (Retry), unless he just tapped Post and the board has not caught up.
-  if (postFailed(c)) {
-    const l = locals[reviewKey(d, c.id)];
-    return l?.status === "posted" && l.at && c.auto_post && l.at > c.auto_post.at ? "posted" : "pending";
-  }
   // Answered on the review card or here: the same row, so it is closed on both.
   if (c.answered) return c.answered.action === "post" ? "posted" : "skipped";
   const l = locals[reviewKey(d, c.id)];
@@ -113,7 +107,7 @@ function CommentCard({
   const sending = local?.status === "sending";
   // His note is with the assistant: no Post, Skip or note box until the draft is rewritten.
   const waiting = status === "pending" && !findingOnEricsTurn(comment);
-  const failed = status === "pending" && postFailed(comment);
+  // A post the board could not make is the board's or the bot's to finish (src/post-retry.ts): never a banner or a Retry for Eric.
   const where = comment.line ? `${comment.path}:${comment.line}` : comment.path;
   return (
     <CardShell
@@ -130,7 +124,6 @@ function CommentCard({
           <code className="review-where">{where}</code>
           {comment.title && <span className="review-comment-title">{decodeEntities(comment.title)}</span>}
           {status !== "pending" && <span className={`review-flag ${status}`}>{statusLabel(status, comment, local)}</span>}
-          {failed && <span className="review-flag bad">{postFailText(comment)}</span>}
           {waiting && <span className="review-flag">Sent to assistant · waiting for the rewrite</span>}
         </>
       }
@@ -149,7 +142,7 @@ function CommentCard({
           draft={body}
           label="Will post"
           ariaLabel="Comment to post"
-          sendLabel={sending && local?.action === "post" ? "Posting..." : failed ? "Retry post" : "Post to GitHub"}
+          sendLabel={sending && local?.action === "post" ? "Posting..." : "Post to GitHub"}
           declineLabel="Skip"
           sendClassName="btn-github"
           busy={sending}

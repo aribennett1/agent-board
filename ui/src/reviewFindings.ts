@@ -117,29 +117,21 @@ export function answersFromAsks(asks: Ask[] | undefined, cardId: string, finding
   return out;
 }
 
-// Why the board's GitHub post failed (the reason codes of src/review-auto-post.ts), in plain words. One map for the Reviews tab and Home.
-const POST_FAIL_WORDS: Record<string, string> = {
-  line_not_in_diff: "the line is no longer in the diff",
-  unprocessable: "GitHub refused the comment",
-  auth: "the board is not signed in to GitHub",
-  not_found: "the PR or comment was not found on GitHub",
-  rate_limited: "GitHub is rate limiting the board",
-  network: "the board could not reach GitHub",
-  context_in_body: "the comment text still has the private context in it",
-  missing_anchor: "the comment has no file, line or text to post",
-  anchor_changed: "the code changed on the PR, so QA is re-raising the comment",
-  unknown: "something went wrong",
+
+/** Why a finding's reply is not posted yet: it claims a fix, and its commit is missing or not on the PR branch (src/fix-claim.ts). Null when not held. */
+export const holdText = (c: { auto_post?: { state?: string; reason?: string; sha?: string } }): string | null => {
+  const a = c.auto_post;
+  if (a?.state !== "holding") return null;
+  return a.reason === "needs_sha" || !a.sha
+    ? "Waiting on the fix commit, posts by itself once it's on the PR."
+    : `Waiting on the fix commit ${a.sha.slice(0, 7)}, posts by itself once it's on the PR.`;
 };
-export const postFailText = (c: { auto_post?: { reason?: string } }): string =>
-  `Post to GitHub failed: ${POST_FAIL_WORDS[c.auto_post?.reason ?? ""] ?? POST_FAIL_WORDS.unknown}`;
 
 // Settled (grayed out, no buttons): not on his turn (findingOnEricsTurn: posted/skipped on GitHub, answered on the row
 // from either view, or his note parked with the bot), or the owner tapped Post / Don't post here. A bot reply
 // on the thread releases a parked note on read, and the finding is answerable again.
 export function isFindingSettled(finding: Pick<ReviewFinding, "status" | "pending_bot" | "answered" | "auto_post">, answer?: string): boolean {
   if (!findingOnEricsTurn(finding)) return true;
-  // The board could not post his answer: whatever he remembers saying, it is on his turn again (Retry post).
-  if (postFailed(finding)) return false;
   const a = (answer ?? "").trim();
   if (!a) return false;
   if (/^don't post(?: any)?$/i.test(a)) return true;

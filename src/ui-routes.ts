@@ -75,7 +75,7 @@ export type UiOptions = {
   /** The board's own Send of approved Slack drafts (src/slack-send.ts): the Slack caller (tests mock it) and the environment read for SLACK_USER_TOKEN. */
   slackSend?: { slack?: SlackCall; env?: Record<string, string | undefined> };
   /** The board's own Post of approved GitHub comments (src/github-post.ts): the gh runner (tests mock it). */
-  githubSend?: { gh?: GhRunner };
+  githubSend?: { gh?: GhRunner; quickRetry?: boolean };
 };
 
 type RunAb = (args: string[], stdin?: string) => Promise<{ code: number | null }>;
@@ -327,9 +327,9 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
 
   // Send on a Slack draft: the board posts Eric's text to Slack itself; the bot only hears that it is done (or nothing when it failed).
   const slackSend = makeSlackSend({ db, runAb, slack: o.slackSend?.slack, env: o.slackSend?.env, now: () => clock.now() });
-  const githubSend = makeGithubSend({ db, runAb, gh: o.githubSend?.gh });
+  const githubSend = makeGithubSend({ db, runAb, gh: o.githubSend?.gh, now: () => clock.now(), quickRetry: o.githubSend?.quickRetry, wake: (p) => forward(p) });
   // Every destination the board posts to itself: its Send / Post is posted before anything is recorded; the bot is told afterwards (notice) or not at all.
-  type Sent = { ok: boolean | null; duplicate?: boolean; error?: string };
+  type Sent = { ok: boolean | null; duplicate?: boolean; error?: string; held?: string };
   const senders: { name: string; target: (p: Json) => { cardId: string; text: string } | null; post: (id: string, text: string) => Promise<any>; notice?: (sent: any, p: Json) => Json; declinesQuietly?: (p: Json) => boolean }[] = [
     { name: 'slack', target: slackSend.target, post: slackSend.post, notice: slackSend.notice },
     { name: 'github', target: githubSend.target, post: githubSend.post, declinesQuietly: githubSend.declinesQuietly },
@@ -788,5 +788,5 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     const immutable = rel.startsWith('/assets/');
     return c.body(readFileSync(file), 200, { 'Content-Type': types[extname(file)] ?? 'application/octet-stream', 'Cache-Control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache' });
   });
-  return { autoPost };
+  return { autoPost, githubSend };
 }

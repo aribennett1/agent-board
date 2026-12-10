@@ -36,15 +36,17 @@ function rig() {
   return { run, row, resend };
 }
 
-test('reviews: a failed row re-sent with a new line comes back pending with no answered or auto_post', () => {
+// Eric's Post is kept through a re-anchor: the moved comment goes back in the outbox (Eric, Dec 10 2026 12:08 PM ET), never back on his turn.
+test('reviews: a failed row re-sent with a new line keeps his answer and is queued to post again', () => {
   const { row, resend } = rig();
   const r = resend(20);
   assert.equal(r.status, 0, r.stderr);
   const c = row();
   assert.equal(c.line, 20);
   assert.equal(c.status, 'pending');
-  assert.equal('answered' in c, false);
-  assert.equal('auto_post' in c, false);
+  assert.deepEqual(c.answered, { at: AT, action: 'post' });
+  assert.equal(c.auto_post.state, 'posting');
+  assert.equal(c.auto_post.attempt, 0);
 });
 
 test('reviews: the same line keeps the failed state', () => {
@@ -55,7 +57,7 @@ test('reviews: the same line keeps the failed state', () => {
   assert.equal(c.auto_post.state, 'failed');
 });
 
-test('review-status --line on a failed post clears answered and auto_post; on the same line it does not', () => {
+test('review-status --line on a failed post re-queues it with his answer kept; on the same line it stays failed', () => {
   const a = rig();
   assert.equal(a.run('review-status', 'widgets#7', 'c1', '--line', '14').status, 0);
   assert.ok(a.row().answered && a.row().auto_post);
@@ -63,5 +65,6 @@ test('review-status --line on a failed post clears answered and auto_post; on th
   const r = b.run('review-status', 'widgets#7', 'c1', '--line', '22');
   assert.equal(r.status, 0, r.stderr);
   assert.equal(b.row().line, 22);
-  assert.equal('answered' in b.row() || 'auto_post' in b.row(), false);
+  assert.deepEqual(b.row().answered, { at: AT, action: 'post' });
+  assert.equal(b.row().auto_post.state, 'posting');
 });

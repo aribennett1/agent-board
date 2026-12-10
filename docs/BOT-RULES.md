@@ -31,6 +31,7 @@ Limits (from the validator's constants; the builder never bypasses them):
 - `raised_by`: required: which bot wrote the card. Filled from --bot, else AGENT_BOT, else the id prefix (engineer-, qa-, planner-, eggbot-, grok-); refused (no_bot, nothing written) only when none says
 - `id`: filled: <bot prefix><pr-N | rows-N | bots>-<topic>, /^[a-z0-9][a-z0-9-]{2,80}$/
 - `links`: ticket and PR mentions in text are markdown links
+- `fix_replies`: a reply to a reviewer that says the fix is done (Done, Fixed, Addressed, pushed) needs fix_sha (the commit; on a post_comments finding, post_comments[i].fix_sha), or {commit} in the text when the fix is not built yet. The board never posts it until that commit is on the PR branch on GitHub, then posts it by itself with "Fixed in <sha>". After you push, run ab fix-sha <card id> <sha> [--finding N]
 - `options`: at least two, unique ids, none preselected, no bulk accept (or free text: allowCustom true and no options); glance outcomes cover every option
 - `group`: a ticket key (`ROWS-1234`) or a PR (`#1234` or `repo#1234`) with a matching link; bot-setup cards use bots or setup or omit it
 - a card with no options whose `what_happens_after` says "No answer needed" is refused (`nothing_to_answer`): post it with `ab say --ref <card>`
