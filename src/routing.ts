@@ -60,6 +60,13 @@ export function authorOfPayload(db: DatabaseSync, p: Json, derived: Json[]): Boa
     try { reviews = row ? JSON.parse(row.json).reviews ?? [] : []; } catch { /* no extra data */ }
     return prRowOwner({ hasReviewDraft: !!path && reviews.some((r) => r && `${r.repo}/${r.pr}` === path), who: typeof p.item_who === 'string' ? p.item_who : undefined });
   }
+  // A note on a thread question that has no card (prc:, chk:, other wake keys): for the bot that wrote the newest reply there (ab reply stores it).
+  if (p.event === 'item.message' && p.item_section === 'item' && typeof p.item_id === 'string') {
+    const row = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
+    let thread: Json[] = [];
+    try { thread = row ? JSON.parse(row.json).details?.[p.item_id]?.thread ?? [] : []; } catch { /* no extra data */ }
+    return [...thread].reverse().map((e) => e?.bot).find(isBoardBot) ?? raisedByOf({ id: p.item_id });
+  }
   const id = typeof p.decision_id === 'string' && p.decision_id ? p.decision_id
     : p.event === 'item.message' && p.item_section === 'decision' && typeof p.item_id === 'string' ? p.item_id : null;
   if (!id) return undefined;

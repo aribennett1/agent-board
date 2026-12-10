@@ -322,7 +322,8 @@ export type ReplyQuestion = {
 };
 // status (ab reply --status): what happens next. working | done | passed:assistant | passed:ops | waiting:<who>.
 // A reply with no question is never something the owner must act on; a status never closes unanswered questions.
-export type ThreadEntry = { at: string; from: "bot"; text: string; image?: string; image_alt?: string; video?: string; question?: ReplyQuestion; status?: string; progress?: string };
+// bot: which bot wrote it (ab reply stores it on every new reply; older replies may lack it).
+export type ThreadEntry = { at: string; from: "bot"; bot?: string; text: string; image?: string; image_alt?: string; video?: string; question?: ReplyQuestion; status?: string; progress?: string };
 
 // What the owner'sent from the board (ab ask, recorded by the /__ab/webhook forwarder): a note, an answer, a click, his
 // own words, or a review action. reply_to is the thread question it answers; ref the review comment it acts on.

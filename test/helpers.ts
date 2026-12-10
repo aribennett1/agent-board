@@ -1,3 +1,5 @@
+import { rmSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { open } from '../src/db.ts';
 import { BATCH_MS, runWake, type Sender, type Wake } from '../src/board.ts';
 
@@ -31,3 +33,7 @@ export function env(start = T0) {
  * AB_TELEMETRY_DISABLE: undefined to turn it back on.
  */
 export const abEnv = (extra: Record<string, string | undefined> = {}): NodeJS.ProcessEnv => ({ ...process.env, AB_TELEMETRY_DISABLE: '1', ...extra });
+
+/** Clears the one-correction strike state next to a temp board DB, for a test that checks many separate refusals one by one
+ *  (the bound itself is tested in test/card-bot-required.test.ts: a third failing try in a row is terminal, exit 4). */
+export const clearStrikes = (dbPath: string): void => rmSync(join(dirname(dbPath), 'lint-strikes'), { recursive: true, force: true });

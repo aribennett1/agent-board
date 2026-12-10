@@ -49,6 +49,8 @@ const HINT: Record<string, string> = {
   vague_question: 'Name the thing in plain words instead of it / this / that.',
   missing_diagram: 'Add an svg diagram of the flow or timeline.',
   ticket_link: 'Write ticket and PR mentions as markdown links.',
+  no_bot: 'Pass --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> once (or set AGENT_BOT); a card id with a bot prefix fills it on its own.',
+  bad_bot: 'Use one of Planner, QA, Engineer, dr eggbot, Grok Bot, spelled exactly.',
   unstamped_commit: 'Run hooks/bin/ci for that commit, then ab stamp <group> <sha>, then raise the push card again; nothing was written.',
   card_not_open: 'Remove the id, or name the open card that replaces it (ab decisions lists them); a notice may only name a card Eric can see waiting.',
 };
@@ -66,4 +68,10 @@ const KNOWN_FIELDS = new Set(['title', 'context', 'question', 'what_happens_afte
 export function raiseError(code: string, message: string): RaiseError {
   const cls = errorClass(code);
   return { code, class: cls, field: fieldOf(code, message), message, hint: HINT[code] ?? (cls === 'format' ? 'Fix the named field once; ab schema shows the limit.' : 'Fix the named field once; ab build fills mechanical fields.'), retry: cls === 'terminal' ? 'none' : 'once' };
+}
+
+/** Every refusal code with its class, field, retry and fix hint: what ab schema prints, so a bot can read the rule before its first try. */
+export function refusalCatalog(): Record<string, Omit<RaiseError, 'code' | 'message'>> {
+  const codes = [...new Set([...Object.keys(FIELD), ...Object.keys(HINT), ...TERMINAL, ...FORMAT, ...TRANSIENT])].sort();
+  return Object.fromEntries(codes.map((c) => { const { code: _c, message: _m, ...rest } = raiseError(c, ''); return [c, rest]; }));
 }

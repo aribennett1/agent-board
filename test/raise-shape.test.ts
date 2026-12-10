@@ -78,9 +78,12 @@ test('a PR group with a matching GitHub card_ref is allowed', () => {
   assert.equal(r.code, 0, r.stderr);
 });
 
-test('raise without --bot or raised_by exits 2 and leaves the board untouched', () => {
+test('raise without --bot or raised_by takes the bot from the id prefix; with no bot prefix either it exits 2 and leaves the board untouched', () => {
   const db = fresh();
-  const r = ab(db, 'raise', JSON.stringify(valid()));
+  const filled = fresh();
+  assert.equal(ab(filled, 'raise', JSON.stringify(valid())).code, 0);
+  assert.equal(boardIds(filled).length, 1);
+  const r = ab(db, 'raise', JSON.stringify(valid({ id: 'vendor-sync-no-bot' })));
   assert.equal(r.code, 2);
   assert.match(r.stderr, /--bot/);
   assert.deepEqual(boardIds(db), []);
@@ -327,7 +330,7 @@ test('a raise refusal exits non-zero with NOT POSTED and no ok:true, including a
   assert.match(missing.stderr, /NOT POSTED/);
   assert.match(missing.stderr, /glance\.ticket needs an id/);
   assert.equal(missing.out, null);
-  const noBot = ab(db, 'raise', JSON.stringify(valid({ id: 'planner-glance-nobot' })));
+  const noBot = ab(db, 'raise', JSON.stringify(valid({ id: 'glance-nobot-card' })));
   assert.equal(noBot.code, 2);
   assert.match(noBot.stderr, /NOT POSTED/);
   assert.deepEqual(boardIds(db), []);

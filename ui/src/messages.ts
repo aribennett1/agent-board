@@ -1,7 +1,8 @@
 import type { Board, Decision, MyPR, OtherPR, Ticket, WaitingItem } from "./data/types";
 
 export type GlanceSection = Exclude<keyof Board["glance"], "parked" | "planner" | "planner_linear">;
-export type ItemSection = "decision" | GlanceSection;
+// "item": item_id is the full detail key (prc:…, chk:…), for a thread that has no section of its own (src/wake-kind.ts itemMessageKey).
+export type ItemSection = "decision" | "item" | GlanceSection;
 
 // A board item as a "Message <assistant>" note names it, in payload field names. Optional fields are absent, never null.
 export type BoardItem = {

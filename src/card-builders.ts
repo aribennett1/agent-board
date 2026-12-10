@@ -2,7 +2,7 @@ import {
   AFTER_MIN_WORDS, BOT_ID_PREFIX, CONTEXT_MAX, CONTEXT_MIN_WORDS, GLANCE_SUMMARY_MAX, GLANCE_SUMMARY_MIN_WORDS, ID_RE, PARA_MAX, PRIORITIES,
   TIERS, TITLE_MAX, allRaiseProblems, isPriority, lintRaise, raiseShapeError,
 } from './raise-core.ts';
-import { raiseError, type RaiseError } from './card-errors.ts';
+import { raiseError, refusalCatalog, type RaiseError } from './card-errors.ts';
 import { normalizeSlack } from './slack-draft.ts';
 
 // Typed card builders (Eric, Dec 10 2026 10:20 AM ET: "move mechanical formatting, field construction and validation into deterministic code").
@@ -169,6 +169,7 @@ export function cardSchema(kind?: BuildKind): Json {
     what_happens_after: 'at least ' + AFTER_MIN_WORDS + ' plain words (built from the options when left out)',
     priority: PRIORITIES.join(' | ') + ' (filled: medium)', tier: TIERS.join(' | ') + ' (filled per kind)',
     'glance.ticket': '{id, summary} (not {ticket: {id, summary}}); summary is one line, ' + GLANCE_SUMMARY_MAX + ' characters or fewer, at least ' + GLANCE_SUMMARY_MIN_WORDS + ' plain words (ticket cards)',
+    raised_by: 'required: which bot wrote the card. Filled from --bot, else AGENT_BOT, else the id prefix (engineer-, qa-, planner-, eggbot-, grok-); refused (no_bot, nothing written) only when none says',
     id: 'filled: <bot prefix><pr-N | rows-N | bots>-<topic>, ' + String(ID_RE),
     links: 'ticket and PR mentions in text are markdown links',
     options: 'at least two, unique ids, none preselected, no bulk accept (or free text: allowCustom true and no options); glance outcomes cover every option',
@@ -176,7 +177,9 @@ export function cardSchema(kind?: BuildKind): Json {
   const kinds = kind ? [kind] : [...BUILD_KINDS];
   return {
     limits,
-    exit_codes: { 0: 'posted', 2: 'fix the listed errors once (a second refusal of the same card wakes Grok Bot and posts Eric a short notice)', 4: 'terminal: do not retry or re-ask under another id' },
+    required: ['id', 'raised_by', 'title', 'context', 'question', 'what_happens_after', 'priority', 'options (or allowCustom)'],
+    exit_codes: { 0: 'posted', 2: 'fix every listed error in ONE retry; the second refusal of the same card (or the same say, reply, note or build) wakes Grok Bot, posts Eric a short notice and blocks it', 4: 'terminal: do not retry or re-ask under another id (blocked after its one correction, or answered / cleared / archived / duplicate)' },
+    refusals: refusalCatalog(),
     kinds: Object.fromEntries(kinds.map((k) => [k, { prose: proseFields(k), filled: filledFields(k), triage: TRIAGE[k], example: { prose: EXAMPLES[k].prose, records: EXAMPLES[k].records, card: exampleOf(k).card } }])),
   };
 }

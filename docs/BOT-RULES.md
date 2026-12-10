@@ -16,7 +16,7 @@ Exit codes: 0 ok; 1 `ab check` / `ab lint` found problems; 2 bad input (board un
 
 Build cards with `ab build <push|decision|review|slack> --bot <name> [--pr N] [--ticket ROWS-N] [--topic words] [--worktree path] --raise < prose.json`: you write the prose, and the builder fills every mechanical field and runs this same lint first. `ab schema [kind]` prints the fields you write, the fields it fills and a working example.
 
-A refusal prints one JSON line on stdout: `{"ok":false,"exit","error":{code,class,field,message,hint,retry},"errors":[...]}`. Exit 2: fix every listed error in one retry; the next refusal of the same card wakes Grok Bot to fix it and posts Eric a short notice. Exit 4 is terminal: don't retry and don't re-ask under another id; report with `ab reply <id> "text" --status ...`. The same refused payload sent again is refused at once (`identical_resubmit`).
+A refusal prints one JSON line on stdout: `{"ok":false,"exit","error":{code,class,field,message,hint,retry},"errors":[...]}`. Exit 2: fix every listed error in one retry; the next refusal of the same card wakes Grok Bot to fix it and posts Eric a short notice, and any later failing try is `card_blocked` (exit 4). `ab say`, `ab reply`, `ab note` and `ab build` are bounded the same way. `ab schema` lists every refusal code with its field and fix. Who wrote a card or reply is never blank: `--bot`, else `AGENT_BOT`, else the card id's prefix (for a reply: the card, else the bot the board woke for that item) fills it; only when none says is it refused (`no_bot`). Exit 4 is terminal: don't retry and don't re-ask under another id; report with `ab reply <id> "text" --status ...`. The same refused payload sent again is refused at once (`identical_resubmit`).
 
 Limits (from the validator's constants; the builder never bypasses them):
 
@@ -28,6 +28,7 @@ Limits (from the validator's constants; the builder never bypasses them):
 - `priority`: high | medium | low (filled: medium)
 - `tier`: blocking | quick | decision | fyi (filled per kind)
 - `glance.ticket`: {id, summary} (not {ticket: {id, summary}}); summary is one line, 160 characters or fewer, at least 4 plain words (ticket cards)
+- `raised_by`: required: which bot wrote the card. Filled from --bot, else AGENT_BOT, else the id prefix (engineer-, qa-, planner-, eggbot-, grok-); refused (no_bot, nothing written) only when none says
 - `id`: filled: <bot prefix><pr-N | rows-N | bots>-<topic>, /^[a-z0-9][a-z0-9-]{2,80}$/
 - `links`: ticket and PR mentions in text are markdown links
 - `options`: at least two, unique ids, none preselected, no bulk accept (or free text: allowCustom true and no options); glance outcomes cover every option

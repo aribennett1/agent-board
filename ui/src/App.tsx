@@ -934,13 +934,14 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
     const kind = colon >= 0 ? k.slice(0, colon) : "decision";
     const id = colon >= 0 ? k.slice(colon + 1) : k;
     const sectionMap: Record<string, BoardItem["item_section"]> = { ticket: "tickets", mypr: "mine", pr: "others", waiting: "waiting", decision: "decision" };
-    const item_section = sectionMap[kind] ?? "tickets";
+    // A key with no section of its own (prc:, chk:, other wake keys) travels whole, so his note lands on that key, never under ticket:.
+    const item_section = sectionMap[kind] ?? "item";
     const summaryId = kind === "ticket" ? id : undefined;
     const safeAskLabel = ask?.label && !/^#+\s|\*\*Ticket:\*\*|\*\*Priority:\*\*/m.test(ask.label) ? ask.label : undefined;
     const sumText = summaryId ? board.ticket_summaries?.[summaryId] : undefined;
     const label = sumText ? `${id} ${sumText}` : (safeAskLabel ?? id);
     const link = ask?.link;
-    return { label, ...(link ? { link } : {}), ref: { item_id: id, item_section, item_title: label, ...(link ? { item_link: link } : {}) } };
+    return { label, ...(link ? { link } : {}), ref: { item_id: item_section === "item" ? k : id, item_section, item_title: label, ...(link ? { item_link: link } : {}) } };
   };
   for (const k of [...Object.keys(details), ...(board.asks ?? []).map((a) => a.item_key)]) {
     if (!itemIndex[k]) itemIndex[k] = detailRef(k);

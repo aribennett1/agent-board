@@ -4,8 +4,8 @@
 // Every option set on the board (decision cards, reply questions, plan questions, review comments) also has a
 // free text box with a mic for dictation.
 import { spawnSync } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Board } from "../src/data/types";
@@ -174,7 +174,11 @@ describe("ab reply", () => {
   const dir = abdb.dir;
   afterAll(abdb.cleanup);
   const AB = join(process.cwd(), "..", "bin/ab.mjs");
-  const ab = (args: string[]) => spawnSync("node", [AB, ...args], { encoding: "utf8", env: abdb.env });
+  // Each call checks its own verdict, so the one-correction strike state (a third failing try is terminal) is cleared first.
+  const ab = (args: string[]) => {
+    rmSync(join(dirname(String(abdb.env.AGENT_BOARD_DB)), "lint-strikes"), { recursive: true, force: true });
+    return spawnSync("node", [AB, ...args], { encoding: "utf8", env: { ...abdb.env, AGENT_BOT: "Engineer" } });
+  };
   const read = (): Board => abdb.read();
 
   it("appends replies with a timestamp, an image under public/replies and a question; resolves #N", () => {

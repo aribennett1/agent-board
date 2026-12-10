@@ -233,7 +233,7 @@ describe("ab ask / ab reply --status", () => {
   const abdb = abDb("ab-ask-");
   afterAll(abdb.cleanup);
   const AB = join(process.cwd(), "..", "bin/ab.mjs");
-  const ab = (args: string[]) => spawnSync("node", [AB, ...args], { encoding: "utf8", env: abdb.env });
+  const ab = (args: string[]) => spawnSync("node", [AB, ...args], { encoding: "utf8", env: { ...abdb.env, AGENT_BOT: "Engineer" } });
   const read = (): Board => abdb.read();
 
   it("stores webhook payloads once, maps them to items and links answers to their question", () => {

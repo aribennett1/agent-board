@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { open } from '../src/db.ts';
-import { abEnv } from './helpers.ts';
+import { abEnv, clearStrikes } from './helpers.ts';
 import { isStatement, isYourTurn } from '../src/card-lifecycle.ts';
 import { liveView } from '../src/board-view.ts';
 import { needsYou } from '../src/ui-modules.ts';
@@ -130,6 +130,7 @@ test('say --ref accepts a wake item key, and stores decision:<id> as the bare ca
 test('say lints the text like raise: bare #NNNN and ticket refs, length, empty, paragraph size', () => {
   const db = fresh();
   const bad = (args: string[], re: RegExp) => {
+    clearStrikes(db);
     const r = ab(db, 'say', ...args);
     assert.notEqual(r.code, 0, args.join(' '));
     assert.equal(r.code, 2, args.join(' '));
@@ -170,6 +171,7 @@ test('a say refusal exits non-zero with NOT POSTED and no ok:true, including a l
 test('say rejects options and question flags with a clear error', () => {
   const db = fresh();
   for (const flag of ['--options', '--question', '--option', '--multi']) {
+    clearStrikes(db);
     const r = ab(db, 'say', '--bot', 'Planner', '--text', TEXT, flag, 'x');
     assert.equal(r.code, 2, flag);
     assert.match(r.stderr, new RegExp(`${flag} is not allowed: a statement has no options and no question`));
@@ -293,6 +295,7 @@ test('--title is stored as given, and need not be a prefix of the text', () => {
 test('--title that is too long, blank or multi-line exits 2 and writes nothing', () => {
   const db = fresh();
   for (const t of ['x '.repeat(60).trim(), '   ', 'two\nlines']) {
+    clearStrikes(db);
     const r = ab(db, 'say', '--bot', 'Engineer', '--text', TEXT, '--title', t);
     assert.equal(r.code, 2, JSON.stringify(t));
     assert.match(r.stderr, /title/);

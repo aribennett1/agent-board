@@ -13,6 +13,7 @@ import { isSlackDraft, misplacedSlackDraftError, normalizeSlack, slackDraftError
 import { cardTicketLinkError, linkCardRefs } from './ticket-links.ts';
 import { logEvent } from './ticket-events.ts';
 import { tx } from './board.ts';
+import { raisedByFromId } from '../ui/src/raisedBy.ts';
 
 // ONE implementation of a card raise: the field rules, the normalisation and the board-document write. `ab raise` / `ab assistant` /
 // `ab slack-draft` (bin/ab.mjs) and the cards the SCRIPT writes (the stuck-item card in src/rewake.ts, the placeholder card in
@@ -48,6 +49,60 @@ const refuse = (rule: string | undefined, msg: string, code = 2): Fail => ({ ok:
 
 // ---- field rules (moved verbatim from bin/ab.mjs; ab lint / check use them too) ----
 export const BOARD_BOTS = new Set(["Planner", "QA", "Engineer", "dr eggbot", "Grok Bot"]);
+// Who wrote a card or a thread reply is never left blank (Eric, Dec 10 2026 11:49 AM ET: "We should programmatically prevent a card from
+// not having which bot it came from"). It is filled, not asked for: the caller's AGENT_BOT (which --bot sets), else the bot the card id's
+// prefix names. Only a write where neither says is refused (no_bot), and the DB write boundary (sqlBoardIO.save) holds the same line.
+export const callerBot = (env: Record<string, string | undefined> = process.env): string | undefined => {
+  const b = env.AGENT_BOT?.trim();
+  return b && BOARD_BOTS.has(b) ? b : undefined;
+};
+/** Fills a card's raised_by when it is left out: the id's bot prefix (a re-raise keeps its author), else the caller's bot. */
+export function fillAuthor(d: Json): void {
+  if (d.raised_by !== undefined) return;
+  const by = raisedByFromId(d.id) ?? callerBot();
+  if (by) d.raised_by = by;
+}
+/** The bot a thread on detail key `key` belongs to when the key itself says (decision:<id> with a stored author or a bot prefix). */
+export function botOfKey(b: Json, key: string): string | undefined {
+  const id = /^decision:(.+)$/.exec(key)?.[1];
+  if (!id) return undefined;
+  const d = (b.decisions ?? []).find((x: Json) => x?.id === id);
+  return (d && BOARD_BOTS.has(d.raised_by) ? d.raised_by : undefined) ?? raisedByFromId(id);
+}
+/** The one bot the board woke for detail key `key` (wake_targets), else undefined: a prc: / chk: thread is that bot's (Dec 10 2026 11:46 AM ET). */
+export function wokenBotOf(db: DatabaseSync, key: string): string | undefined {
+  try {
+    const bots = (db.prepare('SELECT DISTINCT bot FROM wake_targets WHERE item_key = ?').all(key) as { bot: string }[]).map((r) => r.bot).filter((b) => BOARD_BOTS.has(b));
+    return bots.length === 1 ? bots[0] : undefined;
+  } catch { return undefined; }
+}
+export class NoAuthorError extends Error {}
+/** The write boundary: every card and every bot thread entry carries its bot. Fills what the id or key says; a NEW card or entry that
+ *  names no bot and has no bot id makes the whole write fail (nothing is stored). Old rows are left as they are. */
+export function stampAuthors(b: Json, prevJson: () => string | undefined): void {
+  const missing: Json[] = [];
+  for (const d of b.decisions ?? []) {
+    if (!d || BOARD_BOTS.has(d.raised_by)) continue;
+    const by = raisedByFromId(d.id);
+    if (by) d.raised_by = by; else missing.push(d);
+  }
+  const loose: [string, Json][] = [];
+  for (const [k, det] of Object.entries((b.details ?? {}) as Record<string, Json>)) {
+    for (const e of Array.isArray(det?.thread) ? det.thread : []) {
+      if (e?.from !== 'bot' || BOARD_BOTS.has(e.bot)) continue;
+      const by = botOfKey(b, k);
+      if (by) e.bot = by; else loose.push([k, e]);
+    }
+  }
+  if (!missing.length && !loose.length) return;
+  let prev: Json = {};
+  try { prev = JSON.parse(prevJson() ?? '{}'); } catch { /* an unreadable old row: everything counts as new */ }
+  const oldIds = new Set((prev.decisions ?? []).map((d: Json) => d?.id));
+  const newCard = missing.find((d) => !oldIds.has(d.id));
+  if (newCard) throw new NoAuthorError('raised_by: card ' + String(newCard.id) + ' names no bot. Pass --bot <' + [...BOARD_BOTS].join('|') + '> (or set AGENT_BOT); nothing was written');
+  const newEntry = loose.find(([k, e]) => !((prev.details?.[k]?.thread ?? []) as Json[]).some((o) => o?.at === e.at && o?.from === 'bot'));
+  if (newEntry) throw new NoAuthorError('bot: the reply on ' + newEntry[0] + ' names no bot. Pass --bot <' + [...BOARD_BOTS].join('|') + '> (or set AGENT_BOT); nothing was written');
+}
 export const ALLOWED = new Set(["id", "title", "card_ref", "context", "question", "what_happens_after", "details", "options", "multiSelect", "allowCustom", "priority", "pinned", "created_at", "section", "rule", "seen", "proposed_fix", "bot", "fixes", "svg", "tier", "estimate", "unblocks", "sha", "group", "glance", "joke", "recommendation", "draft", "superseded_by", "stale_reason", "severity", "answers_comment", "post_text", "current_text", "post_comments", "already_decided", "raised_by", "kind", "slack", "repeat_of"]);
 // Priority: missing (or anything else in a hand-edited file) means medium.
 export const PRIORITIES = ["high", "medium", "low"];
@@ -846,6 +901,7 @@ export function writeRaise(io: BoardIO, d: Json, o: RaiseOpts): RaiseOk | Fail {
     }
     if (typeof d.svg === 'string') d.svg = sanitizeSvg(d.svg);
     if (!('raised_by' in d) && k >= 0 && b.decisions[k].raised_by) d.raised_by = b.decisions[k].raised_by;
+    fillAuthor(d);
     const shape = raiseShapeError(d, o.cmd, o.statement);
     if (shape) return refuse(shape.rule, shape.msg);
     const unstamped = unstampedPushError(d, b);
@@ -922,6 +978,7 @@ export function sqlBoardIO(db: DatabaseSync, o: { onDeclined?: RaiseOpts['onDecl
       // One record per drafted review: its Home card is folded into it and card findings are references to its rows (src/review-rows.ts).
       storeRows(b, o.onDeclined);
       try {
+        stampAuthors(b, () => (db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined)?.json);
         db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at").run(JSON.stringify(b), b.updated_at);
         return b.updated_at;
       } finally { hydrateRows(b); }

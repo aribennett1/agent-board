@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { open } from '../src/db.ts';
 import { carryPendingBot, findingNumber, markNotePending } from '../src/finding-notes.ts';
-import { abEnv } from './helpers.ts';
+import { abEnv, clearStrikes } from './helpers.ts';
 
 const ab = (dbPath: string, ...args: string[]) => {
   try {
@@ -150,14 +150,16 @@ test('carryPendingBot carries only when the body is unchanged', () => {
 test('ab reply rejects empty text and text that starts with --, and still accepts real text and a status-only reply', () => {
   const db = fresh();
   for (const bad of ['', '   ', '--text', '--text hello']) {
+    clearStrikes(db);
     const r = ab(db, 'reply', 'ticket:ROWS-1', bad);
     assert.equal(r.code, 2, `${JSON.stringify(bad)}: ${r.stderr}`);
     assert.match(r.stderr, /must not be empty or start with/);
   }
+  clearStrikes(db);
   const mistyped = ab(db, 'reply', 'ticket:ROWS-1', '--text', 'hello');
   assert.equal(mistyped.code, 2, mistyped.stderr);
-  assert.equal(ab(db, 'reply', 'ticket:ROWS-1', 'on it').code, 0);
-  assert.equal(ab(db, 'reply', 'ticket:ROWS-1', '--status', 'working').code, 0);
+  assert.equal(ab(db, 'reply', 'ticket:ROWS-1', '--bot', 'Planner', 'on it').code, 0);
+  assert.equal(ab(db, 'reply', 'ticket:ROWS-1', '--bot', 'Planner', '--status', 'working').code, 0);
 });
 
 test('heal-answers parks open findings whose last word from him is a note, and leaves tapped or revised ones alone', () => {

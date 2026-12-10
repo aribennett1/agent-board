@@ -43,3 +43,18 @@ describe("Conversation bot pills", () => {
     expect(screen.queryByText("Mark all read")).toBeNull();
   });
 });
+
+describe("thread questions name the bot that asked", () => {
+  it("uses the bot stored on the reply for a prc: key, which has no bot prefix (Dec 10 2026 11:46 AM ET)", () => {
+    const key = "prc:rows-backend/9001:1234567";
+    const board = {
+      decisions: [],
+      asks: [],
+      details: { [key]: { thread: [{ at: "2026-12-10T16:46:00.000Z", from: "bot" as const, bot: "Engineer", text: "One question first.", question: { id: "q1", text: "Should the retry count be configurable?", context: "The vendor sync retries a failed page twice today.", options: [{ id: "o1", label: "Yes" }, { id: "o2", label: "No" }] } }] } },
+    } as unknown as Pick<Board, "decisions" | "details" | "asks" | "ticket_summaries">;
+    const topics = buildTopics(board, {}, () => true);
+    const t = topics.find((x) => x.keys.includes(key))!;
+    expect(t.open[0].raisedBy).toBe("Engineer");
+    expect(t.raisedBy).toBe("Engineer");
+  });
+});

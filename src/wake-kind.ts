@@ -46,13 +46,20 @@ export const wakeOf = (p: Json): WakeKind => WAKE_OF[String(p?.event)] ?? 'act';
 const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : null);
 const slug = (t: unknown) => String(t ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80).replace(/-+$/, '') || 'untitled';
 
+/** The detail key an item.message is stored under (the board's asks, bin/ab.mjs askOfBase, use the same). Section "item" carries the key
+ *  itself: a note on a question whose key has no section of its own (prc:, chk:, other wake keys) once landed under ticket:<id> (Dec 10 2026). */
+export function itemMessageKey(p: Json): string {
+  const sec = p.item_section;
+  if (sec === 'item' && typeof p.item_id === 'string' && /^[a-z]+:\S/.test(p.item_id)) return p.item_id;
+  const m = /github\.com\/[^/]+\/([\w.-]+)\/pull\/(\d+)/.exec(String(p.item_link ?? p.item_id ?? ''));
+  return sec === 'tickets' ? `ticket:${p.item_id}` : sec === 'decision' ? `decision:${p.item_id}` : sec === 'waiting' ? `waiting:${slug(p.item_title)}` : m ? `${sec === 'mine' ? 'mypr' : 'pr'}:${m[1]}/${m[2]}` : `${sec}:${slug(p.item_title)}`;
+}
+
 /** The item an answer-type payload from Eric is about, by the same key the board stores the ask under (bin/ab.mjs askOfBase). Null for events that are not about one item. */
 export function itemOfEvent(p: Json): WakeItem | null {
   const e = p?.event;
   if (e === 'item.message') {
-    const sec = p.item_section;
-    const m = /github\.com\/[^/]+\/([\w.-]+)\/pull\/(\d+)/.exec(String(p.item_link ?? p.item_id ?? ''));
-    const key = sec === 'tickets' ? `ticket:${p.item_id}` : sec === 'decision' ? `decision:${p.item_id}` : sec === 'waiting' ? `waiting:${slug(p.item_title)}` : m ? `${sec === 'mine' ? 'mypr' : 'pr'}:${m[1]}/${m[2]}` : `${sec}:${slug(p.item_title)}`;
+    const key = itemMessageKey(p);
     return { key, kind: 'note', ref: `${key} – Eric's note on "${String(p.item_title ?? key).slice(0, 80)}"`, link: str(p.item_link) };
   }
   if (e === 'decision.answered' || e === 'decision.clarify' || e === 'decision.not_relevant') {

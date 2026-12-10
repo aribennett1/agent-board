@@ -129,7 +129,7 @@ const FIXTURES: Record<CardKind, Fixture> = {
   thread_question: {
     // A thread question is re-raised by asking the same Qn again on the item (ab reply mints a fresh question id).
     key: 'ticket:ROWS-5400', uid: 'ticket:ROWS-5400#',
-    raise: (db, v) => ab(db, 'reply', 'ticket:ROWS-5400', v === 1 ? 'One thing first.' : 'Thanks, one more round.', '--question', v === 1 ? 'Q1: Which range should be the default?' : 'Q1: Which range, now that weekends are out?',
+    raise: (db, v) => ab(db, 'reply', 'ticket:ROWS-5400', '--bot', 'Planner', v === 1 ? 'One thing first.' : 'Thanks, one more round.', '--question', v === 1 ? 'Q1: Which range should be the default?' : 'Q1: Which range, now that weekends are out?',
       '--context', 'The report picks a default date range when the page opens.', '--option', 'This week', '--option', 'This month'),
     note: () => threadAnswer('ticket:ROWS-5400', 'Q1: Which range should be the default?', 'Whatever the last pick was.'),
   },
@@ -137,7 +137,7 @@ const FIXTURES: Record<CardKind, Fixture> = {
     key: 'ticket:ROWS-5401', uid: 'ticket:ROWS-5401#plan-Q1',
     // Plan questions sit in an item's details; the item has a thread, so Home shows it. Re-raised by ab detail, same id.
     raise: (db, v) => {
-      if (v === 1) { const r = ab(db, 'reply', 'ticket:ROWS-5401', 'The plan is up.'); if (r.code) return r; }
+      if (v === 1) { const r = ab(db, 'reply', 'ticket:ROWS-5401', '--bot', 'Planner', 'The plan is up.'); if (r.code) return r; }
       return ab(db, 'detail', 'ticket:ROWS-5401', JSON.stringify({ questions: [{ id: 'Q1', question: v === 1 ? 'Should the export include archived rows?' : 'Should the export include archived rows from this year?' }] }));
     },
     note: () => ({ event: 'item.message', message_id: `m-${tick += 10}`, item_id: 'ROWS-5401', item_section: 'tickets', item_title: 'ROWS-5401', text: 'ROWS-5401 Q1: Leave them out.', sent_at: soon() }),

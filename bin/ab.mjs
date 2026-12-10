@@ -327,6 +327,7 @@ import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { approvalState, changesFacts, ciReport, myReviewComments, prData, reviewCommentCheck } from "./gh-enrich.mjs";
 import { buildContext, cardDetail, contextRev, paginate, PAGE_BYTES } from "../src/context.ts";
+import { itemMessageKey } from "../src/wake-kind.ts";
 import { searchDecisions } from "../src/decision-search.ts";
 import { duplicateQuestion } from "../src/duplicate-question.ts";
 import { applyPrune, boardAfter, countsOf, planPrune } from "../src/prune.ts";
@@ -354,7 +355,7 @@ import { importQaFindings, parseQaEscape, parseQaFinding, parseQaRecord, parseQa
 import { turnHooks } from "../src/telemetry-turns.ts";
 import { sectionBytes, cardBlockBytes } from "../src/telemetry-exec.ts";
 import { migratePrNotes, parsePrNote, savePrNote } from "../src/pr-note.ts";
-import { afterError, allRaiseProblems, groupLinkError, optionsShapeError, lintRaise, sqlBoardIO, writeLog, writeRaise, ALLOWED, BOARD_BOTS, BULK_RE, EMPTY_BOARD, ID_RE, PRIORITIES, SAY_MAX, SAY_MIN_WORDS, assistantFieldError, bulkProblems, contextParaError, detailsError, detailsText, findingNumberOf, isBlank, isPerFindingReviewCard, isPriority, isPushCard, nonBlank, paragraphError, postApprovalError, priorityOf, raiseShapeError, rawTicketError, sameSha, sanitizeSvg, splitLongParagraphs, storedChecks, visibleLen, storedProblems, svgError, titleError, words } from "../src/raise-core.ts";
+import { afterError, allRaiseProblems, botOfKey, wokenBotOf, callerBot, fillAuthor, groupLinkError, optionsShapeError, lintRaise, sqlBoardIO, writeLog, writeRaise, ALLOWED, BOARD_BOTS, BULK_RE, EMPTY_BOARD, ID_RE, PRIORITIES, SAY_MAX, SAY_MIN_WORDS, assistantFieldError, bulkProblems, contextParaError, detailsError, detailsText, findingNumberOf, isBlank, isPerFindingReviewCard, isPriority, isPushCard, nonBlank, paragraphError, postApprovalError, priorityOf, raiseShapeError, rawTicketError, sameSha, sanitizeSvg, splitLongParagraphs, storedChecks, visibleLen, storedProblems, svgError, titleError, words } from "../src/raise-core.ts";
 import { detailKeyOf, isItemKey, parseSayRef } from "../src/item-keys.ts";
 import { rulesMarkdown } from "../src/bot-rules.ts";
 import { raiseError } from "../src/card-errors.ts";
@@ -425,7 +426,8 @@ const CHECK_ONLY = ["raise", "assistant", "slack-draft", "say", "notify", "reply
 // with no Grok Bot wake and no notice to Eric. A second lint refusal in a row from the same bot (no successful lint write in between,
 // within STRIKE_MS) wakes and notifies as before. Lets bots skip the separate --check step without a bad card costing a triage run
 // (Eric, Dec 4 2026, card grok-drop-check-quiet-refusal: "Yes, do both").
-const LINT_CMDS = ["raise", "assistant", "slack-draft", "say", "notify", "reply", "note"];
+// build counts too: a refused build used to exit 2 with no strike, so a bot could rebuild the same bad prose without limit.
+const LINT_CMDS = ["raise", "assistant", "slack-draft", "say", "notify", "reply", "note", "build"];
 const STRIKE_MS = 30 * 60_000;
 // Strikes count per card for raise/assistant/slack-draft: a bot raising a batch of different cards with one shared mistake got a
 // first refusal on each, and the per-bot counter treated card 2 as "second in a row" and woke triage although Engineer fixed
@@ -471,7 +473,7 @@ function firstLintStrike(rule, msg) {
     const repeat = LEGACY_STRIKES ? seen.some((x) => x.rule === String(rule) && !(len !== null && x.len !== null && len < x.len)) : seen.length > 0;
     if (fresh && (repeat || seen.length >= MAX_QUIET_STRIKES)) {
       fs.rmSync(f, { force: true });
-      if (!LEGACY_STRIKES && strikeItem) { const b = blockedFile(); if (b) fs.writeFileSync(b, new Date().toISOString() + " " + cmd + " " + rule + "\n"); }
+      if (!LEGACY_STRIKES) { const b = blockedFile(); if (b) fs.writeFileSync(b, new Date().toISOString() + " " + cmd + " " + rule + "\n"); }
       return false;
     }
     fs.mkdirSync(path.dirname(f), { recursive: true });
@@ -492,7 +494,7 @@ const refusedBefore = (h) => {
 if (!CHECK_ONLY) process.on("exit", (c) => { if (c === 0) { try { for (const f of [strikeFile(), strikeFileFor(ANON_CALLER)]) if (f) for (const x of [f, f + ".blocked", f + ".hashes"]) fs.rmSync(x, { force: true }); } catch { /* ignore */ } } });
 const QUIET_TAIL = "First refusal of this card: fix every error listed above in ONE retry now. Nobody was woken or pinged; the next refusal of this card wakes Grok Bot to fix it and posts Eric a short notice.";
 const TERMINAL_QUIET = "Nobody was woken or pinged; raising this id again wakes Grok Bot.";
-const BLOCKED_MSG = (id) => "card_blocked: " + id + " was refused twice, so Grok Bot was woken to fix it and Eric has a short notice. " + TERMINAL_TAIL;
+const BLOCKED_MSG = (id) => "card_blocked: " + (id ?? "this " + cmd) + " was refused twice, so Grok Bot was woken to fix it and Eric has a short notice. " + TERMINAL_TAIL;
 // The refusal text names every other problem on the same card, so ONE retry fixes the lot (allRaiseProblems in src/raise-core.ts).
 let raiseDraft = null;
 function otherRaiseProblems(rule, msg) {
@@ -513,19 +515,22 @@ const die = (code, msg, rule) => {
   const others = rule ? otherRaiseProblems(rule, msg) : [];
   if (others.length) msg += "\nab: ALSO fix on this same card before you retry (" + others.length + " more):" + others.map(([r, m]) => "\nab: - [" + r + "] " + m).join("");
   const raiseFamily = RAISE_CMDS.includes(cmd) && tag;
-  const errors = raiseFamily ? structuredErrors(code, msg, tag, others) : refusalErrors;
+  const errors = refusalErrors ?? (raiseFamily ? structuredErrors(code, msg, tag, others) : null);
+  // Every lint command (not only raise) is bounded: after its one quiet correction a further failing try is terminal (exit 4), never a loop.
+  const bounded = !!tag && LINT_CMDS.includes(cmd);
   if (CHECK_ONLY) { console.error("ab: " + msg); console.log(JSON.stringify({ ok: false, check: true, rule: rule ?? null, error: msg, ...(errors ? { errors } : {}) })); process.exit(code === 0 ? 0 : 1); }
   // A blocked card (refused twice; Grok Bot already woken) fails again: refuse at once, terminal, no second wake or notice.
-  if (rule && raiseFamily && !LEGACY_STRIKES && cardBlocked()) {
-    setRefusalRule(rule);
-    cliObserve({ meta: { error_class: errors[0].class, error_field: errors[0].field, card_blocked: true, payload_hash: payloadHash ?? undefined } });
+  if (bounded && !LEGACY_STRIKES && cardBlocked()) {
+    setRefusalRule(tag);
+    const errs = errors ?? [raiseError(tag, String(msg).replace(/^NOT POSTED: /, ""))];
+    cliObserve({ meta: { error_class: errs[0].class, error_field: errs[0].field, card_blocked: true, payload_hash: payloadHash ?? undefined } });
     rememberRefusedPayload();
     console.error("ab: " + msg + "\nab: " + BLOCKED_MSG(strikeItem));
-    console.log(JSON.stringify({ ok: false, exit: 4, error: raiseError("card_blocked", BLOCKED_MSG(strikeItem)), errors }));
+    console.log(JSON.stringify({ ok: false, exit: 4, error: raiseError("card_blocked", BLOCKED_MSG(strikeItem)), errors: errs }));
     process.exit(4);
   }
   // First refusal of a card (lint, or a terminal one: a cleared or answered id the bot re-raised, Dec 7-8 2026) is quiet: no wake, no notice.
-  const quiet = !!rule && (code === 2 || TERMINAL_RULES.has(rule)) && firstLintStrike(rule, msg);
+  const quiet = !!tag && (code === 2 || TERMINAL_RULES.has(tag)) && firstLintStrike(tag, msg);
   if (tag) setRefusalRule(tag);
   // Deterministic refusal facts for telemetry (class, field path, quiet first strike or escalation, payload hash): no message text.
   if (errors) cliObserve({ meta: { error_class: errors[0].class, error_field: errors[0].field, error_count: errors.length, escalated: !!rule && !quiet, payload_hash: payloadHash ?? undefined } });
@@ -656,11 +661,6 @@ function detailError(d) {
 // the owner's side of the conversation (board.asks): one entry per note, answer, click or custom text he sent.
 // askOf turns a webhook payload (or a ready ask) into {id, at, item_key, label, link?, kind, text, reply_to?, ref?}.
 const STATUS_RE = /^(working|done|passed:(Assistant|ops)|waiting:\S.{0,39})$/;
-function askPrKey(link, section) {
-  const m = /github\.com\/[^/]+\/([\w.-]+)\/pull\/(\d+)/.exec(link ?? "");
-  return m ? `${section === "mine" ? "mypr" : "pr"}:${m[1]}/${m[2]}` : null;
-}
-const slugOf = (t) => (String(t).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80).replace(/-+$/, "") || "untitled");
 // The ask the board stores for a payload, plus who it was sent to when the person picked or the card named a bot (to_bot).
 function askOf(p, b) {
   const a = askOfBase(p, b);
@@ -672,9 +672,7 @@ function askOfBase(p, b) {
   const short = (t) => String(t ?? "").trim();
   if (p.event === "item.message") {
     if (!nonBlank(p.message_id) || !nonBlank(p.text)) return null;
-    const sec = p.item_section;
-    const key = sec === "tickets" ? "ticket:" + p.item_id : sec === "decision" ? "decision:" + p.item_id
-      : sec === "waiting" ? "waiting:" + slugOf(p.item_title) : askPrKey(p.item_link ?? p.item_id, sec) ?? `${sec}:${slugOf(p.item_title)}`;
+    const key = itemMessageKey(p);
     const a = { id: p.message_id, at: p.sent_at ?? new Date().toISOString(), item_key: key, label: short(p.item_title) || key, kind: "note", text: short(p.text) };
     if (nonBlank(p.item_link)) a.link = p.item_link;
     const m = /^Answer to "([\s\S]+?)": ([\s\S]+)$/.exec(a.text);
@@ -1035,6 +1033,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     if (d.slack && typeof d.slack === "object" && !Array.isArray(d.slack)) d.slack = normalizeSlack(d.slack);
   }
   if (raisedByFlag) d.raised_by = raisedByFlag;
+  fillAuthor(d);                                      // left out: the id's bot prefix, else the caller's bot (--bot / AGENT_BOT)
   if (d.raised_by !== undefined && !BOARD_BOTS.has(d.raised_by)) dieRefuse(2, cmdName + ": --bot / raised_by must be Planner, QA, Engineer, dr eggbot or Grok Bot", "bad_bot");
   if (!asAssistant) adoptBot(d.raised_by);            // raised_by in the JSON names the bot too: telemetry and children carry it
   const lint = lintRaise(d, cmdName);
@@ -1076,7 +1075,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   for (const a of args) if (NO_QUESTION.includes(a.split("=")[0])) dieRefuse(2, sayCmd + ": " + a.split("=")[0] + " is not allowed: a statement has no options and no question (use ab raise to ask Eric something)", "say_has_question");
   // A flag given twice left the second copy behind as "unexpected argument --text", which hid the cause (Grok Bot notify refused, Dec 2 2026 11:08 AM ET). Name it.
   for (const f of ["--bot", "--text", "--title", "--ref", "--link", "--next"]) { const n = args.filter((a) => a === f).length; if (n > 1) dieRefuse(2, sayCmd + ": " + f + " was given " + n + " times; pass it once (put the whole message in ONE --text, or --text - with a quoted heredoc)", "say_usage"); }
-  const sayBot = flag(args, "--bot"), sayNext = flag(args, "--next");
+  const sayBot = flag(args, "--bot") ?? callerBot(), sayNext = flag(args, "--next");
   let sayTitle = flag(args, "--title");
   // --text - reads the text from stdin (a quoted heredoc: --text - <<'EOF'), so long text never rides in a shell variable that can arrive empty (Engineer say_no_text twice, Dec 1 2026 6 PM).
   let sayText = flag(args, "--text");
@@ -1161,7 +1160,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const dismiss = args.includes("--dismiss"), restore = args.includes("--restore");
   for (const a of ["--dismiss", "--restore"]) while (args.includes(a)) args.splice(args.indexOf(a), 1);
   for (const f of ["--bot", "--title", "--body", "--reason"]) { const n = args.filter((a) => a === f).length; if (n > 1) dieRefuse(2, "note: " + f + " was given " + n + " times; pass it once", "note_usage"); }
-  const noteBot = flag(args, "--bot"), noteTitle = flag(args, "--title"), reason = flag(args, "--reason");
+  const noteBot = flag(args, "--bot") ?? callerBot(), noteTitle = flag(args, "--title"), reason = flag(args, "--reason");
   let noteBody = flag(args, "--body");
   const id = args.shift();
   if (dismiss && restore) die(2, "note: pick --dismiss or --restore, not both");
@@ -1739,12 +1738,13 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (noPostTextFlag) args.splice(args.indexOf("--no-post-text"), 1);
   if (postTextFlag !== undefined && noPostTextFlag) die(2, "reply: use --post-text or --no-post-text, not both");
   const atFlag = flag(args, "--at");
+  const replyBotFlag = flag(args, "--bot");
   if (status !== undefined && !STATUS_RE.test(status)) die(2, "reply: --status must be working, done, passed:assistant, passed:ops or waiting:<who>");
   if (progress !== undefined && (!nonBlank(progress) || progress.trim().length > 90)) die(2, "reply: --progress must be one short line, 1 to 90 characters (it sets the Where it's up to column on Home)");
   const options = []; for (let o; (o = flag(args, "--option")) !== undefined; ) options.push(o);
   const [target, text] = args;
   if (text !== undefined && (!nonBlank(text) || text.trimStart().startsWith("--"))) die(2, 'reply: the text must not be empty or start with "--" (a mistyped flag such as --text would be posted as the reply). Pass the reply as the second argument: ab reply <item> "text"');
-  if (!nonBlank(target) || (!nonBlank(text) && status === undefined && progress === undefined && atFlag === undefined)) die(2, 'reply: usage: ab reply <item> "text" [--image path] [--video path.mp4] [--alt "text"] [--svg file.svg] [--question "q" --context "short paragraph" --option "Label" ...] [--supersedes id,...] [--status working|done|passed:assistant|passed:ops|waiting:<who>] [--progress \"one short line\"] (text is optional with --status or --progress); or ab reply <item> --at <iso> "text" to replace an existing reply\'s text');
+  if (!nonBlank(target) || (!nonBlank(text) && status === undefined && progress === undefined && atFlag === undefined)) die(2, 'reply: usage: ab reply <item> "text" [--bot <name>] [--image path] [--video path.mp4] [--alt "text"] [--svg file.svg] [--question "q" --context "short paragraph" --option "Label" ...] [--supersedes id,...] [--status working|done|passed:assistant|passed:ops|waiting:<who>] [--progress \"one short line\"] (text is optional with --status or --progress); or ab reply <item> --at <iso> "text" to replace an existing reply\'s text');
   if (question !== undefined && (!nonBlank(question) || options.length < 2 || !options.every(nonBlank))) die(2, "reply: --question needs text and at least two --option values");
   if (question === undefined && options.length) die(2, "reply: --option needs --question");
   if (question !== undefined) { const e = contextParaError(qContext); if (e) die(2, "reply: --question " + e); }
@@ -1782,6 +1782,13 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   }
   if (!peekKey) die(2, "reply: bad item " + target);
   const peekCard = peekKey.startsWith("decision:") ? (peek.decisions ?? []).find((x) => x.id === peekKey.slice(9)) : undefined;
+  // Every bot reply stores which bot wrote it (a question on a prc: key showed under Unknown, Dec 10 2026 11:46 AM ET): --bot, else
+  // AGENT_BOT, else the card the key names, else the one bot the board woke for that key. Refused only when none of them says.
+  strikeItem = "reply-" + peekKey;
+  if (replyBotFlag !== undefined && !BOARD_BOTS.has(replyBotFlag)) dieRefuse(2, "reply: --bot must be " + [...BOARD_BOTS].join(", "), "bad_bot");
+  const replyBot = replyBotFlag ?? callerBot() ?? botOfKey(peek, peekKey) ?? wokenBotOf(sql(), peekKey);
+  if (!replyBot) dieRefuse(2, "reply: --bot <" + [...BOARD_BOTS].join("|") + "> is required; " + peekKey + " does not say which bot is writing", "no_bot");
+  adoptBot(replyBot);
   const slackMisuse = (peekCard && isSlackDraft(peekCard)) ? null : misplacedSlackDraftError({ text, question, context: qContext, options: options.map((label) => ({ label })) });
   if (slackMisuse) dieRefuse(2, "reply: " + slackMisuse, "use_slack_draft");
   const needsStatusPeek = atFlag === undefined && replyStatusError(peekCard, status, question);
@@ -1821,7 +1828,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   } else {
   const at = new Date().toISOString();
   markRead(key);
-  const entry = { at, from: "bot", text: (text ?? "").trim() };
+  const entry = { at, from: "bot", bot: replyBot, text: (text ?? "").trim() };
   if (status !== undefined) entry.status = status;
   if (progress !== undefined) entry.progress = progress.trim();
   if (image !== undefined) {
@@ -2366,7 +2373,9 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   else {
     const out = ["Card schema (generated from the raise validator). Build cards with: ab build <kind> --bot <name> [--pr N] [--ticket ROWS-N] [--topic words] [--worktree path | --sha S] [--raise] < prose.json", "", "Limits:"];
     for (const [k, v] of Object.entries(sc.limits)) out.push("- " + k + ": " + v);
+    out.push("", "Required: " + sc.required.join(", "));
     out.push("", "Exit codes:"); for (const [k, v] of Object.entries(sc.exit_codes)) out.push("- " + k + ": " + v);
+    out.push("", "Refusals (code [class, field, retry]: fix):"); for (const [k, v] of Object.entries(sc.refusals)) out.push("- " + k + " [" + v.class + ", " + v.field + ", " + v.retry + "]: " + v.hint);
     for (const [k, v] of Object.entries(sc.kinds)) out.push("", "## " + k, "you write: " + v.prose.join(", "), "filled for you: " + v.filled.join(", "), "example prose: " + JSON.stringify(v.example.prose), "example records: " + JSON.stringify(v.example.records));
     console.log(out.join("\n"));
   }
@@ -2375,9 +2384,11 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   // structured errors (exit 2, nothing written, nobody woken). --raise posts the built card through ab raise.
   const kind = args[0];
   const take = (n) => flag(args, n);
-  const bot = take("--bot"), prS = take("--pr"), repo = take("--repo"), ticket = take("--ticket"), topic = take("--topic"), shaFlag = take("--sha"), worktree = take("--worktree"), priority = take("--priority"), idFlag = take("--id");
+  const bot = take("--bot") ?? callerBot(), prS = take("--pr"), repo = take("--repo"), ticket = take("--ticket"), topic = take("--topic"), shaFlag = take("--sha"), worktree = take("--worktree"), priority = take("--priority"), idFlag = take("--id");
   const doRaise = args.includes("--raise");
-  const bail = (errors) => { console.log(JSON.stringify({ ok: false, exit: 2, error: errors[0], errors }, null, 2)); for (const e of errors) console.error("ab: [" + e.code + "] " + e.field + ": " + e.message); setRefusalRule(errors[0].code); process.exit(2); };
+  // A refused build goes through die like a raise: one quiet correction per card, then terminal (exit 4), so it is never an open loop.
+  strikeItem = idFlag ?? ["build", kind, prS ?? ticket ?? topic ?? ""].join("-");
+  const bail = (errors) => { refusalErrors = errors; die(2, errors.map((e) => "[" + e.code + "] " + e.field + ": " + e.message).join("\nab: "), errors[0].code); };
   if (!BUILD_KINDS.includes(kind)) bail([raiseError("usage_build", "usage: ab build <" + BUILD_KINDS.join("|") + "> --bot <name> [--pr N] [--repo R] [--ticket ROWS-N] [--topic words] [--worktree path | --sha S] [--priority p] [--id id] [--raise] < prose.json")]);
   if (!BOARD_BOTS.has(bot)) bail([raiseError("no_bot", "build: --bot must be " + [...BOARD_BOTS].join(", "))]);
   if (prS !== undefined && !/^#?\d+$/.test(prS)) bail([raiseError("missing_group", "build: --pr must be a PR number")]);

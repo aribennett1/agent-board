@@ -90,7 +90,7 @@ test('ab read, ab reply and ab answer record read_at; no AI involved', () => {
   assert.ok(read('decision:task:T1:4'));
   assert.equal(ab('read', 'PROJ-7').key, 'ticket:PROJ-7');
   assert.ok(read('ticket:PROJ-7'));
-  ab('reply', 'ticket:PROJ-8', 'on it');
+  ab('reply', 'ticket:PROJ-8', '--bot', 'Planner', 'on it');
   assert.ok(read('ticket:PROJ-8'));
   assert.throws(() => ab('answer', 'nope', 'a', '--by', 'app'), /no decision nope/);
   assert.ok(read('decision:nope'));

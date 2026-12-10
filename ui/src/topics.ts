@@ -4,7 +4,7 @@ import { answersFromAsks, isFindingSettled, isPerFindingReview, reviewFindings }
 import { sameSha } from "./triage";
 import { latestStatus } from "./convoModel";
 import type { CheckStatus } from "./Checks";
-import { raisedByOf, raisedByFromId, type BoardBot } from "./raisedBy";
+import { isBoardBot, raisedByOf, raisedByFromId, type BoardBot } from "./raisedBy";
 import { isCardNoteAsk, revisionOf, turnKey } from "./cardLifecycle";
 
 // The Conversation tab's model (t102u): ONE topic per ticket / PR / plan. Each topic says who has the ball, lists only
@@ -108,7 +108,7 @@ export function mentionsLabel(text: string, label: string) {
   for (const m of text.matchAll(/\bQ(\d+)\s*(?:–|-|to|through)\s*Q?(\d+)\b/gi)) if (n >= Number(m[1]) && n <= Number(m[2])) return true;
   return false;
 }
-const whoOf = (e: ThreadEntry): Who => (/^\s*\**\s*assistant\b/i.test(e.text) ? "assistant" : /^\s*\**\s*ops\b/i.test(e.text) ? "ops" : "Assistant");
+const whoOf = (e: ThreadEntry): Who => (/^\s*\**\s*assistant\b/i.test(e.text) ? "assistant" : /^\s*\**\s*ops\b/i.test(e.text) ? "ops" : isBoardBot(e.bot) ? e.bot : "Assistant");
 const ticketOf = (key: string) => /^decision:proj-(\d+)-/i.exec(key)?.[1];
 const BULK = /\b(?:accept|take|apply)\s+all\b|\ball\s+\d*\s*(?:of\s+)?(?:engineer'?s\s+)?(?:picks|recommendations|suggestions)\b/i;
 const unpick = (l: string) => l.replace(/\s*\(pick\)\s*/gi, " ").trim();
@@ -190,7 +190,7 @@ export function buildTopics(
       if (reply) answered.push({ uid: `${e.key}#${q.id}`, label, text: q.text, answer: reply });
       else
         open.push({
-          uid: `${e.key}#${q.id}`, rev: e.at, label, text: q.text, context: q.context ?? e.text, image: e.image, image_alt: e.image_alt, video: e.video, suggestion: q.suggestion, itemKey: e.key, kind: "thread", thread: q, raisedBy: raisedByFromId(e.key),
+          uid: `${e.key}#${q.id}`, rev: e.at, label, text: q.text, context: q.context ?? e.text, image: e.image, image_alt: e.image_alt, video: e.video, suggestion: q.suggestion, itemKey: e.key, kind: "thread", thread: q, raisedBy: (isBoardBot(e.bot) ? e.bot : undefined) ?? raisedByFromId(e.key),
           ...(q.answers_comment ? { answers_comment: q.answers_comment } : {}),
           ...(q.post_text !== undefined ? { post_text: q.post_text } : {}),
           ...(q.current_text !== undefined ? { current_text: q.current_text } : {}),
@@ -304,7 +304,7 @@ export function buildTopics(
       key: tkey, keys: members, label, link: labels[tkey]?.link, summary: summary ? short(summary) : undefined, ball, statusLine,
       group: open.length ? "you" : ball === "Done" ? "done" : "progress", open, answered, history, at: last?.at ?? "",
       startedAt: [...tDecisions.map((d) => d.created_at ?? ""), history[0]?.at ?? ""].filter(Boolean).sort()[0] ?? "",
-      raisedBy: tDecisions.map((d) => raisedByOf(d, details)).find(Boolean) ?? members.map((k) => raisedByFromId(k)).find(Boolean),
+      raisedBy: tDecisions.map((d) => raisedByOf(d, details)).find(Boolean) ?? [...tThread].reverse().map((e) => e.bot).find(isBoardBot) ?? members.map((k) => raisedByFromId(k)).find(Boolean),
     });
   }
   // Within a group, oldest first by when the topic began: a new card lands at the bottom of its group, and a new reply on
