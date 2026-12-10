@@ -186,10 +186,23 @@ function localAt(rec: unknown): string | undefined {
  * (`local`, when given). A re-raise after a note makes `local` stale, so the fresh card shows.
  */
 export function isCleared(d: Json, local?: unknown): boolean {
-  if (d.answer || d.settled || noteOf(d)) return true;
+  if (d.answer || d.settled || noteOf(d) || sentOut(d)) return true;
   if (local === undefined) return false;
   return countsFor(localAt(local), d);
 }
+
+/**
+ * The board already sent the card's text (a GitHub comment: posted; a Slack message: slack_posted): the card's action is done
+ * and nothing is left for him on it, so it is cleared even without an answer, and a re-raise or a waiting:eric reply never
+ * reopens it (engineer-prc-2095-4861008319-ptr came back as "Posted to GitHub" with nothing to do after a waiting:eric reply,
+ * Dec 10 2026 12:24 PM ET). A new ask goes in a reply --question or a new card.
+ */
+export const sentOut = (d: Json | null | undefined): boolean => Boolean(d?.posted || d?.slack_posted);
+
+/** The one terminal refusal for reopening a sent card (exit 4): what to do instead when there is something new to ask. */
+export const sentOutReason = (d: Json): string =>
+  `was already ${d.posted ? 'posted to GitHub' : 'sent to Slack'}${d.posted?.url ? ' (' + d.posted.url + ')' : ''}, so nothing is left for Eric on it and it never comes back to his turn. ` +
+  'To ask him something new, reply with --question (plus --answers-comment and --post-text for another GitHub reply), or raise a new card. ' + TERMINAL_TAIL;
 
 /** His turn on a card: not cleared, given this browser's local record for it. Staleness (SHA moved, superseded) is the caller's. */
 export const isYourTurn = (d: Json, local?: unknown): boolean => !isStatement(d) && !isCleared(d, local);
@@ -312,6 +325,7 @@ export function reraise(prev: Json | undefined, next: Json): Reraise {
   delete next.settled;
   clearNote(next);
   if (!prev) return { ok: true, reopened: false };
+  if (sentOut(prev)) return { ok: false, rule: 'already_sent', reason: sentOutReason(prev) };
   const changed = askChanged(prev, next);
   if (prev.answer) {
     if (!clearedByNote(prev)) return { ok: false, rule: 'answered', reason: 'is already answered; never restore an answered decision. ' + TERMINAL_TAIL };
@@ -353,6 +367,12 @@ export function replyStatusError(d: Json | null | undefined, status: unknown, qu
   return `card ${d.id} is already answered, so a reply on it needs --status: ${REPLY_STATUSES}`;
 }
 
+/** A waiting:eric reply (no --question) on a card whose text the board already sent: refused terminally (rule already_sent), never reopened. */
+export function sentOutReplyError(d: Json | null | undefined, status: unknown, question: unknown): string | null {
+  if (!d || str(question) || str(status).toLowerCase() !== 'waiting:eric' || !sentOut(d)) return null;
+  return `card ${d.id} ${sentOutReason(d)}`;
+}
+
 /**
  * A bot reply tagged waiting:eric on an answered card puts the card back on his turn (Home and In flight) at `at`: the old
  * answer moves to reopened.answer, its asks are retired (retireAnswerAsks) and updated_at / reraised_at move so an older
@@ -361,7 +381,7 @@ export function replyStatusError(d: Json | null | undefined, status: unknown, qu
  * thing twice on one card, where answering the question left the card open (ROWS-5016, Dec 9 2026).
  */
 export function reopenForEric(board: Json, d: Json | undefined, status: unknown, at: string, question?: unknown): boolean {
-  if (!d?.answer || d.superseded_by || question || str(status).toLowerCase() !== 'waiting:eric') return false;
+  if (!d?.answer || d.superseded_by || question || str(status).toLowerCase() !== 'waiting:eric' || sentOut(d)) return false;
   d.reopened = { at, answer: d.answer };
   delete d.answer;
   delete d.settled;

@@ -347,7 +347,7 @@ import { applyQuietSwap, quietSwapText } from "../src/quiet-swap.ts";
 import { contextInBodyError, missingContext, missingContextError, recoverBoardContext, splitBoardContext } from "../src/comment-context.ts";
 import { carryDeclined, declinedForPr, declinedOf } from "../src/declined.ts";
 import { healAnswers, recordResponse } from "../src/answered.ts";
-import { clearNote, NOT_RELEVANT_REASON, githubDraftOf, isRevise, isStatement, reaskItem, retireAnswerAsks, reviseAskId, carryItem, reopenForEric, replyStatusError } from "../src/card-lifecycle.ts";
+import { clearNote, NOT_RELEVANT_REASON, githubDraftOf, isRevise, isStatement, reaskItem, retireAnswerAsks, reviseAskId, carryItem, reopenForEric, replyStatusError, sentOutReplyError } from "../src/card-lifecycle.ts";
 import { relatedForSupersede } from "../src/pr-comment-card.ts";
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
 import { backfillAnswers, closeReview, declinedHit, dismissCardRows, hiddenPendingRows, hydrateRows, isDeclinedRow, clearFailedPostOnReanchor, keepsApproved, migrateCards, rowVisibility, rowVisibilityLabel } from "../src/review-rows.ts";
@@ -465,7 +465,7 @@ const strikeFile = () => {
 // AB_LEGACY_STRIKES=1 restores the Dec 7-8 rules (up to 3 quiet strikes while each names a new rule or a shorter length); rollback only.
 const LEGACY_STRIKES = process.env.AB_LEGACY_STRIKES === "1";
 const MAX_QUIET_STRIKES = LEGACY_STRIKES ? 3 : 1;
-const TERMINAL_RULES = new Set(["answered", "answered_note_unchanged", "cleared", "archived", "identical_resubmit", "duplicate_question"]);
+const TERMINAL_RULES = new Set(["answered", "answered_note_unchanged", "cleared", "archived", "identical_resubmit", "duplicate_question", "already_sent"]);
 // (legacy) A length refusal retried shorter but still over counted as progress, not a repeat (Dec 8 2026 8:22 AM and 10:24 AM ET).
 const lengthOf = (msg) => {
   const ns = [...String(msg ?? "").matchAll(/\b(?:is|paragraph of) (\d+) visible char(?:s|acters)\b/g)].map((m) => Number(m[1]));
@@ -1832,6 +1832,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (slackMisuse) dieRefuse(2, "reply: " + slackMisuse, "use_slack_draft");
   const needsStatusPeek = atFlag === undefined && replyStatusError(peekCard, status, question);
   if (needsStatusPeek) dieRefuse(2, "reply: " + needsStatusPeek, "reply_needs_status");
+  const sentPeek = atFlag === undefined && sentOutReplyError(peekCard, status, question);
+  if (sentPeek) dieRefuse(4, "reply: " + sentPeek, "already_sent");
   if (CHECK_ONLY) { console.log(JSON.stringify({ ok: true, check: true, note: "passes the reply rules; nothing written. Run the same command without --check to post." })); process.exit(0); }
   await requireSameLiveDb(load(true).b);
   lock(); const f = load();
@@ -1849,6 +1851,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const card = key.startsWith("decision:") ? (f.b.decisions ?? []).find((x) => x.id === key.slice(9)) : undefined;
   const needsStatus = atFlag === undefined && replyStatusError(card, status, question);
   if (needsStatus) dieRefuse(2, "reply: " + needsStatus, "reply_needs_status");
+  const sent = atFlag === undefined && sentOutReplyError(card, status, question);
+  if (sent) dieRefuse(4, "reply: " + sent, "already_sent");
   if (atFlag !== undefined) {
     if (!nonBlank(atFlag) || Number.isNaN(Date.parse(atFlag))) die(2, "reply: --at must be an ISO timestamp of an existing reply");
     if (question !== undefined || image !== undefined || video !== undefined || svg !== undefined || suggestion !== undefined || qContext !== undefined || supersedes !== undefined || status !== undefined || progress !== undefined || options.length) die(2, "reply: --at only updates the reply text");
