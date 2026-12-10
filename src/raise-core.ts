@@ -197,10 +197,20 @@ function sentenceChunks(b: string): string[] {
   if (cur) out.push(cur);
   return out;
 }
+// Prose next to a code fence splits too: only the fence itself is left alone. Engineer's engineer-prc-2103-4879687523 and
+// -4879701717 cards were refused twice each (and blocked) for a 288-char two-sentence lead-in sitting in the same entry as a
+// ```diff block, because any block holding ``` skipped the split (Dec 10 2026 4:54 PM ET). An over-long prose run is cut off
+// from the fence by a blank line so it counts as its own paragraph; text with no over-long prose run is returned unchanged.
+function splitBesideFences(text: string): string {
+  const parts = text.split(/(```[\s\S]*?(?:```|$))/);
+  if (!parts.some((p, i) => i % 2 === 0 && paragraphsOf(p).some((q) => visibleLen(q) > PARA_MAX))) return text;
+  return parts.map((p, i) => (i % 2 ? p : p.trim() ? splitLongParagraphs(p.trim()) : '')).filter((p) => p !== '').join('\n\n');
+}
 export function splitLongParagraphs(text: string): string {
+  if (text.includes('```')) return splitBesideFences(text);
   return text.split(/\n\s*\n/).map((block) => {
     const b = block.trim();
-    if (visibleLen(b) <= PARA_MAX || b.includes('```')) return block;
+    if (visibleLen(b) <= PARA_MAX) return block;
     const lines = b.split('\n');
     if (!lines.some((l) => LIST_ITEM.test(l))) return sentenceChunks(b).join('\n\n');
     // Group into prose runs and list runs; an indented non-item line right after an item continues that item.
@@ -225,7 +235,8 @@ export function splitLongParagraphs(text: string): string {
   }).join('\n\n');
 }
 function splitDetailText(t: any): any[] {
-  if (typeof t !== 'string' || visibleLen(t.trim()) <= PARA_MAX || t.includes('```')) return [t];
+  if (typeof t !== 'string' || visibleLen(t.trim()) <= PARA_MAX) return [t];
+  if (t.includes('```')) return [splitLongParagraphs(t)];
   // A multi-line entry keeps its lines; only its over-long paragraphs split, like context (Planner raise refused for a
   // 308-char paragraph inside a multi-line details[2], Dec 4 2026 11:48 AM ET).
   if (/\n/.test(t.trim())) return [splitLongParagraphs(t)];
