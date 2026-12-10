@@ -79,7 +79,7 @@ function setup(board: Json, o: { gh?: ReturnType<typeof mockGh>; flag?: string; 
   const app = createApp(db, e.clock, {
     ui: {
       dbPath, webhook: HOOK, fetchImpl: async (_u, init) => (qa.push(JSON.parse(init.body)), { ok: true, status: 200 }),
-      autoPost: { gh: g.gh, env: { AUTO_POST_REVIEWS: o.flag } },
+      autoPost: { gh: g.gh, env: { AUTO_POST_REVIEWS: o.flag }, netRetryMs: [1, 1] },
     },
   });
   const stored = () => JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string }).json);
@@ -193,6 +193,34 @@ test('a 422 for a line outside the diff leaves the row unposted and wakes QA wit
   assert.match(w.body, /saveQuietly/); // QA's copy goes through the usual slimming
   assert.equal(w.auto_post_failed.reason, 'line_not_in_diff');
   assert.ok(w.auto_post_failed.detail.length > 0 && w.auto_post_failed.detail.length <= 200);
+});
+
+test('a network timeout on the POST is tried again: it posts once and QA is not woken (rows-backend#2024, Dec 10 2026)', async () => {
+  let blips = 1;
+  const gh = mockGh({ fail: (c) => (c.args.includes('POST') && blips-- > 0 ? new Error('Post "https://api.github.com/...": dial tcp 198.18.0.1:443: i/o timeout') : null) });
+  const e = setup(rowBoard([row('c1')]), { gh });
+  await e.tap(e.rowTap('c1'));
+  assert.equal(e.rowOf('c1').status, 'posted');
+  assert.equal(gh.state.posts, 1);
+  assert.equal(e.qa.length, 0);
+});
+
+test('a POST that landed despite the timeout is adopted on the retry, never posted twice', async () => {
+  const gh = mockGh({ fail: (c) => (c.args.includes('POST') ? (gh.state.existing.push({ id: 900, html_url: 'https://github.com/ROWSHR/rows-backend/pull/2001#discussion_r900', user: { login: 'eric-gh' }, body: BODY, path: PATH }), new Error('dial tcp 198.18.0.1:443: i/o timeout')) : null) });
+  const e = setup(rowBoard([row('c1')]), { gh });
+  await e.tap(e.rowTap('c1'));
+  assert.equal(gh.posts().length, 1);
+  assert.equal(e.rowOf('c1').posted_comment_id, '900');
+  assert.equal(e.qa.length, 0);
+});
+
+test('a network failure that outlasts the retries still wakes QA with reason network', async () => {
+  const gh = mockGh({ fail: (c) => (c.args.includes('POST') ? new Error('dial tcp 198.18.0.1:443: i/o timeout') : null) });
+  const e = setup(rowBoard([row('c1')]), { gh });
+  await e.tap(e.rowTap('c1'));
+  assert.equal(gh.posts().length, 3);
+  assert.equal(e.qa.length, 1);
+  assert.equal(e.qa[0].auto_post_failed.reason, 'network');
 });
 
 test('an auth failure is reason auth and wakes QA', async () => {

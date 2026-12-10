@@ -71,7 +71,7 @@ export type UiOptions = {
   /** Override the GitHub / Linear fetchers behind the feed (tests). */
   feed?: FeedDeps;
   /** The board's own Post of approved review drafts (src/review-auto-post.ts): the gh runner (tests mock it) and the environment read for AUTO_POST_REVIEWS. */
-  autoPost?: { gh?: GhRunner; env?: Record<string, string | undefined> };
+  autoPost?: { gh?: GhRunner; env?: Record<string, string | undefined>; netRetryMs?: number[] };
   /** The board's own Send of approved Slack drafts (src/slack-send.ts): the Slack caller (tests mock it) and the environment read for SLACK_USER_TOKEN. */
   slackSend?: { slack?: SlackCall; env?: Record<string, string | undefined> };
   /** The board's own Post of approved GitHub comments (src/github-post.ts): the gh runner (tests mock it). */
@@ -323,7 +323,7 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
   };
 
   // Post on a QA review draft: the board posts the stored comment itself and wakes QA only when that fails.
-  const autoPost = makeAutoPost({ db, runAb, gh: o.autoPost?.gh, env: o.autoPost?.env, now: () => clock.now(), wake: (p) => forward(p) });
+  const autoPost = makeAutoPost({ db, runAb, gh: o.autoPost?.gh, env: o.autoPost?.env, netRetryMs: o.autoPost?.netRetryMs, now: () => clock.now(), wake: (p) => forward(p) });
 
   // Send on a Slack draft: the board posts Eric's text to Slack itself; the bot only hears that it is done (or nothing when it failed).
   const slackSend = makeSlackSend({ db, runAb, slack: o.slackSend?.slack, env: o.slackSend?.env, now: () => clock.now() });

@@ -117,6 +117,8 @@ export type AutoPostDeps = {
   /** Hands a failed comment to QA: the review.answer payload with auto_post_failed. Resolves when it was sent. */
   wake: (payload: Json) => Promise<unknown>;
   gh?: GhRunner;
+  /** Waits before re-trying a post that failed on a network blip (tests pass []). */
+  netRetryMs?: number[];
   now?: () => Date;
   env?: Record<string, string | undefined>;
   telemetry?: (t: AutoPostTelemetry) => void;
@@ -129,6 +131,7 @@ const writeTelemetry = (t: AutoPostTelemetry, at: string) => {
 
 export function makeAutoPost(deps: AutoPostDeps) {
   const gh = deps.gh ?? realGh;
+  const netRetryMs = deps.netRetryMs ?? [5_000, 20_000];
   const now = deps.now ?? (() => new Date());
   const inflight = new Set<string>();
   const jobs = new Set<Promise<unknown>>();
@@ -182,7 +185,9 @@ export function makeAutoPost(deps: AutoPostDeps) {
       const attempt = (Number.isInteger(c.auto_post?.attempt) ? c.auto_post.attempt : 0) + 1;
       await setState(t, 'posting', attempt);
       rec({ outcome: 'attempted' });
-      try {
+      // A network blip (timeout, dropped connection) is tried again before it fails: each try re-reads the PR's comments
+      // first and adopts an identical one, so a POST that landed despite the timeout is never doubled (rows-backend#2024, Dec 10 2026).
+      for (let tries = 0; ; tries++) try {
         const a = anchorOf(c);
         if (!a) throw new Fail('missing_anchor', 'the comment has no path, line or body');
         const ctx = contextInBodyError(c.body);
@@ -214,6 +219,7 @@ export function makeAutoPost(deps: AutoPostDeps) {
         return { ok: true, id, url, adopted };
       } catch (e) {
         const failure = e instanceof Fail ? e.failure : classify(e);
+        if (failure.reason === 'network' && tries < netRetryMs.length) { await new Promise((r) => setTimeout(r, netRetryMs[tries])); continue; }
         // anchor_changed: the post proved the code changed, so the comment is hidden in the same write (no Retry, no failed-post card).
         await setState(t, 'failed', attempt, ['--auto-reason', failure.reason, ...(failure.reason === 'anchor_changed' && failure.head ? ['--code-changed', failure.head] : [])]);
         rec({ outcome: 'failed', reason_code: failure.reason, http_status: failure.http });
