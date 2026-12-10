@@ -8,7 +8,7 @@
 export type ErrorClass = 'terminal' | 'format' | 'structural' | 'transient';
 export type RaiseError = { code: string; class: ErrorClass; field: string; message: string; hint: string; retry: 'none' | 'once' };
 
-const TERMINAL = new Set(['answered', 'answered_note_unchanged', 'cleared', 'archived', 'identical_resubmit', 'card_blocked']);
+const TERMINAL = new Set(['answered', 'answered_note_unchanged', 'cleared', 'archived', 'identical_resubmit', 'card_blocked', 'duplicate_question']);
 const FORMAT = new Set(['long_paragraph', 'bad_context', 'no_context', 'vague_question', 'no_question', 'bad_title', 'raw_ticket_text', 'ticket_link',
   'missing_diagram', 'bad_svg', 'bulk_options', 'no_after', 'no_finding_context']);
 const TRANSIENT = new Set(['not_posted', 'lock_timeout']);
@@ -17,7 +17,7 @@ export const errorClass = (code: string): ErrorClass => TERMINAL.has(code) ? 'te
 
 // The field each rule is about when the message does not name one.
 const FIELD: Record<string, string> = {
-  answered: 'id', answered_note_unchanged: 'id', cleared: 'id', archived: 'id', identical_resubmit: '$', card_blocked: 'id',
+  answered: 'id', answered_note_unchanged: 'id', cleared: 'id', archived: 'id', identical_resubmit: '$', card_blocked: 'id', duplicate_question: 'question',
   bad_id: 'id', bad_id_prefix: 'id', no_bot: 'raised_by', bad_bot: 'raised_by', no_context: 'context', bad_context: 'context',
   no_question: 'question', vague_question: 'question', bad_title: 'title', bad_svg: 'svg', missing_diagram: 'svg', no_after: 'what_happens_after',
   bad_options: 'options', bulk_options: 'options', no_priority: 'priority', bad_priority: 'priority', missing_group: 'group', bad_link: 'card_ref',
@@ -34,6 +34,7 @@ const HINT: Record<string, string> = {
   archived: 'Stop. Report with ab reply <id> "text" --status <working|done|waiting:eric>.',
   identical_resubmit: 'Stop. This exact payload was already refused; nothing about it changed.',
   card_blocked: 'Stop. Grok Bot was woken to fix this card after its one correction failed.',
+  duplicate_question: 'Stop. Re-raise the open card under its own id to update it, or ab reply <id> on the answered one; name it in repeat_of only if something new must be asked.',
   long_paragraph: 'End a sentence with a period so the board splits it, or cut the one long sentence.',
   bad_options: 'Use ab build, which writes the options and their ids.',
   no_priority: 'Use ab build, which fills priority.',

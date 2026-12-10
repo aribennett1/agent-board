@@ -605,6 +605,16 @@ export function targetHandled(db: DatabaseSync, b: Json, t: Target): boolean {
   return handledAfter(db, b, { link: t.link }, prItem(t), t.bot, t.woken_at) && !hasHiddenDraft(b, t.pr);
 }
 
+/** An answer of his that never reached the bot (it was paused, or its webhook refused): its first send is a delivery, not a reminder. */
+function undelivered(db: DatabaseSync, t: Target): boolean {
+  if (t.retries > 0 || t.kind !== 'ask') return false;
+  let ids: string[] = [];
+  try { ids = JSON.parse(String(t.ask_ids ?? '[]')); } catch { return false; }
+  if (!ids.length) return false;
+  const got = db.prepare('SELECT 1 FROM ui_ask_delivered WHERE ask_id = ?');
+  return ids.every((id) => !got.get(id));
+}
+
 async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json): Promise<void> {
   const at = now.toISOString();
   const due: { t: Target; n: number }[] = [];
@@ -620,7 +630,7 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
     if (inShabbos(now) || now.getTime() < dueAt) continue;
     // Busy right now (an ab call in the last 10 minutes): hold the reminder or stuck card and check again next tick, up to MAX_BUSY_HOLD_MS.
     if (stateOf(t) === 'busy' && now.getTime() - dueAt < MAX_BUSY_HOLD_MS) continue;
-    if (t.retries >= maxRetries()) exhausted.push(t);
+    if (t.retries >= maxRetries() && !undelivered(db, t)) exhausted.push(t);
     else due.push({ t, n: t.retries + 1 });
   }
   // A bot that took no turn through 2 delivered wakes gets one card and no more wakes, instead of a reminder or a stuck card per item.

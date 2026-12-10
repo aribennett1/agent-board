@@ -328,6 +328,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { approvalState, changesFacts, ciReport, myReviewComments, prData, reviewCommentCheck } from "./gh-enrich.mjs";
 import { buildContext, cardDetail, contextRev, paginate, PAGE_BYTES } from "../src/context.ts";
 import { searchDecisions } from "../src/decision-search.ts";
+import { duplicateQuestion } from "../src/duplicate-question.ts";
 import { applyPrune, boardAfter, countsOf, planPrune } from "../src/prune.ts";
 import { cardTicketLinkError, linkBarePrs, linkBareTickets, refRepo, ticketLinkError } from "../src/ticket-links.ts";
 import { applyCodeFences, fenceBareCode } from "../src/code-fences.ts";
@@ -450,7 +451,7 @@ const strikeFile = () => {
 // AB_LEGACY_STRIKES=1 restores the Dec 7-8 rules (up to 3 quiet strikes while each names a new rule or a shorter length); rollback only.
 const LEGACY_STRIKES = process.env.AB_LEGACY_STRIKES === "1";
 const MAX_QUIET_STRIKES = LEGACY_STRIKES ? 3 : 1;
-const TERMINAL_RULES = new Set(["answered", "answered_note_unchanged", "cleared", "archived", "identical_resubmit"]);
+const TERMINAL_RULES = new Set(["answered", "answered_note_unchanged", "cleared", "archived", "identical_resubmit", "duplicate_question"]);
 // (legacy) A length refusal retried shorter but still over counted as progress, not a repeat (Dec 8 2026 8:22 AM and 10:24 AM ET).
 const lengthOf = (msg) => {
   const ns = [...String(msg ?? "").matchAll(/\b(?:is|paragraph of) (\d+) visible char(?:s|acters)\b/g)].map((m) => Number(m[1]));
@@ -981,6 +982,16 @@ function refuseIdenticalResubmit(cmdName, bot, d) {
   if (refusedBefore(payloadHash)) dieRefuse(4, "identical_resubmit: this exact " + cmdName + " payload for " + strikeItem + " was already refused. " + TERMINAL_TAIL, "identical_resubmit");
 }
 
+// The same question from the same bot on the same PR or ticket under a new id: terminal (src/duplicate-question.ts). A re-raise of an existing id is not a new id.
+function refuseDuplicateQuestion(cmdName, bot, d) {
+  if (LEGACY_STRIKES || typeof d.id !== "string") return;
+  let cards = [];
+  try { const f = boardIO().load(); cards = "b" in f ? (f.b.decisions ?? []) : []; } catch { return; }
+  if (cards.some((c) => c?.id === d.id)) return;
+  const dup = duplicateQuestion(cards, d, bot);
+  if (dup) dieRefuse(4, "duplicate_question: " + cmdName + " " + d.id + " asks the same question as your " + dup.state + " card " + dup.id + " on " + d.group + ". " + TERMINAL_TAIL, "duplicate_question");
+}
+
 if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const asAssistant = cmd === "assistant";
   const asSlack = cmd === "slack-draft";
@@ -996,6 +1007,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (typeof d.id === "string" && d.id.trim()) strikeItem = d.id.trim();
   try { raiseDraft = structuredClone(d); } catch { raiseDraft = null; }
   refuseIdenticalResubmit(cmdName, raisedByFlag, d);
+  refuseDuplicateQuestion(cmdName, raisedByFlag, d);
   const link = d.link; delete d.link;                 // card-only field, not board schema
   if (link && !d.card_ref) d.card_ref = link;
   if (asAssistant) {
