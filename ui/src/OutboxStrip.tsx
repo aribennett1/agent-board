@@ -1,4 +1,4 @@
-import { outboxLabel, unsettled, type OutboxItem } from "./outbox";
+import { outboxLabel, outboxNote, unsettled, type OutboxItem } from "./outbox";
 
 // What the owner sent that the board has not taken yet, or refused. An answered card leaves the queue the moment he
 // clicks, so this is where it stays visible: Queued while the server is unreachable, Not delivered if it was refused.
@@ -25,6 +25,7 @@ export function OutboxStrip({ items, onDismiss }: { items: readonly OutboxItem[]
             <span className="outbox-kind">{KIND_TEXT[i.kind]}</span>
             <span className="outbox-label">{i.label.length > 70 ? `${i.label.slice(0, 70)}…` : i.label}</span>
             <OutboxChip item={i} />
+            {outboxNote(i) && <span className="outbox-note">{outboxNote(i)}</span>}
             {i.state !== "queued" && (
               <button type="button" className="btn small" onClick={() => onDismiss(i.id)}>
                 Dismiss

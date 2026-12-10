@@ -76,3 +76,25 @@ test('re-wakes skip a paused bot: no reminder, no retry used, no stuck or unresp
   await quiet(() => runRewakes(db, new Date(T0 + 7 * (ACT_RETRY_MS + 60_000)), send));
   assert.equal(sends, 1, 'unpaused: the held answer is re-woken');
 });
+
+test('after the unpause, held rows go out or close on their own: a one-shot result is sent, a list a later wake already covered is closed as delivered', async () => {
+  const db = open(':memory:');
+  const row = (key: string, task: string, state: string, refs: string[], at: number, done = false) => db.prepare("INSERT INTO wake_outbox (idem_key, task, bot, kind, refs, payload, state, attempts, last_error, created_at, updated_at, completed_at) VALUES (?, ?, 'engineer', 'act', ?, ?, ?, 0, ?, ?, ?, ?)")
+    .run(key, task, JSON.stringify(refs), done ? null : JSON.stringify({ to_bot: 'Engineer', event: task }), state, state === 'paused' ? 'held: bot paused' : null, iso(at), iso(at), done ? iso(at) : null);
+  row('old', 'pr-watch', 'paused', ['#1:a', '#1:b'], T0 - 60 * 60_000);
+  row('own', 'pr-watch', 'paused', ['#9:z'], T0 - 50 * 60_000);
+  row('run', 'claude-launch', 'paused', ['claude:1'], T0 - 40 * 60_000);
+  row('later', 'pr-watch', 'completed', ['#1:a', '#1:b', '#2:c'], T0 - 30 * 60_000, true);
+  pause();
+  const sent: Json[] = [];
+  const send = async (p: Json) => (sent.push(p), true);
+  assert.deepEqual(await quiet(() => retryFailedWakes(db, iso(T0), { send, hasLink: () => true })), { retried: 0, expired: 0, givenUp: 0 }, 'still paused: left alone');
+  unpause();
+  assert.deepEqual(await quiet(() => retryFailedWakes(db, iso(T0), { send, hasLink: () => true })), { retried: 2, expired: 1, givenUp: 0 });
+  assert.deepEqual(sent.map((p) => p.event).sort(), ['claude-launch', 'pr-watch']);
+  const by = Object.fromEntries(outbox(db).map((r) => [r.idem_key, r]));
+  assert.deepEqual([by.old.state, by.old.last_error], ['expired', 'expired: already delivered']);
+  assert.equal(by.own.state, 'completed');
+  assert.equal(by.run.state, 'completed');
+  assert.equal(count(db, "SELECT count(*) n FROM wake_outbox WHERE state = 'paused'"), 0);
+});

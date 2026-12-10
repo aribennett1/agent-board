@@ -3590,6 +3590,7 @@ body.has-offline-banner { padding-top: 34px; }
 .outbox-strip ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 .outbox-strip li { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .outbox-kind { font-weight: 600; }
+.outbox-note { flex-basis: 100%; font-size: 12px; opacity: 0.85; }
 .outbox-chip { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; border: 1px solid currentColor; }
 .outbox-chip.queued { color: var(--c-7a3b00); }
 .outbox-chip.sent { color: var(--c-166534); }

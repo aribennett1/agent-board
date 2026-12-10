@@ -28,6 +28,8 @@ export type OutboxItem = {
   attempts: number;
   last_http: number | null;
   last_at: string | null;
+  /** The board's own words for why it refused the item (a failed item only). Absent on items stored by an earlier version. */
+  reason?: string | null;
 };
 
 export type OutboxStore = {
@@ -50,7 +52,7 @@ export type SendOutcome =
   // The server said the card is closed (409 card_closed).
   | { kind: "closed"; http: number }
   // A 4xx that retrying cannot fix.
-  | { kind: "rejected"; http: number | null }
+  | { kind: "rejected"; http: number | null; reason?: string | null }
   // The board never answered: stop here, so what is queued goes out later in the same order.
   | { kind: "offline" }
   // The board answered but the send did not go through (receiver down, no webhook): it stays queued for the next flush.
@@ -202,7 +204,7 @@ export function createOutbox(deps: OutboxDeps) {
           }
           if (out.kind === "sent") await save({ ...base, state: "sent", last_http: out.http });
           else if (out.kind === "closed") await save({ ...base, state: "closed", last_http: out.http });
-          else if (out.kind === "rejected") await save({ ...base, state: "failed", last_http: out.http });
+          else if (out.kind === "rejected") await save({ ...base, state: "failed", last_http: out.http, reason: out.reason ?? null });
           else await save({ ...base, last_http: out.http });
         }
         await prune();
@@ -297,3 +299,11 @@ export function dismissedIds(items: readonly OutboxItem[]): Set<number> {
  * receiver did not take it: that is not "waiting for the network", so it reads as a failed delivery that will retry. */
 export const outboxLabel = (item: Pick<OutboxItem, "state" | "attempts">): string =>
   item.state === "queued" && item.attempts > 0 ? "Not delivered, will retry" : OUTBOX_LABEL[item.state];
+
+/** One plain line under a refused item: the board's reason, then what to do. Null for anything not refused. */
+export function outboxNote(item: Pick<OutboxItem, "state" | "kind" | "reason">): string | null {
+  if (item.state !== "failed") return null;
+  const why = (item.reason ?? "").trim().replace(/[.\s]+$/, "");
+  const todo = item.kind === "answer" ? "Tap the card's button again, or Dismiss this." : "Send it again, or Dismiss this.";
+  return `${why || "The board did not accept it"}. ${todo}`;
+}

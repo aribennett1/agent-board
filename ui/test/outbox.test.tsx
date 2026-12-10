@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createDelivery, FALLBACK_PATH, QUEUE_KEY } from "../src/delivery";
 import { messageStatusText } from "../src/MessageAssistant";
 import { buildPayload } from "../src/delivery";
-import { createOutbox, latestFor, memoryStore, OUTBOX_LABEL, unsettled, type OutboxItem, type SendOutcome } from "../src/outbox";
+import { createOutbox, latestFor, memoryStore, outboxNote, OUTBOX_LABEL, unsettled, type OutboxItem, type SendOutcome } from "../src/outbox";
 import { OutboxStrip } from "../src/OutboxStrip";
 
 afterEach(cleanup);
@@ -164,6 +164,21 @@ describe("delivery through the outbox", () => {
     await t.delivery.dismiss(item.id);
     expect(t.delivery.outbox.items()).toEqual([]);
     expect(JSON.parse(t.mem.get("action-board:app-answers")!)).toEqual({});
+  });
+
+  it("a refused answer keeps the board's reason, and the strip says it with what to do instead of a bare Not delivered", async () => {
+    const t = setup(() => new Response(JSON.stringify({ status: null, error: "github_send_failed", message: "GitHub refused it: line moved" }), { status: 422 }));
+    await t.delivery.answer(buildPayload(decision, "yes", T0));
+    const item = t.delivery.outbox.items()[0];
+    expect(item.state).toBe("failed");
+    expect(item.reason).toBe("GitHub refused it: line moved");
+    render(<OutboxStrip items={[item]} onDismiss={() => undefined} />);
+    expect(screen.getByText("GitHub refused it: line moved. Tap the card's button again, or Dismiss this.")).toBeTruthy();
+  });
+
+  it("a refusal with no stated reason still says what to do", () => {
+    expect(outboxNote({ state: "failed", kind: "answer", reason: null })).toBe("The board did not accept it. Tap the card's button again, or Dismiss this.");
+    expect(outboxNote({ state: "queued", kind: "answer", reason: null })).toBeNull();
   });
 
   it("moves the old localStorage review queue into the outbox, once", async () => {

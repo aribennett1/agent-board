@@ -378,7 +378,7 @@ export function createDelivery(deps: DeliveryDeps) {
   // Returns the receiver's HTTP status (null if it never answered).
   // offline: the board never answered (error, timeout, or a proxy's non-JSON 5xx). A 4xx is a rejection, kept as http.
   // closed: the board refused the write because its card is closed (409 card_closed; only an older server does).
-  async function post(body: string, clientId?: string): Promise<{ http: number | null; via: DeliveryVia; offline: boolean; closed: boolean }> {
+  async function post(body: string, clientId?: string): Promise<{ http: number | null; via: DeliveryVia; offline: boolean; closed: boolean; reason: string | null }> {
     try {
       const res = await deps.fetch(deps.fallbackUrl, {
         method: "POST",
@@ -391,10 +391,10 @@ export function createDelivery(deps: DeliveryDeps) {
       const offline = data === null && res.status >= 500;
       deps.onReach?.(!offline);
       const http = typeof data?.status === "number" ? data.status : res.status >= 400 && res.status < 500 ? res.status : null;
-      return { http, via: "fallback", offline, closed: res.status === 409 && data?.error === "card_closed" };
+      return { http, via: "fallback", offline, closed: res.status === 409 && data?.error === "card_closed", reason: typeof data?.message === "string" ? data.message : null };
     } catch {
       deps.onReach?.(false);
-      return { http: null, via: "fallback", offline: true, closed: false };
+      return { http: null, via: "fallback", offline: true, closed: false, reason: null };
     }
   }
 
@@ -474,7 +474,7 @@ export function createDelivery(deps: DeliveryDeps) {
       report({ ...describe(item), http, via: r.via, attempt, status: ok ? "delivered" : last ? "failed" : "retrying", at } as DeliveryReport);
       if (ok) return { kind: "sent", http };
       if (r.closed) return { kind: "closed", http: 409 };
-      if (rejected) return { kind: "rejected", http };
+      if (rejected) return { kind: "rejected", http, reason: r.reason };
     }
     return isRecord ? { kind: "retry", http } : { kind: "rejected", http };
   }
