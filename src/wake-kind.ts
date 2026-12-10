@@ -75,9 +75,22 @@ export function itemOfEvent(p: Json): WakeItem | null {
   return null;
 }
 
+/**
+ * Where an item goes in a wake: Eric's own words first (an answer, his note, "explain this better"), then merge conflicts, then everything else, and CI
+ * results and failed checks last (Engineer sat on his answer and a conflict for an hour while it worked CI notices, Dec 10 2026; card eggbot-wake-order-ci-queued).
+ */
+const itemRank = (i: WakeItem): number =>
+  ['answer', 'note', 'clarify'].includes(i.kind) ? 0
+  : i.kind === 'conflict' || /^blk:.*:conflict:/.test(i.key) ? 1
+  : ['ci_result', 'check'].includes(i.kind) || /^(?:ci|chk):/.test(i.key) ? 3
+  : 2;
+
+/** The items in wake order: ranked by itemRank, each rank keeping the order it came in. */
+export const wakeOrder = <T extends WakeItem>(items: T[]): T[] => items.map((i, n) => [i, n] as const).sort((x, y) => itemRank(x[0]) - itemRank(y[0]) || x[1] - y[1]).map(([i]) => i);
+
 /** The header block of a wake: the kind's header, then one line per item (`- <ref> <link>`), then (for act) what counts as proof. */
 export function wakeHeader(kind: WakeKind, items: WakeItem[]): string {
-  const lines = [kind === 'act' ? ACT_HEADER : FYI_HEADER, ...items.map((i) => `- ${i.ref}${i.link && !i.ref.includes(i.link) ? ` ${i.link}` : ''}`)];
+  const lines = [kind === 'act' ? ACT_HEADER : FYI_HEADER, ...wakeOrder(items).map((i) => `- ${i.ref}${i.link && !i.ref.includes(i.link) ? ` ${i.link}` : ''}`)];
   if (kind === 'act') lines.push(ACT_PROOF);
   return lines.join('\n');
 }
@@ -90,7 +103,7 @@ export function withWake<P extends Json>(p: P, kind: WakeKind = wakeOf(p), items
   if (typeof p.instruction === 'string' && (p.instruction.startsWith(ACT_HEADER) || p.instruction.startsWith(FYI_HEADER))) return { ...p, wake: kind };
   const header = wakeHeader(kind, items);
   const out: Json = { ...p, wake: kind };
-  if (items.length || kind === 'act') out.items = items.map(({ key, kind: k, ref, link }) => ({ key, kind: k, ref, link, proof: `ab say --ref ${key}` }));
+  if (items.length || kind === 'act') out.items = wakeOrder(items).map(({ key, kind: k, ref, link }) => ({ key, kind: k, ref, link, proof: `ab say --ref ${key}` }));
   out.instruction = typeof p.instruction === 'string' && p.instruction ? `${header}\n\n${p.instruction}` : header;
   if (typeof p.text === 'string' && TEXT_WAKES.has(String(p.event))) out.text = `${header}\n\n${p.text}`;
   return out as P & { wake: WakeKind };
