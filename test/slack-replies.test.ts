@@ -57,7 +57,7 @@ test('a new non-bot reply wakes the posting bot once, through sendWake, and is n
   assert.deepEqual(e.sent[1].replies.map((r) => r.text), ['Also, ship Monday.']);
 });
 
-test('the wake is followed until the bot acts (wake-until-acted covers it)', async () => {
+test('the wake is followed until the bot acts: no re-wake when nothing changed, one card to Eric instead', async () => {
   const e = setup([{ ts: `${Number(POSTED) + 600}`, user: 'UALICE0001', text: 'Yes' }]);
   await e.check();
   const t = (e.db.prepare('SELECT * FROM wake_targets').all() as Json[])[0];
@@ -68,9 +68,9 @@ test('the wake is followed until the bot acts (wake-until-acted covers it)', asy
   const later = new Date(NOW.getTime() + REWAKE_AFTER_MS + 60_000);
   e.db.prepare("INSERT INTO ask_rewake_meta (key, value) VALUES ('since', ?)").run(NOW.toISOString());
   await runRewakes(e.db, later, async (p) => (resent.push(p), true));
-  assert.equal(resent.length, 1);
-  assert.equal(resent[0].event, 'bot.rewake');
-  assert.equal(resent[0].to_bot, 'Planner');
+  assert.equal(resent.length, 0, 'no reminder (Eric, Dec 10 2026: no re-wakes when nothing changed)');
+  const doc = JSON.parse((e.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string }).json);
+  assert.ok((doc.decisions as Json[]).some((d) => String(d.id).startsWith('grok-stuck-planner')), 'the missed item goes to one card for Eric');
 });
 
 test('a refused wake or a Slack error leaves the reply for the next check; Shabbos checks nothing', async () => {
@@ -135,7 +135,8 @@ test('a post that went into an existing thread is read by the thread root, not i
 
 test('a read that throws is retried, and one that keeps throwing stops the pass with one network report instead of failing every thread', async () => {
   const db = open(':memory:');
-  const cards = ['a', 'b', 'c'].map((x) => ({ id: `planner-rows-900${x}-slack`, title: 'Q', raised_by: 'Planner', kind: 'slack_draft', slack_posted: { channel: 'C01234567', ts: POSTED, by: 'Planner' } }));
+  // Three threads (one post each): cards in one thread share a single read and wake (slackThreads).
+  const cards = ['a', 'b', 'c'].map((x, i) => ({ id: `planner-rows-900${x}-slack`, title: 'Q', raised_by: 'Planner', kind: 'slack_draft', slack_posted: { channel: 'C01234567', ts: `${Number(POSTED) + i + 1}`, by: 'Planner' } }));
   db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify({ decisions: cards, asks: [] }));
   const reply = { ts: `${Number(POSTED) + 60}`, user: 'UALICE0001', text: 'Yes' };
   let throws = 1, calls = 0;

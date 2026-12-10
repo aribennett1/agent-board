@@ -5,6 +5,9 @@ import { ACT_HEADER, ACT_PROOF, FYI_HEADER, trackActWake, withWake } from '../sr
 import { ACT_RETRY_MS, runRewakes, type RewakePayload } from '../src/rewake.ts';
 import { autoNudgeLabel, taskTable } from '../src/task-table.ts';
 
+// These tests cover the reminder mechanics, kept behind AB_LEGACY_REWAKE=1 (rollback). The default is no re-wakes: test/ecost-admin.test.ts.
+process.env.AB_LEGACY_REWAKE ??= '1';
+
 // Act-wake header and answered-card re-wake: an answer is tracked at delivery, shows auto-nudge in In flight,
 // and is re-woken after 30 minutes unless a card reply lands. Synthetic fixtures only.
 

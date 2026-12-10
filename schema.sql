@@ -461,3 +461,20 @@ CREATE TABLE IF NOT EXISTS wake_outbox (
   completed_at TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS wake_outbox_open ON wake_outbox(idem_key) WHERE completed_at IS NULL;
+
+-- Wake dedup ledger (src/bot-wake.ts wakeStateKey; Eric, Dec 10 2026: wake only on a real change). One row per
+-- bot + subject (PR / ticket / item) + head SHA + trigger + state version. 'claimed' while a worker is sending, 'delivered' once the webhook
+-- accepted it. A wake whose every item is already delivered is suppressed in code (no model call); suppressed counts those.
+CREATE TABLE IF NOT EXISTS wake_state_keys (
+  state_key TEXT PRIMARY KEY,
+  bot TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  sha TEXT,
+  trigger TEXT NOT NULL,
+  state_version TEXT NOT NULL,
+  state TEXT NOT NULL,
+  first_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  suppressed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS wake_state_keys_subject ON wake_state_keys(bot, subject);

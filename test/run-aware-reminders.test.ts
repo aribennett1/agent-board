@@ -10,6 +10,9 @@ import { runRewakes, unresponsiveCardId, ACT_RETRY_MS, MAX_BUSY_HOLD_MS, type Bo
 import { runStateOf, BUSY_WINDOW_MS } from '../src/bot-activity.ts';
 import { waitLine } from '../src/task-table.ts';
 
+// These tests cover the reminder mechanics, kept behind AB_LEGACY_REWAKE=1 (rollback). The default is no re-wakes: test/ecost-admin.test.ts.
+process.env.AB_LEGACY_REWAKE ??= '1';
+
 // Run-aware reminders (Eric, Dec 4 2026, card grok-rewake-busy-bot): the reminder check reads the bot's ab calls (telemetry bot_turns).
 // Busy (an ab call in the last 10 min) waits; never started re-wakes; ran-and-went-quiet sends the reminder. Synthetic fixtures.
 

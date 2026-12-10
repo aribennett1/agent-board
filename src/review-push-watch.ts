@@ -185,7 +185,7 @@ export async function runReviewPushWatch(db: DatabaseSync | null, deps: PushDeps
   if (!result.woke.length) return result;
 
   const payload: PushPayload = { event: 'pr.review_push', to_bot: 'QA', agent_id: cfg.agentId, repo: cfg.repo, text: messageText(result.woke), prs: result.woke, instruction: INSTRUCTION, read_more: 'ab context --bot QA' };
-  const items: WakeEntry[] = result.woke.map((p) => ({ key: `pr:${repoName}/${p.number}`, kind: 'review_push', ref: `${repoName}#${p.number} new commits (${(p.prev_sha ?? 'none').slice(0, 7)} -> ${p.new_sha.slice(0, 7)}): refresh your draft review`, pr: `${repoName}#${p.number}`, link: p.url, label: `#${p.number} new push` }));
+  const items: WakeEntry[] = result.woke.map((p) => ({ key: `pr:${repoName}/${p.number}`, kind: 'review_push', ref: `${repoName}#${p.number} new commits (${(p.prev_sha ?? 'none').slice(0, 7)} -> ${p.new_sha.slice(0, 7)}): refresh your draft review`, pr: `${repoName}#${p.number}`, link: p.url, label: `#${p.number} new push`, state: p.new_sha }));
   const ok = await wakeBot({ db, kind: 'act', items, send: deps.send, payload, task: TASK, bot: 'qa', at, refs: result.woke.map((p) => `#${p.number}@${p.new_sha.slice(0, 7)}`), okLine: `review-push-watch: woke QA for ${result.woke.length} PR(s)`, failLine: `review-push-watch: QA's webhook did not accept the wake; ${result.woke.length} PR(s) retry next tick` });
   if (!ok) {
     note('error', 'delivery_failed', { repo: cfg.repo, meta: { prs: result.woke.length } });

@@ -6,6 +6,9 @@ import { postNotice } from '../src/notices.ts';
 import { closedCardNote } from '../src/card-lifecycle.ts';
 import { runRewakes, stuckCardId, unresponsiveCardId, REWAKE_AFTER_MS, type BotRewakePayload, type RewakePayload } from '../src/rewake.ts';
 
+// These tests cover the reminder mechanics, kept behind AB_LEGACY_REWAKE=1 (rollback). The default is no re-wakes: test/ecost-admin.test.ts.
+process.env.AB_LEGACY_REWAKE ??= '1';
+
 // A bot whose webhook says 200 but never takes a turn (Dec 3, 2026): after 2 delivered wakes with no board write by that bot, re-waking stops and
 // ONE grok-unresponsive-<bot> card replaces the per-item reminders and stuck cards. Synthetic fixtures, in-memory DBs.
 

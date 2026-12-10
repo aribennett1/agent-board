@@ -42,7 +42,7 @@ import { itemKey as makeItemKey } from './item-keys.ts';
 // - It is an act wake (src/bot-wake.ts): each comment, review and failed check is its own item and wake target (`prc:<repo>/<pr>:<comment id>`, a review is `r<id>`),
 //   with the PR head SHA at the wake. settleProof proves a comment only from a later thread reply by Eric's account (the bots post as aribennett1) or from board
 //   proof for that comment; a failed check only when that same check is passing. A new commit is never itself completion (it only gives this pass fresh data).
-//   src/rewake.ts re-wakes an item without proof after 10 minutes, grouping due items per bot into one webhook.
+//   src/rewake.ts sends an item still without proof after its wait to a card for Eric (no re-wakes); src/bot-wake.ts never re-sends an item with nothing new.
 // - A comment or review that needs action (not an approval) and has a body also gets a placeholder card owned by Engineer, created in the same pass
 //   (engineer-prc-<pr>-<comment id>, src/pr-comment-card.ts); the item line tells Engineer to re-raise that id. An APPROVED review, with or without
 //   text, is an FYI wake only: no must-act item and no placeholder. Each pass also unions a paginated REST list of review comments, reviews and
@@ -359,6 +359,12 @@ const checkNameOf = (t: { item_key: string; item_kind?: string | null }): string
   return m ? m[1] : null;
 };
 
+/** True while any check run or status at the PR head has not finished. */
+export function checksRunning(data: Json): boolean {
+  return (data?.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? []).some((c: Json) =>
+    (c?.__typename === 'CheckRun' && c.status && c.status !== 'COMPLETED') || (c?.__typename === 'StatusContext' && (c.state === 'PENDING' || c.state === 'EXPECTED')));
+}
+
 const PASSED_RUN = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
 const PASSED_STATUS = new Set(['SUCCESS']);
 
@@ -522,6 +528,12 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
     const sha = String(data.headRefOid ?? '');
     const blockers = [...githubBlockers(data, ref.repo, ref.number), stuckDraftOf(db, data, ref.repo, ref.number, now)].filter((b): b is NonNullable<typeof b> => !!b);
     for (const b of blockers) found.push({ kind: b.kind, ext_id: b.ext_id, author: 'board', url: b.url, snippet: b.snippet, path: b.path, line: b.line, outdated: false, sha, bugbot: false, open: false, body: true });
+    // A NEW failed check waits while other checks at this head still run (Eric, Dec 10 2026, card grok-ecost-q7: wake Engineer on the final result for the
+    // current SHA), so one wake carries every failure of the run instead of one per check. A failure already recorded stays as it was.
+    if (checksRunning(data)) {
+      const known = db.prepare("SELECT 1 FROM pr_watch_seen WHERE pr = ? AND kind = 'failed_check' AND ext_id = ?");
+      for (let i = found.length - 1; i >= 0; i--) if (found[i].kind === 'failed_check' && !known.get(key, found[i].ext_id)) found.splice(i, 1);
+    }
     blockerKeys.set(key, new Set([...blockers.map((b) => `${b.kind}\n${b.ext_id}`), ...found.filter((f) => f.kind === 'failed_check').map((f) => `${f.kind}\n${f.ext_id}`)]));
     const rewakeBefore = new Date(now.getTime() - UNCOVERED_REWAKE_MS).toISOString();
     const seen = !!db.prepare('SELECT 1 FROM pr_watch_prs WHERE pr = ?').get(key);

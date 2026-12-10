@@ -26,8 +26,8 @@ export { noWakeLinkCardId };
 //   clear, supersede or answer on the card (or a repeat card whose repeat_of chain leads back to it), a notify or an `ab say` notification linking it (handledAfter). For a PR, any
 //   raise, reply, notify, review-status or clear by that bot that names the PR by card id, group, card_ref, link or pr.
 // - Every target is one item (an answer key, a card, a ticket, or one PR comment) with its own wake_kind. A must-act item (act) has no proof 30 minutes
-//   after its wake (ACT_RETRY_MS, Eric's Nov 30 rule): wake that bot again, grouping every due item for the same bot into one webhook, up to 3 retries, 30 minutes apart. An fyi item
-//   keeps the 30 minute backstop (REWAKE_AFTER_MS). One item's proof never closes another item.
+//   after its wake (ACT_RETRY_MS) is not woken again (maxRetries() = 0, Eric Dec 10 2026: no reminders when nothing changed): it goes to one card for Eric.
+//   An fyi item just ends. AB_LEGACY_REWAKE=1 restores reminders grouped per bot, 30 minutes apart. One item's proof never closes another item.
 //   Every attempt is a bot_wake_log row (task rewake) and gets one notification for Eric naming the bot, what it was for and the next try in ET.
 //   A webhook that refuses still uses up a retry. After the 3rd retry and one more quiet interval: an act item raises ONE card to Eric from Grok Bot
 //   (grok-stuck-<bot>-<hash of the item>, high priority, ending in NOTICE_TAIL; raising it again is a no-op); an fyi item gets a last notice.
@@ -56,7 +56,11 @@ export const REWAKE_AFTER_MS = 30 * 60_000;
 export const ACT_RETRY_MS = 30 * 60_000;
 export const retryMsOf = (kind: WakeKind | null | undefined): number => (kind === 'act' ? ACT_RETRY_MS : REWAKE_AFTER_MS);
 export const REWAKE_TICK_MS = 60_000;
-export const MAX_RETRIES = 3;
+/**
+ * Re-wakes per item: 0 (Eric, Dec 10 2026 10:12 AM ET, card grok-ecost-q5: "No reminders when nothing changed"). A must-act item with no proof
+ * after its wait goes straight to one grok-stuck card for Eric; an fyi item just ends. AB_LEGACY_REWAKE=1 brings back the old 3 reminders (rollback only).
+ */
+export const maxRetries = (): number => (process.env.AB_LEGACY_REWAKE === '1' ? 3 : 0);
 /** A due reminder waits while the bot is busy (an ab call in the last 10 minutes, src/bot-activity.ts), but never longer than this past its due time. */
 export const MAX_BUSY_HOLD_MS = 90 * 60_000;
 
@@ -294,9 +298,9 @@ export function rewakePayload(bot: BoardBot, item: string, key: string, link: st
     item,
     link,
     reminder,
-    of: MAX_RETRIES,
+    of: maxRetries(),
     asks: asks.map((a) => ({ id: a.id, at: a.at, text: clip(a.text) })),
-    instruction: `Reminder ${reminder} of ${MAX_RETRIES}: Eric answered you on the board and nothing from you is on this item since the last wake. Act on his words, then write on the board (ab reply or ab raise).`,
+    instruction: `Reminder ${reminder} of ${maxRetries()}: Eric answered you on the board and nothing from you is on this item since the last wake. Act on his words, then write on the board (ab reply or ab raise).`,
     read_more: `ab context --bot ${bot}`,
   };
 }
@@ -309,8 +313,8 @@ export function botRewakePayload(bot: BoardBot, item: string, key: string, link:
     item,
     link,
     reminder,
-    of: MAX_RETRIES,
-    instruction: `Reminder ${reminder} of ${MAX_RETRIES}: you were woken about ${item} and nothing from you is on the board for it since. Act on it, then write on the board (ab reply or ab raise).`,
+    of: maxRetries(),
+    instruction: `Reminder ${reminder} of ${maxRetries()}: you were woken about ${item} and nothing from you is on the board for it since. Act on it, then write on the board (ab reply or ab raise).`,
     read_more: `ab context --bot ${bot}`,
   };
 }
@@ -391,11 +395,11 @@ async function attemptMany(db: DatabaseSync, b: Json, now: Date, send: RewakeSen
   const n = Math.max(...group.map((g) => g.n));
   // Each item keeps its own reminder number; the shared notice links an item only when every item has that same link.
   const sameN = group.every((g) => g.n === n);
-  const labels = group.map((g) => (sameN ? g.t.label : `${g.t.label} (reminder ${g.n} of ${MAX_RETRIES})`));
+  const labels = group.map((g) => (sameN ? g.t.label : `${g.t.label} (reminder ${g.n} of ${maxRetries()})`));
   const what = labels.length <= 3 ? labels.join(', ') : `${labels.slice(0, 3).join(', ')} and ${labels.length - 3} more`;
   const links = [...new Set(group.map((g) => g.t.link ?? null))];
   const noticeLink = links.length === 1 ? links[0] : null;
-  const count = sameN ? `: reminder ${n} of ${MAX_RETRIES}` : '';
+  const count = sameN ? `: reminder ${n} of ${maxRetries()}` : '';
   const allAsk = group.every((g) => g.t.kind === 'ask') && asks.length > 0;
   const payload = allAsk
     ? rewakePayload(bot, what, group[0].t.item_key, group[0].t.link, asks, n)
@@ -404,11 +408,11 @@ async function attemptMany(db: DatabaseSync, b: Json, now: Date, send: RewakeSen
   const refs = [...new Set(group.map((g) => (g.t.kind === 'pr' ? g.t.pr! : g.t.item_key))), `reminder ${n}`];
   const ok = await wakeBot<RewakePayload | BotRewakePayload>({
     db, send, kind, items, track: false, payload, task: 'rewake', bot: bot.toLowerCase(), at, refs,
-    okLine: `rewake: woke ${bot} again on ${group.length} items (reminder ${n} of ${MAX_RETRIES})`,
-    failLine: `rewake: ${bot}'s webhook did not accept reminder ${n} of ${MAX_RETRIES} on ${group.length} items`,
+    okLine: `rewake: woke ${bot} again on ${group.length} items (reminder ${n} of ${maxRetries()})`,
+    failLine: `rewake: ${bot}'s webhook did not accept reminder ${n} of ${maxRetries()} on ${group.length} items`,
   });
   const every = Math.min(...group.map((g) => retryMsOf(g.t.wake_kind)));
-  const next = group.some((g) => g.n < MAX_RETRIES) ? `Next retry about ${etTime(afterShabbos(new Date(now.getTime() + every)))}.` : 'Last try.';
+  const next = group.some((g) => g.n < maxRetries()) ? `Next retry about ${etTime(afterShabbos(new Date(now.getTime() + every)))}.` : 'Last try.';
   const mins = Math.round(every / 60_000);
   const text = ok
     ? `${missLine(bot, mins, state).replace('the item', 'these items')} Woke it again on ${group.length} items: ${what}${count}. ${next} Nothing needed from you. ${NOTICE_TAIL}`
@@ -431,17 +435,17 @@ async function attempt(db: DatabaseSync, b: Json, now: Date, send: RewakeSend, t
   const kind: WakeKind = payload.event === 'ask.rewake' ? 'act' : t.wake_kind;
   const ok = await wakeBot<RewakePayload | BotRewakePayload>({
     db, send, kind, items: [itemOfTarget(t)], track: false, payload, task: 'rewake', bot: t.bot.toLowerCase(), at, refs: [t.kind === 'pr' ? t.pr! : t.item_key, `reminder ${n}`],
-    okLine: `rewake: woke ${t.bot} again on ${t.label} (reminder ${n} of ${MAX_RETRIES})`,
-    failLine: `rewake: ${t.bot}'s webhook did not accept reminder ${n} of ${MAX_RETRIES} on ${t.label}`,
+    okLine: `rewake: woke ${t.bot} again on ${t.label} (reminder ${n} of ${maxRetries()})`,
+    failLine: `rewake: ${t.bot}'s webhook did not accept reminder ${n} of ${maxRetries()} on ${t.label}`,
   });
   const every = retryMsOf(t.wake_kind);
-  const next = n < MAX_RETRIES ? `Next retry about ${etTime(afterShabbos(new Date(now.getTime() + every)))}.` : 'Last try.';
+  const next = n < maxRetries() ? `Next retry about ${etTime(afterShabbos(new Date(now.getTime() + every)))}.` : 'Last try.';
   const said = asks.length ? ` (you said "${clip(asks.map((a) => a.text).join(' / '), 200)}")` : '';
   const what = `${t.label}${said}`;
   const mins = Math.round(every / 60_000);
   const text = ok
-    ? `${missLine(t.bot, mins, state)} Woke it again on ${what}: reminder ${n} of ${MAX_RETRIES}. ${next} Nothing needed from you. ${NOTICE_TAIL}`
-    : `${t.bot}'s webhook did not accept reminder ${n} of ${MAX_RETRIES} on ${what}. ${next} Nothing needed from you. ${NOTICE_TAIL}`;
+    ? `${missLine(t.bot, mins, state)} Woke it again on ${what}: reminder ${n} of ${maxRetries()}. ${next} Nothing needed from you. ${NOTICE_TAIL}`
+    : `${t.bot}'s webhook did not accept reminder ${n} of ${maxRetries()} on ${what}. ${next} Nothing needed from you. ${NOTICE_TAIL}`;
   const noteId = notify(db, text, t.link, at);
   db.prepare('UPDATE wake_targets SET retries = ?, woken_at = ?, notification_id = ?, updated_at = ? WHERE key = ?').run(n, at, noteId, at, t.key);
   releaseNotice(db, t.notification_id, at);
@@ -471,7 +475,7 @@ const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(
 /** The id of the card Eric gets when a bot never acts on an item: one per bot and item, so raising it again is a no-op. */
 export const stuckCardId = (bot: string, itemKey: string): string => `grok-stuck-${slug(bot)}-${createHash('sha256').update(`${bot}\u0000${itemKey}`).digest('hex').slice(0, 10)}`;
 
-/** After the 3rd miss of a must-act item: one card to Eric from Grok Bot, through the shared raise core (src/raise-core.ts, via src/card-write.ts). False when the card could not be written. */
+/** After the last miss of a must-act item (the first, with no re-wakes): one card to Eric from Grok Bot, through the shared raise core (src/raise-core.ts, via src/card-write.ts). False when the card could not be written. */
 function raiseStuck(db: DatabaseSync, t: Target, now: Date): boolean {
   const what = clip(t.label, 90);
   const mins = Math.round(retryMsOf(t.wake_kind) / 60_000);
@@ -484,7 +488,7 @@ function raiseStuck(db: DatabaseSync, t: Target, now: Date): boolean {
   const r = writeCard(db, {
     id: stuckCardId(t.bot, t.item_key), raised_by: 'Grok Bot', priority: 'high', card_ref: plain && group ? plain.replace(/[#?].*$/, '') : plain, ...(group ? { group } : {}),
     title: clip(`${t.bot} has not acted: ${what}`, 60),
-    context: `${t.bot} was woken ${MAX_RETRIES + 1} times about ${what} and nothing from it on the board covers that item.\n\n${link ? `[Open the item](${link})\n\n` : ''}The last wake was ${mins} minutes ago, at ${etTime(new Date(t.woken_at))}.\n\n${NOTICE_TAIL}`,
+    context: `${t.bot} was woken ${maxRetries() ? `${maxRetries() + 1} times` : 'once'} about ${what} and nothing from it on the board covers that item.${maxRetries() ? '' : ' Nothing changed since, so it was not woken again.'}\n\n${link ? `[Open the item](${link})\n\n` : ''}The last wake was ${mins} minutes ago, at ${etTime(new Date(t.woken_at))}.\n\n${NOTICE_TAIL}`,
     question: `How should ${t.bot}'s stuck item be handled?`,
     what_happens_after: `Grok Bot wakes ${t.bot} again on just that item if you pick re-wake; otherwise it stays with you.`,
     options: [{ id: 'rewake', label: 'Re-wake it now' }, { id: 'handle', label: "I'll handle it" }],
@@ -616,7 +620,7 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
     if (inShabbos(now) || now.getTime() < dueAt) continue;
     // Busy right now (an ab call in the last 10 minutes): hold the reminder or stuck card and check again next tick, up to MAX_BUSY_HOLD_MS.
     if (stateOf(t) === 'busy' && now.getTime() - dueAt < MAX_BUSY_HOLD_MS) continue;
-    if (t.retries >= MAX_RETRIES) exhausted.push(t);
+    if (t.retries >= maxRetries()) exhausted.push(t);
     else due.push({ t, n: t.retries + 1 });
   }
   // A bot that took no turn through 2 delivered wakes gets one card and no more wakes, instead of a reminder or a stuck card per item.
@@ -630,7 +634,8 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
   for (const t of exhausted) {
     if (silent.has(t.bot.toLowerCase())) continue;
     // A must-act item is raised to Eric as a card; an fyi item only gets the last notice.
-    if (t.wake_kind !== 'act' || !raiseStuck(db, t, now)) notify(db, `${t.bot} never acted on ${t.label} after ${MAX_RETRIES} reminders. You may want to message it directly. ${NOTICE_TAIL}`, t.link, at);
+    if (!maxRetries() && t.wake_kind !== 'act') { endTarget(db, t, 'gave-up', at); releaseNotice(db, t.notification_id, at); continue; }
+    if (t.wake_kind !== 'act' || !raiseStuck(db, t, now)) notify(db, `${t.bot} never acted on ${t.label} after ${maxRetries()} reminders. You may want to message it directly. ${NOTICE_TAIL}`, t.link, at);
     endTarget(db, t, 'gave-up', at);
     releaseNotice(db, t.notification_id, at);
   }
