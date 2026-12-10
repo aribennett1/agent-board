@@ -127,3 +127,22 @@ test('a card with no options, no post_comments and "No answer needed" is refused
   assert.notEqual(lintRaise({ ...base({ id: 'engineer-core-fyi5', ...notice, allowCustom: true }) }, 'raise')?.rule, 'nothing_to_answer');
   assert.notEqual(lintRaise({ ...base({ id: 'engineer-core-fyi6', options: [] }) }, 'raise')?.rule, 'nothing_to_answer');
 });
+
+// Engineer's new reply card engineer-prc-2027-4879712503 (Dec 10 2026 ~5 PM ET) was refused as edit_card_fields because an option said
+// "Change the fix or reply". Only a card that really edits a posted comment needs current_text.
+test('isPostedCommentEditCard: a new reply with loose fix/reply wording is not an edit card; a posted id, edit kind or repost option is', async () => {
+  const { isPostedCommentEditCard, editCardError } = await import('../src/raise-core.ts');
+  const reply = {
+    id: 'engineer-prc-2027-111', title: 'Reply on the guard comment', question: 'Post this reply to the reviewer comment?',
+    what_happens_after: 'If you pick Post the board posts the reply. Nothing is built or posted otherwise.', post_text: 'Good catch, fixed in abc1234.',
+    answers_comment: { author: 'reviewer', pr: 2027, url: 'https://github.com/ROWSHR/rows-backend/pull/2027#discussion_r111', body: 'This guard looks wrong.' },
+    options: [{ id: 'post', label: 'Post' }, { id: 'change', label: 'Change the fix or reply' }, { id: 'skip', label: "Don't post" }],
+  };
+  assert.equal(isPostedCommentEditCard(reply), false);
+  assert.equal(editCardError(reply), null);
+  assert.equal(isPostedCommentEditCard({ ...reply, kind: 'comment_edit' }), true);
+  assert.equal(isPostedCommentEditCard({ ...reply, edit_comment_id: 4879712503 }), true);
+  assert.equal(isPostedCommentEditCard({ ...reply, options: [...reply.options, { id: 'repost', label: 'Delete and repost' }] }), true);
+  assert.equal(isPostedCommentEditCard({ ...reply, options: [{ id: 'post', label: 'Post' }, { id: 'keep', label: 'Leave as posted' }] }), true);
+  assert.match(String(editCardError({ ...reply, kind: 'comment_edit' })), /current_text/);
+});

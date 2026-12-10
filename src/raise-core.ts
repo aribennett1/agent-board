@@ -598,19 +598,22 @@ export function triageError(d: any) {
   if (d.repeat_of !== undefined && (isBlank(d.repeat_of) || !ID_RE.test(d.repeat_of.trim()) || d.repeat_of.trim() === d.id)) return "repeat_of must be the id of a different, earlier card";
   return null;
 }
+// A card that edits an already-posted comment: it says what is on GitHub now (current_text), names the posted comment (edit kind,
+// edit_comment_id, posted.id), offers to repost / replace / swap it or leave it as posted, or says delete-and-repost. Loose words
+// alone ("Change the fix or reply ... comment") never count: Engineer's new reply card engineer-prc-2027-4879712503 was refused
+// as edit_card_fields for asking current_text (Dec 10 2026 ~5 PM ET).
 export function isPostedCommentEditCard(d: any) {
   if (typeof d.current_text === "string" && d.current_text.trim()) return true;
+  const named = (v: unknown) => v != null && String(v).trim() !== "";
+  if (d.kind === "comment_edit" || named(d.edit_comment_id) || named(d.posted?.id)) return true;
   const opts = d.options || [];
   const hasReplacement = (typeof d.post_text === "string" && !isBlank(d.post_text)) || opts.some((o: any) => !isBlank(o?.post_text));
   if (!d.answers_comment || !hasReplacement) return false;
   const optText = opts.map((o: any) => `${o?.id ?? ""} ${o?.label ?? ""}`).join(" ");
-  const q = [d.id, d.title, d.question, d.context, d.what_happens_after, optText].filter(Boolean).join(" ");
-  if (opts.some((o: any) => /^(edit|repost|replace|swap)$/i.test(String(o?.id ?? "")))) return true;
+  const q = [d.title, d.question, d.what_happens_after, optText].filter(Boolean).join(" ");
+  if (opts.some((o: any) => /^(repost|replace|swap)$/i.test(String(o?.id ?? "")))) return true;
   if (/\bleave (as )?posted\b/i.test(optText)) return true;
-  if (/\b(delete and re-?post|re-?post the corrected)\b/i.test(q)) return true;
-  if (/\b(edit|swap|replace|fix|correct|update)\b[\s\S]{0,80}\b(posted|comment|suggestion|code box)\b/i.test(q)) return true;
-  if (/\b(posted|already posted)\b[\s\S]{0,80}\b(edit|swap|replace|fix|correct|update)\b/i.test(q)) return true;
-  return false;
+  return /\b(delete and re-?post|re-?post the corrected|edit (my|the|your) (posted|existing) (comment|reply))\b/i.test(q);
 }
 export function editCardError(d: any) {
   if (!isPostedCommentEditCard(d)) return null;
