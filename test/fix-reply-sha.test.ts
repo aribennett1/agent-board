@@ -293,7 +293,7 @@ test('the #2024 shape: a card finding whose {commit} post failed before the outb
 
 test('a reply card whose Post failed before the outbox (send_error, still open) is recorded as his Post and queued; its bot hears it once', async () => {
   const g = ghFor({ compare: () => new Error('must not be called') });
-  const e = setupReply(g, replyBoardCard({ id: 'engineer-prc-2374-4875894906', options: [{ id: 'post', label: 'Post', post_text: 'Fixed in <commit link once pushed>' }, { id: 'skip', label: "Don't post" }],
+  const e = setupReply(g, replyBoardCard({ id: 'engineer-prc-9374-5550001', options: [{ id: 'post', label: 'Post', post_text: 'Fixed in <commit link once pushed>' }, { id: 'skip', label: "Don't post" }],
     send_error: { message: 'GitHub refused it: unexpected end of JSON input', at: '2026-12-10T17:14:17.369Z' } }));
   await e.app.githubSend.sweep();
   const c = e.cardNow();
@@ -304,4 +304,33 @@ test('a reply card whose Post failed before the outbox (send_error, still open) 
   assert.equal(g.posts().length, 0, 'the placeholder text is never posted');
   await e.app.githubSend.sweep();
   assert.equal(e.bot.length, 1, 'once');
+});
+
+// The live shape of engineer-prc-2374-4875894906 (synthetic ids): his Post failed at 12:14 PM ET with send_error, then his answer was delivered
+// to the card by hand (answer: custom, answered_by app). The card is answered, so it was never his turn, but the reply was never queued.
+const SEND_ERR = { message: 'GitHub refused it: unexpected end of JSON input', at: '2026-12-10T17:14:17.369Z' };
+const handAnswer = { answer: 'custom', answer_label: "Yes: make all three changes and reply on Bugbot's thread once the commit is pushed.", answered_by: 'app', answered_at: '2026-12-10T17:14:14.000Z', custom_text: 'Yes: make all three changes.' };
+const liveShape = (extra: Json = {}) => replyBoardCard({ id: 'engineer-prc-9374-5550002', post_text: 'Fixed in <commit link once pushed>', options: [{ id: 'fix', label: 'Fix all three' }, { id: 'hold', label: 'Hold' }], send_error: SEND_ERR, answer: handAnswer, ...extra });
+
+test('a failed Post whose card was then answered by hand is queued quietly: held for its commit, its bot is not woken again, nothing posts', async () => {
+  const g = ghFor({ compare: () => new Error('must not be called') });
+  const e = setupReply(g, liveShape());
+  await e.app.githubSend.sweep();
+  const c = e.cardNow();
+  assert.equal(c.post_hold?.reason, 'needs_sha');
+  assert.equal(c.post_hold.text, 'Fixed in <commit link once pushed>');
+  assert.equal(c.send_error, undefined);
+  assert.equal(c.answer.answer, 'custom', 'his answer is kept as it was');
+  assert.equal(e.bot.length, 0, 'its bot already has his answer');
+  assert.equal(g.posts().length, 0);
+  assert.equal(run(e.dbPath, 'fix-sha', c.id, SHA).status, 0);
+});
+
+test("a failed Post followed by Don't post is left alone", async () => {
+  const g = ghFor({ compare: () => new Error('must not be called') });
+  const e = setupReply(g, liveShape({ answer: { answer: 'skip', answer_label: "Don't post", action: 'decline', answered_at: '2026-12-10T17:20:00.000Z' } }));
+  await e.app.githubSend.sweep();
+  assert.equal(e.cardNow().post_hold, undefined);
+  assert.equal(e.bot.length, 0);
+  assert.equal(g.posts().length, 0);
 });

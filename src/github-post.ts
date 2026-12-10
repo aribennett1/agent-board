@@ -68,6 +68,9 @@ export function destinationOf(card: Json): { repo: string; pr: number; replyTo: 
   return { repo, pr, replyTo: reply };
 }
 
+/** A Don't post (or a decline) on the card. */
+const declined = (a: Json | undefined): boolean => !!a && (a.action === 'decline' || a.answer === 'skip' || /don.?t post/i.test(String(a.answer_label ?? '')));
+
 export function makeGithubSend(deps: GithubSendDeps) {
   const gh = deps.gh ?? realGh;
   const inflight = new Set<string>();
@@ -87,13 +90,13 @@ export function makeGithubSend(deps: GithubSendDeps) {
   }
 
   /** Null when the reply's commit is on the PR branch; otherwise the reply is held (and, with no commit at all, the bot is told to build one) or, on a closed PR, refused. */
-  async function holdUnlessOnBranch(card: Json, dest: { repo: string; pr: number }, fx: ReturnType<typeof resolveFix>, body: string): Promise<PostOutcome | null> {
+  async function holdUnlessOnBranch(card: Json, dest: { repo: string; pr: number }, fx: ReturnType<typeof resolveFix>, body: string, wake: boolean): Promise<PostOutcome | null> {
     const hold = async (reason: 'needs_sha' | 'not_on_branch', sha: string | null): Promise<PostOutcome> => {
       const prior = card.post_hold;
       const same = prior && prior.reason === reason && (prior.sha ?? null) === sha && prior.text === body;
       if (!same) await writeCard(['post-hold', card.id, '--reason', reason, '--message', holdMessage(reason, sha), '--text', body, ...(sha ? ['--sha', sha] : [])]);
       // No commit yet: the bot that wrote it hears his Post once, to build and push (ab fix-sha); later sweeps wake nobody.
-      if (reason === 'needs_sha' && prior?.reason !== 'needs_sha') await wakeBot(card, body, {});
+      if (wake && reason === 'needs_sha' && prior?.reason !== 'needs_sha') await wakeBot(card, body, {});
       return { ok: true, held: reason, card_id: card.id };
     };
     if (!fx.sha) return hold('needs_sha', null);
@@ -107,7 +110,7 @@ export function makeGithubSend(deps: GithubSendDeps) {
   }
 
   /** Posts the answer's text for a Post on a github_post card. Never throws. */
-  async function post(cardId: string, text: string): Promise<PostOutcome> {
+  async function post(cardId: string, text: string, o: { wake?: boolean } = {}): Promise<PostOutcome> {
     if (inflight.has(cardId)) return { ok: null, skipped: 'inflight' };
     inflight.add(cardId);
     try {
@@ -124,7 +127,7 @@ export function makeGithubSend(deps: GithubSendDeps) {
         if (body.length > MAX_TEXT) throw new Fail(`The comment is ${body.length} characters; GitHub takes at most ${MAX_TEXT}`);
         const fx = resolveFix(body, card.fix_sha);
         if (fx.needs) {
-          const held = await holdUnlessOnBranch(card, dest, fx, body);
+          const held = await holdUnlessOnBranch(card, dest, fx, body, o.wake !== false);
           if (held) return held;
           body = fx.body;
         }
@@ -210,17 +213,24 @@ export function makeGithubSend(deps: GithubSendDeps) {
       const row = deps.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
       let held: Json[] = [];
       try { held = row ? (hydrateRows(JSON.parse(row.json)).decisions ?? []).filter((d: Json) => d?.post_hold?.text && !d.posted && githubDraftOf(d) !== null && d.post_hold.reason !== 'returned' && (d.post_hold.reason !== 'retry' || isDue(now().getTime(), d.post_hold))) : []; } catch { /* unreadable board: next minute */ }
-      // Posts he tapped before the outbox (Dec 10 2026) failed with send_error and stayed on his list: record his Post and queue the draft.
-      // His edited text was never stored, so the draft is what goes; the board still adopts an identical comment already on GitHub.
+      // Posts he tapped before the outbox (Dec 10 2026) that failed: send_error is only ever written by a failed Post, so it is his Post.
+      // With no answer on the card his Post is recorded now (the card leaves his list) and the bot hears it once. A card someone already
+      // answered by hand (engineer-prc-2374-4875894906: his answer delivered after the refused tap) is queued quietly, since its bot already has it.
+      // A later Don't post wins. His edited text was never stored, so the draft is what goes; an identical comment already on GitHub is adopted.
       let stale: Json[] = [];
-      try { stale = row ? (hydrateRows(JSON.parse(row.json)).decisions ?? []).filter((d: Json) => d?.send_error && !d.posted && !d.post_hold && !d.answer && !hiddenFromEric(d) && githubDraftOf(d)) : []; } catch { /* next minute */ }
+      try { stale = row ? (hydrateRows(JSON.parse(row.json)).decisions ?? []).filter((d: Json) => d?.send_error && !d.posted && !d.post_hold && !declined(d.answer) && !hiddenFromEric(d) && githubDraftOf(d)) : []; } catch { /* next minute */ }
+      const quiet = new Set<string>();
       for (const d of stale) {
         const text = githubDraftOf(d)!;
-        const asked = await deps.runAb(['ask', '-'], JSON.stringify({ event: 'decision.answered', decision_id: d.id, answer: 'send', answer_label: 'Post to GitHub', action: 'send', text, answered_at: String(d.send_error.at ?? now().toISOString()) })).then((r) => r.code === 0, () => false);
-        if (asked) held.push({ ...d, post_hold: { text } });
+        if (d.answer) quiet.add(d.id);
+        else {
+          const asked = await deps.runAb(['ask', '-'], JSON.stringify({ event: 'decision.answered', decision_id: d.id, answer: 'send', answer_label: 'Post to GitHub', action: 'send', text, answered_at: String(d.send_error.at ?? now().toISOString()) })).then((r) => r.code === 0, () => false);
+          if (!asked) continue;
+        }
+        held.push({ ...d, post_hold: { text } });
       }
       let posted = 0;
-      for (const d of held) if ('url' in (await post(d.id, d.post_hold.text))) posted++;
+      for (const d of held) if ('url' in (await post(d.id, d.post_hold.text, { wake: !quiet.has(d.id) }))) posted++;
       return posted;
     },
     /** Don't post on such a card is only saved: nobody is woken. */
