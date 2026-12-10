@@ -44,7 +44,7 @@ A write is posted only when the command exits 0 and prints a \`POSTED\` line. An
 
 Never tell the owner it was posted, and never put "Posted" in a card or notice. Posted is derived from the stored row, not from a bot's claim.
 
-Exit codes: 0 ok; 1 \`ab check\` / \`ab lint\` found problems; 2 bad input (board untouched); 3 written, but the live server does not serve it (\`ab raise\` only); 4 refused (answered, cleared, or already on the board); 5 unknown id or lock timeout; 6 written, but the row could not be read back (\`NOT POSTED\`).
+Exit codes: 0 ok; 1 \`ab check\` / \`ab lint\` found problems; 2 bad input (board untouched); 3 written, but the live server does not serve it, or the card is hidden from Home as stale because its sha is not the stamped SHA (\`ab raise\` only); 4 refused (answered, cleared, or already on the board); 5 unknown id or lock timeout; 6 written, but the row could not be read back (\`NOT POSTED\`).
 
 ## \`ab raise\`
 

@@ -1028,6 +1028,15 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     if (remote && differentBoards(load(true).b, remote)) die(3, "this write went to " + DB_PATH + ". " + wrongDbMsg() + " Do NOT send the chat card.");
     die(3, "written to the board but the live board at " + URL_ + " does not serve it. Is the board server running (npm start)? Do NOT send the chat card until this passes.");
   }
+  // A card whose sha is not the group's stamped SHA is stale the moment it lands (cardStale; ui/src/triage.ts hides it the same way):
+  // never on Home, `ab open` skips it and `ab show` says closed. raise said POSTED anyway, so four Engineer push cards sat hidden
+  // with nobody told (#2314, #2313, #2328, #2103, Dec 9-10 2026). Say so instead: exit 3, written but not on Home.
+  { const nb = load(true).b, nowCard = nb.decisions?.find((x) => x.id === d.id);
+    if (nowCard && !nowCard.answer && cardStale(nowCard, nb)) {
+      const g = nowCard.group, st = nb.stamps?.[g], hd = nb.heads?.[g];
+      log({ op: "raise_hidden_stale", id: d.id, group: g, sha: nowCard.sha, stamp: st ?? null, head: hd ?? null });
+      die(3, "written, but hidden from Eric's Home as stale: card sha " + String(nowCard.sha).slice(0, 9) + " is not the " + (st && !sameSha(nowCard.sha, st) ? "stamped SHA for " + g + " (" + String(st).slice(0, 9) + ")" : nowCard.superseded_by ? "current card (superseded_by " + nowCard.superseded_by + ")" : "PR head for " + g + " (" + String(hd).slice(0, 9) + ")") + ". Run hooks/bin/ci and `ab stamp " + g + " <sha>` for that commit, then re-raise. Do NOT tell Eric it is on the board.");
+    } }
   if (posted) announce(posted);
   console.log(JSON.stringify({ ok: true, board: "live", ...(posted ? { posted } : {}), ...(wrote.unreadAnswers.length ? { unread_answers: wrote.unreadAnswers } : {}), card: {
     title, context: d.context, question: d.question, ...(d.details ? { details: detailsText(d.details) } : {}), what_happens_after: d.what_happens_after,
