@@ -27,8 +27,6 @@
 // with no bot follow-up scheduled (ctx.followUp): nothing will move it, so the UI says so.
 // Derived blockers always show. Grouping, the tab count and the digest all read the list through hasEric / waitRank.
 
-import { shaCovers } from './pr-status.ts';
-
 /** Who a blocker is waiting on (also what `ab pr-status --waiting-on` accepts). */
 export const WAITING_ON = ['eric', 'product', 'qa', 'ci', 'base', 'engineer', 'reviewers'] as const;
 export type Who = (typeof WAITING_ON)[number];
@@ -114,7 +112,8 @@ export const questionOf = (title: string): string => {
 /** What a card's chosen answer says about moving the PR out of draft: keep it a draft, go ready now, or nothing. */
 const HOLD_RE = /keep[- ]?draft|draft until|after[- ]both|keep as draft/i;
 const NOW_RE = /ready now|switch now|after[- ]push/i;
-const READY_Q_RE = /\b(ready|undraft)\b/i;
+/** The card asks about taking the PR out of draft ("Mark it ready for review?", "Switch #10 to ready?", "wait for the ready step"), not about anything else being ready ("Is the plan ready to go to Engineer?"). */
+const READY_Q_RE = /\bundraft\b|\bout of draft\b|\bready (for|to be) (review|reviewers?|merge|merging)\b|\bready (now|step)\b|\bto ready\b|\bmark\w*\s+(?:it |the |this |that )?(?:pr |draft )?ready\b|\bswitch\w*\s+(?:it |the |this )?(?:pr )?(?:to )?ready\b/i;
 /** A push card ("... is ready to push", "Push abc123 and open the draft PR") is about the push; its answer says nothing about leaving draft. */
 const PUSH_RE = /\bpush(ed|es|ing)?\b/i;
 const WAIT_RE = /\b(wait|until|after|behind)\b/i;
@@ -152,6 +151,8 @@ function unattendedReason(live: Blocker[]): string {
 }
 
 const short = (sha?: string | null) => (sha ?? '').slice(0, 7);
+/** Same test as shaCovers in src/pr-status.ts (a recorded short or full sha names this head); not imported because the UI bundles this file without .ts imports. */
+const shaCovers = (sha: string, head: string) => !!sha && head.startsWith(sha);
 
 /** "2h 40m", "35m", "3d 4h": how long something has waited, for a label. */
 export function agoWords(msAgo: number): string {

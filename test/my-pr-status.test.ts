@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { classifyAllMine, classifyMine, hasEric, reviewersOnly, waitRank, PR_STALLED_AFTER_MS, type MyPrCtx, type MyPrRow } from '../src/my-pr-status.ts';
+import { agoWords, classifyAllMine, classifyMine, hasEric, qaViewOf, readyChoice, reviewersOnly, waitRank, PR_STALLED_AFTER_MS, type MyPrCtx, type MyPrRow } from '../src/my-pr-status.ts';
 
 // Synthetic PRs only (acme/widgets). NOW is fixed; the model never reads a clock.
 const NOW = new Date('2026-11-30T15:00:00Z');
@@ -352,4 +352,82 @@ test('a conflict with a base that is only passive (transitively) is passive; wit
   assert.equal(r.get(x)!.unattended, null, 'a conflict with the default branch is Engineer\'s');
   assert.equal(r.get(y)!.unattended, null, 'its base has a real conflict, so it is not idle');
   assert.equal(r.get(z)!.unattended, null, 'and neither is the next one up');
+});
+
+// ---- ready choice, stale holds, CI queued age, QA line (draft-ready) ----
+const answered = (id: string, title: string, label: string, over: Record<string, unknown> = {}) => card(id, { open: false, title, question: title, answer: { id: 'x', label, at: ago(3) }, ...over }) as any;
+
+test('readyChoice: a push card with "ready" in its title is not a hold; a ready? card answered without "now" is', () => {
+  const push = answered('p', 'Duplicate check limit at 10 a minute is ready to push', 'Push bd729b806 and open the draft PR', { question: 'Push bd729b806 and open the draft PR for the 10-a-minute duplicate check?' });
+  assert.equal(readyChoice(push), null);
+  const ready = answered('r', 'Mark #2076 ready for review?', 'Not yet');
+  assert.equal(readyChoice(ready), 'hold');
+  assert.equal(readyChoice(answered('n', 'Mark #2076 ready for review?', 'Ready now')), 'now');
+  assert.equal(readyChoice(answered('k', 'Where does it go?', 'Keep as draft until the match PR is settled')), 'hold', 'an explicit keep-as-draft answer still holds, even on a push-worded card');
+  assert.equal(readyChoice(answered('q', 'Push the fix and keep draft?', 'Keep draft, push the fix')), 'hold');
+  assert.equal(readyChoice(answered('pl', 'Seconds plan reworked after QA\'s second review', 'OK, but skip the old-key fallback', { question: 'Is the reworked seconds plan ready to go to Engineer?' })), null, 'a plan that is ready for Engineer is not a PR left in draft');
+  assert.equal(readyChoice(answered('rr', 'Recurring earning edit rules: ready for reviewers?', 'Switch to ready once the test fix passes')), 'hold');
+});
+
+test('a push card answered "push" adds no "You chose" hold chip on a draft', () => {
+  const push = answered('p', 'Fix is ready to push', 'Push abc and open the draft PR');
+  const s = run(pr({ state: 'draft' }), ctx({ cards: [push] }));
+  assert.equal(s.blockers.some((b) => b.held), false);
+});
+
+test('a hold on "Wait for #n to merge" clears once #n merged, even with the card still open; before that it holds', () => {
+  const wait = answered('w', 'Hold the stack until salary settings merges', 'Wait for [#1976](https://github.com/acme/widgets/pull/1976) to merge', { open: true, question: 'Should the ready step wait until #1976 merges?' });
+  const before = run(pr({ state: 'draft' }), ctx({ cards: [wait], merged: () => false }));
+  assert.equal(before.blockers.filter((b) => b.held).length, 1);
+  const after = run(pr({ state: 'draft' }), ctx({ cards: [wait], merged: (n) => n === 1976 }));
+  assert.equal(after.blockers.some((b) => b.held), false);
+  assert.equal(readyChoice(wait), 'hold', 'with no merged lookup the hold stays');
+  assert.equal(readyChoice(wait, (n) => n === 1), 'hold', 'another PR merging does not clear it');
+});
+
+test('CI shows how long a check has been queued; running checks keep the old wording', () => {
+  assert.equal(agoWords(35 * 60_000), '35m');
+  assert.equal(agoWords(160 * 60_000), '2h 40m');
+  assert.equal(agoWords(120 * 60_000), '2h');
+  assert.equal(agoWords(28 * 3_600_000), '1d 4h');
+  assert.equal(agoWords(10_000), 'under a minute');
+  const queued = run(pr({ ci: 'pending', checks: { pending: 1, failed: 0, failing: [], queued: 1, queued_since: new Date(NOW.getTime() - 160 * 60_000).toISOString() } }), ctx());
+  assert.equal(queued.blockers[0].label, 'CI queued 2h 40m');
+  assert.equal(queued.blockers[0].who, 'ci');
+  const mixed = run(pr({ ci: 'pending', checks: { pending: 3, failed: 0, failing: [], queued: 1, queued_since: new Date(NOW.getTime() - 5 * 60_000).toISOString() } }), ctx());
+  assert.equal(mixed.blockers[0].label, 'CI: 2 running, 1 queued 5m');
+  const two = run(pr({ ci: 'pending', checks: { pending: 2, failed: 0, failing: [], queued: 2, queued_since: new Date(NOW.getTime() - 61 * 60_000).toISOString() } }), ctx());
+  assert.equal(two.blockers[0].label, 'CI: 2 checks queued 1h 1m');
+  assert.equal(run(pr({ ci: 'pending', checks: { pending: 2, failed: 0, failing: [] } }), ctx()).blockers[0].label, '2 checks still running');
+});
+
+test('QA line: passed at the head, findings at the head, a stale older review, or none', () => {
+  const head = 'abcdef1234567890';
+  assert.deepEqual(qaViewOf([{ sha: 'abcdef1', verdict: 'approve', at: ago(1) }], head), { state: 'passed', sha: 'abcdef1', label: 'QA passed at abcdef1', at: ago(1) });
+  assert.equal(qaViewOf([{ sha: 'abcdef1', verdict: 'request_changes', at: ago(1) }], head).state, 'findings');
+  assert.equal(qaViewOf([{ sha: 'abcdef1', verdict: 'comment', at: ago(1) }], head).label, 'QA found issues at abcdef1');
+  const stale = qaViewOf([{ sha: '1111111', verdict: 'approve', at: ago(5) }], head);
+  assert.deepEqual([stale.state, stale.label], ['stale', 'QA passed 1111111, not the latest push']);
+  assert.equal(qaViewOf([], head).state, 'none');
+  assert.equal(qaViewOf([{ sha: 'abcdef1', verdict: 'approve', at: ago(9) }, { sha: 'abcdef1', verdict: 'request_changes', at: ago(1) }], head).state, 'findings', 'the newest record for the head wins');
+});
+
+test('a draft QA passed shows the pass and waits on QA to mark it ready; no pass makes QA a blocker; findings go to Engineer; passing is never a blocker', () => {
+  const head = 'abcdef1234567890';
+  const d = (qa: { sha: string; verdict: string; at: string }[], o: Partial<MyPrRow> = {}) => run(pr({ state: 'draft', head_sha: head, ...o }), ctx({ qa }));
+  const passed = d([{ sha: 'abcdef1', verdict: 'approve', at: ago(1) }]);
+  assert.equal(passed.qa!.state, 'passed');
+  assert.deepEqual(passed.blockers.map((b) => [b.who, b.label]), [['qa', 'QA passed at abcdef1: QA marks it ready']]);
+  assert.equal(hasEric(passed.blockers), false, 'a passed draft is not waiting on Eric');
+  const none = d([]);
+  assert.deepEqual(none.blockers.map((b) => [b.who, b.label]), [['qa', 'QA has no review of abcdef1 on record']]);
+  const stale = d([{ sha: '1111111', verdict: 'approve', at: ago(5) }]);
+  assert.deepEqual(stale.blockers.map((b) => [b.who, b.label]), [['qa', 'QA has not reviewed the push to abcdef1']]);
+  const found = d([{ sha: 'abcdef1', verdict: 'request_changes', at: ago(1) }]);
+  assert.deepEqual(found.blockers.map((b) => [b.who, b.label]), [['engineer', 'Fix what QA found at abcdef1']]);
+  const withCi = d([{ sha: 'abcdef1', verdict: 'approve', at: ago(1) }], { ci: 'pending', checks: { pending: 1, failed: 0, failing: [] } });
+  assert.deepEqual(withCi.blockers.map((b) => b.who), ['ci'], 'the pass is not a blocker, so CI is all that is left');
+  const ready = run(pr({ state: 'ready', head_sha: head }), ctx({ qa: [] }));
+  assert.equal(ready.blockers.some((b) => b.who === 'qa'), false, 'only drafts wait on a QA review');
+  assert.equal(run(pr({ state: 'draft', head_sha: head }), ctx()).qa, undefined, 'no QA records given: no QA line');
 });

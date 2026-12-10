@@ -5,7 +5,7 @@ import { weekdayTimeET } from "./stamp";
 import { ago, type FeedLabel, type FeedPr, type FeedThread } from "./liveLists";
 import { reviewerFaces, reviewerTitle, type ReviewerFace as ReviewerFaceData } from "./reviewerRings";
 import { HelpKey } from "./HelpKey";
-import { waitRank } from "../../src/my-pr-status";
+import { agoWords, waitRank } from "../../src/my-pr-status";
 import { waitPhrase } from "./waitPhrase";
 import { COLUMNS, MAIN_COL, type ColId } from "./columns";
 import type { ColumnWidths } from "./useColumnWidths";
@@ -101,7 +101,10 @@ function Ci({ p }: { p: FeedPr }) {
     const total = c.passed + c.failed + c.pending;
     if (total === 0) return null;
     if (c.failed > 0) return <span className="ghpr-ci bad" title={`${c.failed} failing`}>✕ {c.passed}/{total}</span>;
-    if (c.pending > 0) return <span className="ghpr-ci wait" title={`${c.pending} pending`}>● {c.passed}/{total}</span>;
+    if (c.pending > 0) {
+      const q = c.queued && c.queued_since ? ` · queued ${agoWords(Date.now() - Date.parse(c.queued_since))}` : "";
+      return <span className="ghpr-ci wait" title={`${c.pending} pending${q ? `, ${c.queued} queued since ${c.queued_since}` : ""}`}>● {c.passed}/{total}{q}</span>;
+    }
     return <span className="ghpr-ci ok">✓ {c.passed}/{total}</span>;
   }
   if (p.ci === "failing") return <span className="ghpr-ci bad">✕ CI</span>;
@@ -256,6 +259,8 @@ export function GhPrRow({ p, open, onToggle, children }: { p: FeedPr; open: bool
           </div>
           <div className="ghpr-l2">
             <span>{prRef(p.link) ?? `${p.repo} #${p.number}`}</span>
+            {s && <span className={`ghpr-stage ${draft ? "draft" : "ready"}`}>{draft ? "Draft" : "Ready for review"}</span>}
+            {s?.qa && <span className={`ghpr-qa qa-${s.qa.state}`} title={s.qa.label}>{s.qa.label}</span>}
             <span>{p.author} opened {ago(p.created_at ?? p.updated_at)}</span>
             <Ci p={p} />
             {faces.length > 0 && (

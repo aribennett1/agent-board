@@ -3733,6 +3733,11 @@ table.tasks .nudge-box .composer-actions { display: flex; align-items: center; g
 .ghpr-ci.ok { color: var(--c-166534); }
 .ghpr-ci.bad { color: var(--high-text); }
 .ghpr-ci.wait { color: var(--warn-text); }
+.ghpr-stage { font-weight: 600; }
+.ghpr-stage.draft { color: var(--muted, #6b7280); }
+.ghpr-qa.qa-passed { color: var(--c-166534); }
+.ghpr-qa.qa-findings { color: var(--high-text); }
+.ghpr-qa.qa-stale, .ghpr-qa.qa-none { color: var(--warn-text); }
 .ghpr-cmts { display: flex; align-items: center; gap: 4px; color: var(--muted); white-space: nowrap; }
 .ghpr-cmt { width: 14px; height: 14px; }
 .ghpr-open { font-size: 11px; font-weight: 700; color: var(--high-text); background: var(--high-bg); border: 1px solid var(--high-line); border-radius: 99px; padding: 0 6px; }

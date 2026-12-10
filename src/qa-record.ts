@@ -65,6 +65,21 @@ export function parseQaRecord(v: unknown): Parsed<QaRecord> {
   return { ok: true, value: { repo, pr, sha: o.sha.toLowerCase(), verdict: o.verdict as QaRecord['verdict'], criteria } };
 }
 
+export const QA_PASS_USAGE = 'ab qa-record --bot QA --pass|--fail <repo>#<pr> <head sha> [--note "one short line"]   (repo: rows-backend or ROWSHR/rows-backend, or the PR link in place of <repo>#<pr>)';
+const PR_REF = /^(?:([\w.-]+)\/)?([\w.-]+)#(\d+)$/;
+const PR_LINK = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)\/?$/;
+
+/**
+ * The short form of a QA result: `--pass` (verdict approve) or `--fail` (request_changes) for one PR head, stored as one criterion, qa-review.
+ * It is the same row ab qa-record's JSON writes, so a full review's JSON for the same sha refines it; My PRs reads "QA passed at <sha>" from it.
+ */
+export function parseQaShort(ref: string | undefined, sha: string | undefined, pass: boolean, note?: string): Parsed<QaRecord> {
+  const m = PR_REF.exec(ref ?? '') ?? PR_LINK.exec(ref ?? '');
+  if (!m) return { ok: false, error: 'qa-record: the PR must look like rows-backend#2354, ROWSHR/rows-backend#2354 or its https://github.com/<owner>/<repo>/pull/<n> link' };
+  const owner = m[1] || 'ROWSHR', name = m[2], pr = Number(m[3]);
+  return parseQaRecord({ repo: `${owner}/${name}`, pr, sha, verdict: pass ? 'approve' : 'request_changes', criteria: [{ id: 'qa-review', pass, ...(note === undefined ? {} : { note }) }] });
+}
+
 export function parseQaEscape(v: unknown): Parsed<QaEscape> {
   const h = head(v, ['repo', 'pr', 'approved_sha', 'found_by', 'found_sha', 'ref', 'summary', 'criterion'], 'qa-escape');
   if (!h.ok) return h;

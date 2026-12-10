@@ -280,8 +280,10 @@ const STATUS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
 const STATUS_CONCURRENCY = 6;
 const QA_REPOS = new Set(['rows-backend']);
 
-export const qaRecordsOf = (repoFull: string, pr: number) => withTelemetryDb((t) =>
-  t.prepare('SELECT sha, verdict, MAX(recorded_at) AS at FROM qa_reviews WHERE repo = ? AND pr = ? GROUP BY sha').all(repoFull, pr) as { sha: string; verdict: string | null; at: string }[]) ?? [];
+/** QA's recorded reviews of a PR, one per head sha (newest recorded_at, with its verdict); undefined when the telemetry store is off or unreadable. */
+export const qaRecordsIfKnown = (repoFull: string, pr: number) => withTelemetryDb((t) =>
+  t.prepare('SELECT sha, verdict, MAX(recorded_at) AS at FROM qa_reviews WHERE repo = ? AND pr = ? GROUP BY sha').all(repoFull, pr) as { sha: string; verdict: string | null; at: string }[]);
+export const qaRecordsOf = (repoFull: string, pr: number) => qaRecordsIfKnown(repoFull, pr) ?? [];
 
 /** The inputs of classifyPr for one Others' PR: the row, GitHub's detail and what the board knows of QA. */
 export function statusFacts(row: Json, pr: Json, me: string, qa: { drafts: Json[]; ledger: { last_sha: string; skipped: number } | undefined; records: { sha: string; at: string }[] }): PrFacts {

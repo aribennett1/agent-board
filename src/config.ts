@@ -63,7 +63,7 @@ export function loadWebhookConfig(env: Env = process.env): WebhookConfig | null 
   return { url, auth };
 }
 
-export type ReviewPushConfig = { enabled: boolean; /** src/pr-opened-watch.ts: AB_PR_OPENED_WATCH=0 turns it off. */ openedEnabled: boolean; repo: string; login: string; everyMs: number; agentId: string };
+export type ReviewPushConfig = { enabled: boolean; /** src/pr-opened-watch.ts: AB_PR_OPENED_WATCH=0 turns it off. */ openedEnabled: boolean; /** src/pr-ready-watch.ts: AB_PR_READY_WATCH=0 turns it off. */ readyEnabled: boolean; repo: string; login: string; everyMs: number; agentId: string };
 
 /** Teammate-PR push watcher: AB_REVIEW_PUSH_WATCH=0 turns it off; repo, reviewer login, interval (minutes) and QA agent id are overridable. */
 export function loadReviewPushConfig(env: Env = process.env): ReviewPushConfig {
@@ -72,6 +72,7 @@ export function loadReviewPushConfig(env: Env = process.env): ReviewPushConfig {
   return {
     enabled: env.AB_REVIEW_PUSH_WATCH?.trim() !== '0',
     openedEnabled: env.AB_PR_OPENED_WATCH?.trim() !== '0',
+    readyEnabled: env.AB_PR_READY_WATCH?.trim() !== '0',
     repo: env.AB_REVIEW_PUSH_REPO?.trim() || 'ROWSHR/rows-backend',
     login: env.AB_REVIEW_PUSH_LOGIN?.trim() || 'aribennett1',
     everyMs: Math.round(mins * 60_000),

@@ -23,7 +23,8 @@ export type FeedPr = {
   who: string;
   state: "draft" | "ready" | "approved" | "changes requested";
   ci: "passing" | "failing" | "pending" | "none";
-  checks?: { passed: number; failed: number; pending: number; failing: string[] };
+  /** queued / queued_since: check runs GitHub has not handed to a runner yet, and the oldest one's start time. */
+  checks?: { passed: number; failed: number; pending: number; failing: string[]; queued?: number; queued_since?: string | null };
   reviews?: number;
   labels?: FeedLabel[];
   comments?: number;

@@ -189,3 +189,36 @@ describe("My PRs: who is it waiting on", () => {
     vi.unstubAllGlobals();
   });
 });
+
+describe("My PRs: stage, QA line and CI queue", () => {
+  const draftPr = (n: number, st: Partial<MyPrStatus>, extra: Partial<FeedPr> = {}) => pr(n, status({ stage: "draft", ...st }), { state: "draft", ...extra });
+
+  it("shows the stage as a word: Draft for a draft, Ready for review otherwise", () => {
+    render(<MyPrs items={[draftPr(30, {}), pr(31, status())]} meta={ok} />);
+    expect(document.querySelector('[data-pr="widgets/30"] .ghpr-stage')?.textContent).toBe("Draft");
+    expect(document.querySelector('[data-pr="widgets/31"] .ghpr-stage')?.textContent).toBe("Ready for review");
+  });
+
+  it("shows the QA line: passed at a short sha, findings, or no review", () => {
+    const q = (qa: MyPrStatus["qa"]) => draftPr(32, { qa, blockers: [{ who: "qa", label: "QA passed at abc1234: QA marks it ready" }] });
+    const { unmount } = render(<MyPrs items={[q({ state: "passed", sha: "abc1234", label: "QA passed at abc1234" })]} meta={ok} />);
+    const chip = document.querySelector('[data-pr="widgets/32"] .ghpr-qa')!;
+    expect([chip.textContent, chip.className]).toEqual(["QA passed at abc1234", "ghpr-qa qa-passed"]);
+    expect(document.querySelector('[data-pr="widgets/32"] .mypr-wait')?.textContent).toBe("QA");
+    unmount();
+    render(<MyPrs items={[q({ state: "findings", sha: "abc1234", label: "QA found issues at abc1234" })]} meta={ok} />);
+    expect(document.querySelector('[data-pr="widgets/32"] .ghpr-qa')?.className).toContain("qa-findings");
+    cleanup();
+    render(<MyPrs items={[pr(33, status())]} meta={ok} />);
+    expect(document.querySelector('[data-pr="widgets/33"] .ghpr-qa')).toBeNull();
+  });
+
+  it("CI shows how long a check has been queued instead of a bare pending dot", () => {
+    const since = new Date(Date.now() - 160 * 60_000).toISOString();
+    render(<MyPrs items={[draftPr(34, { blockers: [{ who: "ci", label: "CI queued 2h 40m" }] }, { ci: "pending", checks: { passed: 2, failed: 0, pending: 1, failing: [], queued: 1, queued_since: since } })]} meta={ok} />);
+    const ci = document.querySelector('[data-pr="widgets/34"] .ghpr-ci')!;
+    expect(ci.textContent).toBe("● 2/3 · queued 2h 40m");
+    expect(document.querySelector('[data-pr="widgets/34"] .mypr-wait')?.textContent).toBe("CI");
+  });
+});
+

@@ -27,6 +27,7 @@ export const WAKE_OF: Record<string, WakeKind> = {
   'pr.attention': 'act', // changes requested, open human threads, failing checks
   'pr.review_push': 'act', // new commits on a PR QA reviews: refresh the draft review
   'pr.opened': 'act', // one of Eric's PRs was opened (or reopened): QA reviews it
+  'pr.ready_check': 'act', // one of Eric's drafts may be ready now (its checks went green, or its base PR merged): QA marks it ready or says what blocks it
   'slack.reply': 'act', // a reply in a product thread
   'board.nudge': 'act', // Eric pressed Nudge
   'resource.alert': 'act', // untracked: triage, no per-item proof exists
@@ -38,7 +39,7 @@ export const WAKE_OF: Record<string, WakeKind> = {
 };
 
 /** Events whose `text` is the script's own summary (Eric's words in `text` are never touched). */
-const TEXT_WAKES = new Set(['pr.watch', 'pr.review_push', 'pr.opened', 'resource.alert']);
+const TEXT_WAKES = new Set(['pr.watch', 'pr.review_push', 'pr.opened', 'pr.ready_check', 'resource.alert']);
 
 export const wakeOf = (p: Json): WakeKind => WAKE_OF[String(p?.event)] ?? 'act';
 

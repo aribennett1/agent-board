@@ -45,6 +45,19 @@ const fakeGh = (mine: any[], others: any[], gates: Record<number, any> = {}): Gh
 const isStatusCall = (c: string[]) => c.some((a) => a.startsWith('query=') && a.includes('timelineItems'));
 const NOW = () => new Date('2026-11-26T17:41:00Z');
 
+test('normalizePr counts queued check runs and keeps the oldest queued start time; a running check is pending but not queued', () => {
+  const roll = (nodes: any[]) => ({ commits: { nodes: [{ commit: { statusCheckRollup: { state: 'PENDING', contexts: { nodes } } } }] } });
+  const p = normalizePr(prNode(8, roll([
+    { __typename: 'CheckRun', name: 'test', status: 'QUEUED', conclusion: null, startedAt: '2026-11-26T14:00:00Z' },
+    { __typename: 'CheckRun', name: 'lint', status: 'QUEUED', conclusion: null, startedAt: '2026-11-26T13:00:00Z' },
+    { __typename: 'CheckRun', name: 'Bugbot', status: 'IN_PROGRESS', conclusion: null, startedAt: '2026-11-26T12:00:00Z' },
+    { __typename: 'CheckRun', name: 'gate', status: 'COMPLETED', conclusion: 'SUCCESS', startedAt: '2026-11-26T11:00:00Z' },
+  ])), 'aribennett1');
+  assert.deepEqual([p.ci, p.checks.pending, p.checks.queued, p.checks.queued_since, p.checks.passed], ['pending', 3, 2, '2026-11-26T13:00:00Z', 1]);
+  const none = normalizePr(prNode(9, roll([{ __typename: 'CheckRun', name: 'test', status: 'IN_PROGRESS', conclusion: null }])), 'aribennett1');
+  assert.deepEqual([none.checks.queued, none.checks.queued_since], [0, null]);
+});
+
 test('normalizePr keeps labels, comment count, lines, checks, review state, unresolved comments and the description', () => {
   const p = normalizePr(prNode(5, { reviewRequests: { nodes: [{ requestedReviewer: { __typename: 'User', login: 'aribennett1' } }] } }), 'aribennett1');
   assert.equal(p.repo, 'rows-backend');

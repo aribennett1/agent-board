@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { isCleared, isStatement, noteOf } from './card-lifecycle.ts';
 import { isSlackDraft } from './slack-draft.ts';
-import { qaRecordsOf } from './feed.ts';
+import { qaRecordsIfKnown, qaRecordsOf } from './feed.ts';
 import { classifyAllMine, PR_STALLED_AFTER_MS, type MyPrCard, type MyPrCtx, type MyPrRow, type MyPrStatus } from './my-pr-status.ts';
 import { readPrNotes, prKey } from './pr-note.ts';
 import { shaCovers } from './pr-status.ts';
@@ -105,7 +105,8 @@ function mergedSet(db: DatabaseSync): Set<string> {
 }
 
 /** Every open PR of Eric's with `my_status` (src/my-pr-status.ts). `stages` are the Planner glance rows, `others` the rest of the feed (for stacked PRs). */
-export function withMyStatus(db: DatabaseSync, b: Json, mine: Json[], others: Json[], stages: Json[], now: Date): Json[] {
+/** `qaRecords` is a test hook: QA's recorded reviews of a PR, or undefined when they are unknown (the QA line and blocker are then left out). */
+export function withMyStatus(db: DatabaseSync, b: Json, mine: Json[], others: Json[], stages: Json[], now: Date, qaRecords: (repoFull: string, pr: number) => MyPrCtx['qa'] = qaRecordsIfKnown): Json[] {
   if (!mine.length) return mine;
   const { decisions, cleared, replyTs, handled } = boardCardLookups(db, b.decisions);
   const notes = readPrNotes(db);
@@ -125,7 +126,7 @@ export function withMyStatus(db: DatabaseSync, b: Json, mine: Json[], others: Js
       touch: newest([...cards.filter(isEngineer).map((c) => c.at), stage?.last_bot_touch, wakes.get(`${row.repo}#${row.number}`.toLowerCase())]),
       note: notes.get(prKey(row.repo_full, row.number)),
       followUp: followUpOf(db, row, cards, now),
-      qa: qaRecordsOf(row.repo_full, row.number),
+      qa: qaRecords(row.repo_full, row.number),
       merged: (n) => mergedPrs.has(`${row.repo_full}#${n}`),
     };
   };

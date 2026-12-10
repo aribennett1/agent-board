@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { openReadOnly, runReport, telemetryHealthJson } from '../src/telemetry-reports.ts';
 import { writeFileSync } from 'node:fs';
-import { parseQaEscape, parseQaFinding, parseQaRecord } from '../src/qa-record.ts';
+import { parseQaEscape, parseQaFinding, parseQaRecord, parseQaShort } from '../src/qa-record.ts';
 
 const AB = join(fileURLToPath(new URL('..', import.meta.url)), 'bin', 'ab.mjs');
 let dir = '';
@@ -279,4 +279,27 @@ test('qa-survival report: stage counts, recall on known bugs, transitions, contr
   const cli = spawnSync(process.execPath, [join(fileURLToPath(new URL('..', import.meta.url)), 'bin', 'telemetry-report.mjs'), 'qa-survival', '--days', '7'], { encoding: 'utf8', env: { ...process.env, TELEMETRY_DB: dbPath, NODE_OPTIONS: '--disable-warning=ExperimentalWarning' } });
   assert.equal(cli.status, 0, cli.stderr);
   assert.match(cli.stdout, /post_unconfirmed/);
+});
+
+test('short form: --pass records an approve at the sha as one qa-review criterion; --fail records request_changes; a re-run updates; the JSON form still works', () => {
+  const pass = ab(['qa-record', '--bot', 'QA', '--pass', 'rows-backend#2354', 'BD729B8', '--note', 'no findings']);
+  assert.equal(pass.code, 0);
+  assert.deepEqual([pass.out.repo, pass.out.pr, pass.out.sha, pass.out.verdict, pass.out.criteria], ['ROWSHR/rows-backend', 2354, 'bd729b8', 'approve', 1]);
+  assert.deepEqual(q('SELECT repo, pr, sha, criterion, pass, note, verdict FROM qa_reviews').map((r) => ({ ...r })), [{ repo: 'ROWSHR/rows-backend', pr: 2354, sha: 'bd729b8', criterion: 'qa-review', pass: 1, note: 'no findings', verdict: 'approve' }]);
+  const again = ab(['qa-record', '--bot', 'QA', '--pass', 'ROWSHR/rows-backend#2354', 'bd729b8']);
+  assert.equal(again.out.updated, 1);
+  const fail = ab(['qa-record', '--bot', 'QA', '--fail', 'https://github.com/ROWSHR/rows-backend/pull/2361', '4b3523b3c']);
+  assert.deepEqual([fail.code, fail.out.verdict], [0, 'request_changes']);
+  assert.deepEqual(q("SELECT pass FROM qa_reviews WHERE pr = 2361").map((r) => ({ ...r })), [{ pass: 0 }]);
+  assert.equal(ab(['qa-record', '--bot', 'QA', JSON.stringify(review())]).code, 0);
+});
+
+test('short form: a bad PR, sha or note exits 2 with the expected syntax and records nothing', () => {
+  for (const args of [['--pass', 'rows-backend', 'abc1234'], ['--pass', 'rows-backend#2354'], ['--pass', 'rows-backend#2354', 'nothex'], ['--pass', 'rows-backend#2354', 'abc1234', '--note', 'two\nlines']]) {
+    const r = ab(['qa-record', '--bot', 'QA', ...args]);
+    assert.equal(r.code, 2, args.join(' '));
+    assert.match(r.stderr, /ab qa-record --bot QA --pass\|--fail <repo>#<pr> <head sha>/);
+  }
+  assert.equal(q('SELECT count(*) AS n FROM qa_reviews')[0].n, 0);
+  assert.equal(parseQaShort('rows-backend#1', 'abc1234', true).ok, true);
 });

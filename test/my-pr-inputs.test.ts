@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { open } from '../src/db.ts';
 import { boardFeed } from '../src/ui-routes.ts';
+import { withMyStatus } from '../src/my-pr-inputs.ts';
 
 // What src/my-pr-inputs.ts reads from the board DB for My PRs. Synthetic data only (acme/app, ROWS-1).
 const T = Date.now();
@@ -95,4 +96,21 @@ test('a later answered Engineer card is no answer while Engineer\'s newer note w
   assert.deepEqual(p.map((b: any) => [b.label, b.link, !!b.from_note]), [['Waiting on product: Round half up or even?', nudge.slack.permalink, false]]);
   db.prepare('DELETE FROM pr_notes').run();
   assert.equal(status(db).blockers.some((b: any) => b.who === 'product'), false, 'without the note the later card answers');
+});
+
+test('QA records and merged PRs reach My PRs: a pass shows "QA passed at <sha>", no record makes QA a blocker, a merged PR clears "Wait for #n", and a push card is no hold', () => {
+  const db = seed([row()], []);
+  const wait = { id: 'w', title: 'Hold the stack until #1976 merges', question: 'Should the ready step wait for #1976?', group: 'ROWS-1', created_at: at(-9), options: [], answer: { answer: 'wait', answer_label: 'Wait for #1976 to merge', answered_at: at(-5) } };
+  const push = { id: 'push', title: 'Fix is ready to push', question: 'Push abc1234 and open the draft PR?', group: 'ROWS-1', created_at: at(-9), options: [], answer: { answer: 'push', answer_label: 'Push abc1234 and open the draft PR', answered_at: at(-5) } };
+  const b = { decisions: [wait, push] };
+  const mine = (qa: any) => (withMyStatus(db, b, [row()], [], [], new Date(T), () => qa)[0] as any).my_status;
+  const held = (st: any) => st.blockers.filter((x: any) => x.held).map((x: any) => x.label);
+  assert.deepEqual(held(mine(undefined)), ['You chose: Wait for #1976 to merge'], 'unmerged: the wait holds; the push card never does');
+  assert.equal(mine(undefined).qa, undefined, 'unknown QA records: no QA line');
+  const none = mine([]);
+  assert.deepEqual([none.qa.state, none.blockers.find((x: any) => x.who === 'qa').label], ['none', 'QA has no review of abc1234 on record']);
+  const pass = mine([{ sha: 'abc1234', verdict: 'approve', at: at(-1) }]);
+  assert.deepEqual([pass.qa.state, pass.qa.label, pass.blockers.some((x: any) => x.who === 'qa' && /no review/.test(x.label))], ['passed', 'QA passed at abc1234', false]);
+  db.prepare("INSERT INTO pr_merged_seen (repo, pr, branch, merged_at) VALUES ('acme/app', 1976, 'x/y', ?)").run(at(-6));
+  assert.deepEqual(held(mine(undefined)), [], 'the merged PR clears the hold, the card staying open or not');
 });

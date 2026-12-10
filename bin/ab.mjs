@@ -248,6 +248,10 @@
 //                                                      criteria: 1 to 50, unique ids (letters, digits, - _ .); unknown fields refused. One row per criterion,
 //                                                      idempotent per (repo, pr, sha, criterion): a re-run updates pass, note and the review's verdict.
 //                                                      Bad input: exit 2 with the expected shape; telemetry store unavailable or off: exit 1, nothing recorded.
+//   ab qa-record --bot QA --pass|--fail <repo>#<pr> <head sha> [--note "one short line"]
+//                                                      The short form of the same record: one criterion, qa-review, with verdict approve (--pass) or request_changes (--fail).
+//                                                      <repo>#<pr> is rows-backend#2354 or ROWSHR/rows-backend#2354 (or the PR link). My PRs shows "QA passed at <sha>" from it,
+//                                                      and the ready check (event pr.ready_check) tells QA to mark a draft ready only if it passed at the current head.
 //                                                      -> {"ok","repo","pr","sha","verdict","criteria","inserted","updated"}
 //   ab spike-verdict --bot "Grok Bot" '<json>' | ab spike-verdict --bot "Grok Bot" < verdict.json
 //                                                      Grok Bot's verdict on a box resource alert (temporary spike or real problem), stored in telemetry.db (table spike_verdicts).
@@ -369,7 +373,7 @@ import { confirmPost, postedLine } from "../src/bot-posts.ts";
 import { noticeTitle, noticeTitleError } from "../src/first-sentence.ts";
 import { dismissNote, noteError, NOTE_USAGE, postNote, restoreNote } from "../src/page-notes.ts";
 import { parseSpikeVerdict, saveSpikeVerdict, SPIKE_VERDICT_USAGE } from "../src/spike-verdict.ts";
-import { importQaFindings, parseQaEscape, parseQaFinding, parseQaRecord, QA_ESCAPE_USAGE, QA_FINDING_USAGE, QA_RECORD_USAGE, saveQaEscape, saveQaFinding, saveQaRecord } from "../src/qa-record.ts";
+import { importQaFindings, parseQaEscape, parseQaFinding, parseQaRecord, parseQaShort, QA_ESCAPE_USAGE, QA_FINDING_USAGE, QA_PASS_USAGE, QA_RECORD_USAGE, saveQaEscape, saveQaFinding, saveQaRecord } from "../src/qa-record.ts";
 import { turnHooks } from "../src/telemetry-turns.ts";
 import { sectionBytes, cardBlockBytes } from "../src/telemetry-exec.ts";
 import { migratePrNotes, parsePrNote, savePrNote } from "../src/pr-note.ts";
@@ -1891,11 +1895,18 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   // QA's review record, kept in telemetry.db (not the board): per-criterion results per review, escapes, and the finding survival log. Strict input, idempotent upserts.
   const bot = flag(args, "--bot") ?? process.env.AGENT_BOT;
   const importFile = cmd === "qa-finding" ? flag(args, "--import") : undefined;
+  // Short form: ab qa-record --bot QA --pass|--fail <repo>#<pr> <sha> [--note "..."] (src/qa-record.ts parseQaShort).
+  const shortVerdict = cmd === "qa-record" ? ["--pass", "--fail"].find((f) => args.includes(f)) : undefined;
+  if (shortVerdict) args.splice(args.indexOf(shortVerdict), 1);
+  const shortNote = shortVerdict ? flag(args, "--note") : undefined;
   const [parse, USAGE] = { "qa-record": [parseQaRecord, QA_RECORD_USAGE], "qa-escape": [parseQaEscape, QA_ESCAPE_USAGE], "qa-finding": [parseQaFinding, QA_FINDING_USAGE] }[cmd];
   if (!BOARD_BOTS.has(bot)) die(2, cmd + ": usage: ab " + cmd + " --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> '" + USAGE + "' (or the JSON on stdin)" + (importFile === undefined && cmd === "qa-finding" ? " or --import <finding-log.jsonl>" : ""));
   let lines = ""; let parsed;
   if (importFile !== undefined) { try { lines = fs.readFileSync(importFile, "utf8"); } catch (e) { die(2, cmd + ": cannot read --import file " + importFile + " (" + String(e.code ?? e.message).slice(0, 60) + ")"); } }
-  else {
+  else if (shortVerdict) {
+    parsed = parseQaShort(args[0], args[1], shortVerdict === "--pass", shortNote);
+    if (!parsed.ok) die(2, parsed.error + "; expected " + QA_PASS_USAGE);
+  } else {
     const text = args[0] && args[0].trim().startsWith("{") ? args[0] : fs.readFileSync(0, "utf8");
     let json; try { json = JSON.parse(text); } catch (e) { die(2, cmd + ": input is not valid JSON (" + e.message + "); expected " + USAGE); }
     parsed = parse(json);
