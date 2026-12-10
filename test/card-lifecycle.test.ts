@@ -108,12 +108,12 @@ const FIXTURES: Record<CardKind, Fixture> = {
   },
   push: {
     key: 'decision:engineer-push-79', uid: 'decision:engineer-push-79', card: card('engineer-push-79'),
-    raise: (db, v) => ab(db, 'raise', '--bot', 'Engineer', JSON.stringify({
+    raise: (db, v) => (ab(db, 'stamp', 'rows-backend#79', v === 1 ? 'abc1234' : 'def5678'), ab(db, 'raise', '--bot', 'Engineer', JSON.stringify({
       ...base('engineer-push-79', v, { group: 'rows-backend#79', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/79' }),
       title: v === 1 ? 'Push the fix to PR 79' : 'Push the smaller fix to PR 79',
       question: v === 1 ? 'Push the fix to the PR 79 branch?' : 'Push the smaller fix to the PR 79 branch?',
       options: [{ id: 'push', label: 'Push it' }, { id: 'hold', label: 'Hold' }], sha: v === 1 ? 'abc1234' : 'def5678',
-    })),
+    }))),
     note: () => writtenAnswer('engineer-push-79', 'Squash it first.'),
   },
   assistant: {

@@ -358,6 +358,7 @@ import { afterError, allRaiseProblems, groupLinkError, optionsShapeError, lintRa
 import { detailKeyOf, isItemKey, parseSayRef } from "../src/item-keys.ts";
 import { rulesMarkdown } from "../src/bot-rules.ts";
 import { raiseError } from "../src/card-errors.ts";
+import { hiddenCardIds } from "../src/notice-card-ids.ts";
 import { BUILD_KINDS, buildCard, cardSchema, slackDraftCard } from "../src/card-builders.ts";
 import { TERMINAL_TAIL } from "../src/card-lifecycle.ts";
 
@@ -505,13 +506,14 @@ const structuredErrors = (code, msg, rule, others) => {
   const rest = String(msg).split("\nab: ").slice(1).filter((l) => !/^ALSO fix|^- \[/.test(l));
   return [raiseError(rule, first), ...rest.map((m) => raiseError(rule, m)), ...others.map(([r, m]) => raiseError(r, m))];
 };
+let refusalErrors = null; // structured errors a non-raise refusal sets just before die (refuseHiddenCardIds)
 const die = (code, msg, rule) => {
   // Every refusal gets a code: a bare usage refusal is "usage_<cmd>" in telemetry and in the JSON error, never unclassified.
   const tag = rule ?? (code === 2 ? "usage_" + String(cmd ?? "none").replace(/[^\w-]/g, "") : null);
   const others = rule ? otherRaiseProblems(rule, msg) : [];
   if (others.length) msg += "\nab: ALSO fix on this same card before you retry (" + others.length + " more):" + others.map(([r, m]) => "\nab: - [" + r + "] " + m).join("");
   const raiseFamily = RAISE_CMDS.includes(cmd) && tag;
-  const errors = raiseFamily ? structuredErrors(code, msg, tag, others) : null;
+  const errors = raiseFamily ? structuredErrors(code, msg, tag, others) : refusalErrors;
   if (CHECK_ONLY) { console.error("ab: " + msg); console.log(JSON.stringify({ ok: false, check: true, rule: rule ?? null, error: msg, ...(errors ? { errors } : {}) })); process.exit(code === 0 ? 0 : 1); }
   // A blocked card (refused twice; Grok Bot already woken) fails again: refuse at once, terminal, no second wake or notice.
   if (rule && raiseFamily && !LEGACY_STRIKES && cardBlocked()) {
@@ -528,7 +530,7 @@ const die = (code, msg, rule) => {
   // Deterministic refusal facts for telemetry (class, field path, quiet first strike or escalation, payload hash): no message text.
   if (errors) cliObserve({ meta: { error_class: errors[0].class, error_field: errors[0].field, error_count: errors.length, escalated: !!rule && !quiet, payload_hash: payloadHash ?? undefined } });
   if (rule && !quiet) refusalWake(msg, rule);
-  if (raiseFamily) rememberRefusedPayload();
+  if (raiseFamily && rule !== "unstamped_commit") rememberRefusedPayload();   // unstamped_commit depends on the board's stamp, not the payload: the same payload is right after ab stamp
   console.error("ab: " + msg);
   if (quiet) console.error("ab: " + (TERMINAL_RULES.has(rule) ? TERMINAL_QUIET : QUIET_TAIL));
   else if (rule && (code === 2 || TERMINAL_RULES.has(rule))) refusalNotice(msg, rule);
@@ -776,7 +778,15 @@ const tombstones = () => sql().prepare("SELECT json FROM ui_tombstones ORDER BY 
 // The latest tombstone line for id (a clear {id, reason, at, card?} or a restore marker {id, restored, at}), or undefined.
 const lastTomb = (id) => tombstones().filter((t) => t.id === id).pop();
 // A card id the board knows: on the board (open or answered) or archived. Used by repeat_of.
-const cardKnown = (b, id) => b.decisions.some((x) => x.id === id) || Boolean(sql().prepare("SELECT 1 FROM archive_cards WHERE card_id = ?").get(id));
+const inArchive = (id) => Boolean(sql().prepare("SELECT 1 FROM archive_cards WHERE card_id = ?").get(id));
+const cardKnown = (b, id) => b.decisions.some((x) => x.id === id) || inArchive(id);
+// ab say / notify / note refuse text that names a bot card id Eric cannot see waiting on him (hidden, stale, answered, cleared, archived, unknown): src/notice-card-ids.ts.
+function refuseHiddenCardIds(label, b, ...texts) {
+  const bad = hiddenCardIds(texts, b, (id) => { const t = lastTomb(id); return t && !t.restored ? "cleared" : inArchive(id) ? "archived" : null; });
+  if (!bad.length) return;
+  refusalErrors = bad.map((x) => raiseError("card_not_open", "card " + x.id + " is not open: " + x.why));
+  dieRefuse(2, label + ": the text names " + bad.length + " card id" + (bad.length > 1 ? "s" : "") + " Eric cannot see waiting on him: " + bad.map((x) => x.id + " (" + x.why + ")").join("; ") + ". Remove " + (bad.length > 1 ? "them" : "it") + " or name the open card that replaces it.", "card_not_open");
+}
 async function served() {
   if (process.env.AB_NO_SERVER) return null;
   try { const r = await fetch(URL_ + "/__ab/board?view=all", { cache: "no-store" }); return r.ok ? await r.json() : null; } catch { return null; }
@@ -1128,12 +1138,13 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
       return row && isItemKey(row.item_key) ? row.item_key : null;
     } catch { return null; }
   }
-  if (CHECK_ONLY) refuseUnknownSayCard(load(true).b);
+  if (CHECK_ONLY) { const cb = load(true).b; refuseUnknownSayCard(cb); refuseHiddenCardIds(sayCmd, cb, sayText, sayTitle); }
   if (CHECK_ONLY) { console.log(JSON.stringify({ ok: true, check: true, chars: text.length, note: "passes the " + sayCmd + " rules; nothing written. Run the same command without --check to post." })); process.exit(0); }
   await requireSameLiveDb(load(true).b);
   lock();
   const f = load();
   refuseUnknownSayCard(f.b);
+  refuseHiddenCardIds(sayCmd, f.b, sayText, sayTitle);
   const at = new Date().toISOString();
   const title = noticeTitle(text, sayTitle) || null;
   let id;
@@ -1173,6 +1184,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (bad) dieRefuse(2, bad.error + "\n" + NOTE_USAGE, bad.rule);
   const linkErr = cardTicketLinkError({ text: note.body, title: note.title });
   if (linkErr) dieRefuse(2, "note: " + linkErr, "ticket_link");
+  refuseHiddenCardIds("note", load(true).b, noteBody, noteTitle);
   if (CHECK_ONLY) { console.log(JSON.stringify({ ok: true, check: true, chars: note.body.length, note: "passes the note rules; nothing written. Run the same command without --check to post." })); process.exit(0); }
   await requireSameLiveDb(load(true).b);
   lock();

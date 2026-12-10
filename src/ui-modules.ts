@@ -34,6 +34,7 @@ export const priorDecision = topics.priorDecision;
 export const needsYou = visibility.needsYou;
 export const staleContext = triage.staleContext;
 export const sameSha = triage.sameSha;
+export const cardStale = triage.cardStale;
 export const choiceText = delivery.choiceText;
 export const slug = messages.slug;
 export const prPath = others.prPath;

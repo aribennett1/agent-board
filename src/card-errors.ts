@@ -10,7 +10,7 @@ export type RaiseError = { code: string; class: ErrorClass; field: string; messa
 
 const TERMINAL = new Set(['answered', 'answered_note_unchanged', 'cleared', 'archived', 'identical_resubmit', 'card_blocked', 'duplicate_question']);
 const FORMAT = new Set(['long_paragraph', 'bad_context', 'no_context', 'vague_question', 'no_question', 'bad_title', 'raw_ticket_text', 'ticket_link',
-  'missing_diagram', 'bad_svg', 'bulk_options', 'no_after', 'no_finding_context']);
+  'missing_diagram', 'bad_svg', 'bulk_options', 'no_after', 'no_finding_context', 'card_not_open']);
 const TRANSIENT = new Set(['not_posted', 'lock_timeout']);
 
 export const errorClass = (code: string): ErrorClass => TERMINAL.has(code) ? 'terminal' : FORMAT.has(code) ? 'format' : TRANSIENT.has(code) ? 'transient' : 'structural';
@@ -24,7 +24,7 @@ const FIELD: Record<string, string> = {
   link_mismatch: 'card_ref', bad_details: 'details', bad_slack_draft: 'slack', use_slack_draft: 'options', review_card_needs_pr: 'group',
   unknown_repeat_of: 'repeat_of', nothing_to_answer: 'what_happens_after', ticket_link: 'context', not_object: '$', unknown_field: '$',
   bad_flag: '$', bad_triage: 'glance', post_approval_fields: 'post_text', edit_card_fields: 'current_text', no_finding_context: 'post_comments',
-  assistant_fields: '$', assistant_misuse: 'section', video_in_json: 'video', bad_video: 'video', not_posted: '$',
+  card_not_open: 'text', unstamped_commit: 'sha', assistant_fields: '$', assistant_misuse: 'section', video_in_json: 'video', bad_video: 'video', not_posted: '$',
 };
 
 const HINT: Record<string, string> = {
@@ -49,6 +49,8 @@ const HINT: Record<string, string> = {
   vague_question: 'Name the thing in plain words instead of it / this / that.',
   missing_diagram: 'Add an svg diagram of the flow or timeline.',
   ticket_link: 'Write ticket and PR mentions as markdown links.',
+  unstamped_commit: 'Run hooks/bin/ci for that commit, then ab stamp <group> <sha>, then raise the push card again; nothing was written.',
+  card_not_open: 'Remove the id, or name the open card that replaces it (ab decisions lists them); a notice may only name a card Eric can see waiting.',
 };
 
 /** The field path a refusal message names ("question has a paragraph…", "glance.outcomes.push has…", "details[2]…"), else the rule's field. */

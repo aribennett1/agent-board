@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { cardStale } from './ui-modules.ts';
 import { cardNamesComment, PRC_ID } from './pr-comment-card.ts';
 import { githubDraftOf, isPrCommentPlaceholder, reraise, retireAnswerAsks, TERMINAL_TAIL } from './card-lifecycle.ts';
 import { applyCodeFences } from './code-fences.ts';
@@ -588,6 +589,17 @@ export const isPushCard = (d: any) => {
   if (/\bpush[\s-]+hold\b/i.test(text)) return false;
   return /\bpush(?:ed)?\b/i.test(text) && (/^(?:pr|mypr):/i.test(d.group ?? "") || /#\d+|\bpr\b|\bbranch\b|\bcommit\b|\bpush\s+(?:it|now|this|the|fixes|to)\b/i.test(text));
 };
+
+/** A push card names a commit; one that is not the group's stamped SHA (or whose PR head moved) is hidden as stale the moment it lands (cardStale), so
+ * it is refused before anything is written: Eric must never be told of a card he cannot see (Engineer push cards, Dec 9-11 2026). */
+export function unstampedPushError(d: any, b: any): string | null {
+  if (!isPushCard(d) || isBlank(d.group) || isBlank(d.sha)) return null;
+  const sha = d.sha.trim().slice(0, 9), stamp = b?.stamps?.[d.group];
+  const fix = ' Once they pass, run ab stamp ' + d.group + ' <sha> and raise the push card again. Nothing was written.';
+  if (!stamp) return 'commit ' + sha + " isn't stamped; run the local checks first (hooks/bin/ci)." + fix;
+  const stale = cardStale(d, { stamps: b.stamps, heads: b.heads });
+  return stale.stale ? 'commit ' + sha + " isn't stamped (" + stale.reason + '); run the local checks first (hooks/bin/ci).' + fix : null;
+}
 export const BOT_ID_PREFIX: Record<string, string> = { Planner: "planner-", QA: "qa-", Engineer: "engineer-", "dr eggbot": "eggbot-", "Grok Bot": "grok-" };
 export function prefixesFor(bot: any) {
   if (bot === "dr eggbot") return ["eggbot-", "dr-eggbot-"];
@@ -836,6 +848,8 @@ export function writeRaise(io: BoardIO, d: Json, o: RaiseOpts): RaiseOk | Fail {
     if (!('raised_by' in d) && k >= 0 && b.decisions[k].raised_by) d.raised_by = b.decisions[k].raised_by;
     const shape = raiseShapeError(d, o.cmd, o.statement);
     if (shape) return refuse(shape.rule, shape.msg);
+    const unstamped = unstampedPushError(d, b);
+    if (unstamped) return refuse('unstamped_commit', unstamped);
     if (o.dryRun) return { ok: true, d, stored: d, created: k < 0, unreadAnswers, updated_at: '' };
     if (o.video) d.video = o.video(d.id);
     else if (k >= 0 && typeof b.decisions[k].video === 'string') d.video = b.decisions[k].video;

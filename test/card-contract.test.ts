@@ -90,6 +90,7 @@ test('no refusal is unclassified: bad JSON gets not_json, and a bare usage refus
 test('Dec 9 pattern: four already-answered raises in four seconds. The first is a quiet terminal refusal; later ones are refused at once, one wake, one notice', () => {
   const db = fresh();
   const card = JSON.stringify(base({ id: 'engineer-pr-9001-push' , question: 'Push a1b2c3d to the vendor sync branch?', sha: 'a1b2c3d4e5', tier: 'quick' }));
+  assert.equal(ab(db, 'Engineer', ['stamp', '#9001', 'a1b2c3d4e5']).code, 0);
   assert.equal(ab(db, 'Engineer', ['raise', '--bot', 'Engineer', card]).code, 0);
   assert.equal(ab(db, 'Engineer', ['answer', 'engineer-pr-9001-push', 'two', '--by', 'app']).code, 0);
   const tries = [1, 2, 3, 4].map(() => ab(db, 'Engineer', ['raise', '--bot', 'Engineer', card]));
@@ -184,6 +185,9 @@ test('ab build push --worktree reads the sha from git; --raise posts the card; a
   assert.equal(dry.code, 0, dry.stderr);
   assert.equal(dry.json.card.sha, sha);
   assert.equal(boardCard(db, 'engineer-pr-9001-retry'), undefined, 'no --raise: nothing written');
+  assert.match(ab(db, 'Engineer', ['build', 'push', '--bot', 'Engineer', '--pr', '9001', '--topic', 'retry', '--worktree', repo, '--raise'], prose).stderr, /isn't stamped/);
+  assert.equal(boardCard(db, 'engineer-pr-9001-retry'), undefined, 'unstamped: refused, nothing written');
+  assert.equal(ab(db, 'Engineer', ['stamp', '#9001', sha]).code, 0);
   const posted = ab(db, 'Engineer', ['build', 'push', '--bot', 'Engineer', '--pr', '9001', '--topic', 'retry', '--worktree', repo, '--raise'], prose);
   assert.equal(posted.code, 0, posted.stderr);
   assert.equal(boardCard(db, 'engineer-pr-9001-retry').sha, sha);
