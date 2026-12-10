@@ -54,7 +54,7 @@ const HINT: Record<string, string> = {
   no_bot: 'Pass --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> once (or set AGENT_BOT); a card id with a bot prefix fills it on its own.',
   bad_bot: 'Use one of Planner, QA, Engineer, dr eggbot, Grok Bot, spelled exactly.',
   unstamped_commit: 'Run hooks/bin/ci for that commit, then ab stamp <group> <sha>, then raise the push card again; nothing was written. If the undo check flags it on purpose, raise ab build undo-pass instead.',
-  fix_reply_no_sha: 'Add fix_sha with the commit that holds the fix (the board posts the reply only once it is on the PR branch), or write {commit} in the text if the fix is not built yet.',
+  fix_reply_no_sha: 'Push the fix first: a reply may say "fixed" only with the commit that holds it. Add fix_sha with that commit (the board posts the reply only once it is on the PR branch), write {commit} in the text if the fix is not built yet (ab fix-sha fills it after the push), or reword so it does not claim a fix.',
   card_not_open: 'Remove the id, or name the open card that replaces it (ab decisions lists them); a notice may only name a card Eric can see waiting.',
   waiting_card_hidden: 'The card is not on his Home (see the reason): raise a fresh card for what you need from him (ab build), or reply with --status working or done.',
 };

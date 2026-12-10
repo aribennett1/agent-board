@@ -9,6 +9,8 @@ export const FIX_SHA_RE = /^[0-9a-f]{7,40}$/i;
 // {commit}, {sha}, {commit_sha}, {fix sha}, <commit>, <commit link once pushed> (engineer-prc-2374-4875894906, Dec 10 2026).
 const PLACEHOLDER = /\{(?:fix[_ ]?)?(?:commit|sha|hash)(?![a-z0-9])[a-z_ ]{0,40}\}|<(?:fix[_ ]?)?(?:commit|sha|hash)(?![a-z0-9])[a-z_ ]{0,40}>/gi;
 const CLAIM = /\b(?:done|fixed|addressed|resolved|pushed|committed|implemented)\b/gi;
+/** "covered in <sha>", "handled by the latest commit", "landed in the next push": a claim only when it points at a commit, so "covered in the docs" is not one. */
+const COVERED_IN = /\b(?:covered|handled|landed|included)\s+(?:in|by)\s+(?:(?:the|this|that|my|a)\s+)?(?:(?:latest|last|new|next|follow-?up)\s+)?(?:commit|push|patch|change|fix|\{commit\}|<commit>|(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b)/gi;
 const NOT_A_CLAIM_BEFORE = /(?:\b(?:not|never|no|isn't|wasn't|hasn't|haven't|won't|can't|cannot|nothing|to be|will be|would be|should be|once|when|until|if|before|after|get|gets|well)\b|n't)\W+(?:\w+\W+){0,2}$/i;
 const ADJECTIVE_USE = /^\s+(?:width|height|size|length|rate|number|point|price|amount|schedule|period|term|cost|salary|time|set|value|window|interval|delay|offset|order|position|fee|asset|date|days?|hours?|\d)/i;
 const SHA_IN_TEXT = /\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/i;
@@ -19,9 +21,9 @@ export const unfilledBlank = (text: string): string | null => OTHER_BLANK.exec(t
 export const hasPlaceholder = (text: string): boolean => new RegExp(PLACEHOLDER.source, 'i').test(text);
 export const shortSha = (sha: string): string => sha.slice(0, 7).toLowerCase();
 
-/** True when the text says the work is done ("Done", "Fixed in", "pushed", "addressed"). "Not fixed yet", "pushed back" and "once pushed" are not claims. */
+/** True when the text says the work is done ("Done", "Fixed in", "pushed", "addressed", "covered in <commit>"). "Not fixed yet", "pushed back" and "once pushed" are not claims. */
 export function claimsFix(text: string): boolean {
-  for (const m of text.matchAll(CLAIM)) {
+  for (const m of [...text.matchAll(CLAIM), ...text.matchAll(COVERED_IN)]) {
     const after = text.slice(m.index! + m[0].length);
     if (m[0].toLowerCase() === 'pushed' && /^\s+back\b/i.test(after)) continue;
     if (m[0].toLowerCase() === 'fixed' && ADJECTIVE_USE.test(after)) continue; // "a fixed width"
@@ -58,7 +60,7 @@ export function fixReplyError(d: any): string | null {
     if (typeof text !== 'string') return null;
     const r = resolveFix(text, sha, reply);
     if (r.needs && !r.sha && !hasPlaceholder(text)) {
-      return `${at}fix_sha needs a commit: this reply says the fix is done but names none. Add fix_sha "<commit sha>" (the board posts it only once that commit is on the PR branch), or write {commit} where the sha goes if the fix is not built yet`;
+      return `${at}fix_sha needs a commit: this reply says the fix is done but names none. Push the fix first, then add fix_sha "<commit sha>" (the board posts it only once that commit is on the PR branch), or write {commit} where the sha goes if the fix is not built yet`;
     }
     return null;
   };

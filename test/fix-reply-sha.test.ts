@@ -334,3 +334,18 @@ test("a failed Post followed by Don't post is left alone", async () => {
   assert.equal(e.bot.length, 0);
   assert.equal(g.posts().length, 0);
 });
+
+test('"Covered in the latest commit" is a fix claim for the board too: with a commit that is not on the PR branch nothing posts; once it is, it posts', async () => {
+  let onBranch = false;
+  const text = 'Covered in the latest commit: the narrow screen test is added.';
+  const g = ghFor({ compare: () => (onBranch ? AHEAD : new GhApiError('HTTP 404 Not Found', 404)) });
+  const e = setupReply(g, replyBoardCard({ fix_sha: SHA, options: [{ id: 'post', label: 'Post', post_text: text }, { id: 'skip', label: "Don't post" }] }));
+  assert.equal((await e.tap(text)).status, 200);
+  await e.app.githubSend.sweep();
+  assert.equal(g.posts().length, 0, 'never posted before the push');
+  assert.equal(e.cardNow().post_hold.reason, 'not_on_branch');
+  onBranch = true;
+  await e.app.githubSend.sweep();
+  assert.equal(g.posts().length, 1);
+  assert.match(JSON.parse(g.posts()[0].input!).body, /^Covered in the latest commit: .*\n\nFixed in abc1234$/);
+});

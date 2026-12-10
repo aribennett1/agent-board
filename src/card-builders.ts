@@ -26,7 +26,7 @@ export type Prose = {
   // A reply in a teammate's review thread (decision cards): the comment answered and the exact text to post. The raise lint
   // (post_approval_fields) requires both on any card that asks to post, reply, approve or 👍 on GitHub, so the builder must carry
   // them (Engineer:build refused unknown prose field answers_comment, Dec 10 2026 12:08 PM ET).
-  answers_comment?: Json; post_text?: string | null; current_text?: string;
+  answers_comment?: Json; post_text?: string | null; fix_sha?: string; current_text?: string;
 };
 /** Authoritative records: given by flags or read by the CLI (sha from git in --worktree), never typed into the prose. */
 export type Records = { bot: string; topic?: string; pr?: number; repo?: string; ticket?: string; sha?: string; priority?: string; id?: string; hunks?: UndoHunk[] };
@@ -34,7 +34,7 @@ export type Records = { bot: string; topic?: string; pr?: number; repo?: string;
 export type UndoHunk = { path: string; lines: string; sample_lines: string[] };
 export type Built = { ok: true; card: Json } | { ok: false; card: Json; errors: RaiseError[] };
 
-const PROSE_KEYS = new Set(['title', 'context', 'question', 'options', 'what_happens_after', 'recommendation', 'details', 'svg', 'ticket_summary', 'asking', 'joke', 'severity', 'post_comments', 'post_happens', 'dont_happens', 'slack', 'answers_comment', 'post_text', 'current_text']);
+const PROSE_KEYS = new Set(['title', 'context', 'question', 'options', 'what_happens_after', 'recommendation', 'details', 'svg', 'ticket_summary', 'asking', 'joke', 'severity', 'post_comments', 'post_happens', 'dont_happens', 'slack', 'answers_comment', 'post_text', 'fix_sha', 'current_text']);
 // Triage the builder fills per kind: how Eric sorts the card and how long it takes him to answer.
 const TRIAGE: Record<BuildKind, { tier: string; estimate: string }> = {
   push: { tier: 'quick', estimate: '1 min' }, 'undo-pass': { tier: 'quick', estimate: '1 min' }, decision: { tier: 'decision', estimate: '2 min' }, review: { tier: 'quick', estimate: '2 min' }, slack: { tier: 'quick', estimate: '1 min' },
@@ -127,7 +127,7 @@ export function buildCard(kind: BuildKind, prose: Prose, r: Records): Built {
       context: prose.context, question, ...(details ? { details } : {}), what_happens_after: after,
       options: opts.map(({ id: oid, label, post_text }) => ({ id: oid, label, ...(post_text !== undefined ? { post_text } : {}) })),
       ...(prose.answers_comment !== undefined ? { answers_comment: prose.answers_comment } : {}),
-      ...(prose.post_text !== undefined ? { post_text: prose.post_text } : {}), ...(prose.current_text !== undefined ? { current_text: prose.current_text } : {}),
+      ...(prose.post_text !== undefined ? { post_text: prose.post_text } : {}), ...(prose.fix_sha !== undefined ? { fix_sha: prose.fix_sha } : {}), ...(prose.current_text !== undefined ? { current_text: prose.current_text } : {}),
       ...(prose.recommendation ? { recommendation: { id: slug(prose.recommendation.id), reason: prose.recommendation.reason } } : {}),
       ...(prose.svg ? { svg: prose.svg } : {}), ...(prose.joke ? { joke: prose.joke } : {}), ...(prose.severity ? { severity: prose.severity } : {}),
       ...(kind === 'review' ? { post_comments: prose.post_comments ?? [] } : {}),
@@ -232,7 +232,7 @@ const proseFields = (k: BuildKind) => k === 'slack' ? ['title', 'context (why)',
   : k === 'review' ? ['title', 'context', 'question', 'post_comments', 'post_happens?', 'dont_happens?', 'ticket_summary (ticket cards)']
   : k === 'undo-pass' ? ['title', 'context (why the flagged hunks are on purpose)', 'ticket_summary (ticket cards)', 'details? (the flagged hunks are listed for you)']
   : k === 'push' ? ['title', 'context', 'ticket_summary (ticket cards)', 'question?', 'options? (default Push / Don\'t push)', 'details?', 'svg?']
-  : ['title', 'context', 'question', 'options [{label, happens, id?}] (2 or more)', 'recommendation? {id, reason}', 'details?', 'svg? (flows and timelines)', 'ticket_summary (ticket cards)', 'answers_comment? {author, pr, repo?, path?, line?, severity?, url, body} + post_text? (reply in a review thread; options may carry post_text for a new top-level PR comment)', 'current_text? (editing a posted comment)'];
+  : ['title', 'context', 'question', 'options [{label, happens, id?}] (2 or more)', 'recommendation? {id, reason}', 'details?', 'svg? (flows and timelines)', 'ticket_summary (ticket cards)', 'answers_comment? {author, pr, repo?, path?, line?, severity?, url, body} + post_text? + fix_sha? (reply in a review thread; a reply that says "fixed" needs fix_sha, a pushed commit; options may carry post_text for a new top-level PR comment)', 'current_text? (editing a posted comment)'];
 const filledFields = (k: BuildKind) => k === 'slack' ? ['id', 'raised_by', 'kind', 'question', 'what_happens_after', 'priority', 'group', 'card_ref']
   : k === 'undo-pass' ? ['id', 'raised_by', 'kind', 'group', 'card_ref', 'priority', 'tier', 'estimate', 'sha', 'question', 'options (Pass once and push / Hold)', 'details (flagged hunks)', 'undo_pass', 'glance', 'what_happens_after']
   : ['id', 'raised_by', 'group', 'card_ref', 'priority', 'tier', 'estimate', ...(k === 'decision' ? [] : ['sha']), 'option ids', 'glance', 'what_happens_after'];

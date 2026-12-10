@@ -368,7 +368,7 @@ import { afterError, allRaiseProblems, botOfKey, wokenBotOf, callerBot, fillAuth
 import { detailKeyOf, isItemKey, parseSayRef } from "../src/item-keys.ts";
 import { rulesMarkdown } from "../src/bot-rules.ts";
 import { raiseError } from "../src/card-errors.ts";
-import { FIX_SHA_RE } from "../src/fix-claim.ts";
+import { FIX_SHA_RE, fixReplyError } from "../src/fix-claim.ts";
 import { hiddenCardIds } from "../src/notice-card-ids.ts";
 import { ericsTurn, onEricsTurn } from "../src/board-view.ts";
 import { BUILD_KINDS, buildCard, cardSchema, slackDraftCard, undoHunksOf } from "../src/card-builders.ts";
@@ -1906,6 +1906,9 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     };
     const paErr = postApprovalError({ ...entry.question, group: key });
     if (paErr) die(2, "reply: " + paErr);
+    // The same fix-claim rule as ab raise: a reply that says "fixed" with no commit is refused (the board holds it until the commit is on the PR branch).
+    const fixErr = fixReplyError({ post_text: entry.question.post_text });
+    if (fixErr) { refusalErrors = [raiseError("fix_reply_no_sha", fixErr)]; die(2, "reply: " + fixErr, "fix_reply_no_sha"); }
   }
   const all = f.b.details && typeof f.b.details === "object" ? f.b.details : {};
   const prior = all[key]?.thread ?? [];
