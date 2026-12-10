@@ -81,6 +81,7 @@ A Slack message for the owner to send belongs on \`ab slack-draft\`, not a regul
   - a wake item key (see below). \`decision:<id>\` is stored as the bare card id so it still counts as proof
 - \`--next\`: optional, a short "next update" time stored on the notice
 - Raise-only flags (\`--options\`, \`--question\`, and so on) are refused
+- A text that only says CI is queued, pending, \`not failed\` or waiting for a runner, and names no failing check, is refused (\`ci_status_notice\`, exit 2, never a strike or a wake): there is nothing to tell Eric, keep waiting. A notice that names a failed check posts as usual
 
 ## \`ab note\`
 

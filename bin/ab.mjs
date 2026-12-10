@@ -373,6 +373,7 @@ import { rulesMarkdown } from "../src/bot-rules.ts";
 import { raiseError } from "../src/card-errors.ts";
 import { FIX_SHA_RE, fixReplyError } from "../src/fix-claim.ts";
 import { hiddenCardIds } from "../src/notice-card-ids.ts";
+import { ciStatusOnly, CI_STATUS_MESSAGE } from "../src/ci-status-notice.ts";
 import { PUSH_CARD_USAGE, runPushCard } from "../src/push-card.ts";
 import { ericsTurn, onEricsTurn } from "../src/board-view.ts";
 import { BUILD_KINDS, buildCard, cardSchema, slackDraftCard, undoHunksOf } from "../src/card-builders.ts";
@@ -469,6 +470,8 @@ const strikeFile = () => {
 // AB_LEGACY_STRIKES=1 restores the Dec 7-8 rules (up to 3 quiet strikes while each names a new rule or a shorter length); rollback only.
 const LEGACY_STRIKES = process.env.AB_LEGACY_STRIKES === "1";
 const MAX_QUIET_STRIKES = LEGACY_STRIKES ? 3 : 1;
+// A refusal that is the answer, not a mistake to fix: never a strike, a Grok Bot wake or a notice to Eric (a CI-status notice with nothing to tell him: keep waiting).
+const NEVER_WAKE_RULES = new Set(["ci_status_notice"]);
 const TERMINAL_RULES = new Set(["answered", "answered_note_unchanged", "cleared", "archived", "identical_resubmit", "duplicate_question", "already_sent"]);
 // (legacy) A length refusal retried shorter but still over counted as progress, not a repeat (Dec 8 2026 8:22 AM and 10:24 AM ET).
 const lengthOf = (msg) => {
@@ -517,6 +520,7 @@ const refusedBefore = (h) => {
 };
 if (!CHECK_ONLY) process.on("exit", (c) => { if (c === 0) { try { for (const f of [strikeFile(), strikeFileFor(ANON_CALLER)]) if (f) for (const x of [f, f + ".blocked", f + ".hashes"]) fs.rmSync(x, { force: true }); } catch { /* ignore */ } } });
 const QUIET_TAIL = "First refusal of this card: fix every error listed above in ONE retry now. Nobody was woken or pinged; the next refusal of this card wakes Grok Bot to fix it and posts Eric a short notice.";
+const NEVER_WAKE_QUIET = "Nobody was woken or pinged. Nothing to tell Eric: keep waiting.";
 const TERMINAL_QUIET = "Nobody was woken or pinged; raising this id again wakes Grok Bot.";
 const BLOCKED_MSG = (id) => "card_blocked: " + (id ?? "this " + cmd) + " was refused twice, so Grok Bot was woken to fix it and Eric has a short notice. " + TERMINAL_TAIL;
 // The refusal text names every other problem on the same card, so ONE retry fixes the lot (allRaiseProblems in src/raise-core.ts).
@@ -541,7 +545,7 @@ const die = (code, msg, rule) => {
   const raiseFamily = RAISE_CMDS.includes(cmd) && tag;
   const errors = refusalErrors ?? (raiseFamily ? structuredErrors(code, msg, tag, others) : null);
   // Every lint command (not only raise) is bounded: after its one quiet correction a further failing try is terminal (exit 4), never a loop.
-  const bounded = !!tag && LINT_CMDS.includes(cmd);
+  const bounded = !!tag && LINT_CMDS.includes(cmd) && !NEVER_WAKE_RULES.has(tag);
   if (CHECK_ONLY) { console.error("ab: " + msg); console.log(JSON.stringify({ ok: false, check: true, rule: rule ?? null, error: msg, ...(errors ? { errors } : {}) })); process.exit(code === 0 ? 0 : 1); }
   // A blocked card (refused twice; Grok Bot already woken) fails again: refuse at once, terminal, no second wake or notice.
   if (bounded && !LEGACY_STRIKES && cardBlocked()) {
@@ -554,14 +558,14 @@ const die = (code, msg, rule) => {
     process.exit(4);
   }
   // First refusal of a card (lint, or a terminal one: a cleared or answered id the bot re-raised, Dec 7-8 2026) is quiet: no wake, no notice.
-  const quiet = !!tag && (code === 2 || TERMINAL_RULES.has(tag)) && firstLintStrike(tag, msg, [tag, ...others.map(([r]) => r)]);
+  const quiet = !!tag && (NEVER_WAKE_RULES.has(tag) || ((code === 2 || TERMINAL_RULES.has(tag)) && firstLintStrike(tag, msg, [tag, ...others.map(([r]) => r)])));
   if (tag) setRefusalRule(tag);
   // Deterministic refusal facts for telemetry (class, field path, quiet first strike or escalation, payload hash): no message text.
   if (errors) cliObserve({ meta: { error_class: errors[0].class, error_field: errors[0].field, error_count: errors.length, escalated: !!rule && !quiet, payload_hash: payloadHash ?? undefined } });
   if (rule && !quiet) refusalWake(msg, rule);
   if (raiseFamily && rule !== "unstamped_commit") rememberRefusedPayload();   // unstamped_commit depends on the board's stamp, not the payload: the same payload is right after ab stamp
   console.error("ab: " + msg);
-  if (quiet) console.error("ab: " + (TERMINAL_RULES.has(rule) ? TERMINAL_QUIET : QUIET_TAIL));
+  if (quiet) console.error("ab: " + (NEVER_WAKE_RULES.has(rule) ? NEVER_WAKE_QUIET : TERMINAL_RULES.has(rule) ? TERMINAL_QUIET : QUIET_TAIL));
   else if (rule && (code === 2 || TERMINAL_RULES.has(rule))) refusalNotice(msg, rule);
   if (errors) console.log(JSON.stringify({ ok: false, exit: code, error: errors[0], errors }));
   process.exit(code);
@@ -1092,6 +1096,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   adoptBot(sayBot);
   // An empty --text usually means an unset shell variable (--text "$MSG"): Engineer say refused, argv 77 bytes, Dec 1 2026 6 PM. Say so, so the retry fixes the cause.
   if (typeof sayText !== "string" || !sayText.trim()) dieRefuse(2, sayCmd + ": --text is required (what you want Eric to know)" + (typeof sayText === "string" ? "; it arrived empty, likely an unset or empty shell variable. Write it inline in single quotes, or pass --text - with a quoted heredoc: ab say --bot <name> --text - <<'EOF' (text) EOF" : ""), "say_no_text");
+  // A CI-status notice that names no failing check (queued, pending, "not failed", waiting for a runner) tells Eric nothing: src/ci-status-notice.ts.
+  if (ciStatusOnly(sayText, sayTitle)) { refusalErrors = [raiseError("ci_status_notice", sayCmd + ": " + CI_STATUS_MESSAGE)]; dieRefuse(2, sayCmd + ": " + CI_STATUS_MESSAGE + ". Nothing to tell Eric: keep waiting.", "ci_status_notice"); }
   // Bare ticket ids and PR numbers are linked here, not refused: a PR number takes the --ref's repo, else rows-backend (Dec 1 2026 Engineer refusal).
   // An over-long prose paragraph is split at sentence ends, not refused (Engineer say refused for 294 chars, Dec 1 2026), same as raise context.
   const text = splitLongParagraphs(linkBarePrs(linkBareTickets(fenceBareCode(sayText.trim())), refRepo(sayRef ?? sayLink) ?? "rows-backend"));

@@ -8,7 +8,7 @@
 export type ErrorClass = 'terminal' | 'format' | 'structural' | 'transient';
 export type RaiseError = { code: string; class: ErrorClass; field: string; message: string; hint: string; retry: 'none' | 'once' };
 
-const TERMINAL = new Set(['answered', 'answered_note_unchanged', 'cleared', 'archived', 'identical_resubmit', 'card_blocked', 'duplicate_question', 'already_sent']);
+const TERMINAL = new Set(['answered', 'answered_note_unchanged', 'cleared', 'archived', 'identical_resubmit', 'card_blocked', 'duplicate_question', 'already_sent', 'ci_status_notice']);
 const FORMAT = new Set(['long_paragraph', 'bad_context', 'no_context', 'vague_question', 'no_question', 'bad_title', 'raw_ticket_text', 'ticket_link',
   'missing_diagram', 'bad_svg', 'bulk_options', 'no_after', 'no_finding_context', 'card_not_open']);
 const TRANSIENT = new Set(['not_posted', 'lock_timeout']);
@@ -25,7 +25,7 @@ const FIELD: Record<string, string> = {
   unknown_repeat_of: 'repeat_of', nothing_to_answer: 'what_happens_after', ticket_link: 'context', not_object: '$', unknown_field: '$',
   bad_flag: '$', bad_triage: 'glance', post_approval_fields: 'post_text', edit_card_fields: 'current_text', no_finding_context: 'post_comments',
   card_not_open: 'text', unstamped_commit: 'sha', fix_reply_no_sha: 'fix_sha', assistant_fields: '$', assistant_misuse: 'section', video_in_json: 'video', bad_video: 'video', not_posted: '$',
-  waiting_card_hidden: 'id', push_card_dirty: 'worktree', push_card_ci_failed: 'ci', push_card_stamp_failed: 'sha',
+  waiting_card_hidden: 'id', ci_status_notice: 'text', push_card_dirty: 'worktree', push_card_ci_failed: 'ci', push_card_stamp_failed: 'sha',
 };
 
 const HINT: Record<string, string> = {
@@ -59,6 +59,7 @@ const HINT: Record<string, string> = {
   push_card_stamp_failed: 'Run ab push-card again; the checks passed but the board did not record the stamp, and nothing was raised.',
   fix_reply_no_sha: 'Push the fix first: a reply may say "fixed" only with the commit that holds it. Add fix_sha with that commit (the board posts the reply only once it is on the PR branch), write {commit} in the text if the fix is not built yet (ab fix-sha fills it after the push), or reword so it does not claim a fix.',
   card_not_open: 'Remove the id, or name the open card that replaces it (ab decisions lists them); a notice may only name a card Eric can see waiting.',
+  ci_status_notice: 'Nothing to tell Eric: keep waiting. CI wakes you once on a real result; post a notice only when a check has failed, and name it.',
   waiting_card_hidden: 'The card is not on his Home (see the reason): raise a fresh card for what you need from him (ab build), or reply with --status working or done.',
 };
 
