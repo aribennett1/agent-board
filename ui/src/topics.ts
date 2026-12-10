@@ -1,3 +1,4 @@
+import { itemLinkOf } from "./itemLink";
 import type { AlreadyDecided, AnswersComment, Ask, Board, Decision, PlanQuestion, PostCommentDraft, ReplyQuestion, ThreadEntry } from "./data/types";
 import { choiceText } from "./delivery";
 import { answersFromAsks, isFindingSettled, isPerFindingReview, reviewFindings } from "./reviewFindings";
@@ -339,11 +340,16 @@ const sameSlackMessage = (p: Decision, d: Decision) =>
 
 /** An earlier answered card that asked `d`'s question about the same item, shown as "You already decided X". Cards that
  * link different items (card_ref) are different questions even with the same words: the script's stuck cards all ask
- * "How should Engineer's stuck item be handled?", and #1758's card showed #1838's answer (Eric, Dec 4 2026). */
+ * "How should Engineer's stuck item be handled?", and #1758's card showed #1838's answer (Eric, Dec 4 2026). Stuck cards on one PR
+ * share card_ref and name their item in context (ui/src/itemLink.ts), so the item is compared, not just card_ref. */
+const sameItem = (p: Decision, d: Decision) => {
+  const a = itemLinkOf(p), b = itemLinkOf(d);
+  return !a || !b || a === b;
+};
 export function priorDecision(d: Decision, all: Decision[]): AlreadyDecided | undefined {
   const p = all.find((p) => p.id !== d.id && p.answer &&
     ((p.group && d.group && p.group === d.group) || (!d.group && !p.group)) &&
-    (!p.card_ref || !d.card_ref || p.card_ref === d.card_ref) &&
+    sameItem(p, d) &&
     (d.kind === "slack_draft" || p.kind === "slack_draft"
       ? sameSlackMessage(p, d)
       : normQ(p.question) === normQ(d.question) || (p.title && d.title && normQ(p.title) === normQ(d.title))) &&

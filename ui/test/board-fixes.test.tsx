@@ -193,6 +193,24 @@ describe("Already decided banner and exact SHA on push cards", () => {
     expect(screen.getByRole("status").textContent).toContain("You already decided Yes, re-check after locking");
   });
 
+  it("shows the earlier card's markdown title as text, not raw markdown (#2103 stuck card, Dec 10 2026)", () => {
+    const card: Decision = {
+      id: "repeat-md", card_ref: null, question: "Again?", what_happens_after: "Sends answer.",
+      options: [{ id: "yes", label: "Yes" }], created_at: "2026-12-10T15:00:00.000Z",
+    };
+    render(
+      <DecisionCard
+        decision={card}
+        index={1}
+        onAnswer={vi.fn()}
+        priorDecision={{ answer: "Re-wake it now", source: "Engineer has not acted: [#2103](https://github.com/ROWSHR/rows-backend/pull/2103) review 6161859054", at: "2026-12-03T15:34:45.164Z" }}
+      />,
+    );
+    const status = screen.getByRole("status");
+    expect(status.textContent).toContain("(Engineer has not acted: #2103 review 6161859054)");
+    expect(status.textContent).not.toContain("](");
+  });
+
   it("marks the earlier pick on the options instead of showing them as unanswered", () => {
     const card: Decision = {
       id: "repeat-stuck", card_ref: null, question: "How should Engineer's stuck item be handled?", what_happens_after: "Re-wakes it.",

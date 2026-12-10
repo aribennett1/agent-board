@@ -1,6 +1,6 @@
 import type { AlreadyDecided, AnswersComment, Option, PostCommentDraft } from "./data/types";
 import { Link } from "./linkify";
-import { Markdown } from "./markdown";
+import { inline, Markdown } from "./markdown";
 import { CommentEditDiff } from "./CommentEditDiff";
 
 // Strips HTML comment markers and Cursor Bugbot "Fix in Cursor/Web" button boilerplate if raw gh api body was stored.
@@ -18,7 +18,7 @@ export function AlreadyDecidedBanner({ decided }: { decided?: AlreadyDecided }) 
   return (
     <p className="already-decided-banner" role="status">
       You already decided {decided.answer}
-      {decided.source ? ` (${decided.source})` : ""}. Answer again only if something changed.
+      {decided.source ? <> ({inline(decided.source, "src")})</> : ""}. Answer again only if something changed.
     </p>
   );
 }

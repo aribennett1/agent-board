@@ -201,6 +201,17 @@ test('a stuck card about another item never shows that item\'s answer as already
   assert.equal(v.decisions[0].already_decided, undefined);
 });
 
+test('stuck cards about different reviews on one PR never share an answer (#2103 card showed the Dec 3 answer, Dec 10 2026)', () => {
+  const q = "How should Engineer's stuck item be handled?";
+  const pr = 'https://github.com/ROWSHR/rows-backend/pull/2103';
+  const stuck = (review: string) => ({ question: q, group: 'rows-backend#2103', card_ref: pr, title: `Engineer has not acted: [#2103](${pr}) review ${review}`, context: `Engineer was woken once about it.\n\n[Open the item](${pr}#pullrequestreview-${review})\n\nThe last wake was 30 minutes ago.` });
+  const v = liveView({ ...BOARD, decisions: [answered('grok-stuck-engineer-d85473a692', stuck('6161859054')), card('grok-stuck-engineer-eb529ba29b', stuck('6284459727'))], asks: [], details: {} });
+  assert.deepEqual(v.decisions.map((d: any) => d.id), ['grok-stuck-engineer-eb529ba29b']);
+  assert.equal(v.decisions[0].already_decided, undefined);
+  const same = liveView({ ...BOARD, decisions: [answered('grok-stuck-engineer-d85473a692', stuck('6161859054')), card('grok-stuck-engineer-other', stuck('6161859054'))], asks: [], details: {} });
+  assert.equal(same.decisions[0].already_decided.answer, 'A');
+});
+
 test('a Slack draft with a new message is a new ask, not the earlier Send (ROWS-6384 follow-up showed Planner\'s Dec 8 Send, Dec 9 2026)', () => {
   const q = 'Send this message to #rowsone-product?';
   const draft = (text: string) => ({ kind: 'slack_draft', question: q, group: 'ROWS-6384', card_ref: 'https://linear.app/x/ROWS-6384', slack: { channel_id: 'C1', channel: '#rowsone-product', text } });

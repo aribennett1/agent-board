@@ -10,6 +10,7 @@ import { hasWakeLink, pausedBot } from './routing.ts';
 import { createHash } from 'node:crypto';
 import { hiddenFromEric } from './card-lifecycle.ts';
 import { BOARD_BOTS, type BoardBot } from '../ui/src/raisedBy.ts';
+import { openItemLine } from '../ui/src/itemLink.ts';
 import { rewakeEvent } from './telemetry-board.ts';
 import { ticketCards } from './planner-glance.ts';
 import { recordEvent } from './ticket-events.ts';
@@ -488,7 +489,7 @@ function raiseStuck(db: DatabaseSync, t: Target, now: Date): boolean {
   const r = writeCard(db, {
     id: stuckCardId(t.bot, t.item_key), raised_by: 'Grok Bot', priority: 'high', card_ref: plain && group ? plain.replace(/[#?].*$/, '') : plain, ...(group ? { group } : {}),
     title: clip(`${t.bot} has not acted: ${what}`, 60),
-    context: `${t.bot} was woken ${maxRetries() ? `${maxRetries() + 1} times` : 'once'} about ${what} and nothing from it on the board covers that item.${maxRetries() ? '' : ' Nothing changed since, so it was not woken again.'}\n\n${link ? `[Open the item](${link})\n\n` : ''}The last wake was ${mins} minutes ago, at ${etTime(new Date(t.woken_at))}.\n\n${NOTICE_TAIL}`,
+    context: `${t.bot} was woken ${maxRetries() ? `${maxRetries() + 1} times` : 'once'} about ${what} and nothing from it on the board covers that item.${maxRetries() ? '' : ' Nothing changed since, so it was not woken again.'}\n\n${link ? `${openItemLine(link)}\n\n` : ''}The last wake was ${mins} minutes ago, at ${etTime(new Date(t.woken_at))}.\n\n${NOTICE_TAIL}`,
     question: `How should ${t.bot}'s stuck item be handled?`,
     what_happens_after: `Grok Bot wakes ${t.bot} again on just that item if you pick re-wake; otherwise it stays with you.`,
     options: [{ id: 'rewake', label: 'Re-wake it now' }, { id: 'handle', label: "I'll handle it" }],
