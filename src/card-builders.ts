@@ -14,7 +14,7 @@ import { normalizeSlack } from './slack-draft.ts';
 type Json = Record<string, any>;
 export const BUILD_KINDS = ['push', 'decision', 'review', 'slack'] as const;
 export type BuildKind = typeof BUILD_KINDS[number];
-export type BuildOption = { id?: string; label: string; happens: string };
+export type BuildOption = { id?: string; label: string; happens: string; post_text?: string };
 /** What the bot writes. Everything else is filled. */
 export type Prose = {
   title: string; context: string; question?: string;
@@ -22,12 +22,16 @@ export type Prose = {
   details?: any[]; svg?: string; ticket_summary?: string; asking?: string; joke?: string; severity?: string;
   post_comments?: any[]; post_happens?: string; dont_happens?: string;
   slack?: { channel_id: string; channel: string; text: string; thread_ts?: string; permalink?: string };
+  // A reply in a teammate's review thread (decision cards): the comment answered and the exact text to post. The raise lint
+  // (post_approval_fields) requires both on any card that asks to post, reply, approve or 👍 on GitHub, so the builder must carry
+  // them (Engineer:build refused unknown prose field answers_comment, Dec 10 2026 12:08 PM ET).
+  answers_comment?: Json; post_text?: string | null; current_text?: string;
 };
 /** Authoritative records: given by flags or read by the CLI (sha from git in --worktree), never typed into the prose. */
 export type Records = { bot: string; topic?: string; pr?: number; repo?: string; ticket?: string; sha?: string; priority?: string; id?: string };
 export type Built = { ok: true; card: Json } | { ok: false; card: Json; errors: RaiseError[] };
 
-const PROSE_KEYS = new Set(['title', 'context', 'question', 'options', 'what_happens_after', 'recommendation', 'details', 'svg', 'ticket_summary', 'asking', 'joke', 'severity', 'post_comments', 'post_happens', 'dont_happens', 'slack']);
+const PROSE_KEYS = new Set(['title', 'context', 'question', 'options', 'what_happens_after', 'recommendation', 'details', 'svg', 'ticket_summary', 'asking', 'joke', 'severity', 'post_comments', 'post_happens', 'dont_happens', 'slack', 'answers_comment', 'post_text', 'current_text']);
 // Triage the builder fills per kind: how Eric sorts the card and how long it takes him to answer.
 const TRIAGE: Record<BuildKind, { tier: string; estimate: string }> = {
   push: { tier: 'quick', estimate: '1 min' }, decision: { tier: 'decision', estimate: '2 min' }, review: { tier: 'quick', estimate: '2 min' }, slack: { tier: 'quick', estimate: '1 min' },
@@ -80,7 +84,7 @@ export function buildCard(kind: BuildKind, prose: Prose, r: Records): Built {
     if (kind === 'push' && !r.sha) errors.push(raiseError('bad_triage', 'push cards need the commit: pass --worktree <path> (the builder reads HEAD) or --sha'));
     if ((kind === 'push' || kind === 'review') && !r.pr) errors.push(raiseError('missing_group', kind + ' cards need --pr N'));
     const options: BuildOption[] = kind === 'review' ? [] : (prose.options ?? (kind === 'push' && r.sha ? PUSH_OPTIONS(r.sha) : []));
-    const opts = options.map((o) => ({ id: o.id ? slug(o.id) : slug(o.label).slice(0, 40), label: o.label, happens: o.happens }));
+    const opts = options.map((o) => ({ id: o.id ? slug(o.id) : slug(o.label).slice(0, 40), label: o.label, happens: o.happens, ...(typeof o.post_text === 'string' ? { post_text: o.post_text } : {}) }));
     const outcomes = kind === 'review'
       ? [{ id: 'post', happens: prose.post_happens ?? 'Each comment goes to the PR as written' }, { id: 'dont', happens: prose.dont_happens ?? 'Nothing is posted' }]
       : opts.map((o) => ({ id: o.id, happens: o.happens }));
@@ -92,7 +96,9 @@ export function buildCard(kind: BuildKind, prose: Prose, r: Records): Built {
       id, title: prose.title, raised_by: r.bot, group, ...(card_ref ? { card_ref } : {}), priority: r.priority ?? 'medium',
       tier: TRIAGE[kind].tier, estimate: TRIAGE[kind].estimate, ...(r.sha ? { sha: r.sha } : {}),
       context: prose.context, question, ...(prose.details ? { details: prose.details } : {}), what_happens_after: after,
-      options: opts.map(({ id: oid, label }) => ({ id: oid, label })),
+      options: opts.map(({ id: oid, label, post_text }) => ({ id: oid, label, ...(post_text !== undefined ? { post_text } : {}) })),
+      ...(prose.answers_comment !== undefined ? { answers_comment: prose.answers_comment } : {}),
+      ...(prose.post_text !== undefined ? { post_text: prose.post_text } : {}), ...(prose.current_text !== undefined ? { current_text: prose.current_text } : {}),
       ...(prose.recommendation ? { recommendation: { id: slug(prose.recommendation.id), reason: prose.recommendation.reason } } : {}),
       ...(prose.svg ? { svg: prose.svg } : {}), ...(prose.joke ? { joke: prose.joke } : {}), ...(prose.severity ? { severity: prose.severity } : {}),
       ...(kind === 'review' ? { post_comments: prose.post_comments ?? [] } : {}),
@@ -186,6 +192,6 @@ export function cardSchema(kind?: BuildKind): Json {
 const proseFields = (k: BuildKind) => k === 'slack' ? ['title', 'context (why)', 'slack {channel_id, channel, text, thread_ts?, permalink?}']
   : k === 'review' ? ['title', 'context', 'question', 'post_comments', 'post_happens?', 'dont_happens?', 'ticket_summary (ticket cards)']
   : k === 'push' ? ['title', 'context', 'ticket_summary (ticket cards)', 'question?', 'options? (default Push / Don\'t push)', 'details?', 'svg?']
-  : ['title', 'context', 'question', 'options [{label, happens, id?}] (2 or more)', 'recommendation? {id, reason}', 'details?', 'svg? (flows and timelines)', 'ticket_summary (ticket cards)'];
+  : ['title', 'context', 'question', 'options [{label, happens, id?}] (2 or more)', 'recommendation? {id, reason}', 'details?', 'svg? (flows and timelines)', 'ticket_summary (ticket cards)', 'answers_comment? {author, pr, repo?, path?, line?, severity?, url, body} + post_text? (reply in a review thread; options may carry post_text for a new top-level PR comment)', 'current_text? (editing a posted comment)'];
 const filledFields = (k: BuildKind) => k === 'slack' ? ['id', 'raised_by', 'kind', 'question', 'what_happens_after', 'priority', 'group', 'card_ref']
   : ['id', 'raised_by', 'group', 'card_ref', 'priority', 'tier', 'estimate', ...(k === 'decision' ? [] : ['sha']), 'option ids', 'glance', 'what_happens_after'];

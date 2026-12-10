@@ -208,3 +208,19 @@ test('error classes and field paths', () => {
   assert.equal(fieldOf('no_priority', 'raise: priority is required'), 'priority');
   assert.equal(fieldOf('missing_group', 'raise: group is required'), 'group');
 });
+
+test('Dec 10 Engineer:build refusal: a decision card that replies in a review thread carries answers_comment and option post_text through the builder and passes lint', () => {
+  const b = buildCard('decision', {
+    title: 'Reply to the reviewer about the retry count',
+    context: 'A teammate asked on the vendor sync PR why the sync retries twice. Two retries cover the short outages seen so far, and the reply says so.',
+    question: 'Post this reply to the retry question on [#1234](https://github.com/ROWSHR/rows-backend/pull/1234)?',
+    answers_comment: { author: 'teammate', pr: 1234, path: 'app/Sync.php', line: 12, url: 'https://github.com/ROWSHR/rows-backend/pull/1234#discussion_r99', body: 'Why two retries?' },
+    options: [
+      { id: 'post', label: 'Post', happens: 'The reply goes to the review thread as written', post_text: 'Two retries cover the short outages we have seen so far.' },
+      { id: 'skip', label: "Don't post", happens: 'Nothing is posted' },
+    ],
+  }, { bot: 'Engineer', pr: 1234, topic: 'retry-reply' });
+  assert.equal(b.ok, true, JSON.stringify((b as any).errors));
+  assert.equal(b.card.answers_comment.pr, 1234);
+  assert.equal(b.card.options.find((o: any) => o.id === 'post').post_text, 'Two retries cover the short outages we have seen so far.');
+});
