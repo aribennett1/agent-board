@@ -47,12 +47,12 @@ const card = (extra: Json = {}) => ({
   ...extra,
 });
 
-function setup(o: { gh?: ReturnType<typeof mockGh>; card?: Json } = {}) {
+function setup(o: { gh?: ReturnType<typeof mockGh>; card?: Json; details?: Json } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'github-post-'));
   const dbPath = join(dir, 'board.db');
   const e = env();
   const db = open(dbPath);
-  db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify({ updated_at: 'x', asks: [], glance: { waiting: [], tickets: [], others: [], mine: [] }, decisions: [o.card ?? card()] }));
+  db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify({ updated_at: 'x', asks: [], glance: { waiting: [], tickets: [], others: [], mine: [] }, decisions: [o.card ?? card()], ...(o.details ? { details: o.details } : {}) }));
   const g = o.gh ?? mockGh();
   const bot: Json[] = [];
   const app = createApp(db, e.clock, { ui: { dbPath, webhook: HOOK, fetchImpl: async (_u, init) => (bot.push(JSON.parse(init.body)), { ok: true, status: 200 }), githubSend: { gh: g.gh, quickRetry: false } } });
@@ -63,7 +63,9 @@ function setup(o: { gh?: ReturnType<typeof mockGh>; card?: Json } = {}) {
   const due = () => { const b = stored(); const h = b.decisions[0].post_hold; if (h) h.next_at = '2000-01-01T00:00:00.000Z'; db.prepare("UPDATE ui_doc SET json = ? WHERE key = 'board'").run(JSON.stringify(b)); };
   const sweep = async () => { due(); return app.githubSend.sweep(); };
   const notices = () => (db.prepare('SELECT text FROM ui_notifications').all() as { text: string }[]).map((n) => n.text);
-  return { g, bot, tap, send, cardNow: () => stored().decisions[0], stored, sweep, sweepNotDue: () => app.githubSend.sweep(), notices };
+  const sendRaw = (body: Json) => app.request('/__ab/webhook', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const write = (b: Json) => db.prepare("UPDATE ui_doc SET json = ? WHERE key = 'board'").run(JSON.stringify(b));
+  return { g, bot, tap, send, sendRaw, write, dbPath, cardNow: () => stored().decisions[0], stored, sweep, sweepNotDue: () => app.githubSend.sweep(), notices };
 }
 
 test('Post sends exactly the edited text once as a PR comment, records it on the card, closes it, and wakes nobody', async () => {
@@ -244,4 +246,83 @@ test("gh's 'unexpected end of JSON input' (engineer-prc-2374, Dec 10 2026 12:14 
   assert.equal(e.bot.length, 0);
   await e.sweep();
   assert.equal(e.cardNow().posted.via, 'board');
+});
+
+// A thread question with post_text (Engineer's ab reply --question on a PR comment item) posts through the same path as a card
+// (prc:rows-backend/2365:4865303493, Dec 10 2026 4:35 PM ET: his Post was only forwarded as a message and never posted).
+const QKEY = 'prc:rows-backend/1917:5551';
+const QTEXT = 'Post the pushback on the bot comment?';
+const PUSHBACK = 'This is intended: the checks only judge the first clock-in and the last clock-out.';
+const question = (extra: Json = {}) => ({
+  id: 'post-the-pushback-q1', text: QTEXT, context: 'No code change.', post_text: PUSHBACK,
+  answers_comment: { author: 'bugbot', pr: 1917, url: 'https://github.com/ROWSHR/rows-backend/pull/1917#discussion_r5551', body: 'Looks off' },
+  options: [{ id: 'o1', label: 'Post' }, { id: 'o2', label: 'Fix it instead' }], ...extra,
+});
+function setupQ(o: { gh?: ReturnType<typeof mockGh>; q?: Json } = {}) {
+  const e = setup({ gh: o.gh, details: { [QKEY]: { thread: [{ at: '2026-12-10T21:29:58.709Z', from: 'bot', bot: 'Engineer', text: 'Bugbot is wrong here.', question: o.q ?? question() }] } } });
+  let n = 0;
+  const answer = (words: string) => e.sendRaw({ event: 'item.message', message_id: `00000000-0000-4000-8000-00000000000${++n}`, item_id: QKEY, item_section: 'item', item_title: 'rows-backend/1917:5551', text: `Answer to "${QTEXT}": ${words}`, sent_at: nextAt(), to_bot: 'Engineer' });
+  const qNow = () => e.stored().details[QKEY].thread[0].question;
+  return { ...e, answer, qNow };
+}
+
+test('Post on a thread question with post_text posts it once as a reply in the review thread, marks the question posted, and wakes nobody', async () => {
+  const e = setupQ();
+  assert.equal((await e.answer('Post')).status, 200);
+  const posts = e.g.posts();
+  assert.equal(posts.length, 1);
+  assert.ok(posts[0].args.includes('repos/ROWSHR/rows-backend/pulls/1917/comments/5551/replies'));
+  assert.deepEqual(JSON.parse(posts[0].input!), { body: PUSHBACK });
+  assert.equal(e.qNow().posted.via, 'board');
+  assert.equal(e.qNow().posted.text, PUSHBACK);
+  assert.equal(e.qNow().posted.by, 'Engineer');
+  assert.ok(e.stored().asks.some((a: Json) => a.reply_to === 'post-the-pushback-q1' && a.text === 'Post'), 'his answer is recorded on the question');
+  assert.equal(e.bot.length, 0, 'no bot is woken');
+  assert.equal((await e.answer('Post')).status, 200);
+  assert.equal(e.g.posts().length, 1, 'a second Post does not repost');
+});
+
+test('any other answer on such a question goes to the bot and posts nothing', async () => {
+  const e = setupQ();
+  assert.equal((await e.answer('Fix it instead')).status, 200);
+  assert.equal(e.g.calls.length, 0);
+  assert.equal(e.bot.length, 1);
+});
+
+test('a question with no post_text is a plain message to the bot', async () => {
+  const e = setupQ({ q: question({ post_text: undefined }) });
+  assert.equal((await e.answer('Post')).status, 200);
+  assert.equal(e.g.calls.length, 0);
+  assert.equal(e.bot.length, 1);
+});
+
+test('a question Post with GitHub down is queued on the question and the sweep posts it; an identical reply already there is adopted', async () => {
+  let down = true;
+  const g = mockGh({ fail: (args) => (down && args.includes('POST') ? new GhApiError('HTTP 503 Service Unavailable', 503) : null) });
+  const e = setupQ({ gh: g });
+  assert.equal((await e.answer('Post')).status, 200);
+  assert.equal(e.qNow().post_hold.reason, 'retry');
+  assert.equal(e.bot.length, 0);
+  const b = e.stored(); b.details[QKEY].thread[0].question.post_hold.next_at = '2000-01-01T00:00:00.000Z';
+  e.write(b);
+  down = false;
+  assert.equal(await e.sweepNotDue(), 1);
+  assert.equal(e.qNow().posted.via, 'board');
+  assert.equal(e.qNow().post_hold, undefined);
+
+  const g2 = mockGh({ existing: [{ id: 77, html_url: 'https://github.example.test/c/77', user: { login: 'eric-login' }, body: PUSHBACK, in_reply_to_id: 5551 }] });
+  const e2 = setupQ({ gh: g2 });
+  assert.equal((await e2.answer('Post')).status, 200);
+  assert.equal(g2.posts().length, 0);
+  assert.equal(e2.qNow().posted.id, '77');
+});
+
+test('a question reply that claims a fix waits for its commit, and ab fix-sha takes the question id', async () => {
+  const e = setupQ({ q: question({ post_text: 'Fixed in {commit}.' }) });
+  assert.equal((await e.answer('Post')).status, 200);
+  assert.equal(e.g.posts().length, 0);
+  assert.equal(e.qNow().post_hold.reason, 'needs_sha');
+  const r = spawnSync(process.execPath, ['bin/ab.mjs', 'fix-sha', 'post-the-pushback-q1', 'abc1234'], { env: { ...abEnv(), AGENT_BOARD_DB: e.dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1', AB_FILE: '' }, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(e.qNow().fix_sha, 'abc1234');
 });

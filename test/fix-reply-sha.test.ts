@@ -56,7 +56,7 @@ function ghFor(o: { compare: () => string | Error; pull?: () => string | Error }
     if (/\/compare\//.test(j)) { const r = o.compare(); if (r instanceof Error) throw r; return r; }
     if (/\/pulls\/\d+$/.test(j)) { const r = o.pull?.() ?? pulls(); if (r instanceof Error) throw r; return r; }
     if (args.includes('--slurp')) return JSON.stringify([comments]);
-    if (args.includes('POST')) { const body = JSON.parse(input!).body; comments.push({ id: 9001, html_url: 'https://github.example.test/c/9001', user: { login: 'eric-login' }, body }); return JSON.stringify(comments[0]); }
+    if (args.includes('POST')) { const body = JSON.parse(input!).body; const reply = /comments\/(\d+)\/replies/.exec(j)?.[1]; comments.push({ id: 9001, html_url: 'https://github.example.test/c/9001', user: { login: 'eric-login' }, body, ...(reply ? { in_reply_to_id: Number(reply) } : {}) }); return JSON.stringify(comments[0]); }
     throw new Error(`unexpected gh call ${j}`);
   };
   return { gh, calls, posts: () => calls.filter((c) => c.args.includes('POST')), comments };
@@ -271,9 +271,10 @@ test('a finding that names its commit already posts as soon as the commit is on 
   assert.equal(g.posts().length, 1);
   assert.equal(JSON.parse(g.posts()[0].input!).body, 'Fixed in abc1234: x.');
   const plain = ghFor({ compare: () => new Error('must not be called') });
-  const p = setupFinding(plain, { ...FIND, body: 'Why not a guard clause here?', url: undefined });
+  const p = setupFinding(plain, { ...FIND, body: 'Why not a guard clause here?' });
   await p.tap();
   assert.equal(plain.posts().length, 1);
+  assert.ok(plain.posts()[0].args.includes('repos/ROWSHR/rows-backend/pulls/2001/comments/777/replies'), 'a prc finding replies in its thread');
 });
 
 // ---- on deploy: Posts he already tapped that failed go into the outbox (Eric, Dec 10 2026 12:10 PM ET: "So don't show the card.") ----

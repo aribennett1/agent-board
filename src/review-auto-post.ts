@@ -16,6 +16,10 @@
 // - A reply that claims a fix ("Fixed in {commit}: added the test") is never posted as written (src/fix-claim.ts). With no commit yet, Post wakes the bot once
 //   to build and push, and the row shows auto_post {state: holding, reason: needs_sha}; once the bot supplies the commit (ab fix-sha) and it is on the PR
 //   branch on GitHub, the sweep posts the text with the sha filled in. A commit not yet on the branch keeps the row holding (reason not_on_branch).
+// - A card finding that answers a review comment (url ending #discussion_r<id>, the prc cards) is posted as a reply in that thread, never as a new line
+//   comment; a finding whose reply target can't be read is refused. It is marked posted only with the id GitHub returned for that reply, and only on its
+//   own card (ab review-status --card). rows-backend#2024 (Dec 10 2026 4:38 PM ET): a reply went up as a new line comment, and a second card that shares
+//   finding number 1 was marked posted with the same comment id.
 // - AUTO_POST_REVIEWS=0 turns it off (Post wakes QA as before).
 
 import type { DatabaseSync } from 'node:sqlite';
@@ -68,6 +72,14 @@ export function classify(e: unknown): AutoPostFailure {
 const sameCommit = (a: string, b: string) => { const x = a.toLowerCase(), y = b.toLowerCase(); return x.startsWith(y) || y.startsWith(x); };
 /** The fix a finding's reply claims. A QA draft only counts a leftover {commit}; a reply to a thread (it has a url) also counts words like "Fixed". */
 const fixOf = (c: Json) => resolveFix(String(c.body ?? ''), c.fix_sha, typeof c.url === 'string' && c.url !== '');
+/** The review comment a card finding replies to: its id, null for a new line comment (QA drafts, Reviews rows), or 'invalid' when the finding answers a comment that is not a review-thread comment. */
+export function replyTargetOf(t: { cardId: string | null; c: Json }): string | null | 'invalid' {
+  if (!t.cardId) return null; // a Reviews row's url is its own posted link
+  const url = typeof t.c.url === 'string' ? t.c.url.trim() : '';
+  const id = /#discussion_r(\d+)$/.exec(url)?.[1];
+  if (id) return id;
+  return url || /-prc-\d+-\d+/.test(t.cardId) ? 'invalid' : null;
+}
 const spanText = (start: number, end: number) => (start < end ? `lines ${start}-${end}` : `line ${start}`);
 
 class Fail extends Error {
@@ -76,12 +88,6 @@ class Fail extends Error {
     super(detail);
     this.failure = { reason, detail, http, ...(head ? { head } : {}) };
   }
-}
-
-/** The review comment a finding answers (its url ends #discussion_r<id>), so it goes in as a reply in that thread; null for a new comment. A row's own posted url is not a thread. */
-export function threadOf(c: Json): string | null {
-  const id = /#discussion_r(\d+)$/.exec(String(c.url ?? '').trim())?.[1] ?? null;
-  return id && id !== String(c.posted_comment_id ?? '') ? id : null;
 }
 
 /** Where a comment lands: the stored fields, or QA's note for an older row's range. start_line is sent only when it is below line. */
@@ -166,7 +172,7 @@ export function makeAutoPost(deps: AutoPostDeps) {
   const migrates = (t: AnswerTarget) => postFailed(t.c) && (fixOf(t.c).needs || REQUEUE.has(String(t.c.auto_post?.reason)));
   const keyOf = (t: AnswerTarget) => `${t.repo}#${t.pr}:${t.rowId}`;
   const setState = (t: AnswerTarget, state: 'posting' | 'posted' | 'failed' | 'holding', attempt: number, flags: string[] = [], status?: 'posted') =>
-    deps.runAb(['review-status', `${t.repo}#${t.pr}`, t.ref, ...(status ? [status] : []), '--auto-post', state, '--auto-attempt', String(attempt), ...flags]).then((r) => r.code === 0, () => false);
+    deps.runAb(['review-status', `${t.repo}#${t.pr}`, t.ref, ...(status ? [status] : []), ...(t.cardId ? ['--card', t.cardId] : []), '--auto-post', state, '--auto-attempt', String(attempt), ...flags]).then((r) => r.code === 0, () => false);
 
   const fileAt = fileAtVia(gh);
   const authNotice = (where: string) => { try { postNoticeOnce(deps.db, { bot: 'Grok Bot', text: `${authNoticeText(where)} ${NOTICE_TAIL}`, link: null, at: now().toISOString() }, { prefix: AUTH_NOTICE_PREFIX, withinMs: 24 * 3600_000 }); } catch (e) { console.error(`review-auto-post: auth notice failed: ${errText(e)}`); } };
@@ -237,7 +243,9 @@ export function makeAutoPost(deps: AutoPostDeps) {
       // A network blip (timeout, dropped connection) is tried again before it fails: each try re-reads the PR's comments
       // first and adopts an identical one, so a POST that landed despite the timeout is never doubled (rows-backend#2024, Dec 10 2026).
       for (let tries = 0; ; tries++) try {
-        const replyTo = threadOf(c);
+        const replyTo = replyTargetOf({ cardId: t.cardId, c });
+        if (replyTo === 'invalid') throw new Fail('missing_anchor', `the comment it answers (${String(c.url ?? 'no link')}) is not a review-thread comment, so the board did not post it as a new line comment`);
+        // A reply in a thread needs only its body; a new line comment needs its anchor too.
         const a = replyTo ? null : anchorOf(c);
         if (replyTo ? typeof c.body !== 'string' || !c.body.trim() : !a) throw new Fail('missing_anchor', replyTo ? 'the reply has no body' : 'the comment has no path, line or body');
         const ctx = contextInBodyError(c.body);
@@ -256,6 +264,7 @@ export function makeAutoPost(deps: AutoPostDeps) {
         } else if (replyTo) {
           const res = JSON.parse(await gh(['api', '--method', 'POST', `${base}/comments/${replyTo}/replies`, '--input', '-'], JSON.stringify({ body: c.body })));
           if (!res?.id || !res?.html_url) throw new Fail('unknown', 'GitHub accepted the reply but returned no id or url');
+          if (String(res.in_reply_to_id) !== replyTo) throw new Fail('unknown', `GitHub put the reply ${res.html_url} under ${res.in_reply_to_id ?? 'no comment'}, not ${replyTo}; it was not marked posted`);
           id = String(res.id); url = String(res.html_url);
         } else {
           let head = '';

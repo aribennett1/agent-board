@@ -12,9 +12,13 @@
 //   with backoff in next_at) and the sweep retries it forever; an auth failure also leaves one deduped notice; any other 4xx goes back once to the bot
 //   that wrote the card (post_hold reason returned) with post_failed in the payload. Only his own input errors (blank text, no PR) are refused (422).
 // - State lives on the card, written through `ab`: posted {url, id, by, via: board, text, at} on success; post_hold while queued or handed back.
+// - A thread question with post_text (a bot's ab reply --question on a PR comment item) is the same thing: his Post on it ('Answer to "<q>": Post')
+//   goes through this same path under the question's id, and ab posted/post-hold/send-error/fix-sha write the question. Engineer's Post on
+//   prc:rows-backend/2365:4865303493 (Dec 10 2026 4:35 PM ET) was only forwarded as a message and never posted.
 
 import type { DatabaseSync } from 'node:sqlite';
-import { githubDraftOf, hiddenFromEric } from './card-lifecycle.ts';
+import { githubDraftOf, hiddenFromEric, picksPost, threadAnswerOf, threadQuestionById } from './card-lifecycle.ts';
+import { itemMessageKey } from './wake-kind.ts';
 import { classify, type GhRunner, OWNER, realGh, sameBody } from './review-auto-post.ts';
 import { cardPr, hydrateRows } from './review-rows.ts';
 import { errText } from './gh.ts';
@@ -68,6 +72,19 @@ export function destinationOf(card: Json): { repo: string; pr: number; replyTo: 
   return { repo, pr, replyTo: reply };
 }
 
+/** A thread question seen as a github_post card: its id, the bot that asked it as raised_by, and the item's PR as group (prc:<repo>/<pr>:<comment>). */
+function questionCard(key: string, entry: Json, q: Json): Json {
+  const pr = /^prc?:([\w.-]+)\/(\d+)/.exec(key);
+  return { ...q, ...(typeof entry.bot === 'string' && !q.raised_by ? { raised_by: entry.bot } : {}), ...(pr ? { group: `pr:${pr[1]}/${pr[2]}` } : {}) };
+}
+
+/** Everything the board posts to GitHub itself: the cards, then every thread question that carries post_text. */
+function postables(b: Json): Json[] {
+  const qs = Object.entries((b.details ?? {}) as Record<string, Json>).flatMap(([key, det]) =>
+    (Array.isArray(det?.thread) ? det.thread : []).filter((t: Json) => t?.question?.id).map((t: Json) => questionCard(key, t, t.question)));
+  return [...(b.decisions ?? []), ...qs.filter((q) => githubDraftOf(q) !== null)];
+}
+
 /** A Don't post (or a decline) on the card. */
 const declined = (a: Json | undefined): boolean => !!a && (a.action === 'decline' || a.answer === 'skip' || /don.?t post/i.test(String(a.answer_label ?? '')));
 
@@ -77,9 +94,17 @@ export function makeGithubSend(deps: GithubSendDeps) {
   let me: string | null = null;
   const now = deps.now ?? (() => new Date());
 
-  const cardOf = (id: string): Json | undefined => {
+  const board = (): Json | null => {
     const row = deps.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
-    try { return row ? (hydrateRows(JSON.parse(row.json)).decisions ?? []).find((d: Json) => d?.id === id) : undefined; } catch { return undefined; }
+    try { return row ? hydrateRows(JSON.parse(row.json)) : null; } catch { return null; }
+  };
+  const cardOf = (id: string): Json | undefined => {
+    const b = board();
+    if (!b) return undefined;
+    const d = (b.decisions ?? []).find((x: Json) => x?.id === id);
+    if (d) return d;
+    const q = threadQuestionById(b, id);
+    return q ? questionCard(q.key, q.entry, q.question) : undefined;
   };
   const writeCard = (args: string[]) => deps.runAb(args).then((r) => r.code === 0, () => false);
 
@@ -201,6 +226,15 @@ export function makeGithubSend(deps: GithubSendDeps) {
   return {
     /** Whether a payload is a Post on a GitHub card the board handles, and the card's id and the text to post (his submitted text, else the draft). */
     target(p: Json): { cardId: string; text: string } | null {
+      // His Post on a thread question that carries post_text: the question's own text goes (the thread has no edit field).
+      if (p?.event === 'item.message' && typeof p.text === 'string') {
+        const b = board();
+        const hit = b ? threadAnswerOf(b, itemMessageKey(p), p.text) : null;
+        if (!hit || hit.question.superseded_by || !picksPost(hit.question, hit.answer)) return null;
+        const q = cardOf(hit.question.id);
+        const draft = q ? githubDraftOf(q) : null;
+        return q && draft !== null ? { cardId: q.id, text: draft } : null;
+      }
       if (p?.event !== 'decision.answered' || p.action !== 'send' || typeof p.decision_id !== 'string') return null;
       const card = cardOf(p.decision_id);
       const draft = card ? githubDraftOf(card) : null;
@@ -210,15 +244,15 @@ export function makeGithubSend(deps: GithubSendDeps) {
     post,
     /** The 60 s sweep: posts every held reply whose commit has reached the PR branch, and retries every queued one whose backoff is up. Handed-back ones wait for their bot. */
     async sweep(): Promise<number> {
-      const row = deps.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
+      const b = board();
       let held: Json[] = [];
-      try { held = row ? (hydrateRows(JSON.parse(row.json)).decisions ?? []).filter((d: Json) => d?.post_hold?.text && !d.posted && githubDraftOf(d) !== null && d.post_hold.reason !== 'returned' && (d.post_hold.reason !== 'retry' || isDue(now().getTime(), d.post_hold))) : []; } catch { /* unreadable board: next minute */ }
+      try { held = b ? postables(b).filter((d: Json) => d?.post_hold?.text && !d.posted && githubDraftOf(d) !== null && d.post_hold.reason !== 'returned' && (d.post_hold.reason !== 'retry' || isDue(now().getTime(), d.post_hold))) : []; } catch { /* unreadable board: next minute */ }
       // Posts he tapped before the outbox (Dec 10 2026) that failed: send_error is only ever written by a failed Post, so it is his Post.
       // With no answer on the card his Post is recorded now (the card leaves his list) and the bot hears it once. A card someone already
       // answered by hand (engineer-prc-2374-4875894906: his answer delivered after the refused tap) is queued quietly, since its bot already has it.
       // A later Don't post wins. His edited text was never stored, so the draft is what goes; an identical comment already on GitHub is adopted.
       let stale: Json[] = [];
-      try { stale = row ? (hydrateRows(JSON.parse(row.json)).decisions ?? []).filter((d: Json) => d?.send_error && !d.posted && !d.post_hold && !declined(d.answer) && !hiddenFromEric(d) && githubDraftOf(d)) : []; } catch { /* next minute */ }
+      try { stale = b ? (b.decisions ?? []).filter((d: Json) => d?.send_error && !d.posted && !d.post_hold && !declined(d.answer) && !hiddenFromEric(d) && githubDraftOf(d)) : []; } catch { /* next minute */ }
       const quiet = new Set<string>();
       for (const d of stale) {
         const text = githubDraftOf(d)!;

@@ -150,6 +150,35 @@ export function isCardNoteAsk(a: Json | null | undefined): boolean {
   return a.kind === 'review' && /:note:/.test(String(a.id ?? ''));
 }
 
+// ---- Thread questions that post ------------------------------------------------------------------------------
+
+/** His reply to a thread question, as the board sends it: 'Answer to "<question>": <answer>'. */
+const THREAD_ANSWER = /^Answer to "([\s\S]+?)": ([\s\S]+)$/;
+
+/** The thread question on item `key` that a reply 'Answer to "<q>": <answer>' answers (the newest live one with that text, else the newest), and his answer. */
+export function threadAnswerOf(b: Json, key: string, text: string): { entry: Json; question: Json; answer: string } | null {
+  const m = THREAD_ANSWER.exec(String(text ?? '').trim());
+  if (!m) return null;
+  const th: Json[] = [...(b?.details?.[key]?.thread ?? [])].reverse();
+  const entry = th.find((t) => t?.question?.text === m[1] && !t.question.superseded_by) ?? th.find((t) => t?.question?.text === m[1]);
+  return entry ? { entry, question: entry.question, answer: m[2].trim() } : null;
+}
+
+/** A thread question by its id, with the item it sits on. */
+export function threadQuestionById(b: Json, id: string): { key: string; entry: Json; question: Json } | null {
+  for (const [key, det] of Object.entries((b?.details ?? {}) as Record<string, Json>)) {
+    const entry = (Array.isArray(det?.thread) ? det.thread : []).find((t: Json) => t?.question?.id === id);
+    if (entry) return { key, entry, question: entry.question };
+  }
+  return null;
+}
+
+/** Whether his answer on a question picks the option that posts its text: the option holding post_text, else one labelled Post (never Don't post). */
+export function picksPost(q: Json, answer: string): boolean {
+  const opt = (Array.isArray(q?.options) ? q.options : []).find((o: Json) => str(o?.label) && o.label.trim().toLowerCase() === answer.trim().toLowerCase());
+  return !!opt && (!!str(opt.post_text) || (/^post\b/i.test(opt.label.trim()) && !/don.?t post/i.test(opt.label)));
+}
+
 // ---- Card, finding and question state -------------------------------------------------------------------------
 
 /** His note parked with the bot on a card or a finding, if any (revise_pending is the older name on draft cards). */

@@ -350,7 +350,7 @@ import { applyQuietSwap, quietSwapText } from "../src/quiet-swap.ts";
 import { contextInBodyError, missingContext, missingContextError, recoverBoardContext, splitBoardContext } from "../src/comment-context.ts";
 import { carryDeclined, declinedForPr, declinedOf } from "../src/declined.ts";
 import { healAnswers, recordResponse } from "../src/answered.ts";
-import { clearNote, NOT_RELEVANT_REASON, githubDraftOf, isRevise, isStatement, reaskItem, retireAnswerAsks, reviseAskId, carryItem, reopenForEric, replyStatusError, sentOutReplyError } from "../src/card-lifecycle.ts";
+import { clearNote, NOT_RELEVANT_REASON, githubDraftOf, threadAnswerOf, threadQuestionById, isRevise, isStatement, reaskItem, retireAnswerAsks, reviseAskId, carryItem, reopenForEric, replyStatusError, sentOutReplyError } from "../src/card-lifecycle.ts";
 import { relatedForSupersede } from "../src/pr-comment-card.ts";
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
 import { backfillAnswers, closeReview, declinedHit, dismissCardRows, hiddenPendingRows, hydrateRows, isDeclinedRow, clearFailedPostOnReanchor, keepsApproved, migrateCards, rowVisibility, rowVisibilityLabel } from "../src/review-rows.ts";
@@ -686,6 +686,9 @@ function detailError(d) {
   if ("questions" in d && (!Array.isArray(d.questions) || !d.questions.every((q) => q && nonBlank(q.id) && nonBlank(q.question)))) return "questions must be an array of {id, question, body?, recommendation?}";
   return null;
 }
+// What the board's GitHub outbox writes (ab posted/send-error/post-hold/fix-sha): a card, or a thread question with post_text,
+// which the board posts the same way under the question's id (src/github-post.ts).
+const postRecord = (b, id) => b.decisions.find((x) => x.id === id) ?? threadQuestionById(b, id)?.question;
 // the owner's side of the conversation (board.asks): one entry per note, answer, click or custom text he sent.
 // askOf turns a webhook payload (or a ready ask) into {id, at, item_key, label, link?, kind, text, reply_to?, ref?}.
 const STATUS_RE = /^(working|done|passed:(Assistant|ops)|waiting:\S.{0,39})$/;
@@ -703,12 +706,8 @@ function askOfBase(p, b) {
     const key = itemMessageKey(p);
     const a = { id: p.message_id, at: p.sent_at ?? new Date().toISOString(), item_key: key, label: short(p.item_title) || key, kind: "note", text: short(p.text) };
     if (nonBlank(p.item_link)) a.link = p.item_link;
-    const m = /^Answer to "([\s\S]+?)": ([\s\S]+)$/.exec(a.text);
-    if (m) {
-      const th = [...(b.details?.[key]?.thread ?? [])].reverse();
-      const q = th.find((t) => t.question?.text === m[1] && !t.question.superseded_by) ?? th.find((t) => t.question?.text === m[1]);
-      if (q) Object.assign(a, { kind: "answer", reply_to: q.question.id, text: m[2].trim() });
-    }
+    const q = threadAnswerOf(b, key, a.text);
+    if (q) Object.assign(a, { kind: "answer", reply_to: q.question.id, text: q.answer });
     return a;
   }
   if (p.event === "decision.answered" || p.event === "decision.clarify" || p.event === "decision.not_relevant") {
@@ -1287,7 +1286,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const id = args[0];
   if (!id || !url || args.length !== 1) die(2, "usage: ab posted <card-id> --url https://… [--id N] [--bot <name>] [--board] [--text \"...\"]");
   if (!/^https:\/\//.test(url)) die(2, "posted: --url must be an https URL");
-  lock(); const f = load(); const d = f.b.decisions.find((x) => x.id === id);
+  lock(); const f = load(); const d = postRecord(f.b, id);
   if (!d) die(5, "no decision " + id + " on the board");
   if (isSlackDraft(d)) die(2, "posted: " + id + " is a slack_draft card (use slack-posted)");
   d.posted = { url, ...(cid !== undefined ? { id: cid } : {}), at: new Date().toISOString(), ...(BOARD_BOTS.has(by) ? { by } : d.raised_by ? { by: d.raised_by } : {}), ...(viaBoard ? { via: "board", ...(postedText !== undefined ? { text: postedText } : {}) } : {}) };
@@ -1302,7 +1301,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const maybe = args.includes("--maybe-posted"); if (maybe) args.splice(args.indexOf("--maybe-posted"), 1);
   const message = flag(args, "--message"), id = args[0];
   if (!id || args.length !== 1) die(2, "usage: ab send-error <card-id> [--message \"...\"] [--maybe-posted]");
-  lock(); const f = load(); const d = f.b.decisions.find((x) => x.id === id);
+  lock(); const f = load(); const d = postRecord(f.b, id);
   if (!d) die(5, "no decision " + id + " on the board");
   const field = isSlackDraft(d) ? "slack_error" : "send_error";
   if (message === undefined) delete d[field]; else d[field] = { message: message.slice(0, 300), at: new Date().toISOString(), ...(maybe ? { maybe_posted: true } : {}) };
@@ -1320,7 +1319,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (holdAttempt !== undefined && !/^\d+$/.test(holdAttempt)) die(2, "post-hold: --attempt must be a whole number");
   if (holdNext !== undefined && Number.isNaN(Date.parse(holdNext))) die(2, "post-hold: --next must be an ISO time");
   if (holdSha !== undefined && !FIX_SHA_RE.test(holdSha)) die(2, "post-hold: --sha must be a commit sha");
-  lock(); const f = load(); const d = f.b.decisions.find((x) => x.id === id);
+  lock(); const f = load(); const d = postRecord(f.b, id);
   if (!d) die(5, "no decision " + id + " on the board");
   if (message === undefined) delete d.post_hold;
   else {
@@ -1338,7 +1337,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const finding = flag(args, "--finding"), id = args[0], sha = args[1];
   if (!id || !sha || args.length !== 2) die(2, "usage: ab fix-sha <card-id> <sha> [--finding N]");
   if (!FIX_SHA_RE.test(sha)) die(2, "fix-sha: <sha> must be a commit sha (7 to 40 hex characters)");
-  lock(); const f = load(); const d = f.b.decisions.find((x) => x.id === id);
+  lock(); const f = load(); const d = postRecord(f.b, id);
   if (!d) die(5, "no decision " + id + " on the board");
   if (Array.isArray(d.post_comments) && d.post_comments.length) {
     const n = finding === undefined ? (d.post_comments.length === 1 ? findingNumber(d.post_comments[0], 0) : null) : Number(finding.replace(/^#?f?/, ""));
@@ -1555,11 +1554,13 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   //   [--answer-to-question "text"] [--body "revised will-post text"]
   //   or   ab review-status <repo>#<pr> <comment-id> --answer-to-question "text" [--body "text"]
   //   or   ab review-status <repo>#<pr> --done [--undone]
-  // comment-id is a drafted-review id (c1) or a per-comment ops card finding number (1, #1, f1).
+  // comment-id is a drafted-review id (c1) or a per-comment ops card finding number (1, #1, f1); with two cards on the PR, --card <id> names which.
   const urlFlag = flag(args, "--url"), noteFlag = flag(args, "--note");
   const answerQFlag = flag(args, "--answer-to-question"), bodyFlag = flag(args, "--body"), contextFlag = flag(args, "--context");
   const codeChangedFlag = flag(args, "--code-changed"), headFlag = flag(args, "--head");
   const autoFlag = flag(args, "--auto-post"), autoReason = flag(args, "--auto-reason"), autoAttempt = flag(args, "--auto-attempt"), commentIdFlag = flag(args, "--comment-id");
+  // --card <id>: only that card's finding. Finding numbers are per card, so "1" on a PR with two cards named both (rows-backend#2024, Dec 10 2026).
+  const cardFlag = flag(args, "--card");
   if (autoFlag !== undefined && !["posting", "posted", "failed", "holding"].includes(autoFlag)) die(2, "review-status: --auto-post must be posting, posted, failed or holding");
   const autoSha = flag(args, "--auto-sha"), autoNext = flag(args, "--auto-next");
   if (autoNext !== undefined && Number.isNaN(Date.parse(autoNext))) die(2, "review-status: --auto-next must be an ISO time");
@@ -1588,7 +1589,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (!m || (!done && !undone && !hasStatus && !rewriteOnly)) die(2, "review-status: usage: ab review-status <repo>#<pr> <comment-id> <pending|posted|skipped> [--url <github link>] [--note \"why\"] [--answer-to-question \"text\"] [--body \"revised will-post text\"] | ab review-status <repo>#<pr> <comment-id> [--start-line N|none] [--line N] | ab review-status <repo>#<pr> <comment-id> --answer-to-question \"text\" [--body \"text\"] | ab review-status <repo>#<pr> --done|--undone");
   lock(); const f = load();
   const drafted = (f.b.reviews ?? []).find((r) => r.repo === m[1] && r.pr === Number(m[2]));
-  const cards = perFindingCardsForPr(f.b, m[1], Number(m[2]));
+  const cards = perFindingCardsForPr(f.b, m[1], Number(m[2])).filter((d) => cardFlag === undefined || d.id === cardFlag);
+  if (cardFlag !== undefined && cards.length === 0) die(5, "review-status: " + rest[0] + " has no per-comment review card " + cardFlag);
   if (!drafted && cards.length === 0) die(5, "review-status: no drafted review or per-comment review card for " + rest[0]);
   if (done || undone) {
     if (!drafted) die(2, "review-status: --done/--undone is for drafted reviews on the Reviews tab");
@@ -1627,6 +1629,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
       if (c) found.add({ card, c });
     }
     if (!direct && found.size === 0) die(5, "review-status: " + rest[0] + " has no comment " + id);
+    if (!direct && found.size > 1) die(2, "review-status: finding " + id + " is on more than one card for " + rest[0] + " (" + [...found].map((x) => x.card.id).join(", ") + "); pass --card <id>");
     if (hasAnchor && !direct) die(2, "review-status: --line/--start-line are only for drafted-review rows");
     if (status === "posted" && !direct && urlFlag === undefined) die(2, "review-status: posted needs --url <github comment or review link>");
     // Link both ways before anything is applied.

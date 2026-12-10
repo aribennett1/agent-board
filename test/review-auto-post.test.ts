@@ -45,7 +45,8 @@ function mockGh(o: { existing?: Json[]; head?: string; fail?: (c: Call) => Error
     if (args.includes('POST')) {
       state.posts++;
       const n = 776 + state.posts;
-      return JSON.stringify({ id: n, html_url: `https://github.com/ROWSHR/rows-backend/pull/2001#discussion_r${n}` });
+      const to = /comments\/(\d+)\/replies/.exec(args.join(' '))?.[1];
+      return JSON.stringify({ id: n, html_url: `https://github.com/ROWSHR/rows-backend/pull/2001#discussion_r${n}`, ...(to ? { in_reply_to_id: Number(to) } : {}) });
     }
     throw new Error(`unexpected gh call ${args.join(' ')}`);
   };
@@ -743,4 +744,79 @@ test('a reply already in that thread is adopted; the same text as a separate thr
   assert.equal(f.gh.posts().length, 0);
   const feed = await (await f.app.request('/__ab/board')).json();
   assert.equal(feed.decisions.find((d: Json) => d.id === 'qa-2001-drafts').post_comments[0].posted_url, inThread.html_url);
+});
+
+// rows-backend#2024 (Dec 10 2026 4:38 PM ET): two prc cards on one PR, each with finding #1. The first reply went up as a new line comment
+// instead of a reply in its thread, and the second card was marked posted with that same comment id. Each must reply under its own comment
+// and be marked with the id GitHub returned for its own reply.
+const prcCard = (id: string, comment: number, extra: Json = {}) => ({
+  id, title: `Reply on ${comment}`, raised_by: 'Engineer', group: '#2001', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2001', question: 'Post the reply?', options: [],
+  post_comments: [{ n: 1, label: '#1 reply', path: PATH, line: 20, severity: 'low', url: `https://github.com/ROWSHR/rows-backend/pull/2001#discussion_r${comment}`, body: `This is intended, see the plan (${comment}).`,
+    answered: { at: '2026-12-10T16:44:15.382Z', action: 'post' }, auto_post: { state: 'posting', at: '2000-01-01T00:00:00.000Z', attempt: 1, for: '2026-12-10T16:44:15.382Z', next_at: '2000-01-01T00:00:00.000Z' }, ...extra }],
+});
+const prcBoard = (...cards: Json[]) => ({ updated_at: 'x', asks: cards.map((d) => ({ id: `${d.id}:1:post:2026-12-10T16:44:15.382Z`, at: '2026-12-10T16:44:15.382Z', item_key: `decision:${d.id}`, label: d.title, kind: 'review', text: 'Finding #1: Post', ref: `${d.id}:1` })), glance: { waiting: [], tickets: [], others: [], mine: [] }, reviews: [], decisions: cards });
+function replyGh(o: { under?: (to: number) => number } = {}) {
+  const g = mockGh();
+  const inner = g.gh;
+  let n = 0;
+  const gh: GhRunner = async (args, input) => {
+    const to = /comments\/(\d+)\/replies/.exec(args.join(' '))?.[1];
+    if (!args.includes('POST') || !to) return inner(args, input);
+    g.calls.push({ args, input });
+    const id = 9900 + ++n;
+    return JSON.stringify({ id, html_url: `https://github.com/ROWSHR/rows-backend/pull/2001#discussion_r${id}`, in_reply_to_id: (o.under ?? ((x) => x))(Number(to)), body: JSON.parse(input!).body });
+  };
+  return { ...g, gh };
+}
+const finding = (e: { stored: () => Json }, id: string) => e.stored().decisions.find((d: Json) => d.id === id).post_comments[0];
+
+test('two prc cards in one pass: each posts as a reply under its own comment and is marked with its own reply id, never a new line comment', async () => {
+  const g = replyGh();
+  const e = setup(prcBoard(prcCard('engineer-prc-2001-501-2', 501), prcCard('engineer-prc-2001-502-2', 502)), { gh: g });
+  await e.app.autoPost.sweep(); await e.app.autoPost.idle();
+  const posts = g.posts();
+  assert.deepEqual(posts.map((p) => p.args[3]), ['repos/ROWSHR/rows-backend/pulls/2001/comments/501/replies', 'repos/ROWSHR/rows-backend/pulls/2001/comments/502/replies']);
+  assert.deepEqual(posts.map((p) => JSON.parse(p.input!)), [{ body: 'This is intended, see the plan (501).' }, { body: 'This is intended, see the plan (502).' }]);
+  const [a, b] = [finding(e, 'engineer-prc-2001-501-2'), finding(e, 'engineer-prc-2001-502-2')];
+  assert.equal(a.status, 'posted');
+  assert.equal(b.status, 'posted');
+  assert.notEqual(a.posted_comment_id, b.posted_comment_id);
+  assert.deepEqual([a.posted_comment_id, b.posted_comment_id].sort(), ['9901', '9902']);
+  assert.equal(e.qa.length, 0);
+});
+
+test('a reply GitHub put under another comment is not marked posted; it goes back to the bot', async () => {
+  const g = replyGh({ under: () => 123 });
+  const e = setup(prcBoard(prcCard('engineer-prc-2001-501-2', 501)), { gh: g });
+  await e.app.autoPost.sweep(); await e.app.autoPost.idle();
+  const f = finding(e, 'engineer-prc-2001-501-2');
+  assert.notEqual(f.status, 'posted');
+  assert.equal(f.posted_comment_id, undefined);
+  assert.equal(f.auto_post.state, 'failed');
+  assert.equal(e.qa.length, 1);
+});
+
+test('a prc finding whose comment is not a review-thread comment is refused, never posted as a new line comment', async () => {
+  const g = replyGh();
+  const e = setup(prcBoard(prcCard('engineer-prc-2001-501-2', 501, { url: 'https://github.com/ROWSHR/rows-backend/pull/2001#issuecomment-501' })), { gh: g });
+  await e.app.autoPost.sweep(); await e.app.autoPost.idle();
+  assert.equal(g.posts().length, 0);
+  assert.equal(finding(e, 'engineer-prc-2001-501-2').auto_post.reason, 'missing_anchor');
+});
+
+test('ab review-status refuses a finding number that two cards share unless --card names one', () => {
+  const dbPath = join(mkdtempSync(join(tmpdir(), 'review-status-card-')), 'board.db');
+  const db = open(dbPath);
+  db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify(prcBoard(prcCard('engineer-prc-2001-501-2', 501), prcCard('engineer-prc-2001-502-2', 502))));
+  db.close();
+  const ab = (...a: string[]) => spawnSync(process.execPath, ['bin/ab.mjs', 'review-status', 'rows-backend#2001', '1', 'posted', '--url', 'https://github.com/ROWSHR/rows-backend/pull/2001#discussion_r9901', ...a], { env: { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1', AB_FILE: '' }, encoding: 'utf8' });
+  const refused = ab();
+  assert.equal(refused.status, 2, refused.stderr);
+  assert.match(refused.stderr, /--card/);
+  const ok = ab('--card', 'engineer-prc-2001-502-2');
+  assert.equal(ok.status, 0, ok.stderr);
+  const b = JSON.parse((new DatabaseSync(dbPath).prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string }).json);
+  assert.equal(b.decisions[0].post_comments[0].status, undefined);
+  assert.equal(b.decisions[1].post_comments[0].status, 'posted');
+  assert.equal(b.decisions[1].post_comments[0].posted_comment_id, '9901');
 });

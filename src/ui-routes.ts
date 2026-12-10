@@ -635,7 +635,7 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
       const target = sender.target(p);
       if (!target) continue;
       const sent: Sent = await sender.post(target.cardId, target.text);
-      const log = (outcome: string) => webhookDelivery({ kind: `${sender.name}.send`, event: p.event, recipient: null, via: null, http: null, ok: sent.ok === true, startedAt: Date.now(), outcome, refs: [p.decision_id], meta: { actor: 'human', decision_id: target.cardId, local } });
+      const log = (outcome: string) => webhookDelivery({ kind: `${sender.name}.send`, event: p.event, recipient: null, via: null, http: null, ok: sent.ok === true, startedAt: Date.now(), outcome, refs: [p.decision_id ?? target.cardId], meta: { actor: 'human', decision_id: target.cardId, local } });
       if (sent.ok === null) return reply(200, 200); // another tap for this card is posting
       if (!sent.ok) {
         if (cid) db.prepare('UPDATE client_writes SET final = 0 WHERE client_id = ?').run(cid);
