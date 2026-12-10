@@ -2,6 +2,8 @@
 // board.reviews[]; an edited Post first saves his text as the row's body, answered.final_text), the server posts the stored comment text to GitHub as one inline PR review comment and QA is not woken.
 // Only a failed post wakes QA, with the usual review.answer payload plus auto_post_failed {reason, detail}.
 // - Safe to repeat: before every POST the PR's review comments are listed and an identical one by the same user is adopted.
+// - A finding whose url ends #discussion_r<id> answers that thread: it is posted as a reply under it (POST pulls/{pr}/comments/{id}/replies),
+//   like a github_post card's answers_comment, never as a new thread on its path/line (rows-backend#2024, Dec 10 2026).
 //   One post per comment at a time (in-process lock); a posted or skipped row is never posted.
 // - State lives on the row: auto_post {state: posting|posted|failed, at, attempt, for (the answer it handled), reason?}; success also sets status posted,
 //   url and posted_comment_id, so both views settle the way they do when QA posts. Writes go through `ab review-status`.
@@ -74,6 +76,12 @@ class Fail extends Error {
     super(detail);
     this.failure = { reason, detail, http, ...(head ? { head } : {}) };
   }
+}
+
+/** The review comment a finding answers (its url ends #discussion_r<id>), so it goes in as a reply in that thread; null for a new comment. A row's own posted url is not a thread. */
+export function threadOf(c: Json): string | null {
+  const id = /#discussion_r(\d+)$/.exec(String(c.url ?? '').trim())?.[1] ?? null;
+  return id && id !== String(c.posted_comment_id ?? '') ? id : null;
 }
 
 /** Where a comment lands: the stored fields, or QA's note for an older row's range. start_line is sent only when it is below line. */
@@ -229,8 +237,9 @@ export function makeAutoPost(deps: AutoPostDeps) {
       // A network blip (timeout, dropped connection) is tried again before it fails: each try re-reads the PR's comments
       // first and adopts an identical one, so a POST that landed despite the timeout is never doubled (rows-backend#2024, Dec 10 2026).
       for (let tries = 0; ; tries++) try {
-        const a = anchorOf(c);
-        if (!a) throw new Fail('missing_anchor', 'the comment has no path, line or body');
+        const replyTo = threadOf(c);
+        const a = replyTo ? null : anchorOf(c);
+        if (replyTo ? typeof c.body !== 'string' || !c.body.trim() : !a) throw new Fail('missing_anchor', replyTo ? 'the reply has no body' : 'the comment has no path, line or body');
         const ctx = contextInBodyError(c.body);
         if (ctx) throw new Fail('context_in_body', ctx);
         // A {commit} blank was filled above (or the row is holding for its commit); any other blank ({pr}, {link}...) is never posted: it goes back to the bot
@@ -240,14 +249,18 @@ export function makeAutoPost(deps: AutoPostDeps) {
         const base = `repos/${OWNER}/${t.repo.replace(/^ROWSHR\//i, '')}/pulls/${t.pr}`;
         const login = await whoami();
         const existing = flatten(await gh(['api', '--paginate', '--slurp', `${base}/comments?per_page=100`]))
-          .find((x) => x.user?.login === login && sameBody(x.body, c.body) && x.path === a.path);
+          .find((x) => x.user?.login === login && sameBody(x.body, c.body) && (replyTo ? String(x.in_reply_to_id) === replyTo : x.path === a!.path));
         let id: string, url: string, adopted = false, moveFlags: string[] = [];
         if (existing) {
           id = String(existing.id); url = String(existing.html_url); adopted = true;
+        } else if (replyTo) {
+          const res = JSON.parse(await gh(['api', '--method', 'POST', `${base}/comments/${replyTo}/replies`, '--input', '-'], JSON.stringify({ body: c.body })));
+          if (!res?.id || !res?.html_url) throw new Fail('unknown', 'GitHub accepted the reply but returned no id or url');
+          id = String(res.id); url = String(res.html_url);
         } else {
           let head = '';
           try { head = (await gh(['pr', 'view', String(t.pr), '-R', `${OWNER}/${t.repo.replace(/^ROWSHR\//i, '')}`, '--json', 'headRefOid', '--jq', '.headRefOid'])).trim(); } catch (e) { if (!c.head) throw e; }
-          const moved = await landing(t, c, a, head);
+          const moved = await landing(t, c, a!, head);
           const res = JSON.parse(await gh(['api', '--method', 'POST', `${base}/comments`, '--input', '-'], JSON.stringify(commentRequest(c, head || c.head, moved ?? undefined))));
           if (!res?.id || !res?.html_url) throw new Fail('unknown', 'GitHub accepted the comment but returned no id or url');
           id = String(res.id); url = String(res.html_url);

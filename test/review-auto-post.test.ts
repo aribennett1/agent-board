@@ -713,3 +713,34 @@ test('identical code at the original range posts at the original lines; without 
   assert.equal(g2.posts().length, 1);
   assert.equal(g2.calls.some((c) => c.args.includes('Accept: application/vnd.github.raw')), false);
 });
+
+// rows-backend#2024 (Dec 10 2026): two Engineer reply findings (url ...#discussion_r4874911938 / r4874911949) landed as new threads on their lines.
+const threadCard = (extra: Json = {}) => {
+  const b = cardBoard([{ body: BODY2 }]);
+  Object.assign(b.decisions[0].post_comments[0], { url: 'https://github.com/ROWSHR/rows-backend/pull/2001#discussion_r4242' }, extra);
+  return b;
+};
+
+test('a card finding whose url names a review thread is posted as a reply in that thread, not a new comment on its line', async () => {
+  const e = setup(threadCard());
+  await e.tap(e.cardTap(1));
+  const [post] = e.gh.posts();
+  assert.deepEqual(post.args, ['api', '--method', 'POST', 'repos/ROWSHR/rows-backend/pulls/2001/comments/4242/replies', '--input', '-']);
+  assert.deepEqual(JSON.parse(post.input!), { body: BODY2 });
+  assert.equal(e.gh.posts().length, 1);
+  assert.equal(e.rowOf('c1').status, 'posted');
+  assert.equal(e.qa.length, 0);
+});
+
+test('a reply already in that thread is adopted; the same text as a separate thread is not', async () => {
+  const strayTop = { id: 901, html_url: 'u901', user: { login: 'eric-gh' }, body: BODY2, path: PATH, in_reply_to_id: null };
+  const e = setup(threadCard(), { gh: mockGh({ existing: [strayTop] }) });
+  await e.tap(e.cardTap(1));
+  assert.equal(e.gh.posts().length, 1, 'a top-level copy is not the reply');
+  const inThread = { ...strayTop, id: 902, html_url: 'https://github.com/ROWSHR/rows-backend/pull/2001#discussion_r902', in_reply_to_id: 4242 };
+  const f = setup(threadCard(), { gh: mockGh({ existing: [inThread] }) });
+  await f.tap(f.cardTap(1));
+  assert.equal(f.gh.posts().length, 0);
+  const feed = await (await f.app.request('/__ab/board')).json();
+  assert.equal(feed.decisions.find((d: Json) => d.id === 'qa-2001-drafts').post_comments[0].posted_url, inThread.html_url);
+});
