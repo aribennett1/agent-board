@@ -22,6 +22,16 @@ export function similarity(a: unknown, b: unknown): number {
   return both / (x.size + y.size - both);
 }
 
+const sameSha = (a: unknown, b: unknown): boolean => { const x = norm(a), y = norm(b); return !!x && !!y && (x.startsWith(y) || y.startsWith(x)); };
+const hunkKeys = (d: Json): string[] => (Array.isArray(d?.undo_pass?.hunks) ? d.undo_pass.hunks : []).map((h: Json) => JSON.stringify([h?.path, h?.lines, h?.sample_lines])).sort();
+
+/**
+ * Undo-pass cards are tied to one commit and its flagged hunks, and always ask the same question. A card for another commit, or the same commit with
+ * another flagged line, is its own question; only the same commit with the same hunks repeats one (Engineer's b9b5cefd8 pass for #2025 was refused
+ * against Eric's 4:07 PM ET pass on 2e23b8a24, Dec 10 2026).
+ */
+const sameUndoPass = (a: Json, b: Json): boolean => sameSha(a.sha, b.sha) && JSON.stringify(hunkKeys(a)) === JSON.stringify(hunkKeys(b));
+
 /** The bot's earlier card this raise repeats, or null. Never matches the card's own id, a replaced card, or a raise that names repeat_of. */
 export function duplicateQuestion(cards: Json[], d: Json, bot: string | undefined): { id: string; state: 'answered' | 'open'; score: number } | null {
   const who = norm(bot ?? d?.raised_by);
@@ -32,6 +42,7 @@ export function duplicateQuestion(cards: Json[], d: Json, bot: string | undefine
   for (const c of cards) {
     if (!c?.id || c.id === d.id || c.superseded_by || c.kind === 'statement' || norm(c.raised_by) !== who || norm(c.group) !== group) continue;
     if ((c.kind === 'slack_draft') !== (d.kind === 'slack_draft' || !!d?.slack?.text)) continue;
+    if ((c.kind === 'undo_pass' || d.kind === 'undo_pass') && !(c.kind === 'undo_pass' && d.kind === 'undo_pass' && sameUndoPass(c, d))) continue;
     const score = similarity(mine, textOf(c));
     if (score >= SAME_QUESTION && (!best || score > best.score)) best = { id: String(c.id), state: c.answer ? 'answered' : 'open', score };
   }
