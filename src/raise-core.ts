@@ -161,13 +161,36 @@ export function paragraphsOf(text: any) {
 // (Engineer say refused for a 284-char paragraph, Dec 1 2026 7:45 PM ET). Code fences and one over-long sentence are left alone.
 const LIST_ITEM = /^(\s*)([-*]|\d+\.)\s+(.*)$/;
 // A sentence may end inside a closing quote or bracket: ...a past date." It ... (Engineer say refused for 290 chars, Dec 2 2026 10:21 AM ET).
+// One sentence longer than PARA_MAX is split at its clause breaks (after "; " or ": ", before " — " or " – ") so the raise is not
+// refused for it: 25 long-paragraph refusals on Dec 10 2026, and Engineer's engineer-prc-2103-4877739889 card was blocked after two
+// tries at one 352-char sentence (3:50 PM ET). Nothing is dropped: the text read in order is unchanged. Breaks inside `code`,
+// [link text](url) or (brackets) are skipped. A sentence with no clause break is still left whole (and still refused).
+function clauseChunks(s: string): string[] {
+  if (visibleLen(s) <= PARA_MAX) return [s];
+  const parts: string[] = [];
+  let depth = 0, code = false, start = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === '`') code = !code;
+    if (code) continue;
+    if (c === '(' || c === '[') depth++;
+    else if ((c === ')' || c === ']') && depth > 0) depth--;
+    if (depth) continue;
+    let cut = -1, next = -1;
+    if ((c === ';' || c === ':') && s[i + 1] === ' ' && !/\d/.test(s[i - 1] ?? '')) { cut = i + 1; next = i + 2; }
+    else if (c === ' ' && (s[i + 1] === '—' || s[i + 1] === '–') && s[i + 2] === ' ') { cut = i; next = i + 1; }
+    if (cut > start) { parts.push(s.slice(start, cut).trim()); start = next; }
+  }
+  parts.push(s.slice(start).trim());
+  return parts.filter(Boolean);
+}
 function sentenceChunks(b: string): string[] {
   // A sentence may also start lowercase, like "c1 and c2 were fixed" (QA say refused for 295 chars, Dec 2 2026 11:11 AM ET);
   // e.g./i.e./etc./vs. and single-letter initials are not sentence ends.
   const sentences = b.replace(/\s*\n\s*/g, ' ').split(/(?<!\b(?:e\.g|i\.e|etc|vs|[A-Za-z])\.)(?<=[.!?]["'”’)\]]*)\s+(?=[A-Za-z0-9*_(\[`"“])/);
   const out: string[] = [];
   let cur = '';
-  for (const s of sentences) {
+  for (const s of sentences.flatMap(clauseChunks)) {
     if (cur && visibleLen(cur + ' ' + s) > PARA_MAX) { out.push(cur); cur = s; }
     else cur = cur ? cur + ' ' + s : s;
   }
@@ -235,7 +258,7 @@ export function paragraphError(text: any, field: any) {
   for (const p of paragraphsOf(text)) {
     // Long prose is split at sentence ends before this check, so what reaches here is one long sentence: say how to fix it
     // in one retry (Engineer took three tries on engineer-prc-2014-4842910217, Dec 8 2026 10:24 AM ET).
-    if (visibleLen(p) > PARA_MAX) return field + " has a paragraph of " + visibleLen(p) + " visible characters; keep each paragraph to 3 lines or fewer (about " + PARA_MAX + " characters): cut at least " + (visibleLen(p) - PARA_MAX) + " or end a sentence in it with a period so the board splits it";
+    if (visibleLen(p) > PARA_MAX) return field + " has a paragraph of " + visibleLen(p) + " visible characters; keep each paragraph to 3 lines or fewer (about " + PARA_MAX + " characters): cut at least " + (visibleLen(p) - PARA_MAX) + " or end a sentence in it with a period (or add a ; : or — break) so the board splits it";
   }
   return null;
 }

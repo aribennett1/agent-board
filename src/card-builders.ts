@@ -207,8 +207,8 @@ export const exampleOf = (kind: BuildKind) => buildCard(kind, EXAMPLES[kind].pro
 export function cardSchema(kind?: BuildKind): Json {
   const limits = {
     title: 'one line, ' + TITLE_MAX + ' characters or fewer, at least two plain words besides ids',
-    context: CONTEXT_MAX + ' visible characters or fewer, at least ' + CONTEXT_MIN_WORDS + ' plain words besides ids; paragraphs over ' + PARA_MAX + ' are split at sentence ends',
-    paragraphs: 'question, what_happens_after, recommendation.reason, glance.asking and glance outcomes are split at sentence ends too; only one sentence over ' + PARA_MAX + ' visible characters is refused. Option labels are never split',
+    context: CONTEXT_MAX + ' visible characters or fewer, at least ' + CONTEXT_MIN_WORDS + ' plain words besides ids; paragraphs over ' + PARA_MAX + ' are split at sentence ends, then at clause breaks',
+    paragraphs: 'question, what_happens_after, recommendation.reason, glance.asking and glance outcomes are split at sentence ends too; a sentence over ' + PARA_MAX + ' is split at its clause breaks (; : — –), and only one with no such break is refused. Option labels are never split',
     question: 'names the thing in plain words (no "it", no bare "this PR" / "the ticket")',
     what_happens_after: 'at least ' + AFTER_MIN_WORDS + ' plain words (built from the options when left out)',
     priority: PRIORITIES.join(' | ') + ' (filled: medium)', tier: TIERS.join(' | ') + ' (filled per kind)',

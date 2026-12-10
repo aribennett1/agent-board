@@ -54,3 +54,18 @@ test("a sentence that starts lowercase still splits an over-long paragraph (QA s
   assert.equal(paragraphError(out, "text"), null);
   assert.ok(out.includes("files.\n\nc1 and c2"));
 });
+
+test('one over-long sentence is split at its clause breaks, not refused (Engineer build refusal on engineer-prc-2103-4877739889, Dec 10 2026)', () => {
+  const s = 'The reviewer asked whether the accrual job should skip archived policies; it already does, because the query filters on the active flag before any balance math runs — so the only change here is a test that pins that behavior: a policy archived mid-period keeps its old balance and gets no new hours after the archive date, matching what payroll expects';
+  assert.ok(s.length > PARA_MAX);
+  assert.ok(paragraphError(s, 'context'));
+  const out = splitLongParagraphs(s);
+  assert.equal(paragraphError(out, 'context'), null);
+  assert.equal(out.replace(/\n\n/g, ' '), s);
+});
+
+test('clause breaks inside code, links and brackets are not used', () => {
+  const s = 'Ran `a; b: c` and read [the doc: part one](https://x.dev/a:b) (see note: here; there) ' + 'and more words here '.repeat(14).trim();
+  assert.ok(s.length > PARA_MAX);
+  assert.equal(splitLongParagraphs(s), s);
+});

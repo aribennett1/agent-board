@@ -37,7 +37,7 @@ const HINT: Record<string, string> = {
   card_blocked: 'Stop. Grok Bot was woken to fix this card after its one correction failed.',
   duplicate_question: 'Stop. Re-raise the open card under its own id to update it, or ab reply <id> on the answered one; name it in repeat_of only if something new must be asked.',
   already_sent: 'Stop. The board already posted or sent this card; ask anything new with ab reply <id> --question (plus --answers-comment and --post-text for another GitHub reply), or a new card.',
-  long_paragraph: 'End a sentence with a period so the board splits it, or cut the one long sentence.',
+  long_paragraph: 'End a sentence with a period (or add a ; : or — break) so the board splits it, or cut the one long sentence.',
   bad_options: 'Use ab build, which writes the options and their ids.',
   no_priority: 'Use ab build, which fills priority.',
   missing_group: 'Use ab build --pr N or --ticket ROWS-N, which fills group and card_ref.',
