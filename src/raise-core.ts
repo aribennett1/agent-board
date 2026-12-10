@@ -575,7 +575,7 @@ export function triageError(d: any) {
   if (d.recommendation) {
     if (typeof d.recommendation !== "object" || isBlank(d.recommendation.id) || isBlank(d.recommendation.reason)) return "recommendation needs id and reason (shown, never preselected)";
     if (!(d.options || []).length) return "recommendation needs options to point at; a Post card (post_text) posts from its own field, so leave recommendation out";
-    if (!(d.options || []).some((o: any) => o.id === d.recommendation.id)) return "recommendation.id must be one of the options (" + d.options.map((o: any) => o.id).join(", ") + ")";
+    if (!(d.options || []).some((o: any) => o.id === d.recommendation.id)) return "recommendation.id " + JSON.stringify(String(d.recommendation.id)) + " must be one of the options (" + d.options.map((o: any) => o.id).join(", ") + ")";
     if (d.recommendation.who !== undefined && isBlank(d.recommendation.who)) return "recommendation.who must be a non-blank string when set";
   }
   if (d.severity !== undefined && !["high", "medium", "low"].includes(d.severity)) return "severity must be high, medium or low";

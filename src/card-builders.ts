@@ -63,6 +63,17 @@ const PUSH_OPTIONS = (sha: string): BuildOption[] => [
 ];
 
 export const slug = (s: string) => String(s ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+// The recommendation may name an option by its id, its label, or a unique piece of either ("share" for share-one-load): the builder
+// writes the option's real id, so the raise lint's "recommendation.id must be one of the options" only fires when the pick matches no
+// option or more than one (Engineer's #2027 accrual-load card, refused bad_triage twice, Dec 10 2026 3:52 PM ET).
+export function recommendedId(raw: string, prose: BuildOption[], opts: { id: string; label: string }[]): string {
+  const want = slug(raw);
+  if (!want || opts.some((o) => o.id === want)) return want;
+  const byName = opts.filter((o, i) => slug(o.label) === want || slug(prose[i]?.id ?? '') === want);
+  if (byName.length === 1) return byName[0].id;
+  const part = opts.filter((o) => o.id.includes(want) || slug(o.label).includes(want));
+  return part.length === 1 ? part[0].id : want;
+}
 const repoOf = (repo?: string) => (repo && repo.toLowerCase() !== 'rows-backend' ? repo : 'rows-backend');
 const prRepo = (r: Records) => repoOf(r.repo);
 /** The group a PR's cards and stamp use: "#2374" for rows-backend, "repo#N" for any other repo. */
@@ -131,7 +142,7 @@ export function buildCard(kind: BuildKind, prose: Prose, r: Records): Built {
       options: opts.map(({ id: oid, label, post_text }) => ({ id: oid, label, ...(post_text !== undefined ? { post_text } : {}) })),
       ...(prose.answers_comment !== undefined ? { answers_comment: prose.answers_comment } : {}),
       ...(prose.post_text !== undefined ? { post_text: prose.post_text } : {}), ...(prose.fix_sha !== undefined ? { fix_sha: prose.fix_sha } : {}), ...(prose.current_text !== undefined ? { current_text: prose.current_text } : {}),
-      ...(prose.recommendation ? { recommendation: { id: slug(prose.recommendation.id), reason: prose.recommendation.reason } } : {}),
+      ...(prose.recommendation ? { recommendation: { id: recommendedId(prose.recommendation.id, options, opts), reason: prose.recommendation.reason } } : {}),
       ...(prose.svg ? { svg: prose.svg } : {}), ...(prose.joke ? { joke: prose.joke } : {}), ...(prose.severity ? { severity: prose.severity } : {}),
       ...(kind === 'review' ? { post_comments: prose.post_comments ?? [] } : {}),
       ...(undo && r.pr ? { undo_pass: { pr: r.pr, hunks: r.hunks ?? [] } } : {}),
