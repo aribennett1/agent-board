@@ -1031,8 +1031,9 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   // A card whose sha is not the group's stamped SHA is stale the moment it lands (cardStale; ui/src/triage.ts hides it the same way):
   // never on Home, `ab open` skips it and `ab show` says closed. raise said POSTED anyway, so four Engineer push cards sat hidden
   // with nobody told (#2314, #2313, #2328, #2103, Dec 9-10 2026). Say so instead: exit 3, written but not on Home.
-  { const nb = load(true).b, nowCard = nb.decisions?.find((x) => x.id === d.id);
-    if (nowCard && !nowCard.answer && cardStale(nowCard, nb)) {
+  // The one test of "visible to Eric" (ericsTurn, src/board-view.ts): its why starts "stale:" for a hidden SHA (ab's own cardStale is gone since a135d36).
+  { const nb = load(true).b, nowCard = nb.decisions?.find((x) => x.id === d.id), turn = nowCard ? ericsTurn(nowCard, nb) : null;
+    if (nowCard && !nowCard.answer && turn && !turn.open && turn.why.startsWith("stale:")) {
       const g = nowCard.group, st = nb.stamps?.[g], hd = nb.heads?.[g];
       log({ op: "raise_hidden_stale", id: d.id, group: g, sha: nowCard.sha, stamp: st ?? null, head: hd ?? null });
       die(3, "written, but hidden from Eric's Home as stale: card sha " + String(nowCard.sha).slice(0, 9) + " is not the " + (st && !sameSha(nowCard.sha, st) ? "stamped SHA for " + g + " (" + String(st).slice(0, 9) + ")" : nowCard.superseded_by ? "current card (superseded_by " + nowCard.superseded_by + ")" : "PR head for " + g + " (" + String(hd).slice(0, 9) + ")") + ". Run hooks/bin/ci and `ab stamp " + g + " <sha>` for that commit, then re-raise. Do NOT tell Eric it is on the board.");
