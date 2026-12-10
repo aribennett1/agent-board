@@ -21,7 +21,7 @@ const CARD = {
   question: 'Post this reply to sam on [#95](https://github.com/ROWSHR/rows-backend/pull/95)?',
   what_happens_after: "Post puts this reply in sam's thread. Don't post leaves the thread without a reply.",
   answers_comment: { author: 'sam', pr: 95, repo: 'ROWSHR/rows-backend', path: 'app/A.php', url: URL, body: 'What about the same day?' },
-  post_text: 'Covered in the latest commit, with a test.', options: [],
+  post_text: 'Covered in the latest commit, with a test.', fix_sha: 'abc1234', options: [],
 };
 
 function setup() {
