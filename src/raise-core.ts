@@ -287,7 +287,10 @@ export function titleError(t: any) {
   if (typeof t !== "string" || !t.trim()) return "title is required: a short bold topic for the top of the card, " + TITLE_EXAMPLE;
   const s = t.trim();
   if (/[\r\n]/.test(t)) return "title must be one line (no line breaks), " + TITLE_EXAMPLE;
-  if (s.length > TITLE_MAX) return "title is " + s.length + " chars; keep it to " + TITLE_MAX + " or fewer, a short topic " + TITLE_EXAMPLE;
+  // Visible length, like every other limit: the raise links a bare #2027 in the title, so ab build's preflighted card (already linked)
+  // was refused on the raise as 97 chars for a 44-char title (Engineer engineer-pr-2027-replay-local-commits, Dec 10 2026 12:23 PM ET).
+  const n = visibleLen(s);
+  if (n > TITLE_MAX) return "title is " + n + " chars; keep it to " + TITLE_MAX + " or fewer, a short topic " + TITLE_EXAMPLE;
   if (words(s).filter((w: any) => !/^(pr|ticket|issue)$/i.test(w)).length >= 2) return null;
   return "title: \"" + s + "\" is only an id. Add plain words saying what it is, for example \"ABC-1234 Checkout button color\".";
 }

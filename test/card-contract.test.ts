@@ -224,3 +224,15 @@ test('Dec 10 Engineer:build refusal: a decision card that replies in a review th
   assert.equal(b.card.answers_comment.pr, 1234);
   assert.equal(b.card.options.find((o: any) => o.id === 'post').post_text, 'Two retries cover the short outages we have seen so far.');
 });
+
+test('a title with a bare PR number passes the builder AND the raise of the built (already linked) card: the title limit counts visible text', () => {
+  const b = buildCard('decision', {
+    title: 'Replay the vendor sync retry commits (#9001)', context: 'The nightly vendor sync stops after one failed page, so the morning report is missing rows.',
+    question: 'Should the vendor sync retry commits go on top of the open branch?',
+    options: [{ label: 'Replay them', happens: 'The commits go on top' }, { label: 'Hold', happens: 'Nothing is pushed yet' }],
+  }, { bot: 'Engineer', pr: 9001, topic: 'Replay Commits' });
+  assert.ok(b.ok, JSON.stringify(!b.ok && b.errors));
+  assert.match(b.card.title, /\]\(https:\/\/github\.com\//, 'the preflight linked the bare #9001 in the title');
+  assert.ok(b.card.title.length > 60, 'the linked title is longer than 60 raw chars');
+  assert.equal(lintRaise(structuredClone(b.card), 'raise'), null, 'ab build --raise lints the built card again; it must still pass');
+});
