@@ -1,0 +1,188 @@
+import {
+  AFTER_MIN_WORDS, BOT_ID_PREFIX, CONTEXT_MAX, CONTEXT_MIN_WORDS, GLANCE_SUMMARY_MAX, GLANCE_SUMMARY_MIN_WORDS, ID_RE, PARA_MAX, PRIORITIES,
+  TIERS, TITLE_MAX, allRaiseProblems, isPriority, lintRaise, raiseShapeError,
+} from './raise-core.ts';
+import { raiseError, type RaiseError } from './card-errors.ts';
+import { normalizeSlack } from './slack-draft.ts';
+
+// Typed card builders (Eric, Dec 10 2026 10:20 AM ET: "move mechanical formatting, field construction and validation into deterministic code").
+// The bot writes only the prose: title, context, question, option labels and what each one does, a recommendation, details. The builder fills
+// every mechanical field from the records it is given (bot, PR / ticket, the sha the CLI reads from git): id, group, card_ref, sha, priority,
+// tier, estimate, option ids, glance and what_happens_after. Then it preflights with the SAME lint `ab raise` runs (lintRaise + raiseShapeError,
+// all problems at once), so a built card can fail only on its prose, never on structure. `ab build` and `ab schema` use it; ab raise is unchanged.
+
+type Json = Record<string, any>;
+export const BUILD_KINDS = ['push', 'decision', 'review', 'slack'] as const;
+export type BuildKind = typeof BUILD_KINDS[number];
+export type BuildOption = { id?: string; label: string; happens: string };
+/** What the bot writes. Everything else is filled. */
+export type Prose = {
+  title: string; context: string; question?: string;
+  options?: BuildOption[]; what_happens_after?: string; recommendation?: { id: string; reason: string };
+  details?: any[]; svg?: string; ticket_summary?: string; asking?: string; joke?: string; severity?: string;
+  post_comments?: any[]; post_happens?: string; dont_happens?: string;
+  slack?: { channel_id: string; channel: string; text: string; thread_ts?: string; permalink?: string };
+};
+/** Authoritative records: given by flags or read by the CLI (sha from git in --worktree), never typed into the prose. */
+export type Records = { bot: string; topic?: string; pr?: number; repo?: string; ticket?: string; sha?: string; priority?: string; id?: string };
+export type Built = { ok: true; card: Json } | { ok: false; card: Json; errors: RaiseError[] };
+
+const PROSE_KEYS = new Set(['title', 'context', 'question', 'options', 'what_happens_after', 'recommendation', 'details', 'svg', 'ticket_summary', 'asking', 'joke', 'severity', 'post_comments', 'post_happens', 'dont_happens', 'slack']);
+// Triage the builder fills per kind: how Eric sorts the card and how long it takes him to answer.
+const TRIAGE: Record<BuildKind, { tier: string; estimate: string }> = {
+  push: { tier: 'quick', estimate: '1 min' }, decision: { tier: 'decision', estimate: '2 min' }, review: { tier: 'quick', estimate: '2 min' }, slack: { tier: 'quick', estimate: '1 min' },
+};
+const PUSH_OPTIONS = (sha: string): BuildOption[] => [
+  { id: 'push', label: 'Push ' + sha.slice(0, 9), happens: sha.slice(0, 9) + ' is pushed and CI runs on it' },
+  { id: 'hold', label: "Don't push", happens: 'Nothing is pushed; the commit stays local' },
+];
+
+export const slug = (s: string) => String(s ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+const prRepo = (r: Records) => (r.repo && r.repo.toLowerCase() !== 'rows-backend' ? r.repo : 'rows-backend');
+
+/** The card id: <bot prefix><pr-N | rows-N | bots>-<topic>, kebab, 81 chars or fewer. */
+export function cardId(kind: BuildKind, r: Records): string {
+  if (r.id) return r.id;
+  const where = r.pr ? 'pr-' + r.pr : r.ticket ? slug(r.ticket) : 'bots';
+  const id = slug((BOT_ID_PREFIX[r.bot] ?? '') + where + '-' + (slug(r.topic ?? '') || kind));
+  return id.slice(0, 81).replace(/-+$/, '');
+}
+
+/** The Slack draft card: one shape for `ab slack-draft` flags and `ab build slack`. */
+export function slackDraftCard(o: { id: string; bot: string; why: string; group: string; card_ref: string; title?: string; priority?: string; slack: Json }): Json {
+  const slack = normalizeSlack(o.slack as any);
+  const name = slack.channel;
+  return {
+    id: o.id, raised_by: o.bot, kind: 'slack_draft',
+    title: o.title?.trim() || ('Slack message to ' + name).slice(0, TITLE_MAX),
+    context: o.why,
+    question: 'Send this message to ' + name + '?',
+    what_happens_after: 'If you send, the board posts this text (with your edits) to Slack as you, once, and tells ' + o.bot + ". If you don't, nothing is posted.",
+    priority: o.priority ?? 'medium',
+    group: o.group, card_ref: o.card_ref, options: [], slack,
+  };
+}
+
+/** Builds the full card from prose + records, then preflights it with the raise lint. Never drops prose: unknown prose keys are errors. */
+export function buildCard(kind: BuildKind, prose: Prose, r: Records): Built {
+  const errors: RaiseError[] = [];
+  for (const k of Object.keys(prose ?? {})) if (!PROSE_KEYS.has(k)) errors.push(raiseError('unknown_field', 'unknown prose field ' + k + ' (the builder fills it, or ab schema ' + kind + ' lists the prose fields)'));
+  if (r.priority !== undefined && !isPriority(r.priority)) errors.push(raiseError('bad_priority', 'priority must be ' + PRIORITIES.join(', ')));
+  const group = r.pr ? (prRepo(r) === 'rows-backend' ? '#' + r.pr : prRepo(r) + '#' + r.pr) : r.ticket ? r.ticket.toUpperCase() : 'bots';
+  const card_ref = r.pr ? 'https://github.com/ROWSHR/' + prRepo(r) + '/pull/' + r.pr : r.ticket ? 'https://linear.app/rows/issue/' + r.ticket.toUpperCase() : undefined;
+  const id = cardId(kind, r);
+  let card: Json;
+  if (kind === 'slack') {
+    if (!prose.slack) errors.push(raiseError('bad_slack_draft', 'slack is required: {channel_id, channel, text, thread_ts?, permalink?}'));
+    card = slackDraftCard({ id, bot: r.bot, why: prose.context, group, card_ref: card_ref ?? '', title: prose.title, priority: r.priority, slack: prose.slack ?? {} });
+    if (!card_ref) delete card.card_ref;
+  } else {
+    if (kind === 'push' && !r.sha) errors.push(raiseError('bad_triage', 'push cards need the commit: pass --worktree <path> (the builder reads HEAD) or --sha'));
+    if ((kind === 'push' || kind === 'review') && !r.pr) errors.push(raiseError('missing_group', kind + ' cards need --pr N'));
+    const options: BuildOption[] = kind === 'review' ? [] : (prose.options ?? (kind === 'push' && r.sha ? PUSH_OPTIONS(r.sha) : []));
+    const opts = options.map((o) => ({ id: o.id ? slug(o.id) : slug(o.label).slice(0, 40), label: o.label, happens: o.happens }));
+    const outcomes = kind === 'review'
+      ? [{ id: 'post', happens: prose.post_happens ?? 'Each comment goes to the PR as written' }, { id: 'dont', happens: prose.dont_happens ?? 'Nothing is posted' }]
+      : opts.map((o) => ({ id: o.id, happens: o.happens }));
+    const after = prose.what_happens_after ?? (kind === 'review'
+      ? 'Post sends the comments to the PR as written. Don\'t post drops them.'
+      : opts.map((o) => 'If you pick "' + o.label + '": ' + String(o.happens ?? '').replace(/[.\s]+$/, '') + '.').join(' '));
+    const question = prose.question ?? (kind === 'push' && r.sha && r.pr ? 'Push ' + r.sha.slice(0, 9) + ' to [#' + r.pr + '](' + card_ref + ')?' : undefined);
+    card = {
+      id, title: prose.title, raised_by: r.bot, group, ...(card_ref ? { card_ref } : {}), priority: r.priority ?? 'medium',
+      tier: TRIAGE[kind].tier, estimate: TRIAGE[kind].estimate, ...(r.sha ? { sha: r.sha } : {}),
+      context: prose.context, question, ...(prose.details ? { details: prose.details } : {}), what_happens_after: after,
+      options: opts.map(({ id: oid, label }) => ({ id: oid, label })),
+      ...(prose.recommendation ? { recommendation: { id: slug(prose.recommendation.id), reason: prose.recommendation.reason } } : {}),
+      ...(prose.svg ? { svg: prose.svg } : {}), ...(prose.joke ? { joke: prose.joke } : {}), ...(prose.severity ? { severity: prose.severity } : {}),
+      ...(kind === 'review' ? { post_comments: prose.post_comments ?? [] } : {}),
+      glance: {
+        ...(r.ticket ? { ticket: { id: r.ticket.toUpperCase(), summary: prose.ticket_summary ?? '' } } : {}),
+        asking: prose.asking ?? question ?? '', outcomes,
+        ...(r.pr ? { pr: { number: r.pr, link: card_ref } } : {}),
+      },
+    };
+  }
+  // Preflight: the same lint the raise runs, on a copy, every problem at once.
+  const probe = structuredClone(card);
+  const lint = lintRaise(probe, kind === 'slack' ? 'slack-draft' : 'raise');
+  if (lint) {
+    for (const [code, msg] of allRaiseProblems(card)) errors.push(raiseError(code, msg));
+    if (!errors.some((e) => e.code === lint.rule)) errors.push(raiseError(lint.rule ?? 'usage_build', lint.msg.split('\nab: ')[0]));
+  } else {
+    const shape = raiseShapeError(probe, 'build');
+    if (shape) errors.push(raiseError(shape.rule, shape.msg));
+  }
+  return errors.length ? { ok: false, card, errors: dedupe(errors) } : { ok: true, card: probe };
+}
+const dedupe = (es: RaiseError[]) => es.filter((e, i) => es.findIndex((x) => x.code === e.code && x.message === e.message) === i);
+
+// ---- the one card schema: generated from the validator's constants and the builders, so it cannot drift ----
+
+const EXAMPLES: Record<BuildKind, { prose: Prose; records: Records }> = {
+  push: {
+    records: { bot: 'Engineer', pr: 1234, ticket: 'ROWS-1000', topic: 'vendor-sync-fix', sha: 'a1b2c3d4e5' },
+    prose: {
+      title: 'Vendor sync retry fix ready to push',
+      context: 'The nightly vendor sync stopped after one failed page. The fix retries that page twice and then moves on, and a new test covers it.',
+      ticket_summary: 'Nightly vendor sync stops after one failed page',
+    },
+  },
+  decision: {
+    records: { bot: 'Engineer', ticket: 'ROWS-1000', topic: 'retry-count' },
+    prose: {
+      title: 'How many times the vendor sync retries',
+      context: 'The nightly vendor sync can retry a failed page. More retries finish more syncs but make a bad night run longer.',
+      question: 'How many times should the nightly vendor sync retry a failed page?',
+      options: [{ label: 'Twice', happens: 'The sync retries twice and then skips the page' }, { label: 'Five times', happens: 'The sync retries five times and then skips the page' }],
+      recommendation: { id: 'twice', reason: 'Two retries cover the short outages seen so far.' },
+      ticket_summary: 'Nightly vendor sync stops after one failed page',
+    },
+  },
+  review: {
+    records: { bot: 'QA', pr: 1234, topic: 'drafts', sha: 'a1b2c3d4e5' },
+    prose: {
+      title: 'Vendor sync: one missing test',
+      context: 'The vendor sync change retries a failed page, but no test covers the case where every retry fails.',
+      question: 'Post the missing-test comment on [#1234](https://github.com/ROWSHR/rows-backend/pull/1234)?',
+      post_comments: [{ n: 1, label: '#1 Missing all-fail test', path: 'tests/Unit/VendorSyncTest.php', line: 40, body: 'Could we add a test where every retry fails?', context: 'Only the retry-then-success path is tested today.', severity: 'medium' }],
+    },
+  },
+  slack: {
+    records: { bot: 'Planner', ticket: 'ROWS-1000', topic: 'ask-retry-count' },
+    prose: {
+      title: 'Ask product about the sync retry count',
+      context: 'Product owns how long the nightly vendor sync may run, so the retry count is their call before the fix ships.',
+      slack: { channel_id: 'C0123456789', channel: '#product', text: 'How many times should the nightly vendor sync retry a failed page?' },
+    },
+  },
+};
+export const exampleOf = (kind: BuildKind) => buildCard(kind, EXAMPLES[kind].prose, EXAMPLES[kind].records);
+
+/** `ab schema [kind]` as data: the limits from the validator's constants, the prose the bot writes, and a built example that passes lint. */
+export function cardSchema(kind?: BuildKind): Json {
+  const limits = {
+    title: 'one line, ' + TITLE_MAX + ' characters or fewer, at least two plain words besides ids',
+    context: CONTEXT_MAX + ' visible characters or fewer, at least ' + CONTEXT_MIN_WORDS + ' plain words besides ids; paragraphs over ' + PARA_MAX + ' are split at sentence ends',
+    paragraphs: 'question, what_happens_after, recommendation.reason, glance.asking and glance outcomes are split at sentence ends too; only one sentence over ' + PARA_MAX + ' visible characters is refused. Option labels are never split',
+    question: 'names the thing in plain words (no "it", no bare "this PR" / "the ticket")',
+    what_happens_after: 'at least ' + AFTER_MIN_WORDS + ' plain words (built from the options when left out)',
+    priority: PRIORITIES.join(' | ') + ' (filled: medium)', tier: TIERS.join(' | ') + ' (filled per kind)',
+    'glance.ticket': '{id, summary} (not {ticket: {id, summary}}); summary is one line, ' + GLANCE_SUMMARY_MAX + ' characters or fewer, at least ' + GLANCE_SUMMARY_MIN_WORDS + ' plain words (ticket cards)',
+    id: 'filled: <bot prefix><pr-N | rows-N | bots>-<topic>, ' + String(ID_RE),
+    links: 'ticket and PR mentions in text are markdown links',
+    options: 'at least two, unique ids, none preselected, no bulk accept (or free text: allowCustom true and no options); glance outcomes cover every option',
+  };
+  const kinds = kind ? [kind] : [...BUILD_KINDS];
+  return {
+    limits,
+    exit_codes: { 0: 'posted', 2: 'fix the listed errors once (a second refusal of the same card wakes Grok Bot and posts Eric a short notice)', 4: 'terminal: do not retry or re-ask under another id' },
+    kinds: Object.fromEntries(kinds.map((k) => [k, { prose: proseFields(k), filled: filledFields(k), triage: TRIAGE[k], example: { prose: EXAMPLES[k].prose, records: EXAMPLES[k].records, card: exampleOf(k).card } }])),
+  };
+}
+const proseFields = (k: BuildKind) => k === 'slack' ? ['title', 'context (why)', 'slack {channel_id, channel, text, thread_ts?, permalink?}']
+  : k === 'review' ? ['title', 'context', 'question', 'post_comments', 'post_happens?', 'dont_happens?', 'ticket_summary (ticket cards)']
+  : k === 'push' ? ['title', 'context', 'ticket_summary (ticket cards)', 'question?', 'options? (default Push / Don\'t push)', 'details?', 'svg?']
+  : ['title', 'context', 'question', 'options [{label, happens, id?}] (2 or more)', 'recommendation? {id, reason}', 'details?', 'svg? (flows and timelines)', 'ticket_summary (ticket cards)'];
+const filledFields = (k: BuildKind) => k === 'slack' ? ['id', 'raised_by', 'kind', 'question', 'what_happens_after', 'priority', 'group', 'card_ref']
+  : ['id', 'raised_by', 'group', 'card_ref', 'priority', 'tier', 'estimate', ...(k === 'decision' ? [] : ['sha']), 'option ids', 'glance', 'what_happens_after'];

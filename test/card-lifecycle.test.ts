@@ -219,7 +219,7 @@ test('a final answer is never reopened by a re-raise, and an unchanged re-raise 
   ok(ab(db2, 'ask', JSON.stringify(f.note(db2))), 'note');
   const same = f.raise(db2, 1);
   assert.equal(same.code, 4, 'unchanged ask after his written answer');
-  assert.match(same.stderr, /changed ask/);
+  assert.match(same.stderr, /changes nothing he would read.*Terminal \(exit 4\)/);
   assert.equal(hidden(f, boardOf(db2)), true);
 });
 
@@ -269,12 +269,13 @@ test('Home hides an engineer-prc statement placeholder and shows a question or P
   assert.equal(isHomeQuestion({ id, post_text: 'Thanks, fixed.' }), true);
 });
 
-test('reraise on a final answer refuses and tells the bot the way out: a new id for a new ask, or a reply with --status', () => {
+test('reraise on a final answer refuses and is terminal: no new-id advice, only a reply with --status', () => {
   const prev = { id: 'engineer-push-1', question: 'Push abc1234?', answer: { answer: 'push' } };
   const v = reraise(structuredClone(prev), { id: 'engineer-push-1', question: 'Push def5678?' });
   assert.equal(v.ok, false);
   if (v.ok) return;
   assert.equal(v.rule, 'answered');
-  assert.match(v.reason, /NEW card id/);
+  assert.doesNotMatch(v.reason, /new (?:card )?id/i);
+  assert.match(v.reason, /Terminal \(exit 4\)/);
   assert.match(v.reason, /ab reply <id> "text" --status/);
 });

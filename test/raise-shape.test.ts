@@ -104,8 +104,8 @@ test('id prefix must match the raising bot', () => {
 
 test('what_happens_after is required, non-empty, and at least 4 plain words', () => {
   const db = fresh();
-  for (const after of [undefined, '', '   ', 'Go.']) {
-    const card = valid({ id: 'planner-after' });
+  for (const [i, after] of [undefined, '', '   ', 'Go.'].entries()) {
+    const card = valid({ id: 'planner-after-' + i });
     if (after === undefined) delete (card as any).what_happens_after;
     else (card as any).what_happens_after = after;
     const r = ab(db, 'raise', '--bot', 'Planner', JSON.stringify(card));
@@ -131,8 +131,8 @@ test('options need at least two unique ids and none may be preselected', () => {
 
 test('group is required and must be a ticket key or a PR', () => {
   const db = fresh();
-  for (const group of [undefined, '', 'dev-merge', 'PR #2019', 'pr:rows-backend/2019']) {
-    const card = valid({ id: 'planner-group' });
+  for (const [i, group] of [undefined, '', 'dev-merge', 'PR #2019', 'pr:rows-backend/2019'].entries()) {
+    const card = valid({ id: 'planner-group-' + i });
     if (group === undefined) delete (card as any).group;
     else (card as any).group = group;
     const r = ab(db, 'raise', '--bot', 'Planner', JSON.stringify(card));

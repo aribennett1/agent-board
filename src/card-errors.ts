@@ -1,0 +1,66 @@
+// Structured raise refusals: every refusal of ab raise / slack-draft / build carries a stable code (the rule id), a class, the field path it is
+// about and one fix hint, so a bot fixes a card from data instead of reasoning over prose. Classes (Eric, Dec 10 2026 10:20 AM ET):
+//   terminal   — answered, cleared, archived, an identical resubmit, a blocked card: exit 4, never retried, never re-asked under another id.
+//   format     — text shape (length, vague words, links, diagram): one correction, then Grok Bot is woken and Eric gets a short notice.
+//   structural — missing or malformed fields: ab build fills these, so a built card never hits them; same one-correction bound.
+//   transient  — the write itself failed (lock, read-back): the board decides; one retry.
+
+export type ErrorClass = 'terminal' | 'format' | 'structural' | 'transient';
+export type RaiseError = { code: string; class: ErrorClass; field: string; message: string; hint: string; retry: 'none' | 'once' };
+
+const TERMINAL = new Set(['answered', 'answered_note_unchanged', 'cleared', 'archived', 'identical_resubmit', 'card_blocked']);
+const FORMAT = new Set(['long_paragraph', 'bad_context', 'no_context', 'vague_question', 'no_question', 'bad_title', 'raw_ticket_text', 'ticket_link',
+  'missing_diagram', 'bad_svg', 'bulk_options', 'no_after', 'no_finding_context']);
+const TRANSIENT = new Set(['not_posted', 'lock_timeout']);
+
+export const errorClass = (code: string): ErrorClass => TERMINAL.has(code) ? 'terminal' : FORMAT.has(code) ? 'format' : TRANSIENT.has(code) ? 'transient' : 'structural';
+
+// The field each rule is about when the message does not name one.
+const FIELD: Record<string, string> = {
+  answered: 'id', answered_note_unchanged: 'id', cleared: 'id', archived: 'id', identical_resubmit: '$', card_blocked: 'id',
+  bad_id: 'id', bad_id_prefix: 'id', no_bot: 'raised_by', bad_bot: 'raised_by', no_context: 'context', bad_context: 'context',
+  no_question: 'question', vague_question: 'question', bad_title: 'title', bad_svg: 'svg', missing_diagram: 'svg', no_after: 'what_happens_after',
+  bad_options: 'options', bulk_options: 'options', no_priority: 'priority', bad_priority: 'priority', missing_group: 'group', bad_link: 'card_ref',
+  link_mismatch: 'card_ref', bad_details: 'details', bad_slack_draft: 'slack', use_slack_draft: 'options', review_card_needs_pr: 'group',
+  unknown_repeat_of: 'repeat_of', nothing_to_answer: 'what_happens_after', ticket_link: 'context', not_object: '$', unknown_field: '$',
+  bad_flag: '$', bad_triage: 'glance', post_approval_fields: 'post_text', edit_card_fields: 'current_text', no_finding_context: 'post_comments',
+  assistant_fields: '$', assistant_misuse: 'section', video_in_json: 'video', bad_video: 'video', not_posted: '$',
+};
+
+const HINT: Record<string, string> = {
+  answered: 'Stop. Report with ab reply <id> "text" --status <working|done|waiting:eric>.',
+  answered_note_unchanged: 'Stop. Report with ab reply <id> "text" --status <working|done|waiting:eric>.',
+  cleared: 'Stop. Report with ab reply <id> "text" --status <working|done|waiting:eric>.',
+  archived: 'Stop. Report with ab reply <id> "text" --status <working|done|waiting:eric>.',
+  identical_resubmit: 'Stop. This exact payload was already refused; nothing about it changed.',
+  card_blocked: 'Stop. Grok Bot was woken to fix this card after its one correction failed.',
+  long_paragraph: 'End a sentence with a period so the board splits it, or cut the one long sentence.',
+  bad_options: 'Use ab build, which writes the options and their ids.',
+  no_priority: 'Use ab build, which fills priority.',
+  missing_group: 'Use ab build --pr N or --ticket ROWS-N, which fills group and card_ref.',
+  bad_link: 'Use ab build --pr N or --ticket ROWS-N, which fills card_ref.',
+  link_mismatch: 'Use ab build --pr N or --ticket ROWS-N, which fills card_ref.',
+  bad_id: 'Use ab build, which writes the id.', bad_id_prefix: 'Use ab build, which writes the id with your prefix.',
+  bad_triage: 'Use ab build, which fills tier, estimate, sha and glance.',
+  unknown_field: 'Remove the field; ab schema lists every allowed one.',
+  nothing_to_answer: 'Post it with ab say --ref <card id> instead; it is not a question.',
+  use_slack_draft: 'Use ab build slack (or ab slack-draft) for a Slack message.',
+  vague_question: 'Name the thing in plain words instead of it / this / that.',
+  missing_diagram: 'Add an svg diagram of the flow or timeline.',
+  ticket_link: 'Write ticket and PR mentions as markdown links.',
+};
+
+/** The field path a refusal message names ("question has a paragraph…", "glance.outcomes.push has…", "details[2]…"), else the rule's field. */
+export function fieldOf(code: string, message: string): string {
+  const m = /^(?:[a-z-]+: )?(option [\w-]*|[a-z_]+(?:\[\d+\])?(?:\.[\w-]+(?:\[\d+\])?)*)(?::| (?:has|is|needs|must))/.exec(message);
+  if (m && (m[1].startsWith('option ') || KNOWN_FIELDS.has(m[1].split(/[.[]/)[0]))) return m[1].replace(/^option /, 'options.');
+  return FIELD[code] ?? '$';
+}
+const KNOWN_FIELDS = new Set(['title', 'context', 'question', 'what_happens_after', 'details', 'options', 'priority', 'group', 'card_ref', 'glance', 'svg',
+  'tier', 'estimate', 'sha', 'recommendation', 'slack', 'post_comments', 'post_text', 'current_text', 'repeat_of', 'fixes']);
+
+/** One structured error. `code` is the rule id (ab telemetry meta.rule); a refusal with no rule gets "usage_<cmd>", never "unclassified". */
+export function raiseError(code: string, message: string): RaiseError {
+  const cls = errorClass(code);
+  return { code, class: cls, field: fieldOf(code, message), message, hint: HINT[code] ?? (cls === 'format' ? 'Fix the named field once; ab schema shows the limit.' : 'Fix the named field once; ab build fills mechanical fields.'), retry: cls === 'terminal' ? 'none' : 'once' };
+}

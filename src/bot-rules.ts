@@ -1,6 +1,7 @@
 import { MAX_VISIBLE } from './first-sentence.ts';
 import { NOTE_BODY_MAX } from './page-notes.ts';
 import { ITEM_KEY_KINDS, proofCommand, replyCommand } from './item-keys.ts';
+import { BUILD_KINDS, cardSchema } from './card-builders.ts';
 import {
   AFTER_MIN_WORDS,
   BOARD_BOTS,
@@ -49,20 +50,15 @@ Exit codes: 0 ok; 1 \`ab check\` / \`ab lint\` found problems; 2 bad input (boar
 
 \`ab raise --bot <name> '<json>'\` posts a card that waits for the owner's answer. \`--bot\` is one of: ${bots}. The card \`id\` must be ${idShape} and must start with that bot's prefix: ${prefixes}.
 
-Just raise; no separate \`--check\` step is needed. Your first lint refusal (exit 2) is quiet: nobody is woken or pinged, so fix every error it prints and run the same command again in the same run. A retry refused for a new rule stays quiet too (you fixed one thing and the next showed up), up to three quiet refusals per card; the same rule refused twice in a row, or a fourth refusal, wakes Grok Bot and pings Eric. (\`--check\` still lints without writing if you want it.)
+Build cards with \`ab build <${BUILD_KINDS.join('|')}> --bot <name> [--pr N] [--ticket ROWS-N] [--topic words] [--worktree path] --raise < prose.json\`: you write the prose, and the builder fills every mechanical field and runs this same lint first. \`ab schema [kind]\` prints the fields you write, the fields it fills and a working example.
 
-Required fields and limits (the linter enforces these; a refusal exits 2 with \`NOT POSTED\` and leaves the board untouched):
+A refusal prints one JSON line on stdout: \`{"ok":false,"exit","error":{code,class,field,message,hint,retry},"errors":[...]}\`. Exit 2: fix every listed error in one retry; the next refusal of the same card wakes Grok Bot to fix it and posts Eric a short notice. Exit 4 is terminal: don't retry and don't re-ask under another id; report with \`ab reply <id> "text" --status ...\`. The same refused payload sent again is refused at once (\`identical_resubmit\`).
 
-- \`title\`: one line, ${TITLE_MAX} characters or fewer, at least two plain words besides ids and the words pr / ticket / issue
-- \`context\`: ${CONTEXT_MAX} characters or fewer, each paragraph ${PARA_MAX} or fewer, at least ${CONTEXT_MIN_WORDS} plain words besides ids
-- \`question\`: names the thing in plain words (no vague "the ticket" / "this PR" / "it")
-- \`what_happens_after\`: at least ${AFTER_MIN_WORDS} plain words
-- \`priority\`: ${PRIORITIES.join(', ')}
-- \`group\`: a ticket key (\`ROWS-1234\`) or a PR (\`#1234\` or \`repo#1234\`), plus a matching \`card_ref\` / \`link\` (Linear or GitHub URL). Bot-setup cards may use group ${setup}, or omit group, and may omit the link
-- at least two options with unique ids and none preselected, unless this is a free-text card (\`allowCustom: true\` and no options)
-- a card with no options and no \`post_comments\` whose \`what_happens_after\` says "No answer needed" is refused (\`nothing_to_answer\`): post it with \`ab say --ref <card>\` instead
-- Home cards also need triage: \`tier\` (${TIERS.join(', ')}), \`estimate\`, and \`glance\`
-- \`glance.ticket\` is \`{id, summary}\` (not \`{ticket: {id, summary}}\`). On a ticket card, \`id\` and a one-line \`summary\` (${GLANCE_SUMMARY_MAX} characters or fewer, at least ${GLANCE_SUMMARY_MIN_WORDS} plain words) are required. \`glance.asking\` is required, and \`glance.outcomes\` must cover every option
+Limits (from the validator's constants; the builder never bypasses them):
+
+${Object.entries(cardSchema().limits).map(([k, v]) => '- \`' + k + '\`: ' + v).join('\n')}
+- \`group\`: a ticket key (\`ROWS-1234\`) or a PR (\`#1234\` or \`repo#1234\`) with a matching link; bot-setup cards use ${setup} or omit it
+- a card with no options whose \`what_happens_after\` says "No answer needed" is refused (\`nothing_to_answer\`): post it with \`ab say --ref <card>\`
 - optional \`--video\` is an \`.mp4\` of ${VIDEO_MAX_MB} MB or smaller
 
 Ticket and PR mentions in visible text must be markdown links, except the card's own group. No bulk-accept options. A re-raise of the same id replaces the card in place, so to reword a card re-raise it; never ab clear it first (a cleared id is refused).

@@ -5,40 +5,14 @@
 // the chat-card payload. No board write => no card text => no chat-only decision.
 //
 //   ab raise --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> '<json>' | ab raise --bot Planner < decision.json
-//    ab raise --check --bot ... '<json>': lint only. Prints {"ok":true,"check":true} or {"ok":false,"rule","error"} (exit 1);
-//      writes nothing, wakes nobody, no refusal notice. Optional: a bot's first lint refusal (exit 2) is quiet too, so just raise and
-//      fix any error it prints; the same rule refused twice in a row (or a 4th refusal of one card) wakes Grok Bot and notifies Eric.
-//     Stored fields: id, title, context, question, ... ("link" is card-only: it fills card_ref).
-//     The user must understand the card cold, so raise refuses (exit 2, board untouched) a card that does not say what it is about:
-//     "context" (required, shown first): short paragraphs or bullets, each 3 lines or fewer (~280 chars), total 800 or fewer,
-//       at least 6 plain words besides ids (ABC-1234, #123, URLs). Say what the item is (feature or screen, not just an id)
-//       and what happened. No text block on the card may run longer than 3 lines.
-//     "svg" (required when the decision is about a data relationship, flow or timeline): a small sanitized SVG diagram.
-//     "question" must name the thing. Refused: "the/this/that/these/those" + ticket|tickets|pr|prs|pull request|issue|card|bug|
-//       fix|change|branch|item|one at the end, before punctuation, or before is|are|was|were|be|been|should|will|would|can|could|
-//       go|get|stay|need|needs|has|have|do|does; the word "it" anywhere; "this"/"that" at the end or before punctuation.
-//       "What should happen to the ticket?" and "Send it back to the vendor?" fail; "Approve the Q3 vendor contract?" passes.
-//     "title" (required, stored, shown bold at the top of the card): a SHORT topic, one line, max 60 chars, at least two
-//       plain words besides ids and the words pr, ticket, issue ("ABC-1234" fails; "Q3 vendor contract renewal" passes).
-//       A re-raise replaces it with the new payload's title.
-//     {"id":"vendor-contract-q3","title":"Q3 vendor contract renewal","context":"The hosting vendor sent the Q3 contract. It
-//      renews at the same price but adds a 12 month minimum term.","question":"Approve the Q3 vendor contract?",
-//      "what_happens_after":"The assistant signs and files the contract.","options":[{"id":"approve","label":"Approve"},{"id":"hold","label":"Hold"}]}
-//     optional "details": short structure shown under the question. Each entry is a bullet string, or a
-//     labeled list {"label":"...","items":["...",...],"ordered":true|false}. Keep "question" a short headline.
-//     optional "svg": a small SVG diagram (sanitized the same way as ab reply --svg).
-//     optional --video <path to .mp4>: copies the file into the replies dir and stores /replies/<name>.mp4 on the card
-//       (200 MB or smaller). A re-raise without --video keeps the stored video. Don't put a video path in the JSON.
-//     "details":["Reads CRM contacts nightly",{"label":"Defaults","items":["Sync every 24h","Read-only"]},{"label":"Tradeoffs","ordered":true,"items":["Cheaper","Slower to show changes"]}]
-//     optional "priority": "high", "medium" or "low" (anything else: exit 2, board untouched). Left out: a new card is stored
-//     without it (medium); a re-raise keeps the stored one. The printed card carries the effective priority ("medium" if none).
-//     Home cards also require triage: "tier" (blocking|quick|decision|fyi), "estimate" (how long to answer), "group"
-//     (ticket or PR key), and "glance" {ticket:{id,summary}, asking, outcomes:[{id,happens},...] for every option}.
-//     Optional: unblocks, sha, joke, recommendation:{id,reason,who?}, draft, severity, superseded_by, stale_reason.
-//     Cards that edit an already-posted comment also need "current_text" (the text on GitHub now). The board
-//     shows a highlighted diff of current_text against post_text, not two full copies. "what_happens_after"
-//     must say what actually happens on GitHub (edit, or delete and re-post), not that the answer only goes to ops.
-//     Recommendations are shown, never preselected. Dr. Assistant cards are not required to have triage fields.
+//     The card fields, limits and a working example live in ONE place: `ab schema [push|decision|review|slack]`, generated from the
+//     validator's own constants. Prefer `ab build <kind> --bot <name> [--pr N] [--ticket ROWS-N] [--topic words] [--worktree path] --raise < prose.json`:
+//     you write only the prose; it fills id, group, card_ref, sha, priority, tier, estimate, option ids and glance, and preflights with this lint.
+//     A refusal prints {"ok":false,"exit","error":{code,class,field,message,hint,retry},"errors":[...]} on stdout and every problem on stderr.
+//     Exit 2: fix every listed error in ONE retry; the next refusal of the same card wakes Grok Bot and posts Eric a short notice.
+//     Exit 4 is terminal (answered, cleared, archived, identical resubmit, blocked card): do not retry and do not re-ask under another id;
+//     report with ab reply <id> "text" --status <working|done|waiting:eric>. --check lints only (exit 1), writes nothing, wakes nobody.
+//     optional --video <path to .mp4> (200 MB or smaller): copied into replies; a re-raise without --video keeps the stored video.
 //     A card that posts a comment on GitHub (post_text, or one option with post_text, plus answers_comment for a reply) shows that text in an
 //     editable field with ONE Post button and Don't post. When Eric taps Post the BOARD posts exactly the text in the field (a PR comment, or a reply in
 //     the thread when answers_comment.url ends #discussion_r<id>) and nobody is woken; you never post it and never run ab posted for it. Don't post wakes
@@ -46,31 +20,17 @@
 //     post_text with answers_comment for a reply in a thread, or options:[{id:"post",label:"Post",post_text:"..."}] for a NEW top-level PR comment
 //     (a top-level post_text without answers_comment is refused by post_approval_fields); old cards with those options still work. Cards that edit an existing comment
 //     (current_text + post_text) are unchanged. If the post fails the card shows the error and stays open.
+//   ab build <push|decision|review|slack> --bot <name> [--pr N] [--repo R] [--ticket ROWS-N] [--topic words] [--worktree path | --sha S] [--priority p] [--id id] [--raise] < prose.json
+//                                                      Builds a card from prose only and preflights it with the raise lint (every problem at once, structured,
+//                                                      exit 2, nothing written, nobody woken). --worktree reads the sha from git HEAD. --raise posts it via ab raise.
+//   ab schema [push|decision|review|slack] [--json]     The one card schema: limits from the validator's constants, the prose you write, the
+//                                                      fields the builder fills, and a built example that passes lint.
 //   ab say --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." (or --text - to read stdin) [--title "short complete line"] [--ref <card id, PR/ticket link, or wake item key>] [--next "1:15 PM ET"]
 //                                                      A STATEMENT: a bot's response that needs no answer, stored as a sidebar NOTIFICATION (the same notice
 //                                                      as ab notify, plus a title: --title (a complete line, 100 visible chars or fewer) or else the first sentence when it fits, else none; --ref is kept as its link: https, a card id, or a wake item key such as decision:<id>, pr:<repo>/<n>, prc:<repo>/<n>:<comment>; decision:<id> is stored as the bare id). Prints the
 //                                                      new notice id (id). Text lint like raise: required, 800 chars, 280 per paragraph, ticket/PR mentions as
 //                                                      markdown links. --options/--question and other raise-only flags exit 2. Never counts as waiting on Eric;
 //                                                      he dismisses it in the sidebar like any notice.
-//   ab raise --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> '<json>'
-//                                                      --bot (or raised_by in the JSON) is required. The card id must start
-//                                                      with that bot's prefix: planner-, qa-, engineer-, eggbot-, grok-.
-//                                                      Also required: what_happens_after (plain words); priority (high|medium|low);
-//                                                      group (ROWS-1234, or #1234, or repo#1234); card_ref/link (Linear URL
-//                                                      https://linear.app/rows/issue/<same key>/... or GitHub URL
-//                                                      https://github.com/ROWSHR/<repo>/pull/<same number>), except a bot-setup card:
-//                                                      group "bots" or "setup" (or no group at all) and card_ref/link optional (an http(s)
-//                                                      URL when given; a ticket or PR link still needs its group). It shows on Home under
-//                                                      the raising bot with no group chip or link. Minimal setup card:
-//                                                      {"id":"qa-setup-gh-token","title":"GitHub token for QA","context":"...","question":"...",
-//                                                       "what_happens_after":"...","priority":"medium","options":[{"id":"a","label":"..."},{"id":"b","label":"..."}]}
-//                                                      (a PR/ticket group without its matching link is still refused). Also: at least two
-//                                                      options with unique ids and none preselected, unless this is a free-text
-//                                                      card (allowCustom: true and no options). svg is optional. --video <path>
-//                                                      attaches an .mp4 (copied into replies, 200 MB or smaller). Unknown fields
-//                                                      are rejected. A re-raise must pass the same checks; --bot may be omitted
-//                                                      only when the card already has a stored author. A re-raise without --video
-//                                                      keeps the stored video.
 //   ab assistant '<json>' | ab assistant < finding.json
 //                                                      posts an assistant finding or proposed bot change on the Dr. Assistant tab
 //                                                      (#assistant). Same title/context/question rules as raise, plus required
@@ -363,6 +323,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
+import { createHash } from "node:crypto";
+import { execFileSync, spawnSync } from "node:child_process";
 import { approvalState, changesFacts, ciReport, myReviewComments, prData, reviewCommentCheck } from "./gh-enrich.mjs";
 import { buildContext, cardDetail, contextRev, paginate, PAGE_BYTES } from "../src/context.ts";
 import { searchDecisions } from "../src/decision-search.ts";
@@ -391,9 +353,12 @@ import { importQaFindings, parseQaEscape, parseQaFinding, parseQaRecord, parseQa
 import { turnHooks } from "../src/telemetry-turns.ts";
 import { sectionBytes, cardBlockBytes } from "../src/telemetry-exec.ts";
 import { migratePrNotes, parsePrNote, savePrNote } from "../src/pr-note.ts";
-import { afterError, groupLinkError, optionsShapeError, lintRaise, sqlBoardIO, writeLog, writeRaise, ALLOWED, BOARD_BOTS, BULK_RE, EMPTY_BOARD, ID_RE, PRIORITIES, SAY_MAX, SAY_MIN_WORDS, assistantFieldError, bulkProblems, contextParaError, detailsError, detailsText, findingNumberOf, isBlank, isPerFindingReviewCard, isPriority, isPushCard, nonBlank, paragraphError, postApprovalError, priorityOf, raiseShapeError, rawTicketError, sameSha, sanitizeSvg, splitLongParagraphs, storedChecks, visibleLen, storedProblems, svgError, titleError, words } from "../src/raise-core.ts";
+import { afterError, allRaiseProblems, groupLinkError, optionsShapeError, lintRaise, sqlBoardIO, writeLog, writeRaise, ALLOWED, BOARD_BOTS, BULK_RE, EMPTY_BOARD, ID_RE, PRIORITIES, SAY_MAX, SAY_MIN_WORDS, assistantFieldError, bulkProblems, contextParaError, detailsError, detailsText, findingNumberOf, isBlank, isPerFindingReviewCard, isPriority, isPushCard, nonBlank, paragraphError, postApprovalError, priorityOf, raiseShapeError, rawTicketError, sameSha, sanitizeSvg, splitLongParagraphs, storedChecks, visibleLen, storedProblems, svgError, titleError, words } from "../src/raise-core.ts";
 import { detailKeyOf, isItemKey, parseSayRef } from "../src/item-keys.ts";
 import { rulesMarkdown } from "../src/bot-rules.ts";
+import { raiseError } from "../src/card-errors.ts";
+import { BUILD_KINDS, buildCard, cardSchema, slackDraftCard } from "../src/card-builders.ts";
+import { TERMINAL_TAIL } from "../src/card-lifecycle.ts";
 
 if (process.env.AB_FILE) { console.error("ab: AB_FILE file mode was retired: ab only uses the SQLite board (AGENT_BOARD_DB). Unset AB_FILE."); process.exit(2); }
 
@@ -478,77 +443,95 @@ const strikeFile = () => {
   const bot = process.env.AGENT_BOT?.trim();
   return strikeFileFor(bot && BOARD_BOTS.has(bot) ? bot : ANON_CALLER);
 };
-// A retry refused for a NEW rule is progress, not a repeat: the bot fixed the first problem and the next one surfaced
-// (Engineer: long_paragraph, then bad_triage on the retry, raised fine 14s later and still woke triage, Dec 7 2026 3:38 PM ET).
-// So a refusal stays quiet while each one names a rule not seen yet for this card, up to MAX_QUIET_STRIKES; the same rule twice,
-// or one more refusal past the cap, wakes as before. The strike file holds one rule per line.
-const MAX_QUIET_STRIKES = 3;
-// A length refusal retried shorter but still over is progress too, not a repeat: Engineer's push card context was refused at
-// 816 visible chars (limit 800) right after an over-length try, woke triage, and raised fine 1s later (Dec 8 2026 8:22 AM ET).
-// So a length rule ("is N visible chars") counts as a repeat only when N did not shrink. Still capped by MAX_QUIET_STRIKES.
-// long_paragraph says "a paragraph of N visible characters", once per long paragraph, so it never matched and a shorter retry
-// still woke triage: Engineer's engineer-prc-2014-4842910217 was refused long_paragraph three times in 12s, each try shorter, and
-// raised fine 5s later (Dec 8 2026 10:24 AM ET). Its length is the SUM over every paragraph named, so fixing one of two counts.
+// Bounded retries (Eric, Dec 10 2026 10:20 AM ET; q2 "Both of us"): a card gets ONE quiet refusal. The refusal lists every problem on the card
+// (allRaiseProblems), so one correction fixes the lot. The next refusal of the same card by the same bot wakes Grok Bot to fix it and posts Eric
+// a short notice, and then the card is blocked: later failing tries of it are refused at once (card_blocked, exit 4) with no new wake or notice,
+// until a try passes or STRIKE_MS goes by. A terminal refusal (answered, cleared, archived) is quiet the first time and never invites a new id.
+// AB_LEGACY_STRIKES=1 restores the Dec 7-8 rules (up to 3 quiet strikes while each names a new rule or a shorter length); rollback only.
+const LEGACY_STRIKES = process.env.AB_LEGACY_STRIKES === "1";
+const MAX_QUIET_STRIKES = LEGACY_STRIKES ? 3 : 1;
+const TERMINAL_RULES = new Set(["answered", "answered_note_unchanged", "cleared", "archived", "identical_resubmit"]);
+// (legacy) A length refusal retried shorter but still over counted as progress, not a repeat (Dec 8 2026 8:22 AM and 10:24 AM ET).
 const lengthOf = (msg) => {
   const ns = [...String(msg ?? "").matchAll(/\b(?:is|paragraph of) (\d+) visible char(?:s|acters)\b/g)].map((m) => Number(m[1]));
   return ns.length ? ns.reduce((a, b) => a + b, 0) : null;
 };
+const blockedFile = () => { const f = strikeFile(); return f ? f + ".blocked" : null; };
+const hashesFile = () => { const f = strikeFile(); return f ? f + ".hashes" : null; };
+const freshFile = (f) => { try { return Date.now() - fs.statSync(f).mtimeMs < STRIKE_MS; } catch { return false; } };
+const cardBlocked = () => { const f = blockedFile(); return !!f && freshFile(f); };
 function firstLintStrike(rule, msg) {
   try {
     const f = strikeFile(); if (!f) return false;
-    let prior = 0; try { prior = fs.statSync(f).mtimeMs; } catch { /* none */ }
-    const fresh = prior && Date.now() - prior < STRIKE_MS;
+    const fresh = freshFile(f);
     const seen = fresh ? fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => { const p = l.split(" "); return { rule: p[2] ?? "", len: p[3] ? Number(p[3]) : null }; }) : [];
     const len = lengthOf(msg);
-    const repeat = seen.some((x) => x.rule === String(rule) && !(len !== null && x.len !== null && len < x.len));
-    if (fresh && (repeat || seen.length >= MAX_QUIET_STRIKES)) { fs.rmSync(f, { force: true }); return false; }
+    const repeat = LEGACY_STRIKES ? seen.some((x) => x.rule === String(rule) && !(len !== null && x.len !== null && len < x.len)) : seen.length > 0;
+    if (fresh && (repeat || seen.length >= MAX_QUIET_STRIKES)) {
+      fs.rmSync(f, { force: true });
+      if (!LEGACY_STRIKES && strikeItem) { const b = blockedFile(); if (b) fs.writeFileSync(b, new Date().toISOString() + " " + cmd + " " + rule + "\n"); }
+      return false;
+    }
     fs.mkdirSync(path.dirname(f), { recursive: true });
     const line = new Date().toISOString() + " " + cmd + " " + rule + (len !== null ? " " + len : "") + "\n";
     if (fresh) fs.appendFileSync(f, line); else fs.writeFileSync(f, line);
     return true;
   } catch { return false; }
 }
-if (!CHECK_ONLY) process.on("exit", (c) => { if (c === 0) { try { for (const f of [strikeFile(), strikeFileFor(ANON_CALLER)]) if (f) fs.rmSync(f, { force: true }); } catch { /* ignore */ } } });
-const QUIET_TAIL = "First lint refusal: fix it and run the same command again now. Nobody was woken or pinged; the same rule refused twice in a row (or a fourth refusal of this card) wakes Grok Bot and pings Eric.";
-const CLEARED_TAIL = "First refusal of this cleared id: raise the card under a new id now. Nobody was woken or pinged; raising the same cleared id again wakes Grok Bot.";
-const ANSWERED_TAIL = "First refusal of this answered id: report on the card with ab reply <id> \"text\" --status <working|done|waiting:eric>, or raise a new ask under a new id now. Nobody was woken or pinged; raising the same answered id again wakes Grok Bot.";
-// A raise refusal names every other problem on the same card, so ONE retry fixes the lot: each check stops at its first error, so
-// Engineer's raise of one card was refused unknown_field, bad_options, bad_triage, missing_group, no_priority on five tries in 22s,
-// and the 4th woke triage although the 6th raised fine (Dec 7 2026 4:25 PM ET). Best effort, on a copy: never changes the verdict.
+// Identical resubmits: the hash of every refused raise payload is kept per bot and card; the same payload again is refused before any lint runs.
+const RAISE_CMDS = ["raise", "assistant", "slack-draft", "build"];
+let payloadHash = null;
+const rememberRefusedPayload = () => {
+  try { const f = hashesFile(); if (!f || !payloadHash) return; fs.mkdirSync(path.dirname(f), { recursive: true }); fs.appendFileSync(f, new Date().toISOString() + " " + payloadHash + "\n"); } catch { /* best effort */ }
+};
+const refusedBefore = (h) => {
+  try { const f = hashesFile(); if (!f || !freshFile(f)) return false; return fs.readFileSync(f, "utf8").split("\n").some((l) => l.split(" ")[1] === h && Date.now() - Date.parse(l.split(" ")[0]) < STRIKE_MS); } catch { return false; }
+};
+if (!CHECK_ONLY) process.on("exit", (c) => { if (c === 0) { try { for (const f of [strikeFile(), strikeFileFor(ANON_CALLER)]) if (f) for (const x of [f, f + ".blocked", f + ".hashes"]) fs.rmSync(x, { force: true }); } catch { /* ignore */ } } });
+const QUIET_TAIL = "First refusal of this card: fix every error listed above in ONE retry now. Nobody was woken or pinged; the next refusal of this card wakes Grok Bot to fix it and posts Eric a short notice.";
+const TERMINAL_QUIET = "Nobody was woken or pinged; raising this id again wakes Grok Bot.";
+const BLOCKED_MSG = (id) => "card_blocked: " + id + " was refused twice, so Grok Bot was woken to fix it and Eric has a short notice. " + TERMINAL_TAIL;
+// The refusal text names every other problem on the same card, so ONE retry fixes the lot (allRaiseProblems in src/raise-core.ts).
 let raiseDraft = null;
 function otherRaiseProblems(rule, msg) {
-  if (!raiseDraft) return [];
+  if (!raiseDraft || TERMINAL_RULES.has(rule)) return [];
   if (rule === "nothing_to_answer") return [];   // the fix is ab say, not a better card: listing missing options would point the wrong way
-  const out = [];
-  const add = (r, m) => { if (m && r !== rule && !String(msg).includes(String(m)) && !out.some((x) => x[0] === r)) out.push([r, String(m)]); };
-  try {
-    const d = structuredClone(raiseDraft); delete d.link;
-    for (const k of Object.keys(d)) if (!ALLOWED.has(k) && k !== "video") add("unknown_field", "unknown field " + k + " (allowed: " + [...ALLOWED].join(", ") + ", link)");
-    if (d.options !== undefined && !Array.isArray(d.options)) add("bad_options", "options must be an array when set");
-    if (!Array.isArray(d.options)) d.options = [];
-    const ids = d.options.map((o) => o?.id);
-    if (d.options.some((o) => !o?.id || !o?.label) || new Set(ids).size !== ids.length || ids.includes("custom")) add("bad_options", "options need unique id+label (and string post_text when set); 'custom' is reserved");
-    if (raiseDraft.link && !d.card_ref) d.card_ref = raiseDraft.link;
-    for (const [r, e] of storedChecks(d)) add(r, e);
-    if (d.section !== "assistant") { add("no_after", afterError(d.what_happens_after)); add("bad_options", optionsShapeError(d)); }
-    const gl = groupLinkError(d); if (gl) add(gl.rule, gl.msg);
-    if (!isPriority(d.priority) && rule !== "bad_priority") add("no_priority", "priority is required and must be high, medium or low");
-  } catch { /* best effort */ }
-  return out;
+  return allRaiseProblems(raiseDraft).filter(([r, m]) => r !== rule && !(rule === "bad_priority" && r === "no_priority") && !String(msg).includes(m)).filter(([r], i, a) => a.findIndex((x) => x[0] === r) === i);
 }
+// Structured errors on stdout for every raise-family refusal: {ok:false, exit, error:{code,class,field,message,hint,retry}, errors:[...]}.
+const structuredErrors = (code, msg, rule, others) => {
+  const first = String(msg).replace(/^NOT POSTED: /, "").split("\nab: ")[0];
+  const rest = String(msg).split("\nab: ").slice(1).filter((l) => !/^ALSO fix|^- \[/.test(l));
+  return [raiseError(rule, first), ...rest.map((m) => raiseError(rule, m)), ...others.map(([r, m]) => raiseError(r, m))];
+};
 const die = (code, msg, rule) => {
+  // Every refusal gets a code: a bare usage refusal is "usage_<cmd>" in telemetry and in the JSON error, never unclassified.
+  const tag = rule ?? (code === 2 ? "usage_" + String(cmd ?? "none").replace(/[^\w-]/g, "") : null);
   const others = rule ? otherRaiseProblems(rule, msg) : [];
   if (others.length) msg += "\nab: ALSO fix on this same card before you retry (" + others.length + " more):" + others.map(([r, m]) => "\nab: - [" + r + "] " + m).join("");
-  if (CHECK_ONLY) { console.error("ab: " + msg); console.log(JSON.stringify({ ok: false, check: true, rule: rule ?? null, error: msg })); process.exit(code === 0 ? 0 : 1); }
-  // A raise of an id the bot just cleared (QA cleared qa-2279-waiting-on to reword it and re-raised it 11s later, then raised a new
-  // id 5s after the refusal, Dec 7 2026 1:23 PM ET) is a slip the bot fixes itself: quiet first strike per card, like lint.
-  // Re-raising an answered id to report on it is the same kind of slip: Engineer re-raised engineer-prc-2104-4843258359 after
-  // pushing the fix Eric picked, was refused "answered", and raised a new -reply card plus an ab reply 8s later (Dec 8 2026 12:30 PM ET).
-  const quiet = !!rule && (code === 2 || rule === "cleared" || rule === "answered") && firstLintStrike(rule, msg);
-  if (rule) { setRefusalRule(rule); if (!quiet) refusalWake(msg, rule); }
+  const raiseFamily = RAISE_CMDS.includes(cmd) && tag;
+  const errors = raiseFamily ? structuredErrors(code, msg, tag, others) : null;
+  if (CHECK_ONLY) { console.error("ab: " + msg); console.log(JSON.stringify({ ok: false, check: true, rule: rule ?? null, error: msg, ...(errors ? { errors } : {}) })); process.exit(code === 0 ? 0 : 1); }
+  // A blocked card (refused twice; Grok Bot already woken) fails again: refuse at once, terminal, no second wake or notice.
+  if (rule && raiseFamily && !LEGACY_STRIKES && cardBlocked()) {
+    setRefusalRule(rule);
+    cliObserve({ meta: { error_class: errors[0].class, error_field: errors[0].field, card_blocked: true, payload_hash: payloadHash ?? undefined } });
+    rememberRefusedPayload();
+    console.error("ab: " + msg + "\nab: " + BLOCKED_MSG(strikeItem));
+    console.log(JSON.stringify({ ok: false, exit: 4, error: raiseError("card_blocked", BLOCKED_MSG(strikeItem)), errors }));
+    process.exit(4);
+  }
+  // First refusal of a card (lint, or a terminal one: a cleared or answered id the bot re-raised, Dec 7-8 2026) is quiet: no wake, no notice.
+  const quiet = !!rule && (code === 2 || TERMINAL_RULES.has(rule)) && firstLintStrike(rule, msg);
+  if (tag) setRefusalRule(tag);
+  // Deterministic refusal facts for telemetry (class, field path, quiet first strike or escalation, payload hash): no message text.
+  if (errors) cliObserve({ meta: { error_class: errors[0].class, error_field: errors[0].field, error_count: errors.length, escalated: !!rule && !quiet, payload_hash: payloadHash ?? undefined } });
+  if (rule && !quiet) refusalWake(msg, rule);
+  if (raiseFamily) rememberRefusedPayload();
   console.error("ab: " + msg);
-  if (quiet) console.error("ab: " + (rule === "cleared" ? CLEARED_TAIL : rule === "answered" ? ANSWERED_TAIL : QUIET_TAIL));
-  else if (rule && code === 2) refusalNotice(msg, rule);
+  if (quiet) console.error("ab: " + (TERMINAL_RULES.has(rule) ? TERMINAL_QUIET : QUIET_TAIL));
+  else if (rule && (code === 2 || TERMINAL_RULES.has(rule))) refusalNotice(msg, rule);
+  if (errors) console.log(JSON.stringify({ ok: false, exit: code, error: errors[0], errors }));
   process.exit(code);
 };
 const notPostedMsg = (msg) => /^NOT POSTED\b/.test(msg) ? msg : "NOT POSTED: " + msg;
@@ -871,7 +854,7 @@ if (cmd === "help" || cmd === "--help" || cmd === "-h" || args.includes("--help"
 }
 const input = () => (args[0] && args[0].trim().startsWith("{") ? args[0] : fs.readFileSync(0, "utf8"));
 // Input that is not valid JSON is bad input: exit 2, nothing written.
-const parseInput = (text) => { try { return JSON.parse(text); } catch (e) { die(2, cmd + ": input is not valid JSON (" + e.message + ")"); } };
+const parseInput = (text) => { try { return JSON.parse(text); } catch (e) { die(2, cmd + ": input is not valid JSON (" + e.message + ")", RAISE_CMDS.includes(cmd) ? "not_json" : undefined); } };
 
 // ---- GitHub refresh (read only, through gh): CI failures and change requests on My PRs, Ready to approve on PRs
 // that ask for the user's review, and whether posted review comments still exist. Skipped in tests (AB_NO_SERVER)
@@ -980,22 +963,22 @@ function slackDraftFromFlags(rest, bot) {
   const title = take("--title");
   const priority = take("--priority");
   if (textFile !== undefined) {
-    if (text !== undefined) dieRefuse(2, "slack-draft: use --text or --text-file, not both");
-    try { text = fs.readFileSync(textFile, "utf8"); } catch { dieRefuse(2, "slack-draft: cannot read --text-file " + textFile); }
+    if (text !== undefined) dieRefuse(2, "slack-draft: use --text or --text-file, not both", "bad_flag");
+    try { text = fs.readFileSync(textFile, "utf8"); } catch { dieRefuse(2, "slack-draft: cannot read --text-file " + textFile, "bad_flag"); }
   }
-  if (!BOARD_BOTS.has(bot) || !id || !channelId || !channel || !text || !why || !group || !cardRef) dieRefuse(2, "slack-draft: " + usage);
-  const name = String(channel).trim();
-  const d = {
-    id, raised_by: bot, kind: "slack_draft",
-    title: title?.trim() || ("Slack message to " + name).slice(0, 60),
-    context: why,
-    question: "Send this message to " + name + "?",
-    what_happens_after: "If you send, the board posts this text (with your edits) to Slack as you, once, and tells " + bot + ". If you don't, nothing is posted.",
-    priority: priority ?? "medium",
-    group, card_ref: cardRef, options: [],
-    slack: { channel_id: channelId, channel: name, text, ...(thread !== undefined ? { thread_ts: thread } : {}), ...(threadLink !== undefined ? { permalink: threadLink } : {}) },
-  };
-  return d;
+  if (!BOARD_BOTS.has(bot) || !id || !channelId || !channel || !text || !why || !group || !cardRef) dieRefuse(2, "slack-draft: " + usage, "bad_slack_draft");
+  return slackDraftCard({ id, bot, why, group, card_ref: cardRef, title, priority,
+    slack: { channel_id: channelId, channel, text, ...(thread !== undefined ? { thread_ts: thread } : {}), ...(threadLink !== undefined ? { permalink: threadLink } : {}) } });
+}
+
+// The same payload a refusal already answered is refused before lint runs: nothing about it changed, so the answer cannot either.
+function refuseIdenticalResubmit(cmdName, bot, d) {
+  if (CHECK_ONLY || LEGACY_STRIKES || !strikeItem) return;
+  // Keyed by the card's board state too: the same payload after Eric answers, clears or reopens the card is a new question for the board.
+  let state = "";
+  try { const io = boardIO(), f = io.load(), c = "b" in f ? (f.b.decisions ?? []).find((x) => x.id === strikeItem) : null; state = JSON.stringify([c?.updated_at ?? null, c?.answer?.at ?? null, io.isCleared(strikeItem), io.archived(strikeItem)]); } catch { /* unreadable: payload only */ }
+  payloadHash = createHash("sha256").update(cmdName + "\0" + (bot ?? "") + "\0" + JSON.stringify(d) + "\0" + state).digest("hex").slice(0, 16);
+  if (refusedBefore(payloadHash)) dieRefuse(4, "identical_resubmit: this exact " + cmdName + " payload for " + strikeItem + " was already refused. " + TERMINAL_TAIL, "identical_resubmit");
 }
 
 if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
@@ -1012,6 +995,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (!d || typeof d !== "object" || Array.isArray(d)) dieRefuse(2, cmdName + ": input must be a JSON object", "not_object");
   if (typeof d.id === "string" && d.id.trim()) strikeItem = d.id.trim();
   try { raiseDraft = structuredClone(d); } catch { raiseDraft = null; }
+  refuseIdenticalResubmit(cmdName, raisedByFlag, d);
   const link = d.link; delete d.link;                 // card-only field, not board schema
   if (link && !d.card_ref) d.card_ref = link;
   if (asAssistant) {
@@ -2349,9 +2333,47 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const totals = Object.fromEntries(COUNTS.map((k) => [k, r.milestones.reduce((n, m) => n + m[k], 0)]));
   log({ op: "project-refresh", milestones: r.milestones.length });
   console.log(JSON.stringify({ ok: true, milestones: r.milestones.length, totals, updated_at: updated }));
+} else if (cmd === "schema") {
+  // ab schema [push|decision|review|slack] [--json]: THE card schema, generated from the validator's constants and the builders (src/card-builders.ts).
+  const kind = args.find((a) => !a.startsWith("--"));
+  if (kind && !BUILD_KINDS.includes(kind)) die(2, "usage: ab schema [" + BUILD_KINDS.join("|") + "] [--json]", "usage_schema");
+  const sc = cardSchema(kind);
+  if (args.includes("--json")) console.log(JSON.stringify(sc, null, 2));
+  else {
+    const out = ["Card schema (generated from the raise validator). Build cards with: ab build <kind> --bot <name> [--pr N] [--ticket ROWS-N] [--topic words] [--worktree path | --sha S] [--raise] < prose.json", "", "Limits:"];
+    for (const [k, v] of Object.entries(sc.limits)) out.push("- " + k + ": " + v);
+    out.push("", "Exit codes:"); for (const [k, v] of Object.entries(sc.exit_codes)) out.push("- " + k + ": " + v);
+    for (const [k, v] of Object.entries(sc.kinds)) out.push("", "## " + k, "you write: " + v.prose.join(", "), "filled for you: " + v.filled.join(", "), "example prose: " + JSON.stringify(v.example.prose), "example records: " + JSON.stringify(v.example.records));
+    console.log(out.join("\n"));
+  }
+} else if (cmd === "build") {
+  // ab build <kind> --bot <name> ... < prose.json: fills every mechanical field, preflights with the raise lint, prints the card (exit 0) or
+  // structured errors (exit 2, nothing written, nobody woken). --raise posts the built card through ab raise.
+  const kind = args[0];
+  const take = (n) => flag(args, n);
+  const bot = take("--bot"), prS = take("--pr"), repo = take("--repo"), ticket = take("--ticket"), topic = take("--topic"), shaFlag = take("--sha"), worktree = take("--worktree"), priority = take("--priority"), idFlag = take("--id");
+  const doRaise = args.includes("--raise");
+  const bail = (errors) => { console.log(JSON.stringify({ ok: false, exit: 2, error: errors[0], errors }, null, 2)); for (const e of errors) console.error("ab: [" + e.code + "] " + e.field + ": " + e.message); setRefusalRule(errors[0].code); process.exit(2); };
+  if (!BUILD_KINDS.includes(kind)) bail([raiseError("usage_build", "usage: ab build <" + BUILD_KINDS.join("|") + "> --bot <name> [--pr N] [--repo R] [--ticket ROWS-N] [--topic words] [--worktree path | --sha S] [--priority p] [--id id] [--raise] < prose.json")]);
+  if (!BOARD_BOTS.has(bot)) bail([raiseError("no_bot", "build: --bot must be " + [...BOARD_BOTS].join(", "))]);
+  if (prS !== undefined && !/^#?\d+$/.test(prS)) bail([raiseError("missing_group", "build: --pr must be a PR number")]);
+  if (ticket !== undefined && !/^ROWS-\d+$/i.test(ticket)) bail([raiseError("missing_group", "build: --ticket must be a ticket key like ROWS-1234")]);
+  let sha = shaFlag;
+  if (worktree !== undefined) {
+    try { sha = String(execFileSync("git", ["-C", worktree, "rev-parse", "HEAD"], { encoding: "utf8" })).trim(); }
+    catch { bail([raiseError("bad_triage", "build: cannot read HEAD in --worktree " + worktree)]); }
+  }
+  let prose;
+  try { prose = JSON.parse(fs.readFileSync(0, "utf8")); } catch (e) { bail([raiseError("not_json", "build: prose on stdin is not valid JSON (" + e.message + ")")]); }
+  if (!prose || typeof prose !== "object" || Array.isArray(prose)) bail([raiseError("not_object", "build: prose must be a JSON object")]);
+  const built = buildCard(kind, prose, { bot, pr: prS ? Number(prS.replace("#", "")) : undefined, repo, ticket, topic, sha, priority, id: idFlag });
+  if (!built.ok) bail(built.errors);
+  if (!doRaise) { console.log(JSON.stringify({ ok: true, card: built.card }, null, 2)); process.exit(0); }
+  const r = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "raise", "--bot", bot], { input: JSON.stringify(built.card), stdio: ["pipe", "inherit", "inherit"], env: process.env });
+  process.exit(r.status ?? 1);
 } else if (cmd === "rules") {
   if (args.length) die(2, "usage: ab rules");
   process.stdout.write(rulesMarkdown());
 } else {
-  die(2, "usage: ab raise|say|note|assistant|slack-draft|slack-posted|posted|send-error|answer|heal-answers|read|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh (see header of " + process.argv[1] + ")");
+  die(2, "usage: ab raise|build|schema|say|note|assistant|slack-draft|slack-posted|posted|send-error|answer|heal-answers|read|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh (see header of " + process.argv[1] + ")");
 }

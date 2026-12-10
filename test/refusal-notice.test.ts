@@ -8,8 +8,10 @@ import { open } from '../src/db.ts';
 import { abEnv } from './helpers.ts';
 import { NOTICE_TAIL } from '../src/notices.ts';
 
+// AB_LEGACY_STRIKES=1 (the rollback switch) restores the Dec 7-8 strike rules; the legacy tests below set it.
+let legacy = false;
 const ab = (dbPath: string, bot: string | undefined, ...args: string[]) => {
-  const env = { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '' } as NodeJS.ProcessEnv;
+  const env = { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '', ...(legacy ? { AB_LEGACY_STRIKES: '1' } : {}) } as NodeJS.ProcessEnv;
   delete env.AGENT_BOT;
   delete env.CURSOR_CONVERSATION_ID;
   if (bot?.startsWith('conv:')) env.CURSOR_CONVERSATION_ID = bot.slice(5);
@@ -33,7 +35,7 @@ test('a first lint refusal is quiet: exits 2, tells the bot to fix and retry, no
   const r = ab(db, 'Planner', 'raise', '--bot', 'Planner', bad('planner-bad-1'));
   assert.equal(r.code, 2);
   assert.match(r.stderr, /NOT POSTED/);
-  assert.match(r.stderr, /First lint refusal: fix it and run the same command again/);
+  assert.match(r.stderr, /First refusal of this card: fix every error listed above in ONE retry now/);
   assert.equal(notices(db).length, 0);
 });
 
@@ -43,7 +45,7 @@ test('a lint write that succeeds resets the strike, so the next refusal is quiet
   const ok = ab(db, 'Planner', 'say', '--bot', 'Planner', '--text', 'Finished the plan for the vendor contract checkout screen and posted it on the ticket for review today.');
   assert.equal(ok.code, 0, ok.stderr);
   const r = ab(db, 'Planner', 'raise', '--bot', 'Planner', bad('planner-bad-2'));
-  assert.match(r.stderr, /First lint refusal/);
+  assert.match(r.stderr, /First refusal of this card/);
   assert.equal(notices(db).length, 0);
 });
 
@@ -51,8 +53,9 @@ test('a second refusal in a row posts one notice naming the bot and rule', () =>
   const db = fresh();
   ab(db, 'Planner', 'raise', '--bot', 'Planner', bad('planner-bad-1'));
   const r = ab(db, 'Planner', 'raise', '--bot', 'Planner', bad('planner-bad-1'));
-  assert.equal(r.code, 2);
-  assert.doesNotMatch(r.stderr, /First lint refusal/);
+  assert.equal(r.code, 4, 'the same refused payload again is an identical resubmit: terminal');
+  assert.match(r.stderr, /identical_resubmit/);
+  assert.doesNotMatch(r.stderr, /First refusal of this card/);
   const n = notices(db);
   assert.equal(n.length, 1);
   assert.equal(n[0].bot, 'Grok Bot');
@@ -78,11 +81,11 @@ test('a batch of different cards with one shared mistake is quiet: each card get
   for (const i of [1, 2, 3]) {
     const r = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', bad('engineer-batch-' + i));
     assert.equal(r.code, 2);
-    assert.match(r.stderr, /First lint refusal/);
+    assert.match(r.stderr, /First refusal of this card/);
   }
   assert.equal(notices(db).length, 0);
   const again = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', bad('engineer-batch-2'));
-  assert.doesNotMatch(again.stderr, /First lint refusal/);
+  assert.doesNotMatch(again.stderr, /First refusal of this card/);
   assert.equal(notices(db).length, 1);
 });
 
@@ -102,7 +105,7 @@ test('a batch of says on different refs with one shared slip is quiet; the same 
   for (const id of ['engineer-prc-2024-blk-x', 'engineer-prc-1838-blk-x', 'engineer-prc-2103-blk-x']) {
     const r = ab(db, 'Engineer', 'say', '--bot', 'Engineer', '--text', TEXT, '--ref', id);
     assert.equal(r.code, 2);
-    assert.match(r.stderr, /First lint refusal/);
+    assert.match(r.stderr, /First refusal of this card/);
     assert.match(r.stderr, /--ref https:\/\/github\.com\/ROWSHR\/rows-backend\/pull\/\d+/);
   }
   assert.equal(notices(db).length, 0);
@@ -123,15 +126,15 @@ test('a say missing --bot from a caller with no AGENT_BOT is a quiet first strik
   const TEXT = 'Checked the board refusal and posted the fix for the missing bot name today.';
   const r1 = ab(db, 'conv:run-a', 'say', '--text', TEXT, '--ref', 'failure:refusal:unknown:say');
   assert.equal(r1.code, 2);
-  assert.match(r1.stderr, /First lint refusal/);
+  assert.match(r1.stderr, /First refusal of this card/);
   const other = ab(db, 'conv:run-b', 'say', '--text', TEXT);
-  assert.match(other.stderr, /First lint refusal/);
+  assert.match(other.stderr, /First refusal of this card/);
   const ok = ab(db, 'conv:run-a', 'say', '--bot', 'Grok Bot', '--text', TEXT, '--ref', 'failure:refusal:unknown:say');
   assert.equal(ok.code, 0, ok.stderr);
   const r2 = ab(db, 'conv:run-a', 'say', '--text', TEXT, '--ref', 'failure:refusal:unknown:say');
-  assert.match(r2.stderr, /First lint refusal/);
+  assert.match(r2.stderr, /First refusal of this card/);
   const r3 = ab(db, 'conv:run-a', 'say', '--text', TEXT, '--ref', 'failure:refusal:unknown:say');
-  assert.doesNotMatch(r3.stderr, /First lint refusal/);
+  assert.doesNotMatch(r3.stderr, /First refusal of this card/);
 });
 
 test('re-raising an id the bot just cleared is a quiet first strike that names the fix; a second try wakes', () => {
@@ -145,11 +148,12 @@ test('re-raising an id the bot just cleared is a quiet first strike that names t
   assert.equal(ab(db, 'QA', 'clear', 'qa-2279-waiting-on', '--reason', 'reworded').code, 0);
   const r = ab(db, 'QA', 'raise', '--bot', 'QA', good('qa-2279-waiting-on'));
   assert.equal(r.code, 4);
-  assert.match(r.stderr, /re-raise its id without ab clear first/);
-  assert.match(r.stderr, /raise the card under a new id now/);
+  assert.match(r.stderr, /was cleared before\. Terminal \(exit 4\): do not retry, and do not raise the same ask under another id/);
+  assert.doesNotMatch(r.stderr, /new id/);
+  assert.match(r.stderr, /Nobody was woken or pinged/);
   const again = ab(db, 'QA', 'raise', '--bot', 'QA', good('qa-2279-waiting-on'));
   assert.equal(again.code, 4);
-  assert.doesNotMatch(again.stderr, /under a new id now/);
+  assert.doesNotMatch(again.stderr, /Nobody was woken or pinged/);
 });
 
 test('re-raising an answered id is a quiet first strike that names ab reply; a second try wakes (Engineer, Dec 8 2026)', () => {
@@ -164,29 +168,49 @@ test('re-raising an answered id is a quiet first strike that names ab reply; a s
   const r = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', good('engineer-prc-2279-1'));
   assert.equal(r.code, 4);
   assert.match(r.stderr, /already answered/);
-  assert.match(r.stderr, /First refusal of this answered id: report on the card with ab reply/);
+  assert.match(r.stderr, /Terminal \(exit 4\).*use ab reply <id> "text" --status/);
+  assert.doesNotMatch(r.stderr, /new id/);
+  assert.match(r.stderr, /Nobody was woken or pinged/);
   assert.equal(notices(db).length, 0);
   const again = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', good('engineer-prc-2279-1'));
   assert.equal(again.code, 4);
-  assert.doesNotMatch(again.stderr, /First refusal of this answered id/);
+  assert.doesNotMatch(again.stderr, /Nobody was woken or pinged/);
 });
 
-test('a retry refused for a different rule stays quiet; the same rule again wakes', () => {
+test('one correction only: a retry refused for a different rule wakes Grok Bot and posts one notice; a third failing try is card_blocked (Eric, Dec 10 2026)', () => {
   const db = fresh();
-  // Retry fixes the context (rule 1, bad_context) and is refused for a different first rule: progress, so still quiet.
   const r1 = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', bad('engineer-progress-1'));
-  assert.match(r1.stderr, /First lint refusal/);
+  assert.match(r1.stderr, /First refusal of this card/);
   const bad2 = JSON.stringify({ id: 'engineer-progress-1', title: 'Checkout image compression', context: 'The checkout screen uploads full size product photos, which makes the page slow on phones.', question: 'Approve the Q3 vendor contract?', options: [], priority: 'medium' });
   const r2 = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', bad2);
   assert.equal(r2.code, 2);
-  assert.match(r2.stderr, /First lint refusal/);
+  assert.doesNotMatch(r2.stderr, /First refusal of this card/);
+  assert.equal(notices(db).length, 1);
+  const bad3 = JSON.stringify({ ...JSON.parse(bad2), what_happens_after: 'Engineer pushes the change.' });
+  const r3 = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', bad3);
+  assert.equal(r3.code, 4);
+  assert.match(r3.stderr, /card_blocked: engineer-progress-1 was refused twice/);
+  assert.equal(notices(db).length, 1, 'a blocked card adds no second notice');
+});
+
+test('legacy (AB_LEGACY_STRIKES=1): a retry refused for a different rule stays quiet; the same rule again wakes', () => {
+  legacy = true;
+  const db = fresh();
+  // Retry fixes the context (rule 1, bad_context) and is refused for a different first rule: progress, so still quiet.
+  const r1 = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', bad('engineer-progress-1'));
+  assert.match(r1.stderr, /First refusal of this card/);
+  const bad2 = JSON.stringify({ id: 'engineer-progress-1', title: 'Checkout image compression', context: 'The checkout screen uploads full size product photos, which makes the page slow on phones.', question: 'Approve the Q3 vendor contract?', options: [], priority: 'medium' });
+  const r2 = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', bad2);
+  assert.equal(r2.code, 2);
+  assert.match(r2.stderr, /First refusal of this card/);
   assert.equal(notices(db).length, 0);
   const r3 = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', bad2);
-  assert.doesNotMatch(r3.stderr, /First lint refusal/);
+  assert.doesNotMatch(r3.stderr, /First refusal of this card/);
   assert.equal(notices(db).length, 1);
 });
 
-test('a context refused for length again but shorter is progress and stays quiet; same length again wakes', () => {
+test('legacy (AB_LEGACY_STRIKES=1): a context refused for length again but shorter is progress and stays quiet; same length again wakes', () => {
+  legacy = true;
   const db = fresh();
   const card = (n: number) => JSON.stringify({ id: 'engineer-len-1', title: 'Checkout image compression', group: '#2104', link: 'https://github.com/ROWSHR/rows-backend/pull/2104', priority: 'medium',
     context: ('The checkout screen uploads full size product photos which makes the page slow on phones. ').repeat(n),
@@ -194,17 +218,18 @@ test('a context refused for length again but shorter is progress and stays quiet
   const r1 = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', card(10));
   assert.equal(r1.code, 2);
   assert.match(r1.stderr, /cut at least \d+/);
-  assert.match(r1.stderr, /First lint refusal/);
+  assert.match(r1.stderr, /First refusal of this card/);
   const r2 = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', card(9));
   assert.equal(r2.code, 2);
-  assert.match(r2.stderr, /First lint refusal/);
+  assert.match(r2.stderr, /First refusal of this card/);
   assert.equal(notices(db).length, 0);
   const r3 = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', card(9));
-  assert.doesNotMatch(r3.stderr, /First lint refusal/);
+  assert.doesNotMatch(r3.stderr, /First refusal of this card/);
   assert.equal(notices(db).length, 1);
 });
 
-test('a long paragraph refused again but shorter is progress and stays quiet; same lengths again wakes', () => {
+test('legacy (AB_LEGACY_STRIKES=1): a long paragraph refused again but shorter is progress and stays quiet; same lengths again wakes', () => {
+  legacy = true;
   const db = fresh();
   const card = (a: number, b: number) => JSON.stringify({ id: 'engineer-para-1', title: 'Checkout image compression', group: '#2104', link: 'https://github.com/ROWSHR/rows-backend/pull/2104', priority: 'medium',
     context: 'The checkout screen uploads full size product photos which makes the page slow on phones.',
@@ -213,12 +238,12 @@ test('a long paragraph refused again but shorter is progress and stays quiet; sa
   const r1 = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', card(10, 9));
   assert.equal(r1.code, 2);
   assert.match(r1.stderr, /long_paragraph|paragraph of \d+ visible characters/);
-  assert.match(r1.stderr, /First lint refusal/);
+  assert.match(r1.stderr, /First refusal of this card/);
   const r2 = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', card(10, 2));
   assert.equal(r2.code, 2);
-  assert.match(r2.stderr, /First lint refusal/);
+  assert.match(r2.stderr, /First refusal of this card/);
   assert.equal(notices(db).length, 0);
   const r3 = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', card(10, 2));
-  assert.doesNotMatch(r3.stderr, /First lint refusal/);
+  assert.doesNotMatch(r3.stderr, /First refusal of this card/);
   assert.equal(notices(db).length, 1);
 });

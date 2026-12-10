@@ -14,20 +14,25 @@ Exit codes: 0 ok; 1 `ab check` / `ab lint` found problems; 2 bad input (board un
 
 `ab raise --bot <name> '<json>'` posts a card that waits for the owner's answer. `--bot` is one of: Planner, QA, Engineer, dr eggbot, Grok Bot. The card `id` must be lowercase kebab, 3–81 characters (`/^[a-z0-9][a-z0-9-]{2,80}$/`) and must start with that bot's prefix: planner- (Planner), qa- (QA), engineer- (Engineer), eggbot- (dr eggbot), grok- (Grok Bot).
 
-Just raise; no separate `--check` step is needed. Your first lint refusal (exit 2) is quiet: nobody is woken or pinged, so fix every error it prints and run the same command again in the same run. A retry refused for a new rule stays quiet too (you fixed one thing and the next showed up), up to three quiet refusals per card; the same rule refused twice in a row, or a fourth refusal, wakes Grok Bot and pings Eric. (`--check` still lints without writing if you want it.)
+Build cards with `ab build <push|decision|review|slack> --bot <name> [--pr N] [--ticket ROWS-N] [--topic words] [--worktree path] --raise < prose.json`: you write the prose, and the builder fills every mechanical field and runs this same lint first. `ab schema [kind]` prints the fields you write, the fields it fills and a working example.
 
-Required fields and limits (the linter enforces these; a refusal exits 2 with `NOT POSTED` and leaves the board untouched):
+A refusal prints one JSON line on stdout: `{"ok":false,"exit","error":{code,class,field,message,hint,retry},"errors":[...]}`. Exit 2: fix every listed error in one retry; the next refusal of the same card wakes Grok Bot to fix it and posts Eric a short notice. Exit 4 is terminal: don't retry and don't re-ask under another id; report with `ab reply <id> "text" --status ...`. The same refused payload sent again is refused at once (`identical_resubmit`).
 
-- `title`: one line, 60 characters or fewer, at least two plain words besides ids and the words pr / ticket / issue
-- `context`: 800 characters or fewer, each paragraph 280 or fewer, at least 6 plain words besides ids
-- `question`: names the thing in plain words (no vague "the ticket" / "this PR" / "it")
-- `what_happens_after`: at least 4 plain words
-- `priority`: high, medium, low
-- `group`: a ticket key (`ROWS-1234`) or a PR (`#1234` or `repo#1234`), plus a matching `card_ref` / `link` (Linear or GitHub URL). Bot-setup cards may use group bots or setup, or omit group, and may omit the link
-- at least two options with unique ids and none preselected, unless this is a free-text card (`allowCustom: true` and no options)
-- a card with no options and no `post_comments` whose `what_happens_after` says "No answer needed" is refused (`nothing_to_answer`): post it with `ab say --ref <card>` instead
-- Home cards also need triage: `tier` (blocking, quick, decision, fyi), `estimate`, and `glance`
-- `glance.ticket` is `{id, summary}` (not `{ticket: {id, summary}}`). On a ticket card, `id` and a one-line `summary` (160 characters or fewer, at least 4 plain words) are required. `glance.asking` is required, and `glance.outcomes` must cover every option
+Limits (from the validator's constants; the builder never bypasses them):
+
+- `title`: one line, 60 characters or fewer, at least two plain words besides ids
+- `context`: 800 visible characters or fewer, at least 6 plain words besides ids; paragraphs over 280 are split at sentence ends
+- `paragraphs`: question, what_happens_after, recommendation.reason, glance.asking and glance outcomes are split at sentence ends too; only one sentence over 280 visible characters is refused. Option labels are never split
+- `question`: names the thing in plain words (no "it", no bare "this PR" / "the ticket")
+- `what_happens_after`: at least 4 plain words (built from the options when left out)
+- `priority`: high | medium | low (filled: medium)
+- `tier`: blocking | quick | decision | fyi (filled per kind)
+- `glance.ticket`: {id, summary} (not {ticket: {id, summary}}); summary is one line, 160 characters or fewer, at least 4 plain words (ticket cards)
+- `id`: filled: <bot prefix><pr-N | rows-N | bots>-<topic>, /^[a-z0-9][a-z0-9-]{2,80}$/
+- `links`: ticket and PR mentions in text are markdown links
+- `options`: at least two, unique ids, none preselected, no bulk accept (or free text: allowCustom true and no options); glance outcomes cover every option
+- `group`: a ticket key (`ROWS-1234`) or a PR (`#1234` or `repo#1234`) with a matching link; bot-setup cards use bots or setup or omit it
+- a card with no options whose `what_happens_after` says "No answer needed" is refused (`nothing_to_answer`): post it with `ab say --ref <card>`
 - optional `--video` is an `.mp4` of 200 MB or smaller
 
 Ticket and PR mentions in visible text must be markdown links, except the card's own group. No bulk-accept options. A re-raise of the same id replaces the card in place, so to reword a card re-raise it; never ab clear it first (a cleared id is refused).

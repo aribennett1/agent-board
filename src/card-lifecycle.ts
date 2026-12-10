@@ -283,6 +283,10 @@ export function askChanged(prev: Json, next: Json): boolean {
 /** A card his note cleared (a written answer or a parked note), as opposed to one he gave a final answer on. */
 export const clearedByNote = (d: Json): boolean => Boolean(noteOf(d)) || (Boolean(d.answer) && d.answer.answer === 'custom');
 
+/** The one wording of a terminal raise refusal (answered, cleared, archived, identical resubmit): stop, never re-ask under another id
+ *  (Eric, Dec 10 2026 10:20 AM ET: already-answered and duplicate refusals are terminal outcomes, not invitations to retry). */
+export const TERMINAL_TAIL = 'Terminal (exit 4): do not retry, and do not raise the same ask under another id. To report on the card, use ab reply <id> "text" --status <working|done|waiting:eric>.';
+
 export type Reraise = { ok: true; reopened: boolean } | { ok: false; rule: string; reason: string };
 
 /**
@@ -298,8 +302,8 @@ export function reraise(prev: Json | undefined, next: Json): Reraise {
   if (!prev) return { ok: true, reopened: false };
   const changed = askChanged(prev, next);
   if (prev.answer) {
-    if (!clearedByNote(prev)) return { ok: false, rule: 'answered', reason: 'is already answered; never restore an answered decision. A new ask (such as a new commit to push) needs a NEW card id; to report on this card, use ab reply <id> "text" --status <working|done|waiting:eric>' };
-    if (!changed) return { ok: false, rule: 'answered_note_unchanged', reason: 'is already answered with his note; re-raise it only with a changed ask (question, context, options or draft), or use a new id' };
+    if (!clearedByNote(prev)) return { ok: false, rule: 'answered', reason: 'is already answered; never restore an answered decision. ' + TERMINAL_TAIL };
+    if (!changed) return { ok: false, rule: 'answered_note_unchanged', reason: 'is already answered with his note and this re-raise changes nothing he would read (question, context, options or draft). ' + TERMINAL_TAIL };
     return { ok: true, reopened: true };
   }
   const n = noteOf(prev);

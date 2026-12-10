@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { cardNamesComment, PRC_ID } from './pr-comment-card.ts';
-import { githubDraftOf, isPrCommentPlaceholder, reraise, retireAnswerAsks } from './card-lifecycle.ts';
+import { githubDraftOf, isPrCommentPlaceholder, reraise, retireAnswerAsks, TERMINAL_TAIL } from './card-lifecycle.ts';
 import { applyCodeFences } from './code-fences.ts';
 import { contextInBodyError, missingContextError } from './comment-context.ts';
 import { carryDeclined, declinedForPr } from './declined.ts';
@@ -158,6 +158,19 @@ export function splitLongDetails(details: any[]): any[] {
     if (x && Array.isArray(x.items)) return [{ ...x, items: x.items.flatMap(splitDetailText) }];
     return [x];
   });
+}
+// The other prose fields split the same way (21 of Engineer's long_paragraph refusals on Dec 9 2026 were in fields context's split never
+// touched). Option labels are buttons, not prose, so they are never split: an over-long label is still refused. Nothing is dropped:
+// splitting only inserts paragraph breaks at sentence ends, so the text read in order is unchanged.
+export function splitProseFields(d: any): void {
+  const fix = (o: any, k: string) => { if (o && typeof o[k] === 'string') o[k] = splitLongParagraphs(o[k]); };
+  fix(d, 'question');
+  fix(d, 'what_happens_after');
+  fix(d.recommendation, 'reason');
+  if (d.glance && typeof d.glance === 'object') {
+    fix(d.glance, 'asking');
+    if (Array.isArray(d.glance.outcomes)) for (const o of d.glance.outcomes) fix(o, 'happens');
+  }
 }
 export function paragraphError(text: any, field: any) {
   if (text === undefined || text === null || text === "") return null;
@@ -669,6 +682,30 @@ export function raiseShapeError(d: any, cmd: any, scriptStatement = false) {
   if (!isPriority(d.priority)) return fail("no_priority", cmd + ": priority is required and must be high, medium or low");
   return null;
 }
+/** Every problem on a card in one pass, as [rule, message] pairs, so ONE correction fixes the lot (each check alone stops at its first
+ *  error: Engineer's card was refused five rules on five tries in 22s, Dec 7 2026 4:25 PM ET). Best effort, on a copy; never changes a verdict.
+ *  Used by the ab refusal text and by the card builders' preflight. */
+export function allRaiseProblems(input: any): [string, string][] {
+  const out: [string, string][] = [];
+  const add = (r: string, m: any) => { if (m && !out.some((x) => x[0] === r && x[1] === String(m))) out.push([r, String(m)]); };
+  try {
+    const d = structuredClone(input); delete d.link;
+    for (const k of Object.keys(d)) if (!ALLOWED.has(k) && k !== "video") add("unknown_field", "unknown field " + k + " (allowed: " + [...ALLOWED].join(", ") + ", link)");
+    if (d.options !== undefined && !Array.isArray(d.options)) add("bad_options", "options must be an array when set");
+    if (!Array.isArray(d.options)) d.options = [];
+    const ids = d.options.map((o: any) => o?.id);
+    if (d.options.some((o: any) => !o?.id || !o?.label) || new Set(ids).size !== ids.length || ids.includes("custom")) add("bad_options", "options need unique id+label (and string post_text when set); 'custom' is reserved");
+    if (input.link && !d.card_ref) d.card_ref = input.link;
+    if (typeof d.context === 'string') d.context = splitLongParagraphs(d.context);
+    if (Array.isArray(d.details)) d.details = splitLongDetails(d.details);
+    splitProseFields(d);
+    for (const [r, e] of storedChecks(d)) add(r as string, e);
+    if (d.section !== "assistant") { add("no_after", afterError(d.what_happens_after)); add("bad_options", optionsShapeError(d)); }
+    const gl = groupLinkError(d); if (gl) add(gl.rule, gl.msg);
+    if (!isPriority(d.priority)) add("no_priority", "priority is required and must be high, medium or low");
+  } catch { /* best effort */ }
+  return out;
+}
 export const EMPTY_BOARD = () => ({ updated_at: new Date(0).toISOString(), decisions: [] as Json[], glance: { waiting: [], tickets: [], others: [], mine: [] } });
 
 // ---- the raise pipeline ----
@@ -686,6 +723,7 @@ export function lintRaise(d: Json, cmd: string, opts: { statement?: boolean } = 
     return refuse('bad_id', 'id must be lowercase-kebab, 3-81 chars (got ' + JSON.stringify(String(d.id ?? '').slice(0, 100)) + ')' + (ID_RE.test(fixed) ? '; use "' + fixed + '"' : ''));
   }
   if (typeof d.context === 'string') d.context = splitLongParagraphs(d.context);
+  splitProseFields(d);
   // Same for details: an over-long detail entry or list item becomes several at sentence ends
   // (Engineer raise refused for 295- and 314-char details items, Dec 1 2026 8:22 PM ET).
   if (Array.isArray(d.details)) d.details = splitLongDetails(d.details);
@@ -756,7 +794,7 @@ export function writeRaise(io: BoardIO, d: Json, o: RaiseOpts): RaiseOk | Fail {
   const now = () => (o.now ?? new Date()).toISOString();
   const title = d.title.trim();
   return io.tx((): RaiseOk | Fail => {
-    if (io.isCleared(d.id)) return refuse('cleared', 'refusing: ' + d.id + ' was cleared before; use a new id only for a genuinely new decision. To reword an open card, re-raise its id without ab clear first', 4);
+    if (io.isCleared(d.id)) return refuse('cleared', 'refusing: ' + d.id + ' was cleared before. ' + TERMINAL_TAIL, 4);
     const f = io.load();
     if ('error' in f) return refuse(undefined, f.error);
     const b = f.b;
@@ -764,7 +802,7 @@ export function writeRaise(io: BoardIO, d: Json, o: RaiseOpts): RaiseOk | Fail {
     const prGroup = /^pr:([^/]+)\/(\d+)$/.exec(d.group || '');
     if (prGroup && Array.isArray(d.post_comments)) d.post_comments = carryDeclined(declinedForPr(b, prGroup[1], Number(prGroup[2])), d.post_comments).comments;
     const k = b.decisions.findIndex((x: Json) => x.id === d.id);
-    if (k < 0 && io.archived(d.id)) return refuse('archived', 'refusing: ' + d.id + ' was answered and archived; use a new id only for a genuinely new decision', 4);
+    if (k < 0 && io.archived(d.id)) return refuse('archived', 'refusing: ' + d.id + ' was answered and archived. ' + TERMINAL_TAIL, 4);
     // The shared card lifecycle decides: a final answer is never restored; a card his note cleared comes back fresh when
     // the ask changed (his old answer asks stay as history under a retired id); an unchanged re-raise keeps his note parked.
     const again = reraise(k >= 0 ? b.decisions[k] : undefined, d);

@@ -345,7 +345,8 @@ test('a refused raise records the stable rule id in the ab.raise event meta, nev
     ['unknown_field', { bogus: 1 }, 'planner-rule-ids'],
     ['bad_id', {}, 'X'],
   ];
-  for (const [, extra, id] of cases) runAb(['raise', '--bot', 'Planner', JSON.stringify({ ...card, ...extra, id })], env);
+  // one card id per case: two refusals of the SAME card escalate and a third is card_blocked (one correction per card, Dec 10 2026)
+  for (const [i, [, extra, id]] of cases.entries()) runAb(['raise', '--bot', 'Planner', JSON.stringify({ ...card, ...extra, id: id === 'X' ? id : id + '-' + i })], env);
   const metas = rows("kind = 'ab.raise'").map((e) => JSON.parse(e.meta));
   assert.deepEqual(metas.map((m) => m.rule), cases.map(([rule]) => rule));
   assert.ok(rows("kind = 'ab.raise'").every((e) => e.outcome === 'exit_2'));
