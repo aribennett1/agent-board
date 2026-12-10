@@ -212,6 +212,15 @@ export function splitLongParagraphs(text: string): string {
     const b = block.trim();
     if (visibleLen(b) <= PARA_MAX) return block;
     const lines = b.split('\n');
+    // A table is left whole: only the prose lines around it split (sentenceChunks would join its rows into one line).
+    if (lines.some((l) => TABLE_LINE.test(l))) {
+      const runs: string[][] = [];
+      for (const l of lines) {
+        const last = runs[runs.length - 1];
+        if (last && TABLE_LINE.test(last[0]) === TABLE_LINE.test(l)) last.push(l); else runs.push([l]);
+      }
+      return runs.map((r) => (TABLE_LINE.test(r[0]) ? r.join('\n') : splitLongParagraphs(r.join('\n')))).join('\n');
+    }
     if (!lines.some((l) => LIST_ITEM.test(l))) return sentenceChunks(b).join('\n\n');
     // Group into prose runs and list runs; an indented non-item line right after an item continues that item.
     const groups: { kind: 'prose' | 'list'; lines: string[] }[] = [];
@@ -263,10 +272,19 @@ export function splitProseFields(d: any): void {
     if (Array.isArray(d.glance.outcomes)) for (const o of d.glance.outcomes) fix(o, 'happens');
   }
 }
+// Only prose counts toward the paragraph limit: a ```code fence``` and a markdown table render as their own blocks, and no period
+// or ; : — break can shorten them, so the hint below could never fix them. They are measured out, and the prose on either side
+// of a fence counts as its own paragraph even when only a single newline separates them. Engineer's engineer-prc-2323-4880308715
+// was refused twice for a 655-char details[3] that held a short lead-in glued to a ```diff block (Dec 10 2026 5:43 PM ET).
+const FENCE_BLOCK = /```[\s\S]*?(?:```|$)/g;
+const TABLE_LINE = /^\s*\|.*\|\s*$/;
+export function proseOnly(text: string): string {
+  return text.replace(FENCE_BLOCK, '\n\n').split('\n').map((l) => (TABLE_LINE.test(l) ? '' : l)).join('\n');
+}
 export function paragraphError(text: any, field: any) {
   if (text === undefined || text === null || text === "") return null;
   if (typeof text !== "string") return null;
-  for (const p of paragraphsOf(text)) {
+  for (const p of paragraphsOf(proseOnly(text))) {
     // Long prose is split at sentence ends before this check, so what reaches here is one long sentence: say how to fix it
     // in one retry (Engineer took three tries on engineer-prc-2014-4842910217, Dec 8 2026 10:24 AM ET).
     if (visibleLen(p) > PARA_MAX) return field + " has a paragraph of " + visibleLen(p) + " visible characters; keep each paragraph to 3 lines or fewer (about " + PARA_MAX + " characters): cut at least " + (visibleLen(p) - PARA_MAX) + " or end a sentence in it with a period (or add a ; : or — break) so the board splits it";
