@@ -8,6 +8,7 @@ import { clearNotices, postNotice, NOTICE_TAIL } from './notices.ts';
 import { reportWakeFailure } from './failure-hook.ts';
 import { withWake, type WakeItem, type WakeKind } from './wake-kind.ts';
 import { hasWakeLink, pausedBot } from './routing.ts';
+import { assertProvableKeys } from './item-keys.ts';
 import { wakeKeyEvent } from './telemetry-board.ts';
 
 export { ACT_HEADER, ACT_PROOF, FYI_HEADER, WAKE_OF, wakeOf, withWake, type WakeItem, type WakeKind } from './wake-kind.ts';
@@ -241,6 +242,7 @@ export type WakeBotArgs<P> = Omit<WakeAttempt<P>, 'targets' | 'kind' | 'payload'
  * Throws only when the board DB cannot record the wake (see sendWake); returns whether the webhook accepted it.
  */
 export async function wakeBot<P extends Record<string, any>>(a: WakeBotArgs<P>): Promise<boolean> {
+  if (a.track !== false) assertProvableKeys(a.items.map((e) => e.key));
   const payload = withWake(a.payload, a.kind, a.items.map(({ state: _s, ...e }) => e));
   const targets: WakeTarget[] | undefined = a.track === false ? undefined : a.items.map((e) => ({
     kind: e.pr ? 'pr' : 'ask', bot: (a.payload.to_bot ?? a.bot) as BoardBot, item_key: e.key, pr: e.pr, label: e.label ?? e.ref, link: e.link, ask_ids: e.ask_ids,

@@ -3,7 +3,7 @@ import { ID_RE } from './raise-core.ts';
 // Shared item-key and `ab say --ref` parsing, used by the CLI and by docs/BOT-RULES.md (via src/bot-rules.ts).
 // A wake names each item with one of these keys; bots paste that same key as `ab say --ref` or `ab reply`.
 
-export const ITEM_KEY_KINDS = ['decision', 'ticket', 'pr', 'mypr', 'waiting', 'page', 'prc', 'chk', 'rev', 'attn', 'failure', 'resource', 'blk'] as const;
+export const ITEM_KEY_KINDS = ['decision', 'ticket', 'pr', 'mypr', 'waiting', 'page', 'prc', 'chk', 'rev', 'attn', 'failure', 'resource', 'blk', 'claude', 'ci'] as const;
 export type ItemKeyKind = (typeof ITEM_KEY_KINDS)[number];
 
 /** `decision:<id>`, `pr:<repo>/<n>`, `prc:<repo>/<n>:<comment>`, `chk:<repo>/<n>:<name>`, and the other kinds in ITEM_KEY_KINDS. */
@@ -11,6 +11,8 @@ export const ITEM_KEY_RE = new RegExp(`^(${ITEM_KEY_KINDS.join('|')}):.+$`);
 
 /**
  * Build a wake item key. Every producer goes through here so a key can never use a prefix `ab say --ref` refuses:
+ * Scripts that call wakeBot directly are checked there too (assertProvableKeys): ops/claude-launch minted `claude:<launch_id>` and ops/ci-wait `ci:<repo>#<n>`,
+ * neither in this list, so Engineer's proof `ab say --ref claude:…` was refused bad_ref (Dec 10 2026 5:46 PM ET; 55 claude and 17 ci wake targets could never close).
  * pr-watch minted `blk:` keys that were missing from ITEM_KEY_KINDS, so Engineer's proof `ab say --ref blk:…` was refused bad_ref (Dec 7 2026 9:22 PM ET).
  */
 export function itemKey(kind: ItemKeyKind, rest: string): string {
@@ -22,6 +24,12 @@ export const isHttpRef = (v: string) => /^https?:\/\//.test(v) && !/\s/.test(v);
 
 export function isItemKey(k: string): boolean {
   return typeof k === 'string' && !/\s/.test(k) && ITEM_KEY_RE.test(k);
+}
+
+/** Throws when a wake item's key is one its proof `ab say --ref <key>` would refuse, so no producer can hand a bot an unprovable item. */
+export function assertProvableKeys(keys: string[]): void {
+  const bad = keys.filter((k) => /^[a-z_]+:/.test(k) && parseSayRef(k).kind === 'bad');
+  if (bad.length) throw new Error(`wake item key(s) ${bad.join(', ')} would be refused by ab say --ref; use itemKey() and add the kind to ITEM_KEY_KINDS`);
 }
 
 /**
