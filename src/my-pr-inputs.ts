@@ -99,6 +99,11 @@ export function tiedCardsOf(db: DatabaseSync, pr: Json): MyPrCard[] {
   return tiedCards(pr, decisions, cleared, replyTs, handled);
 }
 
+/** "<repo_full>#<n>" of every PR the ready watch (src/pr-ready-watch.ts) saw merged. A board DB without the table has none. */
+function mergedSet(db: DatabaseSync): Set<string> {
+  try { return new Set((db.prepare('SELECT repo, pr FROM pr_merged_seen').all() as { repo: string; pr: number }[]).map((r) => `${r.repo}#${r.pr}`)); } catch { return new Set(); }
+}
+
 /** Every open PR of Eric's with `my_status` (src/my-pr-status.ts). `stages` are the Planner glance rows, `others` the rest of the feed (for stacked PRs). */
 export function withMyStatus(db: DatabaseSync, b: Json, mine: Json[], others: Json[], stages: Json[], now: Date): Json[] {
   if (!mine.length) return mine;
@@ -106,6 +111,7 @@ export function withMyStatus(db: DatabaseSync, b: Json, mine: Json[], others: Js
   const notes = readPrNotes(db);
   const wakes = new Map((db.prepare("SELECT pr, woken_at FROM wake_targets WHERE kind = 'pr' AND bot = 'Engineer'").all() as { pr: string; woken_at: string }[]).map((r) => [r.pr.toLowerCase(), r.woken_at]));
   const ledgerOf = db.prepare('SELECT last_sha, skipped FROM review_push_seen WHERE repo = ? AND pr = ?');
+  const mergedPrs = mergedSet(db);
   const ctxOf = (p: MyPrRow): MyPrCtx => {
     const row = p as Json;
     const cards = tiedCards(row, decisions, cleared, replyTs, handled);
@@ -119,6 +125,8 @@ export function withMyStatus(db: DatabaseSync, b: Json, mine: Json[], others: Js
       touch: newest([...cards.filter(isEngineer).map((c) => c.at), stage?.last_bot_touch, wakes.get(`${row.repo}#${row.number}`.toLowerCase())]),
       note: notes.get(prKey(row.repo_full, row.number)),
       followUp: followUpOf(db, row, cards, now),
+      qa: qaRecordsOf(row.repo_full, row.number),
+      merged: (n) => mergedPrs.has(`${row.repo_full}#${n}`),
     };
   };
   const status: Map<Json, MyPrStatus> = classifyAllMine(mine as MyPrRow[] as Json[] & MyPrRow[], others as MyPrRow[], ctxOf, now);

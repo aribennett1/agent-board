@@ -56,7 +56,7 @@ const PR_FIELDS = `
   reviewThreads(first: 40) { nodes { id isResolved isOutdated comments(first: 1) { totalCount nodes { author { login } path body url createdAt } } last: comments(last: 1) { nodes { author { login } body url createdAt } } } }
   reviewRequests(first: 10) { nodes { requestedReviewer { __typename ... on User { login } ... on Team { name } } } }
   latestReviews(first: 20) { nodes { state submittedAt body url commit { oid } author { login } } }
-  commits(last: 1) { nodes { commit { oid committedDate statusCheckRollup { state contexts(first: 60) { nodes { __typename ... on CheckRun { name conclusion status } ... on StatusContext { context state } } } } } } }
+  commits(last: 1) { nodes { commit { oid committedDate statusCheckRollup { state contexts(first: 60) { nodes { __typename ... on CheckRun { name conclusion status startedAt } ... on StatusContext { context state } } } } } } }
 `;
 
 // One search per request: a combined query for both lists is heavy enough for GitHub to answer 504.
@@ -69,10 +69,14 @@ const MAX_PAGES = 5;
 function checksOf(pr: Json) {
   const roll = pr.commits?.nodes?.[0]?.commit?.statusCheckRollup;
   const failing: string[] = [];
-  let passed = 0, failed = 0, pending = 0;
+  let passed = 0, failed = 0, pending = 0, queued = 0;
+  let queuedSince: string | null = null; // the oldest start time among the check runs GitHub still has queued (not yet picked up by a runner)
   for (const n of roll?.contexts?.nodes ?? []) {
     if (n.__typename === 'CheckRun') {
-      if (n.status !== 'COMPLETED') pending++;
+      if (n.status !== 'COMPLETED') {
+        pending++;
+        if (n.status === 'QUEUED' || n.status === 'WAITING' || n.status === 'PENDING') { queued++; if (n.startedAt && (!queuedSince || n.startedAt < queuedSince)) queuedSince = String(n.startedAt); }
+      }
       else if (['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(n.conclusion)) passed++;
       else { failed++; failing.push(String(n.name)); }
     } else if (n.__typename === 'StatusContext') {
@@ -83,7 +87,7 @@ function checksOf(pr: Json) {
   }
   const s = roll?.state as string | undefined;
   const ci = !roll ? 'none' : s === 'SUCCESS' ? 'passing' : s === 'FAILURE' || s === 'ERROR' ? 'failing' : 'pending';
-  return { ci, checks: { passed, failed, pending, failing: failing.slice(0, 8) } };
+  return { ci, checks: { passed, failed, pending, queued, queued_since: queuedSince, failing: failing.slice(0, 8) } };
 }
 
 /** Review threads still open, with their first comment: what someone left for the PR author to address. */
@@ -277,7 +281,7 @@ const STATUS_CONCURRENCY = 6;
 const QA_REPOS = new Set(['rows-backend']);
 
 export const qaRecordsOf = (repoFull: string, pr: number) => withTelemetryDb((t) =>
-  t.prepare('SELECT sha, MAX(recorded_at) AS at FROM qa_reviews WHERE repo = ? AND pr = ? GROUP BY sha').all(repoFull, pr) as { sha: string; at: string }[]) ?? [];
+  t.prepare('SELECT sha, verdict, MAX(recorded_at) AS at FROM qa_reviews WHERE repo = ? AND pr = ? GROUP BY sha').all(repoFull, pr) as { sha: string; verdict: string | null; at: string }[]) ?? [];
 
 /** The inputs of classifyPr for one Others' PR: the row, GitHub's detail and what the board knows of QA. */
 export function statusFacts(row: Json, pr: Json, me: string, qa: { drafts: Json[]; ledger: { last_sha: string; skipped: number } | undefined; records: { sha: string; at: string }[] }): PrFacts {

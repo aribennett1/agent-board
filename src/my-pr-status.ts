@@ -12,18 +12,22 @@
 //              answer time) and no reply is recorded after it and no newer non-Slack card followed ("Waiting on product: <question>",
 //              linked to the permalink, since = posted); a base PR's product wait is inherited ("... (via #n): <question>");
 //              else the Planner ticket is at "Waiting on product"
-//   qa         QA was handed the current head and has not recorded it yet
+//   qa         QA was handed the current head and has not recorded it yet; on a draft, QA has no recorded review of the current head (a stale or missing
+//              ab qa-record). QA passing a draft is not a blocker: it shows as the status's own `qa` line ("QA passed at abc1234"), and the draft then
+//              waits on QA to mark it ready (Eric, Nov 28 2026: QA marks his clean PRs ready; a failed review gives him a card).
 //   base       stacked on a branch whose own PR is still open ("Behind #n (not merged), which is waiting on <who>: <its first blocker>")
 //   reviewers  a ready, unapproved PR with requested reviewers: "Ready, reviewers asked: a, b" (calm; shown next to anything else)
 //   (note)     Engineer's note (ab pr-status, any number of kinds): a kind nothing derived backs shows as its own chip marked
 //              from the note; a kind the board contradicts (reviewers while something else is open, CI while checks are green,
 //              a base PR that is not there) shows small, marked "the board sees something else"
 //   engineer   Engineer touched the PR in the last day (only when no other Engineer blocker is listed)
-//   ci         checks still running
+//   ci         checks still running; when GitHub still has a check queued (no runner yet) the label says for how long ("CI queued 2h 40m")
 //   fallback   when the list is still empty: a draft (eric), an approved PR (eric, merge it) or a ready PR on reviewers only (calm)
 // unattended: a draft whose every blocker is passive (product, held, base, or a conflict with a base that is itself passive) and
 // with no bot follow-up scheduled (ctx.followUp): nothing will move it, so the UI says so.
 // Derived blockers always show. Grouping, the tab count and the digest all read the list through hasEric / waitRank.
+
+import { shaCovers } from './pr-status.ts';
 
 /** Who a blocker is waiting on (also what `ab pr-status --waiting-on` accepts). */
 export const WAITING_ON = ['eric', 'product', 'qa', 'ci', 'base', 'engineer', 'reviewers'] as const;
@@ -34,9 +38,15 @@ export type Who = (typeof WAITING_ON)[number];
 export type Blocker = { who: Who; label: string; link?: string; since?: string; from_note?: boolean; contradicted?: boolean; held?: boolean; deferred?: boolean; idle?: boolean };
 export type Stage = 'draft' | 'ready' | 'approved';
 export type NoteView = { bot: string; text: string; set_at: string; card: string | null; kinds: Who[]; stale: boolean };
+/** One QA review on record (qa_reviews, one per head sha; src/qa-record.ts): verdict approve is a pass. */
+export type QaRecord = { sha: string; verdict?: string | null; at?: string | null };
+/** passed: QA approved the current head. findings: QA reviewed it and did not approve. stale: QA reviewed an older head only. none: no review on record. */
+export type QaView = { state: 'passed' | 'findings' | 'stale' | 'none'; sha: string | null; label: string; at?: string };
 export type MyPrStatus = {
   stage: Stage;
   blockers: Blocker[];
+  /** What QA has recorded for the current head; absent when the caller gave no QA records. */
+  qa?: QaView;
   note?: NoteView;
   /** Nothing from a bot, the PR or a card since this time, and the PR is not just waiting on reviewers. */
   stalled: { since: string } | null;
@@ -61,8 +71,8 @@ const MAX_CHIPS = 4;
 /** The slice of a feed row (src/feed.ts normalizePr) the model reads. */
 export type MyPrRow = {
   repo_full: string; number: number; link: string; state: string; ci: string; branch?: string; base?: string; updated_at?: string;
-  checks?: { pending: number; failing: string[]; failed: number };
-  unresolved_count?: number; mergeable?: string | null; changes_requested_by?: string[]; other_requested?: string[];
+  checks?: { pending: number; failing: string[]; failed: number; /** Check runs GitHub still has queued, and the oldest one's start time. */ queued?: number; queued_since?: string | null };
+  unresolved_count?: number; mergeable?: string | null; changes_requested_by?: string[]; other_requested?: string[]; head_sha?: string | null;
 };
 /** A board card tied to the PR (its card_ref, group or ticket), open or not. */
 /** posted: the card's Slack message; replied: a human reply is recorded after it (slack_reply_seen). draft: an unsent Slack draft. */
@@ -82,6 +92,10 @@ export type MyPrCtx = {
   note?: { bot: string; waiting_on: Who[]; note: string; card: string | null; set_at: string };
   /** A bot follow-up is scheduled for the PR (a future notification, a pending wake or re-wake). Optional: absent means none. */
   followUp?: { at?: string; by?: string } | null;
+  /** QA's recorded reviews of the PR (all heads). Absent: the QA line and the QA blocker are left out. */
+  qa?: QaRecord[];
+  /** Whether a PR number has merged: it clears a hold on "Wait for #n to merge". Absent: a hold stays until the card is changed. */
+  merged?: (n: number) => boolean;
 };
 
 const ms = (iso?: string | null) => { const t = Date.parse(iso ?? ''); return Number.isFinite(t) ? t : NaN; };
@@ -101,10 +115,19 @@ export const questionOf = (title: string): string => {
 const HOLD_RE = /keep[- ]?draft|draft until|after[- ]both|keep as draft/i;
 const NOW_RE = /ready now|switch now|after[- ]push/i;
 const READY_Q_RE = /\b(ready|undraft)\b/i;
-export function readyChoice(c: MyPrCard): 'hold' | 'now' | null {
+/** A push card ("... is ready to push", "Push abc123 and open the draft PR") is about the push; its answer says nothing about leaving draft. */
+const PUSH_RE = /\bpush(ed|es|ing)?\b/i;
+const WAIT_RE = /\b(wait|until|after|behind)\b/i;
+/** The PRs a "Wait for #n to merge" answer names (#n or a /pull/n link); empty when it names none. */
+const waitedOn = (label: string): number[] => (WAIT_RE.test(label) ? [...label.matchAll(/#(\d+)|\/pull\/(\d+)/g)].map((m) => Number(m[1] ?? m[2])) : []);
+export function readyChoice(c: MyPrCard, merged?: (n: number) => boolean): 'hold' | 'now' | null {
   const a = c.answer;
   if (!a) return null;
+  // A hold that waits for PRs to merge is over once they all have, even while the card stays open.
+  const waits = waitedOn(a.label);
+  if (merged && waits.length && waits.every(merged)) return null;
   if (HOLD_RE.test(a.id) || HOLD_RE.test(a.label)) return 'hold';
+  if (PUSH_RE.test(`${c.title} ${c.question ?? ''}`) || PUSH_RE.test(a.label)) return null;
   if (READY_Q_RE.test(`${c.title} ${c.question ?? ''}`)) return NOW_RE.test(a.id) || NOW_RE.test(a.label) ? 'now' : 'hold';
   return null;
 }
@@ -128,6 +151,40 @@ function unattendedReason(live: Blocker[]): string {
   return `Only waiting on ${parts.join(' and ')}, and no bot is scheduled to follow up.`;
 }
 
+const short = (sha?: string | null) => (sha ?? '').slice(0, 7);
+
+/** "2h 40m", "35m", "3d 4h": how long something has waited, for a label. */
+export function agoWords(msAgo: number): string {
+  const m = Math.max(0, Math.floor(msAgo / 60_000));
+  if (m < 1) return 'under a minute';
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return m % 60 ? `${h}h ${m % 60}m` : `${h}h`;
+  return h % 24 ? `${Math.floor(h / 24)}d ${h % 24}h` : `${Math.floor(h / 24)}d`;
+}
+
+/** The "checks still running" blocker; the checks GitHub has not handed to a runner say how long they have been queued. */
+function pendingCi(pr: MyPrRow, now: Date): Blocker {
+  const c = pr.checks;
+  const pending = c?.pending ?? 0, queued = c?.queued ?? 0;
+  if (queued > 0 && Number.isFinite(ms(c?.queued_since))) {
+    const age = agoWords(now.getTime() - ms(c!.queued_since));
+    const label = queued >= pending ? (queued === 1 ? `CI queued ${age}` : `CI: ${queued} checks queued ${age}`) : `CI: ${pending - queued} running, ${queued} queued ${age}`;
+    return { who: 'ci', label, since: c!.queued_since! };
+  }
+  return { who: 'ci', label: pending > 0 ? `${num(pending, 'check', 'checks')} still running` : 'Checks still running' };
+}
+
+/** What QA has recorded for the current head: the newest record covering it, else the newest record of an older head, else nothing. */
+export function qaViewOf(records: QaRecord[], head?: string | null): QaView {
+  const byTime = (a: QaRecord, b: QaRecord) => (ms(b.at) || 0) - (ms(a.at) || 0);
+  const here = head ? records.filter((r) => shaCovers(r.sha, head)).sort(byTime)[0] : undefined;
+  if (here) return here.verdict === 'approve' ? { state: 'passed', sha: short(here.sha), label: `QA passed at ${short(here.sha)}`, ...(here.at ? { at: here.at } : {}) } : { state: 'findings', sha: short(here.sha), label: `QA found issues at ${short(here.sha)}`, ...(here.at ? { at: here.at } : {}) };
+  const old = [...records].sort(byTime)[0];
+  if (old) return { state: 'stale', sha: short(old.sha), label: `QA ${old.verdict === 'approve' ? 'passed' : 'reviewed'} ${short(old.sha)}, not the latest push`, ...(old.at ? { at: old.at } : {}) };
+  return { state: 'none', sha: null, label: 'QA has no review on record' };
+}
+
 export function classifyMine(pr: MyPrRow, ctx: MyPrCtx, now: Date, base?: { number: number; link: string; blockers?: Blocker[] } | null): MyPrStatus {
   const stage: Stage = pr.state === 'draft' ? 'draft' : pr.state === 'approved' ? 'approved' : 'ready';
   const open = ctx.cards.filter((c) => c.open);
@@ -141,8 +198,8 @@ export function classifyMine(pr: MyPrRow, ctx: MyPrCtx, now: Date, base?: { numb
   // A parked revise note is with the bot that raised the card, not Eric.
   for (const c of open.filter((x) => x.parked).slice(0, MAX_CHIPS)) add({ who: 'engineer', label: `${c.raised_by || 'Engineer'} ${c.deferred ? 'deferred' : 'owes a rework'}: ${c.title}`, link: cardLink(c.id), since: c.parked!.at, ...(c.deferred ? { deferred: true } : {}) });
   // Eric chose to keep the draft a draft: shown, never his to act on.
-  const choice = stage === 'draft' ? ctx.cards.filter((c) => readyChoice(c)).sort((x, y) => ms(y.answer!.at) - ms(x.answer!.at))[0] : undefined;
-  if (choice && readyChoice(choice) === 'hold') add({ who: 'eric', label: `You chose: ${choice.answer!.label}`, link: cardLink(choice.id), since: choice.answer!.at, held: true });
+  const choice = stage === 'draft' ? ctx.cards.filter((c) => readyChoice(c, ctx.merged)).sort((x, y) => ms(y.answer!.at) - ms(x.answer!.at))[0] : undefined;
+  if (choice && readyChoice(choice, ctx.merged) === 'hold') add({ who: 'eric', label: `You chose: ${choice.answer!.label}`, link: cardLink(choice.id), since: choice.answer!.at, held: true });
 
   const failing = pr.checks?.failing ?? [];
   if (pr.ci === 'failing') {
@@ -176,13 +233,18 @@ export function classifyMine(pr: MyPrRow, ctx: MyPrCtx, now: Date, base?: { numb
     add({ who: 'product', label: `Waiting on product (via ${root})${q ? `: ${q}` : ''}`, link: inherited.link, ...(inherited.since ? { since: inherited.since } : {}) });
   } else if (ctx.productStage) add({ who: 'product', label: 'Waiting on product', link: ctx.productStage.link });
   if (ctx.qaOwed) add({ who: 'qa', label: 'QA checking the latest push' });
+  const qa = ctx.qa ? qaViewOf(ctx.qa, pr.head_sha) : undefined;
+  if (qa && stage === 'draft' && !ctx.qaOwed) {
+    if (qa.state === 'findings') add({ who: 'engineer', label: `Fix what QA found at ${qa.sha}`, ...(qa.at ? { since: qa.at } : {}) });
+    else if (qa.state !== 'passed') add({ who: 'qa', label: qa.state === 'stale' ? `QA has not reviewed the push to ${short(pr.head_sha)}` : `QA has no review of ${short(pr.head_sha)} on record` });
+  }
   if (base) {
     // The root cause: the base's product wait, else its first live blocker that is not held / base / deferred, else the first one.
     const first = baseLive.find((x) => x.who === 'product') ?? baseLive.find((x) => !x.held && !x.deferred && x.who !== 'base') ?? baseLive[0];
     const why = !first ? '' : first.held ? ", which you're keeping as a draft" : `, which is waiting on ${WHO_WORDS[first.who]}: ${first.who === 'product' ? productQuestion(first.label) || first.label : first.label}`;
     add({ who: 'base', label: `Behind ${prLabel(base.number)} (not merged)${why}`, link: base.link });
   }
-  if (pr.ci === 'pending') add({ who: 'ci', label: (pr.checks?.pending ?? 0) > 0 ? `${num(pr.checks!.pending, 'check', 'checks')} still running` : 'Checks still running' });
+  if (pr.ci === 'pending') add(pendingCi(pr, now));
   if (stage === 'ready' && (pr.other_requested ?? []).length) add({ who: 'reviewers', label: `Ready, reviewers asked: ${pr.other_requested!.join(', ')}` });
 
   // Engineer's note: every kind it names that nothing derived backs gets a chip of its own.
@@ -198,7 +260,8 @@ export function classifyMine(pr: MyPrRow, ctx: MyPrCtx, now: Date, base?: { numb
   if (!n && stage === 'draft' && ctx.touch && now.getTime() - ms(ctx.touch) <= PR_STALLED_AFTER_MS && !b.some((x) => x.who === 'engineer' || x.held)) add({ who: 'engineer', label: 'Engineer working on it', since: ctx.touch });
 
   if (!b.some((x) => !x.contradicted)) {
-    if (stage === 'draft') add({ who: 'eric', label: "Draft: nothing blocking, mark ready when you're happy" });
+    if (stage === 'draft' && qa?.state === 'passed') add({ who: 'qa', label: `QA passed at ${qa.sha}: QA marks it ready` });
+    else if (stage === 'draft') add({ who: 'eric', label: "Draft: nothing blocking, mark ready when you're happy" });
     else if (stage === 'approved') add({ who: 'eric', label: 'Approved: ready to merge' });
     else add({ who: 'reviewers', label: (pr.other_requested ?? []).length ? `Waiting on reviewers (${pr.other_requested!.join(', ')})` : 'Waiting on reviewers' });
   }
@@ -214,7 +277,7 @@ export function classifyMine(pr: MyPrRow, ctx: MyPrCtx, now: Date, base?: { numb
   // Nothing will move a draft that only waits on passive things while no bot is scheduled to look at it again.
   const owned = live.filter((x) => !passive(x));
   const unattended = stage === 'draft' && live.length > 0 && !owned.length && !ctx.followUp ? { reason: unattendedReason(live) } : null;
-  return { stage, blockers, ...(noteView ? { note: noteView } : {}), stalled, unattended };
+  return { stage, blockers, ...(qa ? { qa } : {}), ...(noteView ? { note: noteView } : {}), stalled, unattended };
 }
 
 /**

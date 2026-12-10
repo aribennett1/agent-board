@@ -372,6 +372,34 @@ CREATE TABLE IF NOT EXISTS pr_opened_seen (
   PRIMARY KEY (repo, pr)
 );
 
+-- Eric's draft PRs QA was woken for to check "may it be ready now" (src/pr-ready-watch.ts): one row per (PR, head sha, reason), so a wake is never repeated.
+-- reason: checks_green (every check at the head passed) | base_merged (its base or stack-parent PR merged). detail: the base branch for base_merged.
+CREATE TABLE IF NOT EXISTS pr_ready_seen (
+  repo TEXT NOT NULL,
+  pr INTEGER NOT NULL,
+  head_sha TEXT NOT NULL,
+  reason TEXT NOT NULL CHECK (reason IN ('checks_green', 'base_merged')),
+  detail TEXT,
+  woken_at TEXT NOT NULL,
+  PRIMARY KEY (repo, pr, head_sha, reason)
+);
+-- The base branch each open draft had when the ready watch last looked: GitHub retargets a stacked PR to dev when its parent merges, and the old base is how that shows.
+CREATE TABLE IF NOT EXISTS pr_draft_base (
+  repo TEXT NOT NULL,
+  pr INTEGER NOT NULL,
+  base TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (repo, pr)
+);
+-- PRs the ready watch saw merged (Eric's own and taken-over ones, plus stack parents of his drafts), with the head branch they merged from.
+CREATE TABLE IF NOT EXISTS pr_merged_seen (
+  repo TEXT NOT NULL,
+  pr INTEGER NOT NULL,
+  branch TEXT NOT NULL,
+  merged_at TEXT,
+  PRIMARY KEY (repo, pr)
+);
+
 -- Product Slack threads the reply checker has read (src/slack-replies.ts): last_ts is the newest reply already handed to the posting bot.
 CREATE TABLE IF NOT EXISTS slack_reply_seen (
   card_id TEXT PRIMARY KEY,
