@@ -33,7 +33,7 @@ test('compact view: only this bot\'s open cards, threads cut to the last 5 with 
   assert.match(r.text, /planner-a/);
   assert.doesNotMatch(r.text, /planner-closed \[/);
   assert.doesNotMatch(r.text, /qa-a/);
-  assert.match(r.text, /\(\+4 earlier, see --full\)/); // 8 bot messages + 1 note = 9; 5 shown
+  assert.match(r.text, /\(\+4 earlier, see ab context --bot Planner --card planner-a\)/); // 8 bot messages + 1 note = 9; 5 shown
   assert.match(r.text, /bot message 8/);
   assert.doesNotMatch(r.text, /bot message 2 /);
   assert.doesNotMatch(r.text, /x{300}/);
@@ -57,7 +57,7 @@ test('unread messages are marked NEW and listed before read ones', () => {
 test('--full: every card incl. closed, whole threads, unclipped text', () => {
   const r = buildContext(board(), { ...opts, full: true });
   assert.match(r.text, /planner-closed \[medium, closed\]/);
-  assert.doesNotMatch(r.text, /see --full\)/);
+  assert.doesNotMatch(r.text, /earlier, see /);
   assert.match(r.text, /bot message 1 x{400}/);
   assert.match(r.text, /Context: ctx ctx/);
   assert.ok(r.text.length > buildContext(board(), opts).text.length * 2);
@@ -95,7 +95,8 @@ test('ab context reads the database, marks the shown messages read, and --no-mar
   assert.match(first, /NEW .*picked planner/);
   assert.deepEqual(reads(), ['decision:planner-a', 'decision:planner-closed', 'ticket:ROWS-1']);
   assert.doesNotMatch(ab(dbPath, 'context', '--bot', 'Planner', '--no-mark'), /NEW/);
-  assert.match(ab(dbPath, 'context', '--bot', 'Planner', '--full'), /planner-closed \[medium, closed\]/);
+  assert.throws(() => ab(dbPath, 'context', '--bot', 'Planner', '--full'), /--full needs --reason/);
+  assert.match(ab(dbPath, 'context', '--bot', 'Planner', '--full', '--reason', 'audit'), /planner-closed \[medium, closed\]/);
   assert.throws(() => ab(dbPath, 'context', '--bot', 'Nobody'));
 });
 

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { postableBody } from './comment-context.ts';
 import { quietSwapText } from './quiet-swap.ts';
 import { isBoardBot, raisedByOf, type BoardBot } from '../ui/src/raisedBy.ts';
@@ -81,12 +82,35 @@ function threadLines(board: Json, key: string, opts: { clip: number; full: boole
   return lines.sort((x, y) => (x.at < y.at ? -1 : x.at > y.at ? 1 : 0));
 }
 
-function renderThread(lines: Line[], o: ContextOptions, last: number): string[] {
+function renderThread(lines: Line[], o: ContextOptions, last: number, more: string): string[] {
   if (!lines.length) return [];
   // A message he sent that the bot has not read is never cut off by the "last N" window.
   const shown = o.full ? lines : lines.filter((l, i) => l.fresh || i >= lines.length - last);
   const out = shown.map((l) => `    ${stamp(l.at, o.now, o.timeZone)} ${l.fresh ? 'NEW ' : ''}${l.who}: ${indentLines(l.text)}`);
-  if (shown.length < lines.length) out.unshift(`    (+${lines.length - shown.length} earlier, see --full)`);
+  if (shown.length < lines.length) out.unshift(`    (+${lines.length - shown.length} earlier, see ${more})`);
+  return out;
+}
+
+/** One card block: the header line, its question, options, answer and thread. Shared by the board view and `--card <id>`. */
+function renderCard(board: Json, d: Json, o: ContextOptions, cut: { clipN: number; last: number }): string[] {
+  const { clipN, last } = cut;
+  const out: string[] = [];
+  const text = (s: unknown, n = clipN) => (o.full ? String(s ?? '') : clip(s, n));
+  const words = (s: unknown, n = clipN) => indentLines(o.full ? String(s ?? '') : clipKeepLines(s, n));
+  const closed = !o.isOpen(d);
+  out.push(`• ${d.id} [${d.priority ?? 'medium'}${d.tier ? ' ' + d.tier : ''}${closed ? ', closed' : ''}] ${text(d.title, 80)}${d.group ? ` (${d.group})` : ''} raised ${stamp(d.created_at, o.now, o.timeZone)}`);
+  if (o.full && d.context) out.push(`    Context: ${d.context}`);
+  out.push(`    Q: ${text(d.question)}`);
+  if (Array.isArray(d.options) && d.options.length) out.push(`    Options: ${d.options.map((x: Json) => `${x.id}=${x.label}`).join(' | ')}`);
+  // A card-level note parked with the bot comes only from a revise note (src/card-lifecycle.ts): it is the bot's move.
+  const parked = d.answer ? undefined : noteOf(d);
+  if (parked) {
+    out.push(`    REVISE REQUESTED (${stamp(parked.at, o.now, o.timeZone)}): ${REVISE_INSTRUCTION}`);
+    out.push(`    His note (verbatim): ${indentLines(String(parked.note))}`);
+    if (typeof d.slack?.text === 'string') out.push(`    Current draft: ${words(d.slack.text, 600)}`);
+  }
+  if (d.answer) out.push(`    Answer: ${words(d.answer.custom_text ?? (Array.isArray(d.answer.answer_label) ? d.answer.answer_label.join(', ') : d.answer.answer_label))} (${stamp(d.answer.answered_at, o.now, o.timeZone)})`);
+  out.push(...renderThread(threadLines(board, keyOfCard(d.id), { clip: clipN, full: !!o.full, isRead: o.isRead }), o, last, `ab context --bot ${o.bot} --card ${d.id}`));
   return out;
 }
 
@@ -101,29 +125,13 @@ export function buildContext(board: Json, o: ContextOptions): BotContext {
   const mine = cards.filter((d) => raisedByOf(d, board.details) === o.bot);
   const open = mine.filter((d) => o.isOpen(d));
   const shown = o.full ? mine : open;
-  const text = (s: unknown, n = clipN) => (o.full ? String(s ?? '') : clip(s, n));
   const words = (s: unknown, n = clipN) => indentLines(o.full ? String(s ?? '') : clipKeepLines(s, n));
   const out: string[] = [`ab context for ${o.bot} (${stamp(o.now.toISOString(), o.now, o.timeZone)} ET${o.full ? ', full' : ''}). This is your only record of conversations with Eric.`];
 
   out.push('', `OPEN CARDS (${open.length})${o.full ? ` + ${mine.length - open.length} closed` : ''}`);
   if (!shown.length) out.push('  none');
   const cardKeys = new Set(shown.map((d) => keyOfCard(d.id)));
-  for (const d of shown) {
-    const closed = !o.isOpen(d);
-    out.push(`• ${d.id} [${d.priority ?? 'medium'}${d.tier ? ' ' + d.tier : ''}${closed ? ', closed' : ''}] ${text(d.title, 80)}${d.group ? ` (${d.group})` : ''} raised ${stamp(d.created_at, o.now, o.timeZone)}`);
-    if (o.full && d.context) out.push(`    Context: ${d.context}`);
-    out.push(`    Q: ${text(d.question)}`);
-    if (Array.isArray(d.options) && d.options.length) out.push(`    Options: ${d.options.map((x: Json) => `${x.id}=${x.label}`).join(' | ')}`);
-    // A card-level note parked with the bot comes only from a revise note (src/card-lifecycle.ts): it is the bot's move.
-    const parked = d.answer ? undefined : noteOf(d);
-    if (parked) {
-      out.push(`    REVISE REQUESTED (${stamp(parked.at, o.now, o.timeZone)}): ${REVISE_INSTRUCTION}`);
-      out.push(`    His note (verbatim): ${indentLines(String(parked.note))}`);
-      if (typeof d.slack?.text === 'string') out.push(`    Current draft: ${words(d.slack.text, 600)}`);
-    }
-    if (d.answer) out.push(`    Answer: ${words(d.answer.custom_text ?? (Array.isArray(d.answer.answer_label) ? d.answer.answer_label.join(', ') : d.answer.answer_label))} (${stamp(d.answer.answered_at, o.now, o.timeZone)})`);
-    out.push(...renderThread(threadLines(board, keyOfCard(d.id), { clip: clipN, full: !!o.full, isRead: o.isRead }), o, last));
-  }
+  for (const d of shown) out.push(...renderCard(board, d, o, { clipN, last }));
 
   // Eric's messages to this bot that are not on one of its open cards: answers to closed cards, notes on tickets and PRs.
   const cutoff = o.now.getTime() - DEFAULTS.askDays * 86_400_000;
@@ -133,15 +141,65 @@ export function buildContext(board: Json, o: ContextOptions): BotContext {
   const unread = mineAsks.filter((a) => o.isRead && !o.isRead(a));
   const readRecent = mineAsks.filter((a) => !unread.includes(a) && (o.full || new Date(a.at).getTime() >= cutoff));
   const picked = o.full ? mineAsks : [...unread, ...readRecent.slice(0, Math.max(0, maxAsks - unread.length))];
-  out.push('', `ERIC'S LATEST MESSAGES TO YOU (${picked.length}${picked.length < mineAsks.length ? ` of ${mineAsks.length}, see --full` : ''})`);
+  out.push('', `ERIC'S LATEST MESSAGES TO YOU (${picked.length}${picked.length < mineAsks.length ? ` of ${mineAsks.length}; older: ab decisions --terms "..." or --asks N` : ''})`);
   if (!picked.length) out.push('  none');
   for (const a of picked) {
     const isNew = unread.includes(a);
     out.push(`• ${isNew ? 'NEW ' : ''}${stamp(a.at, o.now, o.timeZone)} on ${a.item_key}${a.label && a.label !== a.item_key ? ` "${clip(a.label, 60)}"` : ''} [${a.kind}]: ${askWords(a, words(a.text, 400))}`);
     const th = threadLines(board, String(a.item_key), { clip: clipN, full: !!o.full, isRead: o.isRead }).filter((l) => !(l.who === 'Eric' && l.at === a.at));
-    if (isNew || o.full) out.push(...renderThread(th, o, 2));
+    if (isNew || o.full) out.push(...renderThread(th, o, 2, `ab context --bot ${o.bot} --asks ${mineAsks.length}`));
   }
   return { text: out.join('\n'), open: open.length, asks: picked.length, read_keys: [...new Set([...cardKeys, ...picked.map((a) => String(a.item_key))])] };
+}
+
+/** One card in full (context, every thread message, unclipped), any bot's: the on-demand detail behind a clipped view. */
+export function cardDetail(board: Json, d: Json, o: ContextOptions): string {
+  const full = { ...o, full: true };
+  return [`ab context --card ${d.id} (${stamp(o.now.toISOString(), o.now, o.timeZone)} ET), raised by ${raisedByOf(d, board.details) ?? 'unknown'}.`, '', ...renderCard(board, d, full, { clipN: DEFAULTS.clip, last: DEFAULTS.last })].join('\n');
+}
+
+// Every ab context response is bounded: it is cut into pages of at most PAGE_BYTES (UTF-8), on line boundaries where it can,
+// and nothing is dropped: each page names the next one. Callers print one page.
+export const PAGE_BYTES = 24_000;
+const bytes = (s: string) => Buffer.byteLength(s, 'utf8');
+
+export function paginate(text: string, max = PAGE_BYTES): string[] {
+  const pages: string[] = [];
+  let cur: string[] = [];
+  let size = 0;
+  const flush = () => { if (cur.length) pages.push(cur.join('\n')); cur = []; size = 0; };
+  const pieces: string[] = [];
+  for (const line of text.split('\n')) {
+    if (bytes(line) < max) { pieces.push(line); continue; }
+    // One line longer than a page: cut it by code points, so a chunk never splits a character.
+    let chunk = '';
+    let n = 0;
+    for (const ch of line) {
+      const c = bytes(ch);
+      if (n + c >= max) { pieces.push(chunk); chunk = ''; n = 0; }
+      chunk += ch;
+      n += c;
+    }
+    if (chunk) pieces.push(chunk);
+  }
+  for (const p of pieces) {
+    const b = bytes(p) + 1;
+    if (size + b > max) flush();
+    cur.push(p);
+    size += b;
+  }
+  flush();
+  return pages.length ? pages : [''];
+}
+
+/**
+ * A short stable id of what a view says, for `--since <rev>`. The time stamp in the first line and NEW marks (which
+ * reading itself clears) do not count, so the rev only moves when the board says something different. Without --since a
+ * call always prints the data: a fresh session or a reset context never gets "unchanged".
+ */
+export function contextRev(text: string): string {
+  const body = text.split('\n').slice(1).join('\n').replace(/\bNEW /g, '');
+  return 'r' + createHash('sha256').update(body).digest('hex').slice(0, 10);
 }
 
 // What a bot's wake webhook carries: the answer and the card it is about, never a whole thread. The bot reads the rest

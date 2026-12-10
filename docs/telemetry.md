@@ -113,7 +113,10 @@ Every boundary records what ran, on what, and whether it returned anything new, 
   ran earlier in the same session (else by the same bot): `prev_same_uid`, `same_output_as_prev`,
   `same_board_rev_as_prev`, metric `prev_same_gap_ms`. `ab context` adds `mode`, `section_names` / `section_bytes`,
   `last` / `clip` / `asks` / `mark`, record counts, and metrics `open_cards` / `open_card_bytes` / `closed_cards` /
-  `closed_card_bytes` (`--full` prints every closed card's history); `ab reviews --pr` adds filters and record counts; `ab reviews`
+  `closed_card_bytes` (`--full` prints every closed card's history, needs `--reason`, logged as `reason`), `mode`
+  `clipped|full|card`, `page` / `pages`, `unchanged` (a `--since` hit), metrics `returned_bytes` (this page) and `full_bytes`
+  (the whole view before paging). `ab decisions` logs `mode: decisions`, query counts, `returned_bytes`, `hits_total` /
+  `hits_shown`; `ab reviews --pr` adds filters and record counts; `ab reviews`
   (stdin upsert) adds `input_sha256`, input bytes and record count. Commands add facts with `cliObserve` (no new event).
 - **gh subprocesses**: `op` (graphql: query hash; REST: path with ids as `:n`), `op_sha`, `target_repo` / `target_pr`
   (also the `pr` column, attribution exact), `out_sha256`, and for conditional probes `http_status`, `etag_sent`,

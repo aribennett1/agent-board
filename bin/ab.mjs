@@ -289,13 +289,26 @@
 //   ab show <card> [--json] | ab thread <card>      prints the card's id, bot, title/status line, then each reply in order as
 //                                                      "[at <iso>] <who>: <text>" (the exact stored at, the one ab reply --at matches).
 //                                                      --json prints {id, bot, title, status, replies:[{at, from, text, ...}]}. Read-only.
-//   ab context --bot <name> [--full] [--last N] [--clip N] [--asks N] [--no-mark]
+//   ab context --bot <name> [--last N] [--clip N] [--asks N] [--since <rev>] [--page N] [--no-mark]
 //                                                      the bot's compact, read-only view of its conversations with Eric, as plain text:
-//                                                      its open cards, each thread cut to the last 5 messages ("(+K earlier, see --full)"),
-//                                                      long text clipped, and Eric's latest messages to it (unread first, marked NEW).
-//                                                      Read this at the start of every run instead of the whole board. --full gives every
-//                                                      card (closed too), whole threads, unclipped text and every message. Marks the
-//                                                      shown messages as read (the board's checks) unless --no-mark.
+//                                                      its open cards, each thread cut to the last 5 messages ("(+K earlier, see
+//                                                      ab context --bot <name> --card <id>)"), long text clipped, and Eric's latest
+//                                                      messages to it (unread first, marked NEW). Read this at the start of every run.
+//                                                      Every response is at most 24 KB: a longer one ends with the --page N to read
+//                                                      next. It ends with "rev <id>"; --since <that rev> prints only "unchanged" when
+//                                                      nothing changed. Without --since it always prints the view (a new session or a
+//                                                      reset context gets everything). Marks the shown messages read unless --no-mark.
+//   ab context --bot <name> --card <id> [--page N]   one card in full (any bot's, archived too): context, every thread message, unclipped.
+//   ab context --bot <name> --full --reason "why" [--page N]
+//                                                      every card of yours, closed too, unclipped, one 24 KB page at a time. Needs
+//                                                      --reason. To check what Eric already decided, use ab decisions instead.
+//   ab decisions [--pr N]... [--ticket ROWS-N]... [--terms "word one,word two"] [--days N] [--limit N] [--more K]
+//                                                      what Eric already settled and what is still open with him, for these PRs and
+//                                                      tickets, the tickets and PRs the board links to them, and these feature words
+//                                                      (all bots' cards, archived too, and Eric's notes). One line per card with his
+//                                                      quoted answer (240 chars) and "ab context --card <id>" for more. At most 10 hits
+//                                                      (--limit up to 25) and 16 KB; "More: add --more K" pages on. Read-only. Run it
+//                                                      before raising a decision card: a settled answer means don't ask again.
 //   ab prune [--dry-run] [--card-days N] [--ask-days N] [--log-days N] [--notification-days N]
 //                                                      moves closed cards older than 14 days (with their asks and details), notes on tickets
 //                                                      and PRs older than 30 days, ui_log and ui_delivery_log rows older than 14 days and
@@ -351,7 +364,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { approvalState, changesFacts, ciReport, myReviewComments, prData, reviewCommentCheck } from "./gh-enrich.mjs";
-import { buildContext } from "../src/context.ts";
+import { buildContext, cardDetail, contextRev, paginate, PAGE_BYTES } from "../src/context.ts";
+import { searchDecisions } from "../src/decision-search.ts";
 import { applyPrune, boardAfter, countsOf, planPrune } from "../src/prune.ts";
 import { cardTicketLinkError, linkBarePrs, linkBareTickets, refRepo, ticketLinkError } from "../src/ticket-links.ts";
 import { applyCodeFences, fenceBareCode } from "../src/code-fences.ts";
@@ -2137,15 +2151,59 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
 } else if (cmd === "context") {
   const bot = flag(args, "--bot") ?? process.env.AGENT_BOT;
   const intFlag = (name) => { const v = flag(args, name); if (v === undefined) return undefined; const n = Number(v); if (!Number.isInteger(n) || n < 1) die(2, "context: " + name + " must be a positive integer"); return n; };
-  const last = intFlag("--last"), clipN = intFlag("--clip"), asksN = intFlag("--asks");
-  const full = args.includes("--full"), noMark = args.includes("--no-mark");
-  if (!BOARD_BOTS.has(bot)) die(2, "context: usage: ab context --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> [--full] [--last N] [--clip N] [--asks N] [--no-mark]");
+  const last = intFlag("--last"), clipN = intFlag("--clip"), asksN = intFlag("--asks"), page = intFlag("--page") ?? 1;
+  const full = args.includes("--full"), noMark = args.includes("--no-mark"), cardId = flag(args, "--card"), since = flag(args, "--since"), reason = flag(args, "--reason");
+  if (!BOARD_BOTS.has(bot)) die(2, "context: usage: ab context --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> [--card <id> | --full --reason \"why\"] [--since <rev>] [--page N] [--last N] [--clip N] [--asks N] [--no-mark]");
+  // The whole-board read is not a way to look up a past decision: that is ab decisions. It stays for a stated reason, paged.
+  if (full && !nonBlank(reason)) die(2, "context: --full needs --reason \"why\". To check what Eric already decided, run ab decisions --pr N --ticket ROWS-N --terms \"...\"; for one card, ab context --bot " + bot + " --card <id>.");
   const b = load().b;
   const reads = new Map(sql().prepare("SELECT item_key, read_at FROM ui_item_read").all().map((r) => [r.item_key, r.read_at]));
-  const r = buildContext(b, { bot, now: new Date(), timeZone: process.env.AGENT_BOARD_TIMEZONE || "America/New_York", full, last, clip: clipN, asks: asksN, isOpen: (d) => isOpen(d, b), isRead: (a) => (reads.get(a.item_key) ?? "") >= a.at });
+  const o = { bot, now: new Date(), timeZone: process.env.AGENT_BOARD_TIMEZONE || "America/New_York", full, last, clip: clipN, asks: asksN, isOpen: (d) => isOpen(d, b), isRead: (a) => (reads.get(a.item_key) ?? "") >= a.at };
+  let r;
+  if (cardId !== undefined) {
+    let d = (b.decisions ?? []).find((x) => x.id === cardId), board = b;
+    if (!d) {
+      const row = sql().prepare("SELECT json, details_json FROM archive_cards WHERE card_id = ?").get(cardId);
+      if (!row) die(2, "context: no card " + cardId + " on the board or in the archive (ab decisions finds cards by PR, ticket and words)");
+      d = JSON.parse(row.json);
+      const asks = sql().prepare("SELECT json FROM archive_asks WHERE item_key = ?").all("decision:" + cardId).map((x) => JSON.parse(x.json));
+      board = { ...b, details: { ...b.details, ["decision:" + cardId]: row.details_json ? JSON.parse(row.details_json) : undefined }, asks: [...(b.asks ?? []), ...asks] };
+    }
+    r = { text: cardDetail(board, d, o), read_keys: ["decision:" + cardId] };
+  } else r = buildContext(b, o);
+  const rev = contextRev(r.text);
+  const mode = cardId !== undefined ? "card" : full ? "full" : "clipped";
+  if (since !== undefined && since === rev && page === 1) {
+    console.log("ab context: unchanged since rev " + rev + ". Nothing new for " + bot + ". Drop --since to print the view again.");
+    cliObserve({ meta: { mode, unchanged: true, page, reason: full ? reason : null, mark: false }, metrics: { returned_bytes: 0, full_bytes: Buffer.byteLength(r.text) } });
+    process.exit(0);
+  }
+  const pages = paginate(r.text, PAGE_BYTES - 400);
+  if (page > pages.length) die(2, "context: --page " + page + " is past the last page (" + pages.length + ")");
+  const shownText = pages[page - 1];
+  const again = ["ab context --bot " + JSON.stringify(bot).slice(1, -1), ...(cardId !== undefined ? ["--card", cardId] : []), ...(full ? ["--full", "--reason", JSON.stringify(reason)] : [])].join(" ");
+  const foot = pages.length > 1 ? (page < pages.length ? "\n(page " + page + " of " + pages.length + "; next: " + again + " --page " + (page + 1) + ")" : "\n(page " + page + " of " + pages.length + ", the last)") : "";
+  console.log(shownText + foot + "\nrev " + rev + " (ab context ... --since " + rev + " prints only \"unchanged\" if nothing changed)");
+  { const sec = sectionBytes(shownText); cliObserve({ meta: { mode, page, pages: pages.length, reason: full ? reason : null, unchanged: false, section_names: sec.names, section_bytes: sec.bytes, last: last ?? null, clip: clipN ?? null, asks: asksN ?? null, mark: !noMark }, metrics: { returned_bytes: Buffer.byteLength(shownText), full_bytes: Buffer.byteLength(r.text), records_read_keys: r.read_keys.length, records_open_cards: (b.decisions ?? []).filter((d) => isOpen(d, b)).length, ...cardBlockBytes(shownText) } }); }
+  // Only what this page showed counts as read: a message on a later page stays NEW.
+  if (!noMark) for (const k of r.read_keys) if (pages.length === 1 || shownText.includes(k.startsWith("decision:") ? "• " + k.slice(9) + " " : " " + k)) markRead(k);
+} else if (cmd === "decisions") {
+  const many = (name) => args.flatMap((a, i) => (a === name && args[i + 1] !== undefined ? [args[i + 1]] : []));
+  const intFlag = (name, min) => { const v = flag(args, name); if (v === undefined) return undefined; const n = Number(v); if (!Number.isInteger(n) || n < min) die(2, "decisions: " + name + " must be a whole number, " + min + " or more"); return n; };
+  const prs = many("--pr").flatMap((v) => v.split(",")).map((v) => v.trim().replace(/^#/, "")).filter(Boolean);
+  const tickets = many("--ticket").flatMap((v) => v.split(",")).map((v) => v.trim()).filter(Boolean);
+  const terms = many("--terms").flatMap((v) => v.split(",")).map((v) => v.trim()).filter(Boolean);
+  for (const p of prs) if (!/^\d+$/.test(p)) die(2, "decisions: --pr must be a PR number, got " + JSON.stringify(p));
+  for (const t of tickets) if (!/^ROWS-\d+$/i.test(t)) die(2, "decisions: --ticket must look like ROWS-1234, got " + JSON.stringify(t));
+  if (!prs.length && !tickets.length && !terms.length) die(2, "decisions: usage: ab decisions [--pr N] [--ticket ROWS-N] [--terms \"word one,word two\"] [--days N] [--limit N] [--more K] (at least one of --pr, --ticket, --terms)");
+  const b = load().b;
+  const live = (b.decisions ?? []).map((card) => ({ card, details: b.details?.["decision:" + card.id] }));
+  const liveIds = new Set(live.map((x) => x.card.id));
+  const archived = sql().prepare("SELECT card_id, json, details_json FROM archive_cards").all().filter((row) => !liveIds.has(row.card_id)).map((row) => ({ card: JSON.parse(row.json), details: row.details_json ? JSON.parse(row.details_json) : undefined, archived: true }));
+  const asks = [...(b.asks ?? []), ...sql().prepare("SELECT json FROM archive_asks").all().map((row) => JSON.parse(row.json))];
+  const r = searchDecisions([...live, ...archived], asks, { prs, tickets, terms, days: intFlag("--days", 1), limit: intFlag("--limit", 1), offset: intFlag("--more", 0), now: new Date(), timeZone: process.env.AGENT_BOARD_TIMEZONE || "America/New_York" }, (d) => isOpen(d, b));
   console.log(r.text);
-  { const sec = sectionBytes(r.text); cliObserve({ meta: { mode: full ? "full" : "clipped", section_names: sec.names, section_bytes: sec.bytes, last: last ?? null, clip: clipN ?? null, asks: asksN ?? null, mark: !noMark }, metrics: { records_read_keys: r.read_keys.length, records_open_cards: (b.decisions ?? []).filter((d) => isOpen(d, b)).length, ...cardBlockBytes(r.text) } }); }
-  if (!noMark) for (const k of r.read_keys) markRead(k);
+  cliObserve({ meta: { mode: "decisions", prs: prs.length, tickets: tickets.length, terms: terms.length }, metrics: { returned_bytes: Buffer.byteLength(r.text), hits_total: r.total, hits_shown: r.hits.length } });
 } else if (cmd === "prune") {
   const dryRun = args.includes("--dry-run");
   const num = (name) => { const v = flag(args, name); if (v === undefined) return undefined; const n = Number(v); if (!Number.isFinite(n) || n < 0) die(2, "prune: " + name + " must be a number of days, 0 or more"); return n; };
@@ -2295,5 +2353,5 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (args.length) die(2, "usage: ab rules");
   process.stdout.write(rulesMarkdown());
 } else {
-  die(2, "usage: ab raise|say|note|assistant|slack-draft|slack-posted|posted|send-error|answer|heal-answers|read|context|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh (see header of " + process.argv[1] + ")");
+  die(2, "usage: ab raise|say|note|assistant|slack-draft|slack-posted|posted|send-error|answer|heal-answers|read|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh (see header of " + process.argv[1] + ")");
 }
