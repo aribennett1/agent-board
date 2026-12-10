@@ -212,6 +212,10 @@ export function linkCardRefs(d: Json): void {
   // GitHub comment text Eric posts with one tap: a markdown link renders the same as GitHub's own #N autolink, so it is linked,
   // not refused (Engineer build refused ticket_link for a bare #2091 in options[0].post_text on rows-backend#2378, Dec 10 2026 12:44 PM ET).
   set(d, 'post_text');
+  // The quoted review comment a reply answers is someone else's GitHub text shown on the card, so it is linked too, not refused
+  // (Engineer build refused ticket_link for a bare #1868 in answers_comment.body, Dec 10 2026 3:49 PM ET).
+  const answered = obj(d.answers_comment);
+  if (answered) set(answered, 'body');
   if (Array.isArray(d.post_comments)) for (const c of d.post_comments) { const r = obj(c); if (r) { set(r, 'body'); set(r, 'summary'); } }
   // Slack draft text is linked the same way: Eric reviews it on the card before Send, and the rule wants links there anyway
   // (Engineer slack-draft refused ticket_link for bare ROWS-4404 / ROWS-4403 / #1821, Dec 2 2026 3:16 PM ET).

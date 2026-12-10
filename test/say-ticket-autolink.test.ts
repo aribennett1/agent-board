@@ -52,3 +52,11 @@ test('GitHub post_text a card posts on one tap links bare PRs instead of refusin
   assert.equal(d.post_text, 'Same as [#2091](https://github.com/ROWSHR/rows-backend/pull/2091).');
   assert.equal(cardTicketLinkError(d), null);
 });
+
+test('the quoted review comment a reply answers links bare PRs instead of refusing (Dec 10 2026 Engineer build refusal on answers_comment.body #1868)', async () => {
+  const { linkCardRefs, cardTicketLinkError } = await import('../src/ticket-links.ts');
+  const d: any = { group: 'rows-backend#2378', answers_comment: { author: 'cursor', pr: 2378, url: 'https://github.com/ROWSHR/rows-backend/pull/2378#discussion_r1', body: 'This undoes the fix from #1868.' }, post_text: 'Kept it.' };
+  linkCardRefs(d);
+  assert.equal(d.answers_comment.body, 'This undoes the fix from [#1868](https://github.com/ROWSHR/rows-backend/pull/1868).');
+  assert.equal(cardTicketLinkError(d), null);
+});
