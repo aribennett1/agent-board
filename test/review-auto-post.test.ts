@@ -223,6 +223,15 @@ test('a network failure that outlasts the retries still wakes QA with reason net
   assert.equal(e.qa[0].auto_post_failed.reason, 'network');
 });
 
+test('a body with an unfilled placeholder like {commit} is never posted; it is handed back', async () => {
+  const e = setup(rowBoard([row('c1', { body: 'Fixed in {commit}: added the period-edge test.' })]));
+  await e.tap(e.rowTap('c1'));
+  assert.equal(e.gh.posts().length, 0);
+  assert.equal(e.rowOf('c1').status, 'pending');
+  assert.equal(e.qa.length, 1);
+  assert.match(e.qa[0].auto_post_failed.detail, /\{commit\}/);
+});
+
 test('an auth failure is reason auth and wakes QA', async () => {
   const gh = mockGh({ fail: (c) => (c.args[1] === 'user' ? new GhApiError('To get started with GitHub CLI, please run: gh auth login', null) : null) });
   const e = setup(rowBoard([row('c1')]), { gh });

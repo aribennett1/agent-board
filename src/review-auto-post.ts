@@ -192,6 +192,9 @@ export function makeAutoPost(deps: AutoPostDeps) {
         if (!a) throw new Fail('missing_anchor', 'the comment has no path, line or body');
         const ctx = contextInBodyError(c.body);
         if (ctx) throw new Fail('context_in_body', ctx);
+        // A reply drafted before the fix exists ("Fixed in {commit}: ...") is not ready text: hand it back instead of posting the braces (engineer-prc-2024-4874911938-2, Dec 10 2026).
+        const hole = /\{(?:commit|sha|hash|pr|link|url|test|branch|todo)\}/i.exec(c.body);
+        if (hole) throw new Fail('unprocessable', `the comment text still has the unfilled placeholder ${hole[0]}; fill it in before posting`);
         const base = `repos/${OWNER}/${t.repo.replace(/^ROWSHR\//i, '')}/pulls/${t.pr}`;
         const login = await whoami();
         const existing = flatten(await gh(['api', '--paginate', '--slurp', `${base}/comments?per_page=100`]))
