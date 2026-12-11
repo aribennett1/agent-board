@@ -68,6 +68,24 @@ test('the ledger dispatches a failed check that the watch path dropped (no pendi
   assert.equal(getWork(e.db, 'ci:rows-backend/30:test')!.state, 'assigned');
 });
 
+test('no wake storm: a backlog of unowned failures on several PRs goes out one ledger wake per owner per cooldown, each PR’s items together', async () => {
+  const data = { 50: prData(50, { checks: [run('test', 'FAILURE'), run('lint', 'FAILURE', 112)] }), 51: prData(51, { checks: [run('test', 'FAILURE')] }), 52: prData(52, { checks: [run('test', 'FAILURE')] }) };
+  const e = setup([{ number: 50 }, { number: 51 }, { number: 52 }], data, { lastCall: () => null });
+  await e.run(0); // seeding pass: the backlog is observed, nothing sent
+  await e.run(5 * MIN);
+  const ledger = () => e.sent.filter((p) => p.event as string === 'work.dispatch');
+  assert.equal(ledger().length, 1, 'one wake, not three');
+  assert.deepEqual(keysOf(ledger()[0]).sort(), ['chk:rows-backend/50:lint', 'chk:rows-backend/50:test']);
+  assert.equal(getWork(e.db, 'ci:rows-backend/51:test')!.waiting_on, 'owner_cooldown');
+  await e.run(10 * MIN);
+  assert.equal(ledger().length, 1, 'still cooling down');
+  await e.run(16 * MIN);
+  assert.equal(ledger().length, 2);
+  await e.run(27 * MIN);
+  assert.equal(ledger().length, 3, 'the whole backlog is owned within half an hour');
+  assert.deepEqual(unownedWork(e.db, at(27 * MIN)), []);
+});
+
 test('a bot saying it handled a check is not resolution: the check still failing is redispatched after lease + backoff, then resolved from GitHub', async () => {
   const data = { 31: prData(31) };
   const lastCall = { v: null as string | null };

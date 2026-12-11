@@ -46,6 +46,15 @@ export const LEASE_MS = 45 * 60_000;
 export const REDISPATCH_BACKOFF_MS = [30 * 60_000, 90 * 60_000];
 /** Dispatches per item per head sha (the first plus the redispatches) before it goes on the owner's escalation card. */
 export const MAX_DISPATCHES = REDISPATCH_BACKOFF_MS.length + 1;
+/** At most one ledger wake per owner in this window (all due items of one PR go in it); the rest wait for the next pass. No wake storms after a deploy or an outage. */
+export const DISPATCH_COOLDOWN_MS = () => Number(process.env.AB_WORK_COOLDOWN_MS ?? 10 * 60_000);
+
+/** The owner got a ledger wake less than DISPATCH_COOLDOWN_MS ago. */
+export function ownerCooling(db: DatabaseSync, owner: string, now: Date): boolean {
+  ensureWorkLedger(db);
+  const r = db.prepare('SELECT max(dispatched_at) AS at FROM work_items WHERE owner = ?').get(owner) as { at: string | null } | undefined;
+  return !!r?.at && now.getTime() - Date.parse(r.at) < DISPATCH_COOLDOWN_MS();
+}
 /** Infra reruns per check per head sha. */
 export const MAX_INFRA_RERUNS = 1;
 export const CLAUDE_RUNS_DIR = () => process.env.CLAUDE_RUNS_DIR || '/workspace/agent-board-data/claude-runs';
@@ -235,24 +244,32 @@ export function automationOp(f: { op: string; item?: string | null; pr?: string 
 export type WorkSend = (payload: Record<string, any>) => Promise<boolean>;
 export const DISPATCH_INSTRUCTION = `Work the board's scripts could not finish on their own. Each item is a blocker GitHub still shows on one of Eric's PRs. Fix it under the standing OK (hooks/bin/write-approval --standing <kind>) or, if it needs Eric's judgment, re-raise its placeholder card as a question. No notice or ab say is needed: the board checks GitHub and closes the item itself when the blocker is gone. ${NOTICE_TAIL}`;
 
-async function dispatch(db: DatabaseSync, w: WorkItem, send: WorkSend | undefined, entry: WakeEntry, at: string, reason: string, instruction = DISPATCH_INSTRUCTION): Promise<boolean> {
-  if (!send || !w.owner || w.owner === 'script' || w.owner === 'Eric') return false;
+type Due = { w: WorkItem; entry: WakeEntry; reason: string };
+
+/** One wake for every due item of one owner (one PR's blockers, or one review request), deduped per item, head and attempt. */
+async function dispatch(db: DatabaseSync, due: Due[], send: WorkSend | undefined, at: string, instruction = DISPATCH_INSTRUCTION): Promise<string[]> {
+  const owner = due[0]?.w.owner;
+  if (!send || !owner || owner === 'script' || owner === 'Eric') return [];
   const startedAt = Date.now();
-  const attempt = w.attempts + 1;
-  const payload = { event: 'work.dispatch', to_bot: w.owner, text: `${entry.ref}${attempt > 1 ? ` (dispatch ${attempt} of ${MAX_DISPATCHES}: ${reason.replace(/_/g, ' ')})` : ''}`, instruction, read_more: `ab context --bot ${w.owner}` };
+  const attemptOf = (w: WorkItem) => w.attempts + 1;
+  const text = due.map(({ w, entry, reason }) => `${entry.ref}${attemptOf(w) > 1 ? ` (dispatch ${attemptOf(w)} of ${MAX_DISPATCHES}: ${reason.replace(/_/g, ' ')})` : ''}`).join('\n');
+  const payload = { event: 'work.dispatch', to_bot: owner, text, instruction, read_more: `ab context --bot ${owner}` };
   let ok = false;
   try {
-    ok = await wakeBot({ db, kind: 'act', bot: w.owner.toLowerCase(), items: [{ ...entry, state: `work:${w.sha ?? ''}:${attempt}` }], send, payload, task: 'work-ledger', at, refs: [w.id],
-      okLine: `work-ledger: dispatched ${w.owner} on ${w.id} (${reason}, ${attempt}/${MAX_DISPATCHES})`, failLine: `work-ledger: ${w.owner}'s webhook did not accept ${w.id}` });
-  } catch (e) { console.error(`work-ledger: dispatch of ${w.id} failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`); }
-  const backoff = REDISPATCH_BACKOFF_MS[Math.min(attempt - 1, REDISPATCH_BACKOFF_MS.length - 1)];
-  setWork(db, w.id, ok
-    ? { state: 'assigned', attempts: attempt, dispatched_at: at, assigned_at: w.assigned_at ?? at, lease_until: new Date(Date.parse(at) + LEASE_MS).toISOString(), next_try_at: new Date(Date.parse(at) + LEASE_MS + backoff).toISOString(), waiting_on: null }
-    : { state: 'failed_to_start', attempts: attempt, next_try_at: new Date(Date.parse(at) + backoff).toISOString() }, ok ? `dispatched:${reason}` : `dispatch_refused:${reason}`, at);
-  emit({ source: 'wake', kind: 'work.dispatch', occurred_at: at, outcome: ok ? 'delivered' : 'refused', bot: w.owner, pr: w.pr.split('#')[1] ?? null, repo: w.pr.split('#')[0], sha: w.sha, correlation_id: w.id, trigger: attempt > 1 ? 'retry' : 'event',
-    meta: { item: w.id, reason, attempt, of: MAX_DISPATCHES, dedupe_key: `work:${w.sha ?? ''}:${attempt}`, lease_at_dispatch: w.lease_until, prior_state: w.state } });
-  automationOp({ op: 'dispatch', item: w.id, pr: w.pr, sha: w.sha, startedAt, outcome: ok ? 'ok' : 'refused', retries: attempt - 1, ai: true, escalated: null, recovered: attempt > 1 });
-  return ok;
+    ok = await wakeBot({ db, kind: 'act', bot: owner.toLowerCase(), items: due.map(({ w, entry }) => ({ ...entry, state: `work:${w.sha ?? ''}:${attemptOf(w)}` })), send, payload, task: 'work-ledger', at, refs: due.map((d) => d.w.id),
+      okLine: `work-ledger: dispatched ${owner} on ${due.map((d) => `${d.w.id} (${d.reason}, ${attemptOf(d.w)}/${MAX_DISPATCHES})`).join(', ')}`, failLine: `work-ledger: ${owner}'s webhook did not accept ${due.map((d) => d.w.id).join(', ')}` });
+  } catch (e) { console.error(`work-ledger: dispatch of ${due.map((d) => d.w.id).join(', ')} failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`); }
+  for (const { w, reason } of due) {
+    const attempt = attemptOf(w);
+    const backoff = REDISPATCH_BACKOFF_MS[Math.min(attempt - 1, REDISPATCH_BACKOFF_MS.length - 1)];
+    setWork(db, w.id, ok
+      ? { state: 'assigned', attempts: attempt, dispatched_at: at, assigned_at: w.assigned_at ?? at, lease_until: new Date(Date.parse(at) + LEASE_MS).toISOString(), next_try_at: new Date(Date.parse(at) + LEASE_MS + backoff).toISOString(), waiting_on: null }
+      : { state: 'failed_to_start', attempts: attempt, next_try_at: new Date(Date.parse(at) + backoff).toISOString() }, ok ? `dispatched:${reason}` : `dispatch_refused:${reason}`, at);
+    emit({ source: 'wake', kind: 'work.dispatch', occurred_at: at, outcome: ok ? 'delivered' : 'refused', bot: owner, pr: w.pr.split('#')[1] ?? null, repo: w.pr.split('#')[0], sha: w.sha, correlation_id: w.id, trigger: attempt > 1 ? 'retry' : 'event',
+      meta: { item: w.id, reason, attempt, of: MAX_DISPATCHES, batch: due.length, dedupe_key: `work:${w.sha ?? ''}:${attempt}`, lease_at_dispatch: w.lease_until, prior_state: w.state } });
+    automationOp({ op: 'dispatch', item: w.id, pr: w.pr, sha: w.sha, startedAt, outcome: ok ? 'ok' : 'refused', retries: attempt - 1, ai: true, escalated: null, recovered: attempt > 1 });
+  }
+  return ok ? due.map((d) => d.w.id) : [];
 }
 
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
@@ -447,6 +464,7 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
 
   // 3. Every open item: owned, waiting, carded or dispatched.
   const exhausted: WorkItem[] = [];
+  const due: Due[] = [];
   for (const p of plans) {
     const w = getWork(db, p.w.id)!;
     if (w.state === 'resolved') continue;
@@ -469,9 +487,12 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
     setWork(db, w.id, { state: dec.state, waiting_on: dec.waiting_on }, dec.reason, at);
     if (attempts !== w.attempts) setWork(db, w.id, { attempts }, 'counted_watch_wake', at);
     if (dec.action === 'escalate') exhausted.push(getWork(db, w.id)!);
-    else if (dec.action === 'dispatch' && !quiet) {
-      if (await dispatch(db, getWork(db, w.id)!, deps.send, p.entry, at, dec.reason)) out.dispatched.push(w.id);
-    } else if (dec.waiting_on) out.waiting.push(w.id);
+    else if (dec.action === 'dispatch' && !quiet) due.push({ w: getWork(db, w.id)!, entry: p.entry, reason: dec.reason });
+    else if (dec.waiting_on) out.waiting.push(w.id);
+  }
+  for (const [owner, list] of groupBy(due, (d) => d.w.owner ?? 'Engineer')) {
+    if (ownerCooling(db, owner, now)) { for (const d of list) setWork(db, d.w.id, { waiting_on: 'owner_cooldown' }, 'owner_cooldown', at); continue; }
+    out.dispatched.push(...await dispatch(db, list, deps.send, at));
   }
   if (!quiet) {
     for (const [owner, list] of groupBy(exhausted, (w) => w.owner ?? 'Engineer')) {
@@ -549,6 +570,7 @@ export async function reconcileReviewWork(db: DatabaseSync, repo: string, reques
   const drafted = (deps.drafted ?? (() => new Set<number>()))();
   const ds = boardDecisions(db);
   const present = new Set<string>();
+  const due: (Due & { recovered: boolean; need: string | null })[] = [];
   for (const p of requested) {
     const id = `review:${repo}/${p.number}`;
     present.add(id);
@@ -588,9 +610,16 @@ export async function reconcileReviewWork(db: DatabaseSync, repo: string, reques
     setWork(db, id, { state: dec.state, waiting_on: dec.waiting_on, attempts }, `${need}:${dec.reason}`, at);
     if (dec.action === 'escalate' && !quiet) escalateWork(db, 'QA', [getWork(db, id)!], now, 'review requests QA did not pick up');
     else if (dec.action === 'dispatch' && !quiet) {
-      const recovered = dispatchedAt === null; // the normal watch never woke QA for this request
-      const ok = await dispatch(db, getWork(db, id)!, deps.send, { key, kind: 'review_request', ref: `${pr} ${need === 'ready_card' ? 'passed at' : 'review request, no QA review at'} ${p.sha.slice(0, 7)}: ${need === 'ready_card' ? 'raise your ready card' : 'review it'} ${p.url}`, label: `#${p.number} ${need === 'ready_card' ? 'ready card' : 'review'}`, pr, sha: p.sha, link: p.url }, at, `${need}:${dec.reason}`, REVIEW_INSTRUCTION);
-      if (ok) { out.dispatched.push(id); if (recovered) emit({ source: 'work', kind: 'review.recovered', occurred_at: at, bot: 'QA', repo, pr: String(p.number), sha: p.sha, correlation_id: id, meta: { need } }); }
+      // recovered: the normal watch never woke QA for this request
+      due.push({ w: getWork(db, id)!, reason: `${need}:${dec.reason}`, recovered: dispatchedAt === null, need, entry: { key, kind: 'review_request', ref: `${pr} ${need === 'ready_card' ? 'passed at' : 'review request, no QA review at'} ${p.sha.slice(0, 7)}: ${need === 'ready_card' ? 'raise your ready card' : 'review it'} ${p.url}`, label: `#${p.number} ${need === 'ready_card' ? 'ready card' : 'review'}`, pr, sha: p.sha, link: p.url } });
+    }
+  }
+  if (due.length && ownerCooling(db, 'QA', now)) for (const d of due) setWork(db, d.w.id, { waiting_on: 'owner_cooldown' }, 'owner_cooldown', at);
+  else if (due.length) {
+    const sent = new Set(await dispatch(db, due, deps.send, at, REVIEW_INSTRUCTION));
+    for (const d of due.filter((x) => sent.has(x.w.id))) {
+      out.dispatched.push(d.w.id);
+      if (d.recovered) emit({ source: 'work', kind: 'review.recovered', occurred_at: at, bot: 'QA', repo, pr: d.w.pr.split('#')[1], sha: d.w.sha, correlation_id: d.w.id, meta: { need: d.need } });
     }
   }
   for (const w of openWork(db, { kind: 'review_request' })) {
