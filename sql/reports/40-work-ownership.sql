@@ -3,12 +3,12 @@
 -- violations), escalated, and detection-to-first-dispatch and detection-to-resolution minutes (median-free: avg and max).
 -- Params: :since (ISO).
 WITH ev AS (
-  SELECT correlation_id AS item, occurred_at, kind, json_extract(meta, '$.item_kind') AS item_kind, json_extract(meta, '$.owner') AS owner, json_extract(meta, '$.to') AS state
+  SELECT id, correlation_id AS item, occurred_at, kind, json_extract(meta, '$.item_kind') AS item_kind, json_extract(meta, '$.owner') AS owner, json_extract(meta, '$.to') AS state
   FROM events WHERE source = 'work' AND kind LIKE 'work.%' AND occurred_at >= :since
 ), items AS (
   SELECT item, max(item_kind) AS item_kind,
-         (SELECT e2.owner FROM ev e2 WHERE e2.item = ev.item ORDER BY e2.occurred_at DESC LIMIT 1) AS owner,
-         (SELECT e2.state FROM ev e2 WHERE e2.item = ev.item ORDER BY e2.occurred_at DESC LIMIT 1) AS last_state,
+         (SELECT e2.owner FROM ev e2 WHERE e2.item = ev.item ORDER BY e2.occurred_at DESC, e2.id DESC LIMIT 1) AS owner,
+         (SELECT e2.state FROM ev e2 WHERE e2.item = ev.item ORDER BY e2.occurred_at DESC, e2.id DESC LIMIT 1) AS last_state,
          min(CASE WHEN kind = 'work.detected' THEN occurred_at END) AS detected_at,
          min(CASE WHEN state = 'assigned' THEN occurred_at END) AS assigned_at,
          max(CASE WHEN state = 'resolved' THEN occurred_at END) AS resolved_at,
