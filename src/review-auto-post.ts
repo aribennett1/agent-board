@@ -22,13 +22,16 @@
 //   finding number 1 was marked posted with the same comment id.
 // - AUTO_POST_REVIEWS=0 turns it off (Post wakes QA as before).
 
+import { approvedFor, approveMessage, changedAfterApproval, hasAnyApproval, markAttempt } from './message-approval.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { postFailed } from './card-lifecycle.ts';
 import { contextInBodyError } from './comment-context.ts';
 import { relocateAnchor, type Relocation } from './anchor-relocate.ts';
 import { GhApiError, errText, ghWrite } from './gh.ts';
-import { AUTH_NOTICE_PREFIX, authNoticeText, isDue, nextTryAt, postErrorKind } from './post-retry.ts';
-import { NOTICE_TAIL, postNotice, postNoticeOnce } from './notices.ts';
+import { isDue, nextTryAt, postErrorKind } from './post-retry.ts';
+import { NOTICE_TAIL } from './notices.ts';
+import { recordActivity } from './activity.ts';
+import { ghAuthBlocker } from './blocker-card.ts';
 import { answerTargets, hydrateRows, postedAnswers, type AnswerTarget } from './review-rows.ts';
 import { withTelemetryDb } from './telemetry.ts';
 import { reportFailure } from './failure-hook.ts';
@@ -175,8 +178,8 @@ export function makeAutoPost(deps: AutoPostDeps) {
     deps.runAb(['review-status', `${t.repo}#${t.pr}`, t.ref, ...(status ? [status] : []), ...(t.cardId ? ['--card', t.cardId] : []), '--auto-post', state, '--auto-attempt', String(attempt), ...flags]).then((r) => r.code === 0, () => false);
 
   const fileAt = fileAtVia(gh);
-  const authNotice = (where: string) => { try { postNoticeOnce(deps.db, { bot: 'Grok Bot', text: `${authNoticeText(where)} ${NOTICE_TAIL}`, link: null, at: now().toISOString() }, { prefix: AUTH_NOTICE_PREFIX, withinMs: 24 * 3600_000 }); } catch (e) { console.error(`review-auto-post: auth notice failed: ${errText(e)}`); } };
-  const notice = (text: string, link: string | null) => { try { postNotice(deps.db, { bot: 'Grok Bot', text: `${text} ${NOTICE_TAIL}`, link, at: now().toISOString() }); } catch (e) { console.error(`review-auto-post: notice failed: ${errText(e)}`); } };
+  const authNotice = (where: string) => ghAuthBlocker(deps.db, where, now());
+  const notice = (text: string, link: string | null) => { recordActivity(deps.db, { kind: 'auto_post', category: 'internal', bot: 'Grok Bot', text: `${text} ${NOTICE_TAIL}`, source: 'script', data: link ? { link } : undefined, at: now().toISOString() }); };
 
   /** Where the comment lands on the current head: its own lines, or (the code shifted) the lines the same code is at now. Throws anchor_changed when it can't be found. */
   async function landing(t: AnswerTarget, c: Json, a: { path: string; line: number; start_line?: number }, head: string) {
@@ -235,6 +238,17 @@ export function makeAutoPost(deps: AutoPostDeps) {
         const held = await holdUnlessOnBranch(t, fresh.c, fx);
         if (held) return held;
       }
+      // Exact-content approval (src/message-approval.ts): his Post on this answer approves the row's text as it stands at the first try;
+      // every retry must post that same text (or its {commit} fill), so a body changed after his Post is never posted.
+      const apprKey = `review:${t.repo}#${t.pr}:${t.cardId ?? ''}:${t.rowId}:${fresh.c.answered?.at ?? ''}`;
+      const apprDest = `github:${t.repo.replace(/^ROWSHR\//i, '')}#${t.pr}`;
+      const appr = approvedFor(deps.db, apprKey, String(fresh.c.body ?? ''), (x) => [resolveFix(x, fresh.c.fix_sha, typeof fresh.c.url === 'string' && fresh.c.url !== '').body])
+        ?? (hasAnyApproval(deps.db, apprKey) ? null : approveMessage(deps.db, { cardId: apprKey, destination: apprDest, text: String(fresh.c.body ?? ''), askId: fresh.c.answered?.at ?? null, at: fresh.c.answered?.at ?? now().toISOString() }));
+      if (!appr) {
+        changedAfterApproval(apprKey, apprDest, String(fresh.c.body ?? ''), now().toISOString());
+        await setState(t, 'failed', 1, ['--auto-reason', 'unknown']);
+        return { ok: false, failure: { reason: 'unknown', detail: 'The comment text changed after Eric approved it, so it was not posted. Re-raise it for his approval.', http: null } };
+      }
       const c = fx.needs ? { ...fresh.c, body: fx.body } : fresh.c;
       // Tries count per answer: a fresh Post tap after a failure starts again at 1.
       const attempt = (c.auto_post?.state !== 'holding' && c.auto_post?.for === c.answered?.at && Number.isInteger(c.auto_post?.attempt) ? c.auto_post.attempt : 0) + 1;
@@ -283,6 +297,7 @@ export function makeAutoPost(deps: AutoPostDeps) {
         const saved = await setState(t, 'posted', attempt, ['--url', url, '--comment-id', id, ...moveFlags], 'posted');
         if (!saved) console.error(`review-auto-post: posted ${key} but the board write failed; the sweep will settle it`);
         rec({ outcome: adopted ? 'adopted_existing' : 'succeeded', bot_wake_avoided: 1, comment_id: id, url });
+        markAttempt(deps.db, appr.id, { ok: true, url, at: now().toISOString() });
         return { ok: true, id, url, adopted };
       } catch (e) {
         const failure = e instanceof Fail ? e.failure : classify(e);
@@ -298,6 +313,7 @@ export function makeAutoPost(deps: AutoPostDeps) {
         // anchor_changed: the post proved the code changed, so the comment is hidden in the same write (no Retry, no failed-post card).
         await setState(t, 'failed', attempt, ['--auto-reason', failure.reason, ...(failure.reason === 'anchor_changed' && failure.head ? ['--code-changed', failure.head] : [])]);
         rec({ outcome: 'failed', reason_code: failure.reason, http_status: failure.http });
+        markAttempt(deps.db, appr.id, { ok: false, error: failure.reason, at: now().toISOString() });
         return { ok: false, failure };
       }
     } catch (e) {

@@ -8,7 +8,8 @@ import { open } from '../src/db.ts';
 import { runPushCard, type Exec } from '../src/push-card.ts';
 import { abEnv } from './helpers.ts';
 
-// ab push-card: hooks/bin/ci, then ab stamp, then ab build push --raise, stopping at the first failure. A fake ci script and a throwaway git repo and board only.
+// ab push-card / ready-push: hooks/bin/ci, then ab stamp, then ab auth check, stopping at the first failure. No card is ever raised.
+// A fake ci script and a throwaway git repo and board only.
 const PROSE = JSON.stringify({ title: 'Push the widget sizing fix', context: 'The demo widget is too large on small screens because it never shrinks below its default width.' });
 const SHA = 'a'.repeat(40);
 
@@ -30,20 +31,31 @@ function setup(ciExit = 0) {
   return { d, wt, ab, board, head, pushCard, ciLog: () => (existsSync(join(d, 'ci.log')) ? readFileSync(join(d, 'ci.log'), 'utf8') : '') };
 }
 
-test('push-card: build, then ci (no skip variables, run in the worktree), then stamp, then the raise: one card for exactly that commit', () => {
+const grant = (s: ReturnType<typeof setup>) => s.ab(undefined, 'auth', 'grant', '--bot', 'Grok Bot', '--source', 'eric-words-test', '--quote', 'Fix the widget and ship it', '--said-at', '2026-01-02T00:00:00.000Z', '--scope', 'Widget sizing fix on #9001', '--repo', 'ROWSHR/rows-backend', '--pr', '9001');
+
+test('push-card: ci (no skip variables, run in the worktree), then stamp, then the authorization: no card, and the commands that finish the push', () => {
   const s = setup();
+  assert.equal(grant(s).status, 0);
   const r = s.pushCard(PROSE, '--base', 'origin/main');
   assert.equal(r.status, 0, r.stderr);
   const out = JSON.parse(r.stdout);
-  assert.deepEqual([out.ok, out.sha, out.group, out.steps], [true, s.head(), '#9001', ['build', 'ci', 'stamp', 'raise']]);
-  assert.match(r.stderr, /POSTED/);
+  assert.deepEqual([out.ok, out.sha, out.group, out.steps], [true, s.head(), '#9001', ['ci', 'stamp', 'auth']]);
+  assert.match(out.authorization.id, /^auth-[0-9a-f]{12}$/);
+  assert.match(out.next[0], new RegExp(`write-approval .*--authorization ${out.authorization.id}`));
   assert.match(s.ciLog(), new RegExp(`ci ran in .*wt args: --base origin/main`));
   assert.equal(readFileSync(join(s.d, 'skips.log'), 'utf8').trim(), '0', 'PRE_PUSH_SKIP_* never reaches ci');
   const b = s.board();
   assert.equal(b.stamps['#9001'], s.head());
-  const [card] = b.decisions;
-  assert.equal(card.sha, s.head());
-  assert.equal(card.group, '#9001');
+  assert.deepEqual(b.decisions ?? [], [], 'no push card');
+});
+
+test('push-card with no approved plan or decision stops at auth (exit 3, no_authorization) after the checks; still no card', () => {
+  const s = setup();
+  const r = s.pushCard();
+  assert.equal(r.status, 3, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.deepEqual([out.ok, out.step, out.error.code], [false, 'auth', 'no_authorization']);
+  assert.deepEqual(s.board().decisions ?? [], []);
 });
 
 test('push-card: a failing ci stops there: structured error, nothing stamped, nothing raised', () => {
@@ -57,16 +69,11 @@ test('push-card: a failing ci stops there: structured error, nothing stamped, no
   assert.deepEqual(s.board().decisions ?? [], []);
 });
 
-test('push-card: bad prose is found before the checks run, a dirty worktree and a missing PR are refused up front', () => {
-  let s = setup();
-  let r = s.pushCard(JSON.stringify({ title: 'Push the widget sizing fix' }));
-  assert.equal(r.status, 2, r.stderr);
-  assert.equal(JSON.parse(r.stdout).step, 'build');
-  assert.equal(s.ciLog(), '', 'ci never ran');
-  s = setup();
+test('push-card: a dirty worktree and a missing PR are refused up front', () => {
+  const s = setup();
   writeFileSync(join(s.wt, 'a.txt'), 'x');
   execFileSync('git', ['-C', s.wt, 'add', 'a.txt']);
-  r = s.pushCard();
+  let r = s.pushCard();
   assert.equal(JSON.parse(r.stdout).error.code, 'push_card_dirty');
   assert.equal(JSON.parse(r.stdout).step, 'worktree');
   assert.equal(s.ciLog(), '');
@@ -75,46 +82,40 @@ test('push-card: bad prose is found before the checks run, a dirty worktree and 
   assert.equal(JSON.parse(r.stdout).step, 'usage');
 });
 
-test('an unstamped push card (build push --raise, or raise by hand) is refused and both the message and the hint point at ab push-card', () => {
+test('a routine push card (build push, or raise by hand with only Push / Hold) is refused as push_card_retired', () => {
   const s = setup();
   const r = s.ab(PROSE, 'build', 'push', '--bot', 'Engineer', '--pr', '9001', '--sha', SHA, '--raise');
-  assert.equal(r.status, 2, r.stderr);
-  const out = JSON.parse(r.stdout);
-  assert.equal(out.error.code, 'unstamped_commit');
-  assert.match(out.error.message, /Use ab push-card --bot <name> --pr N --worktree <path> < prose\.json/);
-  assert.match(out.error.hint, /^Run ab push-card .*do not stamp by hand/);
+  assert.notEqual(r.status, 0);
+  assert.equal(JSON.parse(r.stdout).error.code, 'push_card_retired');
+  assert.match(JSON.parse(r.stdout).error.hint, /authoriz|decision card/i);
 });
 
 // ---- the order and the stop-at-first-failure, with a fake exec (no process, no git) ----
 function fakeExec(fail: Record<string, number> = {}) {
   const calls: string[] = [];
   const exec: Exec = (cmd, args) => {
-    const key = cmd === 'git' ? `git ${args[2]}` : cmd === 'ci' ? 'ci' : args[0] === 'build' ? (args.includes('--raise') ? 'raise' : 'build') : args[0];
+    const key = cmd === 'git' ? `git ${args[2]}` : cmd === 'ci' ? 'ci' : args[0];
     calls.push(key);
     const status = fail[key] ?? 0;
     if (key === 'git rev-parse') return { status, stdout: `${SHA}\n`, stderr: '' };
-    if (status) return { status, stdout: JSON.stringify({ ok: false, errors: [{ code: 'x', message: `${key} failed` }] }), stderr: `${key} failed` };
-    return { status, stdout: key === 'raise' ? '{"ok":true}' : '', stderr: key === 'raise' ? 'POSTED card x\n' : '' };
+    if (status) return { status, stdout: JSON.stringify({ ok: false, hint: `${key} failed` }), stderr: `${key} failed` };
+    return { status, stdout: key === 'auth' ? JSON.stringify({ ok: true, authorization: { id: 'auth-0123456789ab', scope: 's', source_kind: 'decision', source_id: 'd' } }) : '', stderr: '' };
   };
   return { exec, calls };
 }
-const opts = { bot: 'Engineer', pr: 9001, worktree: '/w', prose: PROSE };
+const opts = { bot: 'Engineer', pr: 9001, worktree: '/w' };
 const cfg = { ab: ['ab'], ci: 'ci' };
 
-test('runPushCard runs git, build, ci, stamp, raise in that order and stops at the first failure', () => {
+test('runPushCard runs git, ci, stamp, auth in that order and stops at the first failure', () => {
   let f = fakeExec();
   const ok = runPushCard(opts, f.exec, cfg);
   assert.equal(ok.ok, true);
-  assert.deepEqual(f.calls, ['git rev-parse', 'git status', 'build', 'ci', 'stamp', 'raise']);
-  for (const [step, status, ran] of [['build', 2, ['git rev-parse', 'git status', 'build']], ['ci', 1, ['git rev-parse', 'git status', 'build', 'ci']], ['stamp', 5, ['git rev-parse', 'git status', 'build', 'ci', 'stamp']], ['raise', 4, ['git rev-parse', 'git status', 'build', 'ci', 'stamp', 'raise']]] as const) {
+  assert.deepEqual(f.calls, ['git rev-parse', 'git status', 'ci', 'stamp', 'auth']);
+  for (const [step, status, ran] of [['ci', 1, ['git rev-parse', 'git status', 'ci']], ['stamp', 5, ['git rev-parse', 'git status', 'ci', 'stamp']], ['auth', 3, ['git rev-parse', 'git status', 'ci', 'stamp', 'auth']]] as const) {
     f = fakeExec({ [step]: status });
     const r = runPushCard(opts, f.exec, cfg);
     assert.equal(r.ok, false, step);
     if (!r.ok) assert.equal(r.step, step);
     assert.deepEqual(f.calls, ran, step);
   }
-  f = fakeExec({ raise: 4 });
-  const r = runPushCard(opts, f.exec, cfg);
-  assert.equal(!r.ok && r.exit, 4, "the raise's own exit code is passed through");
-  assert.equal(!r.ok && r.errors[0].message, 'raise failed', "the raise's own structured error is passed through");
 });

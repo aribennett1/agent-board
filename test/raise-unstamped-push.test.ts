@@ -14,7 +14,7 @@ const card = (sha: string) => JSON.stringify({
   id: 'engineer-pr-9001-push-fix', title: 'Push the widget sizing fix',
   context: 'The demo widget is too large on small screens because it never shrinks below its default width.',
   question: 'Push commit ' + sha + ' to the widget branch?', what_happens_after: 'The engineer pushes the commit to the branch.',
-  options: [{ id: 'push', label: 'Push ' + sha }, { id: 'hold', label: 'Hold' }], priority: 'medium', group: '#9001',
+  options: [{ id: 'push', label: 'Push ' + sha }, { id: 'squash', label: 'Squash the commits, then push' }, { id: 'hold', label: 'Hold' }], priority: 'medium', group: '#9001',
   card_ref: 'https://github.com/ROWSHR/rows-backend/pull/9001', sha,
 });
 const cardsOnBoard = (db: string) => JSON.parse(run(db, 'show', 'engineer-pr-9001-push-fix', '--json').stdout || '{}');
@@ -55,14 +55,14 @@ test('a commit that is not the stamped one is refused too, --check agrees, and t
   assert.equal(cardsOnBoard(db).status, 'open');
 });
 
-test('ab build push --raise refuses the same way; a card that is not a push card needs no stamp', () => {
+test('ab build push is retired (push_card_retired); a card that is not a push card needs no stamp', () => {
   const db = fresh();
   const built = spawnSync(process.execPath, ['bin/ab.mjs', 'build', 'push', '--bot', 'Engineer', '--pr', '9001', '--sha', 'ccccccc3', '--raise'], {
     env: { ...abEnv(), AGENT_BOARD_DB: db, AB_NO_SERVER: '1', AB_NO_FORWARD: '1', AB_FILE: '' }, encoding: 'utf8',
     input: JSON.stringify({ title: 'Push the widget sizing fix', context: 'The demo widget is too large on small screens because it never shrinks below its default width.', question: 'Push commit ccccccc3 to the widget branch?' }),
   });
   assert.notEqual(built.status, 0);
-  assert.match(built.stderr + built.stdout, /unstamped_commit|isn't stamped/);
+  assert.match(built.stderr + built.stdout, /push_card_retired/);
   const plain = JSON.parse(card('aaaaaaa1'));
   Object.assign(plain, { id: 'engineer-pr-9001-sizing-question', title: 'Which widget width do you want', question: 'Which width should the demo widget use on small screens?', options: [{ id: 'a', label: 'Narrow' }, { id: 'b', label: 'Wide' }] });
   delete plain.sha;

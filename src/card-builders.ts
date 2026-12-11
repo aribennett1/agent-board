@@ -1,7 +1,6 @@
 import {
   AFTER_MIN_WORDS, BOT_ID_PREFIX, CONTEXT_MAX, CONTEXT_MIN_WORDS, GLANCE_SUMMARY_MAX, GLANCE_SUMMARY_MIN_WORDS, ID_RE, PARA_MAX, PRIORITIES,
-  TIERS, TITLE_MAX, allRaiseProblems, isPriority, lintRaise, raiseShapeError,
-} from './raise-core.ts';
+  TIERS, TITLE_MAX, allRaiseProblems, isPriority, lintRaise, raiseShapeError } from './raise-core.ts';
 import { raiseError, refusalCatalog, type RaiseError } from './card-errors.ts';
 import { normalizeSlack } from './slack-draft.ts';
 import { UNDO_PASS_YES } from './card-lifecycle.ts';
@@ -13,7 +12,8 @@ import { UNDO_PASS_YES } from './card-lifecycle.ts';
 // all problems at once), so a built card can fail only on its prose, never on structure. `ab build` and `ab schema` use it; ab raise is unchanged.
 
 type Json = Record<string, any>;
-export const BUILD_KINDS = ['push', 'undo-pass', 'decision', 'review', 'slack'] as const;
+// No 'push': push cards are retired (spec sec. 5); `ab build push` is refused as push_card_retired before it gets here.
+export const BUILD_KINDS = ['undo-pass', 'decision', 'review', 'slack'] as const;
 export type BuildKind = typeof BUILD_KINDS[number];
 export type BuildOption = { id?: string; label: string; happens: string; post_text?: string };
 /** What the bot writes. Everything else is filled. */
@@ -37,7 +37,7 @@ export type Built = { ok: true; card: Json } | { ok: false; card: Json; errors: 
 const PROSE_KEYS = new Set(['title', 'context', 'question', 'options', 'what_happens_after', 'recommendation', 'details', 'svg', 'ticket_summary', 'asking', 'joke', 'severity', 'post_comments', 'post_happens', 'dont_happens', 'slack', 'answers_comment', 'post_text', 'fix_sha', 'current_text']);
 // Triage the builder fills per kind: how Eric sorts the card and how long it takes him to answer.
 const TRIAGE: Record<BuildKind, { tier: string; estimate: string }> = {
-  push: { tier: 'quick', estimate: '1 min' }, 'undo-pass': { tier: 'quick', estimate: '1 min' }, decision: { tier: 'decision', estimate: '2 min' }, review: { tier: 'quick', estimate: '2 min' }, slack: { tier: 'quick', estimate: '1 min' },
+  'undo-pass': { tier: 'quick', estimate: '1 min' }, decision: { tier: 'decision', estimate: '2 min' }, review: { tier: 'quick', estimate: '2 min' }, slack: { tier: 'quick', estimate: '1 min' },
 };
 // The undo-pass card's fixed options. "Pass once and push" is the one-time pass itself: revert-check reads it back through
 // `ab undo-pass <sha>` and lets exactly these hunks through on exactly this commit, so nobody edits revert-check for it.
@@ -55,12 +55,8 @@ export function undoHunksOf(report: Json, sha: string): { hunks: UndoHunk[] } | 
   const hunks = (Array.isArray(report.files) ? report.files : []).flatMap((f: Json) => Array.isArray(f.hunks) && f.hunks.length
     ? f.hunks.map((h: Json) => ({ path: String(f.path), lines: '-' + h.old_start + ',' + h.old_count + ' +' + h.new_start + ',' + h.new_count, sample_lines: (h.sample_lines ?? []).map(String) }))
     : [{ path: String(f.path), lines: 'whole file', sample_lines: [] }]);
-  return hunks.length ? { hunks } : { error: 'revert-check flagged nothing on ' + String(sha).slice(0, 9) + '; raise a push card instead' };
+  return hunks.length ? { hunks } : { error: 'revert-check flagged nothing on ' + String(sha).slice(0, 9) + '; no undo pass is needed: push it' };
 }
-const PUSH_OPTIONS = (sha: string): BuildOption[] => [
-  { id: 'push', label: 'Push ' + sha.slice(0, 9), happens: sha.slice(0, 9) + ' is pushed and CI runs on it' },
-  { id: 'hold', label: "Don't push", happens: 'Nothing is pushed; the commit stays local' },
-];
 
 export const slug = (s: string) => String(s ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 // The recommendation may name an option by its id, its label, or a unique piece of either ("share" for share-one-load): the builder
@@ -117,11 +113,11 @@ export function buildCard(kind: BuildKind, prose: Prose, r: Records): Built {
     if (!card_ref) delete card.card_ref;
   } else {
     const undo = kind === 'undo-pass';
-    if ((kind === 'push' || undo) && !r.sha) errors.push(raiseError('bad_triage', kind + ' cards need the commit: pass --worktree <path> (the builder reads HEAD) or --sha'));
-    if ((kind === 'push' || kind === 'review' || undo) && !r.pr) errors.push(raiseError('missing_group', kind + ' cards need --pr N'));
+    if (undo && !r.sha) errors.push(raiseError('bad_triage', kind + ' cards need the commit: pass --worktree <path> (the builder reads HEAD) or --sha'));
+    if ((kind === 'review' || undo) && !r.pr) errors.push(raiseError('missing_group', kind + ' cards need --pr N'));
     if (undo && !r.hunks?.length) errors.push(raiseError('bad_triage', 'undo-pass cards need the flagged hunks: pass --worktree <path> (the builder runs revert-check --json there) or --flagged <revert-check --json file>'));
     if (undo && (prose.options || prose.question || prose.recommendation)) errors.push(raiseError('unknown_field', 'undo-pass cards have a fixed question and options (Pass once and push / Hold); write only title, context and details'));
-    const options: BuildOption[] = kind === 'review' ? [] : undo ? (r.sha ? UNDO_PASS_OPTIONS(r.sha, r.hunks?.length ?? 0) : []) : (prose.options ?? (kind === 'push' && r.sha ? PUSH_OPTIONS(r.sha) : []));
+    const options: BuildOption[] = kind === 'review' ? [] : undo ? (r.sha ? UNDO_PASS_OPTIONS(r.sha, r.hunks?.length ?? 0) : []) : (prose.options ?? []);
     const opts = options.map((o) => ({ id: o.id ? slug(o.id) : slug(o.label).slice(0, 40), label: o.label, happens: o.happens, ...(typeof o.post_text === 'string' ? { post_text: o.post_text } : {}) }));
     const outcomes = kind === 'review'
       ? [{ id: 'post', happens: prose.post_happens ?? 'Each comment goes to the PR as written' }, { id: 'dont', happens: prose.dont_happens ?? 'Nothing is posted' }]
@@ -132,7 +128,7 @@ export function buildCard(kind: BuildKind, prose: Prose, r: Records): Built {
     const n = r.hunks?.length ?? 0;
     const question = undo
       ? (r.sha && r.pr ? 'Let the undo check pass ' + (n === 1 ? 'this hunk' : 'these ' + n + ' hunks') + ' once and push ' + r.sha.slice(0, 9) + ' to [#' + r.pr + '](' + card_ref + ')?' : undefined)
-      : prose.question ?? (kind === 'push' && r.sha && r.pr ? 'Push ' + r.sha.slice(0, 9) + ' to [#' + r.pr + '](' + card_ref + ')?' : undefined);
+      : prose.question;
     // The hunks Eric is passing, listed on the card (details), and kept whole in undo_pass for revert-check to match.
     const details = undo && n ? [...(prose.details ?? []), { label: 'Flagged hunks', items: r.hunks!.map((h) => h.path + ' (' + (h.lines === 'whole file' ? 'whole file' : 'lines ' + h.lines) + ')') }] : prose.details;
     card = {
@@ -170,14 +166,6 @@ const dedupe = (es: RaiseError[]) => es.filter((e, i) => es.findIndex((x) => x.c
 // ---- the one card schema: generated from the validator's constants and the builders, so it cannot drift ----
 
 const EXAMPLES: Record<BuildKind, { prose: Prose; records: Records }> = {
-  push: {
-    records: { bot: 'Engineer', pr: 1234, ticket: 'ROWS-1000', topic: 'vendor-sync-fix', sha: 'a1b2c3d4e5' },
-    prose: {
-      title: 'Vendor sync retry fix ready to push',
-      context: 'The nightly vendor sync stopped after one failed page. The fix retries that page twice and then moves on, and a new test covers it.',
-      ticket_summary: 'Nightly vendor sync stops after one failed page',
-    },
-  },
   'undo-pass': {
     records: { bot: 'Engineer', pr: 1234, ticket: 'ROWS-1000', topic: 'undo-pass', sha: 'a1b2c3d4e5', hunks: [{ path: 'app/Services/VendorSync.php', lines: '-40,3 +40,5', sample_lines: ['-         $page = $this->fetch($cursor);'] }] },
     prose: {
@@ -237,7 +225,7 @@ export function cardSchema(kind?: BuildKind): Json {
   return {
     limits,
     required: ['id', 'raised_by', 'title', 'context', 'question', 'what_happens_after', 'priority', 'options (or allowCustom)'],
-    exit_codes: { 0: 'posted', 2: 'fix every listed error in ONE retry; the second refusal of the same card (or the same say, reply, note or build) wakes Grok Bot, posts Eric a short notice and blocks it', 4: 'terminal: do not retry or re-ask under another id (blocked after its one correction, or answered / cleared / archived / duplicate)' },
+    exit_codes: { 0: 'posted', 2: 'fix every listed error in ONE retry; the second refusal of the same card (or the same say, reply, note or build) wakes Grok Bot, logs it in the activity log and blocks it', 4: 'terminal: do not retry or re-ask under another id (blocked after its one correction, or answered / cleared / archived / duplicate)' },
     refusals: refusalCatalog(),
     kinds: Object.fromEntries(kinds.map((k) => [k, { prose: proseFields(k), filled: filledFields(k), triage: TRIAGE[k], example: { prose: EXAMPLES[k].prose, records: EXAMPLES[k].records, card: exampleOf(k).card } }])),
   };
@@ -245,7 +233,6 @@ export function cardSchema(kind?: BuildKind): Json {
 const proseFields = (k: BuildKind) => k === 'slack' ? ['title', 'context (why)', 'slack {channel_id, channel, text, thread_ts?, permalink?}']
   : k === 'review' ? ['title', 'context', 'question', 'post_comments', 'post_happens?', 'dont_happens?', 'ticket_summary (ticket cards)']
   : k === 'undo-pass' ? ['title', 'context (why the flagged hunks are on purpose)', 'ticket_summary (ticket cards)', 'details? (the flagged hunks are listed for you)']
-  : k === 'push' ? ['title', 'context', 'ticket_summary (ticket cards)', 'question?', 'options? (default Push / Don\'t push)', 'details?', 'svg?']
   : ['title', 'context', 'question', 'options [{label, happens, id?}] (2 or more)', 'recommendation? {id, reason}', 'details?', 'svg? (flows and timelines)', 'ticket_summary (ticket cards)', 'answers_comment? {author, pr, repo?, path?, line?, severity?, url, body} + post_text? + fix_sha? (reply in a review thread; a reply that says "fixed" needs fix_sha, a pushed commit; options may carry post_text for a new top-level PR comment)', 'current_text? (editing a posted comment)'];
 const filledFields = (k: BuildKind) => k === 'slack' ? ['id', 'raised_by', 'kind', 'question', 'what_happens_after', 'priority', 'group', 'card_ref']
   : k === 'undo-pass' ? ['id', 'raised_by', 'kind', 'group', 'card_ref', 'priority', 'tier', 'estimate', 'sha', 'question', 'options (Pass once and push / Hold)', 'details (flagged hunks)', 'undo_pass', 'glance', 'what_happens_after']

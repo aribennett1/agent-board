@@ -86,7 +86,7 @@ test('raise: an undo-pass card for an unstamped sha posts and is on Eric\'s turn
   // The same commit as a push card: still refused, nothing written.
   const push = run(db, ['build', 'push', '--bot', 'Engineer', '--pr', '9378', '--sha', SHA, '--raise'], JSON.stringify({ title: 'Lunch skip fix ready to push', context: PROSE.context }));
   assert.equal(push.status, 2, push.stderr);
-  assert.match(push.stderr + push.stdout, /unstamped_commit|isn't stamped/);
+  assert.match(push.stderr + push.stdout, /unstamped_commit|isn't stamped|push_card_retired/);
   assert.equal(boardOf(db).decisions.filter((d: any) => d.sha === SHA).length, 1);
   // A hand-written kind:undo_pass card must carry the hunks and the two fixed options.
   const hand = { ...c, id: 'engineer-pr-9378-undo-pass-2', options: [{ id: 'push', label: 'Push' }, { id: 'hold', label: 'Hold' }] };

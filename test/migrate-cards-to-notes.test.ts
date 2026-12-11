@@ -40,12 +40,12 @@ test('the script posts the note under the card id, clears the card (restorable),
     assert.deepEqual(JSON.parse((after.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as any).json).decisions, []);
     const tomb = JSON.parse((after.prepare("SELECT json FROM ui_tombstones WHERE card_id = 'grok-pods-demo'").get() as any).json);
     assert.deepEqual([tomb.reason, tomb.card.id], ['moved to the Notes tab', 'grok-pods-demo']);
-    const notices = after.prepare("SELECT text FROM ui_notifications WHERE text LIKE '%Notes tab%'").all() as { text: string }[];
+    const notices = after.prepare("SELECT text FROM activity_log WHERE text LIKE '%Notes tab%'").all() as { text: string }[];
     assert.equal(notices.length, 1);
     assert.ok(notices[0].text.endsWith(NOTICE_TAIL));
   } finally { after.close(); }
   const again = run('grok-pods-demo');
   assert.match(again.stdout, /already moved/);
   const last = open(path);
-  try { assert.equal((last.prepare("SELECT COUNT(*) AS n FROM ui_notifications WHERE text LIKE '%Notes tab%'").get() as { n: number }).n, 1); } finally { last.close(); }
+  try { assert.equal((last.prepare("SELECT COUNT(*) AS n FROM activity_log WHERE text LIKE '%Notes tab%'").get() as { n: number }).n, 1); } finally { last.close(); }
 });

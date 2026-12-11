@@ -267,7 +267,7 @@ function nodeQuiet(): Record<string, string> {
 }
 
 function runAb(args: string[], extra: Record<string, string>) {
-  return spawnSync(process.execPath, [AB, ...args], { encoding: 'utf8', env: { ...process.env, AGENT_BOARD_DB: join(dir, 'board.db'), AB_NO_SERVER: '1', ...nodeQuiet(), ...extra } });
+  return spawnSync(process.execPath, [AB, ...args], { encoding: 'utf8', env: { ...process.env, CURSOR_REQUEST_ID: undefined, AGENT_BOARD_DB: join(dir, 'board.db'), AB_NO_SERVER: '1', ...nodeQuiet(), ...extra } });
 }
 
 test('ab CLI wrapper: stdout, stderr and exit code are identical with telemetry on and off', () => {
@@ -445,7 +445,8 @@ test('bot turns: derived from ab calls by (bot, CURSOR_REQUEST_ID); changes sinc
   assert.deepEqual(JSON.parse(JSON.stringify((telemetryHealthJson(dbPath) as any).bot_turns_7d)), rep);
 
   // observational: same stdout and exit code with CURSOR ids as without telemetry
-  const off = runAb(['context', '--bot', 'QA'], { AB_TELEMETRY_DISABLE: '1', CURSOR_REQUEST_ID: 'req-x' });
+  // (separate invocation ids: a second identical read in one invocation prints only "unchanged", src/context-reads.ts)
+  const off = runAb(['context', '--bot', 'QA'], { AB_TELEMETRY_DISABLE: '1', CURSOR_REQUEST_ID: 'req-x-off' });
   const on = runAb(['context', '--bot', 'QA'], ids('req-x'));
   assert.equal(on.stdout, off.stdout);
   assert.equal(on.status, off.status);
@@ -455,8 +456,9 @@ test('bot turns: a missing, locked or unreadable telemetry or board DB never fai
   open(join(dir, 'board.db')).close();
   const ref = runAb(['context', '--bot', 'QA'], { AB_TELEMETRY_DISABLE: '1' });
   const cases: Record<string, string>[] = [{ TELEMETRY_DB: '/proc/1/forbidden/t.db' }, { TELEMETRY_DB: dir }, { TELEMETRY_DB: dbPath, AGENT_BOARD_DB: join(dir, 'nope', 'board.db') }];
-  for (const extra of cases) {
-    const r = runAb(['context', '--bot', 'QA'], { CURSOR_REQUEST_ID: 'req-z', AGENT_BOT: '', ...extra });
+  for (const [i, extra] of cases.entries()) {
+    // A new invocation id each time: the same read twice in one invocation prints only "unchanged" (src/context-reads.ts).
+    const r = runAb(['context', '--bot', 'QA'], { CURSOR_REQUEST_ID: `req-z${i}`, AGENT_BOT: '', ...extra });
     if (!extra.AGENT_BOARD_DB) { assert.equal(r.status, ref.status); assert.equal(r.stdout, ref.stdout); }
   }
 });

@@ -25,7 +25,7 @@ function setup(board: Json = { decisions: [], asks: [] }) {
     db, sent, setOk: (v: boolean) => void (ok = v),
     run: (ms: number) => runRewakes(db, new Date(ms), send),
     log: (e: Json) => db.prepare('INSERT INTO ui_log (json) VALUES (?)').run(JSON.stringify(e)),
-    notes: () => db.prepare('SELECT * FROM ui_notifications ORDER BY id').all() as Json[],
+    notes: () => db.prepare("SELECT id, bot, text, json_extract(data, '$.link') AS link, at AS created_at FROM activity_log WHERE source = 'script' ORDER BY id").all() as Json[],
     target: () => db.prepare('SELECT * FROM wake_targets').all() as Json[],
     // A watcher wake accepted by the webhook, as pr-watch records it.
     watcherWake: (at: number, bot: 'Engineer' | 'QA' = 'Engineer', ok = true) =>
@@ -48,10 +48,11 @@ test('an answer nobody acts on (act): 3 reminders 30 minutes apart, each with a 
     assert.equal(e.sent.length, n);
     assert.match((e.sent[n - 1] as RewakePayload).instruction, new RegExp(`Reminder ${n} of 3`));
   }
-  const live = e.notes().filter((n) => !n.cleared_at);
-  assert.equal(live.length, 1);
-  assert.match(live[0].text, /reminder 3 of 3\. Last try\. /);
-  assert.ok(live[0].text.endsWith(TAIL));
+  // Each reminder is an activity-log row (never a notification); the newest is the last try.
+  const last = e.notes().at(-1)!;
+  assert.match(last.text, /reminder 3 of 3\. Last try\. /);
+  assert.ok(last.text.endsWith(TAIL));
+  assert.equal((e.db.prepare('SELECT count(*) AS n FROM ui_notifications').get() as Json).n, 0);
   assert.match(e.notes()[0].text, /Next retry about 6:\d\d AM ET/);
   busy(at(3) + ACT_RETRY_MS + MIN);
   await e.run(at(3) + ACT_RETRY_MS + MIN);
@@ -63,14 +64,14 @@ test('an answer nobody acts on (act): 3 reminders 30 minutes apart, each with a 
   assert.ok(cards[0].context.endsWith(NOTICE_TAIL));
   assert.match(cards[0].title, /Planner has not acted/);
   assert.deepEqual(cards[0].options.map((o: Json) => o.label), ['Re-wake it now', "I'll handle it"]);
-  assert.equal(e.notes().filter((n) => !n.cleared_at).length, 0);
+  assert.equal((e.db.prepare('SELECT count(*) AS n FROM ui_notifications').get() as Json).n, 0);
   await e.run(at(3) + 10 * ACT_RETRY_MS);
   assert.equal(e.sent.length, 3, 'never more than 3 retries');
   assert.equal(e.db.prepare("SELECT count(*) AS n FROM bot_wake_log WHERE task = 'rewake'").get()!.n, 3);
   assert.equal(e.target()[0].state, 'gave-up');
 });
 
-test('the bot acting stops the retries and clears the notice', async () => {
+test('the bot acting stops the retries (reminders were activity rows, never notifications)', async () => {
   const e = setup({ decisions: [card('c1')], asks: [answer('c1', T0)] });
   await e.run(T0 + 31 * MIN);
   await e.run(T0 + 62 * MIN);
@@ -78,7 +79,7 @@ test('the bot acting stops the retries and clears the notice', async () => {
   e.log({ at: iso(T0 + 65 * MIN), op: 'reply', key: 'decision:c1' });
   await e.run(T0 + 100 * MIN);
   assert.equal(e.sent.length, 2);
-  assert.equal(e.notes().filter((n) => !n.cleared_at).length, 0);
+  assert.equal((e.db.prepare('SELECT count(*) AS n FROM ui_notifications').get() as Json).n, 0);
   assert.equal(e.target()[0].state, 'acted');
 });
 
@@ -156,10 +157,10 @@ test('PR retries: a refused webhook counts, the 3rd retry says last try, the fin
   busy(T0 + 3 * step);
   await e.run(T0 + 3 * step);
   assert.equal(e.sent.length, 3);
-  assert.match(e.notes().filter((n) => !n.cleared_at)[0].text, /Last try\./);
+  assert.match(e.notes().at(-1)!.text, /Last try\./);
   busy(T0 + 4 * step);
   await e.run(T0 + 4 * step);
-  assert.match(e.notes().filter((n) => !n.cleared_at)[0].text, /^QA never acted on #9027 failed check test after 3 reminders\. You may want to message it directly\./);
+  assert.match(e.notes().at(-1)!.text, /^QA never acted on #9027 failed check test after 3 reminders\. You may want to message it directly\./);
   await e.run(T0 + 20 * step);
   assert.equal(e.sent.length, 3);
 });

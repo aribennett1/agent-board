@@ -99,7 +99,7 @@ function setup(board: Json, o: { gh?: ReturnType<typeof mockGh>; flag?: string; 
     db.prepare("UPDATE ui_doc SET json = ? WHERE key = 'board'").run(JSON.stringify(b));
     await app.autoPost.sweep(); await app.autoPost.idle();
   };
-  const notices = () => (db.prepare('SELECT text FROM ui_notifications').all() as { text: string }[]).map((n) => n.text);
+  const notices = () => (db.prepare('SELECT text FROM activity_log').all() as { text: string }[]).map((n) => n.text);
   return { ...e, db, dbPath, app, gh: g, qa, stored, send, tap, rowTap, cardTap, rowOf, sweep, notices };
 }
 
@@ -648,7 +648,7 @@ test('code that shifted is posted once at the new lines with the exact body, the
   const c = e.rowOf('c1');
   assert.deepEqual([c.status, c.line, c.start_line], ['posted', 23, 21]);
   assert.equal(e.qa.length, 0);
-  const [n] = e.db.prepare('SELECT bot, text, link FROM ui_notifications').all() as Json[];
+  const [n] = e.db.prepare("SELECT bot, text, json_extract(data, '$.link') AS link FROM activity_log WHERE kind = 'auto_post'").all() as Json[];
   assert.equal(n.bot, 'Grok Bot');
   assert.match(n.text, /Moved a review comment on rows-backend#2001 from lines 10-12 to lines 21-23/);
   assert.match(n.text, /scheduled script/);
@@ -674,11 +674,11 @@ test('code that changed is not posted: QA is woken with anchor_changed and a not
   assert.equal(e.qa[0].auto_post_failed.reason, 'anchor_changed');
   assert.match(e.qa[0].auto_post_failed.detail, /re-raise a new card/i);
   assert.equal(e.rowOf('c1').auto_post.state, 'failed');
-  const notes = e.db.prepare("SELECT text FROM ui_notifications WHERE text LIKE 'Did not post%'").all() as Json[];
+  const notes = e.db.prepare("SELECT text FROM activity_log WHERE text LIKE 'Did not post%'").all() as Json[];
   assert.equal(notes.length, 1);
   assert.match(notes[0].text, /did not post .*code .* changed.*re-raise/i);
   await e.tap(tapP); // the same answer again adds nothing
-  assert.equal((e.db.prepare("SELECT count(*) n FROM ui_notifications WHERE text LIKE 'Did not post%'").get() as Json).n, 1);
+  assert.equal((e.db.prepare("SELECT count(*) n FROM activity_log WHERE text LIKE 'Did not post%'").get() as Json).n, 1);
 });
 
 test('a file missing at either commit is not posted', async () => {
@@ -707,7 +707,7 @@ test('identical code at the original range posts at the original lines; without 
   const e = setup(rowBoard([moveRow()]), { gh });
   await e.tap(e.rowTap('c1'));
   assert.deepEqual(gh.posts().map((p) => [JSON.parse(p.input!).start_line, JSON.parse(p.input!).line]), [[10, 12]]);
-  assert.equal((e.db.prepare('SELECT count(*) n FROM ui_notifications').get() as Json).n, 0);
+  assert.equal((e.db.prepare('SELECT count(*) n FROM activity_log').get() as Json).n, 0);
   const g2 = mockGh({ head: 'feedface1234', file: () => { throw new Error('not fetched'); } });
   const e2 = setup(rowBoard([row('c1')]), { gh: g2 });
   await e2.tap(e2.rowTap('c1'));

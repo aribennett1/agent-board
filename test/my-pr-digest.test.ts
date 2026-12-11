@@ -18,7 +18,7 @@ function seed() {
   db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, ?)").run(JSON.stringify({ updated_at: MON_9.toISOString(), decisions: [{ id: 'q1', title: 'Push it?', card_ref: 'https://github.com/acme/widgets/pull/1' }], glance: {} }), MON_9.toISOString());
   return db;
 }
-const notices = (db: ReturnType<typeof open>) => db.prepare('SELECT bot, text FROM ui_notifications').all() as { bot: string; text: string }[];
+const notices = (db: ReturnType<typeof open>) => db.prepare('SELECT bot, text FROM activity_log').all() as { bot: string; text: string }[];
 
 test('off by default: nothing is written without AB_MY_PR_DIGEST', () => {
   const db = seed();

@@ -28,7 +28,7 @@ const fresh = () => {
 
 // Missing question: refused by the linter.
 const bad = (id: string) => JSON.stringify({ id, title: 'Checkout image compression', context: 'Short.', options: [], priority: 'medium' });
-const notices = (dbPath: string) => open(dbPath).prepare("SELECT bot, text FROM ui_notifications WHERE text LIKE '%refused by the linter%' ORDER BY id").all() as { bot: string; text: string }[];
+const notices = (dbPath: string) => open(dbPath).prepare("SELECT bot, text FROM activity_log WHERE text LIKE '%refused by the linter%' ORDER BY id").all() as { bot: string; text: string }[];
 
 test('a first lint refusal is quiet: exits 2, tells the bot to fix and retry, no notice', () => {
   const db = fresh();
@@ -91,8 +91,8 @@ test('a batch of different cards with one shared mistake is quiet: each card get
 
 test('a refused say also notifies on the second refusal in a row', () => {
   const db = fresh();
-  ab(db, 'Engineer', 'say', '--bot', 'Engineer', '--text', 'no');
-  const r = ab(db, 'Engineer', 'say', '--bot', 'Engineer', '--text', 'no');
+  ab(db, 'Engineer', 'say', '--bot', 'Engineer', '--text', '');
+  const r = ab(db, 'Engineer', 'say', '--bot', 'Engineer', '--text', '');
   assert.notEqual(r.code, 0);
   const n = notices(db);
   assert.equal(n.length, 1);

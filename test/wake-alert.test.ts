@@ -23,7 +23,7 @@ const cardsOf = (db: ReturnType<typeof open>, bot: string) => {
   return ds.filter((d) => d.id === noWakeLinkCardId(bot));
 };
 const noticesOf = (db: ReturnType<typeof open>, bot: string) =>
-  db.prepare("SELECT text FROM ui_notifications WHERE text LIKE ?").all(`${bot} has no wake link%`) as { text: string }[];
+  db.prepare("SELECT text FROM activity_log WHERE text LIKE ?").all(`${bot} has no wake link%`) as { text: string }[];
 
 test('alertNoWakeLink raises the card once and the notice once per hour', () => {
   const db = open(':memory:');

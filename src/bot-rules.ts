@@ -52,11 +52,11 @@ Exit codes: 0 ok; 1 \`ab check\` / \`ab lint\` found problems; 2 bad input (boar
 
 Build cards with \`ab build <${BUILD_KINDS.join('|')}> --bot <name> [--pr N] [--ticket ROWS-N] [--topic words] [--worktree path] --raise < prose.json\`: you write the prose, and the builder fills every mechanical field and runs this same lint first. \`ab schema [kind]\` prints the fields you write, the fields it fills and a working example.
 
-Ask Eric to push a commit only with \`ab push-card --bot <name> --pr N --worktree <path> [--base <ref>] < prose.json\` (you write the same prose as \`ab build push\`). It runs hooks/bin/ci on the worktree's HEAD with no skip variables, then \`ab stamp\`, then \`ab build push --raise\`, and stops at the first failure with \`{"ok":false,"exit","step","error","errors"}\` (step is worktree, build, ci, stamp or raise). The worktree must have no uncommitted changes. Never run \`ab stamp\` or \`ab build push --raise\` by hand for a push card: an unstamped commit is refused as \`unstamped_commit\` and points back here.
+Never ask Eric whether to push. His approval of a plan or a decision already authorizes implementing, testing, committing and pushing within its scope, and a new commit sha does not change that (\`ab auth check --pr N\` shows the authorization). Push with: hooks/bin/ci, then \`hooks/bin/write-approval --action push --sha <HEAD> --authorization auto\` (or \`--standing <kind>\` for the standing fix kinds), then hooks/bin/push. \`ab push-card --bot <name> --pr N --worktree <path>\` runs the checks, \`ab stamp\` and the authorization lookup in one step and prints those commands; it raises no card. A Push / Don't-push card is refused (\`push_card_retired\`, terminal). Only a change that departs from what he approved needs a new decision card (\`ab build decision\`), about the change itself.
 
-A commit the undo check (revert-check) flags on purpose cannot be stamped until Eric passes it, so never ask for it with a push card (push cards need a stamped commit and are refused as \`unstamped_commit\`). Raise an undo-pass card instead: \`ab build undo-pass --bot <name> --pr N --worktree <path> --raise < prose.json\` (or \`--sha S --flagged <revert-check --json output>\`). You write only the title and the context (why the flagged hunks are on purpose); the builder reads the flagged hunks from revert-check on that exact commit, lists them on the card and fixes the options to "Pass once and push" / "Hold". It is shown while the commit is unstamped and goes stale only when a different sha is stamped or becomes the PR head. His "Pass once and push" is the one-time pass: \`ab undo-pass <sha>\` returns it, and revert-check lets exactly those hunks through on exactly that commit, so nobody edits revert-check. Then run hooks/bin/ci, \`ab stamp\` and push as usual.
+A commit the undo check (revert-check) flags on purpose cannot pass the checks until Eric passes it. Raise an undo-pass card instead: \`ab build undo-pass --bot <name> --pr N --worktree <path> --raise < prose.json\` (or \`--sha S --flagged <revert-check --json output>\`). You write only the title and the context (why the flagged hunks are on purpose); the builder reads the flagged hunks from revert-check on that exact commit, lists them on the card and fixes the options to "Pass once and push" / "Hold". It is shown while the commit is unstamped and goes stale only when a different sha is stamped or becomes the PR head. His "Pass once and push" is the one-time pass: \`ab undo-pass <sha>\` returns it, and revert-check lets exactly those hunks through on exactly that commit, so nobody edits revert-check. Then run hooks/bin/ci and push as above.
 
-A refusal prints one JSON line on stdout: \`{"ok":false,"exit","error":{code,class,field,message,hint,retry},"errors":[...]}\`. Exit 2: fix every listed error in one retry; the next refusal of the same card wakes Grok Bot to fix it and posts Eric a short notice, and any later failing try is \`card_blocked\` (exit 4). \`ab say\`, \`ab reply\`, \`ab note\` and \`ab build\` are bounded the same way. \`ab schema\` lists every refusal code with its field and fix. Who wrote a card or reply is never blank: \`--bot\`, else \`AGENT_BOT\`, else the card id's prefix (for a reply: the card, else the bot the board woke for that item) fills it; only when none says is it refused (\`no_bot\`). Exit 4 is terminal: don't retry and don't re-ask under another id; report with \`ab reply <id> "text" --status ...\`. The same refused payload sent again is refused at once (\`identical_resubmit\`).
+A refusal prints one JSON line on stdout: \`{"ok":false,"exit","error":{code,class,field,message,hint,retry},"errors":[...]}\`. Exit 2: fix every listed error in one retry; the next refusal of the same card wakes Grok Bot to fix it (logged in the activity log, never a notice to Eric), and any later failing try is \`card_blocked\` (exit 4). \`ab say\`, \`ab reply\`, \`ab note\` and \`ab build\` are bounded the same way. \`ab schema\` lists every refusal code with its field and fix. Who wrote a card or reply is never blank: \`--bot\`, else \`AGENT_BOT\`, else the card id's prefix (for a reply: the card, else the bot the board woke for that item) fills it; only when none says is it refused (\`no_bot\`). Exit 4 is terminal: don't retry and don't re-ask under another id; report with \`ab reply <id> "text" --status ...\`. The same refused payload sent again is refused at once (\`identical_resubmit\`).
 
 Limits (from the validator's constants; the builder never bypasses them):
 
@@ -71,17 +71,20 @@ A Slack message for the owner to send belongs on \`ab slack-draft\`, not a regul
 
 ## \`ab say\`
 
-\`ab say --bot <name> --text "..." [--title "short complete line"] [--ref <ref>] [--next "when"]\` posts a statement: a sidebar notice, not a card, and never waiting on the owner. Use this for updates that need no answer. \`ab notify\` is an alias of \`ab say\` (\`--link\` means \`--ref\`).
+\`ab say --bot <name> --text "..." [--title "short complete line"] [--ref <ref>] [--answers <ask id>] [--next "when"]\` posts a statement. \`ab notify\` is an alias (\`--link\` means \`--ref\`).
 
-- \`--text\`: required, ${SAY_MAX} visible characters or fewer, each paragraph ${PARA_MAX} or fewer (a markdown link counts as its label, not its URL), at least ${SAY_MIN_WORDS} plain words besides ids; ticket and PR mentions must be markdown links
-- \`--title\`: optional, one complete line of ${MAX_VISIBLE} visible characters or fewer (never truncated). Omit it and the first sentence is used when it fits
-- \`--ref\` (optional) is one of:
-  - an http(s) link with no spaces (a PR or ticket URL)
-  - the id of a card on the board (same shape as a raise id)
-  - a wake item key (see below). \`decision:<id>\` is stored as the bare card id so it still counts as proof
+Three channels, enforced by the board: a card is for a decision or action Eric must take; a notification only answers a question he asked; everything else is the activity log.
+
+- It becomes a sidebar notification only when it answers one of Eric's own questions: \`--answers <ask id>\`, or his open free-text question on the \`--ref\` item (one notification per question). Then the text rules apply: ${SAY_MAX} visible characters or fewer, each paragraph ${PARA_MAX} or fewer, at least ${SAY_MIN_WORDS} plain words besides ids, ticket and PR mentions as markdown links
+- Anything else (progress, "pushed", "reviewed", CI status, "about to raise a card", bot-to-bot notes) goes to the activity log, exits 0 and prints \`"channel":"activity"\`. It never reaches Eric and is never refused for its shape
+- \`--title\`: optional, one complete line of ${MAX_VISIBLE} visible characters or fewer (never truncated)
+- \`--ref\` (optional): an http(s) link with no spaces, the id of a card on the board, or a wake item key (see below). \`decision:<id>\` is stored as the bare card id
 - \`--next\`: optional, a short "next update" time stored on the notice
 - Raise-only flags (\`--options\`, \`--question\`, and so on) are refused
-- A text that only says CI is queued, pending, \`not failed\` or waiting for a runner, and names no failing check, is refused (\`ci_status_notice\`, exit 2, never a strike or a wake): there is nothing to tell Eric, keep waiting. A notice that names a failed check posts as usual
+
+## \`ab done\`
+
+\`ab done <item key> --bot <name> --outcome <done|fixed|replied|waiting|not_needed|escalated|failed> [--sha S] [--url U] [--note "..."]\` records that you handled a wake item. It is the completion record pr-watch and the reminder check read; nothing reaches Eric. It is a claim: an item closes on GitHub state (a passing check, a thread reply, a resolved thread).
 
 ## \`ab note\`
 
@@ -108,11 +111,8 @@ A wake's \`items\` array names each thing to handle with a \`key\`. Paste that e
 
 Examples: \`decision:qa-known\`, \`ticket:ROWS-1234\`, \`pr:rows-backend/1917\`, \`mypr:rows-backend/1917\`, \`prc:rows-backend/1917:31\`, \`chk:rows-backend/1917:Tests\`, \`waiting:some-slug\`, \`page:tickets\`, \`rev:rows-backend/1917\`, \`attn:rows-backend/1917\`.
 
-Proof that the item was handled (also: re-raise the same card id, a passing check for a failed check, or a reply on the GitHub thread). The exact commands:
+Record that the item was handled with \`ab done <key> --bot <name> --outcome <...>\` (\`${proofCommand('<key>')}\` still counts and goes to the activity log). Reply on the item's thread with \`${replyCommand('<key>')}\`. A re-raise of the same card id, a passing check for a failed check, or a reply on the GitHub thread also counts.
 
-- \`${proofCommand('<key>')}\`
-- \`${replyCommand('<key>')}\`
-
-A new commit alone does not count as proof.
+A new commit alone does not count, and neither does a record: GitHub state decides when the item is resolved.
 `;
 }

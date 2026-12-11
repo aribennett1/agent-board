@@ -11,6 +11,7 @@
 //   watches the thread), slack_error {message, at, maybe_posted?} on failure (the card stays open and answerable).
 // - Success returns the notice for the bot (slack.sent): already posted as Eric, with the permalink, and not to be posted again.
 
+import { approvedFor, changedAfterApproval, dueRetries, markAttempt } from './message-approval.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { errText } from './gh.ts';
 import { hydrateRows } from './review-rows.ts';
@@ -135,6 +136,8 @@ export function makeSlackSend(deps: SlackSendDeps) {
         return { ok: true, ts: p.ts, permalink: p.permalink ?? null, text: p.text ?? '', channel, thread_ts: thread, adopted: false, duplicate: true, bot, card_id: cardId };
       }
       const text = withPrefix(answerText);
+      const appr = approvedFor(deps.db, cardId, answerText);
+      if (!appr) { changedAfterApproval(cardId, `slack:${channel}`, answerText); return { ok: false, error: 'This text is not the text Eric approved; it was not sent' }; }
       try {
         const token = (deps.env ?? process.env).SLACK_USER_TOKEN?.trim();
         if (!token) throw new Fail(NO_TOKEN);
@@ -155,10 +158,12 @@ export function makeSlackSend(deps: SlackSendDeps) {
         const saved = await writeCard(['slack-posted', cardId, '--channel', channel, '--ts', ts, ...(permalink ? ['--permalink', permalink] : []), ...(bot ? ['--bot', bot] : []), '--board', '--text', text]);
         // Not recorded: the next Send finds the message in Slack (maybe_posted) and records it then.
         if (!saved) throw new Fail('Posted to Slack, but the board could not record it. Tap Send again to finish', true);
+        markAttempt(deps.db, appr.id, { ok: true, url: permalink ?? undefined });
         return { ok: true, ts, permalink, text, channel, thread_ts: thread, adopted, duplicate: false, bot, card_id: cardId };
       } catch (e) {
         const f = e instanceof Fail ? e : new Fail(errText(e));
         const msg = f.maybePosted ? `${f.message}. It may have been posted; tap Send again and the board will check Slack first.` : f.message;
+        markAttempt(deps.db, appr.id, { ok: false, error: msg });
         await writeCard(['slack-error', cardId, '--message', msg, ...(f.maybePosted ? ['--maybe-posted'] : [])]);
         void reportFailure(deps.db, { kind: 'slack-send', ref: cardId, error: msg });
         return { ok: false, error: msg };
@@ -183,6 +188,16 @@ export function makeSlackSend(deps: SlackSendDeps) {
       return { cardId: card.id, text: said || String(card.slack.text ?? '') };
     },
     post,
+    /** Retries approved messages whose delivery failed, with backoff (src/message-approval.ts dueRetries): unchanged text never asks Eric again. */
+    async retryFailed(): Promise<number> {
+      let n = 0;
+      for (const r of dueRetries(deps.db, 'slack', now())) {
+        const card = cardOf(r.card_id);
+        if (!card || card.superseded_by || card.answer?.action === 'decline' || card.slack_posted) { deps.db.prepare("UPDATE message_approvals SET status = 'superseded' WHERE id = ?").run(r.id); continue; }
+        const o = await post(r.card_id, r.text); if (o.ok) n++;
+      }
+      return n;
+    },
     /** What the bot is told after the board posted: already done, do not post it again. His text is word for word. */
     notice(o: Extract<SendOutcome, { ok: true }>, p: Json): Json {
       const said = String(p.text ?? p.custom_text ?? '').trim() || o.text;

@@ -8,7 +8,7 @@ import { open } from '../src/db.ts';
 import { abEnv } from './helpers.ts';
 import { ciStatusOnly } from '../src/ci-status-notice.ts';
 
-// ab say / notify refuse a CI-status notice that names no failing check; a real failure notice posts. Temp DB, synthetic text.
+// ciStatusOnly classifies CI-progress text; ab say / notify log it to the activity log (category ci), never a notification (spec sec. 4). Temp DB, synthetic text.
 
 test('queued, pending, "not failed" and waiting-for-a-runner texts with no failing check are caught', () => {
   for (const t of [
@@ -35,31 +35,21 @@ const say = (db: string, text: string, cmd = 'say', extra: string[] = []) => {
   try { return { code: 0, out: JSON.parse(execFileSync(process.execPath, ['bin/ab.mjs', cmd, '--bot', 'Engineer', '--text', text, ...extra], { env: { ...abEnv(), AGENT_BOARD_DB: db, AB_NO_SERVER: '1', AB_FILE: '' }, encoding: 'utf8' })), stderr: '' }; }
   catch (err: any) { let out: any = null; try { out = JSON.parse(String(err.stdout ?? '')); } catch { /* not JSON */ } return { code: err.status as number, out, stderr: String(err.stderr ?? '') }; }
 };
-const rows = (db: string) => { const d = open(db); try { return d.prepare('SELECT bot, text FROM ui_notifications').all() as { bot: string; text: string }[]; } finally { d.close(); } };
+const rows = (db: string) => { const d = open(db); try { return d.prepare('SELECT bot, text FROM activity_log').all() as { bot: string; text: string }[]; } finally { d.close(); } };
 
-test('say and notify refuse the CI-status notice with a structured terminal error and write nothing; --check refuses the same way', () => {
+test('a CI-status say or notify is never a notification: it is logged to the activity log (category ci), exit 0, and is never a strike', () => {
   const db = fresh();
   const text = 'CI is only queued on the pull request, not failed. Waiting for a runner to pick it up.';
-  for (const cmd of ['say', 'notify']) {
+  for (const cmd of ['say', 'notify', 'say']) {
     const r = say(db, text, cmd);
-    assert.equal(r.code, 2);
-    assert.equal(r.out.ok, false);
-    assert.equal(r.out.error.code, 'ci_status_notice');
-    assert.equal(r.out.error.class, 'terminal');
-    assert.equal(r.out.error.retry, 'none');
-    assert.equal(r.out.error.field, 'text');
-    assert.match(r.out.error.hint, /Nothing to tell Eric: keep waiting/);
-    assert.match(r.stderr, /Nobody was woken or pinged/);
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.out.channel, 'activity');
+    assert.equal(r.out.posted, null);
   }
-  assert.equal(say(db, text, 'say', ['--check']).code, 1);
-  assert.deepEqual(rows(db), []);
-});
-
-test('the refusal is never a strike: repeating it wakes nobody, and a real failure notice still posts afterwards', () => {
-  const db = fresh();
-  for (let i = 0; i < 3; i++) { const r = say(db, 'The checks are still pending, none failed.'); assert.equal(r.code, 2); assert.equal(r.out.error.code, 'ci_status_notice'); assert.doesNotMatch(r.stderr, /card_blocked|woken to fix/); }
-  const ok = say(db, 'The Tests check failed on the pull request at the latest commit, and the lint check is still pending.');
-  assert.equal(ok.code, 0);
-  assert.equal(rows(db).length, 1);
+  const d = open(db);
+  try {
+    assert.equal((d.prepare('SELECT count(*) AS n FROM ui_notifications').get() as { n: number }).n, 0);
+    assert.deepEqual((d.prepare('SELECT DISTINCT category FROM activity_log').all() as { category: string }[]).map((r) => r.category), ['ci']);
+  } finally { d.close(); }
   assert.equal(rows(db).some((x) => /refused by the linter/.test(x.text)), false);
 });

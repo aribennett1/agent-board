@@ -572,7 +572,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
       // Written with the seen rows: a failure is announced once, even if the wake is absorbed or never sent.
       if (failedNow.length && !deps.dryRun) {
         const link = info.get(key)!.link;
-        postNotice(db, { bot: 'Grok Bot', text: failNotice(link, ref.number, failedNow, now), link, at });
+        postNotice(db, { bot: 'Grok Bot', kind: 'ci.failed', category: 'ci', itemKey: `pr:${ref.repo}/${ref.number}`, text: failNotice(link, ref.number, failedNow, now), link, at });
       }
       db.prepare('INSERT OR IGNORE INTO pr_watch_prs (pr, seeded_at) VALUES (?, ?)').run(key, at);
     });

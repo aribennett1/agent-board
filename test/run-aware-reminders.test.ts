@@ -57,7 +57,7 @@ function setup() {
 }
 
 const lastNoticeText = (db: any): string => {
-  const rows = db.prepare('SELECT * FROM ui_notifications ORDER BY rowid DESC LIMIT 1').all() as Json[];
+  const rows = db.prepare('SELECT text FROM activity_log ORDER BY id DESC LIMIT 1').all() as Json[];
   return String(rows[0]?.text ?? rows[0]?.json ?? '');
 };
 

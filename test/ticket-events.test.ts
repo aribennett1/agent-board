@@ -49,10 +49,11 @@ test('ab log() records raise, reply, notify, clear and answer on the ticket, by 
   ab('Planner', 'clear', 'planner-rows-9001-q', '--reason', 'done');
   const db = open(dbPath);
   const t = readTimeline(db, 'ROWS-9001');
-  assert.deepEqual(t.map((e) => `${e.bot}:${e.kind}`).sort(), ['Eric:eric.answered', 'Planner:bot.notify', 'Planner:bot.reply', 'Planner:card.cleared', 'Planner:card.raised'].sort());
+  assert.deepEqual(t.map((e) => `${e.bot}:${e.kind}`).sort(), ['Eric:eric.answered', 'Planner:bot.activity', 'Planner:bot.reply', 'Planner:card.cleared', 'Planner:card.raised'].sort());
   assert.equal(t.find((e) => e.kind === 'bot.reply')!.detail.text, 'Working on it now');
   assert.equal(t.find((e) => e.kind === 'card.raised')!.detail.card, 'planner-rows-9001-q');
-  assert.equal(t.find((e) => e.kind === 'bot.notify')!.detail.link, 'https://linear.app/rows/issue/ROWS-9001/checkout-images');
+  // A notify that answers no question of Eric's is an activity row (src/notices.ts), still on the ticket's timeline.
+  assert.equal(t.find((e) => e.kind === 'bot.activity')!.detail.link, 'https://linear.app/rows/issue/ROWS-9001/checkout-images');
 });
 
 test('sendWake records wake.sent on every ticket the wake names, ok or not', async () => {

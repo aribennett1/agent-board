@@ -1,4 +1,5 @@
-import { useMemo, useRef, useState, type ReactNode } from "react";
+import { useMemo, useRef, useState, type ReactNode, useEffect } from "react";
+import { track } from "./attention";
 import { GrowingTextarea } from "./GrowingTextarea";
 import type { AlreadyDecided, Decision, DetailSection, Priority } from "./data/types";
 import { AlreadyDecidedBanner, PostApprovalBlock } from "./PostApprovalBlock";
@@ -224,6 +225,8 @@ export function DecisionCard({
 }: Props) {
   const [picked, setPicked] = useState<string[]>([]);
   const [text, setText] = useState("");
+  useEffect(() => { track({ kind: "card.displayed", id: decision.id }); }, [decision.id]);
+  useEffect(() => { if (expanded) track({ kind: "card.opened", id: decision.id }); }, [expanded, decision.id]);
   const customField = useRef<HTMLTextAreaElement>(null);
   const multi = Boolean(decision.multiSelect);
   const custom = text.trim();

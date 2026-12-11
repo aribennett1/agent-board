@@ -27,7 +27,7 @@ export function alertNoWakeLink(db: DatabaseSync, bot: BoardBot, now: Date): voi
     if (!r.ok && r.reason === 'invalid') console.error(`wake-alert: no-wake-link card for ${bot} refused: ${r.detail}`);
   }
   console.error(`WAKE LINK MISSING for ${bot}: set AB_WEBHOOK_URL_${k} and AB_WEBHOOK_SECRET_${k} in .env; wakes to ${bot} cannot be sent until then.`);
-  postNoticeOnce(db, { bot: 'Grok Bot', text: `${bot} has no wake link, so the board cannot wake it. Nothing needed from you if the bot is adding the link. ${NOTICE_TAIL}`, at: now.toISOString() }, { prefix: `${bot} has no wake link`, withinMs: HOUR_MS });
+  postNoticeOnce(db, { bot: 'Grok Bot', kind: 'wake.no_link', category: 'internal', text: `${bot} has no wake link, so the board cannot wake it. Nothing needed from you if the bot is adding the link. ${NOTICE_TAIL}`, at: now.toISOString() }, { prefix: `${bot} has no wake link`, withinMs: HOUR_MS });
 }
 
 /** Boot check: alert for each keyed bot with no wake link. Returns the bots missing. */

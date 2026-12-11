@@ -1,4 +1,5 @@
-import { useRef, useState } from "react";
+import { useRef, useState, useEffect } from "react";
+import { track } from "./attention";
 import type { BoardNotification } from "./data/types";
 import { TIME_ZONE } from "./config";
 import { Markdown, RichText } from "./markdown";
@@ -88,6 +89,8 @@ export function Notifications({ items, now = new Date() }: { items: BoardNotific
 
   // Oldest first, so a new note is added at the bottom.
   const visible = oldestFirst(items.filter((n) => !n.cleared_at && !hidden.has(n.id) && !queuedDismissals.has(n.id)));
+  const shownKey = visible.map((n) => n.id).join(",");
+  useEffect(() => { if (shownKey) track({ kind: "notice.displayed", ids: shownKey.split(",").map(Number) }); }, [shownKey]);
 
   const hide = (ids: number[]) =>
     setHidden((s) => {

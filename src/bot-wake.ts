@@ -89,7 +89,7 @@ export function recordWakeTarget(db: DatabaseSync, t: WakeTarget, at: string, re
   const key = targetKey(t);
   const old = db.prepare('SELECT notification_id, state FROM wake_targets WHERE key = ?').get(key) as { notification_id: number | null; state: string } | undefined;
   if (old && old.state !== 'waiting') return;
-  clearNotices(db, old?.notification_id ?? null, at);
+  clearNotices(db, old?.notification_id ?? null, at, { by: 'script' });
   db.prepare(`INSERT INTO wake_targets (key, kind, bot, item_key, pr, label, link, ask_ids, woken_at, retries, state, notification_id, updated_at, wake_kind, item_kind, item_ref, comment_id, branch_sha_at_wake)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', NULL, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(key) DO UPDATE SET pr = excluded.pr, label = excluded.label, link = excluded.link, ask_ids = excluded.ask_ids, woken_at = excluded.woken_at,
@@ -433,7 +433,7 @@ export async function retryFailedWakes(db: DatabaseSync, at: string, opts: Retry
       result.givenUp++;
       result.expired++;
       const err = (r.last_error || 'webhook did not accept').slice(0, 200);
-      postNotice(db, { bot: 'Grok Bot', text: `A wake to ${r.bot} (${r.task}) was retried 4 times and still failed, so it was dropped. Last error: ${err}.`, at });
+      postNotice(db, { bot: 'Grok Bot', kind: 'wake.dropped', category: 'recovery', text: `A wake to ${r.bot} (${r.task}) was retried 4 times and still failed, so it was dropped. Last error: ${err}.`, at });
       continue;
     }
     open.push(r);

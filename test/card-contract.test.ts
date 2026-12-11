@@ -23,7 +23,7 @@ const ab = (db: string, bot: string | undefined, args: string[], input?: string)
   let json: any = null; try { json = JSON.parse(r.stdout); } catch { try { json = last ? JSON.parse(last) : null; } catch { json = null; } }
   return { code: r.status ?? 1, stderr: r.stderr, stdout: r.stdout, json };
 };
-const notices = (db: string) => (open(db).prepare("SELECT text FROM ui_notifications WHERE text LIKE '%refused by the linter%'").all() as { text: string }[]).length;
+const notices = (db: string) => (open(db).prepare("SELECT text FROM activity_log WHERE text LIKE '%refused by the linter%'").all() as { text: string }[]).length;
 const boardCard = (db: string, id: string) => {
   const row = open(db).prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
   return row ? (JSON.parse(row.json).decisions as any[]).find((d) => d.id === id) : undefined;
@@ -167,30 +167,20 @@ test('the builder fills id, group, link, priority, tier, estimate, option ids, g
 });
 
 test('builder preflight returns every problem as structured errors and never drops prose', () => {
-  const b = buildCard('push', { title: 'x', context: 'short', extra_field: 'y' } as any, { bot: 'Engineer' });
+  const b = buildCard('undo-pass', { title: 'x', context: 'short', extra_field: 'y' } as any, { bot: 'Engineer' });
   assert.equal(b.ok, false);
   if (b.ok) return;
   const codes = b.errors.map((e) => e.code);
   for (const c of ['unknown_field', 'bad_triage', 'missing_group']) assert.ok(codes.includes(c), c + ' in ' + codes.join(','));
 });
 
-test('ab build push --worktree reads the sha from git; --raise posts the card; a failed build writes nothing and wakes nobody', () => {
+test('ab build push is retired: refused as push_card_retired (terminal), nothing written, nobody woken; a bad decision build still lists every error', () => {
   const db = fresh();
-  const repo = mkdtempSync(join(tmpdir(), 'ab-wt-'));
-  const git = (...a: string[]) => execFileSync('git', ['-C', repo, ...a], { encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' } });
-  git('init', '-q'); git('commit', '-q', '--allow-empty', '-m', 'x');
-  const sha = git('rev-parse', 'HEAD').trim();
   const prose = JSON.stringify({ title: 'Vendor sync retry fix ready', context: 'The nightly vendor sync now retries a failed page twice and then moves on, with a new test for it.' });
-  const dry = ab(db, 'Engineer', ['build', 'push', '--bot', 'Engineer', '--pr', '9001', '--topic', 'retry', '--worktree', repo], prose);
-  assert.equal(dry.code, 0, dry.stderr);
-  assert.equal(dry.json.card.sha, sha);
-  assert.equal(boardCard(db, 'engineer-pr-9001-retry'), undefined, 'no --raise: nothing written');
-  assert.match(ab(db, 'Engineer', ['build', 'push', '--bot', 'Engineer', '--pr', '9001', '--topic', 'retry', '--worktree', repo, '--raise'], prose).stderr, /isn't stamped/);
-  assert.equal(boardCard(db, 'engineer-pr-9001-retry'), undefined, 'unstamped: refused, nothing written');
-  assert.equal(ab(db, 'Engineer', ['stamp', '#9001', sha]).code, 0);
-  const posted = ab(db, 'Engineer', ['build', 'push', '--bot', 'Engineer', '--pr', '9001', '--topic', 'retry', '--worktree', repo, '--raise'], prose);
-  assert.equal(posted.code, 0, posted.stderr);
-  assert.equal(boardCard(db, 'engineer-pr-9001-retry').sha, sha);
+  const r = ab(db, 'Engineer', ['build', 'push', '--bot', 'Engineer', '--pr', '9001', '--topic', 'retry', '--sha', 'a1b2c3d4e5', '--raise'], prose);
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr, /push_card_retired/);
+  assert.equal(boardCard(db, 'engineer-pr-9001-retry'), undefined);
   const bad = ab(db, 'Engineer', ['build', 'decision', '--bot', 'Engineer', '--pr', '9001'], JSON.stringify({ title: 'Vendor sync retry choice', context: 'Too short.' }));
   assert.equal(bad.code, 2);
   assert.ok(bad.json.errors.length >= 2);

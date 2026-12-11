@@ -166,7 +166,7 @@ test('after four retries still fail, the row is expired and a notice is posted',
   assert.deepEqual(r, { retried: 0, expired: 1, givenUp: 1 });
   assert.equal(sends, 0);
   assert.deepEqual([outbox(db)[0].state, outbox(db)[0].payload, outbox(db)[0].completed_at != null], ['expired', null, true]);
-  const notices = db.prepare('SELECT text FROM ui_notifications').all() as { text: string }[];
+  const notices = db.prepare('SELECT text FROM activity_log').all() as { text: string }[];
   assert.equal(notices.length, 1);
   assert.match(notices[0].text, /retried 4 times and still failed/);
 });

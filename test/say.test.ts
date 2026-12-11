@@ -12,19 +12,34 @@ import { needsYou } from '../src/ui-modules.ts';
 import { boardFeed } from '../src/ui-routes.ts';
 import { ticketCards } from '../src/planner-glance.ts';
 
-// ab say: a statement (a bot's response that needs no answer) is a sidebar notification, the same ui_notifications row as ab notify.
+// ab say: a statement that answers Eric's question is a sidebar notification, the same ui_notifications row as ab notify.
 // Every child runs with telemetry off (abEnv) against a temp DB, never the live one.
 
-const ab = (dbPath: string, ...args: string[]) => {
+// A statement is a notification only when it answers a question Eric asked (src/notices.ts): each db is seeded with his free-text asks,
+// and every say/notify here answers the next one (--answers), so these tests cover the notification path. The activity path (no
+// question) is covered in test/attention-auth.test.ts and test/ci-status-notice.test.ts.
+const nextAsk = new Map<string, number>();
+const withAnswers = (dbPath: string, args: string[]) => {
+  if (!['say', 'notify'].includes(args[0]) || args.includes('--answers') || args.includes('--no-answers')) return args.filter((a) => a !== '--no-answers');
+  const n = (nextAsk.get(dbPath) ?? 0) + 1;
+  nextAsk.set(dbPath, n);
+  return [...args, '--answers', `ask-${n}`];
+};
+const ab = (dbPath: string, ...rawArgs: string[]) => {
+  const args = withAnswers(dbPath, rawArgs);
   try {
     return { code: 0, out: JSON.parse(execFileSync(process.execPath, ['bin/ab.mjs', ...args], { env: { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '' }, encoding: 'utf8' })), stderr: '' };
   } catch (err: any) {
     return { code: typeof err.status === 'number' ? err.status : 1, out: null, stderr: String(err.stderr ?? '') };
   }
 };
+const ASKS = () => { const at = new Date(Date.now() - 3600_000).toISOString(); return Array.from({ length: 80 }, (_, i) => ({ id: `ask-${i + 1}`, item_key: 'decision:synthetic-question', at, kind: 'custom', text: 'Synthetic: how is it going?' })); };
 const fresh = () => {
   const dbPath = join(mkdtempSync(join(tmpdir(), 'ab-say-')), 'board.db');
-  open(dbPath).close();
+  const db = open(dbPath);
+  const at = new Date(Date.now() - 3600_000).toISOString();
+  db.prepare("INSERT OR REPLACE INTO ui_doc (key, json, updated_at) VALUES ('board', ?, ?)").run(JSON.stringify({ decisions: [], asks: ASKS() }), at);
+  db.close();
   return dbPath;
 };
 const board = (dbPath: string) => {
@@ -63,7 +78,7 @@ test('say keeps a PR link or a known card id as --ref, and refuses anything else
   assert.equal(notices(db)[0].link, PR);
   const card = { id: 'qa-known', title: 't', created_at: '2026-11-26T09:00:00Z' };
   const d = open(db);
-  d.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'x')").run(JSON.stringify({ decisions: [card] }));
+  d.prepare("INSERT OR REPLACE INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'x')").run(JSON.stringify({ decisions: [card], asks: ASKS() }));
   d.close();
   const byCard = ab(db, 'say', '--bot', 'QA', '--text', 'Followed up on the earlier update as promised.', '--ref', 'qa-known');
   assert.equal(byCard.code, 0, byCard.stderr);
@@ -110,7 +125,7 @@ test('say --ref accepts a wake item key, and stores decision:<id> as the bare ca
   const db = fresh();
   const card = { id: 'qa-known', title: 't', created_at: '2026-11-26T09:00:00Z' };
   const d = open(db);
-  d.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'x')").run(JSON.stringify({ decisions: [card] }));
+  d.prepare("INSERT OR REPLACE INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'x')").run(JSON.stringify({ decisions: [card], asks: ASKS() }));
   d.close();
   const byKey = ab(db, 'say', '--bot', 'QA', '--text', 'Followed up on the earlier update as promised.', '--ref', 'decision:qa-known');
   assert.equal(byKey.code, 0, byKey.stderr);
@@ -199,7 +214,7 @@ test('a legacy statement card (not yet migrated) is never his turn: needsYou, th
   const mine = { repo: 'rows-backend', repo_full: 'ROWSHR/rows-backend', number: 2014, title: 'ROWS-1 Rounding', link: PR, author: 'alice', who: 'Involves you', state: 'draft', ci: 'passing', checks: { passed: 1, failed: 0, pending: 0, failing: [] }, unresolved_count: 0, mergeable: 'MERGEABLE', branch: 'abc-1', base: 'main', head_sha: 'abc1234', updated_at: new Date().toISOString() };
   feed.prepare("INSERT INTO ui_feed (key, json, updated_at) VALUES ('feed', ?, 'x')").run(JSON.stringify({ tickets: [], mine: [mine], others: [], github: { ok: true } }));
   const statusWith = (decisions: unknown[]) => {
-    feed.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'x') ON CONFLICT(key) DO UPDATE SET json = excluded.json").run(JSON.stringify({ decisions, glance: {} }));
+    feed.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'x') ON CONFLICT(key) DO UPDATE SET json = excluded.json").run(JSON.stringify({ decisions, glance: {}, asks: ASKS() }));
     return (boardFeed(feed).glance.mine as any[])[0].my_status;
   };
   assert.deepEqual(statusWith([{ ...naming, group: 'ROWS-1' }]), statusWith([]));
@@ -220,7 +235,7 @@ test('a say notice is dismissed like an ab notify notice (the same clear route s
 // The board confirms every post by reading the row back: stdout gains posted{}, stderr has exactly one POSTED line, a failed write is NOT POSTED.
 import { spawnSync } from 'node:child_process';
 const run = (dbPath: string, ...args: string[]) => {
-  const r = spawnSync(process.execPath, ['bin/ab.mjs', ...args], { env: { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '', AB_PUBLIC_URL: 'http://board.example.test:9' }, encoding: 'utf8' });
+  const r = spawnSync(process.execPath, ['bin/ab.mjs', ...withAnswers(dbPath, args)], { env: { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '', AB_PUBLIC_URL: 'http://board.example.test:9' }, encoding: 'utf8' });
   return { code: r.status, stdout: r.stdout, stderr: r.stderr };
 };
 const posted = (s: string) => s.split('\n').filter((l) => l.startsWith('POSTED '));
@@ -320,7 +335,7 @@ test('--title is not in the refused set, and the usage mentions it', () => {
 
 test('notify is an alias of say: same row via --link or --ref, --next stored, POSTED line printed', () => {
   const dbPath = fresh();
-  const run = (...args: string[]) => spawnSync(process.execPath, ['bin/ab.mjs', ...args], { env: { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '' }, encoding: 'utf8' });
+  const run = (...args: string[]) => spawnSync(process.execPath, ['bin/ab.mjs', ...withAnswers(dbPath, args)], { env: { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '' }, encoding: 'utf8' });
   const a = run('notify', '--bot', 'Planner', '--text', TEXT, '--link', PR, '--next', '1:15 PM ET');
   const b = run('say', '--bot', 'Planner', '--text', TEXT, '--ref', PR, '--next', '1:15 PM ET');
   assert.equal(a.status, 0);
@@ -350,7 +365,7 @@ test('say splits an over-long prose paragraph at sentence ends instead of refusi
 test('say --text - reads the text from stdin, and empty stdin is refused as say_no_text (Engineer say_no_text, Dec 1 2026)', () => {
   const db = fresh();
   const run = (input: string) => {
-    try { return { code: 0, out: JSON.parse(execFileSync(process.execPath, ['bin/ab.mjs', 'say', '--bot', 'Engineer', '--text', '-'], { env: { ...abEnv(), AGENT_BOARD_DB: db, AB_NO_SERVER: '1', AB_FILE: '' }, encoding: 'utf8', input })), stderr: '' }; }
+    try { return { code: 0, out: JSON.parse(execFileSync(process.execPath, ['bin/ab.mjs', ...withAnswers(db, ['say', '--bot', 'Engineer', '--text', '-'])], { env: { ...abEnv(), AGENT_BOARD_DB: db, AB_NO_SERVER: '1', AB_FILE: '' }, encoding: 'utf8', input })), stderr: '' }; }
     catch (err: any) { return { code: err.status, out: null, stderr: String(err.stderr ?? '') }; }
   };
   const ok = run(TEXT + '\n');

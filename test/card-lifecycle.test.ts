@@ -112,7 +112,7 @@ const FIXTURES: Record<CardKind, Fixture> = {
       ...base('engineer-push-79', v, { group: 'rows-backend#79', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/79' }),
       title: v === 1 ? 'Push the fix to PR 79' : 'Push the smaller fix to PR 79',
       question: v === 1 ? 'Push the fix to the PR 79 branch?' : 'Push the smaller fix to the PR 79 branch?',
-      options: [{ id: 'push', label: 'Push it' }, { id: 'hold', label: 'Hold' }], sha: v === 1 ? 'abc1234' : 'def5678',
+      options: [{ id: 'push', label: 'Push it' }, { id: 'squash', label: 'Squash the commits, then push' }, { id: 'hold', label: 'Hold' }], sha: v === 1 ? 'abc1234' : 'def5678',
     }))),
     note: () => writtenAnswer('engineer-push-79', 'Squash it first.'),
   },

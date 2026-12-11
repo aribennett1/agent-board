@@ -49,13 +49,17 @@ const raiseCard = (id: string, extra: object = {}) => ({
 test('ab notify stores a short note and the board serves it newest first, never as a decision', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'ab-notify-'));
   const dbPath = join(dir, 'board.db');
-  open(dbPath).close();
-  const a = ab(dbPath, 'notify', '--bot', 'Planner', '--text', 'Starting the plan now.', '--next', '1:15 PM ET');
+  // A notification answers a question Eric asked (src/notices.ts): seed two of his free-text asks and answer them.
+  const seed = open(dbPath);
+  const askAt = new Date(Date.now() - 60_000).toISOString();
+  seed.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, ?)").run(JSON.stringify({ decisions: [], asks: [{ id: 'ask-a', item_key: 'decision:x', at: askAt, kind: 'custom', text: 'Synthetic: when does the plan start?' }, { id: 'ask-b', item_key: 'decision:y', at: askAt, kind: 'custom', text: 'Synthetic: did QA approve it?' }] }), askAt);
+  seed.close();
+  const a = ab(dbPath, 'notify', '--bot', 'Planner', '--text', 'Starting the plan now.', '--next', '1:15 PM ET', '--answers', 'ask-a');
   assert.equal(a.code, 0);
   assert.equal(a.out.bot, 'Planner');
   assert.equal(a.out.next_update, '1:15 PM ET');
   assert.ok(a.out.posted, 'notify prints posted like say');
-  const b = ab(dbPath, 'notify', '--bot', 'QA', '--text', 'Approved [PR #12](https://github.com/ROWSHR/rows-backend/pull/12) at `abc1234`.', '--link', 'https://example.test/12');
+  const b = ab(dbPath, 'notify', '--bot', 'QA', '--text', 'Approved [PR #12](https://github.com/ROWSHR/rows-backend/pull/12) at `abc1234`.', '--link', 'https://example.test/12', '--answers', 'ask-b');
   assert.equal(b.code, 0);
   const db = open(dbPath);
   const app = createApp(db, env().clock, { ui: { webhook: HOOK, fetchImpl: async () => ({ ok: true, status: 200 }) } });

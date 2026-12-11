@@ -1,4 +1,7 @@
 import { clearNotices } from './notices.ts';
+import { approveMessage } from './message-approval.ts';
+import { attentionEvent } from './attention-telemetry.ts';
+import { listActivity } from './activity.ts';
 import { dismissNote, editNote, listNotes, NOTE_BODY_MAX, restoreNote, useBotVersion } from './page-notes.ts';
 import { botStatus } from './bot-status.ts';
 import { taskTableOf } from './task-table.ts';
@@ -471,6 +474,31 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
   });
 
 
+  // Human-attention telemetry from the browser (ui/src/attention.ts): card shown/opened, notifications on screen, active time. Ids only.
+  const ATTENTION_KINDS = new Set(['card.displayed', 'card.opened', 'notice.displayed', 'attention.active']);
+  app.post('/__ab/attention', async (c) => {
+    const raw = await body(c.req.raw, 32 * 1024);
+    let b: Json;
+    try { b = JSON.parse(raw ?? ''); } catch { return c.json({ ok: false }, 400); }
+    const evs = Array.isArray(b?.events) ? (b.events as Json[]).slice(0, 200) : [];
+    let decisions: Json[] = [];
+    try { decisions = (JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined)?.json ?? '{}').decisions ?? []) as Json[]; } catch { /* ids only then */ }
+    for (const e of evs) {
+      if (!e || !ATTENTION_KINDS.has(String(e.kind))) continue;
+      const id = typeof e.id === 'string' ? e.id.slice(0, 200) : null;
+      const ids = Array.isArray(e.ids) ? (e.ids as unknown[]).filter((x) => Number.isInteger(x)).slice(0, 200) : null;
+      const at = typeof e.at === 'string' && !Number.isNaN(Date.parse(e.at)) ? new Date(e.at).toISOString() : clock.now().toISOString();
+      const ms = Number.isFinite(e.ms) ? Math.max(0, Math.min(Number(e.ms), 3_600_000)) : null;
+      const d = id ? decisions.find((x) => x?.id === id) : undefined;
+      const card = d ? { bot: raisedByOf(d) ?? null, created_at: typeof d.created_at === 'string' ? d.created_at : typeof d.raised_at === 'string' ? d.raised_at : undefined } : undefined;
+      attentionEvent(String(e.kind), { bot: 'Eric', at, meta: { id, ids, section: typeof e.section === 'string' ? e.section.slice(0, 40) : null, card_bot: card?.bot ?? null }, metrics: { active_ms: ms, card_age_ms: card?.created_at ? Date.parse(at) - Date.parse(card.created_at) : null } });
+    }
+    return c.json({ ok: true }, 200);
+  });
+
+  // The activity log (src/activity.ts): what bots did that is not a card and not an answer to one of his questions.
+  app.get('/__ab/activity', (c) => c.json({ activity: listActivity(db, { bot: c.req.query('bot') ?? undefined, pr: c.req.query('pr') ?? undefined, since: c.req.query('since') ?? undefined, limit: Math.min(Number(c.req.query('limit') ?? 200) || 200, 1000) }) }));
+
   // The Notes tab (src/page-notes.ts): Eric edits a note's body, uses the bot's version again, dismisses it or restores it. Takes {id} (and {body} for edit).
   // Writes the note table directly and never forwards to the wake webhook: a note is not a card and nobody waits on it.
   const NOTE_ACTIONS: Record<string, (id: string, b: Json, at: string) => boolean> = {
@@ -634,6 +662,8 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     for (const sender of senders) {
       const target = sender.target(p);
       if (!target) continue;
+      // His tap is the approval of exactly this text (src/message-approval.ts); posting paths refuse any other text.
+      approveMessage(db, { cardId: target.cardId, destination: sender.name, text: target.text, askId: isStr(p.id) ? p.id : null, at: clock.now().toISOString() });
       const sent: Sent = await sender.post(target.cardId, target.text);
       const log = (outcome: string) => webhookDelivery({ kind: `${sender.name}.send`, event: p.event, recipient: null, via: null, http: null, ok: sent.ok === true, startedAt: Date.now(), outcome, refs: [p.decision_id ?? target.cardId], meta: { actor: 'human', decision_id: target.cardId, local } });
       if (sent.ok === null) return reply(200, 200); // another tap for this card is posting
@@ -788,5 +818,5 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     const immutable = rel.startsWith('/assets/');
     return c.body(readFileSync(file), 200, { 'Content-Type': types[extname(file)] ?? 'application/octet-stream', 'Cache-Control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache' });
   });
-  return { autoPost, githubSend };
+  return { autoPost, githubSend, slackSend };
 }

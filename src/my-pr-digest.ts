@@ -33,5 +33,6 @@ export function runMyPrDigest(db: DatabaseSync, now: Date, opts: { enabled?: boo
   db.prepare('INSERT INTO pr_watch_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(DAY_KEY, day);
   const waiting = (boardFeed(db, opts.planner, now).glance.mine as Json[]).filter((p) => p.my_status && hasEric(p.my_status.blockers));
   if (!waiting.length) return null;
-  return postNotice(db, { bot: 'Grok Bot', text: digestText(waiting), at: now.toISOString() }).id;
+  const o = postNotice(db, { bot: 'Grok Bot', kind: 'digest.my_prs', category: 'monitoring', text: digestText(waiting), at: now.toISOString() });
+  return o.id ?? o.activity_id;
 }

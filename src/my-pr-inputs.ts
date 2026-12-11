@@ -67,7 +67,12 @@ function followUpOf(db: DatabaseSync, row: Json, cards: MyPrCard[], now: Date): 
     return [ref, full, String(row.link ?? '').toLowerCase()].some((k) => k && t.includes(k)) || (!!ticket && new RegExp(`\\b${ticket}\\b`, 'i').test(t));
   });
   const nowIso = now.toISOString();
-  for (const n of db.prepare('SELECT bot, text, link, next_update FROM ui_notifications WHERE cleared_at IS NULL AND next_update IS NOT NULL').all() as Json[]) {
+  // A bot's "next update" lives on a notification or, for a statement that answered no question of his, on its activity row (src/notices.ts).
+  const pending = [
+    ...db.prepare('SELECT bot, text, link, next_update FROM ui_notifications WHERE cleared_at IS NULL AND next_update IS NOT NULL').all() as Json[],
+    ...db.prepare("SELECT bot, text, json_extract(data, '$.link') AS link, json_extract(data, '$.next_update') AS next_update FROM activity_log WHERE source = 'bot' AND json_extract(data, '$.next_update') IS NOT NULL AND at > ?").all(new Date(now.getTime() - 2 * 86400_000).toISOString()) as Json[],
+  ];
+  for (const n of pending) {
     if (Date.parse(n.next_update) > now.getTime() && names(n.link, n.text)) return { at: n.next_update, by: n.bot };
   }
   const since = new Date(now.getTime() - PR_STALLED_AFTER_MS).toISOString();

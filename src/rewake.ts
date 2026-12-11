@@ -300,7 +300,7 @@ const final = (db: DatabaseSync, id: string, bot: string, key: string, state: st
 
 /** The script's own notice (shown under Grok Bot, never counted as a bot write: every one ends with NOTICE_TAIL). */
 const notify = (db: DatabaseSync, text: string, link: string | null, at: string) => {
-  return postNotice(db, { bot: 'Grok Bot', text: clip(text, 800), link, at }).id;
+  return postNotice(db, { bot: 'Grok Bot', kind: 'wake.reminder', category: 'recovery', text: clip(text, 800), link, at }).id;
 };
 
 export function rewakePayload(bot: BoardBot, item: string, key: string, link: string | null, asks: Json[], reminder = 1): RewakePayload {
@@ -471,7 +471,7 @@ async function attempt(db: DatabaseSync, b: Json, now: Date, send: RewakeSend, t
 function releaseNotice(db: DatabaseSync, id: number | null, at: string) {
   if (id == null) return;
   if (db.prepare("SELECT 1 FROM wake_targets WHERE state = 'waiting' AND notification_id = ? LIMIT 1").get(id)) return;
-  clearNotices(db, id, at);
+  clearNotices(db, id, at, { by: 'script' });
 }
 
 /** Ends a target: its notice is cleared (the bot acted or the item closed) or replaced by the last notice (gave up). */

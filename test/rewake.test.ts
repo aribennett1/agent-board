@@ -23,7 +23,7 @@ function setup(board: Json, sendOk = true) {
   let ok = sendOk;
   const send = async (p: RewakePayload | BotRewakePayload) => (sent.push(p), ok);
   const log = (e: Json) => db.prepare('INSERT INTO ui_log (json) VALUES (?)').run(JSON.stringify(e));
-  const notes = () => db.prepare('SELECT * FROM ui_notifications ORDER BY id').all() as Json[];
+  const notes = () => db.prepare("SELECT id, bot, text, json_extract(data, '$.link') AS link, json_extract(data, '$.title') AS title, at AS created_at, NULL AS cleared_at FROM activity_log WHERE source = 'script' ORDER BY id").all() as Json[];
   const run = (ms: number) => runRewakes(db, new Date(ms), send);
   return { db, put, sent, send, log, notes, run, setOk: (v: boolean) => void (ok = v) };
 }
@@ -170,19 +170,20 @@ test('a refused webhook uses up a retry and is tried again 30 minutes later, wit
   await e.run(t1 + ACT_RETRY_MS);
   assert.equal(e.sent.length, 2);
   assert.match((e.sent[1] as RewakePayload).instruction, /Reminder 2 of 3/);
-  const live = e.notes().filter((n) => !n.cleared_at);
-  assert.equal(live.length, 1, 'the notice for the earlier miss is replaced');
-  assert.match(live[0].text, /reminder 2 of 3/);
+  // Reminders are activity-log rows (src/notices.ts), never notifications: one row per miss, the newest names reminder 2.
+  assert.match(e.notes().at(-1)!.text, /reminder 2 of 3/);
+  assert.equal((e.db.prepare('SELECT count(*) AS n FROM ui_notifications').get() as Json).n, 0);
 });
 
-test('once the re-woken bot writes on the item, the notification clears itself', async () => {
+test('the re-wake is logged to the activity log, never a notification; once the bot writes on the item nothing more is sent', async () => {
   const e = setup({ decisions: [card('c1')], asks: [answer('c1', T0)] });
   await e.run(T0 + ACT_RETRY_MS + MIN);
-  assert.equal(e.notes()[0].cleared_at, null);
+  assert.equal(e.notes().length, 1);
   e.log({ at: iso(T0 + ACT_RETRY_MS + 2 * MIN), op: 'reply', key: 'decision:c1' });
   await e.run(T0 + ACT_RETRY_MS + 3 * MIN);
-  assert.ok(e.notes()[0].cleared_at);
+  await e.run(T0 + 3 * ACT_RETRY_MS);
   assert.equal(e.sent.length, 1);
+  assert.equal((e.db.prepare('SELECT count(*) AS n FROM ui_notifications').get() as Json).n, 0);
 });
 
 test('the re-wake goes to the bot\'s own webhook (Grok Bot to its board webhook), and the delivery log holds no URL or secret', async () => {
@@ -247,12 +248,11 @@ test('a grouped reminder links no PR when items differ, keeps each reminder numb
   await e.run(T0 + ACT_RETRY_MS + MIN); // A: reminder 1
   e.put({ decisions: [card('a', { card_ref: A }), card('b', { card_ref: B })], asks: [answer('a', T0, { label: 'Item A', link: A }), answer('b', T0 + ACT_RETRY_MS + MIN, { label: 'Item B', link: B })] });
   await e.run(T0 + 2 * (ACT_RETRY_MS + MIN)); // B: reminder 1, A: reminder 2, one webhook
-  const live = e.notes().filter((n) => !n.cleared_at);
-  assert.equal(live.length, 1);
-  assert.equal(live[0].link, null);
-  assert.match(live[0].text, /Item A \(reminder 2 of 3\)/);
-  assert.match(live[0].text, /Item B \(reminder 1 of 3\)/);
+  const last = e.notes().at(-1)!;
+  assert.equal(last.link, null);
+  assert.match(last.text, /Item A \(reminder 2 of 3\)/);
+  assert.match(last.text, /Item B \(reminder 1 of 3\)/);
   e.log({ at: iso(T0 + 2 * (ACT_RETRY_MS + MIN) + MIN), op: 'reply', key: 'decision:a' });
   await e.run(T0 + 2 * (ACT_RETRY_MS + MIN) + 2 * MIN);
-  assert.equal(e.notes().filter((n) => !n.cleared_at).length, 1, 'B still waits, so the shared notice stays');
+  assert.equal((e.db.prepare('SELECT count(*) AS n FROM ui_notifications').get() as Json).n, 0, 'reminders never become notifications');
 });

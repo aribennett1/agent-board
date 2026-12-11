@@ -57,6 +57,12 @@ export function allPosts(db: DatabaseSync, o: { bot?: BoardBot; after?: string; 
         out.push({ bot: r.bot, kind: 'notice', id: String(r.id), title: r.title || line(String(r.text)), at: r.created_at, link: r.link ?? null, text: String(r.text) });
       }
     }
+    // A bot's statement that answered no question of Eric's is an activity-log row (src/notices.ts), still that bot's post: proof readers
+    // (pr-opened-watch qaProofOf, rewake) and the bot-status "last post" see it exactly like a notice. Script rows are not a bot's post.
+    for (const r of rows(db, "SELECT id, bot, text, json_extract(data, '$.link') AS link, json_extract(data, '$.title') AS title, item_key, at FROM activity_log WHERE source = 'bot' AND text IS NOT NULL")) {
+      if (!(BOARD_BOTS as readonly string[]).includes(r.bot)) continue;
+      out.push({ bot: r.bot, kind: 'notice', id: `activity-${r.id}`, title: r.title || line(String(r.text)), at: r.at, link: r.link ?? r.item_key ?? null, text: String(r.text) });
+    }
   }
   return out.filter((p) => (!o.bot || p.bot === o.bot) && (!o.after || p.at > o.after));
 }

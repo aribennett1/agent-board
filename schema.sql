@@ -478,3 +478,111 @@ CREATE TABLE IF NOT EXISTS wake_state_keys (
   suppressed INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS wake_state_keys_subject ON wake_state_keys(bot, subject);
+
+-- Three channels (Eric, Dec 10 2026, "Execution Automation, Human Attention, and Resource Optimization" sec. 4): cards ask him to decide,
+-- notifications only answer an informational question he asked (notification_origins links each to that ask), and everything else is
+-- the activity log. src/notices.ts postNotice is the one writer of ui_notifications and routes anything without an eligible ask here.
+CREATE TABLE IF NOT EXISTS activity_log (
+  id INTEGER PRIMARY KEY,
+  at TEXT NOT NULL,
+  bot TEXT,
+  kind TEXT NOT NULL,
+  category TEXT NOT NULL,
+  item_key TEXT,
+  pr TEXT,
+  ticket TEXT,
+  text TEXT,
+  template TEXT NOT NULL,
+  data TEXT,
+  source TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS activity_log_at ON activity_log(at);
+CREATE INDEX IF NOT EXISTS activity_log_item ON activity_log(item_key, at);
+
+-- Which of Eric's asks (board ask id) each notification answers. One notification per ask.
+CREATE TABLE IF NOT EXISTS notification_origins (
+  notification_id INTEGER PRIMARY KEY,
+  ask_id TEXT NOT NULL UNIQUE,
+  item_key TEXT,
+  category TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+-- Structured completion evidence (src/completion.ts): replaces "prove it with ab say". A claimed row is not resolution;
+-- verified = 1 once objective GitHub state (a passing check, a thread reply, a resolved thread) proved it.
+CREATE TABLE IF NOT EXISTS completion_records (
+  id INTEGER PRIMARY KEY,
+  item_key TEXT NOT NULL,
+  bot TEXT,
+  outcome TEXT NOT NULL CHECK (outcome IN ('done','fixed','replied','waiting','not_needed','escalated','failed')),
+  sha TEXT,
+  evidence TEXT,
+  source TEXT NOT NULL,
+  verified INTEGER NOT NULL DEFAULT 0,
+  verified_by TEXT,
+  verified_at TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS completion_records_item ON completion_records(item_key, created_at);
+
+-- Persistent authorization (sec. 5, src/authorization.ts): Eric's plan approval or decision authorizes implement, test, commit and push
+-- within its scope. A new commit sha never invalidates it; only revocation or completion ends it.
+CREATE TABLE IF NOT EXISTS authorizations (
+  id TEXT PRIMARY KEY,
+  source_kind TEXT NOT NULL CHECK (source_kind IN ('decision','plan','eric_words')),
+  source_id TEXT NOT NULL,
+  quote TEXT NOT NULL,
+  granted_at TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  repo TEXT,
+  pr INTEGER,
+  ticket TEXT,
+  work_item TEXT,
+  branch TEXT,
+  status TEXT NOT NULL CHECK (status IN ('active','revoked','completed')),
+  revoked_at TEXT,
+  revoked_reason TEXT,
+  created_by TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS authorizations_source ON authorizations(source_kind, source_id);
+CREATE INDEX IF NOT EXISTS authorizations_pr ON authorizations(repo, pr);
+CREATE TABLE IF NOT EXISTS authorization_uses (
+  id INTEGER PRIMARY KEY,
+  auth_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  sha TEXT,
+  repo TEXT,
+  pr INTEGER,
+  branch TEXT,
+  outcome TEXT NOT NULL,
+  at TEXT NOT NULL
+);
+
+-- Approval of outgoing messages (sec. 7, src/message-approval.ts): Eric approves exact content; the board posting paths post only a text
+-- whose sha256 he approved for that card. Retries of the same hash never re-ask; a changed text needs a new approval.
+CREATE TABLE IF NOT EXISTS message_approvals (
+  id INTEGER PRIMARY KEY,
+  card_id TEXT NOT NULL,
+  destination TEXT NOT NULL,
+  content_sha256 TEXT NOT NULL,
+  text TEXT NOT NULL,
+  approved_at TEXT NOT NULL,
+  ask_id TEXT,
+  status TEXT NOT NULL CHECK (status IN ('approved','delivered','failed','superseded')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  last_attempt_at TEXT,
+  delivered_url TEXT,
+  delivered_at TEXT,
+  UNIQUE (card_id, content_sha256)
+);
+
+-- Identical context reads within one bot invocation get the unchanged response (sec. 13; src/context-reads.ts).
+CREATE TABLE IF NOT EXISTS context_reads (
+  invocation_id TEXT NOT NULL,
+  args_sha256 TEXT NOT NULL,
+  rev TEXT NOT NULL,
+  at TEXT NOT NULL,
+  PRIMARY KEY (invocation_id, args_sha256)
+);

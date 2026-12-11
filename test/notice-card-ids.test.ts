@@ -43,7 +43,7 @@ const ab = (dbPath: string, ...args: string[]) => {
 const say = (db: string, text: string, cmd = 'say') => ab(db, cmd, '--bot', 'Engineer', '--text', text);
 const notices = (dbPath: string) => {
   const db = open(dbPath);
-  try { return db.prepare("SELECT text FROM ui_notifications WHERE text NOT LIKE '%refused by the linter%'").all() as { text: string }[]; } finally { db.close(); }
+  try { return db.prepare("SELECT text FROM activity_log WHERE text NOT LIKE '%refused by the linter%'").all() as { text: string }[]; } finally { db.close(); }
 };
 const WORDS = 'These builds still have no draft pull request yet today:';
 

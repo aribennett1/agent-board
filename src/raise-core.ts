@@ -730,6 +730,21 @@ export const isPushCard = (d: any) => {
   return /\bpush(?:ed)?\b/i.test(text) && (/^(?:pr|mypr):/i.test(d.group ?? "") || /#\d+|\bpr\b|\bbranch\b|\bcommit\b|\bpush\s+(?:it|now|this|the|fixes|to)\b/i.test(text));
 };
 
+/**
+ * Routine Push / Don't-push cards are retired (Eric, Dec 10 2026, spec sec. 5): his plan approval or decision authorizes implementing,
+ * testing, committing and pushing within its scope (src/authorization.ts; hooks/bin/write-approval --authorization). A card whose only
+ * question is push-or-hold is refused; a genuine decision (a behavior change outside the approved scope) is a decision card instead.
+ */
+export const PUSH_CARD_RETIRED = 'push cards are retired: an approved plan or decision already authorizes the push (ab auth check --pr N; hooks/bin/write-approval --action push --sha <HEAD> --authorization auto), and the standing fix kinds use write-approval --standing. If the change departs from what Eric approved, raise a decision card (ab build decision) that explains the change and asks about it, not about pushing';
+export function routinePushCardError(d: any): string | null {
+  if (!isPushCard(d)) return null;
+  const opts = Array.isArray(d.options) ? d.options : [];
+  const label = (o: any) => String(o?.label ?? o?.id ?? '');
+  const push = opts.filter((o: any) => /^\s*push\b/i.test(label(o)) || o?.id === 'push');
+  const hold = opts.filter((o: any) => /\b(don'?t push|do not push|hold|defer|not yet|wait|later)\b/i.test(label(o)) || o?.id === 'hold');
+  return push.length >= 1 && push.length + hold.length === opts.length ? 'raise: ' + PUSH_CARD_RETIRED : null;
+}
+
 /** A push card names a commit; one that is not the group's stamped SHA (or whose PR head moved) is hidden as stale the moment it lands (cardStale), so
  * it is refused before anything is written: Eric must never be told of a card he cannot see (Engineer push cards, Dec 9-11 2026). */
 export function unstampedPushError(d: any, b: any): string | null {
@@ -1001,6 +1016,8 @@ export function writeRaise(io: BoardIO, d: Json, o: RaiseOpts): RaiseOk | Fail {
     fillAuthor(d);
     const shape = raiseShapeError(d, o.cmd, o.statement);
     if (shape) return refuse(shape.rule, shape.msg);
+    const retired = routinePushCardError(d);
+    if (retired) return refuse('push_card_retired', retired, 4);
     const unstamped = unstampedPushError(d, b);
     if (unstamped) return refuse('unstamped_commit', unstamped);
     if (o.dryRun) return { ok: true, d, stored: d, created: k < 0, unreadAnswers, updated_at: '' };

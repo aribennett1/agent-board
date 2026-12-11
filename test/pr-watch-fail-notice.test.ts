@@ -27,7 +27,7 @@ function setup(initial: Record<number, Json> = { 2114: pr(2114) }, sendOk = true
   return {
     db, sent, set: (d: Record<number, Json>) => void (data = d), setOk: (v: boolean) => void (ok = v),
     run: (ms: number, extra: Json = {}) => runPrWatch(db, at(ms), send, { ...deps, ...extra }),
-    notes: () => db.prepare('SELECT * FROM ui_notifications ORDER BY id').all() as Json[],
+    notes: () => db.prepare("SELECT id, bot, text, json_extract(data, '$.link') AS link, at AS created_at FROM activity_log WHERE kind = 'ci.failed' ORDER BY id").all() as Json[],
   };
 }
 const seeded = async (e: ReturnType<typeof setup>) => { await e.run(0); }; // first pass: backlog is quiet

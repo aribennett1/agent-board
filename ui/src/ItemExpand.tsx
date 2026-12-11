@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { track } from "./attention";
 import { GrowingTextarea } from "./GrowingTextarea";
 import { rememberMyNote, Thread } from "./Thread";
 import type { Ask, ItemDetail, PlanQuestion } from "./data/types";
@@ -479,6 +480,7 @@ export function ExpandableRow({
   after: ReactNode;
   children: ReactNode;
 }) {
+  useEffect(() => { if (expanded) track({ kind: "card.opened", id: itemId, section }); }, [expanded, itemId, section]);
   return (
     <li
       className={expanded ? "row xrow open" : "row xrow"}

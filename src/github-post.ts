@@ -23,8 +23,9 @@ import { classify, type GhRunner, OWNER, realGh, sameBody } from './review-auto-
 import { cardPr, hydrateRows } from './review-rows.ts';
 import { errText } from './gh.ts';
 import { holdMessage, onPrBranch, resolveFix } from './fix-claim.ts';
-import { AUTH_NOTICE_PREFIX, authNoticeText, backoffMs, isDue, nextTryAt, postErrorKind, retryAfterHintMs } from './post-retry.ts';
-import { NOTICE_TAIL, postNoticeOnce } from './notices.ts';
+import { backoffMs, isDue, nextTryAt, postErrorKind, retryAfterHintMs } from './post-retry.ts';
+import { ghAuthBlocker } from './blocker-card.ts';
+import { APPROVAL_ENFORCED_AT, approvedFor, approveMessage, changedAfterApproval, hasAnyApproval, markAttempt } from './message-approval.ts';
 
 type Json = Record<string, any>;
 
@@ -157,6 +158,18 @@ export function makeGithubSend(deps: GithubSendDeps) {
           body = fx.body;
         }
         queued = body;
+        // Only the exact text Eric approved goes out (src/message-approval.ts): his tap recorded it; a retry of that text never asks again;
+        // a text that changed since (a bot rewrote post_hold) is handed back to the bot to re-raise for his approval, and nothing is posted.
+        const destination = `github:${dest.repo}#${dest.pr}${dest.replyTo ? `:r${dest.replyTo}` : ''}`;
+        let appr = approvedFor(deps.db, cardId, body, (t) => [resolveFix(t, card.fix_sha).body]);
+        const answeredAt = String(card.answer?.answered_at ?? card.send_error?.at ?? card.post_hold?.at ?? '');
+        if (!appr && !hasAnyApproval(deps.db, cardId) && answeredAt && answeredAt < APPROVAL_ENFORCED_AT) appr = approveMessage(deps.db, { cardId, destination, text: body, at: answeredAt });
+        if (!appr) {
+          changedAfterApproval(cardId, destination, body, now().toISOString());
+          await writeCard(['post-hold', card.id, '--reason', 'returned', '--message', 'The text changed after Eric approved it, so it was not posted. Re-raise the card so he approves the new text.', '--text', body]);
+          if (card.post_hold?.reason !== 'returned') await wakeBot(card, body, { post_failed: { detail: 'not_approved', next: 'The text to post is not the text Eric approved. Re-raise the card with the new text so he can approve it; do not post it yourself.' } });
+          return { ok: true, held: 'returned', card_id: cardId };
+        }
         const base = `repos/${OWNER}/${dest.repo}`;
         const login = await whoami();
         const list = dest.replyTo ? `${base}/pulls/${dest.pr}/comments?per_page=100` : `${base}/issues/${dest.pr}/comments?per_page=100`;
@@ -175,6 +188,7 @@ export function makeGithubSend(deps: GithubSendDeps) {
         const saved = await writeCard(['posted', cardId, '--url', url, '--id', id, ...(bot ? ['--bot', bot] : []), '--board', '--text', body]);
         // Not recorded: stays queued; the next try finds the comment on GitHub and records it then.
         if (!saved) throw new Fail('Posted to GitHub, but the board could not record it', true);
+        markAttempt(deps.db, appr.id, { ok: true, url, at: now().toISOString() });
         return { ok: true, id, url, text: body, adopted, duplicate: false, card_id: cardId };
       } catch (e) {
         // His own input (blank, no PR, too long) is the only thing refused back to him; everything after his Post is the board's.
@@ -202,6 +216,7 @@ export function makeGithubSend(deps: GithubSendDeps) {
   /** A GitHub error after his Post: queue and back off (transient, auth), or hand it back to the card's bot once (permanent). Never refused to him. */
   async function afterGithubError(card: Json, body: string, e: unknown): Promise<PostOutcome> {
     const kind = e instanceof Fail ? 'transient' : postErrorKind(e);
+    try { const a = approvedFor(deps.db, card.id, body, (t) => [resolveFix(t, card.fix_sha).body]); if (a) markAttempt(deps.db, a.id, { ok: false, error: `${kind}: ${errText(e)}`, at: now().toISOString() }); } catch { /* observational */ }
     const prior = card.post_hold;
     if (kind === 'permanent') {
       const detail = classify(e).detail;
@@ -211,8 +226,7 @@ export function makeGithubSend(deps: GithubSendDeps) {
     }
     if (kind === 'auth') {
       const dest = destinationOf(card);
-      try { postNoticeOnce(deps.db, { bot: 'Grok Bot', text: `${authNoticeText(dest ? `${dest.repo}#${dest.pr}` : card.id)} ${NOTICE_TAIL}`, link: null, at: now().toISOString() }, { prefix: AUTH_NOTICE_PREFIX, withinMs: 24 * 3600_000 }); }
-      catch (err) { console.error(`github-post: auth notice failed: ${errText(err)}`); }
+      ghAuthBlocker(deps.db, dest ? `${dest.repo}#${dest.pr}` : card.id, now());
     }
     const attempt = (prior?.reason === 'retry' && Number.isInteger(prior.attempt) ? prior.attempt : 0) + 1;
     const nowMs = now().getTime();
@@ -261,6 +275,8 @@ export function makeGithubSend(deps: GithubSendDeps) {
           const asked = await deps.runAb(['ask', '-'], JSON.stringify({ event: 'decision.answered', decision_id: d.id, answer: 'send', answer_label: 'Post to GitHub', action: 'send', text, answered_at: String(d.send_error.at ?? now().toISOString()) })).then((r) => r.code === 0, () => false);
           if (!asked) continue;
         }
+        const dest = destinationOf(d);
+        if (dest && !hasAnyApproval(deps.db, d.id)) approveMessage(deps.db, { cardId: d.id, destination: `github:${dest.repo}#${dest.pr}${dest.replyTo ? `:r${dest.replyTo}` : ''}`, text, at: String(d.send_error.at ?? now().toISOString()) });
         held.push({ ...d, post_hold: { text } });
       }
       let posted = 0;

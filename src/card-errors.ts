@@ -1,17 +1,27 @@
 // Structured raise refusals: every refusal of ab raise / slack-draft / build carries a stable code (the rule id), a class, the field path it is
 // about and one fix hint, so a bot fixes a card from data instead of reasoning over prose. Classes (Eric, Dec 10 2026 10:20 AM ET):
 //   terminal   — answered, cleared, archived, an identical resubmit, a blocked card: exit 4, never retried, never re-asked under another id.
-//   format     — text shape (length, vague words, links, diagram): one correction, then Grok Bot is woken and Eric gets a short notice.
+//   format     — text shape (length, vague words, links, diagram): one correction, then Grok Bot is woken (activity log, no notice to Eric).
 //   structural — missing or malformed fields: ab build fills these, so a built card never hits them; same one-correction bound.
 //   transient  — the write itself failed (lock, read-back): the board decides; one retry.
 
 export type ErrorClass = 'terminal' | 'format' | 'structural' | 'transient';
-export type RaiseError = { code: string; class: ErrorClass; field: string; message: string; hint: string; retry: 'none' | 'once' };
+// category (spec sec. 15 F): substantive — the content itself is wrong or missing (no context, vague question, a duplicate of a
+// decision, nothing to ask); mechanical — shape the board could fill or repair (lengths, links, ids, fields); tooling — the tool or
+// board state failed or disagreed (lock, read-back, stamp, retired command, blocked card).
+export type ErrorCategory = 'substantive' | 'mechanical' | 'tooling';
+export type RaiseError = { code: string; class: ErrorClass; category: ErrorCategory; field: string; message: string; hint: string; retry: 'none' | 'once' };
 
-const TERMINAL = new Set(['answered', 'answered_note_unchanged', 'cleared', 'archived', 'identical_resubmit', 'card_blocked', 'duplicate_question', 'already_sent', 'ci_status_notice']);
+const TERMINAL = new Set(['push_card_retired', 'answered', 'answered_note_unchanged', 'cleared', 'archived', 'identical_resubmit', 'card_blocked', 'duplicate_question', 'already_sent', 'ci_status_notice']);
 const FORMAT = new Set(['long_paragraph', 'bad_context', 'no_context', 'vague_question', 'no_question', 'bad_title', 'raw_ticket_text', 'ticket_link',
   'missing_diagram', 'bad_svg', 'bulk_options', 'no_after', 'no_finding_context', 'card_not_open']);
 const TRANSIENT = new Set(['not_posted', 'lock_timeout']);
+
+const SUBSTANTIVE = new Set(['no_context', 'bad_context', 'vague_question', 'no_question', 'missing_diagram', 'duplicate_question', 'nothing_to_answer', 'no_after',
+  'fix_reply_no_sha', 'no_finding_context', 'answered', 'answered_note_unchanged', 'already_sent', 'ci_status_notice', 'bad_answers', 'use_slack_draft', 'bulk_options']);
+const TOOLING = new Set(['not_posted', 'lock_timeout', 'card_blocked', 'push_card_retired', 'push_card_stamp_failed', 'push_card_ci_failed', 'push_card_dirty', 'unstamped_commit',
+  'cleared', 'archived', 'identical_resubmit', 'waiting_card_hidden', 'card_not_open', 'no_authorization']);
+export const errorCategory = (code: string): ErrorCategory => SUBSTANTIVE.has(code) ? 'substantive' : TOOLING.has(code) ? 'tooling' : 'mechanical';
 
 export const errorClass = (code: string): ErrorClass => TERMINAL.has(code) ? 'terminal' : FORMAT.has(code) ? 'format' : TRANSIENT.has(code) ? 'transient' : 'structural';
 
@@ -25,7 +35,7 @@ const FIELD: Record<string, string> = {
   unknown_repeat_of: 'repeat_of', nothing_to_answer: 'what_happens_after', ticket_link: 'context', not_object: '$', unknown_field: '$',
   bad_flag: '$', bad_triage: 'glance', post_approval_fields: 'post_text', edit_card_fields: 'current_text', no_finding_context: 'post_comments',
   card_not_open: 'text', unstamped_commit: 'sha', fix_reply_no_sha: 'fix_sha', assistant_fields: '$', assistant_misuse: 'section', video_in_json: 'video', bad_video: 'video', not_posted: '$',
-  waiting_card_hidden: 'id', ci_status_notice: 'text', push_card_dirty: 'worktree', push_card_ci_failed: 'ci', push_card_stamp_failed: 'sha',
+  waiting_card_hidden: 'id', ci_status_notice: 'text', push_card_retired: 'options', bad_answers: 'answers', no_authorization: 'pr', push_card_dirty: 'worktree', push_card_ci_failed: 'ci', push_card_stamp_failed: 'sha',
 };
 
 const HINT: Record<string, string> = {
@@ -60,6 +70,9 @@ const HINT: Record<string, string> = {
   fix_reply_no_sha: 'Push the fix first: a reply may say "fixed" only with the commit that holds it. Add fix_sha with that commit (the board posts the reply only once it is on the PR branch), write {commit} in the text if the fix is not built yet (ab fix-sha fills it after the push), or reword so it does not claim a fix.',
   card_not_open: 'Remove the id, or name the open card that replaces it (ab decisions lists them); a notice may only name a card Eric can see waiting.',
   ci_status_notice: 'Nothing to tell Eric: keep waiting. CI wakes you once on a real result; post a notice only when a check has failed, and name it.',
+  push_card_retired: 'Stop. Do not ask Eric to push: run hooks/bin/ci, then hooks/bin/write-approval --action push --sha <HEAD> --authorization auto (or --standing <kind>), then hooks/bin/push. If the change departs from what he approved, raise ab build decision about the change itself.',
+  no_authorization: 'No approved plan or decision covers this PR. A standing fix kind: write-approval --standing <kind>. A behavior change: raise ab build decision explaining it.',
+  bad_answers: 'Pass the id of an open question Eric asked (an ask of kind custom or note on the board), or drop --answers: the statement then goes to the activity log.',
   waiting_card_hidden: 'The card is not on his Home (see the reason): raise a fresh card for what you need from him (ab build), or reply with --status working or done.',
 };
 
@@ -75,7 +88,7 @@ const KNOWN_FIELDS = new Set(['title', 'context', 'question', 'what_happens_afte
 /** One structured error. `code` is the rule id (ab telemetry meta.rule); a refusal with no rule gets "usage_<cmd>", never "unclassified". */
 export function raiseError(code: string, message: string): RaiseError {
   const cls = errorClass(code);
-  return { code, class: cls, field: fieldOf(code, message), message, hint: HINT[code] ?? (cls === 'format' ? 'Fix the named field once; ab schema shows the limit.' : 'Fix the named field once; ab build fills mechanical fields.'), retry: cls === 'terminal' ? 'none' : 'once' };
+  return { code, class: cls, category: errorCategory(code), field: fieldOf(code, message), message, hint: HINT[code] ?? (cls === 'format' ? 'Fix the named field once; ab schema shows the limit.' : 'Fix the named field once; ab build fills mechanical fields.'), retry: cls === 'terminal' ? 'none' : 'once' };
 }
 
 /** Every refusal code with its class, field, retry and fix hint: what ab schema prints, so a bot can read the rule before its first try. */

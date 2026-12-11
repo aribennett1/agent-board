@@ -42,7 +42,7 @@ const decisionCount = (dbPath: string) => {
 };
 const noticeCount = (dbPath: string) => {
   const db = open(dbPath);
-  try { return (db.prepare('SELECT COUNT(*) AS n FROM ui_notifications').get() as { n: number }).n; } finally { db.close(); }
+  try { return (db.prepare('SELECT COUNT(*) AS n FROM activity_log').get() as { n: number }).n; } finally { db.close(); }
 };
 
 const OTHER = { id: 'live-first', created_at: '2026-10-01T00:00:00.000Z', question: 'Live card?', options: [] };

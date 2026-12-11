@@ -62,7 +62,7 @@ function setup(o: { gh?: ReturnType<typeof mockGh>; card?: Json; details?: Json 
   // Make a queued reply due now (its backoff is up), as the 60 s sweep would find it later.
   const due = () => { const b = stored(); const h = b.decisions[0].post_hold; if (h) h.next_at = '2000-01-01T00:00:00.000Z'; db.prepare("UPDATE ui_doc SET json = ? WHERE key = 'board'").run(JSON.stringify(b)); };
   const sweep = async () => { due(); return app.githubSend.sweep(); };
-  const notices = () => (db.prepare('SELECT text FROM ui_notifications').all() as { text: string }[]).map((n) => n.text);
+  const notices = () => (db.prepare('SELECT text FROM activity_log').all() as { text: string }[]).map((n) => n.text);
   const sendRaw = (body: Json) => app.request('/__ab/webhook', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const write = (b: Json) => db.prepare("UPDATE ui_doc SET json = ? WHERE key = 'board'").run(JSON.stringify(b));
   return { g, bot, tap, send, sendRaw, write, dbPath, cardNow: () => stored().decisions[0], stored, sweep, sweepNotDue: () => app.githubSend.sweep(), notices };
@@ -325,4 +325,20 @@ test('a question reply that claims a fix waits for its commit, and ab fix-sha ta
   const r = spawnSync(process.execPath, ['bin/ab.mjs', 'fix-sha', 'post-the-pushback-q1', 'abc1234'], { env: { ...abEnv(), AGENT_BOARD_DB: e.dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1', AB_FILE: '' }, encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
   assert.equal(e.qNow().fix_sha, 'abc1234');
+});
+
+test('message approval is per exact text: a queued reply whose text changed after his Post is never posted; it goes back to the bot to re-raise', async () => {
+  let down = true;
+  const g = mockGh({ fail: (args) => (down && args.includes('POST') ? new GhApiError('HTTP 502 Bad gateway', 502) : null) });
+  const e = setup({ gh: g });
+  assert.equal((await e.tap()).status, 200);
+  assert.equal(e.cardNow().post_hold.text, EDITED);
+  const b = e.stored();
+  b.decisions[0].post_hold.text = `${EDITED} (rewritten by a bot after approval)`;
+  e.write(b);
+  down = false;
+  await e.sweep();
+  assert.equal(g.posts().filter((p) => String(p.input).includes('rewritten')).length, 0, 'the changed text is never posted');
+  assert.equal(e.cardNow().post_hold.reason, 'returned');
+  assert.equal(e.cardNow().posted, undefined);
 });

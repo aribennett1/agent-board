@@ -9,7 +9,7 @@
 //     validator's own constants. Prefer `ab build <kind> --bot <name> [--pr N] [--ticket ROWS-N] [--topic words] [--worktree path] --raise < prose.json`:
 //     you write only the prose; it fills id, group, card_ref, sha, priority, tier, estimate, option ids and glance, and preflights with this lint.
 //     A refusal prints {"ok":false,"exit","error":{code,class,field,message,hint,retry},"errors":[...]} on stdout and every problem on stderr.
-//     Exit 2: fix every listed error in ONE retry; the next refusal of the same card wakes Grok Bot and posts Eric a short notice.
+//     Exit 2: fix every listed error in ONE retry; the next refusal of the same card wakes Grok Bot and logs it in the activity log (no notice to Eric).
 //     Exit 4 is terminal (answered, cleared, archived, identical resubmit, blocked card): do not retry and do not re-ask under another id;
 //     report with ab reply <id> "text" --status <working|done|waiting:eric>. --check lints only (exit 1), writes nothing, wakes nobody.
 //     optional --video <path to .mp4> (200 MB or smaller): copied into replies; a re-raise without --video keeps the stored video.
@@ -20,24 +20,31 @@
 //     post_text with answers_comment for a reply in a thread, or options:[{id:"post",label:"Post",post_text:"..."}] for a NEW top-level PR comment
 //     (a top-level post_text without answers_comment is refused by post_approval_fields); old cards with those options still work. Cards that edit an existing comment
 //     (current_text + post_text) are unchanged. If the post fails the card shows the error and stays open.
-//   ab build <push|undo-pass|decision|review|slack> --bot <name> [--pr N] [--repo R] [--ticket ROWS-N] [--topic words] [--worktree path | --sha S] [--flagged file] [--priority p] [--id id] [--raise] < prose.json
+//   ab build <undo-pass|decision|review|slack> --bot <name> [--pr N] [--repo R] [--ticket ROWS-N] [--topic words] [--worktree path | --sha S] [--flagged file] [--priority p] [--id id] [--raise] < prose.json
 //                                                      Builds a card from prose only and preflights it with the raise lint (every problem at once, structured,
 //                                                      exit 2, nothing written, nobody woken). --worktree reads the sha from git HEAD. --raise posts it via ab raise.
 //                                                      undo-pass: "let the undo check pass these hunks once and push <sha>", for a commit revert-check flags on
-//                                                      purpose (it cannot be stamped until Eric says yes, so it is not a push card). The hunks come from
+//                                                      purpose (it cannot be stamped until Eric says yes). The hunks come from
 //                                                      revert-check --json, run in --worktree (REVERT_CHECK, default /workspace/eric-skills/hooks/bin/revert-check)
 //                                                      or read from --flagged <file>; the question and options (Pass once and push / Hold) are fixed.
 //   ab undo-pass <sha>                              read-only: the hunks Eric passed once on <sha> (an undo-pass card he answered "Pass once and
 //                                                      push" in the app or chat) as {"ok","sha","passes":[{id,pr,group,sha,answered_at,answered_by,hunks}]}.
 //                                                      revert-check runs this and lets exactly those hunks through on exactly that commit.
-//   ab schema [push|undo-pass|decision|review|slack] [--json]     The one card schema: limits from the validator's constants, the prose you write, the
+//   ab schema [undo-pass|decision|review|slack] [--json]          The one card schema: limits from the validator's constants, the prose you write, the
 //                                                      fields the builder fills, and a built example that passes lint.
-//   ab say --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." (or --text - to read stdin) [--title "short complete line"] [--ref <card id, PR/ticket link, or wake item key>] [--next "1:15 PM ET"]
-//                                                      A STATEMENT: a bot's response that needs no answer, stored as a sidebar NOTIFICATION (the same notice
-//                                                      as ab notify, plus a title: --title (a complete line, 100 visible chars or fewer) or else the first sentence when it fits, else none; --ref is kept as its link: https, a card id, or a wake item key such as decision:<id>, pr:<repo>/<n>, prc:<repo>/<n>:<comment>; decision:<id> is stored as the bare id). Prints the
-//                                                      new notice id (id). Text lint like raise: required, 800 chars, 280 per paragraph, ticket/PR mentions as
-//                                                      markdown links. --options/--question and other raise-only flags exit 2. Never counts as waiting on Eric;
-//                                                      he dismisses it in the sidebar like any notice.
+//   ab say --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." (or --text - to read stdin) [--title "short complete line"] [--ref <card id, PR/ticket link, or wake item key>] [--answers <ask id>] [--next "1:15 PM ET"]
+//                                                      A STATEMENT. It becomes a sidebar NOTIFICATION only when it answers a question Eric asked: --answers <ask id>,
+//                                                      or his open free-text question on the --ref item (src/notices.ts eligibleAsk); then the text lint applies
+//                                                      (800 chars, 280 per paragraph, ticket/PR mentions as markdown links) and it prints the notice id. Anything else
+//                                                      (progress, "pushed", "reviewed", CI status, "raising a card") goes to the ACTIVITY LOG instead, exit 0, with
+//                                                      a completion record for the --ref item: {"ok":true,"posted":null,"channel":"activity","activity_id","completion_id"}.
+//                                                      --options/--question and other raise-only flags exit 2. Never counts as waiting on Eric.
+//   ab done <item key> --bot <name> --outcome <done|fixed|replied|waiting|not_needed|escalated|failed> [--sha S] [--url U] [--note "..."]
+//                                                      records structured completion evidence for a wake item (src/completion.ts). Nothing reaches Eric.
+//                                                      A claim only: pr-watch still needs GitHub state (passing check, thread reply) to close the item.
+//   ab activity [--bot B] [--pr repo#N] [--since ISO] [--limit N] [--json]
+//                                                      reads the activity log (newest first): routine work that is neither a card nor a notification.
+//   ab auth check|list|grant|revoke ...               persistent authorization (src/authorization.ts): see `ab auth --help`.
 //   ab assistant '<json>' | ab assistant < finding.json
 //                                                      posts an assistant finding or proposed bot change on the Dr. Assistant tab
 //                                                      (#assistant). Same title/context/question rules as raise, plus required
@@ -254,9 +261,9 @@
 //   ab brief '<json>' | ab brief < brief.json       stores a ticket brief on board.briefs[group]: {group, title, summary,
 //                                                      ticket?, svg?, pr_stand?, decisions?, gaps?, plan_link?, ticket_link?}.
 //                                                      Concise plain words and an optional diagram; never a raw ticket dump.
-//   ab push-card --bot <name> --pr N [--repo R] [--worktree <path>] [--base <ref>] [--priority p] [--id id] [--topic words] < prose.json
-//                                                      the one way a bot asks Eric to push a commit: hooks/bin/ci on the worktree's HEAD (no skip variables), then ab stamp,
-//                                                      then ab build push --raise; stops at the first failure with a structured error (step, errors[]). Do not run ab stamp by hand.
+//   ab push-card|ready-push --bot <name> --pr N [--repo R] [--worktree <path>] [--base <ref>]   checks, stamps and finds the authorization; raises no card
+//                                                      hooks/bin/ci on the worktree's HEAD (no skip variables), then ab stamp, then ab auth check; stops at the first failure
+//                                                      with a structured error (step, errors[]); on success prints the write-approval --authorization and push commands.
 //   ab stamp <group> <sha>                          records the stamped SHA for a group (push-OK and open undo-pass cards go stale when they differ).
 //   ab heads <group> <sha>                          records the current PR head SHA for a group.
 //   ab show <card> [--json] | ab thread <card>      prints the card's id, bot, title/status line, then each reply in order as
@@ -356,9 +363,14 @@ import { relatedForSupersede } from "../src/pr-comment-card.ts";
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
 import { backfillAnswers, closeReview, declinedHit, dismissCardRows, hiddenPendingRows, hydrateRows, isDeclinedRow, clearFailedPostOnReanchor, keepsApproved, migrateCards, rowVisibility, rowVisibilityLabel } from "../src/review-rows.ts";
 import { writeDecision } from "../src/review-decline.ts";
-import { adoptBot, boardOp, cliObserve, hashOf, instrumentCli, openTelemetryDb, setRefusalRule, telemetryDbPath, telemetryDisabled } from "../src/telemetry.ts";
+import { adoptBot, boardOp, cliObserve, hashOf, instrumentCli, openTelemetryDb, setRefusalRule, telemetryDbPath, telemetryDisabled, withTelemetryDb } from "../src/telemetry.ts";
 import { logEvent } from "../src/ticket-events.ts";
-import { NOTICE_TAIL, postNotice, postNoticeOnce } from "../src/notices.ts";
+import { NOTICE_TAIL, eligibleAsk, postNotice, postNoticeOnce } from "../src/notices.ts";
+import { priorRead, readArgsHash, rememberRead } from "../src/context-reads.ts";
+import { COMPLETION_OUTCOMES, isOutcome, recordCompletion } from "../src/completion.ts";
+import { listActivity, recordActivity } from "../src/activity.ts";
+import { activeAuthorizationFor, authorizationsFor, authorizeFromAnswer, grantAuthorization, recordAuthorizationUse, revokeAuthorization } from "../src/authorization.ts";
+import { attentionEvent } from "../src/attention-telemetry.ts";
 import { reportFailureDetached } from "../src/failure-hook.ts";
 import { confirmPost, postedLine } from "../src/bot-posts.ts";
 import { noticeTitle, noticeTitleError } from "../src/first-sentence.ts";
@@ -368,7 +380,7 @@ import { importQaFindings, parseQaEscape, parseQaFinding, parseQaRecord, parseQa
 import { turnHooks } from "../src/telemetry-turns.ts";
 import { sectionBytes, cardBlockBytes } from "../src/telemetry-exec.ts";
 import { migratePrNotes, parsePrNote, savePrNote } from "../src/pr-note.ts";
-import { afterError, allRaiseProblems, botOfKey, wokenBotOf, callerBot, fillAuthor, groupLinkError, optionsShapeError, lintRaise, sqlBoardIO, writeLog, writeRaise, ALLOWED, BOARD_BOTS, BULK_RE, EMPTY_BOARD, ID_RE, PRIORITIES, SAY_MAX, SAY_MIN_WORDS, assistantFieldError, bulkProblems, contextParaError, detailsError, detailsText, findingNumberOf, isBlank, isPerFindingReviewCard, isPriority, isPushCard, nonBlank, paragraphError, postApprovalError, priorityOf, raiseShapeError, rawTicketError, sameSha, sanitizeSvg, splitLongParagraphs, storedChecks, visibleLen, storedProblems, svgError, titleError, words } from "../src/raise-core.ts";
+import { afterError, allRaiseProblems, botOfKey, wokenBotOf, callerBot, fillAuthor, groupLinkError, optionsShapeError, lintRaise, sqlBoardIO, writeLog, writeRaise, ALLOWED, BOARD_BOTS, BULK_RE, EMPTY_BOARD, ID_RE, PRIORITIES, SAY_MAX, SAY_MIN_WORDS, assistantFieldError, bulkProblems, contextParaError, detailsError, detailsText, findingNumberOf, isBlank, isPerFindingReviewCard, isPriority, isPushCard, nonBlank, PUSH_CARD_RETIRED, paragraphError, postApprovalError, priorityOf, raiseShapeError, rawTicketError, sameSha, sanitizeSvg, splitLongParagraphs, storedChecks, visibleLen, storedProblems, svgError, titleError, words } from "../src/raise-core.ts";
 import { detailKeyOf, isItemKey, parseSayRef } from "../src/item-keys.ts";
 import { rulesMarkdown } from "../src/bot-rules.ts";
 import { raiseError } from "../src/card-errors.ts";
@@ -465,15 +477,15 @@ const strikeFile = () => {
   return strikeFileFor(bot && BOARD_BOTS.has(bot) ? bot : ANON_CALLER);
 };
 // Bounded retries (Eric, Dec 10 2026 10:20 AM ET; q2 "Both of us"): a card gets ONE quiet refusal. The refusal lists every problem on the card
-// (allRaiseProblems), so one correction fixes the lot. The next refusal of the same card by the same bot wakes Grok Bot to fix it and posts Eric
-// a short notice, and then the card is blocked: later failing tries of it are refused at once (card_blocked, exit 4) with no new wake or notice,
+// (allRaiseProblems), so one correction fixes the lot. The next refusal of the same card by the same bot wakes Grok Bot to fix it and writes
+// an activity-log row, and then the card is blocked: later failing tries of it are refused at once (card_blocked, exit 4) with no new wake or notice,
 // until a try passes or STRIKE_MS goes by. A terminal refusal (answered, cleared, archived) is quiet the first time and never invites a new id.
 // AB_LEGACY_STRIKES=1 restores the Dec 7-8 rules (up to 3 quiet strikes while each names a new rule or a shorter length); rollback only.
 const LEGACY_STRIKES = process.env.AB_LEGACY_STRIKES === "1";
 const MAX_QUIET_STRIKES = LEGACY_STRIKES ? 3 : 1;
 // A refusal that is the answer, not a mistake to fix: never a strike, a Grok Bot wake or a notice to Eric (a CI-status notice with nothing to tell him: keep waiting).
-const NEVER_WAKE_RULES = new Set(["ci_status_notice"]);
-const TERMINAL_RULES = new Set(["answered", "answered_note_unchanged", "cleared", "archived", "identical_resubmit", "duplicate_question", "already_sent"]);
+const NEVER_WAKE_RULES = new Set(["ci_status_notice", "push_card_retired"]);
+const TERMINAL_RULES = new Set(["push_card_retired", "answered", "answered_note_unchanged", "cleared", "archived", "identical_resubmit", "duplicate_question", "already_sent"]);
 // (legacy) A length refusal retried shorter but still over counted as progress, not a repeat (Dec 8 2026 8:22 AM and 10:24 AM ET).
 const lengthOf = (msg) => {
   const ns = [...String(msg ?? "").matchAll(/\b(?:is|paragraph of) (\d+) visible char(?:s|acters)\b/g)].map((m) => Number(m[1]));
@@ -520,10 +532,24 @@ const refusedBefore = (h) => {
   try { const f = hashesFile(); if (!f || !freshFile(f)) return false; return fs.readFileSync(f, "utf8").split("\n").some((l) => l.split(" ")[1] === h && Date.now() - Date.parse(l.split(" ")[0]) < STRIKE_MS); } catch { return false; }
 };
 if (!CHECK_ONLY) process.on("exit", (c) => { if (c === 0) { try { for (const f of [strikeFile(), strikeFileFor(ANON_CALLER)]) if (f) for (const x of [f, f + ".blocked", f + ".hashes"]) fs.rmSync(x, { force: true }); } catch { /* ignore */ } } });
-const QUIET_TAIL = "First refusal of this card: fix every error listed above in ONE retry now. Nobody was woken or pinged; the next refusal of this card wakes Grok Bot to fix it and posts Eric a short notice.";
+// Card construction attempts (spec sec. 15 F): one card.attempt event per raise-family try, keyed by a lineage (bot + card id) so retries
+// chain: attempt number, whether the input changed since the last try, identical repeats, rule and category, and the final outcome.
+// The nested ab build -> ab raise call nests through AB_TELEMETRY_PARENT (src/telemetry.ts). Observational only.
+function cardAttempt(outcome, rule = null, errs = null) {
+  try {
+    if (!LINT_CMDS.includes(cmd) || !strikeItem || CHECK_ONLY) return;
+    const who = process.env.AGENT_BOT?.trim() || ANON_CALLER || "unknown";
+    const lineage = createHash("sha256").update(who + "\0" + strikeItem).digest("hex").slice(0, 16);
+    const prev = withTelemetryDb((db) => db.prepare("SELECT json_extract(meta, '$.payload_hash') AS h, json_extract(metrics, '$.attempt') AS n FROM events WHERE source = 'board_mutation' AND kind = 'card.attempt' AND occurred_at > ? AND json_extract(meta, '$.lineage') = ? ORDER BY occurred_at DESC LIMIT 1").get(new Date(Date.now() - STRIKE_MS).toISOString(), lineage)) ?? null;
+    const n = (prev?.n ?? 0) + 1;
+    attentionEvent("card.attempt", { outcome, meta: { lineage, card: strikeItem.slice(0, 120), cmd, rule, category: errs?.[0]?.category ?? (rule ? raiseError(rule, "").category : null), codes: errs ? [...new Set(errs.map((e) => e.code))].slice(0, 12) : null, payload_hash: payloadHash, prev_payload_hash: prev?.h ?? null, input_changed: prev ? prev.h !== payloadHash : null, identical_repeat: !!prev && !!payloadHash && prev.h === payloadHash }, metrics: { attempt: n, errors: errs?.length ?? 0 } });
+  } catch { /* observational */ }
+}
+if (!CHECK_ONLY) process.on("exit", (c) => { if (c === 0 && RAISE_CMDS.includes(cmd)) cardAttempt("ok"); });
+const QUIET_TAIL = "First refusal of this card: fix every error listed above in ONE retry now. Nobody was woken or pinged; the next refusal of this card wakes Grok Bot to fix it and logs it in the activity log.";
 const NEVER_WAKE_QUIET = "Nobody was woken or pinged. Nothing to tell Eric: keep waiting.";
 const TERMINAL_QUIET = "Nobody was woken or pinged; raising this id again wakes Grok Bot.";
-const BLOCKED_MSG = (id) => "card_blocked: " + (id ?? "this " + cmd) + " was refused twice, so Grok Bot was woken to fix it and Eric has a short notice. " + TERMINAL_TAIL;
+const BLOCKED_MSG = (id) => "card_blocked: " + (id ?? "this " + cmd) + " was refused twice, so Grok Bot was woken to fix it (logged in the activity log). " + TERMINAL_TAIL;
 // The refusal text names every other problem on the same card, so ONE retry fixes the lot (allRaiseProblems in src/raise-core.ts).
 let raiseDraft = null;
 function otherRaiseProblems(rule, msg) {
@@ -554,6 +580,7 @@ const die = (code, msg, rule) => {
     const errs = errors ?? [raiseError(tag, String(msg).replace(/^NOT POSTED: /, ""))];
     cliObserve({ meta: { error_class: errs[0].class, error_field: errs[0].field, card_blocked: true, payload_hash: payloadHash ?? undefined } });
     rememberRefusedPayload();
+    cardAttempt("blocked", tag, errs);
     console.error("ab: " + msg + "\nab: " + BLOCKED_MSG(strikeItem));
     console.log(JSON.stringify({ ok: false, exit: 4, error: raiseError("card_blocked", BLOCKED_MSG(strikeItem)), errors: errs }));
     process.exit(4);
@@ -562,7 +589,8 @@ const die = (code, msg, rule) => {
   const quiet = !!tag && (NEVER_WAKE_RULES.has(tag) || ((code === 2 || TERMINAL_RULES.has(tag)) && firstLintStrike(tag, msg, [tag, ...others.map(([r]) => r)])));
   if (tag) setRefusalRule(tag);
   // Deterministic refusal facts for telemetry (class, field path, quiet first strike or escalation, payload hash): no message text.
-  if (errors) cliObserve({ meta: { error_class: errors[0].class, error_field: errors[0].field, error_count: errors.length, escalated: !!rule && !quiet, payload_hash: payloadHash ?? undefined } });
+  if (errors) cliObserve({ meta: { error_class: errors[0].class, error_category: errors[0].category, error_field: errors[0].field, error_count: errors.length, escalated: !!rule && !quiet, payload_hash: payloadHash ?? undefined } });
+  if (tag) cardAttempt(TERMINAL_RULES.has(tag) ? "terminal" : quiet ? "refused" : "escalated", tag, errors ?? [raiseError(tag, String(msg))]);
   if (rule && !quiet) refusalWake(msg, rule);
   if (raiseFamily && rule !== "unstamped_commit") rememberRefusedPayload();   // unstamped_commit depends on the board's stamp, not the payload: the same payload is right after ab stamp
   console.error("ab: " + msg);
@@ -1074,12 +1102,13 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
 } else if (cmd === "say" || cmd === "notify") {
   const sayCmd = cmd; // notify is an alias of say: one code path
   if (CHECK_ONLY) args.splice(args.indexOf("--check"), 1);
-  // ab say|notify --bot <name> --text "..." [--ref <card id, PR/ticket link, or wake item key>] [--next "1:15 PM ET"]: a bot's response that needs no answer, stored as a sidebar
-  // NOTIFICATION (the same ui_notifications row and lifecycle as ab notify, plus a title when one fits). Never a card, never waits on Eric.
+  // ab say|notify --bot <name> --text "..." [--ref <card id, PR/ticket link, or wake item key>] [--answers <ask id>] [--next "1:15 PM ET"]: a bot's
+  // statement that needs no answer. A NOTIFICATION only when it answers a question Eric asked (src/notices.ts); otherwise an activity-log row
+  // (plus a completion record for its --ref). Never a card, never waits on Eric.
   const NO_QUESTION = ["--options", "--option", "--question", "--multi", "--multiSelect", "--allow-custom", "--priority", "--what-happens-after", "--context"];
   for (const a of args) if (NO_QUESTION.includes(a.split("=")[0])) dieRefuse(2, sayCmd + ": " + a.split("=")[0] + " is not allowed: a statement has no options and no question (use ab raise to ask Eric something)", "say_has_question");
   // A flag given twice left the second copy behind as "unexpected argument --text", which hid the cause (Grok Bot notify refused, Dec 2 2026 11:08 AM ET). Name it.
-  for (const f of ["--bot", "--text", "--title", "--ref", "--link", "--next"]) { const n = args.filter((a) => a === f).length; if (n > 1) dieRefuse(2, sayCmd + ": " + f + " was given " + n + " times; pass it once (put the whole message in ONE --text, or --text - with a quoted heredoc)", "say_usage"); }
+  for (const f of ["--bot", "--text", "--title", "--ref", "--link", "--next", "--answers"]) { const n = args.filter((a) => a === f).length; if (n > 1) dieRefuse(2, sayCmd + ": " + f + " was given " + n + " times; pass it once (put the whole message in ONE --text, or --text - with a quoted heredoc)", "say_usage"); }
   const sayBot = flag(args, "--bot") ?? callerBot(), sayNext = flag(args, "--next");
   let sayTitle = flag(args, "--title");
   // --text - reads the text from stdin (a quoted heredoc: --text - <<'EOF'), so long text never rides in a shell variable that can arrive empty (Engineer say_no_text twice, Dec 1 2026 6 PM).
@@ -1087,6 +1116,9 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (sayText === "-") { try { sayText = fs.readFileSync(0, "utf8"); } catch { sayText = ""; } }
   let sayRef = flag(args, "--ref");
   const sayLink = flag(args, "--link");
+  // --answers <ask id>: the question of Eric's this answers. Only such a statement becomes a notification (src/notices.ts eligibleAsk);
+  // without it the board finds his open question on the --ref item itself, and anything else goes to the activity log.
+  const sayAnswers = flag(args, "--answers");
   if (sayLink !== undefined) { if (sayRef !== undefined) dieRefuse(2, sayCmd + ": give --ref or --link, not both", "say_usage"); sayRef = sayLink; }
   // Strikes count per --ref, like raise counts per card: Engineer posting a batch of statements on different PRs with one shared slip
   // (placeholder card ids as --ref on #2024, #1838, #2103) woke triage on the 2nd though each retry posted 13s later (Dec 8 2026 7:59 AM ET).
@@ -1096,15 +1128,18 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   adoptBot(sayBot);
   // An empty --text usually means an unset shell variable (--text "$MSG"): Engineer say refused, argv 77 bytes, Dec 1 2026 6 PM. Say so, so the retry fixes the cause.
   if (typeof sayText !== "string" || !sayText.trim()) dieRefuse(2, sayCmd + ": --text is required (what you want Eric to know)" + (typeof sayText === "string" ? "; it arrived empty, likely an unset or empty shell variable. Write it inline in single quotes, or pass --text - with a quoted heredoc: ab say --bot <name> --text - <<'EOF' (text) EOF" : ""), "say_no_text");
-  // A CI-status notice that names no failing check (queued, pending, "not failed", waiting for a runner) tells Eric nothing: src/ci-status-notice.ts.
-  if (ciStatusOnly(sayText, sayTitle)) { refusalErrors = [raiseError("ci_status_notice", sayCmd + ": " + CI_STATUS_MESSAGE)]; dieRefuse(2, sayCmd + ": " + CI_STATUS_MESSAGE + ". Nothing to tell Eric: keep waiting.", "ci_status_notice"); }
+  // A CI-status line (queued, pending, "not failed") is CI progress: it goes to the activity log like any statement nobody asked for (no refusal).
+  const ciOnly = ciStatusOnly(sayText, sayTitle);
+  // Only a statement that reaches Eric (an answer to his question) is held to the reading rules below; an activity-log line is kept as written.
+  const rawRefKey = typeof sayRef === "string" && sayRef ? (isItemKey(sayRef) ? sayRef : /^https?:/.test(sayRef) ? null : "decision:" + sayRef.replace(/^decision:/, "")) : null;
+  const toEric = !("reason" in eligibleAsk(sql(), { bot: sayBot, answers: sayAnswers ?? null, link: sayRef ?? null, itemKey: rawRefKey }));
   // Bare ticket ids and PR numbers are linked here, not refused: a PR number takes the --ref's repo, else rows-backend (Dec 1 2026 Engineer refusal).
   // An over-long prose paragraph is split at sentence ends, not refused (Engineer say refused for 294 chars, Dec 1 2026), same as raise context.
   const text = splitLongParagraphs(linkBarePrs(linkBareTickets(fenceBareCode(sayText.trim())), refRepo(sayRef ?? sayLink) ?? "rows-backend"));
-  if (visibleLen(text) > SAY_MAX) dieRefuse(2, sayCmd + ": text is " + visibleLen(text) + " visible chars; keep it to " + SAY_MAX + " or fewer, in short paragraphs or bullets", "say_too_long");
+  if (toEric && visibleLen(text) > SAY_MAX) dieRefuse(2, sayCmd + ": text is " + visibleLen(text) + " visible chars; keep it to " + SAY_MAX + " or fewer, in short paragraphs or bullets", "say_too_long");
   const para = paragraphError(text, "text");
-  if (para) dieRefuse(2, sayCmd + ": " + para, "long_paragraph");
-  if (words(text).length < SAY_MIN_WORDS) dieRefuse(2, sayCmd + ": text needs at least " + SAY_MIN_WORDS + " plain words besides ids", "say_too_short");
+  if (toEric && para) dieRefuse(2, sayCmd + ": " + para, "long_paragraph");
+  if (toEric && words(text).length < SAY_MIN_WORDS) dieRefuse(2, sayCmd + ": text needs at least " + SAY_MIN_WORDS + " plain words besides ids", "say_too_short");
   // Bare ticket ids and PR numbers in --title are linked like the text, not refused (Engineer say refused ticket_link for a bare #2016 in the title, Dec 1 2026 8 PM).
   if (typeof sayTitle === "string" && sayTitle.trim()) sayTitle = linkBarePrs(linkBareTickets(sayTitle.trim()), refRepo(sayRef ?? sayLink) ?? "rows-backend");
   if (sayTitle !== undefined) {
@@ -1114,7 +1149,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   }
   if (sayNext !== undefined && !nonBlank(sayNext)) dieRefuse(2, sayCmd + ": --next, if given, cannot be blank", "say_bad_next");
   const linkErr = cardTicketLinkError({ text, ...(sayTitle !== undefined ? { title: sayTitle.trim() } : {}) });
-  if (linkErr) dieRefuse(2, sayCmd + ": " + linkErr, "ticket_link");
+  if (toEric && linkErr) dieRefuse(2, sayCmd + ": " + linkErr, "ticket_link");
   let storedRef = sayRef ?? null;
   if (sayRef !== undefined) {
     const parsed = parseSayRef(sayRef);
@@ -1153,14 +1188,85 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   refuseHiddenCardIds(sayCmd, f.b, sayText, sayTitle);
   const at = new Date().toISOString();
   const title = noticeTitle(text, sayTitle) || null;
-  let id;
+  let out;
   try {
-    id = postNotice(sql(), { bot: sayBot, text, link: storedRef, title, next_update: sayNext === undefined ? null : sayNext.trim(), at }).id;
+    out = postNotice(sql(), { bot: sayBot, text, link: storedRef, title, next_update: sayNext === undefined ? null : sayNext.trim(), at, answers: sayAnswers ?? null, itemKey: storedRef && isItemKey(storedRef) ? storedRef : storedRef && !/^https?:/.test(storedRef) ? "decision:" + storedRef : null, kind: "bot.statement", ...(ciOnly ? { category: "ci" } : {}) });
   } catch (e) { die(6, "NOT POSTED: the notice could not be written (" + String(e?.message ?? e).slice(0, 200) + ")", "not_posted"); }
+  if (sayAnswers && out.channel === "activity") dieRefuse(2, sayCmd + ": --answers " + sayAnswers + " is not an open question of Eric's (" + out.reason + "); the statement was kept in the activity log only", "bad_answers");
+  if (out.channel === "activity") {
+    // Not an answer to Eric: an activity-log row plus, for a wake item or card, a structured completion record (what pr-watch and
+    // rewake read as this bot's claim; objective GitHub state still decides resolution). The log row keeps ref and text so the
+    // existing proof readers (pr-watch commentSaid, rewake) see it exactly as before.
+    const itemKey = storedRef && (isItemKey(storedRef) ? storedRef : !/^https?:/.test(storedRef) ? "decision:" + storedRef : null);
+    const completion_id = itemKey || storedRef ? recordCompletion(sql(), { itemKey: itemKey ?? storedRef, bot: sayBot, outcome: "done", source: "say", evidence: { activity_id: out.activity_id, ...(storedRef && /^https?:/.test(storedRef) ? { url: storedRef } : {}) }, at }) : null;
+    log({ op: "say", as: sayCmd, id: null, activity_id: out.activity_id, kind: "activity", ref: storedRef, text: text.slice(0, 2000) });
+    console.error("LOGGED activity " + out.activity_id + " " + at + " (not a notification: " + out.reason + ")");
+    console.log(JSON.stringify({ ok: true, posted: null, channel: "activity", activity_id: out.activity_id, completion_id, reason: out.reason, bot: sayBot, ref: storedRef, created_at: at, note: "Logged to the activity log, not shown to Eric: only an answer to a question he asked (--answers <ask id>, or his open question on the --ref item) becomes a notification. Cards are for decisions." }));
+    process.exit(0);
+  }
+  const id = out.id;
   const posted = confirmed("notice", id, sayBot, at);
-  log({ op: "say", as: sayCmd, id, kind: "notice" });
+  log({ op: "say", as: sayCmd, id, kind: "notice", answers: out.ask_id });
   announce(posted);
   console.log(JSON.stringify({ ok: true, posted, id, bot: sayBot, title, text, ref: storedRef, link: storedRef, next_update: sayNext === undefined ? null : sayNext.trim(), created_at: at }));
+} else if (cmd === "done") {
+  // ab done <item key> --bot <name> --outcome <...> [--sha S] [--url U] [--note "..."]: structured completion evidence (src/completion.ts). Never a notice.
+  const doneBot = flag(args, "--bot") ?? callerBot(), outcome = flag(args, "--outcome"), sha = flag(args, "--sha"), url = flag(args, "--url"), note = flag(args, "--note");
+  const key = args[0];
+  if (!key || args.length > 1) die(2, "usage: ab done <item key> --bot <name> --outcome <" + COMPLETION_OUTCOMES.join("|") + "> [--sha S] [--url U] [--note \"...\"]");
+  if (!BOARD_BOTS.has(doneBot)) die(2, "done: --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> is required", doneBot === undefined ? "no_bot" : "bad_bot");
+  adoptBot(doneBot);
+  if (!isOutcome(outcome)) die(2, "done: --outcome must be one of " + COMPLETION_OUTCOMES.join(", "), "bad_outcome");
+  const parsed = parseSayRef(key);
+  if (parsed.kind === "bad") die(2, "done: " + key + " is not a wake item key, card id or https link", "bad_ref");
+  const itemKey = parsed.kind === "item" ? parsed.key : parsed.kind === "card" ? "decision:" + parsed.id : parsed.stored;
+  const at = new Date().toISOString();
+  const id = recordCompletion(sql(), { itemKey, bot: doneBot, outcome, sha: sha ?? null, evidence: { ...(url ? { url } : {}), ...(note ? { note: String(note).slice(0, 500) } : {}) }, source: "bot", at });
+  recordActivity(sql(), { kind: "completion." + outcome, category: "completion", bot: doneBot, itemKey, text: note ? String(note).slice(0, 2000) : null, data: { completion_id: id, ...(sha ? { sha } : {}), ...(url ? { url } : {}) }, at });
+  log({ op: "done", key: itemKey, outcome, completion_id: id });
+  console.log(JSON.stringify({ ok: true, id, item_key: itemKey, outcome, created_at: at }));
+} else if (cmd === "activity") {
+  // ab activity [--bot B] [--pr repo#N] [--since ISO] [--limit N] [--json]: the activity log, newest first (read-only).
+  const lim = flag(args, "--limit"), json = args.includes("--json");
+  const rows = listActivity(sql(), { bot: flag(args, "--bot"), pr: flag(args, "--pr"), since: flag(args, "--since"), limit: lim ? Number(lim) : 30 });
+  if (json) console.log(JSON.stringify({ ok: true, rows }));
+  else for (const r of rows) console.log(r.at + "  " + r.template + (r.text ? "\n    " + String(r.text).replace(/\s+/g, " ").slice(0, 200) : ""));
+} else if (cmd === "auth") {
+  // ab auth check|list|grant|revoke: persistent authorization (src/authorization.ts). A new sha never invalidates it.
+  const sub = args.shift();
+  const pr = flag(args, "--pr"), repo = flag(args, "--repo"), ticket = flag(args, "--ticket"), branch = flag(args, "--branch"), workItem = flag(args, "--work-item");
+  const q = { repo: repo ?? null, pr: pr ? Number(String(pr).replace(/^#/, "")) : null, ticket: ticket ?? null, branch: branch ?? null, workItem: workItem ?? null };
+  const AUTH_USAGE = "usage: ab auth check --pr N [--repo R] [--ticket ROWS-N] [--branch B] | ab auth list [--pr N] [--ticket T] [--all] | ab auth grant --bot \"Grok Bot\" --source <ref> --quote \"Eric's words\" --said-at ISO --scope \"what\" [--pr N --repo R] [--ticket T] [--branch B] [--work-item K] | ab auth revoke <id> --reason \"...\"";
+  if (sub === "check") {
+    const a = activeAuthorizationFor(sql(), q);
+    if (!a) { attentionEvent("auth.missing", { refs: [q.pr ? "pr:" + (q.repo ?? "rows-backend") + "/" + q.pr : null, q.ticket, q.branch], outcome: "no_authorization", meta: { ...q } }); console.log(JSON.stringify({ ok: false, rule: "no_authorization", hint: "No active authorization covers this PR, ticket or branch. Standing fix kinds use write-approval --standing; a behavior change outside an approved plan or decision needs a decision card (ab build decision)." })); process.exit(3); }
+    console.log(JSON.stringify({ ok: true, authorization: a }));
+  } else if (sub === "list") {
+    const all = args.includes("--all");
+    const rows = q.pr || q.ticket || q.branch || q.workItem ? authorizationsFor(sql(), q, { all }) : sql().prepare("SELECT * FROM authorizations " + (all ? "" : "WHERE status = 'active' ") + "ORDER BY granted_at DESC LIMIT 100").all();
+    console.log(JSON.stringify({ ok: true, authorizations: rows }));
+  } else if (sub === "grant") {
+    // Eric's chat words (the bot he talks to records them, like write-approval --eric-yes). Board answers grant automatically.
+    const gBot = flag(args, "--bot") ?? callerBot(), source = flag(args, "--source"), quote = flag(args, "--quote"), saidAt = flag(args, "--said-at"), scope = flag(args, "--scope");
+    if (gBot !== "Grok Bot") die(2, "auth grant: only Grok Bot records Eric's chat words (--bot \"Grok Bot\"); his board answers grant automatically", "bad_bot");
+    if (!nonBlank(source) || !nonBlank(quote) || !nonBlank(saidAt) || !nonBlank(scope) || Number.isNaN(Date.parse(saidAt))) die(2, "auth grant: " + AUTH_USAGE);
+    if (!q.pr && !q.ticket && !q.branch && !q.workItem) die(2, "auth grant: name what it covers: --pr, --ticket, --branch or --work-item");
+    const a = grantAuthorization(sql(), { sourceKind: "eric_words", sourceId: source, quote, grantedAt: new Date(saidAt).toISOString(), scope, ...q, createdBy: gBot });
+    log({ op: "auth-grant", id: a.id });
+    console.log(JSON.stringify({ ok: true, authorization: a }));
+  } else if (sub === "revoke") {
+    const id = args[0], reason = flag(args, "--reason");
+    if (!id || !nonBlank(reason)) die(2, "auth revoke: " + AUTH_USAGE);
+    const ok = revokeAuthorization(sql(), id, { reason });
+    log({ op: "auth-revoke", id });
+    console.log(JSON.stringify({ ok, id }));
+  } else if (sub === "use") {
+    // hooks/bin/write-approval and push record each use: ab auth use <id> --action push --sha S --outcome minted|pushed|refused
+    const id = args[0], action = flag(args, "--action"), sha = flag(args, "--sha"), outcome = flag(args, "--outcome");
+    if (!id || !nonBlank(action) || !nonBlank(outcome)) die(2, "usage: ab auth use <id> --action push --sha S --outcome <minted|pushed|refused> [--pr N] [--branch B]");
+    recordAuthorizationUse(sql(), { authId: id, action, sha: sha ?? null, repo: q.repo, pr: q.pr, branch: q.branch, outcome });
+    console.log(JSON.stringify({ ok: true }));
+  } else { console.log(AUTH_USAGE); process.exit(sub === "--help" || sub === "help" ? 0 : 2); }
 } else if (cmd === "note") {
   if (CHECK_ONLY) args.splice(args.indexOf("--check"), 1);
   // ab note <id> --title ... --bot ... [--body ...|stdin]: a general note on the Notes tab (src/page-notes.ts). Never a card, never waits on Eric.
@@ -1234,7 +1340,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   d.updated_at = new Date().toISOString(); d.answer = a; clearNote(d); save(f, f.b);
   const live = await waitServed((b) => b.decisions.some((x) => x.id === id && x.answer));
   log({ op: "answer", id, by, live });
-  console.log(JSON.stringify({ ok: true, status: "answered", live, answer: a }));
+  const auth = authorizeFromAnswer(sql(), d, at);
+  console.log(JSON.stringify({ ok: true, status: "answered", live, answer: a, ...(auth ? { authorization: auth.id } : {}) }));
 } else if (cmd === "clear") {
   const reason = flag(args, "--reason"); const id = args[0];
   if (!id || !reason) die(2, "usage: ab clear <id> --reason \"why\"");
@@ -1734,7 +1841,9 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   f.b.asks = [...asks, a].sort((x, y) => (x.at < y.at ? -1 : x.at > y.at ? 1 : 0)).slice(-1000);
   const u = save(f, f.b); const live = await waitServed((b) => b.updated_at === u);
   log({ op: "ask", id: a.id, key: a.item_key, kind: a.kind, settled });
-  console.log(JSON.stringify({ ok: true, live, id: a.id, key: a.item_key, kind: a.kind, settled }));
+  // His answer on a decision or plan card about a PR or ticket authorizes the approved work through push (src/authorization.ts).
+  const auth = settled && !noted ? authorizeFromAnswer(sql(), f.b.decisions.find((x) => x.id === p.decision_id), a.at) : null;
+  console.log(JSON.stringify({ ok: true, live, id: a.id, key: a.item_key, kind: a.kind, settled, ...(auth ? { authorization: auth.id } : {}) }));
 } else if (cmd === "split-context") {
   // ab split-context [--dry-run]: moves a leading context story ("What this PR adds", "The gap", ...) out of every open
   // drafted comment's body into its context field, so only the ask is posted. Unclear shapes are left. Safe to rerun.
@@ -2245,6 +2354,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   }
   if (cmd === "check" && problems.length) process.exit(1);
 } else if (cmd === "context") {
+  const readSha = readArgsHash(args), invocation = process.env.CURSOR_REQUEST_ID?.trim() || null, fresh = args.includes("--fresh");
+  if (fresh) args.splice(args.indexOf("--fresh"), 1);
   const bot = flag(args, "--bot") ?? process.env.AGENT_BOT;
   const intFlag = (name) => { const v = flag(args, name); if (v === undefined) return undefined; const n = Number(v); if (!Number.isInteger(n) || n < 1) die(2, "context: " + name + " must be a positive integer"); return n; };
   const last = intFlag("--last"), clipN = intFlag("--clip"), asksN = intFlag("--asks"), page = intFlag("--page") ?? 1;
@@ -2269,9 +2380,12 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   } else r = buildContext(b, o);
   const rev = contextRev(r.text);
   const mode = cardId !== undefined ? "card" : full ? "full" : "clipped";
-  if (since !== undefined && since === rev && page === 1) {
-    console.log("ab context: unchanged since rev " + rev + ". Nothing new for " + bot + ". Drop --since to print the view again.");
-    cliObserve({ meta: { mode, unchanged: true, page, reason: full ? reason : null, mark: false }, metrics: { returned_bytes: 0, full_bytes: Buffer.byteLength(r.text) } });
+  // The same read again in this invocation with the same rev gets the unchanged line too (src/context-reads.ts); --fresh prints it again.
+  const prior = fresh ? null : priorRead(sql(), invocation, readSha);
+  if ((since !== undefined && since === rev && page === 1) || (prior === rev && since === undefined)) {
+    const auto = !(since !== undefined && since === rev);
+    console.log("ab context: unchanged since rev " + rev + ". Nothing new for " + bot + "." + (auto ? " You already read this view in this run; pass --fresh to print it again." : " Drop --since to print the view again."));
+    cliObserve({ meta: { mode, unchanged: true, auto_unchanged: auto, requested_rev: since ?? null, returned_rev: rev, page, reason: full ? reason : null, mark: false }, metrics: { returned_bytes: 0, full_bytes: Buffer.byteLength(r.text) } });
     process.exit(0);
   }
   const pages = paginate(r.text, PAGE_BYTES - 400);
@@ -2280,7 +2394,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const again = ["ab context --bot " + JSON.stringify(bot).slice(1, -1), ...(cardId !== undefined ? ["--card", cardId] : []), ...(full ? ["--full", "--reason", JSON.stringify(reason)] : [])].join(" ");
   const foot = pages.length > 1 ? (page < pages.length ? "\n(page " + page + " of " + pages.length + "; next: " + again + " --page " + (page + 1) + ")" : "\n(page " + page + " of " + pages.length + ", the last)") : "";
   console.log(shownText + foot + "\nrev " + rev + " (ab context ... --since " + rev + " prints only \"unchanged\" if nothing changed)");
-  { const sec = sectionBytes(shownText); cliObserve({ meta: { mode, page, pages: pages.length, reason: full ? reason : null, unchanged: false, section_names: sec.names, section_bytes: sec.bytes, last: last ?? null, clip: clipN ?? null, asks: asksN ?? null, mark: !noMark }, metrics: { returned_bytes: Buffer.byteLength(shownText), full_bytes: Buffer.byteLength(r.text), records_read_keys: r.read_keys.length, records_open_cards: (b.decisions ?? []).filter((d) => isOpen(d, b)).length, ...cardBlockBytes(shownText) } }); }
+  rememberRead(sql(), invocation, readSha, rev);
+  { const sec = sectionBytes(shownText); cliObserve({ meta: { mode, page, pages: pages.length, reason: full ? reason : null, unchanged: false, requested_rev: since ?? null, returned_rev: rev, identical_in_invocation: prior === rev, section_names: sec.names, section_bytes: sec.bytes, last: last ?? null, clip: clipN ?? null, asks: asksN ?? null, mark: !noMark }, metrics: { returned_bytes: Buffer.byteLength(shownText), full_bytes: Buffer.byteLength(r.text), records_read_keys: r.read_keys.length, records_open_cards: (b.decisions ?? []).filter((d) => isOpen(d, b)).length, ...cardBlockBytes(shownText) } }); }
   // Only what this page showed counts as read: a message on a later page stays NEW.
   if (!noMark) for (const k of r.read_keys) if (pages.length === 1 || shownText.includes(k.startsWith("decision:") ? "• " + k.slice(9) + " " : " " + k)) markRead(k);
 } else if (cmd === "decisions") {
@@ -2470,6 +2585,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   // A refused build goes through die like a raise: one quiet correction per card, then terminal (exit 4), so it is never an open loop.
   strikeItem = idFlag ?? ["build", kind, prS ?? ticket ?? topic ?? ""].join("-");
   const bail = (errors) => { refusalErrors = errors; die(2, errors.map((e) => "[" + e.code + "] " + e.field + ": " + e.message).join("\nab: "), errors[0].code); };
+  if (kind === "push") bail([raiseError("push_card_retired", "build push: " + PUSH_CARD_RETIRED)]);
   if (!BUILD_KINDS.includes(kind)) bail([raiseError("usage_build", "usage: ab build <" + BUILD_KINDS.join("|") + "> --bot <name> [--pr N] [--repo R] [--ticket ROWS-N] [--topic words] [--worktree path | --sha S] [--priority p] [--id id] [--raise] < prose.json")]);
   if (!BOARD_BOTS.has(bot)) bail([raiseError("no_bot", "build: --bot must be " + [...BOARD_BOTS].join(", "))]);
   if (prS !== undefined && !/^#?\d+$/.test(prS)) bail([raiseError("missing_group", "build: --pr must be a PR number")]);
@@ -2500,13 +2616,13 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (!doRaise) { console.log(JSON.stringify({ ok: true, card: built.card }, null, 2)); process.exit(0); }
   const r = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "raise", "--bot", bot], { input: JSON.stringify(built.card), stdio: ["pipe", "inherit", "inherit"], env: process.env });
   process.exit(r.status ?? 1);
-} else if (cmd === "push-card") {
-  // ab push-card --bot <name> --pr N [--repo R] [--worktree <path>] [--base <ref>] [--priority p] [--id id] [--topic words] < prose.json
-  // The one way a bot asks Eric to push a commit: hooks/bin/ci (every skip variable removed) on HEAD of the worktree, then ab stamp, then ab build push --raise,
-  // stopping at the first failure with {"ok":false,"exit","step","error","errors"} (src/push-card.ts). A bad card is found before the checks run.
+} else if (cmd === "push-card" || cmd === "ready-push") {
+  // ab push-card|ready-push --bot <name> --pr N [--repo R] [--worktree <path>] [--base <ref>]: hooks/bin/ci (every skip variable removed) on HEAD of
+  // the worktree, then ab stamp, then ab auth check. No card is raised (push cards are retired: src/push-card.ts). Stops at the first failure with
+  // {"ok":false,"exit","step","error","errors"}; on success prints the authorization and the write-approval + push commands that finish it.
   const take = (n) => flag(args, n);
   const bot = take("--bot") ?? callerBot(), prS = take("--pr"), repo = take("--repo"), worktree = take("--worktree") ?? process.cwd(), base = take("--base");
-  const priority = take("--priority"), id = take("--id"), topic = take("--topic");
+  for (const legacy of ["--priority", "--id", "--topic"]) take(legacy);
   const stop = (step, exit, errors) => { console.error("ab: push-card stopped at " + step + ": " + errors[0].message); console.log(JSON.stringify({ ok: false, exit, step, error: errors[0], errors })); process.exit(exit); };
   if (args.length) stop("usage", 2, [raiseError("usage_build", PUSH_CARD_USAGE)]);
   if (!BOARD_BOTS.has(bot)) stop("usage", 2, [raiseError("no_bot", "push-card: --bot must be " + [...BOARD_BOTS].join(", "))]);
@@ -2515,12 +2631,11 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     const r = spawnSync(c, a, { cwd: o.cwd, input: o.input, env: o.env ?? process.env, encoding: "utf8", stdio: o.show ? ["ignore", 2, 2] : "pipe", maxBuffer: 64 << 20 });
     return { status: r.status, stdout: r.stdout ?? "", stderr: (r.stderr ?? "") + (r.error ? String(r.error.message) : "") };
   };
-  const prose = fs.readFileSync(0, "utf8");
-  const res = runPushCard({ bot, pr: Number(prS.replace("#", "")), repo, worktree, base, priority, id, topic, prose }, exec,
+  const res = runPushCard({ bot, pr: Number(prS.replace("#", "")), repo, worktree, base }, exec,
     { ab: [process.execPath, fileURLToPath(import.meta.url)], ci: process.env.ERIC_CI || "/workspace/eric-skills/hooks/bin/ci" });
   if (!res.ok) stop(res.step, res.exit, res.errors);
-  if (res.raiseStderr) process.stderr.write(res.raiseStderr);
-  console.log(JSON.stringify({ ok: true, sha: res.sha, group: res.group, steps: res.steps, raised: res.raised }));
+  console.error("ab: " + res.group + " " + res.sha.slice(0, 9) + " is checked, stamped and authorized by " + res.authorization.id + " (" + res.authorization.source_kind + " " + res.authorization.source_id + "). Next: " + res.next.join(" && "));
+  console.log(JSON.stringify({ ok: true, sha: res.sha, group: res.group, steps: res.steps, authorization: res.authorization, next: res.next }));
 } else if (cmd === "undo-pass") {
   // ab undo-pass <sha>: read-only. Eric's "Pass once and push" on an undo-pass card IS the one-time pass: revert-check (eric-skills
   // hooks/bin/revert-check) runs this and skips exactly the listed hunks on exactly this commit. Only his answer counts (app or chat,
@@ -2542,5 +2657,5 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (args.length) die(2, "usage: ab rules");
   process.stdout.write(rulesMarkdown());
 } else {
-  die(2, "usage: ab raise|build|schema|say|note|assistant|slack-draft|slack-posted|posted|send-error|post-hold|fix-sha|answer|heal-answers|read|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh|undo-pass|push-card|work (see header of " + process.argv[1] + ")");
+  die(2, "usage: ab raise|build|schema|say|note|assistant|slack-draft|slack-posted|posted|send-error|post-hold|fix-sha|answer|heal-answers|read|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh|undo-pass|push-card|work|ready-push|done|activity|auth (see header of " + process.argv[1] + ")");
 }
