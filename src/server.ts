@@ -10,6 +10,7 @@ import { loadServerConfig, loadPlannerGlanceConfig, ConfigError } from './config
 import { makeNotify, type Notify } from './webhook.ts';
 import { OWNERS, addNote, expireStaleOpenWakes, getTask, ingest, printSender, runWake, type Clock } from './board.ts';
 import { boardVersion } from './version.ts';
+import { recordDeploy } from './deploy-record.ts';
 import { startFeedTimer } from './feed.ts';
 import { makeRewakeSend, startRewakeTimer } from './rewake.ts';
 import { completeAckedWakes, retryFailedWakes, shabbosGate } from './bot-wake.ts';
@@ -210,6 +211,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     ui: { envFile, dbPath: cfg.dbPath, planner: loadPlannerGlanceConfig(process.env, cfg.dbPath), webhook: cfg.webhook, timeZone: cfg.timeZone, repliesDir: process.env.AGENT_BOARD_REPLIES_DIR?.trim() || undefined },
   });
   serve({ fetch: app.fetch, port: cfg.port }, (i) => console.log(`agent-board on :${i.port}${cfg.webhook ? ', wake webhook on' : ', wake webhook off'}`));
+  recordDeploy();
   // Missing wake config is loud at boot (card, console line, notice), and again on each failed wake (src/deliver.ts).
   const noLink = alertMissingWakeLinks(db, envFile, new Date());
   console.log(noLink.length ? `wake links MISSING for: ${noLink.join(', ')}` : 'wake links ok');

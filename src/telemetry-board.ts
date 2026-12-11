@@ -283,9 +283,10 @@ export function wakeKeyEvent(kind: 'wake.delivered' | 'wake.suppressed' | 'wake.
       source: 'wake', kind, outcome: kind.slice(5),
       event_uid: `wakekey:${kind}:${hashOf(`${f.bot}|${f.task}|${f.at}|${f.keys.map((k) => k.key).join(',')}`).slice(0, 24)}`,
       occurred_at: f.at, bot: normalizeBot(f.bot), trigger: f.task, pr: a.pr, ticket: a.ticket, repo: a.pr ? a.repo : null,
-      sha: f.keys.find((k) => k.sha)?.sha ?? null, attribution: 'exact',
+      // Telemetry B: a wake whose items name no PR or ticket says so (attribution 'unknown', meta.missing_attribution), never a guessed one.
+      sha: f.keys.find((k) => k.sha)?.sha ?? null, attribution: a.pr || a.ticket ? 'exact' : 'unknown',
       metrics: { items: f.keys.length },
-      meta: { wake_kind: f.kind, work_class: kind === 'wake.delivered' ? 'wake' : 'no_model_call', state_keys: f.keys.map((k) => k.key), state_versions: f.keys.map((k) => k.version) },
+      meta: { missing_attribution: a.pr || a.ticket ? null : 'no PR or ticket in the wake items', wake_kind: f.kind, work_class: kind === 'wake.delivered' ? 'wake' : 'no_model_call', state_keys: f.keys.map((k) => k.key), state_versions: f.keys.map((k) => k.version) },
     });
   });
 }

@@ -3,6 +3,7 @@ import { ghEventMeta, subprocessEvent } from './telemetry-board.ts';
 import { withCycle } from './telemetry-exec.ts';
 import { randomUUID } from 'node:crypto';
 import { reportFailure } from './failure-hook.ts';
+import { emit } from './telemetry.ts';
 
 export const errText = (e: unknown) => (e instanceof Error ? e.message : String(e)).split('\n')[0].slice(0, 200);
 
@@ -102,11 +103,17 @@ export async function ghWrite(args: string[], caller: string, subcommand: string
 /** A pass that fails only on a transient GitHub/network blip (TRANSIENT_NET, already retried inside the pass) is logged but
  * reported only when the next pass fails too; any other error, or a second failure in a row, is reported at once
  * (pr-watch "HTTP 503: 503 Service Unavailable" one-off while githubstatus.com showed all green, Dec 10 2026 10:48 AM ET). */
-function pollerFailureGate(name: string): { ok: () => void; failed: (e: unknown) => void } {
+function pollerFailureGate(name: string): { start: () => void; ok: () => void; failed: (e: unknown) => void } {
   let lastFailed = false;
+  let startedAt = Date.now();
+  // Telemetry C: one poller.run heartbeat per pass (report 41-poller-reliability); a poller that stops leaves a gap.
+  const beat = (outcome: 'ok' | 'failed', e?: unknown) => emit({ source: 'poller', kind: 'poller.run', occurred_at: new Date(startedAt).toISOString(), ended_at: new Date().toISOString(),
+    duration_ms: Date.now() - startedAt, outcome, meta: { poller: name, error: e === undefined ? null : errText(e).slice(0, 200), deploy: process.env.AB_DEPLOY_SHA ?? null } });
   return {
-    ok: () => { lastFailed = false; },
+    start: () => { startedAt = Date.now(); },
+    ok: () => { lastFailed = false; beat('ok'); },
     failed: (e) => {
+      beat('failed', e);
       console.error(`${name} pass failed: ${errText(e)}`);
       const quiet = !lastFailed && TRANSIENT_NET.test(errText(e));
       lastFailed = true;
@@ -122,6 +129,7 @@ export function startPoller(name: string, tick: () => Promise<unknown>, everyMs:
   const run = async () => {
     if (running) return;
     running = true;
+    gate.start();
     try {
       await withCycle(name, `${name}:${randomUUID()}`, tick);
       gate.ok();
@@ -143,6 +151,7 @@ export function startAdaptivePoller(name: string, tick: () => Promise<unknown>, 
   let timer: ReturnType<typeof setTimeout> | undefined;
   const gate = pollerFailureGate(name);
   const run = async () => {
+    gate.start();
     try {
       await withCycle(name, `${name}:${randomUUID()}`, tick);
       gate.ok();
