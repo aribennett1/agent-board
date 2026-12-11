@@ -758,11 +758,14 @@ export const REVIEW_INSTRUCTION = `Review requests to Eric that nothing on the b
 function raiseReadyCard(db: DatabaseSync, p: { number: number; url: string; title: string; sha: string }, now: Date): { id: string } | { waiting: string } {
   const short = p.sha.slice(0, 9);
   const id = `qa-${p.number}-ready-${short.slice(0, 7)}`;
+  // A card title is 60 visible characters at most ("#N looks ready: " plus the PR's title, cut at a word).
+  const room = 60 - `#${p.number} looks ready: `.length;
+  const topic = p.title.length <= room ? p.title : `${p.title.slice(0, room - 1).replace(/\s+\S*$/, '').trimEnd()}…`;
   const r = writeCard(db, {
     id, raised_by: 'QA', priority: 'medium', tier: 'quick', group: `#${p.number}`, card_ref: p.url, sha: short,
-    title: `[#${p.number}](${p.url}) looks ready: ${p.title}`.slice(0, 200),
+    title: `[#${p.number}](${p.url}) looks ready${topic ? `: ${topic}` : ''}`,
     context: `QA passed [#${p.number}](${p.url}) at ${short.slice(0, 7)} and has nothing left to fix. You are the requested reviewer, so only you can clear the request on GitHub.\n\nThe board checks the PR again when it gets a new commit and raises a fresh card then.\n\n${NOTICE_TAIL}`,
-    question: `Look over ${p.title} ([#${p.number}](${p.url})) yourself?`,
+    question: `Look over [#${p.number}](${p.url}) yourself?`,
     what_happens_after: "I'll look it over: you check the PR yourself and decide. Not yet: the card stays open and the board checks again on the next push. Nothing goes out from the board either way.",
     options: [{ id: 'look', label: "I'll look it over" }, { id: 'not-yet', label: 'Not yet' }],
   }, now);

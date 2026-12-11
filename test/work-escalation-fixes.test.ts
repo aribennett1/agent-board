@@ -186,3 +186,15 @@ test('fix 3: a new item joins the open card (one re-raise for the changed set), 
   assert.equal(e.escalations()[0].id, card.id);
   assert.match(e.escalations()[0].context, /rows-backend#1821/);
 });
+
+test('fix 1: a long real-world PR title still makes a valid ready card (title cap is 60 visible characters)', async () => {
+  const e = setup();
+  const title = 'Synthetic: make the quarterly accrual rollover job idempotent when a policy changes mid-period and keep balances stable';
+  const req = [{ number: 1955, url: url(1955), title, sha: sha('7') }];
+  e.records[1955] = [{ sha: '7777777', verdict: 'approve' }];
+  await e.pass(req, 0);
+  const card = e.board().find((d) => d.id === 'qa-1955-ready-7777777');
+  assert.ok(card, 'card written');
+  assert.deepEqual([getWork(e.db, 'review:rows-backend/1955')!.state, e.sent.length], ['blocked', 0]);
+  assert.match(card!.title, /^\[#1955\]\(.+\) looks ready: Synthetic: make the quarterly/);
+});
