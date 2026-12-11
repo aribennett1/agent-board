@@ -3,7 +3,7 @@ import { open } from '../src/db.ts';
 import { loadDbPath, resolveAuthor } from '../src/config.ts';
 import { addNote, addTask, checkin, printSender, runDrift, runTick, runWake, setState, type DriftRow } from '../src/board.ts';
 import { weeklyReport } from '../src/report.ts';
-import { devMerge, openPrs, repoSlug, stackOrder } from '../src/dev-merge.ts';
+import { devMerge, devMergeExit, openPrs, repoSlug, stackOrder } from '../src/dev-merge.ts';
 import { prAuthors } from '../src/pr-authors.ts';
 
 const USAGE = `usage: board <command>
@@ -15,7 +15,7 @@ const USAGE = `usage: board <command>
   tick [--drift <json file>]
   drift <json file>
   report [--since ISO]
-  dev-merge --repo <path> [--base <branch>] [--gh-author <login,...>] [--worktree-root <dir>] [--push-cmd <cmd>] [--dry-run]
+  dev-merge --repo <path> [--base <branch>] [--gh-author <login,...>] [--only <branch>] [--worktree-root <dir>] [--push-cmd <cmd>] [--dry-run]
             each open PR merges origin/<its base> and pushes (no CI/stamps); stacks root to leaf;
             authors default to Eric plus the PRs he took over (src/pr-authors.json);
             {base} in --push-cmd is that base; --dry-run prints the order and merge source only
@@ -107,7 +107,12 @@ try {
       const slug = repoSlug(repo);
       const authors = listed?.length ? listed : prAuthors(slug.split('/')[1]);
       // Each PR merges its own base (dev for a root PR, the parent branch for a stacked one).
-      const prs = await openPrs(slug, authors);
+      const all = await openPrs(slug, authors);
+      // --only: one branch's ordinary merge attempt (dev-merge-loop.sh --merge-one, the work ledger's conflict / behind-base step).
+      // No Engineer wake: the ledger reads the exit code (10 = conflict) and dispatches Engineer with --resolve itself.
+      const only = flags.only;
+      if (only && !all.some((p) => p.headRefName === only)) fail(`--only ${only}: no open PR by ${authors.join(', ')} has that branch`);
+      const prs = only ? all.filter((p) => p.headRefName === only) : all;
       const branches = prs.map((p) => p.headRefName);
       const bases = Object.fromEntries(prs.map((p) => [p.headRefName, p.baseRefName]));
       if (flags['dry-run']) {
@@ -118,13 +123,14 @@ try {
       }
       const { results, wake } = devMerge(db, {
         ...run, branches, bases, repo, base: flags.base ?? process.env.AGENT_BOARD_BASE, worktreeRoot: flags['worktree-root'],
-        pushCmd: flags['push-cmd'],
+        pushCmd: flags['push-cmd'], wake: !only,
       });
       for (const r of results) {
         const detail = r.sha ?? r.files?.join(', ') ?? r.check ?? r.output?.split('\n').at(-1) ?? '';
         console.log(`${r.branch}: ${r.status} ${detail}${r.worktree ? ` (worktree left at ${r.worktree})` : ''}`);
       }
       console.log(`${new Date().toISOString()} ${results.length} branch(es), ${wake ? `engineer wake #${wake.id}` : 'no wake'}`);
+      if (only) process.exitCode = devMergeExit(results[0]?.status);
       break;
     }
     default:

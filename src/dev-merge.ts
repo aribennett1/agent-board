@@ -138,6 +138,8 @@ export function devMerge(
     pushCmd?: string;
     sdmLog?: string;
     run?: Runner;
+    /** false: record nothing and wake nobody (one-branch attempt; the caller owns the result). Default true. */
+    wake?: boolean;
   },
 ): { results: Result[]; wake: Wake | null } {
   const run = o.run ?? spawnRun;
@@ -254,8 +256,11 @@ export function devMerge(
     return { status: 'pushed', sha, sdm };
   }
 
-  return { results, wake: report(db, results, o, fallback) };
+  return { results, wake: o.wake === false ? null : report(db, results, o, fallback) };
 }
+
+/** Exit code of a one-branch attempt: 0 merged and pushed or up to date, 10 conflict, 1 anything else. */
+export const devMergeExit = (s: Status | undefined): number => (s === 'pushed' || s === 'up_to_date' ? 0 : s === 'conflict' ? 10 : 1);
 
 const BODY: Record<Status, (r: Result, base: string) => string> = {
   pushed: () => '',

@@ -53,7 +53,7 @@ export function githubBlockers(data: Json, repo: string, n: number): Blocker[] {
 
   const behind = Number(data?.baseRef?.compare?.behindBy ?? 0);
   if (behind > 0) {
-    out.push({ kind: 'base_behind', ext_id: `${sha}:base_behind`, snippet: `${behind} commit${behind === 1 ? '' : 's'} behind ${base}; the scheduled dev-merge loop brings it in (or ${DEV_MERGE_SCRIPT} --run-now). Never merge the base by hand`, url: link, path: null, line: null });
+    out.push({ kind: 'base_behind', ext_id: `${sha}:base_behind`, snippet: `${behind} commit${behind === 1 ? '' : 's'} behind ${base}; the board merges it into Eric's own PRs (${DEV_MERGE_SCRIPT} --merge-one). Never merge the base by hand`, url: link, path: null, line: null });
   }
 
   if (!data?.isDraft) {

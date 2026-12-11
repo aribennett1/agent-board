@@ -12,6 +12,8 @@ import { openCardIds, writeCard } from './card-write.ts';
 import { ciState, classifyFailure, contextsOf, failureFingerprint, isPassed, isRunning, runIdOf } from './ci-checks.ts';
 import { DEFAULT_BRANCHES } from './my-pr-status.ts';
 import { ghRun } from './gh.ts';
+import { defaultJobs, JOB_MAX_MS, type Job, type JobRunner } from './work-jobs.ts';
+import { afterReady, requestTierReviewers } from './pr-ready-steps.ts';
 
 // Work ledger: the ONE record of who owns each actionable blocker on a monitored PR until GitHub proves it gone (Eric, Dec 10 2026, t1254u §8–§12).
 // Detectors stay where they are (src/pr-watch.ts reads Eric's PRs, src/review-push-watch.ts reads teammate PRs he is asked to review); after each PR
@@ -29,7 +31,12 @@ import { ghRun } from './gh.ts';
 //      eric-skills ops/ci-rerun (rerun-ci under the standing infra OK), never woken to Engineer; the same infra fingerprint on 2+ PRs, or a rerun
 //      that fails again, is ONE card per fingerprint. Checks still running are waited on silently: nobody is woken to check CI.
 //   6. A draft of Eric's whose prerequisites hold (checks green, no conflict, no open review threads, QA passed this head, not stacked, not held by
-//      his choice) is marked ready (gh pr ready) by the script; otherwise its outstanding prerequisites are its waiting condition.
+//      his choice) is marked ready (gh pr ready) by the script; otherwise its outstanding prerequisites are its waiting condition. Right after, the
+//      script turns on auto-merge, adds the ready label and, once the review gate labels the tier, requests that many reviewers (src/pr-ready-steps.ts).
+//   7. Deterministic repairs on Eric's own PRs before any AI (Eric's spec t1254u, Track B gaps 1-2): a head whose only failures are Pint runs
+//      eric-skills ops/pint-fix (Pint on the changed files, mini-CI, standing pint OK, normal push); a conflict, or a base the head is behind, runs
+//      one ordinary merge through dev-merge-loop.sh --merge-one. Both run in the background (src/work-jobs.ts) and are verified on GitHub; Engineer
+//      is woken only when the script fails, Pint still fails at the pushed head, or the merge has a real conflict (then with --resolve <branch>).
 // Every transition is a work_transitions row and a telemetry event (source 'work'); script operations are 'automation' events (telemetry J).
 // Nothing runs from Friday 1 PM to Saturday 9 PM ET (inShabbos): observation still happens, dispatches and GitHub writes wait.
 
@@ -37,7 +44,7 @@ type Json = Record<string, any>;
 
 export const WORK_STATES = ['unassigned', 'assigned', 'working', 'waiting', 'finished_unhandled', 'failed_to_start', 'blocked', 'escalated', 'resolved'] as const;
 export type WorkState = (typeof WORK_STATES)[number];
-export type WorkKind = 'failed_check' | 'infra_check' | 'conflict' | 'draft' | 'review_request';
+export type WorkKind = 'failed_check' | 'infra_check' | 'conflict' | 'draft' | 'review_request' | 'base_behind' | 'ready_setup';
 export type Owner = 'Engineer' | 'QA' | 'script' | 'Eric';
 
 /** How long a dispatch owns its item before a still-present blocker counts as abandoned. */
@@ -59,6 +66,18 @@ export function ownerCooling(db: DatabaseSync, owner: string, now: Date): boolea
 export const MAX_INFRA_RERUNS = 1;
 export const CLAUDE_RUNS_DIR = () => process.env.CLAUDE_RUNS_DIR || '/workspace/agent-board-data/claude-runs';
 export const CI_RERUN_CMD = () => process.env.AB_CI_RERUN_CMD || '/workspace/eric-skills/ops/ci-rerun';
+export const PINT_FIX_CMD = () => process.env.AB_PINT_FIX_CMD || '/workspace/eric-skills/ops/pint-fix';
+export const DEV_MERGE_CMD = () => process.env.AB_DEV_MERGE_CMD || '/workspace/eric-skills/ops/dev-merge-loop.sh';
+/** A scripted push (Pint fix, merge) whose head GitHub has not shown after this long goes to Engineer. */
+export const PUSH_SETTLE_MS = 30 * 60_000;
+/** Merge attempts per head that came back busy (box queue, run lock) before Engineer gets it. */
+export const MAX_MERGE_BUSY = 3;
+/** At most one scripted base merge per PR in this window for a head that is merely behind (a conflict is never throttled). */
+export const BEHIND_MERGE_MIN_MS = () => Number(process.env.AB_BEHIND_MERGE_MIN_MS ?? 24 * 3_600_000);
+/** After the board marks a draft ready, how long to wait for the review gate's review-tier label before carding it. */
+export const READY_TIER_WAIT_MS = 2 * 3_600_000;
+/** Waits that a script resolves: pr-watch re-reads the PR every pass while one is open. */
+const SCRIPT_WAITS = new Set(['ci_running', 'infra_rerun', 'pint_fix', 'pint_fix_pushed', 'merge_attempt', 'merge_pushed', 'merge_busy', 'merge_queued', 'pint_queued', 'review_tier', 'ready_steps']);
 
 export type WorkItem = {
   id: string; kind: WorkKind; pr: string; sha: string | null; owner: Owner | null; state: WorkState; waiting_on: string | null;
@@ -181,7 +200,7 @@ export function decideWork(f: ExecFacts): Decision {
 export function workDue(db: DatabaseSync, pr: string, now: Date): boolean {
   const t = now.getTime();
   return openWork(db, { pr }).some((w) => !['escalated', 'blocked'].includes(w.state) && w.waiting_on !== 'eric'
-    && ((w.lease_until && Date.parse(w.lease_until) <= t) || (w.next_try_at && Date.parse(w.next_try_at) <= t) || w.state === 'unassigned' || w.waiting_on === 'ci_running' || w.waiting_on === 'infra_rerun'));
+    && ((w.lease_until && Date.parse(w.lease_until) <= t) || (w.next_try_at && Date.parse(w.next_try_at) <= t) || w.state === 'unassigned' || SCRIPT_WAITS.has(w.waiting_on ?? '')));
 }
 
 /** Open items with no owner doing anything, no legit wait and no card: what the invariant forbids. Read-only. */
@@ -330,7 +349,16 @@ export type PrWorkDeps = {
   seedPass?: boolean;
   /** Eric chose to keep this draft (src/my-pr-status.ts readyChoice 'hold'). */
   heldDraft?: boolean;
+  /** Background script runs (ops/pint-fix, dev-merge-loop.sh --merge-one). */
+  jobs?: JobRunner;
+  /** Right after mark-ready: auto-merge and the ready label. */
+  afterReady?: (repo: string, n: number) => Promise<{ autoMerge: boolean; label: boolean }>;
+  /** Once the gate labeled the tier: request the shortfall of reviewers. done = nothing more to do. */
+  requestReviewers?: (repo: string, n: number) => Promise<{ done: boolean; requested: boolean; tier: number | null; need: number; have: string[]; add: string[]; reason: string }>;
 };
+
+/** ops/pint-fix exit codes (eric-skills ops/pint-fix header). */
+const PINT_EXIT: Record<number, string> = { 2: 'usage', 3: 'refused (not his open PR at this head, or Shabbos)', 4: 'Pint errored', 5: 'Pint changed nothing', 6: 'the local mini-CI failed after Pint', 7: 'the approval or push was refused' };
 
 const blkKey = (pr: string, kind: string, extId: string) => makeItemKey('blk', `${pr.replace('#', '/')}:${kind}:${extId}`);
 
@@ -387,6 +415,17 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
   // 1. Observe.
   type Plan = { w: WorkItem; entry: WakeEntry; pending?: { pr: string; kind: string; ext_id: string }; placeholder?: string; waitingOn?: string | null };
   const plans: Plan[] = [];
+  const checkPlans: Plan[] = [];
+  const jobs = deps.jobs ?? defaultJobs;
+  const n = String(ref.number);
+  const patchDetail = (id: string, extra: Json, patch: WorkPatch, reason: string) => {
+    const cur = getWork(db, id);
+    if (cur) setWork(db, id, { ...patch, detail: JSON.stringify({ ...detailOf(cur), ...extra }) }, reason, at);
+  };
+  const jobResult = (job: Job | undefined) => (job && job.sha === sha ? jobs.result(job, now) : null);
+  // One run of each script box-wide: pint-fix shares one clone, and merges share dev-merge's run lock (a second would exit busy).
+  const otherRunning = (waiting: string, jobField: string, self: string[]) => !!db.prepare(`SELECT 1 FROM work_items WHERE state <> 'resolved' AND waiting_on = ? AND json_extract(detail, ?) > ? AND id NOT IN (${self.map(() => '?').join(',')}) LIMIT 1`)
+    .get(waiting, `$.${jobField}.started_at`, new Date(now.getTime() - JOB_MAX_MS).toISOString(), ...self);
   for (const f of ci.failed) {
     const id = `ci:${ref.repo}/${ref.number}:${f.name}`;
     present.add(id);
@@ -421,17 +460,121 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
         setWork(db, id, { detail: JSON.stringify({ ...d, cls: 'code', rule: `rerun_refused:${d.rule ?? ''}` }) }, 'infra_rerun_refused', at);
       }
     }
-    plans.push({ w: getWork(db, id)!, entry: { key, kind: 'check', ref: `${pr} failed check "${f.name}" at ${(sha ?? '').slice(0, 7)} ${f.url}`.trim(), label: `#${ref.number} failed check "${f.name}"`, pr, sha, link: f.url || null },
+    checkPlans.push({ w: getWork(db, id)!, entry: { key, kind: 'check', ref: `${pr} failed check "${f.name}" at ${(sha ?? '').slice(0, 7)} ${f.url}`.trim(), label: `#${ref.number} failed check "${f.name}"`, pr, sha, link: f.url || null },
       pending: { pr, kind: 'failed_check', ext_id: `${sha}:${f.name}` }, placeholder: sha ? blockerPlaceholderId({ number: ref.number, kind: 'failed_check', ext_id: `${sha}:failed_check:${f.name}`, sha }) : undefined });
   }
+  // Pint-only failures on Eric's own PR: ops/pint-fix first (one run per head); Engineer only if it fails or Pint still fails at its push.
+  const pintPlans = checkPlans.filter((p) => detailOf(p.w).category === 'pint');
+  const pintOnly = !!deps.own && !!sha && !!branch && pintPlans.length > 0 && pintPlans.length === ci.failed.length;
+  const scripted = new Set<string>();
+  if (pintOnly) {
+    const ids = pintPlans.map((p) => p.w.id);
+    const d0 = detailOf(getWork(db, ids[0])!);
+    const all = (extra: Json, patch: WorkPatch, reason: string) => { for (const id of ids) patchDetail(id, extra, patch, reason); };
+    const toEngineer = (why: string) => {
+      all({ pint_fix_failed: why, pint_fix_failed_sha: sha }, { owner: 'Engineer' }, 'pint_fix_to_engineer');
+      for (const p of pintPlans) p.entry = { ...p.entry, ref: `${p.entry.ref} (the board's Pint fix did not clear it: ${why}; fix it by hand under the standing pint OK)` };
+      if (d0.pint_fix_failed_sha !== sha) automationOp({ op: 'pint_fix', item: ids[0], pr, sha, startedAt: Date.parse(d0.pint_job?.started_at ?? at), outcome: 'failed', ai: false, escalated: 'Engineer', meta: { why, checks: ids.length } });
+    };
+    const r = jobResult(d0.pint_job);
+    if (d0.pint_pushed_sha && d0.pint_pushed_sha === sha) toEngineer('Pint still fails at the head it pushed');
+    else if (d0.pint_fix_failed_sha === sha) toEngineer(String(d0.pint_fix_failed));
+    else if (r === 'running') { all({}, { owner: 'script', state: 'waiting', waiting_on: 'pint_fix' }, 'pint_fix_running'); ids.forEach((id) => scripted.add(id)); }
+    else if (r && r !== 'lost' && r.rc === 0) {
+      const pushed = /^pushed ([0-9a-f]{40})/m.exec(r.out)?.[1] ?? null;
+      const since = Date.parse(d0.pint_done_at ?? at);
+      if (now.getTime() - since > PUSH_SETTLE_MS) toEngineer(`GitHub never showed its push ${pushed?.slice(0, 7) ?? ''}`.trim());
+      else {
+        if (!d0.pint_done_at) automationOp({ op: 'pint_fix', item: ids[0], pr, sha, startedAt: Date.parse(d0.pint_job.started_at), outcome: 'ok', ai: false, meta: { pushed, checks: ids.length } });
+        all({ pint_pushed_sha: pushed, pint_done_at: d0.pint_done_at ?? at }, { owner: 'script', state: 'waiting', waiting_on: 'pint_fix_pushed' }, 'pint_fix_pushed');
+        ids.forEach((id) => scripted.add(id));
+      }
+    } else if (r) toEngineer(r === 'lost' ? 'the run never finished' : `ops/pint-fix exit ${r.rc}: ${PINT_EXIT[r.rc] ?? r.out.trim().split('\n').at(-1)?.slice(0, 160) ?? ''}`);
+    else if (!quiet && otherRunning('pint_fix', 'pint_job', ids)) { all({}, { owner: 'script', state: 'waiting', waiting_on: 'pint_queued' }, 'pint_fix_queued'); ids.forEach((id) => scripted.add(id)); }
+    else if (!quiet) {
+      const job = jobs.start('pint_fix', pr, PINT_FIX_CMD(), ['--pr', n, '--branch', branch, '--sha', sha!], at, sha);
+      if (job) {
+        all({ pint_job: job, pint_done_at: null }, { owner: 'script', state: 'waiting', waiting_on: 'pint_fix' }, 'pint_fix_started');
+        automationOp({ op: 'pint_fix_start', item: ids[0], pr, sha, startedAt: Date.parse(at), outcome: 'started', ai: false, meta: { checks: ids.length } });
+        ids.forEach((id) => scripted.add(id));
+      }
+    } else { all({}, { owner: 'script', state: 'waiting', waiting_on: 'quiet_hours' }, 'pint_fix_quiet'); ids.forEach((id) => scripted.add(id)); }
+  }
+  plans.push(...checkPlans.filter((p) => !scripted.has(p.w.id)).map((p) => ({ ...p, w: getWork(db, p.w.id)! })));
+
+  // One ordinary merge through dev-merge-loop.sh --merge-one (a conflict, or a base the head is behind). 'script' = the script owns it now,
+  // 'engineer' = a real conflict or a failed run (Engineer resolves with --resolve), 'wait' = nothing to do yet.
+  const mergeStep = (id: string, o: { throttle: boolean }): { to: 'script' | 'engineer' | 'wait'; why?: string } => {
+    const d = detailOf(getWork(db, id)!);
+    if (!deps.own || !sha || !branch) return { to: 'engineer' };
+    if (d.merge_concluded?.sha === sha && d.merge_concluded.rc !== 0) {
+      if (o.throttle && d.merge_concluded.rc !== 10) { setWork(db, id, { owner: 'script', state: 'waiting', waiting_on: 'merge_failed' }, 'merge_failed', at); return { to: 'wait' }; }
+      return { to: 'engineer', why: d.merge_concluded.why };
+    }
+    const r = jobResult(d.merge_job);
+    const conclude = (rc: number, why: string, to: 'engineer' | 'wait') => {
+      patchDetail(id, { merge_concluded: { sha, rc, why, at }, last_merge_at: at }, to === 'engineer' ? { owner: 'Engineer' } : { owner: 'script', state: 'waiting', waiting_on: 'merge_failed' }, 'merge_concluded');
+      automationOp({ op: 'merge_attempt', item: id, pr, sha, startedAt: Date.parse(d.merge_job?.started_at ?? at), outcome: rc === 10 ? 'conflict' : 'failed', ai: false, escalated: to === 'engineer' ? 'Engineer' : null, meta: { rc, why } });
+      return { to, why };
+    };
+    if (r === 'running') { setWork(db, id, { owner: 'script', state: 'waiting', waiting_on: 'merge_attempt' }, 'merge_running', at); return { to: 'script' }; }
+    if (r && r !== 'lost') {
+      if (r.rc === 0) {
+        const since = Date.parse(d.merge_done_at ?? at);
+        if (now.getTime() - since > PUSH_SETTLE_MS) return conclude(-1, 'GitHub still shows it after the merge ran', 'engineer');
+        if (!d.merge_done_at) automationOp({ op: 'merge_attempt', item: id, pr, sha, startedAt: Date.parse(d.merge_job.started_at), outcome: 'ok', ai: false, meta: { last: r.out.trim().split('\n').slice(-2).join(' ').slice(0, 200) } });
+        patchDetail(id, { merge_done_at: d.merge_done_at ?? at, last_merge_at: d.merge_done_at ?? at }, { owner: 'script', state: 'waiting', waiting_on: 'merge_pushed' }, 'merge_pushed');
+        return { to: 'script' };
+      }
+      if (r.rc === 10) return conclude(10, 'real merge conflict', 'engineer');
+      if (r.rc === 75 || r.rc === 3) {
+        const busy = (d.merge_busy ?? 0) + 1;
+        if (busy > MAX_MERGE_BUSY) return conclude(r.rc, 'the box stayed busy', o.throttle ? 'wait' : 'engineer');
+        patchDetail(id, { merge_job: null, merge_busy: busy }, { owner: 'script', state: 'waiting', waiting_on: r.rc === 3 ? 'quiet_hours' : 'merge_busy' }, 'merge_busy');
+        return { to: 'script' };
+      }
+      return conclude(r.rc, `dev-merge-loop.sh --merge-one exit ${r.rc}: ${r.out.trim().split('\n').at(-1)?.slice(0, 160) ?? ''}`, o.throttle ? 'wait' : 'engineer');
+    }
+    if (r === 'lost') return conclude(1, 'the merge run never finished', o.throttle ? 'wait' : 'engineer');
+    if (quiet) { setWork(db, id, { owner: 'script', state: 'waiting', waiting_on: 'quiet_hours' }, 'merge_quiet', at); return { to: 'script' }; }
+    if (o.throttle && d.last_merge_at && now.getTime() - Date.parse(d.last_merge_at) < BEHIND_MERGE_MIN_MS()) { setWork(db, id, { owner: 'script', state: 'waiting', waiting_on: 'behind_throttle' }, 'behind_throttle', at); return { to: 'wait' }; }
+    if (o.throttle && ci.running.length) { setWork(db, id, { owner: 'script', state: 'waiting', waiting_on: 'ci_running' }, 'behind_wait_ci', at); return { to: 'wait' }; }
+    if (otherRunning('merge_attempt', 'merge_job', [id])) { setWork(db, id, { owner: 'script', state: 'waiting', waiting_on: 'merge_queued' }, 'merge_queued', at); return { to: 'script' }; }
+    const job = jobs.start('merge', pr, DEV_MERGE_CMD(), ['--merge-one', branch], at, sha);
+    if (!job) {
+      if (o.throttle) setWork(db, id, { owner: 'script', state: 'waiting', waiting_on: 'merge_unavailable' }, 'merge_unavailable', at);
+      return { to: o.throttle ? 'wait' : 'engineer' };
+    }
+    patchDetail(id, { merge_job: job, merge_done_at: null, merge_busy: d.merge_job?.sha === sha ? d.merge_busy ?? 0 : 0 }, { owner: 'script', state: 'waiting', waiting_on: 'merge_attempt' }, 'merge_started');
+    automationOp({ op: 'merge_attempt_start', item: id, pr, sha, startedAt: Date.parse(at), outcome: 'started', ai: false, meta: { branch, base: data?.baseRefName ?? null } });
+    return { to: 'script' };
+  };
   if (data?.mergeable === 'CONFLICTING') {
     const id = `conflict:${ref.repo}/${ref.number}`;
     present.add(id);
     const extId = `${sha}:conflict`;
     const key = blkKey(pr, 'conflict', extId);
-    const w = observeWork(db, { id, kind: 'conflict', pr, sha, owner: 'Engineer', wake_key: key, detail: { label: `merge conflict with ${data?.baseRefName ?? 'its base'}`, base: data?.baseRefName ?? null } }, at);
-    plans.push({ w, entry: { key, kind: 'conflict', ref: `${pr} merge conflicts with ${data?.baseRefName ?? 'its base'} at ${(sha ?? '').slice(0, 7)}: resolve through /workspace/eric-skills/ops/dev-merge-loop.sh --resolve ${branch || '<branch>'}, never a hand merge`, label: `#${ref.number} merge conflict`, pr, sha, link: String(data?.url ?? prLink(pr)) },
-      pending: { pr, kind: 'conflict', ext_id: extId }, placeholder: sha ? blockerPlaceholderId({ number: ref.number, kind: 'conflict', ext_id: extId, sha }) : undefined });
+    observeWork(db, { id, kind: 'conflict', pr, sha, owner: 'Engineer', wake_key: key, detail: { label: `merge conflict with ${data?.baseRefName ?? 'its base'}`, base: data?.baseRefName ?? null } }, at);
+    const step = ericHas(id) ? { to: 'engineer' as const } : mergeStep(id, { throttle: false });
+    if (step.to === 'engineer') {
+      const w = getWork(db, id)!;
+      const tried = step.why ? ` (the board's ordinary merge stopped: ${step.why})` : '';
+      plans.push({ w, entry: { key, kind: 'conflict', ref: `${pr} merge conflicts with ${data?.baseRefName ?? 'its base'} at ${(sha ?? '').slice(0, 7)}${tried}: resolve through /workspace/eric-skills/ops/dev-merge-loop.sh --resolve ${branch || '<branch>'}, never a hand merge`, label: `#${ref.number} merge conflict`, pr, sha, link: String(data?.url ?? prLink(pr)) },
+        pending: { pr, kind: 'conflict', ext_id: extId }, placeholder: sha ? blockerPlaceholderId({ number: ref.number, kind: 'conflict', ext_id: extId, sha }) : undefined });
+    }
+  }
+  // A head behind its base (no conflict) on Eric's own PR: the same ordinary merge, at most once per BEHIND_MERGE_MIN_MS; never Engineer's unless it conflicts.
+  const behind = Number(data?.baseRef?.compare?.behindBy ?? 0);
+  if (deps.own && behind > 0 && data?.mergeable !== 'CONFLICTING') {
+    const id = `behind:${ref.repo}/${ref.number}`;
+    present.add(id);
+    const extId = `${sha}:base_behind`;
+    const key = blkKey(pr, 'base_behind', extId);
+    observeWork(db, { id, kind: 'base_behind', pr, sha, owner: 'script', wake_key: key, detail: { label: `${behind} commit${behind === 1 ? '' : 's'} behind ${data?.baseRefName ?? 'its base'}`, base: data?.baseRefName ?? null, behind } }, at);
+    const step = mergeStep(id, { throttle: true });
+    if (step.to === 'engineer') {
+      plans.push({ w: getWork(db, id)!, entry: { key, kind: 'conflict', ref: `${pr} is behind ${data?.baseRefName ?? 'its base'} and the board's ordinary merge hit a real conflict at ${(sha ?? '').slice(0, 7)}: resolve through /workspace/eric-skills/ops/dev-merge-loop.sh --resolve ${branch || '<branch>'}, never a hand merge`, label: `#${ref.number} merge conflict`, pr, sha, link: String(data?.url ?? prLink(pr)) } });
+    }
   }
   if (data?.isDraft) {
     const id = `draft:${ref.repo}/${ref.number}`;
@@ -445,19 +588,55 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
       setWork(db, id, ok ? { state: 'waiting', waiting_on: 'github_ready_pending' } : { state: 'unassigned', waiting_on: null }, ok ? 'marked_ready' : 'mark_ready_failed', at);
       automationOp({ op: 'mark_ready', item: id, pr, sha, startedAt, outcome: ok ? 'ok' : 'failed', ai: false });
       out.readied = ok;
+      if (ok) {
+        // QA's after-ready steps, in code: auto-merge and the label now; reviewers once the gate labels the tier (below, every pass).
+        const t0 = Date.now();
+        const steps = await (deps.afterReady ?? afterReady)(ref.repo, ref.number).catch(() => ({ autoMerge: false, label: false }));
+        const rid = `ready:${ref.repo}/${ref.number}`;
+        present.add(rid);
+        observeWork(db, { id: rid, kind: 'ready_setup', pr, sha, owner: 'script', detail: { label: 'reviewers after ready', ready_at: at, auto_merge: steps.autoMerge, ready_label: steps.label, step_tries: 1 } }, at);
+        setWork(db, rid, { state: 'waiting', waiting_on: 'review_tier' }, 'ready_steps', at);
+        automationOp({ op: 'ready_steps', item: rid, pr, sha, startedAt: t0, outcome: steps.autoMerge && steps.label ? 'ok' : 'partial', ai: false, meta: steps });
+      }
     } else setWork(db, id, { state: 'waiting', waiting_on: deps.own ? 'quiet_hours' : 'takeover_pr' }, 'draft_ready_not_own', at);
+  }
+
+  // The reviewers step after ready: retried every pass until the gate's tier label is there, then the shortfall is requested once.
+  for (const w of openWork(db, { pr, kind: 'ready_setup' })) {
+    present.add(w.id);
+    if (w.state === 'escalated' || ericHas(w.id) || quiet || deps.own === false) continue;
+    const d = detailOf(w);
+    const t0 = Date.now();
+    if ((!d.auto_merge || !d.ready_label) && (d.step_tries ?? 1) < 3) {
+      const steps = await (deps.afterReady ?? afterReady)(ref.repo, ref.number).catch(() => ({ autoMerge: false, label: false }));
+      patchDetail(w.id, { auto_merge: steps.autoMerge, ready_label: steps.label, step_tries: (d.step_tries ?? 1) + 1 }, {}, 'ready_steps_retry');
+      automationOp({ op: 'ready_steps', item: w.id, pr, sha, startedAt: t0, outcome: steps.autoMerge && steps.label ? 'ok' : 'partial', retries: d.step_tries ?? 1, ai: false, recovered: steps.autoMerge && steps.label, meta: steps });
+    }
+    const r = await (deps.requestReviewers ?? requestTierReviewers)(ref.repo, ref.number).catch((e) => ({ done: false, requested: false, tier: null, need: 0, have: [], add: [], reason: `error: ${String((e as Error)?.message ?? e).slice(0, 120)}` }));
+    if (r.done) {
+      resolveWork(db, w.id, `github: tier ${r.tier ?? '?'} needs ${r.need}; had ${r.have.join(', ') || 'nobody'}; requested ${r.add.join(', ') || 'nobody'} (${r.reason})`, at);
+      automationOp({ op: 'request_reviewers', item: w.id, pr, sha, startedAt: t0, outcome: 'ok', ai: false, verified: true, meta: { tier: r.tier, need: r.need, have: r.have, add: r.add, reason: r.reason } });
+      out.resolved.push(w.id);
+    } else if (now.getTime() - Date.parse(d.ready_at ?? w.first_seen_at) > READY_TIER_WAIT_MS) {
+      const card = escalateWork(db, 'the board', [w], now, `no reviewers requested ${READY_TIER_WAIT_MS / 3_600_000} h after ready (${r.reason})`);
+      if (card) out.escalated.push(w.id);
+    } else setWork(db, w.id, { state: 'waiting', waiting_on: 'review_tier' }, r.reason, at);
   }
 
   // 2. Resolve only from GitHub state.
   for (const w of openWork(db, { pr })) {
-    if (present.has(w.id) || w.kind === 'review_request') continue;
+    if (present.has(w.id) || w.kind === 'review_request' || w.kind === 'ready_setup') continue;
     const d = detailOf(w);
     if (w.kind === 'failed_check' || w.kind === 'infra_check') {
       const c = byName(d.check);
       if (c && isRunning(c)) { setWork(db, w.id, { state: 'waiting', waiting_on: 'ci_running' }, 'check_running', at); continue; }
       resolveWork(db, w.id, c && isPassed(c) ? `github: "${d.check}" passed at ${(sha ?? '').slice(0, 7)}` : `github: "${d.check}" is no longer reported at ${(sha ?? '').slice(0, 7)}`, at);
       if (w.state === 'waiting' && w.waiting_on === 'infra_rerun') automationOp({ op: 'ci_rerun_verified', item: w.id, pr, sha, startedAt: Date.parse(d.rerun_at ?? at), outcome: 'ok', ai: false, verified: true });
-    } else if (w.kind === 'conflict') resolveWork(db, w.id, `github: mergeable ${String(data?.mergeable ?? 'UNKNOWN')} at ${(sha ?? '').slice(0, 7)}`, at);
+      if (d.pint_pushed_sha && w.owner === 'script') automationOp({ op: 'pint_fix_verified', item: w.id, pr, sha, startedAt: Date.parse(d.pint_done_at ?? at), outcome: c && isPassed(c) ? 'ok' : 'gone', ai: false, verified: true });
+    } else if (w.kind === 'conflict' || w.kind === 'base_behind') {
+      resolveWork(db, w.id, w.kind === 'conflict' ? `github: mergeable ${String(data?.mergeable ?? 'UNKNOWN')} at ${(sha ?? '').slice(0, 7)}` : (data?.mergeable === 'CONFLICTING' ? `github: now a conflict at ${(sha ?? '').slice(0, 7)} (its own item)` : `github: behind ${data?.baseRefName ?? 'base'} by ${Number(data?.baseRef?.compare?.behindBy ?? 0)} at ${(sha ?? '').slice(0, 7)}`), at);
+      if (d.merge_done_at && w.owner === 'script') automationOp({ op: 'merge_verified', item: w.id, pr, sha, startedAt: Date.parse(d.merge_done_at), outcome: 'ok', ai: false, verified: true });
+    }
     else if (w.kind === 'draft') resolveWork(db, w.id, 'github: ready for review', at);
     out.resolved.push(w.id);
   }
