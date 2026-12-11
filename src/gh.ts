@@ -4,6 +4,7 @@ import { withCycle } from './telemetry-exec.ts';
 import { randomUUID } from 'node:crypto';
 import { reportFailure } from './failure-hook.ts';
 import { emit } from './telemetry.ts';
+import { GH_NONCE_ENV, mayWrite, mintGhPostNonce } from './gh-post-nonce.ts';
 
 export const errText = (e: unknown) => (e instanceof Error ? e.message : String(e)).split('\n')[0].slice(0, 200);
 
@@ -20,10 +21,13 @@ function probeMeta(args: string[], stdout: unknown): Record<string, unknown> {
 }
 
 /** The one execFile wrapper: runs gh (stdin from `input` when given) and records the subprocess event. Never rejects. */
-function execGh(args: string[], caller: string, subcommand: string, input?: string, maxBuffer = 8 << 20): Promise<Exec> {
+function execGh(args: string[], caller: string, subcommand: string, input?: string, maxBuffer = 8 << 20, post = false): Promise<Exec> {
   return new Promise((resolve) => {
     const startedAt = Date.now();
-    const child = execFile('gh', args, { timeout: 60_000, maxBuffer }, (err, stdout, stderr) => {
+    // A post that may write gets the gh-guard shim's one-use nonce (src/gh-post-nonce.ts); every other call runs as a bot's would.
+    const nonce = post ? mintGhPostNonce(args, caller) : null;
+    const child = execFile('gh', args, { timeout: 60_000, maxBuffer, ...(nonce ? { env: { ...process.env, [GH_NONCE_ENV]: nonce.id } } : {}) }, (err, stdout, stderr) => {
+      nonce?.release();
       subprocessEvent({ category: 'gh', startedAt, code: err ? (typeof err.code === 'number' ? err.code : null) : 0, outBytes: typeof stdout === 'string' ? Buffer.byteLength(stdout) : null, meta: { caller, subcommand, ...ghEventMeta(args, args.includes('-i') ? null : stdout), ...probeMeta(args, stdout) } });
       resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), err });
     });
@@ -93,7 +97,7 @@ export class GhApiError extends Error {
  * Nothing here logs the arguments, the input or stdout.
  */
 export async function ghWrite(args: string[], caller: string, subcommand: string, input?: string): Promise<string> {
-  const r = await execGh(args, caller, subcommand, input);
+  const r = await execGh(args, caller, subcommand, input, undefined, mayWrite(args, input));
   if (!r.err) return r.stdout;
   const text = `${r.stderr}\n${r.stdout}`.trim().replace(/\s+/g, ' ').slice(0, 300) || r.err.message;
   const status = /\bHTTP (\d{3})\b/.exec(r.stderr)?.[1];
