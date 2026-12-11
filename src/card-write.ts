@@ -24,6 +24,8 @@ export type NewCard = {
   group?: string;
   /** 'statement': a card that needs no answer and is never on Eric's turn. A bot's re-raise of the id (no kind) turns it into a normal card. */
   kind?: 'statement';
+  /** 'quick': a card whose answer is a simple go / no-go (no diagram rule); left out, a decision. */
+  tier?: 'quick' | 'decision';
 };
 
 export type WriteResult = { ok: true; created: boolean } | { ok: false; reason: 'invalid' | 'cleared' | 'archived' | 'exists'; detail?: string };

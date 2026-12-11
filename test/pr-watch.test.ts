@@ -45,11 +45,16 @@ test('the first pass marks the backlog as seen and wakes nobody; later passes re
   assert.equal((e.db.prepare('SELECT count(*) AS n FROM pr_watch_seen').get() as Json).n, 4);
   const second = await e.run(10 * MIN);
   assert.equal(second.woke, true, 'uncovered seeded human comments are reopened on a later pass');
+  // The seeded failed check has no owner either: the work ledger (src/work-ledger.ts) hands it to Engineer once, in its own dispatch.
+  const dispatches = e.sent.filter((p) => (p.event as string) === 'work.dispatch');
+  assert.equal(dispatches.length, 1);
+  e.sent.splice(0, e.sent.length, ...e.sent.filter((p) => p.event === 'pr.watch'));
   assert.deepEqual((e.sent[0].prs[0].events.map((x) => x.url)).sort(), [`${URL}#discussion_r2`], 'a review summary is not reopened: its inline comments are');
 
   e.set(pr({ comments: [comment(1), comment(2, 'abucurows'), comment(3, 'cursor', 'Unhandled null')], reviews: [{ author: { login: 'abucurows' }, state: 'CHANGES_REQUESTED', body: 'Please fix', url: `${URL}#pullrequestreview-9` }], checks: [check('Tests', 'FAILURE')] }));
   const r = await e.run(10 * MIN + ABSORB_MS + MIN);
   assert.equal(r.woke, true);
+  e.sent.splice(0, e.sent.length, ...e.sent.filter((p) => p.event === 'pr.watch'));
   assert.equal(e.sent.length, 2);
   const p = e.sent[1];
   assert.equal(p.event, 'pr.watch');
@@ -58,7 +63,7 @@ test('the first pass marks the backlog as seen and wakes nobody; later passes re
   assert.ok(p.instruction.endsWith(NOTICE_TAIL));
   assert.ok(INSTRUCTION.endsWith('(This action was performed via scheduled script, not a bot.)'));
   await e.run(10 * MIN + 2 * ABSORB_MS + 2 * MIN);
-  assert.equal(e.sent.length, 2, 'an event is sent once, ever, once it has a card');
+  assert.equal(e.sent.filter((p) => p.event === 'pr.watch').length, 2, 'an event is sent once, ever, once it has a card');
 });
 
 test('a PR the first pass could not read is still backlog on the next pass, then only new events count', async () => {

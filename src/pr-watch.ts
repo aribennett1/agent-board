@@ -16,6 +16,11 @@ import { reportFailure } from './failure-hook.ts';
 import { AUTHOR, TAKEN_OVER_AUTHORS, TAKEN_OVER_REPO } from './pr-authors.ts';
 import { BLOCKER_KINDS, FYI_BLOCKERS, githubBlockers, isBlockerKind, stuckDraftOf, type BlockerKind } from './pr-blockers.ts';
 import { itemKey as makeItemKey } from './item-keys.ts';
+import { checksRunning, contextsOf, FAILED_RUN, FAILED_STATUS, isPassed } from './ci-checks.ts';
+import { reconcilePrWork, workDue, type PrWorkDeps } from './work-ledger.ts';
+import { qaRecordsOf } from './feed.ts';
+import { draftHeld } from './pr-blockers.ts';
+export { checksRunning };
 
 // The ONE detector-to-queue path for PR problems on Eric's open PRs (drafts included): changes requested, comments, failing checks. pr_watch_seen is the
 // queue (identity = comment/review URL id, or `${headSha}:${checkName}`), and only this file's dispatch (wakeBot in runPrWatch) wakes Engineer about them
@@ -136,6 +141,8 @@ export type PrWatchDeps = {
   ignore?: string[];
   /** Engineer's agent id for the payload; defaults to loadAttentionConfig().engineerAgentId. */
   agentId?: string;
+  /** The work ledger's side effects (src/work-ledger.ts). Default: live (gh logs, ops/ci-rerun, gh pr ready) unless prData is injected, then inert stubs; false skips the ledger. */
+  work?: PrWorkDeps | false;
   /** Work out what would be sent and stop before sending (result.payload). Use on a throwaway DB: the pass still writes it. */
   dryRun?: boolean;
 };
@@ -143,8 +150,6 @@ export type PrWatchDeps = {
 export type PlanItem = { pr: string; draft: boolean; kind: Kind; state: 'new' | 'resent' | 'retry' | 'sent' | 'seeded'; where: string; url: string };
 export type PrWatchResult = { skipped?: 'shabbos'; prs: number; failed: number; found: number; resent: number; pending: number; cancelled: number; woke: boolean; items: PlanItem[]; payload?: PrWatchPayload };
 
-const FAILED_RUN = new Set(['FAILURE', 'TIMED_OUT', 'STARTUP_FAILURE']);
-const FAILED_STATUS = new Set(['FAILURE', 'ERROR']);
 
 const clip = (s: unknown, n = SNIPPET) => {
   const t = String(s ?? '').replace(/\s+/g, ' ').trim();
@@ -161,7 +166,7 @@ export function isActEvent(f: { kind: Kind; state?: string; snippet?: string }):
 
 const FYI_LINE = 'Approval(s) on Eric\'s open PRs are listed under "FYI (no action required)" in text and `fyi`: nothing is needed from you unless you disagree.';
 
-export const INSTRUCTION = `New feedback on Eric's open PRs. Each comment or review above already has a placeholder card (the id after "->"). Pull every remote first. Handle every item: a fix of a standing-OK kind (a base merge, a conflict resolved with no behavior choice, a failing, flaky or missing-coverage test, PHPStan or Pint) you push yourself with hooks/bin/write-approval --standing <merge|conflict|test|flaky|coverage|phpstan|pint>, then prove it with \`ab say --ref\` that id saying what you pushed (a notice, no card). Re-raise that SAME id with ab raise as a push-OK card only when the fix changes behavior, a conflict needs his choice of how to reconcile, or a failing test shows a real problem; re-raise it as a question card if the comment needs his call. One open push card per PR: when its SHA moves, re-raise or ab supersede the old card, never add -b / -v2 copies. An \`ab say --ref\` with that id, a reply on the thread, or a passing check for a failed check also counts. A new commit alone does not. A failed check is handled by pushing a fix (standing OK) or telling Eric on the board. Check Bugbot against the saved lesson before agreeing with it. Merge blockers (conflicts, missing gate approvals, resolved threads with no fix, stuck drafts) come with their own placeholder card: handle each or say why it waits. Being behind the base is FYI: the scheduled dev-merge loop brings the base in; if it must happen sooner use /workspace/eric-skills/ops/dev-merge-loop.sh (--run-now, or --resolve <branch> for conflicts), never a hand merge. For draft PRs, keep pushing each one toward ready for review, raising cards as you go. Never write to GitHub without his OK; the standing OK (Eric, Dec 9 2026 2:52 PM ET) is his OK for those fix kinds only. Whenever you act on a PR, record who it waits on: ab pr-status <pr> --waiting-on <eric|product|qa|ci|base|engineer|reviewers> --note "one line". ${NOTICE_TAIL}`;
+export const INSTRUCTION = `New feedback on Eric's open PRs. Each comment or review above already has a placeholder card (the id after "->"). Pull every remote first. Handle every item: a fix of a standing-OK kind (a base merge, a conflict resolved with no behavior choice, a failing, flaky or missing-coverage test, PHPStan or Pint) you push yourself with hooks/bin/write-approval --standing <merge|conflict|test|flaky|coverage|phpstan|pint>, then record it with \`ab say --ref\` that id and the sha you pushed (a record for the board, never a notice to Eric). The board re-checks GitHub: the item stays yours until the check passes or the thread is answered, and it reruns infra failures (runner, network, timeouts) itself, so never rerun CI or poll it. Re-raise that SAME id with ab raise as a push-OK card only when the fix changes behavior, a conflict needs his choice of how to reconcile, or a failing test shows a real problem; re-raise it as a question card if the comment needs his call. One open push card per PR: when its SHA moves, re-raise or ab supersede the old card, never add -b / -v2 copies. An \`ab say --ref\` with that id, a reply on the thread, or a passing check for a failed check also counts. A new commit alone does not. A failed check is handled by pushing a fix (standing OK) or telling Eric on the board. Check Bugbot against the saved lesson before agreeing with it. Merge blockers (conflicts, missing gate approvals, resolved threads with no fix, stuck drafts) come with their own placeholder card: handle each or say why it waits. Being behind the base is FYI: the scheduled dev-merge loop brings the base in; if it must happen sooner use /workspace/eric-skills/ops/dev-merge-loop.sh (--run-now, or --resolve <branch> for conflicts), never a hand merge. For draft PRs, keep pushing each one toward ready for review, raising cards as you go. Never write to GitHub without his OK; the standing OK (Eric, Dec 9 2026 2:52 PM ET) is his OK for those fix kinds only. Whenever you act on a PR, record who it waits on: ab pr-status <pr> --waiting-on <eric|product|qa|ci|base|engineer|reviewers> --note "one line". ${NOTICE_TAIL}`;
 
 /** Logins that never count: Eric's own account, plus AB_PRWATCH_IGNORE (the QA and Engineer logins if they post under their own). */
 export function ignoreList(extra: string[] = [], env: string | undefined = process.env.AB_PRWATCH_IGNORE): string[] {
@@ -360,21 +365,10 @@ const checkNameOf = (t: { item_key: string; item_kind?: string | null }): string
 };
 
 /** True while any check run or status at the PR head has not finished. */
-export function checksRunning(data: Json): boolean {
-  return (data?.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? []).some((c: Json) =>
-    (c?.__typename === 'CheckRun' && c.status && c.status !== 'COMPLETED') || (c?.__typename === 'StatusContext' && (c.state === 'PENDING' || c.state === 'EXPECTED')));
-}
-
-const PASSED_RUN = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
-const PASSED_STATUS = new Set(['SUCCESS']);
-
 /** True when this named check (or status context) is passing on the PR data we already have. */
 function checkPassed(data: Json, name: string): boolean {
-  for (const c of data?.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? []) {
-    if (c?.__typename === 'CheckRun' && c.name === name) return PASSED_RUN.has(String(c.conclusion ?? ''));
-    if (c?.__typename === 'StatusContext' && c.context === name) return PASSED_STATUS.has(String(c.state ?? ''));
-  }
-  return false;
+  const c = contextsOf(data).find((x) => (x?.__typename === 'StatusContext' ? x.context : x?.name) === name);
+  return !!c && isPassed(c);
 }
 
 /**
@@ -494,7 +488,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
 
   for (const ref of prs) {
     const key = `${ref.repo}#${ref.number}`;
-    if (changed && info.has(key) && !(await changed(ref))) continue; // nothing changed on GitHub: no read, nothing to settle
+    if (changed && info.has(key) && !(await changed(ref)) && !workDue(db, key, now)) continue; // nothing changed on GitHub and no ledger item is due: no read, nothing to settle
     let data: Json | null;
     try {
       data = await read(ref.repo, ref.number);
@@ -584,6 +578,21 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
     });
     if (!deps.dryRun) settleProof(db, key, data, at, ignore);
     if (!deps.dryRun) clearGoneBlockers(db, key, blockerKeys.get(key) ?? new Set(), at, now);
+    if (!deps.dryRun && deps.work !== false) {
+      // The ownership ledger: every failed check, conflict and draft here is owned, waiting, carded or dispatched; resolved only from this data.
+      try {
+        const inert: PrWorkDeps = { failureLog: async () => null, rerun: async () => false, markReady: async () => false, lastCall: () => undefined, claudeRunning: () => false, qaRecords: () => [] };
+        const w = await reconcilePrWork(db, ref, data, now, { ...(deps.prData ? inert : { qaRecords: qaRecordsOf }), ...(deps.work ?? {}), send: send as unknown as (p: Json) => Promise<boolean>, own: !ref.takeover, seedPass: seed, heldDraft: draftHeld(db, data, ref.repo, ref.number) });
+        // An infra failure is the script's (rerun or one card), never an Engineer wake: its pending row is handed to the ledger.
+        const scripted = db.prepare("SELECT json_extract(detail, '$.check') AS check_name FROM work_items WHERE pr = ? AND kind = 'infra_check' AND state <> 'resolved'").all(key) as { check_name: string }[];
+        const hand = db.prepare("UPDATE pr_watch_seen SET sent_at = ?, delivery = 'script' WHERE pr = ? AND kind = 'failed_check' AND ext_id = ? AND sent_at IS NULL");
+        for (const r of scripted) hand.run(at, key, `${data.headRefOid}:${r.check_name}`);
+        if (w.dispatched.length || w.reran.length || w.escalated.length || w.readied) console.log(`pr-watch: ledger on ${key}: dispatched ${w.dispatched.length}, reran ${w.reran.length}, escalated ${w.escalated.length}${w.readied ? ', marked ready' : ''}`);
+      } catch (e) {
+        console.error(`pr-watch: work ledger on ${key} failed: ${errText(e)}`);
+        void reportFailure(db, { kind: 'pr-watch', ref: `work ${key}`, error: e });
+      }
+    }
   }
   if (firstRun && prs.length && !result.failed) db.prepare("INSERT OR IGNORE INTO pr_watch_meta (key, value) VALUES ('seeded', ?)").run(at);
 

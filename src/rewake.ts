@@ -26,12 +26,13 @@ export { noWakeLinkCardId };
 // - Acted means a bot write tied to the target after the last wake: for an item, a reply, review-status or rewritten draft, a raise,
 //   clear, supersede or answer on the card (or a repeat card whose repeat_of chain leads back to it), a notify or an `ab say` notification linking it (handledAfter). For a PR, any
 //   raise, reply, notify, review-status or clear by that bot that names the PR by card id, group, card_ref, link or pr.
-// - Every target is one item (an answer key, a card, a ticket, or one PR comment) with its own wake_kind. A must-act item (act) has no proof 30 minutes
-//   after its wake (ACT_RETRY_MS) is not woken again (maxRetries() = 0, Eric Dec 10 2026: no reminders when nothing changed): it goes to one card for Eric.
-//   An fyi item just ends. AB_LEGACY_REWAKE=1 restores reminders grouped per bot, 30 minutes apart. One item's proof never closes another item.
-//   Every attempt is a bot_wake_log row (task rewake) and gets one notification for Eric naming the bot, what it was for and the next try in ET.
-//   A webhook that refuses still uses up a retry. After the 3rd retry and one more quiet interval: an act item raises ONE card to Eric from Grok Bot
-//   (grok-stuck-<bot>-<hash of the item>, high priority, ending in NOTICE_TAIL; raising it again is a no-op); an fyi item gets a last notice.
+// - Every target is one item (an answer key, a card, a ticket, or one PR comment) with its own wake_kind. A must-act item (act) with no proof after its wait
+//   is handed back to the bot at most maxRetries() = 2 times, the wait doubling (30, 60, 120 minutes: backoffMs), and only when the bot is not busy: it
+//   finished a run without handling the item, or never started one (t1254u §10, Dec 10 2026, replacing the zero-retry that sent every miss to Eric).
+//   Failed checks and conflicts (ledgerOwned) are not followed here: their target ends quietly and src/work-ledger.ts, which reads GitHub, owns them.
+//   An fyi item just ends. AB_LEGACY_REWAKE=1 restores the old fixed 30-minute reminders (rollback only). One item's proof never closes another item.
+//   Every attempt is a bot_wake_log row (task rewake). After the last retry an act item goes on ONE card per bot from Grok Bot
+//   (grok-stuck-<bot>-<hash of its first item>, high priority, ending in NOTICE_TAIL; later stuck items of that bot join it while it is open).
 // - A bot that is not taking turns at all is not re-woken forever. After 2 delivered wakes (webhook 200: bot_wake_log ok = 1 or wake_outbox 'completed', which mean
 //   delivered, never acted) with no board write by THAT bot since (unrespondingBot, from silenceStart), runRetries stops re-waking it and raises ONE card, grok-unresponsive-<bot>, listing
 //   its waiting items and last delivery times; the per-item grok-stuck cards for it are folded into that card. Its targets stay waiting. The card closes by itself
@@ -61,7 +62,18 @@ export const REWAKE_TICK_MS = 60_000;
  * Re-wakes per item: 0 (Eric, Dec 10 2026 10:12 AM ET, card grok-ecost-q5: "No reminders when nothing changed"). A must-act item with no proof
  * after its wait goes straight to one grok-stuck card for Eric; an fyi item just ends. AB_LEGACY_REWAKE=1 brings back the old 3 reminders (rollback only).
  */
-export const maxRetries = (): number => (process.env.AB_LEGACY_REWAKE === '1' ? 3 : 0);
+export const legacyRewake = (): boolean => process.env.AB_LEGACY_REWAKE === '1';
+export const maxRetries = (): number => (legacyRewake() ? 3 : 2);
+/**
+ * Bounded redispatch (Eric, Dec 10 2026, t1254u §10, replacing the zero-retry of grok-ecost-q5 that dumped abandoned work on him): an item whose
+ * bot finished a run without handling it, or never started one, is handed back up to maxRetries() times, the wait doubling each time
+ * (30, 60, then 120 minutes). A busy bot is never reminded (it is working); nothing changed and nobody ran is still not a reason to spam:
+ * the doubling wait and the cap are. PR blockers the work ledger owns (failed checks, conflicts: src/work-ledger.ts) are not followed here at all:
+ * their wake target ends quietly at its due time and the ledger, which checks GitHub, redispatches or escalates them.
+ */
+export const backoffMs = (kind: WakeKind | null | undefined, retries: number): number => retryMsOf(kind) * (legacyRewake() ? 1 : 2 ** retries);
+/** Wake keys whose follow-up belongs to the work ledger. */
+export const ledgerOwned = (itemKey: string): boolean => /^chk:/.test(itemKey) || /^blk:[^:]+:conflict:/.test(itemKey);
 /** A due reminder waits while the bot is busy (an ab call in the last 10 minutes, src/bot-activity.ts), but never longer than this past its due time. */
 export const MAX_BUSY_HOLD_MS = 90 * 60_000;
 
@@ -412,7 +424,7 @@ async function attemptMany(db: DatabaseSync, b: Json, now: Date, send: RewakeSen
     okLine: `rewake: woke ${bot} again on ${group.length} items (reminder ${n} of ${maxRetries()})`,
     failLine: `rewake: ${bot}'s webhook did not accept reminder ${n} of ${maxRetries()} on ${group.length} items`,
   });
-  const every = Math.min(...group.map((g) => retryMsOf(g.t.wake_kind)));
+  const every = Math.min(...group.map((g) => backoffMs(g.t.wake_kind, g.n)));
   const next = group.some((g) => g.n < maxRetries()) ? `Next retry about ${etTime(afterShabbos(new Date(now.getTime() + every)))}.` : 'Last try.';
   const mins = Math.round(every / 60_000);
   const text = ok
@@ -439,7 +451,7 @@ async function attempt(db: DatabaseSync, b: Json, now: Date, send: RewakeSend, t
     okLine: `rewake: woke ${t.bot} again on ${t.label} (reminder ${n} of ${maxRetries()})`,
     failLine: `rewake: ${t.bot}'s webhook did not accept reminder ${n} of ${maxRetries()} on ${t.label}`,
   });
-  const every = retryMsOf(t.wake_kind);
+  const every = backoffMs(t.wake_kind, n);
   const next = n < maxRetries() ? `Next retry about ${etTime(afterShabbos(new Date(now.getTime() + every)))}.` : 'Last try.';
   const said = asks.length ? ` (you said "${clip(asks.map((a) => a.text).join(' / '), 200)}")` : '';
   const what = `${t.label}${said}`;
@@ -486,6 +498,27 @@ function raiseStuck(db: DatabaseSync, t: Target, now: Date): boolean {
   const ticket = /^https:\/\/linear\.app\/rows\/issue\/(ROWS-\d+)(?:\/|$|\?)/i.exec(link ?? '');
   const group = pr ? `${pr[1]}#${pr[2]}` : ticket ? ticket[1].toUpperCase() : undefined;
   const plain = link && (group || !/^https:\/\/(?:linear\.app\/|github\.com\/[^/]+\/[^/]+\/pull\/)/i.test(link)) ? link : null;
+  // One card per bot (t1254u §10: consolidate repeated failures): a later stuck item of the same bot joins the open card instead of a card of its own.
+  const open = legacyRewake() ? undefined : openCardIds(db, `grok-stuck-${slug(t.bot)}-`).map((id) => openCard(db, id)).find((d) => d && !String(d.id).startsWith(`grok-stuck-${slug(t.bot)}-batch`) && d.raised_by === 'Grok Bot');
+  if (open || !legacyRewake()) {
+    const line = `- ${what}${link ? ` (${link})` : ''}, last woken ${etTime(new Date(t.woken_at))}`;
+    const ctx = String(open?.context ?? '');
+    if (ctx.includes(line)) return true;
+    const head = `${t.bot} was woken ${maxRetries() + 1} times about each of these and nothing from it on the board covers them:`;
+    const items = [...(!open ? [] : ctx.startsWith(head) ? ctx.slice(head.length).split('\n\n')[1]?.split('\n') ?? [] : [`- ${clip(open.title, 90)}`]), line];
+    // A re-raise keeps the first card's group and link (raise-core refuses a PR link without its PR group).
+    const id = open ? String(open.id) : stuckCardId(t.bot, t.item_key);
+    const grp = open ? (open.group ? { group: String(open.group) } : {}) : group ? { group } : {};
+    const ref = open ? open.card_ref ?? null : plain && group ? plain.replace(/[#?].*$/, '') : plain;
+    const r2 = writeCard(db, { id, raised_by: 'Grok Bot', priority: 'high', ...grp, card_ref: ref,
+      title: clip(items.length === 1 ? `${t.bot} has not acted: ${what}` : `${t.bot} has not acted on ${items.length} items`, 60),
+      context: `${head}\n\n${items.join('\n')}\n\n${NOTICE_TAIL}`,
+      question: `How should ${t.bot}'s stuck items be handled?`,
+      what_happens_after: `Grok Bot wakes ${t.bot} again on these items if you pick re-wake; otherwise they stay with you.`,
+      options: [{ id: 'rewake', label: 'Re-wake it now' }, { id: 'handle', label: "I'll handle it" }] }, now, { replace: !!open });
+    if (!r2.ok && r2.reason === 'invalid') console.error(`rewake: stuck card ${id} refused: ${r2.detail}`);
+    return r2.ok || r2.reason !== 'invalid';
+  }
   const r = writeCard(db, {
     id: stuckCardId(t.bot, t.item_key), raised_by: 'Grok Bot', priority: 'high', card_ref: plain && group ? plain.replace(/[#?].*$/, '') : plain, ...(group ? { group } : {}),
     title: clip(`${t.bot} has not acted: ${what}`, 60),
@@ -627,10 +660,11 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
     const acted = targetHandled(db, b, t);
     if (acted) { endTarget(db, t, 'acted', at); continue; }
     if (pausedBot(db, t.bot)) continue; // a paused bot: no reminder, no stuck or unresponsive card, no retry used
-    const dueAt = Date.parse(t.woken_at) + retryMsOf(t.wake_kind);
+    const dueAt = Date.parse(t.woken_at) + backoffMs(t.wake_kind, t.retries);
     if (inShabbos(now) || now.getTime() < dueAt) continue;
-    // Busy right now (an ab call in the last 10 minutes): hold the reminder or stuck card and check again next tick, up to MAX_BUSY_HOLD_MS.
-    if (stateOf(t) === 'busy' && now.getTime() - dueAt < MAX_BUSY_HOLD_MS) continue;
+    if (!legacyRewake() && ledgerOwned(t.item_key)) { endTarget(db, t, 'gave-up', at); releaseNotice(db, t.notification_id, at); continue; }
+    // Busy right now (an ab call in the last 10 minutes): hold and check again next tick (legacy: at most MAX_BUSY_HOLD_MS).
+    if (stateOf(t) === 'busy' && (!legacyRewake() || now.getTime() - dueAt < MAX_BUSY_HOLD_MS)) continue;
     if (t.retries >= maxRetries() && !undelivered(db, t)) exhausted.push(t);
     else due.push({ t, n: t.retries + 1 });
   }

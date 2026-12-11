@@ -1,0 +1,84 @@
+import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+
+// The one reading of a PR head's checks for every script that watches CI (src/pr-watch.ts, src/work-ledger.ts reconcile; ops/ci-wait keeps the same
+// human-gate list through AB_HUMAN_GATES). Pure except loadCiPatterns, which reads the shared pattern file once.
+// - A human gate is a commit status that stays PENDING until people act (rows-backend's `review-gate` waits on approvals). It is not CI: counting it
+//   as "still running" held every new failure on rows-backend#1820 forever (test failed at 2966aca, 5:15 PM ET Dec 10 2026; nobody was woken and
+//   Eric found it himself at 10:16 PM ET).
+// - classifyFailure: infra (the runner, the network, a cancel or timeout: retry, never a code change) vs code, with a deterministic category
+//   (pint, phpstan, test, coverage, import) when the log shows one. Patterns live in eric-skills hooks/bin/ci-patterns.json, shared with
+//   hooks/bin/_lib.py classify_ci_log, so the board and rerun-ci never disagree. No pattern file: everything is code (Engineer looks).
+
+type Json = Record<string, any>;
+
+export const HUMAN_GATES = (env: string | undefined = process.env.AB_HUMAN_GATES): Set<string> =>
+  new Set((env ?? 'review-gate').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean));
+
+export const contextsOf = (data: Json): Json[] => data?.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? [];
+const nameOf = (c: Json): string => String(c?.__typename === 'StatusContext' ? c.context : c?.name ?? '');
+export const isHumanGate = (c: Json, gates = HUMAN_GATES()): boolean => gates.has(nameOf(c).toLowerCase());
+
+/** A check (not a human gate) at the head that has not finished. */
+export const isRunning = (c: Json): boolean =>
+  (c?.__typename === 'CheckRun' && !!c.status && c.status !== 'COMPLETED') || (c?.__typename === 'StatusContext' && (c.state === 'PENDING' || c.state === 'EXPECTED'));
+/** Only queued: no runner has taken it yet. */
+export const isQueued = (c: Json): boolean => c?.__typename === 'CheckRun' && ['QUEUED', 'WAITING', 'PENDING', 'REQUESTED'].includes(String(c.status ?? ''));
+
+export function checksRunning(data: Json, gates = HUMAN_GATES()): boolean {
+  return contextsOf(data).some((c) => !isHumanGate(c, gates) && isRunning(c));
+}
+
+const PASSED_RUN = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
+/** CANCELLED is left out: a newer push cancels the old run, which is not a failure. */
+export const FAILED_RUN = new Set(['FAILURE', 'TIMED_OUT', 'STARTUP_FAILURE']);
+export const FAILED_STATUS = new Set(['FAILURE', 'ERROR']);
+export const isPassed = (c: Json): boolean => (c?.__typename === 'StatusContext' ? c.state === 'SUCCESS' : c?.status === 'COMPLETED' && PASSED_RUN.has(String(c.conclusion ?? '')));
+export const isFailed = (c: Json): boolean => (c?.__typename === 'StatusContext' ? FAILED_STATUS.has(String(c.state)) : FAILED_RUN.has(String(c?.conclusion ?? '')));
+
+/** The CI picture at the head: every check that is not a human gate. */
+export function ciState(data: Json, gates = HUMAN_GATES()): { failed: { name: string; conclusion: string; url: string }[]; running: string[]; queuedOnly: boolean; green: boolean; total: number } {
+  const cs = contextsOf(data).filter((c) => !isHumanGate(c, gates));
+  const failed = cs.filter(isFailed).map((c) => ({ name: nameOf(c), conclusion: String(c.conclusion ?? c.state ?? ''), url: String(c.detailsUrl ?? c.targetUrl ?? '') }));
+  const running = cs.filter(isRunning).map(nameOf);
+  const queuedOnly = running.length > 0 && cs.filter(isRunning).every(isQueued);
+  return { failed, running, queuedOnly, green: cs.length > 0 && cs.every(isPassed), total: cs.length };
+}
+
+export type FailureClass = 'infra' | 'code';
+export type FailureCategory = 'pint' | 'phpstan' | 'test' | 'coverage' | 'import' | 'infra' | 'unknown';
+type Patterns = { platform: string[]; real: string[]; categories: Record<string, string[]> };
+export const DEFAULT_PATTERNS_FILE = '/workspace/eric-skills/hooks/bin/ci-patterns.json';
+let cached: { file: string; p: Patterns | null } | null = null;
+export function loadCiPatterns(file = process.env.AB_CI_PATTERNS || DEFAULT_PATTERNS_FILE): Patterns | null {
+  if (cached?.file === file) return cached.p;
+  let p: Patterns | null = null;
+  try { p = JSON.parse(readFileSync(file, 'utf8')); } catch { p = null; }
+  cached = { file, p };
+  return p;
+}
+export const _resetCiPatterns = () => { cached = null; };
+
+/** Conclusions that are the platform's, never the code's. */
+const INFRA_CONCLUSIONS = new Set(['CANCELLED', 'TIMED_OUT', 'STARTUP_FAILURE', 'STALE', 'ERROR']);
+
+export function classifyFailure(f: { conclusion?: string; log?: string | null }, patterns = loadCiPatterns()): { cls: FailureClass; category: FailureCategory; rule: string } {
+  const conclusion = String(f.conclusion ?? '').toUpperCase();
+  if (INFRA_CONCLUSIONS.has(conclusion)) return { cls: 'infra', category: 'infra', rule: `conclusion:${conclusion.toLowerCase()}` };
+  const log = String(f.log ?? '');
+  if (!patterns || !log) return { cls: 'code', category: 'unknown', rule: patterns ? 'no_log' : 'no_patterns' };
+  const hit = (ps: string[]) => ps.find((p) => new RegExp(p, 'i').test(log));
+  for (const [cat, ps] of Object.entries(patterns.categories ?? {})) { const h = hit(ps); if (h) return { cls: 'code', category: cat as FailureCategory, rule: `${cat}:${h}` }; }
+  const real = hit(patterns.real ?? []);
+  if (real) return { cls: 'code', category: 'test', rule: `real:${real}` };
+  const plat = hit(patterns.platform ?? []);
+  if (plat) return { cls: 'infra', category: 'infra', rule: `platform:${plat}` };
+  return { cls: 'code', category: 'unknown', rule: 'unmatched' };
+}
+
+/** Same failure, same fingerprint: the check name and the class and rule that matched (never the run id or sha), so one cause on many PRs is one escalation. */
+export const failureFingerprint = (check: string, c: { cls: string; rule: string }): string =>
+  createHash('sha256').update(`${check}\u0000${c.cls}\u0000${c.rule}`).digest('hex').slice(0, 12);
+
+/** The Actions run id in a check's details URL (…/actions/runs/<id>/job/<job>). */
+export const runIdOf = (url: string): string | null => /\/actions\/runs\/(\d+)/.exec(url)?.[1] ?? null;

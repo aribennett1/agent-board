@@ -87,6 +87,14 @@ export function githubBlockers(data: Json, repo: string, n: number): Blocker[] {
   return out;
 }
 
+/** Eric's latest ready choice on a card tied to this PR is "keep it a draft". */
+export function draftHeld(db: DatabaseSync, data: Json, repo: string, n: number): boolean {
+  if (!data?.isDraft) return false;
+  const cards = tiedCardsOf(db, { repo, number: n, title: data?.title, branch: data?.headRefName });
+  const choice = cards.filter((c) => readyChoice(c)).sort((x, y) => Date.parse(y.answer!.at) - Date.parse(x.answer!.at))[0];
+  return !!choice && readyChoice(choice) === 'hold';
+}
+
 /** A draft stuck with nobody moving it. Reads the board's cards tied to the PR for Eric's "keep as draft" choice. */
 export function stuckDraftOf(db: DatabaseSync, data: Json, repo: string, n: number, now: Date): Blocker | null {
   if (!data?.isDraft) return null;
@@ -94,9 +102,7 @@ export function stuckDraftOf(db: DatabaseSync, data: Json, repo: string, n: numb
   if (!Number.isFinite(updated) || now.getTime() - updated <= PR_STALLED_AFTER_MS) return null;
   const base = String(data?.baseRefName ?? '');
   if (base && !DEFAULT_BRANCHES.has(base)) return null; // stacked: it waits on its base PR
-  const cards = tiedCardsOf(db, { repo, number: n, title: data?.title, branch: data?.headRefName });
-  const choice = cards.filter((c) => readyChoice(c)).sort((x, y) => Date.parse(y.answer!.at) - Date.parse(x.answer!.at))[0];
-  if (choice && readyChoice(choice) === 'hold') return null;
+  if (draftHeld(db, data, repo, n)) return null;
   const sha = String(data?.headRefOid ?? '');
   const days = Math.floor((now.getTime() - updated) / 86_400_000);
   return { kind: 'stuck_draft', ext_id: `${sha}:stuck_draft`, snippet: `draft with no GitHub activity for ${days} day${days === 1 ? '' : 's'}: push it toward ready for review, or raise a card if it needs Eric's call`, url: prUrl(data, repo, n), path: null, line: null };

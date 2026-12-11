@@ -57,7 +57,7 @@ test('a new non-bot reply wakes the posting bot once, through sendWake, and is n
   assert.deepEqual(e.sent[1].replies.map((r) => r.text), ['Also, ship Monday.']);
 });
 
-test('the wake is followed until the bot acts: no re-wake when nothing changed, one card to Eric instead', async () => {
+test('the wake is followed until the bot acts: one redispatch, then one unresponsive-bot card to Eric', async () => {
   const e = setup([{ ts: `${Number(POSTED) + 600}`, user: 'UALICE0001', text: 'Yes' }]);
   await e.check();
   const t = (e.db.prepare('SELECT * FROM wake_targets').all() as Json[])[0];
@@ -67,10 +67,16 @@ test('the wake is followed until the bot acts: no re-wake when nothing changed, 
   const resent: Json[] = [];
   const later = new Date(NOW.getTime() + REWAKE_AFTER_MS + 60_000);
   e.db.prepare("INSERT INTO ask_rewake_meta (key, value) VALUES ('since', ?)").run(NOW.toISOString());
-  await runRewakes(e.db, later, async (p) => (resent.push(p), true));
-  assert.equal(resent.length, 0, 'no reminder (Eric, Dec 10 2026: no re-wakes when nothing changed)');
-  const doc = JSON.parse((e.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string }).json);
-  assert.ok((doc.decisions as Json[]).some((d) => String(d.id).startsWith('grok-stuck-planner')), 'the missed item goes to one card for Eric');
+  const send = async (p: Json) => (resent.push(p), true);
+  const stuck = () => (JSON.parse((e.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string }).json).decisions as Json[]).filter((d) => String(d.id).startsWith('grok-stuck-planner'));
+  // t1254u §10: a bot that is not busy and left the item is handed it again, a bounded number of times with growing waits, before Eric sees it.
+  await runRewakes(e.db, later, send);
+  assert.equal(resent.length, 1, 'one redispatch after the first wait');
+  assert.equal(stuck().length, 0, 'not on Eric yet');
+  for (const h of [2, 5, 10]) await runRewakes(e.db, new Date(later.getTime() + h * 3_600_000), send);
+  const ids = (JSON.parse((e.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string }).json).decisions as Json[]).map((d) => String(d.id));
+  assert.equal(resent.length, 1, 'two delivered wakes and no board write from Planner: no more wakes');
+  assert.deepEqual(ids.filter((id) => id.startsWith('grok-')), ['grok-unresponsive-planner'], 'one card for Eric: the bot is not responding (not one per item)');
 });
 
 test('a refused wake or a Slack error leaves the reply for the next check; Shabbos checks nothing', async () => {

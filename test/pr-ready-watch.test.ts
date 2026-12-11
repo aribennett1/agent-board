@@ -65,7 +65,7 @@ test('a draft whose checks are all green wakes QA once with its number, title, h
   assert.equal(p.items[0].key, 'mypr:rows-backend/7');
   assert.equal(p.items[0].proof, 'ab say --ref mypr:rows-backend/7');
   assert.match(p.instruction, /ab qa-record --pass/);
-  assert.match(p.instruction, /no open card for Eric/);
+  assert.match(p.instruction, /Do not mark it ready yourself/);
   assert.match(p.text, /every check passed/);
   assert.deepEqual(e.seen(), [{ pr: 7, head_sha: 'abc1234567', reason: 'checks_green', detail: null }]);
   const target = e.db.prepare('SELECT state, wake_kind FROM wake_targets WHERE bot = ?').get('QA') as Json;

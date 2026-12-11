@@ -127,6 +127,7 @@
 //                                                      priority_open {high,medium,low}, open_priority [{id,priority}] (missing = medium),
 //                                                      and assistant_open (open Dr. Assistant card ids; not part of --chat)
 //   ab check [--chat id1,id2]                       -> same as open; exit 1 on any mismatch
+//   ab work [--unowned] [--all] [--pr <repo#N>] [--json]   (work ledger: each PR blocker and review request, its owner, state and wait; --unowned = nothing covers it)
 //   ab glance < glance.json                         ({"waiting":[...],"tickets":[...],"others":[...]}; replaces the glance;
 //                                                      others is optional (missing = []), each exactly {title,author,who,link},
 //                                                      non-blank strings, link http(s)) -> {"ok","live","counts":{waiting,tickets,others}}
@@ -2530,9 +2531,16 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     .filter((d) => isUndoPassCard(d) && sameSha(d.sha, sha) && d.answer?.answer === UNDO_PASS_YES && ["app", "chat"].includes(d.answer?.answered_by))
     .map((d) => ({ id: d.id, pr: d.undo_pass?.pr ?? null, group: d.group, sha: d.sha, answered_at: d.answer.answered_at, answered_by: d.answer.answered_by, answer_label: d.answer.answer_label, hunks: d.undo_pass?.hunks ?? [] }));
   console.log(JSON.stringify({ ok: true, sha, passes }));
+} else if (cmd === "work") {
+  // The work ledger (src/work-ledger.ts): who owns each PR blocker / review request and what it waits on. Read-only.
+  const { workReport } = await import("../src/work-ledger.ts");
+  const pr = flag(args, "--pr");
+  const r = workReport(sql(), { unowned: args.includes("--unowned"), all: args.includes("--all"), pr: pr ?? null, now: new Date() });
+  if (args.includes("--json")) console.log(JSON.stringify(r));
+  else for (const w of r.items) console.log([w.id, w.state, w.owner ?? "-", w.waiting_on ?? "", "attempts " + w.attempts, w.card_id ?? "", w.evidence ?? ""].filter(Boolean).join("  "));
 } else if (cmd === "rules") {
   if (args.length) die(2, "usage: ab rules");
   process.stdout.write(rulesMarkdown());
 } else {
-  die(2, "usage: ab raise|build|schema|say|note|assistant|slack-draft|slack-posted|posted|send-error|post-hold|fix-sha|answer|heal-answers|read|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh|undo-pass|push-card (see header of " + process.argv[1] + ")");
+  die(2, "usage: ab raise|build|schema|say|note|assistant|slack-draft|slack-posted|posted|send-error|post-hold|fix-sha|answer|heal-answers|read|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh|undo-pass|push-card|work (see header of " + process.argv[1] + ")");
 }

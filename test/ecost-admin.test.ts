@@ -98,19 +98,32 @@ test('stale sha: a queued failed wake about an old head is expired once the same
   assert.match((db.prepare("SELECT last_error FROM wake_outbox WHERE state = 'expired'").get() as Json).last_error, /stale sha/);
 });
 
-test('no re-wakes by default: a missed act item goes straight to one card for Eric, never a reminder', async () => {
-  assert.equal(maxRetries(), 0);
+test('default rewake: a failed check is the work ledger\'s (no reminder, no stuck card); other act items get bounded, doubling redispatch, then ONE card per bot', async () => {
+  assert.equal(maxRetries(), 2);
   const db = open(':memory:');
   db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify({ decisions: [], asks: [] }));
   const sent: unknown[] = [];
   await wake(db, async (p) => (sent.push(p), true), [check('a'.repeat(40))]);
   const rewakes: unknown[] = [];
   await quiet(() => runRewakes(db, new Date(later(31)), async (p) => (rewakes.push(p), true)));
-  await quiet(() => runRewakes(db, new Date(later(120)), async (p) => (rewakes.push(p), true)));
-  assert.equal(rewakes.length, 0);
-  const doc = JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json).json);
-  assert.equal((doc.decisions as Json[]).filter((d) => String(d.id).startsWith('grok-stuck-engineer')).length, 1);
+  assert.equal(rewakes.length, 0, 'a check is followed by the ledger, which reads GitHub');
+  const doc = () => JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json).json);
+  assert.equal((doc().decisions as Json[]).filter((d) => String(d.id).startsWith('grok-stuck-')).length, 0);
   assert.equal((db.prepare("SELECT state FROM wake_targets").get() as Json).state, 'gave-up');
+  // Two review-thread items (not ledger kinds) of the same bot that nobody handles.
+  const item = (id: string) => ({ key: `prc:rows-backend/2365:${id}`, kind: 'comment', ref: `rows-backend#2365 comment ${id}`, label: `#2365 comment ${id}`, pr: 'rows-backend#2365', comment_id: id, link: `https://github.com/ROWSHR/rows-backend/pull/2365#discussion_r${id}`, sha: 'c'.repeat(40) });
+  await wake(db, async () => true, [item('11'), item('12')], later(40));
+  // Engineer keeps taking turns (it writes on other cards) but never handles these two: finished_unhandled, not silent.
+  const ran = (min: number) => db.prepare('INSERT INTO ui_log (json) VALUES (?)').run(JSON.stringify({ op: 'raise', bot: 'Engineer', id: `other-${min}`, at: later(min) }));
+  const tick = (min: number) => { ran(min - 1); return quiet(() => runRewakes(db, new Date(later(min)), async (p) => (rewakes.push(p), true))); };
+  await tick(71); assert.equal(rewakes.length, 1, 'redispatch 1 after 30 min');
+  await tick(120); assert.equal(rewakes.length, 1, 'the wait doubles: not yet');
+  await tick(132); assert.equal(rewakes.length, 2, 'redispatch 2 after 60 more min');
+  await tick(253); assert.equal(rewakes.length, 2, 'no third reminder');
+  const stuck = (doc().decisions as Json[]).filter((d) => String(d.id).startsWith('grok-stuck-engineer') && !d.answer);
+  assert.equal(stuck.length, 1, 'one card for the bot, not one per item');
+  assert.match(stuck[0].context, /comment 11/);
+  assert.match(stuck[0].context, /comment 12/);
 });
 
 test('Slack: one owner per thread (the newest open card), closed cards never wake, and a reply is handed over once per thread', async () => {

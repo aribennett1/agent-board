@@ -1,0 +1,602 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { execFile } from 'node:child_process';
+import { emit } from './telemetry.ts';
+import { lastAbCallAt, BUSY_WINDOW_MS } from './bot-activity.ts';
+import { inShabbos, wakeBot, NOTICE_TAIL, etTime, type WakeEntry } from './bot-wake.ts';
+import { itemKey as makeItemKey } from './item-keys.ts';
+import { blockerPlaceholderId } from './pr-comment-card.ts';
+import { openCardIds, writeCard } from './card-write.ts';
+import { ciState, classifyFailure, contextsOf, failureFingerprint, isPassed, isRunning, runIdOf } from './ci-checks.ts';
+import { DEFAULT_BRANCHES } from './my-pr-status.ts';
+import { ghRun } from './gh.ts';
+
+// Work ledger: the ONE record of who owns each actionable blocker on a monitored PR until GitHub proves it gone (Eric, Dec 10 2026, t1254u §8–§12).
+// Detectors stay where they are (src/pr-watch.ts reads Eric's PRs, src/review-push-watch.ts reads teammate PRs he is asked to review); after each PR
+// is read they call reconcilePrWork / reconcileReviewWork, which:
+//   1. observe the blockers GitHub shows now (failed check, conflict, draft, review request) as work_items, one stable id each;
+//   2. resolve an item ONLY from GitHub state (the check passing at the head, mergeable no longer CONFLICTING, the PR out of draft, QA's record at
+//      the head, the request gone): never from a wake being delivered, a bot's ab say, or an unrelated commit. The evidence is stored;
+//   3. give every open item exactly one of: active work (a waiting wake target, a queued pr-watch row, a lease, a live Claude run, a busy bot),
+//      a legit waiting condition (checks running, an infra rerun in flight, backoff, a draft prerequisite), or an escalation card. One with none is
+//      dispatched (invariant, checked again by `ab work --unowned`);
+//   4. tell apart working / waiting / finished_unhandled (the bot ran after its dispatch and the blocker is still there) / failed_to_start (no run
+//      since) / blocked (Engineer raised the blocker to Eric). The last two get a bounded redispatch with backoff (REDISPATCH_BACKOFF_MS), deduped by
+//      item + head sha + attempt, never while the bot is busy; after MAX_DISPATCHES the items are folded into ONE escalation card per owner.
+//   5. CI administration in code: an infra failure on Eric's own PR (classifyFailure, src/ci-checks.ts) is rerun once per head through
+//      eric-skills ops/ci-rerun (rerun-ci under the standing infra OK), never woken to Engineer; the same infra fingerprint on 2+ PRs, or a rerun
+//      that fails again, is ONE card per fingerprint. Checks still running are waited on silently: nobody is woken to check CI.
+//   6. A draft of Eric's whose prerequisites hold (checks green, no conflict, no open review threads, QA passed this head, not stacked, not held by
+//      his choice) is marked ready (gh pr ready) by the script; otherwise its outstanding prerequisites are its waiting condition.
+// Every transition is a work_transitions row and a telemetry event (source 'work'); script operations are 'automation' events (telemetry J).
+// Nothing runs from Friday 1 PM to Saturday 9 PM ET (inShabbos): observation still happens, dispatches and GitHub writes wait.
+
+type Json = Record<string, any>;
+
+export const WORK_STATES = ['unassigned', 'assigned', 'working', 'waiting', 'finished_unhandled', 'failed_to_start', 'blocked', 'escalated', 'resolved'] as const;
+export type WorkState = (typeof WORK_STATES)[number];
+export type WorkKind = 'failed_check' | 'infra_check' | 'conflict' | 'draft' | 'review_request';
+export type Owner = 'Engineer' | 'QA' | 'script' | 'Eric';
+
+/** How long a dispatch owns its item before a still-present blocker counts as abandoned. */
+export const LEASE_MS = 45 * 60_000;
+/** Waits before redispatch 1, 2 (after the first dispatch's lease ran out). */
+export const REDISPATCH_BACKOFF_MS = [30 * 60_000, 90 * 60_000];
+/** Dispatches per item per head sha (the first plus the redispatches) before it goes on the owner's escalation card. */
+export const MAX_DISPATCHES = REDISPATCH_BACKOFF_MS.length + 1;
+/** Infra reruns per check per head sha. */
+export const MAX_INFRA_RERUNS = 1;
+export const CLAUDE_RUNS_DIR = () => process.env.CLAUDE_RUNS_DIR || '/workspace/agent-board-data/claude-runs';
+export const CI_RERUN_CMD = () => process.env.AB_CI_RERUN_CMD || '/workspace/eric-skills/ops/ci-rerun';
+
+export type WorkItem = {
+  id: string; kind: WorkKind; pr: string; sha: string | null; owner: Owner | null; state: WorkState; waiting_on: string | null;
+  lease_until: string | null; attempts: number; next_try_at: string | null; card_id: string | null; wake_key: string | null; detail: string | null;
+  first_seen_at: string; assigned_at: string | null; dispatched_at: string | null; updated_at: string; resolved_at: string | null; evidence: string | null;
+};
+
+export function ensureWorkLedger(db: DatabaseSync): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS work_items (
+    id TEXT PRIMARY KEY, kind TEXT NOT NULL, pr TEXT NOT NULL, sha TEXT, owner TEXT, state TEXT NOT NULL, waiting_on TEXT,
+    lease_until TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_try_at TEXT, card_id TEXT, wake_key TEXT, detail TEXT,
+    first_seen_at TEXT NOT NULL, assigned_at TEXT, dispatched_at TEXT, updated_at TEXT NOT NULL, resolved_at TEXT, evidence TEXT);
+  CREATE INDEX IF NOT EXISTS work_items_open ON work_items(pr) WHERE state <> 'resolved';
+  CREATE TABLE IF NOT EXISTS work_transitions (
+    id INTEGER PRIMARY KEY, item_id TEXT NOT NULL, at TEXT NOT NULL, from_state TEXT, to_state TEXT NOT NULL, owner TEXT,
+    waiting_on TEXT, reason TEXT, evidence TEXT, sha TEXT);
+  CREATE INDEX IF NOT EXISTS work_transitions_item ON work_transitions(item_id, at);`);
+}
+
+const COLS = 'id, kind, pr, sha, owner, state, waiting_on, lease_until, attempts, next_try_at, card_id, wake_key, detail, first_seen_at, assigned_at, dispatched_at, updated_at, resolved_at, evidence';
+export const getWork = (db: DatabaseSync, id: string): WorkItem | undefined => { ensureWorkLedger(db); return db.prepare(`SELECT ${COLS} FROM work_items WHERE id = ?`).get(id) as WorkItem | undefined; };
+export function openWork(db: DatabaseSync, f: { pr?: string; kind?: WorkKind } = {}): WorkItem[] {
+  ensureWorkLedger(db);
+  return db.prepare(`SELECT ${COLS} FROM work_items WHERE state <> 'resolved' AND (?1 IS NULL OR pr = ?1) AND (?2 IS NULL OR kind = ?2) ORDER BY first_seen_at, id`).all(f.pr ?? null, f.kind ?? null) as WorkItem[];
+}
+const detailOf = (w: Pick<WorkItem, 'detail'>): Json => { try { return w.detail ? JSON.parse(w.detail) : {}; } catch { return {}; } };
+
+function telemetry(w: WorkItem, kind: string, f: { from?: string | null; reason?: string; evidence?: string | null; at: string }): void {
+  const [repo, n] = w.pr.split('#');
+  emit({ source: 'work', kind: `work.${kind}`, occurred_at: f.at, outcome: w.state, bot: w.owner, repo, pr: n ?? null, sha: w.sha, correlation_id: w.id,
+    meta: { item: w.id, item_kind: w.kind, from: f.from ?? null, to: w.state, owner: w.owner, waiting_on: w.waiting_on, attempts: w.attempts, reason: f.reason ?? null, evidence: f.evidence ?? null, card: w.card_id, wake_key: w.wake_key } });
+}
+
+export type WorkPatch = Partial<Pick<WorkItem, 'kind' | 'state' | 'owner' | 'waiting_on' | 'lease_until' | 'attempts' | 'next_try_at' | 'card_id' | 'wake_key' | 'detail' | 'sha' | 'assigned_at' | 'dispatched_at' | 'resolved_at' | 'evidence'>>;
+
+/** Change an item; a state, owner or waiting change is a transition row and a telemetry event. Returns the new row. */
+export function setWork(db: DatabaseSync, id: string, patch: WorkPatch, reason: string, at: string): WorkItem | undefined {
+  const old = getWork(db, id);
+  if (!old) return undefined;
+  const next: WorkItem = { ...old, ...patch, updated_at: at };
+  const keys = Object.keys(patch) as (keyof WorkPatch)[];
+  if (!keys.some((k) => patch[k] !== old[k])) return old;
+  db.prepare(`UPDATE work_items SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = ? WHERE id = ?`).run(...keys.map((k) => (patch[k] ?? null) as any), at, id);
+  if (next.state !== old.state || next.owner !== old.owner || next.waiting_on !== old.waiting_on || patch.evidence) {
+    db.prepare('INSERT INTO work_transitions (item_id, at, from_state, to_state, owner, waiting_on, reason, evidence, sha) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(id, at, old.state, next.state, next.owner, next.waiting_on, reason, patch.evidence ?? null, next.sha);
+    telemetry(next, next.state === old.state ? 'update' : next.state, { from: old.state, reason, evidence: patch.evidence ?? null, at });
+  }
+  return next;
+}
+
+/**
+ * Record that GitHub shows this blocker now. New: unassigned. Resolved before: reopened (a new episode). A new head sha resets the dispatch budget
+ * (a new commit gives fresh data; it never proves completion). Returns the current row.
+ */
+export function observeWork(db: DatabaseSync, o: { id: string; kind: WorkKind; pr: string; sha: string | null; owner: Owner; wake_key?: string | null; detail?: Json }, at: string): WorkItem {
+  ensureWorkLedger(db);
+  const old = getWork(db, o.id);
+  const detail = JSON.stringify({ ...(old ? detailOf(old) : {}), ...(o.detail ?? {}) });
+  if (!old) {
+    db.prepare(`INSERT INTO work_items (id, kind, pr, sha, owner, state, attempts, wake_key, detail, first_seen_at, updated_at) VALUES (?, ?, ?, ?, ?, 'unassigned', 0, ?, ?, ?, ?)`)
+      .run(o.id, o.kind, o.pr, o.sha, o.owner, o.wake_key ?? null, detail, at, at);
+    db.prepare("INSERT INTO work_transitions (item_id, at, from_state, to_state, owner, reason, sha) VALUES (?, ?, NULL, 'unassigned', ?, 'detected', ?)").run(o.id, at, o.owner, o.sha);
+    const w = getWork(db, o.id)!;
+    telemetry(w, 'detected', { reason: 'detected', at });
+    return w;
+  }
+  if (old.state === 'resolved') {
+    return setWork(db, o.id, { state: 'unassigned', kind: o.kind, owner: o.owner, sha: o.sha, attempts: 0, waiting_on: null, lease_until: null, next_try_at: null, card_id: null, resolved_at: null, evidence: null, dispatched_at: null, assigned_at: null, wake_key: o.wake_key ?? old.wake_key, detail }, 'reopened', at)!;
+  }
+  if (o.sha && old.sha && o.sha !== old.sha) {
+    // A new head is a new attempt at the item: fresh budget, its default owner again (an infra rerun, an escalation or Eric's "I'll handle it" was about the old head).
+    return setWork(db, o.id, { sha: o.sha, kind: o.kind, owner: o.owner, state: 'unassigned', waiting_on: null, card_id: null, attempts: 0, next_try_at: null, lease_until: null, dispatched_at: null, wake_key: o.wake_key ?? old.wake_key, detail }, 'new_head', at)!;
+  }
+  return setWork(db, o.id, { detail, wake_key: o.wake_key ?? old.wake_key }, 'observed', at) ?? old;
+}
+
+export function resolveWork(db: DatabaseSync, id: string, evidence: string, at: string): void {
+  setWork(db, id, { state: 'resolved', waiting_on: null, lease_until: null, resolved_at: at, evidence }, 'verified', at);
+}
+
+// ── execution state (pure) ──────────────────────────────────────────────
+export type ExecFacts = {
+  now: number;
+  /** A waiting wake target or a queued pr-watch row for this item: the existing wake path owns it right now. */
+  activeTarget: boolean;
+  /** Latest dispatch (this ledger's or any wake of the same item key), ms. */
+  dispatchedAt: number | null;
+  leaseUntil: number | null;
+  /** The owner's latest ab call (ISO), undefined when telemetry is unreadable. */
+  lastCall: string | null | undefined;
+  claudeRunning: boolean;
+  /** A legit external wait (checks running at the head, an infra rerun in flight, a draft prerequisite). */
+  waitingOn: string | null;
+  /** An open card that puts the item to Eric (Engineer re-raised its placeholder as a question, or this ledger's escalation). */
+  cardOpen: boolean;
+  attempts: number;
+  nextTryAt: number | null;
+};
+export type Decision = { state: WorkState; action: 'none' | 'dispatch' | 'escalate'; waiting_on: string | null; reason: string };
+
+export function decideWork(f: ExecFacts): Decision {
+  const ran = f.lastCall && f.dispatchedAt !== null && Date.parse(f.lastCall) > f.dispatchedAt;
+  const busy = !!f.lastCall && f.now - Date.parse(f.lastCall) < BUSY_WINDOW_MS;
+  if (f.cardOpen) return { state: 'blocked', action: 'none', waiting_on: 'eric_card', reason: 'card_open' };
+  if (f.waitingOn) return { state: 'waiting', action: 'none', waiting_on: f.waitingOn, reason: 'external_wait' };
+  if (f.claudeRunning) return { state: 'working', action: 'none', waiting_on: 'claude_run', reason: 'claude_running' };
+  if (f.activeTarget) return { state: ran ? 'working' : 'assigned', action: 'none', waiting_on: null, reason: 'wake_target_open' };
+  if (f.leaseUntil !== null && f.now < f.leaseUntil) return { state: ran ? 'working' : 'assigned', action: 'none', waiting_on: null, reason: 'lease' };
+  if (f.dispatchedAt === null) return { state: 'unassigned', action: 'dispatch', waiting_on: null, reason: 'never_dispatched' };
+  // The lease ran out and GitHub still shows the blocker.
+  if (busy) return { state: 'working', action: 'none', waiting_on: null, reason: 'owner_busy' };
+  const state: WorkState = ran ? 'finished_unhandled' : 'failed_to_start';
+  if (f.attempts >= MAX_DISPATCHES) return { state, action: 'escalate', waiting_on: null, reason: 'dispatches_exhausted' };
+  if (f.nextTryAt !== null && f.now < f.nextTryAt) return { state, action: 'none', waiting_on: 'retry_backoff', reason: 'backoff' };
+  return { state, action: 'dispatch', waiting_on: null, reason: ran ? 'redispatch_unhandled' : 'redispatch_not_started' };
+}
+
+/** True when an open item of this PR needs a fresh read now (its lease or backoff ran out), so pr-watch reads it even if GitHub shows no change. */
+export function workDue(db: DatabaseSync, pr: string, now: Date): boolean {
+  const t = now.getTime();
+  return openWork(db, { pr }).some((w) => !['escalated', 'blocked'].includes(w.state) && w.waiting_on !== 'eric'
+    && ((w.lease_until && Date.parse(w.lease_until) <= t) || (w.next_try_at && Date.parse(w.next_try_at) <= t) || w.state === 'unassigned' || w.waiting_on === 'ci_running' || w.waiting_on === 'infra_rerun'));
+}
+
+/** Open items with no owner doing anything, no legit wait and no card: what the invariant forbids. Read-only. */
+export function unownedWork(db: DatabaseSync, now: Date): WorkItem[] {
+  return openWork(db).filter((w) => {
+    if (w.card_id || w.waiting_on) return false;
+    if (w.lease_until && Date.parse(w.lease_until) > now.getTime()) return false;
+    return !['assigned', 'working', 'blocked', 'escalated', 'waiting'].includes(w.state);
+  });
+}
+
+/** ab work: open items (or every item with all), newest first; unowned = the invariant's violations. */
+export function workReport(db: DatabaseSync, o: { unowned?: boolean; all?: boolean; pr?: string | null; now: Date }): { items: WorkItem[]; counts: Record<string, number> } {
+  ensureWorkLedger(db);
+  let items = o.unowned ? unownedWork(db, o.now) : o.all ? (db.prepare('SELECT * FROM work_items ORDER BY updated_at DESC').all() as unknown as WorkItem[]) : openWork(db);
+  if (o.pr) items = items.filter((w) => w.pr === o.pr);
+  const counts: Record<string, number> = {};
+  for (const w of items) counts[w.state] = (counts[w.state] ?? 0) + 1;
+  return { items, counts };
+}
+
+// ── facts from the box ──────────────────────────────────────────────────
+/** A Claude Code run for this PR still running (ops/claude-launch meta.json, status running). */
+export function claudeRunningFor(prNumber: number, dir = CLAUDE_RUNS_DIR()): boolean {
+  try {
+    if (!existsSync(dir)) return false;
+    for (const id of readdirSync(dir)) {
+      const f = join(dir, id, 'meta.json');
+      if (!existsSync(f) || existsSync(join(dir, id, 'result.json'))) continue;
+      try { const m = JSON.parse(readFileSync(f, 'utf8')); if (m.status === 'running' && Number(m.pr) === prNumber) return true; } catch { /* skip */ }
+    }
+  } catch { /* unreadable: not running */ }
+  return false;
+}
+
+function targetFacts(db: DatabaseSync, wakeKey: string | null, pendingRow?: { pr: string; kind: string; ext_id: string } | null): { active: boolean; lastWoken: number | null } {
+  if (!wakeKey) return { active: false, lastWoken: null };
+  const t = db.prepare("SELECT MAX(CASE WHEN state = 'waiting' THEN 1 ELSE 0 END) AS active, MAX(woken_at) AS last FROM wake_targets WHERE item_key = ?").get(wakeKey) as { active: number | null; last: string | null } | undefined;
+  let queued = false;
+  if (pendingRow) {
+    try { queued = !!db.prepare('SELECT 1 FROM pr_watch_seen WHERE pr = ? AND kind = ? AND ext_id = ? AND sent_at IS NULL').get(pendingRow.pr, pendingRow.kind, pendingRow.ext_id); } catch { queued = false; }
+  }
+  return { active: !!t?.active || queued, lastWoken: t?.last ? Date.parse(t.last) : null };
+}
+
+function boardDecisions(db: DatabaseSync): Json[] {
+  try { const r = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined; return r ? (JSON.parse(r.json).decisions ?? []) : []; } catch { return []; }
+}
+const openQuestion = (ds: Json[], id: string) => ds.some((d) => d.id === id && d.kind !== 'statement' && !d.answer && !d.superseded_by && !d.settled);
+
+// ── automation telemetry (J) ────────────────────────────────────────────
+export function automationOp(f: { op: string; item?: string | null; pr?: string | null; sha?: string | null; startedAt: number; outcome: string; retries?: number; ai?: boolean; escalated?: string | null; recovered?: boolean; verified?: boolean; meta?: Json }): void {
+  const [repo, n] = String(f.pr ?? '').split('#');
+  emit({ source: 'automation', kind: `op.${f.op}`, occurred_at: new Date(f.startedAt).toISOString(), ended_at: new Date().toISOString(), duration_ms: Date.now() - f.startedAt, outcome: f.outcome,
+    repo: repo || null, pr: n ?? null, sha: f.sha ?? null, correlation_id: f.item ?? null,
+    metrics: { retries: f.retries ?? 0 }, meta: { op: f.op, item: f.item ?? null, ai_involved: !!f.ai, escalation: f.escalated ?? null, recovered: !!f.recovered, verified_progress: !!f.verified, ...(f.meta ?? {}) } });
+}
+
+// ── dispatch and escalation ─────────────────────────────────────────────
+export type WorkSend = (payload: Record<string, any>) => Promise<boolean>;
+export const DISPATCH_INSTRUCTION = `Work the board's scripts could not finish on their own. Each item is a blocker GitHub still shows on one of Eric's PRs. Fix it under the standing OK (hooks/bin/write-approval --standing <kind>) or, if it needs Eric's judgment, re-raise its placeholder card as a question. No notice or ab say is needed: the board checks GitHub and closes the item itself when the blocker is gone. ${NOTICE_TAIL}`;
+
+async function dispatch(db: DatabaseSync, w: WorkItem, send: WorkSend | undefined, entry: WakeEntry, at: string, reason: string, instruction = DISPATCH_INSTRUCTION): Promise<boolean> {
+  if (!send || !w.owner || w.owner === 'script' || w.owner === 'Eric') return false;
+  const startedAt = Date.now();
+  const attempt = w.attempts + 1;
+  const payload = { event: 'work.dispatch', to_bot: w.owner, text: `${entry.ref}${attempt > 1 ? ` (dispatch ${attempt} of ${MAX_DISPATCHES}: ${reason.replace(/_/g, ' ')})` : ''}`, instruction, read_more: `ab context --bot ${w.owner}` };
+  let ok = false;
+  try {
+    ok = await wakeBot({ db, kind: 'act', bot: w.owner.toLowerCase(), items: [{ ...entry, state: `work:${w.sha ?? ''}:${attempt}` }], send, payload, task: 'work-ledger', at, refs: [w.id],
+      okLine: `work-ledger: dispatched ${w.owner} on ${w.id} (${reason}, ${attempt}/${MAX_DISPATCHES})`, failLine: `work-ledger: ${w.owner}'s webhook did not accept ${w.id}` });
+  } catch (e) { console.error(`work-ledger: dispatch of ${w.id} failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`); }
+  const backoff = REDISPATCH_BACKOFF_MS[Math.min(attempt - 1, REDISPATCH_BACKOFF_MS.length - 1)];
+  setWork(db, w.id, ok
+    ? { state: 'assigned', attempts: attempt, dispatched_at: at, assigned_at: w.assigned_at ?? at, lease_until: new Date(Date.parse(at) + LEASE_MS).toISOString(), next_try_at: new Date(Date.parse(at) + LEASE_MS + backoff).toISOString(), waiting_on: null }
+    : { state: 'failed_to_start', attempts: attempt, next_try_at: new Date(Date.parse(at) + backoff).toISOString() }, ok ? `dispatched:${reason}` : `dispatch_refused:${reason}`, at);
+  emit({ source: 'wake', kind: 'work.dispatch', occurred_at: at, outcome: ok ? 'delivered' : 'refused', bot: w.owner, pr: w.pr.split('#')[1] ?? null, repo: w.pr.split('#')[0], sha: w.sha, correlation_id: w.id, trigger: attempt > 1 ? 'retry' : 'event',
+    meta: { item: w.id, reason, attempt, of: MAX_DISPATCHES, dedupe_key: `work:${w.sha ?? ''}:${attempt}`, lease_at_dispatch: w.lease_until, prior_state: w.state } });
+  automationOp({ op: 'dispatch', item: w.id, pr: w.pr, sha: w.sha, startedAt, outcome: ok ? 'ok' : 'refused', retries: attempt - 1, ai: true, escalated: null, recovered: attempt > 1 });
+  return ok;
+}
+
+const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+const prLink = (pr: string) => `https://github.com/ROWSHR/${pr.replace('#', '/pull/')}`;
+
+/** Everything one owner could not finish after MAX_DISPATCHES, on one card (rewritten as items join; a new card once Eric answered the old one). */
+export function escalateWork(db: DatabaseSync, owner: string, items: WorkItem[], now: Date, why: string): string | null {
+  if (!items.length) return null;
+  const prefix = `grok-work-escalation-${slug(owner)}-`;
+  const open = openCardIds(db, prefix)[0];
+  const already = open ? openWork(db).filter((w) => w.card_id === open) : [];
+  const all = [...new Map([...already, ...items].map((w) => [w.id, w])).values()];
+  const id = open ?? `${prefix}${createHash('sha256').update(all.map((w) => w.id).sort().join('\n') + now.toISOString()).digest('hex').slice(0, 10)}`;
+  const lines = all.map((w) => { const d = detailOf(w); return `- [${w.pr}](${prLink(w.pr)}) ${d.label ?? w.kind}${w.sha ? ` at ${w.sha.slice(0, 7)}` : ''}: ${w.state.replace(/_/g, ' ')} after ${w.attempts} dispatch${w.attempts === 1 ? '' : 'es'}`; });
+  const r = writeCard(db, {
+    id, raised_by: 'Grok Bot', priority: 'high', tier: 'quick', title: `${owner} could not clear ${all.length} PR blocker${all.length === 1 ? '' : 's'}`,
+    group: 'bots', card_ref: null,
+    context: `The board's PR watch found these blockers on GitHub and handed each to ${owner} ${MAX_DISPATCHES} times, with ${REDISPATCH_BACKOFF_MS.map((m) => `${m / 60_000} min`).join(' and ')} waits between tries. GitHub still shows every one of them (${why}).\n\n${lines.join('\n')}\n\nIt was last checked at ${etTime(now)}. Each item closes by itself once GitHub shows it fixed.\n\n${NOTICE_TAIL}`,
+    question: `How should these ${all.length === 1 ? 'blocker' : 'blockers'} be handled?`,
+    what_happens_after: `Try again: the board hands every item to ${owner} again with a fresh budget. I'll handle it: they stay with you and the board stops dispatching them.`,
+    options: [{ id: 'retry', label: `Hand them to ${owner} again` }, { id: 'handle', label: "I'll handle it" }],
+  }, now, { replace: !!open });
+  if (!r.ok && r.reason === 'invalid') { console.error(`work-ledger: escalation card ${id} refused: ${r.detail}`); return null; }
+  const at = now.toISOString();
+  for (const w of items) setWork(db, w.id, { state: 'escalated', card_id: id, waiting_on: null }, `escalated:${why}`, at);
+  return id;
+}
+
+/** Eric's answer on an escalation card: retry gives the items a fresh budget; handle makes him the owner (no more dispatches). */
+export function applyEscalationAnswers(db: DatabaseSync, at: string): void {
+  const ds = boardDecisions(db);
+  for (const w of openWork(db).filter((x) => x.state === 'escalated' && x.card_id)) {
+    const d = ds.find((x) => x.id === w.card_id);
+    const a = d?.answer?.answer;
+    if (a === 'retry') setWork(db, w.id, { state: 'unassigned', attempts: 0, card_id: null, next_try_at: null, lease_until: null, dispatched_at: null }, 'eric_retry', at);
+    else if (a === 'handle') setWork(db, w.id, { state: 'blocked', owner: 'Eric', waiting_on: 'eric' }, 'eric_handles', at);
+    else if (d && (d.superseded_by || d.settled)) setWork(db, w.id, { state: 'unassigned', attempts: 0, card_id: null, dispatched_at: null }, 'card_closed', at);
+  }
+}
+
+// ── one PR of Eric's (pr-watch) ─────────────────────────────────────────
+export type PrWorkDeps = {
+  send?: WorkSend;
+  dryRun?: boolean;
+  /** Eric's own PR (author aribennett1): only these get infra reruns and auto-ready. */
+  own?: boolean;
+  claudeRunning?: (n: number) => boolean;
+  lastCall?: (bot: string) => string | null | undefined;
+  /** The failed job's log (tail), for classification. Null when it cannot be read. */
+  failureLog?: (runUrl: string) => Promise<string | null>;
+  /** Rerun the failed jobs of one run under the standing infra OK. Resolves to whether GitHub accepted the rerun. */
+  rerun?: (a: { pr: string; runId: string; branch: string; check: string; sha: string }) => Promise<boolean>;
+  /** Mark a draft ready for review. */
+  markReady?: (repo: string, n: number) => Promise<boolean>;
+  /** QA's recorded verdicts at shas of this PR. */
+  qaRecords?: (repoFull: string, n: number) => { sha: string; verdict: string | null }[];
+  /** pr-watch's seeding pass: observe only, dispatch nothing (a brand-new board stays quiet). */
+  seedPass?: boolean;
+  /** Eric chose to keep this draft (src/my-pr-status.ts readyChoice 'hold'). */
+  heldDraft?: boolean;
+};
+
+const blkKey = (pr: string, kind: string, extId: string) => makeItemKey('blk', `${pr.replace('#', '/')}:${kind}:${extId}`);
+
+export async function defaultFailureLog(runUrl: string): Promise<string | null> {
+  const id = runIdOf(runUrl);
+  if (!id) return null;
+  try { return (await ghRun(['run', 'view', id, '--repo', 'ROWSHR/rows-backend', '--log-failed'], 'work-ledger', 'run view', 32 << 20)).slice(-20_000); } catch { return null; }
+}
+export const defaultRerun: NonNullable<PrWorkDeps['rerun']> = (a) => new Promise((resolve) => {
+  execFile(CI_RERUN_CMD(), ['--pr', a.pr.split('#')[1], '--run-id', a.runId, '--branch', a.branch, '--sha', a.sha, '--check', a.check], { timeout: 120_000 }, (err, _out, stderr) => {
+    if (err) console.error(`work-ledger: ci-rerun refused ${a.pr} run ${a.runId}: ${String(stderr ?? '').trim().split('\n').slice(-2).join(' ').slice(0, 300)}`);
+    resolve(!err);
+  });
+});
+export const defaultMarkReady: NonNullable<PrWorkDeps['markReady']> = async (repo, n) => {
+  try { await ghRun(['pr', 'ready', String(n), '--repo', `ROWSHR/${repo}`], 'work-ledger', 'pr ready'); return true; } catch { return false; }
+};
+
+/** Why a draft of Eric's is not ready yet; empty = mark it ready. */
+export function draftPrerequisites(data: Json, qa: { sha: string; verdict: string | null }[], held: boolean): string[] {
+  const out: string[] = [];
+  const head = String(data?.headRefOid ?? '');
+  const ci = ciState(data);
+  if (held) out.push('eric_hold');
+  if (data?.baseRefName && !DEFAULT_BRANCHES.has(String(data.baseRefName))) out.push('stacked_base_open');
+  if (ci.running.length) out.push('checks_running');
+  if (ci.failed.length) out.push('checks_failing');
+  if (!ci.green && !ci.running.length && !ci.failed.length) out.push('checks_missing');
+  if (data?.mergeable === 'CONFLICTING') out.push('conflict');
+  if ((data?.reviewThreads?.nodes ?? []).some((t: Json) => !t?.isResolved && !t?.isOutdated)) out.push('open_threads');
+  if (!qa.some((r) => r.sha && head.startsWith(r.sha) && r.verdict === 'approve')) out.push('qa_pass_at_head');
+  return out;
+}
+
+/**
+ * Reconcile one of Eric's PRs after pr-watch read it. Never throws past its caller's try. Returns what it did, for tests and the pass log.
+ */
+export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; number: number }, data: Json, now: Date, deps: PrWorkDeps = {}): Promise<{ dispatched: string[]; resolved: string[]; reran: string[]; escalated: string[]; readied: boolean; waiting: string[] }> {
+  ensureWorkLedger(db);
+  const out = { dispatched: [] as string[], resolved: [] as string[], reran: [] as string[], escalated: [] as string[], readied: false, waiting: [] as string[] };
+  const at = now.toISOString();
+  const pr = `${ref.repo}#${ref.number}`;
+  const sha = String(data?.headRefOid ?? '') || null;
+  const branch = String(data?.headRefName ?? '');
+  const quiet = inShabbos(now) || !!deps.dryRun || !!deps.seedPass;
+  const ci = ciState(data);
+  const contexts = contextsOf(data);
+  const byName = (name: string) => contexts.find((c) => (c?.__typename === 'StatusContext' ? c.context : c?.name) === name);
+  const present = new Set<string>();
+  applyEscalationAnswers(db, at);
+  const ds = boardDecisions(db);
+  const ericHas = (id: string) => { const w = getWork(db, id); return !!w && w.owner === 'Eric' && w.state === 'blocked'; };
+
+  // 1. Observe.
+  type Plan = { w: WorkItem; entry: WakeEntry; pending?: { pr: string; kind: string; ext_id: string }; placeholder?: string; waitingOn?: string | null };
+  const plans: Plan[] = [];
+  for (const f of ci.failed) {
+    const id = `ci:${ref.repo}/${ref.number}:${f.name}`;
+    present.add(id);
+    const key = makeItemKey('chk', `${ref.repo}/${ref.number}:${f.name}`);
+    let w = getWork(db, id);
+    const fresh = !w || w.state === 'resolved' || (sha && w.sha !== sha);
+    let detail: Json = { label: `failed check "${f.name}"`, check: f.name, run: f.url, conclusion: f.conclusion };
+    if (fresh && deps.own && !quiet) {
+      const log = await (deps.failureLog ?? defaultFailureLog)(f.url).catch(() => null);
+      const c = classifyFailure({ conclusion: f.conclusion, log });
+      detail = { ...detail, cls: c.cls, category: c.category, rule: c.rule, fingerprint: failureFingerprint(f.name, c), reruns: 0 };
+    }
+    w = observeWork(db, { id, kind: 'failed_check', pr, sha, owner: 'Engineer', wake_key: key, detail }, at);
+    if (ericHas(id)) continue; // Eric took it ("I'll handle it"): no rerun, no wake, until a new head
+    const d = detailOf(w);
+    if (d.cls === 'infra' && deps.own) {
+      const runId = runIdOf(f.url);
+      if ((d.reruns ?? 0) >= MAX_INFRA_RERUNS) {
+        // Failed again after its rerun: an infra problem no code change fixes. Consolidated below by fingerprint.
+        setWork(db, id, { kind: 'infra_check', owner: 'script', state: 'waiting', waiting_on: 'infra_escalation' }, 'infra_rerun_failed_again', at);
+        continue;
+      }
+      if (!quiet && runId) {
+        const startedAt = Date.now();
+        const ok = await (deps.rerun ?? defaultRerun)({ pr, runId, branch, check: f.name, sha: sha ?? '' });
+        automationOp({ op: 'ci_rerun', item: id, pr, sha, startedAt, outcome: ok ? 'ok' : 'refused', retries: d.reruns ?? 0, ai: false, meta: { check: f.name, rule: d.rule ?? null, fingerprint: d.fingerprint ?? null } });
+        if (ok) {
+          setWork(db, id, { kind: 'infra_check', owner: 'script', state: 'waiting', waiting_on: 'infra_rerun', detail: JSON.stringify({ ...d, reruns: (d.reruns ?? 0) + 1, rerun_at: at, rerun_run: runId }) }, 'infra_rerun', at);
+          out.reran.push(id);
+          continue;
+        }
+        setWork(db, id, { detail: JSON.stringify({ ...d, cls: 'code', rule: `rerun_refused:${d.rule ?? ''}` }) }, 'infra_rerun_refused', at);
+      }
+    }
+    plans.push({ w: getWork(db, id)!, entry: { key, kind: 'check', ref: `${pr} failed check "${f.name}" at ${(sha ?? '').slice(0, 7)} ${f.url}`.trim(), label: `#${ref.number} failed check "${f.name}"`, pr, sha, link: f.url || null },
+      pending: { pr, kind: 'failed_check', ext_id: `${sha}:${f.name}` }, placeholder: sha ? blockerPlaceholderId({ number: ref.number, kind: 'failed_check', ext_id: `${sha}:failed_check:${f.name}`, sha }) : undefined });
+  }
+  if (data?.mergeable === 'CONFLICTING') {
+    const id = `conflict:${ref.repo}/${ref.number}`;
+    present.add(id);
+    const extId = `${sha}:conflict`;
+    const key = blkKey(pr, 'conflict', extId);
+    const w = observeWork(db, { id, kind: 'conflict', pr, sha, owner: 'Engineer', wake_key: key, detail: { label: `merge conflict with ${data?.baseRefName ?? 'its base'}`, base: data?.baseRefName ?? null } }, at);
+    plans.push({ w, entry: { key, kind: 'conflict', ref: `${pr} merge conflicts with ${data?.baseRefName ?? 'its base'} at ${(sha ?? '').slice(0, 7)}: resolve through /workspace/eric-skills/ops/dev-merge-loop.sh --resolve ${branch || '<branch>'}, never a hand merge`, label: `#${ref.number} merge conflict`, pr, sha, link: String(data?.url ?? prLink(pr)) },
+      pending: { pr, kind: 'conflict', ext_id: extId }, placeholder: sha ? blockerPlaceholderId({ number: ref.number, kind: 'conflict', ext_id: extId, sha }) : undefined });
+  }
+  if (data?.isDraft) {
+    const id = `draft:${ref.repo}/${ref.number}`;
+    present.add(id);
+    const prereq = draftPrerequisites(data, (deps.qaRecords ?? (() => []))(`ROWSHR/${ref.repo}`, ref.number), !!deps.heldDraft);
+    observeWork(db, { id, kind: 'draft', pr, sha, owner: 'script', detail: { label: 'draft', prerequisites: prereq } }, at);
+    if (prereq.length) { setWork(db, id, { state: 'waiting', waiting_on: `prereq:${prereq.join(',')}` }, 'draft_prerequisites', at); out.waiting.push(id); }
+    else if (!quiet && deps.own) {
+      const startedAt = Date.now();
+      const ok = await (deps.markReady ?? defaultMarkReady)(ref.repo, ref.number);
+      setWork(db, id, ok ? { state: 'waiting', waiting_on: 'github_ready_pending' } : { state: 'unassigned', waiting_on: null }, ok ? 'marked_ready' : 'mark_ready_failed', at);
+      automationOp({ op: 'mark_ready', item: id, pr, sha, startedAt, outcome: ok ? 'ok' : 'failed', ai: false });
+      out.readied = ok;
+    } else setWork(db, id, { state: 'waiting', waiting_on: deps.own ? 'quiet_hours' : 'takeover_pr' }, 'draft_ready_not_own', at);
+  }
+
+  // 2. Resolve only from GitHub state.
+  for (const w of openWork(db, { pr })) {
+    if (present.has(w.id) || w.kind === 'review_request') continue;
+    const d = detailOf(w);
+    if (w.kind === 'failed_check' || w.kind === 'infra_check') {
+      const c = byName(d.check);
+      if (c && isRunning(c)) { setWork(db, w.id, { state: 'waiting', waiting_on: 'ci_running' }, 'check_running', at); continue; }
+      resolveWork(db, w.id, c && isPassed(c) ? `github: "${d.check}" passed at ${(sha ?? '').slice(0, 7)}` : `github: "${d.check}" is no longer reported at ${(sha ?? '').slice(0, 7)}`, at);
+      if (w.state === 'waiting' && w.waiting_on === 'infra_rerun') automationOp({ op: 'ci_rerun_verified', item: w.id, pr, sha, startedAt: Date.parse(d.rerun_at ?? at), outcome: 'ok', ai: false, verified: true });
+    } else if (w.kind === 'conflict') resolveWork(db, w.id, `github: mergeable ${String(data?.mergeable ?? 'UNKNOWN')} at ${(sha ?? '').slice(0, 7)}`, at);
+    else if (w.kind === 'draft') resolveWork(db, w.id, 'github: ready for review', at);
+    out.resolved.push(w.id);
+  }
+
+  // 3. Every open item: owned, waiting, carded or dispatched.
+  const exhausted: WorkItem[] = [];
+  for (const p of plans) {
+    const w = getWork(db, p.w.id)!;
+    if (w.state === 'resolved') continue;
+    if ((w.state === 'escalated' && w.card_id) || ericHas(w.id)) continue;
+    const t = targetFacts(db, w.wake_key, p.pending);
+    const checkRunningNow = w.kind === 'failed_check' && ci.running.length > 0;
+    // A wake from pr-watch's own path counts as the first dispatch: same lease, same budget.
+    const dispatchedAt = [w.dispatched_at ? Date.parse(w.dispatched_at) : null, t.lastWoken].filter((x): x is number => x !== null).reduce<number | null>((m, x) => (m === null || x > m ? x : m), null);
+    const leaseUntil = Math.max(w.lease_until ? Date.parse(w.lease_until) : 0, dispatchedAt !== null ? dispatchedAt + LEASE_MS : 0) || null;
+    const attempts = Math.max(w.attempts, t.lastWoken !== null ? 1 : 0);
+    const facts: ExecFacts = {
+      now: now.getTime(), activeTarget: t.active, dispatchedAt, leaseUntil,
+      lastCall: (deps.lastCall ?? ((b) => lastAbCallAt(b)))(w.owner ?? 'Engineer'),
+      claudeRunning: (deps.claudeRunning ?? claudeRunningFor)(ref.number),
+      waitingOn: checkRunningNow ? 'ci_running' : null,
+      cardOpen: !!p.placeholder && openQuestion(ds, p.placeholder),
+      attempts, nextTryAt: w.next_try_at ? Date.parse(w.next_try_at) : leaseUntil !== null ? leaseUntil + REDISPATCH_BACKOFF_MS[0] : null,
+    };
+    const dec = decideWork(facts);
+    setWork(db, w.id, { state: dec.state, waiting_on: dec.waiting_on }, dec.reason, at);
+    if (attempts !== w.attempts) setWork(db, w.id, { attempts }, 'counted_watch_wake', at);
+    if (dec.action === 'escalate') exhausted.push(getWork(db, w.id)!);
+    else if (dec.action === 'dispatch' && !quiet) {
+      if (await dispatch(db, getWork(db, w.id)!, deps.send, p.entry, at, dec.reason)) out.dispatched.push(w.id);
+    } else if (dec.waiting_on) out.waiting.push(w.id);
+  }
+  if (!quiet) {
+    for (const [owner, list] of groupBy(exhausted, (w) => w.owner ?? 'Engineer')) {
+      const id = escalateWork(db, owner, list, now, 'dispatches exhausted');
+      if (id) out.escalated.push(...list.map((w) => w.id));
+    }
+    out.escalated.push(...escalateInfra(db, now));
+  }
+  return out;
+}
+
+function groupBy<T>(xs: T[], k: (x: T) => string): Map<string, T[]> {
+  const m = new Map<string, T[]>();
+  for (const x of xs) m.set(k(x), [...(m.get(k(x)) ?? []), x]);
+  return m;
+}
+
+/** Infra failures that a rerun did not clear, and the same infra fingerprint on 2+ PRs: one card per fingerprint, covering every PR it hit. */
+export function escalateInfra(db: DatabaseSync, now: Date): string[] {
+  const at = now.toISOString();
+  const infra = openWork(db, { kind: 'infra_check' }).filter((w) => !w.card_id);
+  const done: string[] = [];
+  for (const [fp, list] of groupBy(infra, (w) => String(detailOf(w).fingerprint ?? w.id))) {
+    const prs = new Set(list.map((w) => w.pr));
+    const failedAgain = list.some((w) => w.waiting_on === 'infra_escalation');
+    if (!failedAgain && prs.size < 2) continue;
+    const id = `grok-ci-infra-${fp.slice(0, 12)}`;
+    const existing = boardDecisions(db).find((d) => d.id === id);
+    const all = [...new Map([...openWork(db, { kind: 'infra_check' }).filter((w) => w.card_id === id), ...list].map((w) => [w.id, w])).values()];
+    const d0 = detailOf(list[0]);
+    const lines = all.map((w) => `- [${w.pr}](${prLink(w.pr)}) "${detailOf(w).check}" at ${(w.sha ?? '').slice(0, 7)}${detailOf(w).run ? ` ([run](${detailOf(w).run}))` : ''}`);
+    if (!existing || (!existing.answer && !existing.superseded_by)) {
+      const r = writeCard(db, {
+        id, raised_by: 'Grok Bot', priority: 'high', tier: 'quick', group: 'bots', title: `CI infrastructure failure on ${prs.size} PR${prs.size === 1 ? '' : 's'}`,
+        context: `The same CI failure hit ${prs.size === 1 ? 'this PR' : `${prs.size} PRs`} and it is the platform's, not the code's (matched ${String(d0.rule ?? 'infra').slice(0, 80)}). ${failedAgain ? 'The board reran the failed jobs once and they failed the same way again.' : 'It reran each failed job once.'} Engineer was not woken: no code change fixes this.\n\n${lines.join('\n')}\n\nEach item closes by itself once its check passes.\n\n${NOTICE_TAIL}`,
+        question: 'How should this CI infrastructure failure be handled?',
+        what_happens_after: 'Rerun: the board reruns each failed job once more. I\'ll handle it: the board leaves them to you.',
+        options: [{ id: 'retry', label: 'Rerun them once more' }, { id: 'handle', label: "I'll handle it" }],
+      }, now, { replace: !!existing });
+      if (!r.ok && r.reason === 'invalid') { console.error(`work-ledger: infra card ${id} refused: ${r.detail}`); continue; }
+    }
+    for (const w of list) { setWork(db, w.id, { state: 'escalated', card_id: id, waiting_on: null }, prs.size > 1 ? 'infra_cross_pr' : 'infra_repeat', at); done.push(w.id); }
+    emit({ source: 'automation', kind: 'op.infra_escalation', occurred_at: at, outcome: 'escalated', correlation_id: id, meta: { fingerprint: fp, prs: [...prs], items: list.length, failed_again: failedAgain } });
+  }
+  // Retry on an infra card resets the rerun budget.
+  const ds = boardDecisions(db);
+  for (const w of openWork(db, { kind: 'infra_check' }).filter((x) => x.card_id?.startsWith('grok-ci-infra-'))) {
+    const a = ds.find((d) => d.id === w.card_id)?.answer?.answer;
+    if (a === 'retry') setWork(db, w.id, { state: 'unassigned', card_id: null, waiting_on: null, detail: JSON.stringify({ ...detailOf(w), reruns: 0 }) }, 'eric_rerun', at);
+    else if (a === 'handle') setWork(db, w.id, { state: 'blocked', owner: 'Eric', waiting_on: 'eric' }, 'eric_handles', at);
+  }
+  return done;
+}
+
+export const _test = { randomUUID };
+
+// ── review coverage (§9): teammate PRs Eric is asked to review ──────────
+export type ReviewWorkDeps = {
+  send?: WorkSend;
+  lastCall?: (bot: string) => string | null | undefined;
+  /** QA's recorded verdicts per sha (telemetry qa_reviews). */
+  qaRecords?: (repoFull: string, n: number) => { sha: string; verdict: string | null }[];
+  /** PR numbers with QA's drafted comments still waiting for Eric's approval (src/feed.ts draftedPrKeys). */
+  drafted?: () => Set<number>;
+};
+
+export const REVIEW_INSTRUCTION = `Review requests to Eric that nothing on the board covers yet. For each PR: if you have no review at head_sha, review it now (your criteria, ab qa-record, drafted findings for his approval). If you passed it at head_sha, raise your ready card (qa-<pr>-ready) so he can do his final look. No notice or ab say is needed: the board sees your record, drafts and card. ${NOTICE_TAIL}`;
+
+export async function reconcileReviewWork(db: DatabaseSync, repo: string, requested: { number: number; url: string; title: string; sha: string }[], now: Date, deps: ReviewWorkDeps = {}): Promise<{ dispatched: string[]; resolved: string[] }> {
+  ensureWorkLedger(db);
+  const at = now.toISOString();
+  const out = { dispatched: [] as string[], resolved: [] as string[] };
+  const quiet = inShabbos(now);
+  const records = deps.qaRecords ?? (() => []);
+  const drafted = (deps.drafted ?? (() => new Set<number>()))();
+  const ds = boardDecisions(db);
+  const present = new Set<string>();
+  for (const p of requested) {
+    const id = `review:${repo}/${p.number}`;
+    present.add(id);
+    const pr = `${repo}#${p.number}`;
+    const key = `pr:${repo}/${p.number}`;
+    const before = getWork(db, id);
+    const w0 = observeWork(db, { id, kind: 'review_request', pr, sha: p.sha, owner: 'QA', wake_key: key, detail: { label: `review request: ${p.title}`.slice(0, 120), url: p.url } }, at);
+    if (!before || before.state === 'resolved') emit({ source: 'work', kind: 'review.discovered', occurred_at: at, bot: 'QA', repo, pr: String(p.number), sha: p.sha, correlation_id: id, meta: { requested_reviewer: 'aribennett1', origin: 'review-requested search' } });
+    const rec = records(`ROWSHR/${repo}`, p.number).filter((r) => r.sha && p.sha.startsWith(r.sha));
+    const verdict = rec.length ? rec[rec.length - 1].verdict : null;
+    const readyCard = ds.find((d) => String(d.id).startsWith(`qa-${p.number}-ready`) && (!d.sha || p.sha.startsWith(String(d.sha))) && !d.superseded_by);
+    let waiting: string | null = null;
+    let card: string | null = null;
+    let need: 'review' | 'ready_card' | null = null;
+    if (drafted.has(p.number)) waiting = 'eric_approve_comments';
+    else if (readyCard) { card = String(readyCard.id); waiting = readyCard.answer ? 'eric_final_review' : null; }
+    else if (verdict === 'approve') need = 'ready_card';
+    else if (verdict) waiting = 'author_addressing';
+    else need = 'review';
+    if (verdict && !detailOf(w0).qa_at) {
+      setWork(db, id, { detail: JSON.stringify({ ...detailOf(w0), qa_at: at, qa_verdict: verdict }) }, 'qa_recorded', at);
+      emit({ source: 'work', kind: 'review.qa_recorded', occurred_at: at, bot: 'QA', repo, pr: String(p.number), sha: p.sha, correlation_id: id, metrics: { since_discovery_ms: Date.parse(at) - Date.parse(w0.first_seen_at) }, meta: { verdict } });
+    }
+    if (card && !detailOf(getWork(db, id)!).card_at) {
+      setWork(db, id, { detail: JSON.stringify({ ...detailOf(getWork(db, id)!), card_at: at }) }, 'ready_card', at);
+      emit({ source: 'work', kind: 'review.human_card', occurred_at: at, bot: 'QA', repo, pr: String(p.number), sha: p.sha, correlation_id: id, metrics: { since_qa_ms: detailOf(getWork(db, id)!).qa_at ? Date.parse(at) - Date.parse(detailOf(getWork(db, id)!).qa_at) : null }, meta: { card } });
+    }
+    if (card) { setWork(db, id, { state: 'blocked', waiting_on: waiting ?? 'eric_card', card_id: card }, 'human_review_card', at); continue; }
+    if (waiting) { setWork(db, id, { state: 'waiting', waiting_on: waiting }, waiting, at); continue; }
+    const w = getWork(db, id)!;
+    const t = targetFacts(db, key);
+    const dispatchedAt = [w.dispatched_at ? Date.parse(w.dispatched_at) : null, t.lastWoken].filter((x): x is number => x !== null).reduce<number | null>((m, x) => (m === null || x > m ? x : m), null);
+    const leaseUntil = Math.max(w.lease_until ? Date.parse(w.lease_until) : 0, dispatchedAt !== null ? dispatchedAt + LEASE_MS : 0) || null;
+    const attempts = Math.max(w.attempts, t.lastWoken !== null ? 1 : 0);
+    const dec = decideWork({ now: now.getTime(), activeTarget: t.active, dispatchedAt, leaseUntil, lastCall: (deps.lastCall ?? ((b) => lastAbCallAt(b)))('QA'), claudeRunning: false, waitingOn: null, cardOpen: false, attempts,
+      nextTryAt: w.next_try_at ? Date.parse(w.next_try_at) : leaseUntil !== null ? leaseUntil + REDISPATCH_BACKOFF_MS[0] : null });
+    setWork(db, id, { state: dec.state, waiting_on: dec.waiting_on, attempts }, `${need}:${dec.reason}`, at);
+    if (dec.action === 'escalate' && !quiet) escalateWork(db, 'QA', [getWork(db, id)!], now, 'review requests QA did not pick up');
+    else if (dec.action === 'dispatch' && !quiet) {
+      const recovered = dispatchedAt === null; // the normal watch never woke QA for this request
+      const ok = await dispatch(db, getWork(db, id)!, deps.send, { key, kind: 'review_request', ref: `${pr} ${need === 'ready_card' ? 'passed at' : 'review request, no QA review at'} ${p.sha.slice(0, 7)}: ${need === 'ready_card' ? 'raise your ready card' : 'review it'} ${p.url}`, label: `#${p.number} ${need === 'ready_card' ? 'ready card' : 'review'}`, pr, sha: p.sha, link: p.url }, at, `${need}:${dec.reason}`, REVIEW_INSTRUCTION);
+      if (ok) { out.dispatched.push(id); if (recovered) emit({ source: 'work', kind: 'review.recovered', occurred_at: at, bot: 'QA', repo, pr: String(p.number), sha: p.sha, correlation_id: id, meta: { need } }); }
+    }
+  }
+  for (const w of openWork(db, { kind: 'review_request' })) {
+    if (w.pr.split('#')[0] !== repo || present.has(w.id)) continue;
+    resolveWork(db, w.id, 'github: review request satisfied or withdrawn', at);
+    out.resolved.push(w.id);
+  }
+  return out;
+}

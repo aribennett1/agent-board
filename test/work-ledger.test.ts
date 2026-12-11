@@ -1,0 +1,215 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { open } from '../src/db.ts';
+import { runPrWatch, type PrWatchPayload } from '../src/pr-watch.ts';
+import { decideWork, getWork, LEASE_MS, MAX_DISPATCHES, openWork, REDISPATCH_BACKOFF_MS, unownedWork, type ExecFacts, type PrWorkDeps } from '../src/work-ledger.ts';
+import { checksRunning, classifyFailure, _resetCiPatterns } from '../src/ci-checks.ts';
+
+type Json = Record<string, any>;
+const T0 = Date.parse('2026-12-07T15:00:00.000Z'); // Monday 10 AM ET
+const MIN = 60_000;
+const at = (ms: number) => new Date(T0 + ms);
+const url = (n: number) => `https://github.com/ROWSHR/rows-backend/pull/${n}`;
+const run = (name: string, conclusion: string | null, id = 111) => ({ __typename: 'CheckRun', name, status: conclusion ? 'COMPLETED' : 'IN_PROGRESS', conclusion, detailsUrl: `https://github.com/ROWSHR/rows-backend/actions/runs/${id}/job/9` });
+const gate = { __typename: 'StatusContext', context: 'review-gate', state: 'PENDING', targetUrl: null };
+
+const dir = mkdtempSync(join(tmpdir(), 'work-ledger-'));
+const patterns = join(dir, 'ci-patterns.json');
+writeFileSync(patterns, JSON.stringify({ platform: ['The runner (was lost|has received|lost communication)', 'no space left on device'], real: ['Failed asserting'], categories: { pint: ['Pint\\s+failed'] } }));
+process.env.AB_CI_PATTERNS = patterns;
+_resetCiPatterns();
+
+function prData(n: number, o: Json = {}): Json {
+  return {
+    url: url(n), number: n, headRefOid: o.sha ?? 'aaaaaaa1', isDraft: !!o.draft, title: `PR ${n}`, author: { login: o.author ?? 'aribennett1' },
+    mergeable: o.mergeable ?? 'MERGEABLE', baseRefName: o.base ?? 'dev', headRefName: `ericb/pr-${n}`, updatedAt: new Date(T0).toISOString(),
+    baseRef: { compare: { behindBy: 0 } }, comments: { nodes: [] }, reviews: { nodes: [] }, reviewThreads: { nodes: o.threads ?? [] },
+    commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: o.checks ?? [] } } } }] },
+  };
+}
+
+function setup(prs: { number: number; takeover?: boolean }[], data: Record<number, Json>, work: PrWorkDeps = {}) {
+  const db = open(':memory:');
+  const sent: PrWatchPayload[] = [];
+  const send = async (p: PrWatchPayload) => (sent.push(p), true);
+  const deps = { listPrs: async () => prs.map((p) => ({ repo: 'rows-backend', ...p })), prData: (_r: string, n: number) => data[n] ?? null, work };
+  return { db, sent, data, run: (ms: number) => runPrWatch(db, at(ms), send, deps) };
+}
+const board = (db: ReturnType<typeof open>): Json[] => { const r = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json | undefined; return r ? JSON.parse(r.json).decisions ?? [] : []; };
+const keysOf = (p: Json | undefined) => ((p?.items ?? p?.wake?.items ?? []) as Json[]).map((i) => i.key);
+
+test('rows-backend#1820 regression: a failed test next to the review-gate status (PENDING until approvals) wakes Engineer and is owned', async () => {
+  // Dec 10 2026: "test" failed at 2966aca at 5:15 PM ET; review-gate stayed PENDING, so checksRunning() said CI was still running and the new
+  // failure was held forever. Eric found it himself at 10:16 PM ET.
+  assert.equal(checksRunning(prData(1820, { checks: [run('test', 'FAILURE'), gate] })), false, 'a human gate is not CI');
+  const data = { 1820: prData(1820, { author: 'zachflower', checks: [run('test', null), gate] }) };
+  const e = setup([{ number: 1820, takeover: true }], data);
+  await e.run(0); // seeding pass: test running
+  data[1820] = prData(1820, { author: 'zachflower', checks: [run('test', 'FAILURE'), gate] });
+  await e.run(5 * MIN);
+  assert.equal(e.sent.length, 1, 'Engineer woken once');
+  assert.ok(keysOf(e.sent[0]).includes('chk:rows-backend/1820:test'), JSON.stringify(keysOf(e.sent[0])));
+  const w = getWork(e.db, 'ci:rows-backend/1820:test')!;
+  assert.equal(w.owner, 'Engineer');
+  assert.deepEqual(unownedWork(e.db, at(5 * MIN)), [], 'the invariant holds: nothing unowned');
+});
+
+test('the ledger dispatches a failed check that the watch path dropped (no pending row, no wake target)', async () => {
+  const data = { 30: prData(30, { checks: [run('test', 'FAILURE')] }) };
+  const e = setup([{ number: 30 }], data);
+  await e.run(0); // seeding pass: observed, nothing sent
+  assert.equal(e.sent.length, 0);
+  await e.run(5 * MIN);
+  assert.equal(e.sent.length, 1, 'the seeded failure still has no owner, so the ledger hands it to Engineer');
+  assert.equal(e.sent[0].event as string, 'work.dispatch');
+  assert.equal(getWork(e.db, 'ci:rows-backend/30:test')!.state, 'assigned');
+});
+
+test('a bot saying it handled a check is not resolution: the check still failing is redispatched after lease + backoff, then resolved from GitHub', async () => {
+  const data = { 31: prData(31) };
+  const lastCall = { v: null as string | null };
+  const e = setup([{ number: 31 }], data, { lastCall: () => lastCall.v });
+  await e.run(0);
+  data[31] = prData(31, { checks: [run('test', 'FAILURE')] });
+  await e.run(5 * MIN);
+  assert.equal(e.sent.length, 1);
+  // Engineer "acted" (its wake target is closed by a board write) but pushed nothing; it ran and went quiet.
+  e.db.prepare("UPDATE wake_targets SET state = 'acted'").run();
+  lastCall.v = at(10 * MIN).toISOString();
+  await e.run(5 * MIN + LEASE_MS - MIN);
+  assert.equal(e.sent.length, 1, 'still inside the lease');
+  await e.run(5 * MIN + LEASE_MS + REDISPATCH_BACKOFF_MS[0] + MIN);
+  assert.equal(e.sent.length, 2, 'redispatched once');
+  const w = getWork(e.db, 'ci:rows-backend/31:test')!;
+  assert.equal(w.attempts, 2);
+  data[31] = prData(31, { sha: 'bbbbbbb2', checks: [run('test', 'SUCCESS')] });
+  await e.run(5 * MIN + LEASE_MS + REDISPATCH_BACKOFF_MS[0] + 10 * MIN);
+  const done = getWork(e.db, 'ci:rows-backend/31:test')!;
+  assert.equal(done.state, 'resolved');
+  assert.match(done.evidence!, /^github: "test" passed at bbbbbbb/);
+});
+
+test('a busy owner is never woken about an unchanged item; a running check is waited on silently', () => {
+  const base: ExecFacts = { now: T0, activeTarget: false, dispatchedAt: T0 - 2 * LEASE_MS, leaseUntil: T0 - LEASE_MS, lastCall: new Date(T0 - 2 * MIN).toISOString(), claudeRunning: false, waitingOn: null, cardOpen: false, attempts: 1, nextTryAt: T0 - MIN };
+  assert.deepEqual([decideWork(base).action, decideWork(base).state], ['none', 'working']);
+  assert.equal(decideWork({ ...base, lastCall: null }).state, 'failed_to_start');
+  assert.equal(decideWork({ ...base, lastCall: null }).action, 'dispatch');
+  assert.equal(decideWork({ ...base, lastCall: new Date(T0 - LEASE_MS).toISOString() }).state, 'finished_unhandled');
+  assert.equal(decideWork({ ...base, waitingOn: 'ci_running', lastCall: null }).action, 'none');
+  assert.equal(decideWork({ ...base, claudeRunning: true, lastCall: null }).state, 'working');
+  assert.equal(decideWork({ ...base, cardOpen: true }).state, 'blocked');
+  assert.equal(decideWork({ ...base, lastCall: null, attempts: MAX_DISPATCHES }).action, 'escalate');
+  assert.equal(decideWork({ ...base, lastCall: null, nextTryAt: T0 + MIN }).waiting_on, 'retry_backoff');
+});
+
+test('dispatches exhausted: ONE escalation card for the owner, no more wakes', async () => {
+  const data = { 32: prData(32), 33: prData(33) };
+  const e = setup([{ number: 32 }, { number: 33 }], data, { lastCall: () => null });
+  await e.run(0);
+  data[32] = prData(32, { mergeable: 'CONFLICTING' });
+  data[33] = prData(33, { checks: [run('test', 'FAILURE')] });
+  let t = 5 * MIN;
+  await e.run(t);
+  for (let i = 0; i < 12; i++) { e.db.prepare("UPDATE wake_targets SET state = 'gave-up'").run(); t += 60 * MIN; await e.run(t); }
+  const cards = board(e.db).filter((d) => String(d.id).startsWith('grok-work-escalation-engineer-'));
+  assert.equal(cards.length, 1, cards.map((c) => c.id).join(','));
+  assert.match(cards[0].context, /rows-backend#32/);
+  assert.match(cards[0].context, /rows-backend#33/);
+  const n = e.sent.length;
+  t += 120 * MIN; await e.run(t);
+  assert.equal(e.sent.length, n, 'nothing more is dispatched once escalated');
+  assert.ok(openWork(e.db).every((w) => w.state === 'escalated'));
+});
+
+test('an infra failure on Eric\'s own PR is rerun by the script, never woken to Engineer; failing again on 2 PRs is one card', async () => {
+  const reruns: string[] = [];
+  const data = { 40: prData(40), 41: prData(41) };
+  const e = setup([{ number: 40 }, { number: 41 }], data, { failureLog: async () => 'Error: The runner has received a shutdown signal.', rerun: async (a) => (reruns.push(a.pr), true) });
+  await e.run(0);
+  data[40] = prData(40, { checks: [run('test', 'FAILURE', 1)] });
+  data[41] = prData(41, { checks: [run('test', 'FAILURE', 2)] });
+  await e.run(5 * MIN);
+  assert.deepEqual(reruns.sort(), ['rows-backend#40', 'rows-backend#41']);
+  assert.equal(e.sent.length, 0, 'Engineer is not woken for infra');
+  data[40] = prData(40, { checks: [run('test', null, 3)] });
+  data[41] = prData(41, { checks: [run('test', null, 4)] });
+  await e.run(10 * MIN);
+  data[40] = prData(40, { checks: [run('test', 'FAILURE', 3)] });
+  data[41] = prData(41, { checks: [run('test', 'FAILURE', 4)] });
+  await e.run(20 * MIN);
+  assert.equal(reruns.length, 2, 'one rerun per check per head');
+  const infra = board(e.db).filter((d) => String(d.id).startsWith('grok-ci-infra-'));
+  assert.equal(infra.length, 1);
+  assert.match(infra[0].context, /2 PRs/);
+  assert.equal(e.sent.length, 0);
+});
+
+test('a code failure keeps its category; Pint is code, not infra', () => {
+  assert.deepEqual(classifyFailure({ conclusion: 'FAILURE', log: 'Pint failed on 3 files' }).category, 'pint');
+  assert.equal(classifyFailure({ conclusion: 'TIMED_OUT', log: '' }).cls, 'infra');
+  assert.equal(classifyFailure({ conclusion: 'FAILURE', log: 'Failed asserting that 1 is 2. The runner has received a shutdown signal' }).cls, 'code');
+});
+
+test('a draft of Eric\'s is marked ready once checks are green and QA passed the head; otherwise its prerequisites are the wait', async () => {
+  const ready: number[] = [];
+  const qa: { sha: string; verdict: string | null }[] = [];
+  const data = { 50: prData(50, { draft: true, checks: [run('test', 'SUCCESS')] }) };
+  const e = setup([{ number: 50 }], data, { markReady: async (_r, n) => (ready.push(n), true), qaRecords: () => qa });
+  await e.run(0);
+  assert.deepEqual(ready, []);
+  assert.equal(getWork(e.db, 'draft:rows-backend/50')!.waiting_on, 'prereq:qa_pass_at_head');
+  qa.push({ sha: 'aaaaaaa', verdict: 'approve' });
+  await e.run(5 * MIN);
+  assert.deepEqual(ready, [50]);
+  data[50] = prData(50, { checks: [run('test', 'SUCCESS')] });
+  await e.run(10 * MIN);
+  assert.equal(getWork(e.db, 'draft:rows-backend/50')!.state, 'resolved');
+});
+
+import { reconcileReviewWork } from '../src/work-ledger.ts';
+
+test('review coverage: a missed request is assigned to QA, QA waits silently, a pass needs the ready card, drafts and cards are waits, a withdrawn request closes', async () => {
+  const db = open(':memory:');
+  db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify({ decisions: [], asks: [] }));
+  const sent: Json[] = [];
+  const send = async (p: Json) => (sent.push(p), true);
+  const records: { sha: string; verdict: string | null }[] = [];
+  const drafted = new Set<number>();
+  const deps = { send, lastCall: () => null, qaRecords: () => records, drafted: () => drafted };
+  const req = [{ number: 70, url: url(70), title: 'Teammate PR', sha: 'f'.repeat(40) }];
+  const r1 = await reconcileReviewWork(db, 'rows-backend', req, at(0), deps);
+  assert.deepEqual(r1.dispatched, ['review:rows-backend/70'], 'nothing covered it: QA is assigned, Eric is not told');
+  assert.equal(sent[0].to_bot, 'QA');
+  assert.match(sent[0].text, /review request, no QA review/);
+  await reconcileReviewWork(db, 'rows-backend', req, at(20 * MIN), deps);
+  assert.equal(sent.length, 1, 'QA holds it (wake target / lease): no second wake');
+  records.push({ sha: 'fffffff', verdict: 'approve' });
+  db.prepare("UPDATE wake_targets SET state = 'acted'").run();
+  await reconcileReviewWork(db, 'rows-backend', req, at(LEASE_MS + REDISPATCH_BACKOFF_MS[0] + MIN), deps);
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].text, /raise your ready card/);
+  // QA raises its ready card: the request is on Eric's turn as a human review card.
+  db.prepare("UPDATE ui_doc SET json = ? WHERE key = 'board'").run(JSON.stringify({ decisions: [{ id: 'qa-70-ready', sha: 'fffffff', title: 'x', raised_by: 'QA' }], asks: [] }));
+  await reconcileReviewWork(db, 'rows-backend', req, at(4 * 60 * MIN), deps);
+  const w = getWork(db, 'review:rows-backend/70')!;
+  assert.deepEqual([w.state, w.card_id], ['blocked', 'qa-70-ready']);
+  assert.equal(sent.length, 2);
+  await reconcileReviewWork(db, 'rows-backend', [], at(5 * 60 * MIN), deps);
+  assert.equal(getWork(db, 'review:rows-backend/70')!.state, 'resolved');
+  assert.equal(getWork(db, 'review:rows-backend/70')!.evidence, 'github: review request satisfied or withdrawn');
+});
+
+test('review coverage: QA findings drafted for Eric and an author addressing them are waits, not dispatches', async () => {
+  const db = open(':memory:');
+  db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify({ decisions: [], asks: [] }));
+  const sent: Json[] = [];
+  const req = [{ number: 71, url: url(71), title: 'T', sha: 'e'.repeat(40) }];
+  await reconcileReviewWork(db, 'rows-backend', req, at(0), { send: async (p) => (sent.push(p), true), lastCall: () => null, qaRecords: () => [], drafted: () => new Set([71]) });
+  assert.equal(getWork(db, 'review:rows-backend/71')!.waiting_on, 'eric_approve_comments');
+  await reconcileReviewWork(db, 'rows-backend', req, at(MIN), { send: async (p) => (sent.push(p), true), lastCall: () => null, qaRecords: () => [{ sha: 'eeeeeee', verdict: 'request_changes' }], drafted: () => new Set() });
+  assert.equal(getWork(db, 'review:rows-backend/71')!.waiting_on, 'author_addressing');
+  assert.equal(sent.length, 0);
+});
