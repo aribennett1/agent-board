@@ -206,15 +206,14 @@ test('review coverage: a missed request is assigned to QA, QA waits silently, a 
   assert.equal(sent.length, 1, 'QA holds it (wake target / lease): no second wake');
   records.push({ sha: 'fffffff', verdict: 'approve' });
   db.prepare("UPDATE wake_targets SET state = 'acted'").run();
+  // QA passed the head: the board puts the ready card to Eric itself; QA is not asked again.
   await reconcileReviewWork(db, 'rows-backend', req, at(LEASE_MS + REDISPATCH_BACKOFF_MS[0] + MIN), deps);
-  assert.equal(sent.length, 2);
-  assert.match(sent[1].text, /raise your ready card/);
-  // QA raises its ready card: the request is on Eric's turn as a human review card.
-  db.prepare("UPDATE ui_doc SET json = ? WHERE key = 'board'").run(JSON.stringify({ decisions: [{ id: 'qa-70-ready', sha: 'fffffff', title: 'x', raised_by: 'QA' }], asks: [] }));
-  await reconcileReviewWork(db, 'rows-backend', req, at(4 * 60 * MIN), deps);
+  assert.equal(sent.length, 1);
   const w = getWork(db, 'review:rows-backend/70')!;
-  assert.deepEqual([w.state, w.card_id], ['blocked', 'qa-70-ready']);
-  assert.equal(sent.length, 2);
+  assert.deepEqual([w.state, w.card_id], ['blocked', 'qa-70-ready-fffffff']);
+  assert.equal((JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json).json).decisions as Json[]).filter((d) => d.id === 'qa-70-ready-fffffff').length, 1);
+  await reconcileReviewWork(db, 'rows-backend', req, at(4 * 60 * MIN), deps);
+  assert.equal(sent.length, 1);
   await reconcileReviewWork(db, 'rows-backend', [], at(5 * 60 * MIN), deps);
   assert.equal(getWork(db, 'review:rows-backend/70')!.state, 'resolved');
   assert.equal(getWork(db, 'review:rows-backend/70')!.evidence, 'github: review request satisfied or withdrawn');

@@ -22,6 +22,8 @@ export type NewCard = {
   card_ref?: string | null;
   /** A PR (`repo#1234`) or ticket group: a re-raise that leaves it out keeps it, which a ticket or PR link needs. */
   group?: string;
+  /** Head commit the card is about (7-40 hex): a card for an older head is stale. */
+  sha?: string;
   /** 'statement': a card that needs no answer and is never on Eric's turn. A bot's re-raise of the id (no kind) turns it into a normal card. */
   kind?: 'statement';
   /** 'quick': a card whose answer is a simple go / no-go (no diagram rule); left out, a decision. */

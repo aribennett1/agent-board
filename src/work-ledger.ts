@@ -104,6 +104,12 @@ export function openWork(db: DatabaseSync, f: { pr?: string; kind?: WorkKind } =
   return db.prepare(`SELECT ${COLS} FROM work_items WHERE state <> 'resolved' AND (?1 IS NULL OR pr = ?1) AND (?2 IS NULL OR kind = ?2) ORDER BY first_seen_at, id`).all(f.pr ?? null, f.kind ?? null) as WorkItem[];
 }
 const detailOf = (w: Pick<WorkItem, 'detail'>): Json => { try { return w.detail ? JSON.parse(w.detail) : {}; } catch { return {}; } };
+/** Eric tapped "I'll handle it" on this item at its CURRENT head: nothing re-opens, re-dispatches or re-escalates it until the head sha changes (Eric, Dec 11 2026, auth-d6121f4ce693). */
+export const handledAtHead = (w: Pick<WorkItem, 'detail' | 'sha'>): boolean => !!w.sha && detailOf(w).handled_sha === w.sha;
+/** "I'll handle it": Eric owns the item and the dismissal is tied to its head sha (observeWork's new-head reset makes it the owner's again). */
+function markHandled(db: DatabaseSync, w: WorkItem, at: string): void {
+  setWork(db, w.id, { state: 'blocked', owner: 'Eric', waiting_on: 'eric', detail: JSON.stringify({ ...detailOf(w), handled_sha: w.sha, handled_at: at }) }, 'eric_handles', at);
+}
 
 function telemetry(w: WorkItem, kind: string, f: { from?: string | null; reason?: string; evidence?: string | null; at: string }): void {
   const [repo, n] = w.pr.split('#');
@@ -295,11 +301,19 @@ const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(
 const prLink = (pr: string) => `https://github.com/ROWSHR/${pr.replace('#', '/pull/')}`;
 
 /** Everything one owner could not finish after MAX_DISPATCHES, on one card (rewritten as items join; a new card once Eric answered the old one). */
-export function escalateWork(db: DatabaseSync, owner: string, items: WorkItem[], now: Date, why: string): string | null {
+export function escalateWork(db: DatabaseSync, owner: string, all0: WorkItem[], now: Date, why: string): string | null {
+  // One question per set of items (Eric, Dec 11 2026: "You already asked me about this"): an item Eric took at its current head, or one already on an
+  // escalation card (open, or answered at this head), is never put to him again until its head sha changes.
+  const items = all0.filter((w) => !handledAtHead(w) && !(w.state === 'escalated' && w.card_id));
   if (!items.length) return null;
   const prefix = `grok-work-escalation-${slug(owner)}-`;
   const open = openCardIds(db, prefix)[0];
   const already = open ? openWork(db).filter((w) => w.card_id === open) : [];
+  if (open && items.every((w) => already.some((a) => a.id === w.id))) {
+    // Every item is on the open card already: the card stays as it is (no re-raise); the items go back to escalated.
+    for (const w of items) setWork(db, w.id, { state: 'escalated', waiting_on: null }, 'still_escalated', now.toISOString());
+    return null;
+  }
   const all = [...new Map([...already, ...items].map((w) => [w.id, w])).values()];
   const id = open ?? `${prefix}${createHash('sha256').update(all.map((w) => w.id).sort().join('\n') + now.toISOString()).digest('hex').slice(0, 10)}`;
   const lines = all.map((w) => { const d = detailOf(w); return `- [${w.pr}](${prLink(w.pr)}) ${d.label ?? w.kind}${w.sha ? ` at ${w.sha.slice(0, 7)}` : ''}: ${w.state.replace(/_/g, ' ')} after ${w.attempts} dispatch${w.attempts === 1 ? '' : 'es'}`; });
@@ -324,7 +338,7 @@ export function applyEscalationAnswers(db: DatabaseSync, at: string): void {
     const d = ds.find((x) => x.id === w.card_id);
     const a = d?.answer?.answer;
     if (a === 'retry') setWork(db, w.id, { state: 'unassigned', attempts: 0, card_id: null, next_try_at: null, lease_until: null, dispatched_at: null }, 'eric_retry', at);
-    else if (a === 'handle') setWork(db, w.id, { state: 'blocked', owner: 'Eric', waiting_on: 'eric' }, 'eric_handles', at);
+    else if (a === 'handle') markHandled(db, w, at);
     else if (d && (d.superseded_by || d.settled)) setWork(db, w.id, { state: 'unassigned', attempts: 0, card_id: null, dispatched_at: null }, 'card_closed', at);
   }
 }
@@ -410,7 +424,7 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
   const present = new Set<string>();
   applyEscalationAnswers(db, at);
   const ds = boardDecisions(db);
-  const ericHas = (id: string) => { const w = getWork(db, id); return !!w && w.owner === 'Eric' && w.state === 'blocked'; };
+  const ericHas = (id: string) => { const w = getWork(db, id); return !!w && ((w.owner === 'Eric' && w.state === 'blocked') || handledAtHead(w)); };
 
   // 1. Observe.
   type Plan = { w: WorkItem; entry: WakeEntry; pending?: { pr: string; kind: string; ext_id: string }; placeholder?: string; waitingOn?: string | null };
@@ -721,7 +735,7 @@ export function escalateInfra(db: DatabaseSync, now: Date): string[] {
   for (const w of openWork(db, { kind: 'infra_check' }).filter((x) => x.card_id?.startsWith('grok-ci-infra-'))) {
     const a = ds.find((d) => d.id === w.card_id)?.answer?.answer;
     if (a === 'retry') setWork(db, w.id, { state: 'unassigned', card_id: null, waiting_on: null, detail: JSON.stringify({ ...detailOf(w), reruns: 0 }) }, 'eric_rerun', at);
-    else if (a === 'handle') setWork(db, w.id, { state: 'blocked', owner: 'Eric', waiting_on: 'eric' }, 'eric_handles', at);
+    else if (a === 'handle') markHandled(db, w, at);
   }
   return done;
 }
@@ -738,13 +752,31 @@ export type ReviewWorkDeps = {
   drafted?: () => Set<number>;
 };
 
-export const REVIEW_INSTRUCTION = `Review requests to Eric that nothing on the board covers yet. For each PR: if you have no review at head_sha, review it now (your criteria, ab qa-record, drafted findings for his approval). If you passed it at head_sha, raise your ready card (qa-<pr>-ready) so he can do his final look. No notice or ab say is needed: the board sees your record, drafts and card. ${NOTICE_TAIL}`;
+export const REVIEW_INSTRUCTION = `Review requests to Eric that nothing on the board covers yet. For each PR: if you have no review at head_sha, review it now (your criteria, ab qa-record, drafted findings for his approval). No notice or ab say is needed: the board sees your record, drafts and card. ${NOTICE_TAIL}`;
+
+/** The board's own review-ready card for a PR QA already passed at its head: written once per head (id qa-<pr>-ready-<sha7>: an answered card is never restored, so a new head is a new card). */
+function raiseReadyCard(db: DatabaseSync, p: { number: number; url: string; title: string; sha: string }, now: Date): { id: string } | { waiting: string } {
+  const short = p.sha.slice(0, 9);
+  const id = `qa-${p.number}-ready-${short.slice(0, 7)}`;
+  const r = writeCard(db, {
+    id, raised_by: 'QA', priority: 'medium', tier: 'quick', group: `#${p.number}`, card_ref: p.url, sha: short,
+    title: `[#${p.number}](${p.url}) looks ready: ${p.title}`.slice(0, 200),
+    context: `QA passed [#${p.number}](${p.url}) at ${short.slice(0, 7)} and has nothing left to fix. You are the requested reviewer, so only you can clear the request on GitHub.\n\nThe board checks the PR again when it gets a new commit and raises a fresh card then.\n\n${NOTICE_TAIL}`,
+    question: `Look over ${p.title} ([#${p.number}](${p.url})) yourself?`,
+    what_happens_after: "I'll look it over: you check the PR yourself and decide. Not yet: the card stays open and the board checks again on the next push. Nothing goes out from the board either way.",
+    options: [{ id: 'look', label: "I'll look it over" }, { id: 'not-yet', label: 'Not yet' }],
+  }, now);
+  if (r.ok) return { id };
+  if (r.reason === 'invalid') { console.error(`work-ledger: review-ready card ${id} refused: ${r.detail}`); return { waiting: 'ready_card_refused' }; }
+  return { waiting: 'eric_final_review' }; // cleared or archived: Eric already dealt with this card
+}
 
 export async function reconcileReviewWork(db: DatabaseSync, repo: string, requested: { number: number; url: string; title: string; sha: string }[], now: Date, deps: ReviewWorkDeps = {}): Promise<{ dispatched: string[]; resolved: string[] }> {
   ensureWorkLedger(db);
   const at = now.toISOString();
   const out = { dispatched: [] as string[], resolved: [] as string[] };
   const quiet = inShabbos(now);
+  applyEscalationAnswers(db, at);
   const records = deps.qaRecords ?? (() => []);
   const drafted = (deps.drafted ?? (() => new Set<number>()))();
   const ds = boardDecisions(db);
@@ -758,15 +790,22 @@ export async function reconcileReviewWork(db: DatabaseSync, repo: string, reques
     const before = getWork(db, id);
     const w0 = observeWork(db, { id, kind: 'review_request', pr, sha: p.sha, owner: 'QA', wake_key: key, detail: { label: `review request: ${p.title}`.slice(0, 120), url: p.url } }, at);
     if (!before || before.state === 'resolved') emit({ source: 'work', kind: 'review.discovered', occurred_at: at, bot: 'QA', repo, pr: String(p.number), sha: p.sha, correlation_id: id, meta: { requested_reviewer: 'aribennett1', origin: 'review-requested search' } });
+    // Settled for this head: on an escalation card (open, or answered here) or taken by Eric ("I'll handle it"). Only a new head sha (observeWork) reopens it.
+    if ((w0.state === 'escalated' && w0.card_id) || handledAtHead(w0)) continue;
     const rec = records(`ROWSHR/${repo}`, p.number).filter((r) => r.sha && p.sha.startsWith(r.sha));
     const verdict = rec.length ? rec[rec.length - 1].verdict : null;
     const readyCard = ds.find((d) => String(d.id).startsWith(`qa-${p.number}-ready`) && (!d.sha || p.sha.startsWith(String(d.sha))) && !d.superseded_by);
     let waiting: string | null = null;
     let card: string | null = null;
-    let need: 'review' | 'ready_card' | null = null;
+    let need: 'review' | null = null;
     if (drafted.has(p.number)) waiting = 'eric_approve_comments';
     else if (readyCard) { card = String(readyCard.id); waiting = readyCard.answer ? 'eric_final_review' : null; }
-    else if (verdict === 'approve') need = 'ready_card';
+    else if (verdict === 'approve') {
+      // QA already passed this head. The request is addressed to Eric, so QA can never clear it on GitHub: the board puts the review-ready card to him
+      // itself (never back to QA, never an escalation) and hands the item over.
+      if (quiet) waiting = 'quiet_hours';
+      else { const r = raiseReadyCard(db, p, now); card = 'id' in r ? r.id : null; waiting = 'waiting' in r ? r.waiting : null; }
+    }
     else if (verdict) waiting = 'author_addressing';
     else need = 'review';
     if (verdict && !detailOf(w0).qa_at) {
@@ -790,7 +829,7 @@ export async function reconcileReviewWork(db: DatabaseSync, repo: string, reques
     if (dec.action === 'escalate' && !quiet) escalateWork(db, 'QA', [getWork(db, id)!], now, 'review requests QA did not pick up');
     else if (dec.action === 'dispatch' && !quiet) {
       // recovered: the normal watch never woke QA for this request
-      due.push({ w: getWork(db, id)!, reason: `${need}:${dec.reason}`, recovered: dispatchedAt === null, need, entry: { key, kind: 'review_request', ref: `${pr} ${need === 'ready_card' ? 'passed at' : 'review request, no QA review at'} ${p.sha.slice(0, 7)}: ${need === 'ready_card' ? 'raise your ready card' : 'review it'} ${p.url}`, label: `#${p.number} ${need === 'ready_card' ? 'ready card' : 'review'}`, pr, sha: p.sha, link: p.url } });
+      due.push({ w: getWork(db, id)!, reason: `${need}:${dec.reason}`, recovered: dispatchedAt === null, need, entry: { key, kind: 'review_request', ref: `${pr} review request, no QA review at ${p.sha.slice(0, 7)}: review it ${p.url}`, label: `#${p.number} review`, pr, sha: p.sha, link: p.url } });
     }
   }
   if (due.length && ownerCooling(db, 'QA', now)) for (const d of due) setWork(db, d.w.id, { waiting_on: 'owner_cooldown' }, 'owner_cooldown', at);
