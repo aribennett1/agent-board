@@ -5,6 +5,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { attentionEvent } from './attention-telemetry.ts';
+import { hasPlaceholder } from './fix-claim.ts';
 
 type Json = Record<string, any>;
 export type SourceKind = 'decision' | 'plan' | 'eric_words';
@@ -67,6 +68,20 @@ const HOLD_RE = /\b(hold|defer|later|wait|not now|no\b|don'?t|do not|skip|leave 
 const nonCodeCard = (d: Json) => !!(d.slack || d.kind === 'slack_draft' || d.kind === 'undo_pass' || d.kind === 'statement' || d.post_text || d.answers_comment || d.current_text
   || (Array.isArray(d.options) && d.options.some((o: Json) => o?.post_text)) || (Array.isArray(d.post_comments) && d.post_comments.length));
 
+/** The reply Eric approved on a PR review-thread card: the text he sent with Post, else the post_text of the option he picked (or the card's). His own words approve no reply. */
+function approvedReply(d: Json, a: Json): string {
+  if (a.action === 'send') return typeof a.text === 'string' ? a.text : '';
+  const ids = [a.answer].flat();
+  return (Array.isArray(d.options) ? d.options : []).filter((o: Json) => ids.includes(o?.id)).map((o: Json) => String(o.post_text ?? d.post_text ?? '')).join('\n');
+}
+/**
+ * A review-fix card answers a PR review thread with a reply that still holds a {commit} placeholder (src/fix-claim.ts): the fix is not built
+ * yet and the board posts the reply only once that commit is on the PR. Approving that reply approves the fix and its push (one card, Dec 10).
+ * A reply with no placeholder (an explanation, or "Fixed in <sha>" for a fix already pushed) approves no code.
+ */
+const reviewFix = (d: Json, a: Json) => !!d.answers_comment && !d.slack && d.kind !== 'slack_draft' && d.kind !== 'undo_pass' && d.kind !== 'statement' && !d.current_text
+  && hasPlaceholder(approvedReply(d, a));
+
 /** The PR (repo, number) and ticket a card is about, from its group, card_ref and link. */
 export function cardScope(d: Json): { repo: string | null; pr: number | null; ticket: string | null } {
   const hay = [d.group, d.card_ref, d.link].filter((x) => typeof x === 'string').join(' ');
@@ -77,7 +92,7 @@ export function cardScope(d: Json): { repo: string | null; pr: number | null; ti
 
 /**
  * Eric's answer on a decision or plan card authorizes the work it approves, when the card is about a PR or ticket, is not a message or
- * undo-pass card, and the chosen option (or his own words) is not a hold/decline. Returns the authorization or null.
+ * undo-pass card (a review-fix reply that still needs its {commit} counts as code), and the chosen option (or his own words) is not a hold/decline. Returns the authorization or null.
  */
 /** Undo-check exception telemetry (spec sec. 15 I): his answer on an undo-pass card, with hashed file paths so recurrence is countable. */
 export function undoExceptionEvent(d: Json, at: string): void {
@@ -94,7 +109,7 @@ export function authorizeFromAnswer(db: DatabaseSync, d: Json, at: string): Auth
   try { undoExceptionEvent(d, at); } catch { /* telemetry only */ }
   try {
     const a = d?.answer;
-    if (!a || nonCodeCard(d)) return null;
+    if (!a || (nonCodeCard(d) && !reviewFix(d, a))) return null;
     const labels: string[] = (Array.isArray(a.answer_label) ? a.answer_label : [a.answer_label ?? a.custom_text ?? a.answer]).map((x: unknown) => String(x ?? ''));
     if (a.action === 'decline' || !labels.some((l) => l.trim() && !HOLD_RE.test(l))) return null;
     const { repo, pr, ticket } = cardScope(d);
