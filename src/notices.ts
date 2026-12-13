@@ -2,6 +2,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import { notifyEvent } from './ticket-events.ts';
 import { recordActivity, type ActivityCategory } from './activity.ts';
 import { attentionEvent } from './attention-telemetry.ts';
+import { cardIdsIn } from './notice-card-ids.ts';
+import { splitBoard } from './board-view.ts';
 
 // Notifications are only answers to an informational question Eric asked (spec sec. 4, Dec 10 2026). postNotice is the one runtime
 // writer of ui_notifications and enforces that mechanically: a notice is created only when it is linked to one of his own asks on the
@@ -29,12 +31,37 @@ const ASK_WINDOW_MS = 7 * 86400_000;
 
 type Ask = { id: string; item_key: string; at: string; kind?: string; to_bot?: string; text?: string };
 
-function boardAsks(db: DatabaseSync): Ask[] {
+function readBoard(db: DatabaseSync): Record<string, any> {
   try {
     const row = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
     const b = row ? JSON.parse(row.json) : {};
-    return Array.isArray(b.asks) ? b.asks : [];
-  } catch { return []; }
+    return b && typeof b === 'object' ? b : {};
+  } catch { return {}; }
+}
+function boardAsks(db: DatabaseSync): Ask[] {
+  const b = readBoard(db);
+  return Array.isArray(b.asks) ? b.asks : [];
+}
+
+// "Raised Slack draft card engineer-pr-2328-ask-noah-…" on --ref decision:<card with his open question> became a notification (Eric, dr eggbot chat,
+// Dec 12 2026 9:23 PM ET: "notification about a card"). The card is already on his board; a line announcing it is activity, never a notification.
+const ANNOUNCES_CARD = /\b(?:raised|raising|opened|opening|filed|filing|created|creating|posted|posting|(?:about|going) to (?:raise|open|file|create|post)|will (?:raise|open|file|create|post))\b[^.!?\n]{0,160}?\bcards?\b/i;
+
+/**
+ * True when the text announces a card (raised / opened / filed / created / posted … card) or names an open board card other than the one(s) it answers
+ * on (selfKeys: decision:<id> item keys). An answer that only names its own card is not an announcement.
+ */
+export function announcesCard(db: DatabaseSync, text: string | null | undefined, selfKeys: Iterable<string>): boolean {
+  const t = String(text ?? '');
+  if (!t.trim()) return false;
+  if (ANNOUNCES_CARD.test(t)) return true;
+  const ids = cardIdsIn(t);
+  if (!ids.length) return false;
+  const self = new Set([...selfKeys].filter((k) => k?.startsWith('decision:')).map((k) => k.slice('decision:'.length).toLowerCase()));
+  const b = readBoard(db);
+  let open: Set<string>;
+  try { open = new Set([...splitBoard({ decisions: [], asks: [], details: {}, ...b }).openIds].map((x) => x.toLowerCase())); } catch { return false; }
+  return ids.some((id) => open.has(id) && !self.has(id));
 }
 function archivedAsk(db: DatabaseSync, id: string): Ask | null {
   try { const r = db.prepare('SELECT json FROM archive_asks WHERE ask_id = ?').get(id) as { json: string } | undefined; return r ? JSON.parse(r.json) : null; } catch { return null; }
@@ -55,7 +82,13 @@ export function itemKeysOf(link: string | null | undefined, itemKey?: string | n
 }
 
 /** The ask this notice may answer, or the reason none qualifies. Pure over the db; the ask must be Eric's own question and not answered by a notification yet. */
-export function eligibleAsk(db: DatabaseSync, n: Pick<NoticeIn, 'bot' | 'answers' | 'link' | 'itemKey' | 'at'>): { ask: Ask } | { reason: string } {
+export function eligibleAsk(db: DatabaseSync, n: Pick<NoticeIn, 'bot' | 'answers' | 'link' | 'itemKey' | 'at'> & { text?: string | null }): { ask: Ask } | { reason: string } {
+  const e = askFor(db, n);
+  if ('ask' in e && n.text != null && announcesCard(db, n.text, [...itemKeysOf(n.link, n.itemKey), e.ask.item_key])) return { reason: 'card_announcement' };
+  return e;
+}
+
+function askFor(db: DatabaseSync, n: Pick<NoticeIn, 'bot' | 'answers' | 'link' | 'itemKey' | 'at'>): { ask: Ask } | { reason: string } {
   const now = Date.parse(n.at ?? '') || Date.now();
   const ok = (a: Ask | null | undefined): a is Ask => !!a && QUESTION_ASK_KINDS.has(String(a.kind)) && (!a.to_bot || a.to_bot === n.bot);
   if (n.answers) {

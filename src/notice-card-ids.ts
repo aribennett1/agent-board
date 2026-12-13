@@ -10,8 +10,9 @@ type Json = Record<string, any>;
 export type CardIdProblem = { id: string; why: string };
 
 // <bot prefix>-kebab, not part of a path, URL, file name or branch (preceded by / . @ or a word character; followed by / or .word).
-const PREFIXES = Object.values(BOT_ID_PREFIX).map((p) => p.replace(/-$/, '')).join('|');
-const TOKEN = new RegExp(`(?<![\\w/.@-])(?:${PREFIXES})-[a-z0-9]+(?:-[a-z0-9]+)*(?![\\w/-]|\\.\\w)`, 'gi');
+// Built on first use: notices.ts (imported from raise-core's graph) imports this module, so BOT_ID_PREFIX is not initialized yet at load time.
+let token: RegExp | null = null;
+const TOKEN = (): RegExp => token ??= new RegExp('(?<![\\w/.@-])(?:' + Object.values(BOT_ID_PREFIX).map((p) => p.replace(/-$/, '')).join('|') + ')-[a-z0-9]+(?:-[a-z0-9]+)*(?![\\w/-]|\\.\\w)', 'gi');
 // An id the board has never seen is refused only when it has the shape ab build writes (<bot>-pr-N-…, -prc-N-…, -rows-N-…, -N-…), so a skill or command
 // name (engineer-plan-and-verify, qa-record) is not mistaken for a missing card.
 const BUILT_SHAPE = /^[a-z]+-(?:(?:pr|prc|rows)-)?\d{3,}(?:-|$)/;
@@ -19,10 +20,15 @@ const BUILT_SHAPE = /^[a-z]+-(?:(?:pr|prc|rows)-)?\d{3,}(?:-|$)/;
 const ROW = /(?<![\w/.@-])c\d+(?![\w-])/gi;
 const PR = /(?:([\w.-]+))?#(\d{3,})(?!\d)/g;
 
+/** The bot card ids a text names (lowercased, once each), by the same token rule the refusal uses. */
+export function cardIdsIn(text: string): string[] {
+  return [...new Set([...String(text ?? '').matchAll(TOKEN())].map((m) => m[0].toLowerCase()))];
+}
+
 /** closedReason(id): why a card that left the board is gone ("cleared" / "archived"), else null. */
 export function hiddenCardIds(texts: Array<string | undefined>, b: Json, closedReason: (id: string) => string | null): CardIdProblem[] {
   const all = texts.map((t) => String(t ?? '')).join('\n');
-  const ids = [...new Set([...all.matchAll(TOKEN)].map((m) => m[0].toLowerCase()))];
+  const ids = cardIdsIn(all);
   const out: CardIdProblem[] = [];
   if (ids.length) {
     const open = splitBoard(b).openIds;

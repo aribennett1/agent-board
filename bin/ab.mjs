@@ -1132,7 +1132,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const ciOnly = ciStatusOnly(sayText, sayTitle);
   // Only a statement that reaches Eric (an answer to his question) is held to the reading rules below; an activity-log line is kept as written.
   const rawRefKey = typeof sayRef === "string" && sayRef ? (isItemKey(sayRef) ? sayRef : /^https?:/.test(sayRef) ? null : "decision:" + sayRef.replace(/^decision:/, "")) : null;
-  const toEric = !("reason" in eligibleAsk(sql(), { bot: sayBot, answers: sayAnswers ?? null, link: sayRef ?? null, itemKey: rawRefKey }));
+  const toEric = !("reason" in eligibleAsk(sql(), { bot: sayBot, answers: sayAnswers ?? null, link: sayRef ?? null, itemKey: rawRefKey, text: sayText }));
   // Bare ticket ids and PR numbers are linked here, not refused: a PR number takes the --ref's repo, else rows-backend (Dec 1 2026 Engineer refusal).
   // An over-long prose paragraph is split at sentence ends, not refused (Engineer say refused for 294 chars, Dec 1 2026), same as raise context.
   const text = splitLongParagraphs(linkBarePrs(linkBareTickets(fenceBareCode(sayText.trim())), refRepo(sayRef ?? sayLink) ?? "rows-backend"));

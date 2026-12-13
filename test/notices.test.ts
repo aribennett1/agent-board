@@ -81,3 +81,46 @@ test('clearNotices clears all, a list, a single id, ignores null, and keeps the 
     assert.ok(d > c);
   } finally { db.close(); }
 });
+
+// Eric, dr eggbot chat, Dec 12 2026 9:23 PM ET: "notification about a card". A line announcing a card, or naming another open card, is activity even on
+// a --ref whose card has his open free-text question; a real answer there is still a notification.
+test('a card announcement or another open card id on a --ref with his open question goes to activity; a real answer is still a notification', () => {
+  const card = (id: string) => ({ id, raised_by: 'Engineer', title: id, context: 'ctx', question: 'Q?', options: [] });
+  const A = 'engineer-pr-2328-cally-morning-start-migrate', B = 'engineer-pr-2328-ask-noah-morning-start';
+  const setup = () => {
+    const db = fresh();
+    db.prepare("INSERT OR REPLACE INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'T')").run(JSON.stringify({
+      decisions: [card(A), card(B)], details: {}, stamps: {}, heads: {},
+      asks: [{ id: 'ask-free', item_key: 'decision:' + A, at: '2026-12-13T02:00:00.000Z', kind: 'custom', to_bot: 'Engineer', text: 'Should we migrate the morning start?' }],
+    }));
+    return db;
+  };
+  const say = (db: ReturnType<typeof open>, text: string) => postNotice(db, { bot: 'Engineer', text, link: 'decision:' + A, itemKey: 'decision:' + A, at: '2026-12-13T02:20:00.000Z' });
+  const count = (db: ReturnType<typeof open>) => (db.prepare('SELECT count(*) AS n FROM ui_notifications').get() as any).n;
+  for (const text of [
+    'Raised Slack draft card ' + B + ' so you can send Noah the question.',
+    'Opened a push card for the migration.',
+    'About to raise a card for the backfill.',
+  ]) {
+    const db = setup();
+    try {
+      const r = say(db, text);
+      assert.equal(r.channel, 'activity', text);
+      assert.equal(r.channel === 'activity' && r.reason, 'card_announcement');
+      assert.equal(count(db), 0);
+    } finally { db.close(); }
+  }
+  const other = setup();
+  try {
+    const r = say(other, 'Waiting on Noah; see ' + B + ' for his reply.');
+    assert.equal(r.channel === 'activity' && r.reason, 'card_announcement');
+    assert.equal(count(other), 0);
+  } finally { other.close(); }
+  const answer = setup();
+  try {
+    const r = say(answer, 'Yes: the migration moves morning_start to seconds and backfills existing rows; ' + A + ' has the plan.');
+    assert.equal(r.channel, 'notification');
+    assert.equal(r.channel === 'notification' && r.ask_id, 'ask-free');
+    assert.equal(count(answer), 1);
+  } finally { answer.close(); }
+});
