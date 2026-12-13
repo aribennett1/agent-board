@@ -460,8 +460,9 @@ export function glanceError(g: any, d: any = {}) {
   return null;
 }
 export function answersCommentError(c: any) {
-  if (!c || typeof c !== "object" || Array.isArray(c)) return "answers_comment must be an object {author, pr, path?, line?, severity?, url, body}";
-  for (const k of Object.keys(c)) if (!["author", "pr", "repo", "path", "line", "severity", "url", "body"].includes(k)) return "answers_comment has unknown key " + k;
+  if (!c || typeof c !== "object" || Array.isArray(c)) return "answers_comment must be an object {author, pr, path?, line?, severity?, url, body, resolve?}";
+  for (const k of Object.keys(c)) if (!["author", "pr", "repo", "path", "line", "severity", "url", "body", "resolve"].includes(k)) return "answers_comment has unknown key " + k;
+  if (c.resolve !== undefined && typeof c.resolve !== "boolean") return "answers_comment.resolve must be true or false (false keeps the thread open when the reply asks the reviewer a question)";
   if (isBlank(c.author)) return "answers_comment.author is required";
   if (!Number.isInteger(c.pr) || c.pr <= 0) return "answers_comment.pr must be a positive PR number";
   if (c.repo !== undefined && isBlank(c.repo)) return "answers_comment.repo must be non-blank when set";
@@ -491,6 +492,7 @@ export function postCommentsError(v: any) {
     if (isBlank(c.label) || isBlank(c.path) || isBlank(c.body)) return `post_comments[${i}] needs label, path, and body`;
     if (c.line !== undefined && (!Number.isInteger(c.line) || c.line <= 0)) return `post_comments[${i}].line must be a positive integer`;
     if (c.n !== undefined && (!Number.isInteger(c.n) || c.n <= 0)) return `post_comments[${i}].n must be a positive integer`;
+    if (c.resolve !== undefined && typeof c.resolve !== "boolean") return `post_comments[${i}].resolve must be true or false (false keeps the thread open when the reply asks the reviewer a question)`;
     if (c.start_line !== undefined && (!Number.isInteger(c.start_line) || c.start_line <= 0 || (Number.isInteger(c.line) && c.start_line > c.line))) return `post_comments[${i}].start_line must be a positive integer no greater than line`;
     if (c.status !== undefined && !["pending", "posted", "skipped"].includes(c.status)) return `post_comments[${i}].status must be pending, posted or skipped`;
     if (c.posted_url !== undefined && (typeof c.posted_url !== "string" || !/^https?:\/\//.test(c.posted_url))) return `post_comments[${i}].posted_url must be an http(s) URL`;

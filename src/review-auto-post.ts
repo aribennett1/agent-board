@@ -20,6 +20,8 @@
 //   comment; a finding whose reply target can't be read is refused. It is marked posted only with the id GitHub returned for that reply, and only on its
 //   own card (ab review-status --card). rows-backend#2024 (Dec 10 2026 4:38 PM ET): a reply went up as a new line comment, and a second card that shares
 //   finding number 1 was marked posted with the same comment id.
+// - A thread reply on Eric's own PR (author aribennett1) then resolves its review thread, unless the finding says resolve: false (a question to the
+//   reviewer); a teammate's thread is never resolved, and a failed resolve is a notice, never a re-post (src/review-threads.ts).
 // - AUTO_POST_REVIEWS=0 turns it off (Post wakes QA as before).
 
 import { approvedFor, approveMessage, changedAfterApproval, hasAnyApproval, markAttempt } from './message-approval.ts';
@@ -36,6 +38,7 @@ import { answerTargets, hydrateRows, postedAnswers, type AnswerTarget } from './
 import { withTelemetryDb } from './telemetry.ts';
 import { reportFailure } from './failure-hook.ts';
 import { onPrBranch, resolveFix, unfilledBlank } from './fix-claim.ts';
+import { resolveNote, resolveReplyThread } from './review-threads.ts';
 
 type Json = Record<string, any>;
 
@@ -292,6 +295,12 @@ export function makeAutoPost(deps: AutoPostDeps) {
             if (!t.cardId) moveFlags = ['--line', String(moved.end), '--start-line', moved.start < moved.end ? String(moved.start) : 'none'];
             notice(`Moved a review comment on ${t.repo}#${t.pr} from ${moved.from} to ${moved.to} because the code shifted on the PR, and posted it. ${url}`, url);
           }
+        }
+        // A reply in a thread on Eric's own PR resolves the thread unless the finding says resolve: false (src/review-threads.ts). Never throws, so the reply is never re-posted.
+        if (replyTo) {
+          const r = await resolveReplyThread(gh, { repo: t.repo, pr: t.pr, commentId: replyTo, resolve: c.resolve });
+          const note = resolveNote(r, `${t.repo}#${t.pr}`, url);
+          if (note) notice(note, url);
         }
         // The comment is on GitHub from here; a failed board write is picked up by the sweep (it adopts the comment).
         const saved = await setState(t, 'posted', attempt, ['--url', url, '--comment-id', id, ...moveFlags], 'posted');

@@ -333,6 +333,16 @@ CREATE TABLE IF NOT EXISTS pr_watch_prs (
   pr TEXT PRIMARY KEY,
   seeded_at TEXT NOT NULL
 );
+-- One row per changes-requested review the board handled on Eric's own PRs (src/rereview.ts): it re-requests each review id at most once.
+CREATE TABLE IF NOT EXISTS pr_rerequests (
+  repo TEXT NOT NULL,
+  pr INTEGER NOT NULL,
+  reviewer TEXT NOT NULL,
+  review_id TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  at TEXT NOT NULL,
+  PRIMARY KEY (repo, pr, reviewer, review_id)
+);
 CREATE TABLE IF NOT EXISTS pr_watch_meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL

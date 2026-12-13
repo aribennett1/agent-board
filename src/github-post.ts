@@ -11,6 +11,8 @@
 // - Post is Eric's approval, so a GitHub error never comes back to him (src/post-retry.ts): transient errors keep the reply queued (post_hold reason retry,
 //   with backoff in next_at) and the sweep retries it forever; an auth failure also leaves one deduped notice; any other 4xx goes back once to the bot
 //   that wrote the card (post_hold reason returned) with post_failed in the payload. Only his own input errors (blank text, no PR) are refused (422).
+// - A thread reply on Eric's own PR (author aribennett1) then resolves its review thread, unless answers_comment.resolve is false (a question to the
+//   reviewer); a teammate's thread is never resolved. A failed resolve is an activity line, never a re-post (src/review-threads.ts).
 // - State lives on the card, written through `ab`: posted {url, id, by, via: board, text, at} on success; post_hold while queued or handed back.
 // - A thread question with post_text (a bot's ab reply --question on a PR comment item) is the same thing: his Post on it ('Answer to "<q>": Post')
 //   goes through this same path under the question's id, and ab posted/post-hold/send-error/fix-sha write the question. Engineer's Post on
@@ -25,6 +27,9 @@ import { errText } from './gh.ts';
 import { holdMessage, onPrBranch, resolveFix } from './fix-claim.ts';
 import { backoffMs, isDue, nextTryAt, postErrorKind, retryAfterHintMs } from './post-retry.ts';
 import { ghAuthBlocker } from './blocker-card.ts';
+import { recordActivity } from './activity.ts';
+import { NOTICE_TAIL } from './notices.ts';
+import { resolveNote, resolveReplyThread, type ResolveOutcome } from './review-threads.ts';
 import { APPROVAL_ENFORCED_AT, approvedFor, approveMessage, changedAfterApproval, hasAnyApproval, markAttempt } from './message-approval.ts';
 
 type Json = Record<string, any>;
@@ -32,7 +37,7 @@ type Json = Record<string, any>;
 const MAX_TEXT = 65_000; // GitHub's comment limit is 65536 characters
 
 export type PostOutcome =
-  | { ok: true; id: string; url: string; text: string; adopted: boolean; duplicate: boolean; card_id: string }
+  | { ok: true; id: string; url: string; text: string; adopted: boolean; duplicate: boolean; card_id: string; resolve?: ResolveOutcome }
   | { ok: true; held: 'needs_sha' | 'not_on_branch' | 'retry' | 'returned'; card_id: string }
   | { ok: false; error: string }
   | { ok: null; skipped: 'inflight' };
@@ -184,12 +189,17 @@ export function makeGithubSend(deps: GithubSendDeps) {
           if (!res?.id || !res?.html_url) throw new Fail('GitHub accepted the comment but returned no id or url', true);
           id = String(res.id); url = String(res.html_url);
         }
+        // A thread reply on Eric's own PR resolves its thread unless the card says answers_comment.resolve: false (src/review-threads.ts). It never throws:
+        // the reply is on GitHub, so a failed resolve is recorded and the reply is not sent again.
+        const resolved = dest.replyTo ? await resolveReplyThread(gh, { repo: dest.repo, pr: dest.pr, commentId: dest.replyTo, resolve: card.answers_comment?.resolve }) : undefined;
+        const note = resolved && resolveNote(resolved, `${dest.repo}#${dest.pr}`, url);
+        if (note) recordActivity(deps.db, { kind: 'thread_resolve', category: 'internal', bot: 'Grok Bot', text: `${note} ${NOTICE_TAIL}`, source: 'script', data: { link: url }, at: now().toISOString() });
         const bot = typeof card.raised_by === 'string' ? card.raised_by : null;
         const saved = await writeCard(['posted', cardId, '--url', url, '--id', id, ...(bot ? ['--bot', bot] : []), '--board', '--text', body]);
         // Not recorded: stays queued; the next try finds the comment on GitHub and records it then.
         if (!saved) throw new Fail('Posted to GitHub, but the board could not record it', true);
         markAttempt(deps.db, appr.id, { ok: true, url, at: now().toISOString() });
-        return { ok: true, id, url, text: body, adopted, duplicate: false, card_id: cardId };
+        return { ok: true, id, url, text: body, adopted, duplicate: false, card_id: cardId, ...(resolved ? { resolve: resolved } : {}) };
       } catch (e) {
         // His own input (blank, no PR, too long) is the only thing refused back to him; everything after his Post is the board's.
         if (e instanceof Fail && !e.maybePosted && !queued) {

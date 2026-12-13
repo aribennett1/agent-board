@@ -11,7 +11,7 @@ import { loadAttentionConfig, loadDbPath } from './config.ts';
 import { migratePrWatch, open } from './db.ts';
 import { prDataAsync } from '../bin/gh-enrich.mjs';
 import { prWatchFound, wakeEvent, wakesAboutToClose } from './telemetry-board.ts';
-import { errText, getLastRateRemaining, ghProbe, ghRun, retryTransientRead, startAdaptivePoller, startPoller, TRANSIENT_NET } from './gh.ts';
+import { errText, getLastRateRemaining, ghProbe, ghRun, ghWrite, retryTransientRead, startAdaptivePoller, startPoller, TRANSIENT_NET } from './gh.ts';
 import { reportFailure } from './failure-hook.ts';
 import { AUTHOR, TAKEN_OVER_AUTHORS, TAKEN_OVER_REPO } from './pr-authors.ts';
 import { BLOCKER_KINDS, FYI_BLOCKERS, githubBlockers, isBlockerKind, stuckDraftOf, type BlockerKind } from './pr-blockers.ts';
@@ -20,12 +20,15 @@ import { checksRunning, contextsOf, FAILED_RUN, FAILED_STATUS, isPassed } from '
 import { reconcilePrWork, workDue, type PrWorkDeps } from './work-ledger.ts';
 import { qaRecordsOf } from './feed.ts';
 import { draftHeld } from './pr-blockers.ts';
+import { rerequestChangesReviewers } from './rereview.ts';
+import type { ThreadGh } from './review-threads.ts';
 export { checksRunning };
 
 // The ONE detector-to-queue path for PR problems on Eric's open PRs (drafts included): changes requested, comments, failing checks. pr_watch_seen is the
 // queue (identity = comment/review URL id, or `${headSha}:${checkName}`), and only this file's dispatch (wakeBot in runPrWatch) wakes Engineer about them
 // (src/attention.ts was retired). A card gets raised without anyone asking.
 // - Reads only: one gh search lists his open PRs, then bin/gh-enrich.mjs makes one read-only GraphQL call per PR (prDataAsync: the same query as prData, without blocking the server).
+// - One write, on Eric's own PRs only: a reviewer who requested changes is re-requested once their threads are resolved and CI is green (src/rereview.ts).
 //   Nothing here posts, labels, resolves or reruns anything on GitHub.
 // - An event is a review comment (any thread comment), a review (with a body, or approved / changes requested) or a failed
 //   or errored check on the latest commit (one per head SHA and check name). Events by Eric's own account (and AB_PRWATCH_IGNORE, comma list) are skipped.
@@ -101,6 +104,7 @@ export const ABSORB_MS = 15 * 60_000;
 // Eric's login and the taken-over authors (Zach): one list in pr-authors.json, shared with dev-merge.
 export { AUTHOR, TAKEN_OVER_AUTHORS } from './pr-authors.ts';
 export const TASK = 'pr-watch';
+const rereviewGh: ThreadGh = (args, input) => ghWrite(args, 'rereview', `${args[0]} ${input === undefined ? 'read' : 'write'}`, input);
 export { NOTICE_TAIL };
 /** Bugbot's login: `cursor` in GraphQL, `cursor[bot]` in REST. Lower case. */
 export const BUGBOT_LOGINS = ['cursor', 'cursor[bot]'];
@@ -143,6 +147,10 @@ export type PrWatchDeps = {
   agentId?: string;
   /** The work ledger's side effects (src/work-ledger.ts). Default: live (gh logs, ops/ci-rerun, gh pr ready) unless prData is injected, then inert stubs; false skips the ledger. */
   work?: PrWorkDeps | false;
+  /** Re-requests reviewers whose changes are handled (src/rereview.ts). Default: live unless prData is injected; false turns it off. */
+  rereview?: typeof rerequestChangesReviewers | false;
+  /** The gh runner rereview uses (tests inject a mock). */
+  rereviewGh?: ThreadGh;
   /** Work out what would be sent and stop before sending (result.payload). Use on a throwaway DB: the pass still writes it. */
   dryRun?: boolean;
 };
@@ -597,6 +605,17 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
       } catch (e) {
         console.error(`pr-watch: work ledger on ${key} failed: ${errText(e)}`);
         void reportFailure(db, { kind: 'pr-watch', ref: `work ${key}`, error: e });
+      }
+    }
+    // Re-request review from whoever asked for changes once their threads are resolved and CI (not the review gate) is green (src/rereview.ts). Own PRs only.
+    const rereview = deps.rereview ?? (deps.prData ? false : rerequestChangesReviewers);
+    if (rereview && !ref.takeover && !deps.dryRun && !seed) {
+      try {
+        const rr = await rereview(db, { repo: ref.repo, pr: ref.number, data, now, gh: deps.rereviewGh ?? rereviewGh });
+        if (rr.requested.length) console.log(`pr-watch: re-requested review on ${key} from ${rr.requested.join(', ')}`);
+      } catch (e) {
+        console.error(`pr-watch: re-request review on ${key} failed: ${errText(e)}`);
+        void reportFailure(db, { kind: 'pr-watch', ref: `rereview ${key}`, error: e });
       }
     }
   }
