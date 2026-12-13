@@ -1,9 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { botPosts } from './bot-posts.ts';
 import { BOARD_BOTS, raisedByFromId, raisedByOf, type BoardBot } from '../ui/src/raisedBy.ts';
-import { liveTitle, type HandedItem, type LiveRunInfo } from '../ui/src/liveWork.ts';
+import { liveTitle, type BlockedItem, type HandedItem, type LiveRunInfo } from '../ui/src/liveWork.ts';
 import { readFeed } from './feed.ts';
-import { defaultEnv, handedItems, liveRunInfos, liveRuns, type LiveWorkEnv } from './live-work.ts';
+import { blockedItems, defaultEnv, handedItems, liveRunInfos, liveRuns, type LiveWorkEnv } from './live-work.ts';
 
 // One in-flight line per board bot, worked out on each read from rows that already exist; nothing is stored.
 // Working = the bot has an open wake_target (waiting, pending, woken) or its latest `ab reply --status` is `working`.
@@ -19,7 +19,7 @@ import { defaultEnv, handedItems, liveRunInfos, liveRuns, type LiveWorkEnv } fro
 
 export type BotCurrent = { title: string; link: string | null; kind: 'card' | 'pr'; since: string };
 export type BotWrite = { kind: 'card' | 'notice' | 'reply'; id: string; title: string; at: string; link: string | null };
-export type BotStatus = { bot: BoardBot; state: 'working' | 'idle'; current: BotCurrent | null; last_wake: string | null; last_write: BotWrite | null; live?: LiveRunInfo[]; handed?: HandedItem[] };
+export type BotStatus = { bot: BoardBot; state: 'working' | 'idle'; current: BotCurrent | null; last_wake: string | null; last_write: BotWrite | null; live?: LiveRunInfo[]; handed?: HandedItem[]; blocked?: BlockedItem[] };
 
 export type Json = Record<string, any>;
 export type Entry = { bot: BoardBot; key: string; title: string; link: string; at: string; status?: string; progress?: string };
@@ -79,6 +79,7 @@ export function botStatus(db: DatabaseSync, env: LiveWorkEnv = defaultEnv()): Bo
   const entries = threadEntries(db);
   const posts = new Map(botPosts(db).map((p) => [p.bot, p]));
   const open = openTargets(db);
+  const allBlocked = blockedItems(env, raw);
   const woken = db.prepare('SELECT bot, MAX(woken_at) AS at FROM wake_targets GROUP BY bot').all() as Json[];
   const logged = db.prepare('SELECT bot, MAX(at) AS at FROM bot_wake_log GROUP BY bot').all() as Json[];
 
@@ -108,6 +109,7 @@ export function botStatus(db: DatabaseSync, env: LiveWorkEnv = defaultEnv()): Bo
     const live = runs.filter((r) => r.bot.toLowerCase() === bot.toLowerCase());
     if (live.length) current = liveCurrent(live, env.now.getTime());
     const handed = handedItems(db, bot, raw, openPrs, env);
-    return { bot, state: current ? 'working' : 'idle', current, last_wake: later(wakes[0], wakes[1]), last_write, ...(live.length ? { live } : {}), ...(handed.length ? { handed } : {}) };
+    const blocked = allBlocked.filter((b) => b.bot.toLowerCase() === bot.toLowerCase());
+    return { bot, state: current ? 'working' : 'idle', current, last_wake: later(wakes[0], wakes[1]), last_write, ...(live.length ? { live } : {}), ...(handed.length ? { handed } : {}), ...(blocked.length ? { blocked } : {}) };
   });
 }

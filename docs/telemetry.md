@@ -170,6 +170,26 @@ Baseline evidence for why Engineer looks slow, with no change to dispatch, sched
 
 **Not observable (and why).** The Grok Bot runtime gives no turn start or end callback and no wake id: wake_begins is the first `ab` call of the next turn (a turn that never calls `ab` is invisible, and reasoning before the first call counts as queue latency), and a turn's end is its last observable call. Tool calls inside the runtime that are not `ab` / wrappers (file reads, edits, shell commands not going through our scripts) are not seen, so active reasoning time is never claimed. Claude Code internal tool calls are not recorded (claude-launch sees only spawn, exit and usage JSON). A git push rejection is not split into non-fast-forward vs other (stderr is not captured, to keep the push byte-identical). Commits made by hand outside claude-launch appear only at push. Host suspension is seen only while the board process runs (wall minus monotonic clock); a host freeze during a board restart is part of `gap.process_down`. `work_item_claimed` is not a separate row: the first `ab` call naming the PR (ab_cli `pr` column) or the first Claude dispatch after `wake_requested` is the claim, computed at analysis time.
 
+## Execution infrastructure (Eric, Dec 13 2026 12:05 AM ET, t1298u)
+
+Rows in the same `events` table (exported hourly and snapshotted like every other row), written by eric-skills `ops/php-check`, `ops/claude-php-check`, `ops/claude-launch` and `ops/lib/exec-env.mjs`. Best-effort, never change exit codes.
+
+| Kind | Written by | Meaning |
+| --- | --- | --- |
+| `php_check.request` | php-check enqueue | every request; `outcome` = origin: `pre_commit`, `mini_ci`, `claude_explicit` (claude-php-check), `cli`; `meta.launch_id` |
+| `php_check.reuse` | php-check --reuse | `hit` (reused job id) or `miss` with `meta.invalidated_by` ⊆ content, deps, config, env, tool (or no_passed_job / legacy_fingerprint) |
+| `php_check.job` | runner (existing) | `metrics.queue_wait_ms` = queue latency |
+| `php_check.preflight` | runner, before steps | ok / provisioned / failed, `meta.failures` causes, `meta.provisioned` actions |
+| `php_check.result` | runner | `outcome` = passed / code_failure / infra_failure / timeout / unknown_failure, `meta.cause`, `meta.evidence`, `metrics.infra_lost_ms`, `metrics.attempt` |
+| `php_check.recovery` | runner after infra failure, breaker | retrying / no_change / still_broken / recovered / healthy, attempts, duration |
+| `php_check.circuit` | breaker | `open`: a request refused because the last job was infra_failure and the env is still broken |
+| `php_check.interface` / `php_check.denied` | claude-php-check | allowed command, or denied with `meta.reason` (also a flow `rework.failed_or_rejected_operation`, cause php_check_interface_denied) |
+| `claude_code.env_preflight` | claude-launch | ok / provisioned / blocked (Claude not started) |
+| `claude_code.blocked` | claude-launch monitor | run ended with uncommitted work: uncommitted_changes or infra_failure |
+
+Time lost to infrastructure = sum of `php_check.result.metrics.infra_lost_ms` + `php_check.recovery.duration_ms` + `claude_code.env_preflight.duration_ms` where blocked. The board's WorkBox shows a **Blocked** stage (purple, in the shared legend) from claude-launch's `blocked-<worktree>.json` and `result.json.blocked` (src/live-work.ts blockedItems), ticket-only work included.
+Not observable: why an `unknown_failure` exited nonzero (by design it is not guessed; the full log is kept); Claude's own reasoning about a failure.
+
 ## What is instrumented where
 
 | Boundary | Where | Events |

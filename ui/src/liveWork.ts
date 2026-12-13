@@ -41,6 +41,13 @@ export function liveTitle(live: readonly LiveRunInfo[], now: number): string {
 /** A PR handed to a bot (woken or dispatched) that no live run is on yet, as bot_status lists it (src/live-work.ts handedItems). */
 export type HandedItem = { label: string; repo: string; pr: number; title: string | null; link: string | null; woken_at: string; stalled: boolean };
 
+/**
+ * Work that stopped and is waiting on something other than a bot (eric-skills claude-launch, t1298u): a Claude run that ended with changes
+ * left uncommitted in its worktree, or a launch the environment preflight refused. The work stays in the worktree; ticket-only work (no PR) too.
+ */
+export type BlockedItem = { key: string; bot: string; pr: number | null; ticket: string | null; branch: string | null; worktree: string;
+  reason: "uncommitted_changes" | "infra_failure" | "env_preflight"; detail: string; since: string; uncommitted: number | null };
+
 /** One handed PR with its own ticking time: "#2328 (19m)". */
 export const handedPart = (h: Pick<HandedItem, "label" | "woken_at">, now: number): string => `${h.label} (${shortElapsed(now - Date.parse(h.woken_at))})`;
 

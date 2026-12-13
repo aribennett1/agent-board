@@ -3909,8 +3909,8 @@ table.tasks td.up .php-check-chip { margin-bottom: 2px; }
 .wb-php-check.wb-running .wb-dot { background: var(--fill-warn); animation: lw-pulse 1.2s ease-in-out infinite; }
 .wb-handed .wb-dot { background: #64748b; }
 .wb-handed.wb-stalled .wb-dot { background: var(--fill-warn); }
-.work-box { --car-amber: #b45309; --car-sky: #1d4ed8; --car-green: #15803d; --car-slate: #475569; --car-red: #b91c1c; }
-:root[data-theme="dark"] .work-box { --car-amber: #fbbf24; --car-sky: #7dd3fc; --car-green: #6ee7b7; --car-slate: #94a3b8; --car-red: #fca5a5; }
+.work-box { --car-amber: #b45309; --car-sky: #1d4ed8; --car-green: #15803d; --car-slate: #475569; --car-red: #b91c1c; --car-violet: #7e22ce; }
+:root[data-theme="dark"] .work-box { --car-amber: #fbbf24; --car-sky: #7dd3fc; --car-green: #6ee7b7; --car-slate: #94a3b8; --car-red: #fca5a5; --car-violet: #d8b4fe; }
 .wb-items { min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; font-variant-numeric: tabular-nums; }
 .wb-arrow { color: var(--faint); font-weight: 700; }
 /* A car: its colour (--car) is its state; the border and tint come from it. */
@@ -3921,6 +3921,7 @@ a.wb-car:hover { background: color-mix(in srgb, var(--car) 24%, transparent); }
 .wb-car-coding { --car: var(--car-green); }
 .wb-car-handed { --car: var(--car-slate); }
 .wb-car-stalled { --car: var(--car-red); font-weight: 600; }
+.wb-car-blocked { --car: var(--car-violet); font-weight: 600; }
 .wb-car-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--car); }
 .wb-car-running .wb-car-dot { animation: lw-pulse 1.2s ease-in-out infinite; }
 .wb-car-name { font-weight: 600; }

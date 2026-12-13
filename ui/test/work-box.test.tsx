@@ -151,9 +151,9 @@ describe("legend (Eric t1292u: 'Add a little ? in a cicle ledged with this')", (
     expect(pop.textContent).toContain("Left to right: running php-check → queued #1, #2, #3 → active coding runs.");
     expect([...pop.querySelectorAll("[data-tone]")].map((r) => [r.getAttribute("data-tone"), r.textContent])).toEqual([
       ["running", "Amber (pulsing dot): Running php-check"], ["queued", "Blue (#N): Queued for php-check, in order"], ["coding", "Green: Active coding run"],
-      ["stalled", "Red: Stalled pickup (over 30m)"], ["handed", "Slate: Handed off (fresh wake)"],
+      ["blocked", "Purple: Blocked: run ended with work uncommitted, or the environment is broken (work kept in its worktree)"], ["stalled", "Red: Stalled pickup (over 30m)"], ["handed", "Slate: Handed off (fresh wake)"],
     ]);
-    expect(pop.querySelectorAll(".wb-legend-row .wb-car-dot").length).toBe(5);
+    expect(pop.querySelectorAll(".wb-legend-row .wb-car-dot").length).toBe(6);
     expect(pop.textContent).toContain("Consecutive php-check failures. Hover any car for its last failure.");
     fireEvent.click(btn);
     expect(container.querySelector(".wb-legend-pop")).toBeNull();

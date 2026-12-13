@@ -1,4 +1,4 @@
-import { clockET, shortElapsed, type HandedItem, type LiveRunInfo } from "./liveWork";
+import { clockET, shortElapsed, type BlockedItem, type HandedItem, type LiveRunInfo } from "./liveWork";
 import type { PhpCheckHistory, PhpCheckJob } from "./phpCheck";
 
 // The Engineer box at the top of In flight (Eric, Dec 12 2026, t1281u-t1283u: "really they should be combined", "DRY pills", "can I see how
@@ -11,14 +11,15 @@ import type { PhpCheckHistory, PhpCheckJob } from "./phpCheck";
 // (longest running first). A car with failed php-checks says so ("6 fails") and carries the last failure in its tooltip (t1287u).
 // Every time ticks with the page's clock. Empty stages are left out.
 
-export type StageKind = "fixing" | "php_check" | "handed";
+export type StageKind = "fixing" | "php_check" | "blocked" | "handed";
 /** running: the php-check job running now; queued: waiting in php-check; coding: a live run not in php-check; handed / stalled: woken, no run yet. */
-export type CarTone = "running" | "queued" | "coding" | "handed" | "stalled";
+export type CarTone = "running" | "queued" | "coding" | "blocked" | "handed" | "stalled";
 /** Each tone's colour and meaning, in the order the legend lists them: the one place the box's colours are named (CSS .wb-car-<tone> paints them). */
 export const CAR_TONES: readonly { tone: CarTone; color: string; meaning: string }[] = [
   { tone: "running", color: "Amber (pulsing dot)", meaning: "Running php-check" },
   { tone: "queued", color: "Blue (#N)", meaning: "Queued for php-check, in order" },
   { tone: "coding", color: "Green", meaning: "Active coding run" },
+  { tone: "blocked", color: "Purple", meaning: "Blocked: run ended with work uncommitted, or the environment is broken (work kept in its worktree)" },
   { tone: "stalled", color: "Red", meaning: "Stalled pickup (over 30m)" },
   { tone: "handed", color: "Slate", meaning: "Handed off (fresh wake)" },
 ];
@@ -40,7 +41,7 @@ export type StageItem = {
   stalled?: boolean;
 };
 export type Stage = { stage: StageKind; label: string; items: StageItem[]; train: boolean; running?: boolean; stalled?: boolean };
-type BotLike = { bot: string; live?: readonly LiveRunInfo[]; handed?: readonly HandedItem[] };
+type BotLike = { bot: string; live?: readonly LiveRunInfo[]; handed?: readonly HandedItem[]; blocked?: readonly BlockedItem[] };
 
 /** Two failures in a row is a loop; one counts once the run has been going this long. */
 const SLOW_RUN_MS = 30 * 60_000;
@@ -103,7 +104,16 @@ export function workStages(bots: readonly BotLike[], jobs: readonly PhpCheckJob[
       title: withLast(j.status === "running" ? `php-check running ${j.key} since ${j.since ? clockET(j.since, now) : "?"}` : `php-check: ${j.key} #${j.position ?? 1} in queue, waiting since ${j.since ? clockET(j.since, now) : "?"}`, j.last_failure ?? null),
     };
   });
-  const handed: StageItem[] = bots.flatMap((b) => (b.handed ?? []).filter((h) => !fixingPrs.has(h.pr) && !phpPrs.has(h.pr)).map((h) => ({
+  // Blocked (t1298u): stopped runs with uncommitted work or a refused launch; a PR or ticket already fixing or in php-check is shown there instead.
+  const phpTickets = new Set(phpJobs.flatMap((j) => (j.ticket ? [j.ticket] : [])));
+  const blockedList = bots.flatMap((b) => (b.blocked ?? []).filter((x) => !(x.pr !== null && (fixingPrs.has(x.pr) || phpPrs.has(x.pr))) && !(x.pr === null && x.ticket && phpTickets.has(x.ticket))).map((x) => ({ b, x })));
+  const blockedPrs = new Set(blockedList.flatMap(({ x }) => (x.pr !== null ? [x.pr] : [])));
+  const blocked: StageItem[] = blockedList.map(({ b, x }) => {
+    const name = x.pr !== null ? `#${x.pr}` : x.ticket ?? x.branch ?? "a run";
+    return { key: x.key, name: `${who(b.bot)}${name}`, badge: null, detail: [x.pr === null ? "no PR" : null, x.detail, shortElapsed(now - Date.parse(x.since))].filter(Boolean).join(" · "), fails: null, tone: "blocked" as const, link: null,
+      title: `${name} blocked since ${clockET(x.since, now)}: ${x.detail}. Work is kept in ${x.worktree}.` };
+  });
+  const handed: StageItem[] = bots.flatMap((b) => (b.handed ?? []).filter((h) => !fixingPrs.has(h.pr) && !phpPrs.has(h.pr) && !blockedPrs.has(h.pr)).map((h) => ({
     key: `handed:${b.bot}:${h.repo}#${h.pr}`, name: `${who(b.bot)}${h.label}`, badge: null, detail: shortElapsed(now - Date.parse(h.woken_at)), fails: null,
     tone: h.stalled ? "stalled" as const : "handed" as const, link: h.link, stalled: h.stalled,
     title: `${h.label}${h.title ? ` ${h.title}` : ""}: handed to ${b.bot} ${clockET(h.woken_at, now)}${h.stalled ? ", not picked up after 30m" : ""}`,
@@ -111,6 +121,7 @@ export function workStages(bots: readonly BotLike[], jobs: readonly PhpCheckJob[
   const out: Stage[] = [];
   if (fixing.length) out.push({ stage: "fixing", label: "Fixing", items: fixing, train: true });
   if (php.length) out.push({ stage: "php_check", label: "php-check", items: php, train: true, running: phpJobs.some((j) => j.status === "running") });
+  if (blocked.length) out.push({ stage: "blocked", label: "Blocked", items: blocked, train: false });
   if (handed.length) out.push({ stage: "handed", label: "Handed off", items: handed, train: false, stalled: handed.some((h) => h.stalled) });
   return out;
 }

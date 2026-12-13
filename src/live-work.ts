@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { clockET, sinceWords, type HandedItem, type LiveRunInfo, type LiveWork } from '../ui/src/liveWork.ts';
+import { clockET, sinceWords, type BlockedItem, type HandedItem, type LiveRunInfo, type LiveWork } from '../ui/src/liveWork.ts';
 
 // "Who is on this PR right now?", worked out on each board read from what already exists; nothing is stored.
 // 1. Live Claude runs: eric-skills ops/claude-launch writes <CLAUDE_RUNS_DIR>/<launch id>/meta.json (status running, monitor_pid, claude_pid,
@@ -36,6 +36,8 @@ export type LiveWorkEnv = {
   unpushed: (worktree: string, branch: string) => number | null;
   /** branch -> worktree path for every git worktree of the repo. */
   worktrees: () => Map<string, string>;
+  /** Uncommitted paths in a worktree right now (git status --porcelain lines); null when unknown. Optional: absent = unknown. */
+  dirty?: (worktree: string) => number | null;
 };
 
 const kill0 = (pid: number, group: boolean) => { try { process.kill(group ? -pid : pid, 0); return true; } catch (e: any) { return e?.code === 'EPERM'; } };
@@ -67,6 +69,9 @@ export function defaultEnv(now: Date = new Date()): LiveWorkEnv {
         if (git(wt, 'rev-parse', '--abbrev-ref', 'HEAD') !== branch) return null;
         return Number(git(wt, 'rev-list', '--count', `origin/${branch}..HEAD`)) || 0;
       } catch { return null; }
+    }),
+    dirty: (wt) => cached(`dirty:${wt}`, 15_000, t, () => {
+      try { return git(wt, 'status', '--porcelain').split('\n').filter(Boolean).length; } catch { return null; }
     }),
     worktrees: () => cached('worktrees', 30_000, t, () => {
       const out = new Map<string, string>();
@@ -190,4 +195,52 @@ export function handedItems(db: DatabaseSync, bot: string, runs: LiveRun[], feed
     out.push({ label: `#${h.number}`, repo: h.repo, pr: h.number, title: p?.title ?? null, link: p?.link ?? null, woken_at: h.at, stalled });
   }
   return out.sort((a, b) => Date.parse(a.woken_at) - Date.parse(b.woken_at));
+}
+
+/**
+ * Blocked work (t1298u), from claude-launch's own files: blocked-<worktree>.json (the environment preflight refused a launch) and the newest
+ * finished run per worktree whose result.json carries `blocked` (it ended with changes left uncommitted; reason infra_failure when the
+ * worktree's last php-check was one). Dropped when a live run is on the worktree, a newer run started there, or the worktree is clean now
+ * (the work was committed or moved on). Ticket-only runs (no PR) are kept. Read-only; never throws.
+ */
+export function blockedItems(env: LiveWorkEnv = defaultEnv(), runs: LiveRun[] = liveRuns(env)): BlockedItem[] {
+  return cached(`blocked:${env.runsDir}`, env.runsCacheMs, env.now.getTime(), () => {
+    let names: string[] = [];
+    try { names = readdirSync(env.runsDir).filter((n) => !n.startsWith('lock-') && !n.startsWith('queue-')); } catch { return []; }
+    const busy = new Set(runs.map((r) => r.worktree).filter(Boolean));
+    const newest = new Map<string, { at: string; m: Json; res: Json | null }>();
+    const pre: Json[] = [];
+    for (const n of names) {
+      const dir = join(env.runsDir, n);
+      try {
+        if (n.startsWith('blocked-')) { pre.push(JSON.parse(readFileSync(dir, 'utf8'))); continue; }
+        const m = JSON.parse(readFileSync(join(dir, 'meta.json'), 'utf8'));
+        if (typeof m?.worktree !== 'string' || typeof m.started_at !== 'string') continue;
+        const old = newest.get(m.worktree);
+        if (old && Date.parse(old.at) >= Date.parse(m.started_at)) continue;
+        let res: Json | null = null;
+        try { res = JSON.parse(readFileSync(join(dir, 'result.json'), 'utf8')); } catch { res = null; }
+        newest.set(m.worktree, { at: m.started_at, m, res });
+      } catch { /* skip odd entries */ }
+    }
+    const out: BlockedItem[] = [];
+    const pr = (v: unknown) => { const x = Number(v); return Number.isInteger(x) && x > 0 ? x : null; };
+    const dirty = (wt: string) => env.dirty?.(wt) ?? null;
+    for (const [wt, { m, res }] of newest) {
+      const b = res?.blocked;
+      if (!b || busy.has(wt) || dirty(wt) === 0) continue;
+      const reason = b.reason === 'infra_failure' ? 'infra_failure' : 'uncommitted_changes';
+      const n = dirty(wt) ?? (Number.isInteger(b.uncommitted) ? b.uncommitted : null);
+      out.push({ key: `blocked:run:${m.launch_id}`, bot: String(m.bot ?? 'Engineer'), pr: pr(m.pr), ticket: m.ticket ? String(m.ticket) : null, branch: m.branch ?? null, worktree: wt, reason,
+        detail: reason === 'infra_failure' ? `php-check infra failure, ${n ?? '?'} uncommitted` : `${n ?? '?'} uncommitted, not committed`, since: String(m.ended_at ?? res?.ended_at ?? m.started_at), uncommitted: n });
+    }
+    for (const p of pre) {
+      if (typeof p?.worktree !== 'string' || busy.has(p.worktree) || out.some((o) => o.worktree === p.worktree)) continue;
+      const last = newest.get(p.worktree);
+      if (last && Date.parse(last.at) > Date.parse(p.at)) continue;
+      out.push({ key: `blocked:env:${p.worktree}`, bot: String(p.bot ?? 'Engineer'), pr: pr(p.pr), ticket: p.ticket ? String(p.ticket) : null, branch: p.branch ?? null, worktree: p.worktree,
+        reason: 'env_preflight', detail: `environment: ${p.cause ?? 'preflight failed'}`, since: String(p.at), uncommitted: Number.isInteger(p.uncommitted) ? p.uncommitted : null });
+    }
+    return out.sort((a, b) => Date.parse(a.since) - Date.parse(b.since));
+  });
 }
