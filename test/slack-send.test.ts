@@ -204,6 +204,63 @@ test('Slack ok:false shows the error, keeps the card open and answerable, and ne
   assert.equal(e.bot[0].event, 'slack.sent');
 });
 
+test('not_in_channel: joins the channel, retries the post once, and succeeds', async () => {
+  let joined = false;
+  const s = mockSlack({
+    fail: (c) => {
+      if (c.method === 'conversations.join') { joined = true; return { ok: true, channel: { id: c.params.channel } }; }
+      return c.method === 'chat.postMessage' && !joined ? { ok: false, error: 'not_in_channel' } : null;
+    },
+  });
+  const e = setup({ slack: s });
+  const r = await e.tap(EDITED, { client_id: 'c-1' });
+  assert.equal(r.status, 200);
+  const joins = s.calls.filter((c) => c.method === 'conversations.join');
+  assert.equal(joins.length, 1);
+  assert.equal(joins[0].params.channel, 'C01234567');
+  assert.equal(s.posts().length, 2, 'one failed post and one retry');
+  assert.equal(e.cardNow().slack_posted.via, 'board');
+  assert.equal(e.cardNow().slack_error, undefined);
+  assert.equal(e.bot[0].event, 'slack.sent');
+});
+
+for (const joinError of ['missing_scope', 'method_not_supported_for_channel_type']) {
+  test(`not_in_channel with a failed join (${joinError}) shows the join error and does not retry the post`, async () => {
+    const s = mockSlack({
+      fail: (c) => (c.method === 'conversations.join' ? { ok: false, error: joinError } : c.method === 'chat.postMessage' ? { ok: false, error: 'not_in_channel' } : null),
+    });
+    const e = setup({ slack: s });
+    const r = await e.tap(EDITED, { client_id: 'c-1' });
+    assert.equal(r.status, 422);
+    const msg = `Slack refused it: not_in_channel (auto-join failed: ${joinError})`;
+    assert.equal((await r.json()).message, msg);
+    assert.equal(e.cardNow().slack_error.message, msg);
+    assert.equal(s.calls.filter((c) => c.method === 'conversations.join').length, 1);
+    assert.equal(s.posts().length, 1, 'no retry after a failed join');
+    assert.equal(e.bot.length, 0);
+  });
+}
+
+test('not_in_channel again after joining shows the retry error and stops (one join, one retry)', async () => {
+  const s = mockSlack({
+    fail: (c) => (c.method === 'conversations.join' ? { ok: false, error: 'already_in_channel' } : c.method === 'chat.postMessage' ? { ok: false, error: 'not_in_channel' } : null),
+  });
+  const e = setup({ slack: s });
+  const r = await e.tap(EDITED, { client_id: 'c-1' });
+  assert.equal(r.status, 422);
+  assert.equal((await r.json()).message, 'Slack refused it: not_in_channel (after auto-joining the channel)');
+  assert.equal(s.calls.filter((c) => c.method === 'conversations.join').length, 1);
+  assert.equal(s.posts().length, 2);
+});
+
+test('another Slack error (channel_not_found) never tries to join', async () => {
+  const s = mockSlack({ fail: (c) => (c.method === 'chat.postMessage' ? { ok: false, error: 'channel_not_found' } : null) });
+  const e = setup({ slack: s });
+  assert.equal((await e.tap()).status, 422);
+  assert.equal(s.calls.filter((c) => c.method === 'conversations.join').length, 0);
+  assert.equal(s.posts().length, 1);
+});
+
 test('an HTTP error from Slack fails the same way', async () => {
   const s = mockSlack({ fail: (c) => (c.method === 'chat.postMessage' ? new SlackCallError('Slack returned HTTP 429', false) : null) });
   const e = setup({ slack: s });

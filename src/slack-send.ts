@@ -1,6 +1,6 @@
 // The board posts an approved Slack draft itself. When Eric taps Send to Slack on a slack_draft card, the server posts HIS text
 // (the edited text from the card, not the bot's original draft) to Slack as him, and the bot is only told afterwards that it is done.
-// - Needs SLACK_USER_TOKEN (an xoxp user token with chat:write, channels:history, groups:history). It is sent only to slack.com and never logged
+// - Needs SLACK_USER_TOKEN (an xoxp user token with chat:write, channels:history, groups:history; channels:write lets it auto-join). It is sent only to slack.com and never logged
 //   or stored. Without it Send fails with a plain message on the card and the bot is not told to post.
 // - The text always starts with SLACK_PREFIX (added if he removed it), goes in the card's thread when it has thread_ts, and is sent as
 //   markdown_text (standard markdown: **bold**, [links](url)), never together with text.
@@ -9,6 +9,8 @@
 //   the thread (conversations.replies) or channel (conversations.history) for a recent message by the token's user with the same text and adopts it.
 // - State lives on the card, written through `ab`: slack_posted {channel, ts, permalink, by, via: board, text} on success (src/slack-replies.ts then
 //   watches the thread), slack_error {message, at, maybe_posted?} on failure (the card stays open and answerable).
+// - not_in_channel: the board joins the channel as Eric (conversations.join) and retries the post once. A failed join is shown with Slack's exact
+//   reason (not_in_channel (auto-join failed: missing_scope)); at most one join and one retry per Send (Eric, dr eggbot chat t120u, Dec 12 2026 9:37 PM ET).
 // - Success returns the notice for the bot (slack.sent): already posted as Eric, with the permalink, and not to be posted again.
 
 import { approvedFor, changedAfterApproval, dueRetries, markAttempt } from './message-approval.ts';
@@ -37,7 +39,7 @@ export class SlackCallError extends Error {
 }
 
 export const realSlack: SlackCall = async (method, params, token) => {
-  const get = method !== 'chat.postMessage';
+  const get = method !== 'chat.postMessage' && method !== 'conversations.join';
   const url = `https://slack.com/api/${method}${get ? `?${new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)]))}` : ''}`;
   let res: Response;
   try {
@@ -105,6 +107,27 @@ export function makeSlackSend(deps: SlackSendDeps) {
     if (!j?.ok) throw new Fail(`Slack refused it: ${typeof j?.error === 'string' ? j.error : 'unknown error'}`);
     return j;
   };
+  /** chat.postMessage; on not_in_channel joins the channel and retries exactly once. */
+  async function postMessage(params: Json, token: string): Promise<Json> {
+    try {
+      return await call('chat.postMessage', params, token);
+    } catch (e) {
+      if (!(e instanceof Fail) || e.message !== 'Slack refused it: not_in_channel') throw e;
+    }
+    let joined: Json;
+    try { joined = await slack('conversations.join', { channel: params.channel }, token); } catch (e) {
+      throw new Fail(`Slack refused it: not_in_channel (auto-join failed: ${e instanceof SlackCallError ? e.message : errText(e)})`);
+    }
+    if (!joined?.ok && joined?.error !== 'already_in_channel') {
+      throw new Fail(`Slack refused it: not_in_channel (auto-join failed: ${typeof joined?.error === 'string' ? joined.error : 'unknown error'})`);
+    }
+    try {
+      return await call('chat.postMessage', params, token);
+    } catch (e) {
+      if (e instanceof Fail) throw new Fail(`${e.message} (after auto-joining the channel)`, e.maybePosted);
+      throw e;
+    }
+  }
   async function whoami(token: string): Promise<string> {
     if (me?.token !== token) me = { token, id: String((await call('auth.test', {}, token)).user_id ?? '') };
     if (!me.id) throw new Fail('Slack did not say whose token this is');
@@ -148,7 +171,7 @@ export function makeSlackSend(deps: SlackSendDeps) {
           adopted = ts !== null;
         }
         if (!ts) {
-          const res = await call('chat.postMessage', { channel, markdown_text: text, ...(thread ? { thread_ts: thread } : {}) }, token);
+          const res = await postMessage({ channel, markdown_text: text, ...(thread ? { thread_ts: thread } : {}) }, token);
           ts = typeof res.ts === 'string' ? res.ts : null;
           if (!ts) throw new Fail('Slack accepted the message but returned no timestamp', true);
         }
