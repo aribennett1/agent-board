@@ -1,5 +1,9 @@
 // Eric's style rule: a review comment that suggests a quiet Eloquent swap (update to updateQuietly, save to
 // saveQuietly, ...) says only "`updateQuietly()`" and then the suggestion block. Code enforces it, not the bots.
+// It is QA's review-comment rule only: never rewrite Engineer's or any other bot's drafts.
+
+/** The one bot whose review comments get the quiet-swap trim. */
+export const QUIET_SWAP_AUTHOR = 'QA';
 
 const SUGGESTION_BLOCK = /^[ \t]*```suggestion[^\n]*\n[\s\S]*?^[ \t]*```[ \t]*$/gm;
 const ANY_FENCE = /^[ \t]*```[\s\S]*?^[ \t]*```[ \t]*$/gm;

@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { open } from '../src/db.ts';
 import { applyQuietSwap, quietSwapBody, quietSwapText } from '../src/quiet-swap.ts';
 import { slimPayload } from '../src/context.ts';
+import { lintRaise } from '../src/raise-core.ts';
 import { abEnv } from './helpers.ts';
 
 const LONG = [
@@ -80,3 +81,43 @@ test('ab reviews stores a quiet-swap comment trimmed and leaves the others alone
   assert.equal(c2.body, review.comments[1].body);
   assert.equal(c2.title, 'Keep the title');
 });
+
+
+// Eric t1315u (Dec 13 2026 4:01 PM ET): the trim cut Engineer's #2446 Bugbot reply to "`updateOrCreateQuietly()`". QA only.
+const REPLY = 'Good catch. Switched it to `updateOrCreateQuietly()` in {commit}, so the setup no longer fires the `PayClassification` observers.';
+const replyCard = (raised_by: string, id: string) => ({
+  id, raised_by, title: 'Bugbot: test setup should write quietly', group: '#2446', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2446',
+  priority: 'medium', context: 'Bugbot says one test helper line fires observers. Every other row in that helper is made quietly.',
+  question: 'Switch the test helper to updateOrCreateQuietly?',
+  what_happens_after: 'If you pick "Fix it, push, then reply": I make the change, push, and reply. If you pick "Leave it, reply only": I reply only.',
+  options: [{ id: 'fix', label: 'Fix it, push, then reply' }, { id: 'leave', label: 'Leave it, reply only' }],
+  answers_comment: { author: 'cursor[bot]', pr: 2446, repo: 'ROWSHR/rows-backend', path: 'tests/Unit/EmployeePositionRateTest.php', line: 665,
+    url: 'https://github.com/ROWSHR/rows-backend/pull/2446#discussion_r4904996634', body: 'Test setup should use updateOrCreateQuietly.' },
+  post_text: REPLY,
+});
+
+test("a raise leaves Engineer's (or any non-QA bot's) reply text alone", () => {
+  for (const [bot, id] of [['Engineer', 'engineer-prc-2446-4904996634'], ['Grok Bot', 'grok-x-2446'], ['Planner', 'planner-x-2446']]) {
+    const d: Record<string, unknown> = replyCard(bot, id);
+    assert.equal(lintRaise(d, 'raise'), null);
+    assert.equal(d.post_text, REPLY, bot);
+  }
+});
+
+test("a raise with no raised_by takes the author from the id, so an engineer- card is not trimmed", () => {
+  const d: Record<string, unknown> = replyCard('Engineer', 'engineer-prc-2446-4904996634');
+  delete d.raised_by;
+  assert.equal(lintRaise(d, 'raise'), null);
+  assert.equal(d.post_text, REPLY);
+});
+
+test("a QA raise still gets the quiet-swap trim", () => {
+  const d: Record<string, unknown> = replyCard('QA', 'qa-prc-2446-4904996634');
+  assert.equal(lintRaise(d, 'raise'), null);
+  assert.equal(d.post_text, '`updateOrCreateQuietly()`');
+});
+
+test("the review.answer payload to a non-QA bot keeps the drafted body", () => {
+  assert.equal(slimPayload({ event: 'review.answer', decision_id: 'd1', body: LONG }, 'Engineer').body, LONG);
+});
+

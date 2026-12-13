@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { postableBody } from './comment-context.ts';
-import { quietSwapText } from './quiet-swap.ts';
+import { QUIET_SWAP_AUTHOR, quietSwapText } from './quiet-swap.ts';
 import { isBoardBot, raisedByOf, type BoardBot } from '../ui/src/raisedBy.ts';
 import { isRevise, isReviseAsk, noteOf } from './card-lifecycle.ts';
 import { ACT_HEADER, FYI_HEADER, wakeOf } from './wake-kind.ts';
@@ -224,7 +224,7 @@ export function slimPayload(p: Json, bot: BoardBot | null): Json {
     out[k] = typeof p[k] === 'string' && k !== 'text' && k !== 'custom_text' && k !== 'body' && k !== 'answer_label' ? clip(p[k], PAYLOAD_CLIP) : p[k];
   }
   // The drafted body is all that gets posted: a leading context story for Eric is cut off here too.
-  if (p.event === 'review.answer' && typeof out.body === 'string') out.body = quietSwapText(postableBody(out.body));
+  if (p.event === 'review.answer' && typeof out.body === 'string') out.body = bot === QUIET_SWAP_AUTHOR ? quietSwapText(postableBody(out.body)) : postableBody(out.body);
   // A revise note: his words stay verbatim in text; the instruction says plainly this is not a Send.
   // The act header and its item lines (src/wake-kind.ts) start the instruction an answer wake carries: the board's own text, never Eric's words.
   const head = typeof p.instruction === 'string' && (p.instruction.startsWith(ACT_HEADER) || p.instruction.startsWith(FYI_HEADER)) ? p.instruction : null;

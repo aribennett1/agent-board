@@ -7,7 +7,7 @@ import { applyCodeFences } from './code-fences.ts';
 import { contextInBodyError, missingContextError } from './comment-context.ts';
 import { carryDeclined, declinedForPr } from './declined.ts';
 import { carryPendingBot, findingNumber } from './finding-notes.ts';
-import { applyQuietSwap, quietSwapText } from './quiet-swap.ts';
+import { QUIET_SWAP_AUTHOR, applyQuietSwap, quietSwapText } from './quiet-swap.ts';
 import { findingKeyError, replyThreadError } from './reply-target.ts';
 import { hiddenPendingRows, hydrateRows, rowVisibilityLabel, storeRows, type HiddenRow } from './review-rows.ts';
 import { writeDecision } from './review-decline.ts';
@@ -60,10 +60,11 @@ export const callerBot = (env: Record<string, string | undefined> = process.env)
 };
 /** Fills a card's raised_by when it is left out: the id's bot prefix (a re-raise keeps its author), else the caller's bot. */
 export function fillAuthor(d: Json): void {
-  if (d.raised_by !== undefined) return;
-  const by = raisedByFromId(d.id) ?? callerBot();
-  if (by) d.raised_by = by;
+  const by = authorOf(d);
+  if (d.raised_by === undefined && by) d.raised_by = by;
 }
+/** The bot a card is from: its raised_by, else the id's bot prefix, else the caller's bot. */
+export const authorOf = (d: Json): string | undefined => (typeof d.raised_by === 'string' ? d.raised_by : undefined) ?? raisedByFromId(d.id) ?? callerBot();
 /** The bot a thread on detail key `key` belongs to when the key itself says (decision:<id> with a stored author or a bot prefix). */
 export function botOfKey(b: Json, key: string): string | undefined {
   const id = /^decision:(.+)$/.exec(key)?.[1];
@@ -927,9 +928,13 @@ export function lintRaise(d: Json, cmd: string, opts: { statement?: boolean } = 
   if (checks.length) return refuse(checks[0][0] as string, [...checks.map(([, e]) => e), ...(after ? [after] : [])].join('\nab: '));
   // New and re-raised findings must carry the story Eric reads before deciding (never posted).
   for (const [i, c] of (Array.isArray(d.post_comments) ? d.post_comments : []).entries()) { const e = missingContextError(c, `post_comments[${i}]`); if (e) return refuse('no_finding_context', e); }
-  for (const c of Array.isArray(d.post_comments) ? d.post_comments : []) applyQuietSwap(c);
-  if (typeof d.post_text === 'string') d.post_text = quietSwapText(d.post_text);
-  for (const o of d.options) if (typeof o.post_text === 'string') o.post_text = quietSwapText(o.post_text);
+  // The quiet-swap trim is QA's review-comment style only: Engineer's replies (and every other bot's drafts) post as written
+  // (it cut Engineer's #2446 Bugbot reply to "`updateOrCreateQuietly()`", Eric t1315u, Dec 13 2026 4:01 PM ET).
+  if (authorOf(d) === QUIET_SWAP_AUTHOR) {
+    for (const c of Array.isArray(d.post_comments) ? d.post_comments : []) applyQuietSwap(c);
+    if (typeof d.post_text === 'string') d.post_text = quietSwapText(d.post_text);
+    for (const o of d.options) if (typeof o.post_text === 'string') o.post_text = quietSwapText(o.post_text);
+  }
   applyCodeFences(d);
   if (!statement) linkCardRefs(d);
   const links = statement ? null : cardTicketLinkError(d);
