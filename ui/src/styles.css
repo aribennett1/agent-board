@@ -3886,6 +3886,16 @@ table.tasks .nudge-box .composer-actions { display: flex; align-items: center; g
 .live-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
 table.tasks td.up .live-work { margin-bottom: 2px; }
 /* PR watcher down: red, full width, above In flight. */
+/* The php-check queue (src/php-check-queue.ts): amber while a job runs, grey while it waits. Beside the live-work chip, never instead of it. */
+.php-check-chip, .php-check-strip { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; white-space: nowrap; color: var(--on-color); background: var(--fill-none); }
+.php-check-chip { padding: 1px 8px; margin-right: 6px; border-radius: 10px; font-size: 11px; line-height: 18px; vertical-align: middle; }
+.php-check-strip { margin: 6px 0 0; padding: 3px 12px; border-radius: 12px; font-size: 12px; line-height: 20px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.php-check-chip .pc-dot, .php-check-strip .pc-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: currentColor; opacity: .9; }
+.php-check-chip.pc-running, .php-check-strip.pc-running { background: #b45309; }
+.php-check-chip.pc-running .pc-dot, .php-check-strip.pc-running .pc-dot { animation: lw-pulse 1.2s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { .php-check-chip.pc-running .pc-dot, .php-check-strip.pc-running .pc-dot { animation: none; } }
+table.tasks td.up .php-check-chip { margin-bottom: 2px; }
+
 .watcher-banner { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin: 0 0 10px; padding: 9px 14px; border-radius: 8px; background: var(--fill-bad); color: var(--on-color); font-size: 14px; }
 .watcher-banner strong { font-weight: 700; }
 .watcher-banner span { opacity: .92; font-size: 13px; }

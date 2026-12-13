@@ -55,3 +55,28 @@ export function sinceWords(ms: number): string {
   const h = Math.floor(m / 60);
   return h < 24 ? `${h}h ${m % 60}m` : `${Math.floor(h / 24)}d ${h % 24}h`;
 }
+
+// The php-check queue strip and chip words (types in phpCheck.ts, server side in src/php-check-queue.ts). Shaped like PhpCheckJob, spelled out so this file imports nothing.
+type PhpCheckStatus = "running" | "queued";
+type PhpCheckJob = { status: PhpCheckStatus; key: string; since: string | null; position: number | null };
+/** The strip: "php-check: #2315 running (3m) · queued: #2025, ROWS-6810". Empty when nothing is running or queued. */
+export function phpCheckStripText(jobs: readonly PhpCheckJob[], now: number = Date.now()): string {
+  const running = jobs.filter((j) => j.status === "running").map((j) => {
+    const t = j.since ? Date.parse(j.since) : NaN;
+    return `${j.key} running${Number.isNaN(t) ? "" : ` (${shortElapsed(now - t)})`}`;
+  });
+  const queued = jobs.filter((j) => j.status === "queued").sort((a, b) => (a.position ?? 0) - (b.position ?? 0)).map((j) => j.key);
+  const parts = [...(running.length ? [running.join(", ")] : []), ...(queued.length ? [`queued: ${queued.join(", ")}`] : [])];
+  return parts.length ? `php-check: ${parts.join(" · ")}` : "";
+}
+
+/** The chip's words: "php-check: running since 10:37 PM" or "php-check: #2 in queue". */
+export function phpCheckChipLabel(j: Pick<PhpCheckJob, "status" | "since" | "position">, now: number = Date.now()): string {
+  if (j.status === "running") {
+    const at = j.since ? clockET(j.since, now) : "";
+    return at ? `php-check: running since ${at}` : "php-check: running";
+  }
+  return `php-check: #${j.position ?? 1} in queue`;
+}
+
+export const phpCheckChipClass = (s: PhpCheckStatus): string => `php-check-chip pc-${s}`;

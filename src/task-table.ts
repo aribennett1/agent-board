@@ -11,6 +11,7 @@ import { maxRetries, retryMsOf, targetHandled } from './rewake.ts';
 import type { WakeTargetRow } from './rewake.ts';
 import { lastAbCallAt, runStateOf } from './bot-activity.ts';
 import type { LiveWork } from '../ui/src/liveWork.ts';
+import type { PhpCheckChip } from '../ui/src/phpCheck.ts';
 import { watcherDown, watcherText, WATCHER_ROW_ID } from './watcher-down.ts';
 
 // The pinned bot task table on Home: one row per task, worked out on each read from rows that already exist; nothing is stored.
@@ -28,6 +29,8 @@ export type TaskRow = {
   nudged_at?: string | null;
   /** What the bot is doing on this PR right now (src/live-work.ts), copied from the My PRs row it belongs to. */
   live_work?: LiveWork;
+  /** The php-check job running or queued for this row (src/php-check-queue.ts), added by boardFeed. */
+  php_check?: PhpCheckChip;
   /** The PR-watcher-down row only: events waiting for the next Engineer wake. */
   unsent?: number | null;
 };

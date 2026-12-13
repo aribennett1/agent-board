@@ -1156,7 +1156,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
 
       <div className="content">
         <WatcherBanner down={board.watcher_down} now={now.getTime()} />
-        <TaskTable rows={board.task_table} live={(board.bot_status ?? []).filter((b) => b.live?.length)} idle={(board.bot_status ?? []).filter((b) => !b.live?.length).map((b) => b.bot).filter(isBoardBot).filter((b) => !board.task_table?.some((r) => r.bot === b))} now={now.getTime()} />
+        <TaskTable rows={board.task_table} phpCheck={board.php_check_queue} live={(board.bot_status ?? []).filter((b) => b.live?.length)} idle={(board.bot_status ?? []).filter((b) => !b.live?.length).map((b) => b.bot).filter(isBoardBot).filter((b) => !board.task_table?.some((r) => r.bot === b))} now={now.getTime()} />
         {markerEl && <div className="content-marker">{markerEl}</div>}
         {view === "focus" && focusView}
         {(view === "home" || view === "conversation") && (

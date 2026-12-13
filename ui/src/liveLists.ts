@@ -7,6 +7,7 @@ import type { ReviewGate } from "../../src/review-gate";
 import type { Ticket, TicketEvent } from "./data/types";
 import { elapsed } from "./elapsed";
 import type { LiveWork } from "./liveWork";
+import type { PhpCheckChip } from "./phpCheck";
 import { weekdayTimeET } from "./stamp";
 
 export { elapsed };
@@ -47,6 +48,8 @@ export type FeedPr = {
   my_status?: MyPrStatus;
   /** Who is on this PR right now: a live run, unpushed commits, or the wake ledger (src/live-work.ts). My PRs only; absent when nobody is. */
   live_work?: LiveWork;
+  /** A php-check job running or queued for this PR (src/php-check-queue.ts). My PRs only. */
+  php_check?: PhpCheckChip;
   /** The Planner ticket this PR names: id, Linear link and its Planner stage (src/ticket-pr-link.ts). My PRs only. */
   ticket?: { id: string; link: string; stage?: string };
   /** The rows-backend "Review gate" comment, parsed (src/review-gate.ts). Absent for a draft and for a PR the gate has not reported on. */

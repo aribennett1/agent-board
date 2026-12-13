@@ -9,6 +9,8 @@ import { useInflightHeight } from "./useInflightHeight";
 import { HelpKey } from "./HelpKey";
 import { STATE_LABEL, STATE_ORDER, TaskStateIcon } from "./TaskStateIcon";
 import { LiveWorkChip } from "./LiveWorkChip";
+import { PhpCheckChip, PhpCheckStrip } from "./PhpCheckChip";
+import type { PhpCheckQueue } from "./phpCheck";
 import { clockET, liveTitle } from "./liveWork";
 import type { BotStatus } from "./data/types";
 
@@ -93,7 +95,7 @@ function NudgeBox({ r, now, onClose, onSent }: { r: TaskRow; now: number; onClos
   );
 }
 
-export function TaskTable({ rows = [], idle = [], live = [], now = Date.now() }: { rows?: readonly TaskRow[]; idle?: readonly BoardBot[]; live?: readonly BotStatus[]; now?: number }) {
+export function TaskTable({ rows = [], idle = [], live = [], phpCheck, now = Date.now() }: { rows?: readonly TaskRow[]; idle?: readonly BoardBot[]; live?: readonly BotStatus[]; phpCheck?: PhpCheckQueue | null; now?: number }) {
   const h = useId();
   const section = useRef<HTMLElement>(null);
   const rz = useInflightHeight(section);
@@ -132,7 +134,7 @@ export function TaskTable({ rows = [], idle = [], live = [], now = Date.now() }:
                     <td className="icon"><TaskStateIcon state={r.state} /></td>
                     <td className="bot"><span className={botPillClass(r.bot)}>{r.bot}</span></td>
                     <td className="task" title={r.title}>{text ? <>{num}{linked(text)}</> : linked(num)}{r.draft && <span className="draft">draft</span>}</td>
-                    <td className="up" title={r.progress ?? undefined}><LiveWorkChip w={r.live_work} />{r.progress ?? (r.live_work ? "" : "—")}</td>
+                    <td className="up" title={r.progress ?? undefined}><LiveWorkChip w={r.live_work} /><PhpCheckChip c={r.php_check} />{r.progress ?? (r.live_work || r.php_check ? "" : "—")}</td>
                     <td className={`blocked ${NEXT_CLASS[r.state] ?? "blocked-wait"}`} title={nudgedAt ? `Last nudged ${weekdayTimeET(nudgedAt)}` : undefined}>
                       {recent ? <span className="task-nudged">Nudged {ago(recent, now)}</span>
                         : canNudge(r) && open !== r.id && <button type="button" className="btn small task-nudge" onClick={() => setOpen(r.id)}>Nudge</button>}
@@ -153,6 +155,7 @@ export function TaskTable({ rows = [], idle = [], live = [], now = Date.now() }:
           {live.map((b) => <span key={b.bot} className="live-work lw-fixing" data-live-bot={b.bot} title={liveLine(b, now)}><span className="lw-dot" aria-hidden="true" />{liveLine(b, now)}</span>)}
         </div>
       )}
+      <PhpCheckStrip queue={phpCheck} now={now} />
       {idle.length > 0 && rz.height > 0 && (
         <div className="idle-line">
           <span className="label">Idle</span>

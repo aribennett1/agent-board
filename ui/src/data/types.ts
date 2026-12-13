@@ -1,6 +1,7 @@
 import type { BoardBot } from "../raisedBy";
 import type { PageNote } from "../pageNote";
 import type { LiveRunInfo, LiveWork } from "../liveWork";
+import type { PhpCheckChip, PhpCheckQueue } from "../phpCheck";
 import type { WatcherDown } from "../WatcherBanner";
 export type { PageNote };
 export type Option = {
@@ -411,6 +412,8 @@ export type TaskRow = {
   nudged_at?: string | null;
   /** What the bot is doing on this PR right now (src/live-work.ts). */
   live_work?: LiveWork;
+  /** A php-check job running or queued for this row (src/php-check-queue.ts). */
+  php_check?: PhpCheckChip;
   /** The PR-watcher-down row only: events waiting for the next Engineer wake. */
   unsent?: number | null;
 };
@@ -435,6 +438,8 @@ export type Board = {
   task_table?: TaskRow[];
   // Set while the PR watcher has not synced for over ten minutes (src/board-view.ts watcherDownOf); drives the red banner.
   watcher_down?: WatcherDown;
+  // The php-check jobs running or queued right now (src/php-check-queue.ts); absent when there are none. Drives the strip under the In flight pills.
+  php_check_queue?: PhpCheckQueue;
   // Fetch status of the server's own GitHub / Linear pulls behind My tickets, My PRs and Others' PRs.
   feed?: { fetched_at?: string; github?: { ok: boolean; login?: string | null; error?: string | null }; linear?: { ok: boolean; configured: boolean; error?: string | null } } | null;
   // ab wipe: when the board was emptied. Local history from before it is not shown or re-sent.
