@@ -19,6 +19,19 @@ export function lastAbCallAt(bot: string, after = ''): string | null | undefined
   });
 }
 
+/**
+ * The bot's latest ab call that names this PR (ISO; null when none; undefined when telemetry is off or unreadable): the CLI event carries the PR its refs name
+ * ("rows-backend#2104" from a pr:/chk:/prc: key or link; a bare "2104" from a card id like engineer-pr-2104-...). A call on another PR does not count,
+ * so a bot busy on one PR no longer holds a lapsed lease on every other PR as working (Dec 12 2026: #2365, #2328, #2104 never re-woken).
+ */
+export function lastAbCallForPr(bot: string, repo: string, pr: number, after = ''): string | null | undefined {
+  return withTelemetryDb((db) => {
+    const r = db.prepare("SELECT MAX(coalesce(ended_at, occurred_at)) AS at FROM events WHERE source = 'ab_cli' AND lower(bot) = ? AND pr IN (?, ?) AND coalesce(ended_at, occurred_at) > ?")
+      .get(bot.toLowerCase(), `${repo}#${pr}`, String(pr), after) as { at: string | null } | undefined;
+    return r?.at ?? null;
+  });
+}
+
 /** What the bot's ab calls say about it since `wokenAt`. `last` is its latest ab call (see lastAbCallAt). */
 export function runStateOf(last: string | null | undefined, wokenAt: string, now: Date): RunState {
   if (last === undefined) return 'unknown';

@@ -15,7 +15,7 @@ import { errText, getLastRateRemaining, ghProbe, ghRun, ghWrite, retryTransientR
 import { reportFailure } from './failure-hook.ts';
 import { AUTHOR, TAKEN_OVER_AUTHORS, TAKEN_OVER_REPO } from './pr-authors.ts';
 import { BLOCKER_KINDS, FYI_BLOCKERS, githubBlockers, isBlockerKind, stuckDraftOf, type BlockerKind } from './pr-blockers.ts';
-import { itemKey as makeItemKey } from './item-keys.ts';
+import { checkItemKey, checkNameFromKey, itemKey as makeItemKey, unprovableKeys } from './item-keys.ts';
 import { checksRunning, contextsOf, FAILED_RUN, FAILED_STATUS, isPassed } from './ci-checks.ts';
 import { reconcilePrWork, workDue, type PrWorkDeps } from './work-ledger.ts';
 import { qaRecordsOf } from './feed.ts';
@@ -310,11 +310,11 @@ const detailOf = (f: Found) => JSON.stringify({ path: f.path, line: f.line, outd
 const MAX_NOTICE_CHECKS = 5;
 
 /** The board notice for the checks that just failed on one PR: short, Markdown, under the 800 character limit. */
-export function failNotice(link: string, number: number, checks: { name: string; run?: string }[], now: Date): string {
+export function failNotice(link: string, number: number, checks: { name: string; run?: string }[], now: Date, engineerOnIt = true): string {
   const label = (c: { name: string; run?: string }) => { const n = c.name.replace(/[\[\]\r\n]+/g, ' ').trim(); return c.run ? `[${n.slice(0, 80)}](${c.run})` : n.slice(0, 80); };
   const shown = checks.slice(0, MAX_NOTICE_CHECKS).map(label).join(', ');
   const more = checks.length > MAX_NOTICE_CHECKS ? ` and ${checks.length - MAX_NOTICE_CHECKS} more` : '';
-  return `[#${number}](${link}) ${shown}${more} failed at ${etTime(now)}. Engineer is on it.\n\n${NOTICE_TAIL}`;
+  return `[#${number}](${link}) ${shown}${more} failed at ${etTime(now)}.${engineerOnIt ? ' Engineer is on it.' : ''}\n\n${NOTICE_TAIL}`;
 }
 
 
@@ -364,12 +364,8 @@ function commentHandled(db: DatabaseSync, data: Json, f: Found, found: Found[], 
   return commentSaid(db, f.url, f.created_at);
 }
 
-/** The check name stored in a failed-check wake target key (`chk:repo/n:name`). */
-const checkNameOf = (t: { item_key: string; item_kind?: string | null }): string | null => {
-  if (t.item_kind !== 'check') return null;
-  const m = /^chk:[^/]+\/\d+:(.+)$/.exec(t.item_key);
-  return m ? m[1] : null;
-};
+/** The check name stored in a failed-check wake target key (`chk:repo/n:name`, the name percent-encoded by checkItemKey). */
+const checkNameOf = (t: { item_key: string; item_kind?: string | null }): string | null => (t.item_kind === 'check' ? checkNameFromKey(t.item_key) : null);
 
 /** True while any check run or status at the PR head has not finished. */
 /** True when this named check (or status context) is passing on the PR data we already have. */
@@ -478,6 +474,8 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
   const result: PrWatchResult = { prs: 0, failed: 0, found: 0, resent: 0, pending: 0, cancelled: 0, woke: false, items: [] };
   /** Per PR read this pass: the blockers present now (`kind\next_id`), to clear pending or tracked blockers that are gone. */
   const blockerKeys = new Map<string, Set<string>>();
+  /** New failures announced this pass. Posted after the act wake went out: "Engineer is on it" is only true once Engineer's webhook accepted the wake (never before). */
+  const failNotices: { pr: string; repo: string; number: number; link: string; checks: { name: string; run?: string }[]; extIds: string[] }[] = [];
   const at = now.toISOString();
   const ignore = new Set(ignoreList(deps.ignore));
   const read = deps.prData ?? ((repo: string, n: number) => retryTransientRead(() => prDataAsync(repo, n, 'ROWSHR') as Promise<Json>));
@@ -540,6 +538,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
     const backlogOnly = !!ref.takeover && !seen && !firstRun;
     tx(db, () => {
       const failedNow: { name: string; run?: string }[] = [];
+      const failedExt: string[] = [];
       for (const f of found) {
         if (ignore.has(f.author.toLowerCase())) continue;
         // A taken-over PR (Zach's) read for the first time: its old comments and reviews are backlog, but its current merge blockers and failed checks are not.
@@ -556,7 +555,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
           result.found++;
           if (hasBlockerCard(f.kind) && isActEvent(f) && !deps.dryRun) ensureBlockerPlaceholder(db, blockerRef(ref.repo, ref.number, info.get(key)!.link, f), now);
           else if (f.kind !== 'failed_check' && !isBlockerKind(f.kind) && f.body && isActEvent(f) && !deps.dryRun) ensurePlaceholder(db, { repo: ref.repo, number: ref.number, prLink: info.get(key)!.link, author: f.author, url: f.url, snippet: f.snippet, path: f.path, line: f.line, review: f.kind === 'review' }, now);
-          if (f.kind === 'failed_check') failedNow.push({ name: f.check ?? f.snippet, run: f.run });
+          if (f.kind === 'failed_check') { failedNow.push({ name: f.check ?? f.snippet, run: f.run }); failedExt.push(f.ext_id); }
           prWatchFound({ pr: key, kind: f.kind, author: f.author, extId: f.ext_id, at, snippetState: f.kind === 'review' ? (/^(APPROVED|CHANGES_REQUESTED|COMMENTED|DISMISSED)\b/.exec(f.snippet)?.[1] ?? null) : null });
           continue;
         }
@@ -577,7 +576,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
       // Written with the seen rows: a failure is announced once, even if the wake is absorbed or never sent.
       if (failedNow.length && !deps.dryRun) {
         const link = info.get(key)!.link;
-        postNotice(db, { bot: 'Grok Bot', kind: 'ci.failed', category: 'ci', itemKey: `pr:${ref.repo}/${ref.number}`, text: failNotice(link, ref.number, failedNow, now), link, at });
+        failNotices.push({ pr: key, repo: ref.repo, number: ref.number, link, checks: failedNow, extIds: failedExt });
       }
       db.prepare('INSERT OR IGNORE INTO pr_watch_prs (pr, seeded_at) VALUES (?, ?)').run(key, at);
     });
@@ -639,7 +638,17 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
     }
   }
   result.pending = pending.length;
-  const synced = () => { if (!deps.dryRun) db.prepare("INSERT INTO pr_watch_meta (key, value) VALUES ('last_sync', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(at); };
+  // The failure notices (see failNotices): "Engineer is on it" only when one of that PR's new failed checks was in a wake Engineer's webhook accepted this pass.
+  const flushFailNotices = () => {
+    for (const n of failNotices.splice(0)) {
+      try {
+        const sent = n.extIds.some((x) => !!db.prepare("SELECT 1 FROM pr_watch_seen WHERE pr = ? AND kind = 'failed_check' AND ext_id = ? AND delivery = 'sent'").get(n.pr, x));
+        postNotice(db, { bot: 'Grok Bot', kind: 'ci.failed', category: 'ci', itemKey: `pr:${n.repo}/${n.number}`, text: failNotice(n.link, n.number, n.checks, now, sent), link: n.link, at });
+      } catch (e) { console.error(`pr-watch: failure notice on ${n.pr} failed: ${errText(e)}`); }
+    }
+  };
+  const synced = () => {
+    flushFailNotices(); if (!deps.dryRun) db.prepare("INSERT INTO pr_watch_meta (key, value) VALUES ('last_sync', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(at); };
   if (!pending.length) { synced(); return result; }
 
   // A wake sent in the last ABSORB_MS absorbs these events; older open wakes are closed so a new wake can go out.
@@ -677,7 +686,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
         const what = r.kind === 'failed_check' ? `failed check "${d.check ?? r.snippet}"` : BLOCKER_WORDS[r.kind] ?? r.kind;
         if (r.kind === 'base_behind') return { ...base, key: blockerItemKey(r.pr, r.kind, r.ext_id), kind: r.kind, ref: `${r.pr} ${r.snippet}`, label: `#${num} behind base` };
         const cardId = deps.dryRun ? blockerPlaceholderId(bref) : ensureBlockerPlaceholder(db, bref, now);
-        const key = r.kind === 'failed_check' ? makeItemKey('chk', `${repo}/${num}:${d.check ?? r.snippet}`) : blockerItemKey(r.pr, r.kind, r.ext_id);
+        const key = r.kind === 'failed_check' ? checkItemKey(repo, num, d.check ?? r.snippet) : blockerItemKey(r.pr, r.kind, r.ext_id);
         return { ...base, key, kind: r.kind === 'failed_check' ? 'check' : r.kind, ref: `${r.pr} ${what} at ${at7} -> card ${cardId} (re-raise this id)`, label: `#${num} ${what}`.trim(), link: r.kind === 'failed_check' ? (d.run ?? r.url ?? null) : base.link };
       }
       const id = commentIdOf(r.url) ?? `x${createHash('sha256').update(r.ext_id).digest('hex').slice(0, 10)}`;
@@ -732,12 +741,15 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
       return true;
     }
     // markSent (and the wakes row) run inside the delivery's own transaction, so a crash never leaves a sent wake unmarked.
-    const onDelivered = () => { markSent([...rows, ...fyiRows]); recordActWake(); };
+    // A row whose item key its proof would be refused for was left out of the wake (wakeBot): it stays pending, and the rest still go out.
+    const delivered = rows.filter((_, i) => !unprovableKeys([entries[i].key]).length);
+    const onDelivered = () => { markSent([...delivered, ...fyiRows]); recordActWake(); };
     const ok = await wakeBot({ db, kind: 'act', bot: 'engineer', items: entries, send, payload, task: TASK, at, refs, onDelivered, okLine: `pr-watch: woke Engineer (act) for ${rows.length} event(s) on ${groups.size} PR(s)${fyi.length ? ` plus ${fyiRows.length} FYI` : ''}`, failLine: `pr-watch: Engineer's webhook did not accept the act wake; ${rows.length} event(s) stay pending` });
     return ok;
   };
 
-  const actOk = await sendAct(actRows);
+  let actOk = false;
+  try { actOk = await sendAct(actRows); } finally { flushFailNotices(); }
   synced();
   result.woke = actOk;
   return result;
@@ -764,11 +776,24 @@ export function makePrWatchSend(db: DatabaseSync, opts: DeliverOpts = {}): PrWat
   return makeBotSend<PrWatchPayload>(db, opts);
 }
 
+/** pr_watch_meta.last_sync older than this means the watcher is not finishing passes. */
+export const STALE_SYNC_MS = 10 * 60_000;
+
+/** Reports (once per failure-hook dedupe window, the age digits are normalized) when pr-watch has not finished a pass in STALE_SYNC_MS. Returns whether it is stale. */
+export function syncWatchdog(db: DatabaseSync, now: Date): boolean {
+  const last = metaGet(db, 'last_sync');
+  const age = last ? now.getTime() - Date.parse(last) : 0;
+  if (!last || !(age > STALE_SYNC_MS)) return false;
+  void reportFailure(db, { kind: 'pr-watch', ref: 'last_sync stale', error: `pr_watch_meta.last_sync is ${Math.round(age / 60_000)} min old (${last}); pr-watch is not finishing passes`, now });
+  return true;
+}
+
 /** Runs inside the server; overlapping runs are skipped. Adaptive (nextPrWatchDelay) unless everyMs is given, which means a fixed interval. Returns a stop function. */
 export function startPrWatchTimer(db: DatabaseSync, send: PrWatchSend, deps: PrWatchDeps = {}, now: () => Date = () => new Date(), everyMs?: number): () => void {
   const how = everyMs ? `every ${Math.round(everyMs / 60_000)} min` : `adaptive (${PR_WATCH_ACTIVE_MS / 60_000} min with active work, ${PR_WATCH_IDLE_MS / 60_000} min idle, ${PR_WATCH_SLOW_MS / 60_000} min when the rate limit is low)`;
   console.log(`pr-watch timer on: ${how}, reads GitHub only, wakes Engineer on new comments, reviews and failed checks`);
-  const tick = () => runPrWatch(db, now(), send, deps);
+  // A wedged poller is never silent: a pass that throws or hangs leaves last_sync behind, and the watchdog reports that once per failure-hook window.
+  const tick = async () => { try { return await runPrWatch(db, now(), send, deps); } finally { syncWatchdog(db, now()); } };
   return everyMs ? startPoller('pr-watch', tick, everyMs) : startAdaptivePoller('pr-watch', tick, () => nextPrWatchDelay(db, now()));
 }
 
@@ -842,10 +867,11 @@ function clearGoneBlockers(db: DatabaseSync, pr: string, present: Set<string>, a
   const waiting = db.prepare("SELECT key, kind, bot, item_key, pr, label, link, ask_ids, woken_at, retries, notification_id, wake_kind, item_kind, item_ref, comment_id, branch_sha_at_wake FROM wake_targets WHERE state = 'waiting' AND kind = 'pr' AND pr = ? AND bot = 'Engineer'").all(pr) as WakeTargetRow[];
   for (const r of gone) {
     const d: Json = r.detail ? JSON.parse(r.detail) : {};
-    const itemKey = r.kind === 'failed_check' ? makeItemKey('chk', `${repo}/${num}:${d.check ?? r.snippet}`) : blockerItemKey(pr, r.kind, r.ext_id);
+    const itemKey = r.kind === 'failed_check' ? checkItemKey(repo, num, d.check ?? r.snippet) : blockerItemKey(pr, r.kind, r.ext_id);
+    const legacyKey = r.kind === 'failed_check' ? 'chk:' + `${repo}/${num}:${d.check ?? r.snippet}` : itemKey; // minted with the raw name before checkItemKey
     // A failed check whose name fails again on a newer head is still failing: its target stays.
     if (r.kind === 'failed_check' && [...present].some((k) => k.startsWith('failed_check\n') && k.endsWith(`:${d.check ?? r.snippet}`))) continue;
-    const t = waiting.find((w) => w.item_key === itemKey);
+    const t = waiting.find((w) => w.item_key === itemKey || w.item_key === legacyKey);
     if (t) endTarget(db, t, 'closed', at);
     if (r.sent_at && hasBlockerCard(r.kind as Kind)) closeBlockerPlaceholder(db, blockerPlaceholderId(blockerRef(repo, num, '', { kind: r.kind as Kind, ext_id: r.ext_id, url: r.url ?? '', snippet: r.snippet, sha: d.sha, check: d.check })), now);
   }

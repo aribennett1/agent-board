@@ -4,9 +4,9 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { emit } from './telemetry.ts';
-import { lastAbCallAt, BUSY_WINDOW_MS } from './bot-activity.ts';
+import { lastAbCallAt, lastAbCallForPr, BUSY_WINDOW_MS } from './bot-activity.ts';
 import { wakeBot, NOTICE_TAIL, etTime, type WakeEntry } from './bot-wake.ts';
-import { itemKey as makeItemKey } from './item-keys.ts';
+import { checkItemKey, itemKey as makeItemKey } from './item-keys.ts';
 import { blockerPlaceholderId } from './pr-comment-card.ts';
 import { openCardIds, writeCard } from './card-write.ts';
 import { ciState, classifyFailure, contextsOf, failureFingerprint, isPassed, isRunning, runIdOf } from './ci-checks.ts';
@@ -174,6 +174,8 @@ export type ExecFacts = {
   leaseUntil: number | null;
   /** The owner's latest ab call (ISO), undefined when telemetry is unreadable. */
   lastCall: string | null | undefined;
+  /** The owner's latest ab call that names THIS item's PR; when set it, not lastCall, decides owner_busy (a bot working another PR is not working this one). Undefined: fall back to lastCall. */
+  lastItemCall?: string | null | undefined;
   claudeRunning: boolean;
   /** A legit external wait (checks running at the head, an infra rerun in flight, a draft prerequisite). */
   waitingOn: string | null;
@@ -186,7 +188,8 @@ export type Decision = { state: WorkState; action: 'none' | 'dispatch' | 'escala
 
 export function decideWork(f: ExecFacts): Decision {
   const ran = f.lastCall && f.dispatchedAt !== null && Date.parse(f.lastCall) > f.dispatchedAt;
-  const busy = !!f.lastCall && f.now - Date.parse(f.lastCall) < BUSY_WINDOW_MS;
+  const lastBusy = f.lastItemCall !== undefined ? f.lastItemCall : f.lastCall;
+  const busy = !!lastBusy && f.now - Date.parse(lastBusy) < BUSY_WINDOW_MS;
   if (f.cardOpen) return { state: 'blocked', action: 'none', waiting_on: 'eric_card', reason: 'card_open' };
   if (f.waitingOn) return { state: 'waiting', action: 'none', waiting_on: f.waitingOn, reason: 'external_wait' };
   if (f.claudeRunning) return { state: 'working', action: 'none', waiting_on: 'claude_run', reason: 'claude_running' };
@@ -350,6 +353,8 @@ export type PrWorkDeps = {
   own?: boolean;
   claudeRunning?: (n: number) => boolean;
   lastCall?: (bot: string) => string | null | undefined;
+  /** The bot's latest ab call naming this PR (see lastAbCallForPr); default: lastCall when given, else telemetry. */
+  lastItemCall?: (bot: string, repo: string, pr: number) => string | null | undefined;
   /** The failed job's log (tail), for classification. Null when it cannot be read. */
   failureLog?: (runUrl: string) => Promise<string | null>;
   /** Rerun the failed jobs of one run under the standing infra OK. Resolves to whether GitHub accepted the rerun. */
@@ -442,7 +447,7 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
   for (const f of ci.failed) {
     const id = `ci:${ref.repo}/${ref.number}:${f.name}`;
     present.add(id);
-    const key = makeItemKey('chk', `${ref.repo}/${ref.number}:${f.name}`);
+    const key = checkItemKey(ref.repo, ref.number, f.name);
     let w = getWork(db, id);
     const fresh = !w || w.state === 'resolved' || (sha && w.sha !== sha);
     let detail: Json = { label: `failed check "${f.name}"`, check: f.name, run: f.url, conclusion: f.conclusion };
@@ -670,6 +675,7 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
     const facts: ExecFacts = {
       now: now.getTime(), activeTarget: t.active, dispatchedAt, leaseUntil,
       lastCall: (deps.lastCall ?? ((b) => lastAbCallAt(b)))(w.owner ?? 'Engineer'),
+      lastItemCall: deps.lastItemCall ? deps.lastItemCall(w.owner ?? 'Engineer', ref.repo, ref.number) : deps.lastCall ? deps.lastCall(w.owner ?? 'Engineer') : lastAbCallForPr(w.owner ?? 'Engineer', ref.repo, ref.number),
       claudeRunning: (deps.claudeRunning ?? claudeRunningFor)(ref.number),
       waitingOn: checkRunningNow ? 'ci_running' : null,
       cardOpen: !!p.placeholder && openQuestion(ds, p.placeholder),

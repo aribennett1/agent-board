@@ -17,7 +17,26 @@ export const ITEM_KEY_RE = new RegExp(`^(${ITEM_KEY_KINDS.join('|')}):.+$`);
  */
 export function itemKey(kind: ItemKeyKind, rest: string): string {
   if (!(ITEM_KEY_KINDS as readonly string[]).includes(kind)) throw new Error(`itemKey: unknown kind ${kind}; add it to ITEM_KEY_KINDS`);
-  return `${kind}:${rest}`;
+  // Whitespace is never allowed in a key (isItemKey): encode it, so no producer can mint a key its own proof `ab say --ref` refuses.
+  return `${kind}:${rest.replace(/\s/g, percent)}`;
+}
+
+const percent = (c: string): string => encodeURIComponent(c).replace(/[!'()*]/g, (x) => '%' + x.charCodeAt(0).toString(16).toUpperCase());
+/** Characters a pasted `ab say --ref <key>` cannot carry safely: whitespace, shell metacharacters, quotes, parentheses and the escape character itself. */
+const UNSAFE_NAME_CHAR = /[\s%()'"`$&;|<>*?!\\#{}[\]^]/g;
+
+/**
+ * `chk:<repo>/<n>:<check name>`. A check name is free text from GitHub ("Flaky Test Check (Run 10)"): whitespace, parentheses, quotes and other shell characters
+ * are percent-encoded so the key survives `isItemKey`, `parseSayRef` and an unquoted shell paste. Plain names ("test", "lint/phpstan") are unchanged.
+ * Wake keys with a raw space (Dec 10 2026: "Flaky Test Check (Run 5)") crashed every pr-watch pass from Dec 12 2026 9:13 PM ET, when assertProvableKeys began refusing them.
+ */
+export const checkItemKey = (repo: string, num: number | string, name: string): string => itemKey('chk', `${repo}/${num}:${name.replace(UNSAFE_NAME_CHAR, percent)}`);
+
+/** The check name inside a `chk:` key (decoded), or null for any other key. A key minted before encoding (raw spaces) comes back as written. */
+export function checkNameFromKey(key: string): string | null {
+  const m = /^chk:[^/]+\/\d+:(.+)$/.exec(key);
+  if (!m) return null;
+  try { return decodeURIComponent(m[1]); } catch { return m[1]; }
 }
 
 export const isHttpRef = (v: string) => /^https?:\/\//.test(v) && !/\s/.test(v);
@@ -26,10 +45,21 @@ export function isItemKey(k: string): boolean {
   return typeof k === 'string' && !/\s/.test(k) && ITEM_KEY_RE.test(k);
 }
 
+/** The keys among `keys` that look like `kind:rest` but whose proof `ab say --ref <key>` would be refused. */
+export const unprovableKeys = (keys: string[]): string[] => keys.filter((k) => /^[a-z_]+:/.test(k) && parseSayRef(k).kind === 'bad');
+
+/** Why `ab say --ref <key>` refuses this key: the right fix differs (whitespace is encoded by itemKey(); an unknown kind goes in ITEM_KEY_KINDS). */
+export function unprovableReason(key: string): string {
+  const kind = key.slice(0, key.indexOf(':'));
+  if (/\s/.test(key)) return `${key} contains whitespace; build it with itemKey() or checkItemKey(), which encode it`;
+  if (!(ITEM_KEY_KINDS as readonly string[]).includes(kind)) return `${key} uses the unknown kind "${kind}"; add the kind to ITEM_KEY_KINDS`;
+  return `${key} is not a valid item key; build it with itemKey()`;
+}
+
 /** Throws when a wake item's key is one its proof `ab say --ref <key>` would refuse, so no producer can hand a bot an unprovable item. */
 export function assertProvableKeys(keys: string[]): void {
-  const bad = keys.filter((k) => /^[a-z_]+:/.test(k) && parseSayRef(k).kind === 'bad');
-  if (bad.length) throw new Error(`wake item key(s) ${bad.join(', ')} would be refused by ab say --ref; use itemKey() and add the kind to ITEM_KEY_KINDS`);
+  const bad = unprovableKeys(keys);
+  if (bad.length) throw new Error(`wake item key(s) would be refused by ab say --ref: ${bad.map(unprovableReason).join('; ')}`);
 }
 
 /**

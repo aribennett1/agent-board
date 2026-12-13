@@ -32,7 +32,7 @@ function setup(initial: Record<number, Json> = { 2114: pr(2114) }, sendOk = true
 }
 const seeded = async (e: ReturnType<typeof setup>) => { await e.run(0); }; // first pass: backlog is quiet
 
-test('a new failed check posts one Grok Bot notice in the same run, even when the wake send fails', async () => {
+test('a new failed check posts one Grok Bot notice in the same run, even when the wake send fails (and then does not claim Engineer is on it)', async () => {
   const e = setup();
   await seeded(e);
   e.setOk(false);
@@ -43,7 +43,8 @@ test('a new failed check posts one Grok Bot notice in the same run, even when th
   assert.equal(n.length, 1);
   assert.equal(n[0].bot, 'Grok Bot');
   assert.equal(n[0].link, `${base}2114`);
-  assert.ok(n[0].text.startsWith(`[#2114](${base}2114) [contract-tests](${run('contract-tests')}) failed at 5:10 AM ET. Engineer is on it.`));
+  assert.ok(n[0].text.startsWith(`[#2114](${base}2114) [contract-tests](${run('contract-tests')}) failed at 5:10 AM ET.\n\n`));
+  assert.ok(!n[0].text.includes('Engineer is on it'));
   assert.ok(n[0].text.endsWith(NOTICE_TAIL));
   assert.ok(n[0].text.length <= 800);
 });
