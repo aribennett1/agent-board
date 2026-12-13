@@ -3871,3 +3871,21 @@ table.tasks .nudge-box .composer-actions { display: flex; align-items: center; g
 .note-newer .btn { margin-top: 8px; }
 .note-dismissed { margin-top: 18px; }
 .note-dismissed > summary { cursor: pointer; color: var(--muted); font-size: 14px; margin-bottom: 10px; }
+
+/* Who is on a PR right now (src/live-work.ts): one colour per kind so it reads at a glance. */
+.live-work { display: inline-flex; align-items: center; gap: 6px; padding: 1px 8px; margin-right: 6px; border-radius: 10px; font-size: 11px; font-weight: 600; line-height: 18px; white-space: nowrap; color: var(--on-color); background: var(--fill-none); vertical-align: middle; }
+.live-work .lw-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; opacity: .9; }
+.live-work.lw-fixing { background: var(--fill-ok); }
+.live-work.lw-fixing .lw-dot { animation: lw-pulse 1.2s ease-in-out infinite; }
+.live-work.lw-unpushed { background: var(--fill-blue); }
+.live-work.lw-working { background: #0f766e; }
+.live-work.lw-assigned { background: var(--fill-none); }
+.live-work.lw-not-picked-up { background: var(--fill-bad); }
+@keyframes lw-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .35; transform: scale(.7); } }
+@media (prefers-reduced-motion: reduce) { .live-work.lw-fixing .lw-dot { animation: none; } }
+.live-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
+table.tasks td.up .live-work { margin-bottom: 2px; }
+/* PR watcher down: red, full width, above In flight. */
+.watcher-banner { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin: 0 0 10px; padding: 9px 14px; border-radius: 8px; background: var(--fill-bad); color: var(--on-color); font-size: 14px; }
+.watcher-banner strong { font-weight: 700; }
+.watcher-banner span { opacity: .92; font-size: 13px; }

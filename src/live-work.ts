@@ -1,0 +1,149 @@
+import { execFileSync } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import { clockET, sinceWords, type LiveRunInfo, type LiveWork } from '../ui/src/liveWork.ts';
+
+// "Who is on this PR right now?", worked out on each board read from what already exists; nothing is stored.
+// 1. Live Claude runs: eric-skills ops/claude-launch writes <CLAUDE_RUNS_DIR>/<launch id>/meta.json (status running, monitor_pid, claude_pid,
+//    started_at, pr, ticket, bot, worktree, branch) and result.json when the run ends. A run is live when meta says running, there is no
+//    result.json, and a monitor / claude pid (or the monitor's process group) is alive, or it started inside the launcher's dead-run grace
+//    (CLAUDE_DEAD_GRACE_SEC, 120 s: the same test as `claude-launch --reap`). A dead run that was never reaped therefore stops looking live.
+// 2. Unpushed commits: a git worktree on the PR's branch with commits that origin/<branch> does not have (one fast git call, cached).
+// 3. The wake ledger: an open Engineer wake target for the PR. Something said or recorded on the PR since the wake = working; nothing and
+//    woken over NOT_PICKED_UP_MS ago = not picked up; otherwise assigned.
+// Strongest first: fixing, unpushed, then the ledger.
+
+export const NOT_PICKED_UP_MS = 30 * 60_000;
+export const DEAD_GRACE_MS = 120_000;
+export const DEFAULT_RUNS_DIR = '/workspace/agent-board-data/claude-runs';
+export const DEFAULT_REPO_DIR = '/workspace/rows-backend';
+
+type Json = Record<string, any>;
+export type LiveRun = { launch_id: string; bot: string; pr: number | null; ticket: string | null; branch: string | null; worktree: string | null; started_at: string; agent: string };
+
+/** Everything outside the database a read touches, injectable for tests. */
+export type LiveWorkEnv = {
+  runsDir: string;
+  now: Date;
+  /** How long a directory scan is reused (ms); 0 in tests. */
+  runsCacheMs: number;
+  /** Whether a process is alive (kill 0). */
+  alive: (pid: number) => boolean;
+  /** Whether a process group is alive. */
+  groupAlive: (pid: number) => boolean;
+  /** Commits on HEAD of `worktree` that origin/<branch> lacks; null when unknown. */
+  unpushed: (worktree: string, branch: string) => number | null;
+  /** branch -> worktree path for every git worktree of the repo. */
+  worktrees: () => Map<string, string>;
+};
+
+const kill0 = (pid: number, group: boolean) => { try { process.kill(group ? -pid : pid, 0); return true; } catch (e: any) { return e?.code === 'EPERM'; } };
+const isPid = (p: unknown): p is number => Number.isInteger(p) && (p as number) > 1;
+
+const cache = new Map<string, { at: number; v: unknown }>();
+function cached<T>(key: string, ttl: number, now: number, f: () => T): T {
+  const hit = cache.get(key);
+  if (hit && now - hit.at < ttl) return hit.v as T;
+  const v = f();
+  cache.set(key, { at: now, v });
+  return v;
+}
+export const clearLiveWorkCache = () => cache.clear();
+
+const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+
+export function defaultEnv(now: Date = new Date()): LiveWorkEnv {
+  const repoDir = process.env.ROWS_BACKEND_DIR || DEFAULT_REPO_DIR;
+  const t = now.getTime();
+  return {
+    runsDir: process.env.CLAUDE_RUNS_DIR || DEFAULT_RUNS_DIR,
+    now,
+    runsCacheMs: 3_000,
+    alive: (pid) => kill0(pid, false),
+    groupAlive: (pid) => kill0(pid, true),
+    unpushed: (wt, branch) => cached(`unpushed:${wt}:${branch}`, 15_000, t, () => {
+      try {
+        if (git(wt, 'rev-parse', '--abbrev-ref', 'HEAD') !== branch) return null;
+        return Number(git(wt, 'rev-list', '--count', `origin/${branch}..HEAD`)) || 0;
+      } catch { return null; }
+    }),
+    worktrees: () => cached('worktrees', 30_000, t, () => {
+      const out = new Map<string, string>();
+      try {
+        let wt = '';
+        for (const line of git(repoDir, 'worktree', 'list', '--porcelain').split('\n')) {
+          if (line.startsWith('worktree ')) wt = line.slice(9);
+          else if (line.startsWith('branch refs/heads/') && wt) out.set(line.slice('branch refs/heads/'.length), wt);
+        }
+      } catch { /* no repo: no worktrees */ }
+      return out;
+    }),
+  };
+}
+
+/** Runs that are live right now (see the top of this file). Newest first. */
+export function liveRuns(env: LiveWorkEnv = defaultEnv()): LiveRun[] {
+  return cached(`runs:${env.runsDir}`, env.runsCacheMs, env.now.getTime(), () => {
+    let names: string[] = [];
+    try { names = readdirSync(env.runsDir).filter((n) => !n.startsWith('lock-') && !n.startsWith('queue-')); } catch { return []; }
+    const out: LiveRun[] = [];
+    for (const n of names) {
+      const dir = join(env.runsDir, n);
+      if (existsSync(join(dir, 'result.json'))) continue;
+      let m: Json;
+      try { m = JSON.parse(readFileSync(join(dir, 'meta.json'), 'utf8')); } catch { continue; }
+      if (m?.status !== 'running' || typeof m.started_at !== 'string' || Number.isNaN(Date.parse(m.started_at))) continue;
+      const young = env.now.getTime() - Date.parse(m.started_at) < DEAD_GRACE_MS;
+      const live = [m.monitor_pid, m.claude_pid].some((p) => isPid(p) && env.alive(p)) || (isPid(m.monitor_pid) && env.groupAlive(m.monitor_pid));
+      if (!live && !young) continue;
+      const pr = Number(m.pr);
+      out.push({ launch_id: String(m.launch_id ?? n), bot: String(m.bot ?? 'Engineer'), pr: Number.isInteger(pr) && pr > 0 ? pr : null, ticket: m.ticket ? String(m.ticket) : null, branch: m.branch ? String(m.branch) : null, worktree: m.worktree ? String(m.worktree) : null, started_at: m.started_at, agent: String(m.label ?? m.agent ?? 'Claude Code') });
+    }
+    return out.sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at));
+  });
+}
+
+type PrKey = { repo: string; repo_full?: string; number: number; branch?: string | null };
+
+/** The live runs on one PR (by number, or by branch when the run named no PR). */
+export const runsOn = (runs: LiveRun[], pr: PrKey): LiveRun[] => runs.filter((r) => (r.pr !== null ? r.pr === pr.number : !!r.branch && r.branch === pr.branch));
+
+const refs = (pr: PrKey) => [`${pr.repo}#${pr.number}`, `${pr.repo_full ?? pr.repo}#${pr.number}`].map((s) => s.toLowerCase());
+
+/** The ledger's view: an open Engineer wake target for the PR. */
+export function ledgerWork(db: DatabaseSync, pr: PrKey, now: Date): LiveWork | null {
+  const [a, b] = refs(pr);
+  const wake = db.prepare("SELECT bot, woken_at FROM wake_targets WHERE kind = 'pr' AND lower(pr) IN (?, ?) AND state IN ('waiting','pending','woken') ORDER BY woken_at DESC LIMIT 1").get(a, b) as { bot: string; woken_at: string } | undefined;
+  if (!wake || Number.isNaN(Date.parse(wake.woken_at))) return null;
+  const doneSince = db.prepare("SELECT 1 FROM activity_log WHERE lower(pr) IN (?, ?) AND at > ? AND lower(bot) = lower(?) LIMIT 1").get(a, b, wake.woken_at, wake.bot)
+    ?? db.prepare('SELECT 1 FROM pr_notes WHERE lower(pr) IN (?, ?) AND set_at > ? LIMIT 1').get(b, b, wake.woken_at);
+  const at = clockET(wake.woken_at, now.getTime());
+  if (doneSince) return { kind: 'working', bot: wake.bot, label: `${wake.bot}: working since ${at}`, since: wake.woken_at };
+  const age = now.getTime() - Date.parse(wake.woken_at);
+  if (age > NOT_PICKED_UP_MS) return { kind: 'not_picked_up', bot: wake.bot, label: `Not picked up: ${wake.bot} woken ${at}, ${sinceWords(age)} ago`, since: wake.woken_at };
+  return { kind: 'assigned', bot: wake.bot, label: `${wake.bot}: woken ${at}, not started`, since: wake.woken_at };
+}
+
+/** The chip for one PR, strongest signal first; null when nobody is on it. */
+export function liveWorkFor(db: DatabaseSync, pr: PrKey, env: LiveWorkEnv = defaultEnv(), runs: LiveRun[] = liveRuns(env)): LiveWork | null {
+  const now = env.now;
+  const mine = runsOn(runs, pr);
+  if (mine.length) {
+    const since = mine.map((r) => r.started_at).sort()[0];
+    return { kind: 'fixing', bot: mine[0].bot, label: `${mine[0].bot}: fixing since ${clockET(since, now.getTime())}`, since };
+  }
+  const branch = pr.branch ?? null;
+  const wt = branch ? env.worktrees().get(branch) : undefined;
+  const n = wt && branch ? env.unpushed(wt, branch) : null;
+  if (n && n > 0) return { kind: 'unpushed', bot: 'Engineer', label: `Engineer: ${n} unpushed commit${n === 1 ? '' : 's'}`, commits: n };
+  return ledgerWork(db, pr, now);
+}
+
+/** bot_status's list of live runs, with the PR's title and link when the feed knows it. */
+export function liveRunInfos(runs: LiveRun[], prs: { number: number; title?: string; link?: string }[]): LiveRunInfo[] {
+  return runs.map((r) => {
+    const p = r.pr !== null ? prs.find((x) => x.number === r.pr) : undefined;
+    return { launch_id: r.launch_id, bot: r.bot, pr: r.pr, ticket: r.ticket, title: p?.title ?? null, link: p?.link ?? null, branch: r.branch, since: r.started_at };
+  });
+}

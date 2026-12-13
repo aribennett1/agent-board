@@ -67,6 +67,7 @@ import { markReachable, onReconnect, useOffline } from "./offline";
 import { latestFor, setSharedOutbox } from "./outbox";
 import { useOutboxItems } from "./useOutboxItems";
 import { TaskTable } from "./TaskTable";
+import { WatcherBanner } from "./WatcherBanner";
 import { OutboxChip, OutboxStrip } from "./OutboxStrip";
 import { setTicketSummaries } from "./ticketRefs";
 import { draftSummary, reviewKey, ReviewDrafts, type OnReview, type ReviewLocal, type ReviewLocals } from "./ReviewDrafts";
@@ -1154,7 +1155,8 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
       </div>
 
       <div className="content">
-        <TaskTable rows={board.task_table} idle={(board.bot_status ?? []).map((b) => b.bot).filter(isBoardBot).filter((b) => !board.task_table?.some((r) => r.bot === b))} now={now.getTime()} />
+        <WatcherBanner down={board.watcher_down} now={now.getTime()} />
+        <TaskTable rows={board.task_table} live={(board.bot_status ?? []).filter((b) => b.live?.length)} idle={(board.bot_status ?? []).filter((b) => !b.live?.length).map((b) => b.bot).filter(isBoardBot).filter((b) => !board.task_table?.some((r) => r.bot === b))} now={now.getTime()} />
         {markerEl && <div className="content-marker">{markerEl}</div>}
         {view === "focus" && focusView}
         {(view === "home" || view === "conversation") && (

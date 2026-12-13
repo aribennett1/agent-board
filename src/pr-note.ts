@@ -9,7 +9,8 @@ export const DEFAULT_REPO = 'ROWSHR/rows-backend';
 export const NOTE_MAX = 280;
 export const PR_STATUS_USAGE = 'usage: ab pr-status <pr> --waiting-on <eric|product|qa|ci|base|engineer|reviewers>[,...] --note "..." [--card <id>] [--bot <name>]  (--waiting-on may repeat or be comma separated; <pr>: 2114, #2114, owner/repo#2114 or a pull URL)';
 
-export type PrNote = { pr: string; bot: string; waiting_on: Who[]; note: string; card: string | null; set_at: string };
+/** head_sha: the PR head when the note was written (from the feed), so a note can be told apart from a push that came after it. Null on older notes. */
+export type PrNote = { pr: string; bot: string; waiting_on: Who[]; note: string; card: string | null; set_at: string; head_sha?: string | null };
 
 /** "rowshr/rows-backend#2114": the table key and how a feed row is looked up (lower case). */
 export const prKey = (repoFull: string, number: number): string => `${repoFull}#${number}`.toLowerCase();
@@ -62,14 +63,25 @@ export function parsePrNote(args: string[], defaultBot = 'Engineer'): { ok: true
   return { ok: true, ...pr, waiting_on: kinds as Who[], note: text, card: card?.trim() ?? null, bot: (bot ?? defaultBot).trim() || defaultBot };
 }
 
-/** Stores the note; the newest write for a PR replaces the older one. */
+/** The head SHA the feed last saw for one of Eric's PRs; null when the feed does not list it. */
+export function feedHeadOf(db: DatabaseSync, repo: string, number: number): string | null {
+  try {
+    const row = db.prepare("SELECT json FROM ui_feed WHERE key = 'feed'").get() as { json: string } | undefined;
+    const mine = row ? JSON.parse(row.json)?.mine : null;
+    const hit = (Array.isArray(mine) ? mine : []).find((p: { repo_full?: string; number?: number }) => p?.number === number && prKey(String(p.repo_full ?? ''), number) === prKey(repo, number));
+    return typeof hit?.head_sha === 'string' && hit.head_sha ? hit.head_sha : null;
+  } catch { return null; }
+}
+
+/** Stores the note and the head it was written against; the newest write for a PR replaces the older one. */
 export function savePrNote(db: DatabaseSync, repo: string, number: number, n: { bot: string; waiting_on: Who[]; note: string; card: string | null }, now: Date): PrNote {
   const pr = prKey(repo, number);
   const set_at = now.toISOString();
-  db.prepare(`INSERT INTO pr_notes (pr, bot, waiting_on, note, card, set_at) VALUES (?, ?, ?, ?, ?, ?)
-    ON CONFLICT(pr) DO UPDATE SET bot = excluded.bot, waiting_on = excluded.waiting_on, note = excluded.note, card = excluded.card, set_at = excluded.set_at`)
-    .run(pr, n.bot, JSON.stringify(n.waiting_on), n.note, n.card, set_at);
-  return { pr, ...n, set_at };
+  const head_sha = feedHeadOf(db, repo, number);
+  db.prepare(`INSERT INTO pr_notes (pr, bot, waiting_on, note, card, set_at, head_sha) VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(pr) DO UPDATE SET bot = excluded.bot, waiting_on = excluded.waiting_on, note = excluded.note, card = excluded.card, set_at = excluded.set_at, head_sha = excluded.head_sha`)
+    .run(pr, n.bot, JSON.stringify(n.waiting_on), n.note, n.card, set_at, head_sha);
+  return { pr, ...n, set_at, head_sha };
 }
 
 /** The kinds a stored value holds: a JSON list, or the single word an older table kept. */
@@ -80,7 +92,7 @@ const kindsOf = (v: string): Who[] => {
 };
 
 export function readPrNotes(db: DatabaseSync): Map<string, PrNote> {
-  const rows = db.prepare('SELECT pr, bot, waiting_on, note, card, set_at FROM pr_notes').all() as (Omit<PrNote, 'waiting_on'> & { waiting_on: string })[];
+  const rows = db.prepare('SELECT pr, bot, waiting_on, note, card, set_at, head_sha FROM pr_notes').all() as (Omit<PrNote, 'waiting_on'> & { waiting_on: string })[];
   return new Map(rows.map((r) => [r.pr, { ...r, waiting_on: kindsOf(r.waiting_on) }]));
 }
 
@@ -90,9 +102,13 @@ export function readPrNotes(db: DatabaseSync): Map<string, PrNote> {
  */
 export function migratePrNotes(db: DatabaseSync): void {
   const sql = (db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pr_notes'").get() as { sql: string } | undefined)?.sql ?? '';
-  if (!/CHECK/i.test(sql)) return;
+  if (!/CHECK/i.test(sql)) {
+    // Notes written before head_sha existed keep a null head (src/pr-note.ts feedHeadOf). ab pr-status runs this too, so it never meets the old shape.
+    if (sql && !/head_sha/.test(sql)) db.exec('ALTER TABLE pr_notes ADD COLUMN head_sha TEXT');
+    return;
+  }
   db.exec(`ALTER TABLE pr_notes RENAME TO pr_notes_old;
-    CREATE TABLE pr_notes (pr TEXT PRIMARY KEY, bot TEXT NOT NULL, waiting_on TEXT NOT NULL, note TEXT NOT NULL, card TEXT, set_at TEXT NOT NULL);
-    INSERT INTO pr_notes SELECT pr, bot, CASE WHEN substr(waiting_on, 1, 1) = '[' THEN waiting_on ELSE json_array(waiting_on) END, note, card, set_at FROM pr_notes_old;
+    CREATE TABLE pr_notes (pr TEXT PRIMARY KEY, bot TEXT NOT NULL, waiting_on TEXT NOT NULL, note TEXT NOT NULL, card TEXT, set_at TEXT NOT NULL, head_sha TEXT);
+    INSERT INTO pr_notes (pr, bot, waiting_on, note, card, set_at) SELECT pr, bot, CASE WHEN substr(waiting_on, 1, 1) = '[' THEN waiting_on ELSE json_array(waiting_on) END, note, card, set_at FROM pr_notes_old;
     DROP TABLE pr_notes_old;`);
 }

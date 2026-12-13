@@ -1,6 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { botPosts } from './bot-posts.ts';
 import { BOARD_BOTS, raisedByFromId, raisedByOf, type BoardBot } from '../ui/src/raisedBy.ts';
+import type { LiveRunInfo } from '../ui/src/liveWork.ts';
+import { readFeed } from './feed.ts';
+import { defaultEnv, liveRunInfos, liveRuns, type LiveWorkEnv } from './live-work.ts';
 
 // One in-flight line per board bot, worked out on each read from rows that already exist; nothing is stored.
 // Working = the bot has an open wake_target (waiting, pending, woken) or its latest `ab reply --status` is `working`.
@@ -9,10 +12,12 @@ import { BOARD_BOTS, raisedByFromId, raisedByOf, type BoardBot } from '../ui/src
 // Last wake = newest of wake_targets.woken_at and bot_wake_log.at. Last write = botPosts() (cards, notices), or a newer bot
 // reply on a decision:<id> thread. Only decision threads are attributed (raised_by, else the id prefix); PR threads have
 // no owner on record, so they are skipped. done, passed:* and waiting:* make a bot idle; no third state.
+// A live Claude run (src/live-work.ts) overrides all of that: the bot is working, on the PRs its runs are fixing, since the earliest run started,
+// even when its wake targets are already acted or closed. `live` lists those runs.
 
 export type BotCurrent = { title: string; link: string | null; kind: 'card' | 'pr'; since: string };
 export type BotWrite = { kind: 'card' | 'notice' | 'reply'; id: string; title: string; at: string; link: string | null };
-export type BotStatus = { bot: BoardBot; state: 'working' | 'idle'; current: BotCurrent | null; last_wake: string | null; last_write: BotWrite | null };
+export type BotStatus = { bot: BoardBot; state: 'working' | 'idle'; current: BotCurrent | null; last_wake: string | null; last_write: BotWrite | null; live?: LiveRunInfo[] };
 
 export type Json = Record<string, any>;
 export type Entry = { bot: BoardBot; key: string; title: string; link: string; at: string; status?: string; progress?: string };
@@ -55,7 +60,18 @@ export const signedOff = (target: Json, lastStatus: Entry | undefined): boolean 
 /** A bot's newest status-carrying reply. */
 export const latestStatus = (entries: Entry[]): Entry | undefined => entries.filter((e) => e.status).sort((a, b) => ms(b.at) - ms(a.at))[0];
 
-export function botStatus(db: DatabaseSync): BotStatus[] {
+/** "Fixing #2328 Pay period start time", or "Fixing 3 PRs: #2328, #2104, #2025" when several runs are live. */
+export function liveCurrent(live: LiveRunInfo[]): BotCurrent {
+  const since = live.map((r) => r.since).sort((a, b) => ms(a) - ms(b))[0];
+  const named = live.map((r) => (r.pr !== null ? `#${r.pr}` : r.ticket ?? 'a run'));
+  const one = live.length === 1 ? live[0] : null;
+  const title = one ? `Fixing ${named[0]}${one.title ? ` ${one.title}` : ''}` : `Fixing ${live.length} PRs: ${named.join(', ')}`;
+  return { title, link: live.find((r) => r.link)?.link ?? null, kind: 'pr', since };
+}
+
+export function botStatus(db: DatabaseSync, env: LiveWorkEnv = defaultEnv()): BotStatus[] {
+  const prs = ((readFeed(db)?.mine ?? []) as Json[]).map((p) => ({ number: Number(p.number), title: typeof p.title === 'string' ? p.title : undefined, link: typeof p.link === 'string' ? p.link : undefined }));
+  const runs = liveRunInfos(liveRuns(env), prs);
   const entries = threadEntries(db);
   const posts = new Map(botPosts(db).map((p) => [p.bot, p]));
   const open = openTargets(db);
@@ -85,6 +101,8 @@ export function botStatus(db: DatabaseSync): BotStatus[] {
     const last_write: BotWrite | null = reply && (!post || ms(reply.at) > ms(post.at))
       ? { kind: 'reply', id: reply.key, title: reply.title, at: reply.at, link: reply.link }
       : post ? { kind: post.kind, id: post.id, title: post.title, at: post.at, link: post.link } : null;
-    return { bot, state: current ? 'working' : 'idle', current, last_wake: later(wakes[0], wakes[1]), last_write };
+    const live = runs.filter((r) => r.bot.toLowerCase() === bot.toLowerCase());
+    if (live.length) current = liveCurrent(live);
+    return { bot, state: current ? 'working' : 'idle', current, last_wake: later(wakes[0], wakes[1]), last_write, ...(live.length ? { live } : {}) };
   });
 }

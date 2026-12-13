@@ -1,5 +1,7 @@
 import type { BoardBot } from "../raisedBy";
 import type { PageNote } from "../pageNote";
+import type { LiveRunInfo, LiveWork } from "../liveWork";
+import type { WatcherDown } from "../WatcherBanner";
 export type { PageNote };
 export type Option = {
   id: string;
@@ -398,6 +400,8 @@ export type BotStatus = {
   current: { title: string; link: string | null; kind: "card" | "pr"; since: string } | null;
   last_wake: string | null;
   last_write: { kind: "card" | "notice" | "reply"; id: string; title: string; at: string; link: string | null } | null;
+  /** Live Claude runs for this bot (src/live-work.ts); present only while one is running. A bot with runs is working. */
+  live?: LiveRunInfo[];
 };
 
 export type TaskState = "you" | "working" | "ci" | "reviewer" | "stuck" | "done";
@@ -405,6 +409,10 @@ export type TaskRow = {
   id: string; state: TaskState; bot: BoardBot; ref: string | null; title: string; link: string | null; draft?: boolean;
   progress: string | null; next: { who: string; label: string } | null; at: string | null;
   nudged_at?: string | null;
+  /** What the bot is doing on this PR right now (src/live-work.ts). */
+  live_work?: LiveWork;
+  /** The PR-watcher-down row only: events waiting for the next Engineer wake. */
+  unsent?: number | null;
 };
 
 export type Board = {
@@ -425,6 +433,8 @@ export type Board = {
   bot_status?: BotStatus[];
   // The pinned bot task table on Home (src/task-table.ts), derived on read. Optional so older payloads still load.
   task_table?: TaskRow[];
+  // Set while the PR watcher has not synced for over ten minutes (src/board-view.ts watcherDownOf); drives the red banner.
+  watcher_down?: WatcherDown;
   // Fetch status of the server's own GitHub / Linear pulls behind My tickets, My PRs and Others' PRs.
   feed?: { fetched_at?: string; github?: { ok: boolean; login?: string | null; error?: string | null }; linear?: { ok: boolean; configured: boolean; error?: string | null } } | null;
   // ab wipe: when the board was emptied. Local history from before it is not shown or re-sent.

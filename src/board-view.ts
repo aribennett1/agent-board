@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { allFindingsAnswered, buildTopics, cardStale, diffBoard, fingerprint, flattenBoard, isPerFindingReview, needsYou, prPath, priorDecision, slug, staleContext } from './ui-modules.ts';
 import { isStatement, noteOf } from './card-lifecycle.ts';
+import { WATCHER_ROW_ID, WATCHER_STALE_MS } from './watcher-down.ts';
 
 // What GET /__ab/board sends by default: only what Eric can see without opening "Show done". Done topics (the same
 // test the Home tab uses, by running its own topics.ts), cards that no topic shows, details nothing points at,
@@ -119,8 +120,21 @@ function withAlreadyDecided(d: Json, all: Json[], kept: Set<string>): Json {
   return { ...d, already_decided: priorDecision(d, [prior]) };
 }
 
+/**
+ * The PR watcher's state for the red banner: { since, unsent } when pr_watch_meta 'last_sync' (feed.watch_synced_at) is over WATCHER_STALE_MS old,
+ * else null. The count comes from the In flight row the server adds when the watcher is down (src/task-table.ts); without that row it is null.
+ * Only the sync time is sent, not "N minutes ago", so the part does not change on every poll; the page counts the minutes itself.
+ */
+export function watcherDownOf(b: Json, now: Date): { since: string; unsent: number | null } | null {
+  const row = arr(b.task_table).find((r) => r.id === WATCHER_ROW_ID);
+  if (row) return { since: String(row.at), unsent: typeof row.unsent === 'number' ? row.unsent : null };
+  const since = b.feed?.watch_synced_at;
+  if (typeof since !== 'string' || Number.isNaN(Date.parse(since)) || now.getTime() - Date.parse(since) <= WATCHER_STALE_MS) return null;
+  return { since, unsent: null };
+}
+
 /** The default board: open and in-progress topics, PR and ticket rows, uncleared notifications. */
-export function liveView(b: Json): Json {
+export function liveView(b: Json, now: Date = new Date()): Json {
   const { decisions: all, topics, hidden, hiddenKeys, onScreenKeys, openIds } = splitBoard(b);
   // A topic's own key can be an item it merged into (ticket:PROJ-n); the card shows that item's details.
   const shown = new Set(topics.flatMap((t) => [t.key, ...t.keys]).filter((k) => !hiddenKeys.has(k)));
@@ -150,6 +164,7 @@ export function liveView(b: Json): Json {
     ...(b.details ? { details } : {}),
     ...(Array.isArray(b.reviews) ? { reviews: feedKnown ? b.reviews.filter((r: Json) => prs.has(`${r.repo}/${r.pr}`)) : b.reviews } : {}),
     done_summary: { total: hidden.length, by_bot: byBot },
+    ...(watcherDownOf(b, now) ? { watcher_down: watcherDownOf(b, now) } : {}),
   };
 }
 

@@ -35,7 +35,11 @@ export type Who = (typeof WAITING_ON)[number];
  *  deferred: the bot already handled the revise note and left the card open (passive). idle: a conflict with a base that is itself passive. */
 export type Blocker = { who: Who; label: string; link?: string; since?: string; from_note?: boolean; contradicted?: boolean; held?: boolean; deferred?: boolean; idle?: boolean };
 export type Stage = 'draft' | 'ready' | 'approved';
-export type NoteView = { bot: string; text: string; set_at: string; card: string | null; kinds: Who[]; stale: boolean };
+/** expired: why the note no longer describes the PR. head: a push landed after it (its head moved). say: a newer `ab say` on the PR. The note's chips stay; only its words stop being shown as where the work is up to. */
+export type NoteExpiry = 'head' | 'say';
+export type NoteView = { bot: string; text: string; set_at: string; card: string | null; kinds: Who[]; stale: boolean; expired?: NoteExpiry };
+/** The newest `ab say` line about the PR from a working bot (src/my-pr-inputs.ts sayOf). */
+export type SayView = { bot: string; text: string; at: string };
 /** One QA review on record (qa_reviews, one per head sha; src/qa-record.ts): verdict approve is a pass. */
 export type QaRecord = { sha: string; verdict?: string | null; at?: string | null };
 /** passed: QA approved the current head. findings: QA reviewed it and did not approve. stale: QA reviewed an older head only. none: no review on record. */
@@ -46,6 +50,8 @@ export type MyPrStatus = {
   /** What QA has recorded for the current head; absent when the caller gave no QA records. */
   qa?: QaView;
   note?: NoteView;
+  /** The newest `ab say` about the PR: In flight shows it when the note has expired (or there is none). */
+  say?: SayView;
   /** Nothing from a bot, the PR or a card since this time, and the PR is not just waiting on reviewers. */
   stalled: { since: string } | null;
   /** A draft whose blockers are all passive and no bot is scheduled to follow up: nothing will move it. */
@@ -88,6 +94,9 @@ export type MyPrCtx = {
   /** Newest Engineer / bot touch on the PR or its ticket (cards, Planner glance, PR watch wake). */
   touch: string | null;
   note?: { bot: string; waiting_on: Who[]; note: string; card: string | null; set_at: string };
+  /** Why the note is out of date, decided by the caller from the head SHA and the newest say. */
+  noteExpired?: NoteExpiry | null;
+  say?: SayView | null;
   /** A bot follow-up is scheduled for the PR (a future notification, a pending wake or re-wake). Optional: absent means none. */
   followUp?: { at?: string; by?: string } | null;
   /** QA's recorded reviews of the PR (all heads). Absent: the QA line and the QA blocker are left out. */
@@ -271,14 +280,14 @@ export function classifyMine(pr: MyPrRow, ctx: MyPrCtx, now: Date, base?: { numb
   const front = (x: Blocker) => x.who === 'eric' && !x.held;
   const blockers = [...live.filter(front), ...live.filter((x) => !front(x)), ...b.filter((x) => x.contradicted)];
 
-  const noteView: NoteView | undefined = n && { bot: n.bot, text: n.note, set_at: n.set_at, card: n.card, kinds: n.waiting_on, stale };
+  const noteView: NoteView | undefined = n && { bot: n.bot, text: n.note, set_at: n.set_at, card: n.card, kinds: n.waiting_on, stale, ...(ctx.noteExpired ? { expired: ctx.noteExpired } : {}) };
   const last = newest([pr.updated_at, ctx.touch, n?.set_at, ...ctx.cards.map((c) => c.at)]);
   const stalled = last && !reviewersOnly(blockers) && now.getTime() - ms(last) > PR_STALLED_AFTER_MS ? { since: last } : null;
 
   // Nothing will move a draft that only waits on passive things while no bot is scheduled to look at it again.
   const owned = live.filter((x) => !passive(x));
   const unattended = stage === 'draft' && live.length > 0 && !owned.length && !ctx.followUp ? { reason: unattendedReason(live) } : null;
-  return { stage, blockers, ...(qa ? { qa } : {}), ...(noteView ? { note: noteView } : {}), stalled, unattended };
+  return { stage, blockers, ...(qa ? { qa } : {}), ...(noteView ? { note: noteView } : {}), ...(ctx.say ? { say: ctx.say } : {}), stalled, unattended };
 }
 
 /**

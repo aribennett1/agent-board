@@ -8,6 +8,9 @@ import type { TaskRow, TaskState } from "./data/types";
 import { useInflightHeight } from "./useInflightHeight";
 import { HelpKey } from "./HelpKey";
 import { STATE_LABEL, STATE_ORDER, TaskStateIcon } from "./TaskStateIcon";
+import { LiveWorkChip } from "./LiveWorkChip";
+import { clockET } from "./liveWork";
+import type { BotStatus } from "./data/types";
 
 // The pinned bot task table at the top of Home: one row per task, worked out by the server (src/task-table.ts). Times are
 // relative; the tooltip has the exact ET time. A key pop-up explains the six state icons; it starts closed on every load.
@@ -29,7 +32,10 @@ const NUDGE_COOLDOWN_MS = 10 * 60_000; // one nudge per row per 10 minutes (src/
 const ago = (iso: string, now: number) => { const e = elapsed(Math.max(0, now - Date.parse(iso))); return e === "just now" ? e : `${e} ago`; };
 
 /** A wake follow-through row whose bot can be woken from here (stuck, or still in automatic re-wakes). Not a failed webhook delivery. */
-export const canNudge = (r: TaskRow) => !r.id.startsWith("outbox:") && (r.state === "stuck" || r.id.startsWith("wake:"));
+export const canNudge = (r: TaskRow) => !r.id.startsWith("outbox:") && !r.id.startsWith("watcher:") && (r.state === "stuck" || r.id.startsWith("wake:"));
+
+/** One line per bot with a live run: "Engineer: Fixing #2328 Pay period since 9:40 PM". */
+export const liveLine = (b: Pick<BotStatus, "bot" | "current">, now: number): string => `${b.bot}: ${b.current?.title ?? "working"}${b.current?.since ? ` since ${clockET(b.current.since, now)}` : ""}`;
 
 /** Next / blocked on text. A You row never shows an auto-nudge line. */
 export function nextText(r: Pick<TaskRow, "state" | "next">): string {
@@ -86,7 +92,7 @@ function NudgeBox({ r, now, onClose, onSent }: { r: TaskRow; now: number; onClos
   );
 }
 
-export function TaskTable({ rows = [], idle = [], now = Date.now() }: { rows?: readonly TaskRow[]; idle?: readonly BoardBot[]; now?: number }) {
+export function TaskTable({ rows = [], idle = [], live = [], now = Date.now() }: { rows?: readonly TaskRow[]; idle?: readonly BoardBot[]; live?: readonly BotStatus[]; now?: number }) {
   const h = useId();
   const section = useRef<HTMLElement>(null);
   const rz = useInflightHeight(section);
@@ -125,7 +131,7 @@ export function TaskTable({ rows = [], idle = [], now = Date.now() }: { rows?: r
                     <td className="icon"><TaskStateIcon state={r.state} /></td>
                     <td className="bot"><span className={botPillClass(r.bot)}>{r.bot}</span></td>
                     <td className="task" title={r.title}>{text ? <>{num}{linked(text)}</> : linked(num)}{r.draft && <span className="draft">draft</span>}</td>
-                    <td className="up" title={r.progress ?? undefined}>{r.progress ?? "—"}</td>
+                    <td className="up" title={r.progress ?? undefined}><LiveWorkChip w={r.live_work} />{r.progress ?? (r.live_work ? "" : "—")}</td>
                     <td className={`blocked ${NEXT_CLASS[r.state] ?? "blocked-wait"}`} title={nudgedAt ? `Last nudged ${weekdayTimeET(nudgedAt)}` : undefined}>
                       {recent ? <span className="task-nudged">Nudged {ago(recent, now)}</span>
                         : canNudge(r) && open !== r.id && <button type="button" className="btn small task-nudge" onClick={() => setOpen(r.id)}>Nudge</button>}
@@ -139,6 +145,11 @@ export function TaskTable({ rows = [], idle = [], now = Date.now() }: { rows?: r
               })}
             </tbody>
           </table>
+        </div>
+      )}
+      {live.length > 0 && (
+        <div className="live-line" aria-label="Bots working right now">
+          {live.map((b) => <span key={b.bot} className="live-work lw-fixing" data-live-bot={b.bot} title={liveLine(b, now)}><span className="lw-dot" aria-hidden="true" />{liveLine(b, now)}</span>)}
         </div>
       )}
       {idle.length > 0 && rz.height > 0 && (

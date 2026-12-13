@@ -447,7 +447,9 @@ CREATE TABLE IF NOT EXISTS pr_notes (
   waiting_on TEXT NOT NULL,
   note TEXT NOT NULL,
   card TEXT,
-  set_at TEXT NOT NULL
+  set_at TEXT NOT NULL,
+  -- The PR head when the note was written (the feed's head_sha); a later head means a push came after the note.
+  head_sha TEXT
 );
 -- Durable outbox for bot wakes (src/bot-wake.ts): the row is written BEFORE the webhook is called, so a crash can never lose or silently repeat a wake.
 -- idem_key: hash of task, bot, kind, refs and target keys; one open row (completed_at NULL) per key. refs / targets / payload: JSON.

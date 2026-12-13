@@ -10,11 +10,15 @@ import { etTime } from './bot-wake.ts';
 import { maxRetries, retryMsOf, targetHandled } from './rewake.ts';
 import type { WakeTargetRow } from './rewake.ts';
 import { lastAbCallAt, runStateOf } from './bot-activity.ts';
+import type { LiveWork } from '../ui/src/liveWork.ts';
+import { watcherDown, watcherText, WATCHER_ROW_ID } from './watcher-down.ts';
 
 // The pinned bot task table on Home: one row per task, worked out on each read from rows that already exist; nothing is stored.
 // Sources: (1) open cards on Eric's turn, (2) My PRs (my_status), (3) open wake_targets and a bot's latest `working` reply,
 // (4) a thread that just said done / passed:*, (5) Planner tab stages. One row per task (same link or same ref): the stronger
-// state wins, stuck > you > ci > reviewer > working > done. "Where it's up to" is only ever a reply's `--progress` line.
+// state wins, stuck > you > ci > reviewer > working > done. "Where it's up to" is a reply's `--progress` line; on a PR row it falls back
+// to Engineer's `ab pr-status` note, but only while the note is current: once the PR head moved past it or a newer `ab say` exists, the
+// note is dropped and the newest say about the PR is shown instead (src/my-pr-inputs.ts noteExpiry / newestSay).
 
 export type TaskState = 'you' | 'working' | 'ci' | 'reviewer' | 'stuck' | 'done';
 export type TaskRow = {
@@ -22,6 +26,10 @@ export type TaskRow = {
   progress: string | null; next: { who: string; label: string } | null; at: string | null;
   /** The newest Nudge sent about this row (In flight Nudge box, or the Planner tab's for a ticket row), set by taskTableOf. */
   nudged_at?: string | null;
+  /** What the bot is doing on this PR right now (src/live-work.ts), copied from the My PRs row it belongs to. */
+  live_work?: LiveWork;
+  /** The PR-watcher-down row only: events waiting for the next Engineer wake. */
+  unsent?: number | null;
 };
 export type TaskTableInput = {
   now: Date;
@@ -81,7 +89,18 @@ export function youNext(next: TaskRow['next'] | undefined): TaskRow['next'] {
   return next ?? { who: 'You', label: '' };
 }
 
+/** A note counts as where the PR is up to only while nothing has overtaken it. */
+const current = (n: Json | undefined): n is Json => !!n?.text && !n.expired;
+/** The In flight line of a My PRs row: its current note, else the newest say about the PR, else a ready PR's own words. */
+function prProgress(s: Json, state: TaskState): string | null {
+  if (current(s.note)) return clip(String(s.note.text));
+  if (s.say?.text) return clip(String(s.say.text));
+  return state === 'done' ? 'Ready to merge' : null;
+}
+
 export function taskTable(i: TaskTableInput): TaskRow[] {
+  const liveOf = (r: { ref: string | null; link: string | null }): LiveWork | undefined =>
+    i.mine.find((p) => p?.live_work && ((r.link && p.link === r.link) || (r.ref && r.ref === `#${p.number}`)))?.live_work;
   const now = i.now.getTime();
   const yourTurn = yourTurnCards(i);
   // The newest `--progress` line per thread key.
@@ -154,9 +173,9 @@ export function taskTable(i: TaskTableInput): TaskRow[] {
     add({
       id: `pr:${pr.repo_full ?? pr.repo}/${pr.number}`, state, bot: botOf(s.note?.bot) ?? 'Engineer', ref, title: String(pr.title ?? ref), link: pr.link,
       ...(pr.state === 'draft' ? { draft: true } : {}),
-      progress: s.note?.text ? clip(String(s.note.text)) : state === 'done' ? 'Ready to merge' : null,
+      progress: prProgress(s, state),
       next: first ? { who: waitPhrase(first, pr.other_requested ?? []), label: String(first.label ?? '') } : { who: 'Ready', label: '' },
-      keys: keysOf(pr.link, null), at: [s.note?.set_at ?? pr.updated_at],
+      keys: keysOf(pr.link, null), at: [current(s.note) ? s.note.set_at : s.say?.at ?? s.note?.set_at ?? pr.updated_at],
     }, p);
   }
 
@@ -237,7 +256,10 @@ export function taskTable(i: TaskTableInput): TaskRow[] {
   }
   return merged
     .sort((a, b) => ORDER.indexOf(a.state) - ORDER.indexOf(b.state) || ms(b.at) - ms(a.at))
-    .map(({ keys: _keys, ...r }) => r.state === 'you' ? { ...r, next: youNext(r.next) } : r);
+    .map(({ keys: _keys, ...r }) => {
+      const live = liveOf(r);
+      return { ...(r.state === 'you' ? { ...r, next: youNext(r.next) } : r), ...(live ? { live_work: live } : {}) };
+    });
 }
 
 /** Reads the rows taskTable needs: `board` is the live board (decisions already include the derived ones). */
@@ -254,7 +276,9 @@ export function taskTableOf(db: DatabaseSync, board: Json, glance: Json, now: Da
     lastCalls: Object.fromEntries(BOARD_BOTS.map((b) => [b, lastAbCallAt(b)]).filter(([, at]) => at !== undefined)),
   });
   const byRow = lastTaskNudges(db), byTicket = lastNudges(db);
-  return rows.map((r) => {
+  const down = watcherDown(db, now);
+  const watcher: TaskRow[] = down ? [{ id: WATCHER_ROW_ID, state: 'stuck', bot: 'Engineer', ref: null, title: 'PR watcher down', link: null, progress: watcherText(down, now.getTime()), next: { who: 'You', label: 'Restart or fix pr-watch' }, at: down.since, unsent: down.unsent }] : [];
+  return [...watcher, ...rows].map((r) => {
     const at = [byRow.get(`id:${r.id}`), r.ref ? byRow.get(`ref:${r.bot}|${r.ref}`) : undefined, r.id.startsWith('ticket:') ? byTicket.get(`${r.ref}|${r.bot}`) : undefined].filter((x): x is string => !!x).sort().pop();
     return at ? { ...r, nudged_at: at } : r;
   });

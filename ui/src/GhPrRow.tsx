@@ -11,6 +11,7 @@ import { COLUMNS, MAIN_COL, type ColId } from "./columns";
 import type { ColumnWidths } from "./useColumnWidths";
 import { gateReqs, reqFor, staleNote, type ReqKey } from "./gateItems";
 import { GateCell, GateIcon, TierPill } from "./GateCells";
+import { LiveWorkChip } from "./LiveWorkChip";
 import type { TimelineEvent } from "../../src/timeline-event";
 
 export { waitPhrase };
@@ -259,6 +260,7 @@ export function GhPrRow({ p, open, onToggle, children }: { p: FeedPr; open: bool
           </div>
           <div className="ghpr-l2">
             <span>{prRef(p.link) ?? `${p.repo} #${p.number}`}</span>
+            <LiveWorkChip w={p.live_work} />
             {s && <span className={`ghpr-stage ${draft ? "draft" : "ready"}`}>{draft ? "Draft" : "Ready for review"}</span>}
             {s?.qa && <span className={`ghpr-qa qa-${s.qa.state}`} title={s.qa.label}>{s.qa.label}</span>}
             <span>{p.author} opened {ago(p.created_at ?? p.updated_at)}</span>

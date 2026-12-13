@@ -3,7 +3,8 @@ import { isStatement, noteOf } from './card-lifecycle.ts';
 import { ericsTurn } from './board-view.ts';
 import { isSlackDraft } from './slack-draft.ts';
 import { qaRecordsIfKnown, qaRecordsOf } from './feed.ts';
-import { classifyAllMine, PR_STALLED_AFTER_MS, type MyPrCard, type MyPrCtx, type MyPrRow, type MyPrStatus } from './my-pr-status.ts';
+import { classifyAllMine, PR_STALLED_AFTER_MS, type MyPrCard, type MyPrCtx, type MyPrRow, type MyPrStatus, type NoteExpiry, type SayView } from './my-pr-status.ts';
+import { defaultEnv, liveRuns, liveWorkFor, type LiveWorkEnv } from './live-work.ts';
 import { readPrNotes, prKey } from './pr-note.ts';
 import { shaCovers } from './pr-status.ts';
 import { ticketIn } from './ticket-pr-link.ts';
@@ -112,32 +113,69 @@ function mergedSet(db: DatabaseSync): Set<string> {
   try { return new Set((db.prepare('SELECT repo, pr FROM pr_merged_seen').all() as { repo: string; pr: number }[]).map((r) => `${r.repo}#${r.pr}`)); } catch { return new Set(); }
 }
 
+/** The bots whose `ab say` lines describe work on a PR (dr eggbot and Grok Bot only talk about the board itself). */
+const SAY_BOTS = ['Engineer', 'QA', 'Planner'];
+
+/** A say line as one plain line: links keep their text, markdown marks go, only the first line stays. */
+export const sayLine = (t: unknown): string => String(t ?? '').split('\n').map((l) => l.trim()).find(Boolean)?.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*_`]/g, '').replace(/\s+/g, ' ').trim() ?? '';
+
+/** The newest `ab say` about a PR from a working bot: an activity-log row (a statement that answered nothing) or a notification, by the PR's refs or link. */
+export function newestSay(db: DatabaseSync, row: Json): SayView | null {
+  const refs = [`${row.repo}#${row.number}`, `${row.repo_full ?? row.repo}#${row.number}`].map((s) => s.toLowerCase());
+  const marks = SAY_BOTS.map(() => '?').join(',');
+  const a = db.prepare(`SELECT at, bot, text FROM activity_log WHERE source = 'bot' AND text IS NOT NULL AND lower(pr) IN (?, ?) AND bot IN (${marks}) ORDER BY at DESC LIMIT 1`).get(refs[0], refs[1], ...SAY_BOTS) as { at: string; bot: string; text: string } | undefined;
+  const n = row.link ? db.prepare(`SELECT created_at AS at, bot, text FROM ui_notifications WHERE link = ? AND bot IN (${marks}) ORDER BY created_at DESC LIMIT 1`).get(row.link, ...SAY_BOTS) as { at: string; bot: string; text: string } | undefined : undefined;
+  const pick = [a, n].filter((x): x is { at: string; bot: string; text: string } => !!x && !!sayLine(x.text)).sort((x, y) => (x.at < y.at ? 1 : -1))[0];
+  return pick ? { bot: pick.bot, text: sayLine(pick.text), at: pick.at } : null;
+}
+
+/**
+ * Whether Engineer's `ab pr-status` note has been overtaken: the PR head is not the one the note was written against (head), or a
+ * newer say exists (say). A note from before heads were recorded uses the QA push ledger: it saw this head after the note was written.
+ */
+export function noteExpiry(note: { set_at: string; head_sha?: string | null } | undefined, head: string, say: SayView | null, ledger?: { last_sha: string; updated_at: string }): NoteExpiry | null {
+  if (!note) return null;
+  if (head && note.head_sha && note.head_sha !== head) return 'head';
+  if (head && !note.head_sha && ledger && ledger.last_sha === head && Date.parse(ledger.updated_at) > Date.parse(note.set_at)) return 'head';
+  if (say && Date.parse(say.at) > Date.parse(note.set_at)) return 'say';
+  return null;
+}
+
 /** Every open PR of Eric's with `my_status` (src/my-pr-status.ts). `stages` are the Planner glance rows, `others` the rest of the feed (for stacked PRs). */
 /** `qaRecords` is a test hook: QA's recorded reviews of a PR, or undefined when they are unknown (the QA line and blocker are then left out). */
-export function withMyStatus(db: DatabaseSync, b: Json, mine: Json[], others: Json[], stages: Json[], now: Date, qaRecords: (repoFull: string, pr: number) => MyPrCtx['qa'] = qaRecordsIfKnown): Json[] {
+export function withMyStatus(db: DatabaseSync, b: Json, mine: Json[], others: Json[], stages: Json[], now: Date, qaRecords: (repoFull: string, pr: number) => MyPrCtx['qa'] = qaRecordsIfKnown, liveEnv: LiveWorkEnv = defaultEnv(now)): Json[] {
   if (!mine.length) return mine;
   const { board, decisions, cleared, replyTs, handled } = boardCardLookups(db, b);
   const notes = readPrNotes(db);
   const wakes = new Map((db.prepare("SELECT pr, woken_at FROM wake_targets WHERE kind = 'pr' AND bot = 'Engineer'").all() as { pr: string; woken_at: string }[]).map((r) => [r.pr.toLowerCase(), r.woken_at]));
   const ledgerOf = db.prepare('SELECT last_sha, skipped FROM review_push_seen WHERE repo = ? AND pr = ?');
+  const pushLedger = db.prepare('SELECT last_sha, updated_at FROM review_push_seen WHERE repo = ? AND pr = ?');
   const mergedPrs = mergedSet(db);
+  const runs = liveRuns(liveEnv);
   const ctxOf = (p: MyPrRow): MyPrCtx => {
     const row = p as Json;
     const cards = tiedCards(row, board, decisions, cleared, replyTs, handled);
     const stage = stages.find((s) => s.id === ticketIn(row.title, row.branch));
     const ledger = ledgerOf.get(row.repo_full, row.number) as { last_sha: string; skipped: number } | undefined;
     const head = String(row.head_sha ?? '');
+    const note = notes.get(prKey(row.repo_full, row.number));
+    const say = newestSay(db, row);
     const qaOwed = !!ledger && !ledger.skipped && ledger.last_sha === head && !qaRecordsOf(row.repo_full, row.number).some((r) => shaCovers(r.sha, head));
     return {
       cards, qaOwed,
       productStage: stage?.stage === 'Waiting on product' ? { link: stage.product_link } : null,
       touch: newest([...cards.filter(isEngineer).map((c) => c.at), stage?.last_bot_touch, wakes.get(`${row.repo}#${row.number}`.toLowerCase())]),
-      note: notes.get(prKey(row.repo_full, row.number)),
+      note,
+      noteExpired: noteExpiry(note, head, say, pushLedger.get(row.repo_full, row.number) as { last_sha: string; updated_at: string } | undefined),
+      say,
       followUp: followUpOf(db, row, cards, now),
       qa: qaRecords(row.repo_full, row.number),
       merged: (n) => mergedPrs.has(`${row.repo_full}#${n}`),
     };
   };
   const status: Map<Json, MyPrStatus> = classifyAllMine(mine as MyPrRow[] as Json[] & MyPrRow[], others as MyPrRow[], ctxOf, now);
-  return mine.map((p) => ({ ...p, my_status: status.get(p) }));
+  return mine.map((p) => {
+    const live_work = liveWorkFor(db, p as { repo: string; repo_full?: string; number: number; branch?: string }, liveEnv, runs);
+    return { ...p, my_status: status.get(p), ...(live_work ? { live_work } : {}) };
+  });
 }

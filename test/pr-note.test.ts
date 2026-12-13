@@ -50,7 +50,7 @@ test('savePrNote keeps one row per PR, newest wins, any owner/repo case', () => 
   savePrNote(db, 'Acme/Widgets', 12, { bot: 'Engineer', waiting_on: ['qa'], note: 'first', card: null }, new Date('2026-11-30T10:00:00Z'));
   savePrNote(db, 'acme/widgets', 12, { bot: 'QA', waiting_on: ['eric', 'ci'], note: 'second', card: 'c1' }, new Date('2026-11-30T11:00:00Z'));
   const all = [...readPrNotes(db).values()].map((r) => ({ ...r }));
-  assert.deepEqual(all, [{ pr: 'acme/widgets#12', bot: 'QA', waiting_on: ['eric', 'ci'], note: 'second', card: 'c1', set_at: '2026-11-30T11:00:00.000Z' }]);
+  assert.deepEqual(all, [{ pr: 'acme/widgets#12', bot: 'QA', waiting_on: ['eric', 'ci'], note: 'second', card: 'c1', set_at: '2026-11-30T11:00:00.000Z', head_sha: null }]);
 });
 
 const ab = (dbPath: string, ...args: string[]) => {
@@ -68,7 +68,7 @@ test('an old pr_notes table (one kind per row, with a CHECK) is rebuilt as a lis
     INSERT INTO pr_notes VALUES ('acme/widgets#12', 'Engineer', 'qa', 'old single', 'c1', '2026-11-29T10:00:00Z');`);
   raw.close();
   const db = open(file); // runs the schema and the migration
-  assert.deepEqual([...readPrNotes(db).values()].map((r) => ({ ...r })), [{ pr: 'acme/widgets#12', bot: 'Engineer', waiting_on: ['qa'], note: 'old single', card: 'c1', set_at: '2026-11-29T10:00:00Z' }]);
+  assert.deepEqual([...readPrNotes(db).values()].map((r) => ({ ...r })), [{ pr: 'acme/widgets#12', bot: 'Engineer', waiting_on: ['qa'], note: 'old single', card: 'c1', set_at: '2026-11-29T10:00:00Z', head_sha: null }]);
   savePrNote(db, 'acme/widgets', 12, { bot: 'Engineer', waiting_on: ['qa', 'ci'], note: 'now two', card: null }, new Date('2026-11-30T10:00:00Z'));
   migratePrNotes(db); // safe to run again
   assert.deepEqual([...readPrNotes(db).values()][0].waiting_on, ['qa', 'ci']);
@@ -154,4 +154,16 @@ test('boardFeed: an unsent Slack draft for Eric is an Eric blocker next to other
   const draft = { id: 'draft-1', title: 'Ask product about rounding', group: 'ROWS-77', kind: 'slack_draft', slack: { channel: 'C0123456789', text: 'hi' } };
   const db = seed([feedRow({ ci: 'failing', checks: { passed: 0, failed: 1, pending: 0, failing: ['lint'] }, mergeable: 'CONFLICTING' })], [draft]);
   assert.deepEqual(mineOf(db)[0].my_status.blockers.map((b: any) => [b.who, b.label]), [['eric', 'Send or change: Ask product about rounding'], ['ci', 'lint failing'], ['engineer', 'Merge conflicts with the base branch']]);
+});
+
+test('a pr_notes table from before head_sha gets the column and keeps its notes (head null); the CLI opens it too', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'ab-prnote-head-')), 'old.db');
+  const raw = new DatabaseSync(file);
+  raw.exec(`CREATE TABLE pr_notes (pr TEXT PRIMARY KEY, bot TEXT NOT NULL, waiting_on TEXT NOT NULL, note TEXT NOT NULL, card TEXT, set_at TEXT NOT NULL);
+    INSERT INTO pr_notes VALUES ('acme/widgets#12', 'Engineer', '["ci"]', 'kept', NULL, '2026-11-29T10:00:00Z');`);
+  raw.close();
+  const db = open(file);
+  assert.deepEqual([...readPrNotes(db).values()].map((r) => [r.note, r.head_sha]), [['kept', null]]);
+  migratePrNotes(db); // safe to run again
+  db.close();
 });

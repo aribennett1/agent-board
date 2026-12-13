@@ -6,6 +6,7 @@ import { waitRank, type MyPrStatus } from "../../src/my-pr-status";
 import type { ReviewGate } from "../../src/review-gate";
 import type { Ticket, TicketEvent } from "./data/types";
 import { elapsed } from "./elapsed";
+import type { LiveWork } from "./liveWork";
 import { weekdayTimeET } from "./stamp";
 
 export { elapsed };
@@ -44,6 +45,8 @@ export type FeedPr = {
   pr_status?: PrStatus;
   /** What one of Eric's own PRs is waiting on, worked out on each board read (src/my-pr-status.ts). My PRs only. */
   my_status?: MyPrStatus;
+  /** Who is on this PR right now: a live run, unpushed commits, or the wake ledger (src/live-work.ts). My PRs only; absent when nobody is. */
+  live_work?: LiveWork;
   /** The Planner ticket this PR names: id, Linear link and its Planner stage (src/ticket-pr-link.ts). My PRs only. */
   ticket?: { id: string; link: string; stage?: string };
   /** The rows-backend "Review gate" comment, parsed (src/review-gate.ts). Absent for a draft and for a PR the gate has not reported on. */
