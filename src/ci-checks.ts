@@ -31,22 +31,35 @@ export const isActivelyRunning = (c: Json): boolean => isRunning(c) && !isQueued
 /** How long CI that is still running may hold a failure we already know about, counted from when it was first seen; a hung IN_PROGRESS check cannot hold it longer. */
 export const CI_HOLD_CAP_MS = 20 * 60_000;
 
-/** Whether checks are still running at the head that should hold a new failure: started ones only (queued checks and a fail-fast CANCELLED sibling, which is COMPLETED, never do). */
+/** Whether checks are still running at the head that should hold a new failure: started ones only (queued checks and any CANCELLED check, which is COMPLETED, never do). */
 export function checksRunning(data: Json, gates = HUMAN_GATES()): boolean {
   return contextsOf(data).some((c) => !isHumanGate(c, gates) && isActivelyRunning(c));
 }
 
 const PASSED_RUN = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
-/** CANCELLED is left out: a newer push cancels the old run, which is not a failure. */
+/** Real failures. CANCELLED is not one of them on its own: see failedAtHead. */
 export const FAILED_RUN = new Set(['FAILURE', 'TIMED_OUT', 'STARTUP_FAILURE']);
 export const FAILED_STATUS = new Set(['FAILURE', 'ERROR']);
 export const isPassed = (c: Json): boolean => (c?.__typename === 'StatusContext' ? c.state === 'SUCCESS' : c?.status === 'COMPLETED' && PASSED_RUN.has(String(c.conclusion ?? '')));
 export const isFailed = (c: Json): boolean => (c?.__typename === 'StatusContext' ? FAILED_STATUS.has(String(c.state)) : FAILED_RUN.has(String(c?.conclusion ?? '')));
+export const isCancelled = (c: Json): boolean => c?.__typename === 'CheckRun' && c.status === 'COMPLETED' && c.conclusion === 'CANCELLED';
+
+/**
+ * The checks at the head that count as failed. contextsOf reads only the head commit, so a run a newer push cancelled is never here.
+ * A CANCELLED check is a fail-fast sibling while a real failure exists at the head (left out: the real one is the item); with none it is
+ * a failure of its own (a job that hit its timeout-minutes, a runner cancel), which classifyFailure calls infra and the ledger reruns.
+ * rows-backend#2361 (Eric, Engineer chat t768u, Dec 13 2026 11:23 AM ET: "We should be dealing with canceled tests"): Flaky Test Check
+ * (Run 8) hit the 30-minute timeout and ended CANCELLED next to 14 green checks; leaving CANCELLED out stuck the PR in checks_missing.
+ */
+export function failedAtHead(cs: Json[]): Json[] {
+  const real = cs.filter(isFailed);
+  return real.length ? real : cs.filter(isCancelled);
+}
 
 /** The CI picture at the head: every check that is not a human gate. */
 export function ciState(data: Json, gates = HUMAN_GATES()): { failed: { name: string; conclusion: string; url: string }[]; running: string[]; /** running without the queued ones: the checks that can hold a failure (isActivelyRunning) */ active: string[]; queuedOnly: boolean; green: boolean; total: number } {
   const cs = contextsOf(data).filter((c) => !isHumanGate(c, gates));
-  const failed = cs.filter(isFailed).map((c) => ({ name: nameOf(c), conclusion: String(c.conclusion ?? c.state ?? ''), url: String(c.detailsUrl ?? c.targetUrl ?? '') }));
+  const failed = failedAtHead(cs).map((c) => ({ name: nameOf(c), conclusion: String(c.conclusion ?? c.state ?? ''), url: String(c.detailsUrl ?? c.targetUrl ?? '') }));
   const running = cs.filter(isRunning).map(nameOf);
   const queuedOnly = running.length > 0 && cs.filter(isRunning).every(isQueued);
   const active = cs.filter(isActivelyRunning).map(nameOf);

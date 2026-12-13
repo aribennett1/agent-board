@@ -17,7 +17,7 @@ import { reportFailure } from './failure-hook.ts';
 import { AUTHOR, TAKEN_OVER_AUTHORS, TAKEN_OVER_REPO } from './pr-authors.ts';
 import { BLOCKER_KINDS, FYI_BLOCKERS, githubBlockers, isBlockerKind, stuckDraftOf, type BlockerKind } from './pr-blockers.ts';
 import { checkItemKey, checkNameFromKey, itemKey as makeItemKey, unprovableKeys } from './item-keys.ts';
-import { checksRunning, CI_HOLD_CAP_MS, contextsOf, FAILED_RUN, FAILED_STATUS, isPassed } from './ci-checks.ts';
+import { checksRunning, CI_HOLD_CAP_MS, contextsOf, failedAtHead, isPassed } from './ci-checks.ts';
 import { reconcilePrWork, workDue, type PrWorkDeps } from './work-ledger.ts';
 import { qaRecordsOf } from './feed.ts';
 import { draftHeld } from './pr-blockers.ts';
@@ -223,11 +223,11 @@ export function eventsOf(pr: Json): Found[] {
     out.push({ ...base, kind: 'issue_comment', ext_id: String(c.url), author: c.author?.login ?? 'unknown', url: String(c.url), snippet: clip(c.body), created_at: c.createdAt ? String(c.createdAt) : undefined });
   }
   const sha = String(pr?.headRefOid ?? '');
-  for (const c of pr?.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? []) {
-    if (c?.__typename === 'CheckRun' && FAILED_RUN.has(c.conclusion)) {
+  for (const c of failedAtHead(pr?.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? [])) {
+    if (c?.__typename === 'CheckRun') {
       const url = String(c.detailsUrl ?? pr.url ?? '');
       out.push({ ...base, kind: 'failed_check', ext_id: `${sha}:${c.name}`, author: 'ci', url, snippet: `${c.name}: ${String(c.conclusion).toLowerCase()}`, check: String(c.name), sha, run: url });
-    } else if (c?.__typename === 'StatusContext' && FAILED_STATUS.has(c.state)) {
+    } else if (c?.__typename === 'StatusContext') {
       const url = String(c.targetUrl ?? pr.url ?? '');
       out.push({ ...base, kind: 'failed_check', ext_id: `${sha}:${c.context}`, author: 'ci', url, snippet: `${c.context}: ${String(c.state).toLowerCase()}`, check: String(c.context), sha, run: url });
     }

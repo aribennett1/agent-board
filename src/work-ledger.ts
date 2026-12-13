@@ -10,7 +10,7 @@ import { wakeBot, NOTICE_TAIL, etTime, type WakeEntry } from './bot-wake.ts';
 import { checkItemKey, itemKey as makeItemKey } from './item-keys.ts';
 import { blockerPlaceholderId } from './pr-comment-card.ts';
 import { openCardIds, writeCard } from './card-write.ts';
-import { ciState, CI_HOLD_CAP_MS, classifyFailure, contextsOf, failureFingerprint, isPassed, isRunning, runIdOf } from './ci-checks.ts';
+import { ciState, CI_HOLD_CAP_MS, classifyFailure, contextsOf, failureFingerprint, isActivelyRunning, isPassed, isRunning, runIdOf } from './ci-checks.ts';
 import { DEFAULT_BRANCHES } from './my-pr-status.ts';
 import { ghRun } from './gh.ts';
 import { defaultJobs, JOB_MAX_MS, type Job, type JobRunner } from './work-jobs.ts';
@@ -487,6 +487,15 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
       if ((d.reruns ?? 0) >= MAX_INFRA_RERUNS) {
         // Failed again after its rerun: an infra problem no code change fixes. Consolidated below by fingerprint.
         setWork(db, id, { kind: 'infra_check', owner: 'script', state: 'waiting', waiting_on: 'infra_escalation' }, 'infra_rerun_failed_again', at);
+        continue;
+      }
+      // Wait for CI at the head first, as a code failure is held (checkRunningNow below), and always while the check's own run still has a job
+      // started: GitHub refuses to rerun a run in progress, and a refusal would hand an infra failure to Engineer (a CANCELLED Run 8 that hit its
+      // timeout while other Flaky Test Check runs still ran, rows-backend#2361).
+      const ownRunBusy = !!runId && contexts.some((c) => isActivelyRunning(c) && runIdOf(String(c?.detailsUrl ?? c?.targetUrl ?? '')) === runId);
+      if (ownRunBusy || (ci.active.length > 0 && now.getTime() - Date.parse(w.first_seen_at) < CI_HOLD_CAP_MS)) {
+        setWork(db, id, { owner: 'script', state: 'waiting', waiting_on: 'ci_running' }, 'infra_rerun_after_ci', at);
+        out.waiting.push(id);
         continue;
       }
       if (!quiet && runId) {
