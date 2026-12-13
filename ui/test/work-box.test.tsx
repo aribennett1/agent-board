@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { TaskTable } from "../src/TaskTable";
 import { workStages } from "../src/workStages";
@@ -134,5 +134,36 @@ describe("php-check failures on a car", () => {
     const items = workStages([bot({})], [j], NOW).find((s) => s.stage === "php_check")!.items;
     expect(items[0].fails).toBe("3 fails");
     expect(items[0].title).toContain(LAST);
+  });
+});
+
+describe("legend (Eric t1292u: 'Add a little ? in a cicle ledged with this')", () => {
+  it("a ? button in the box toggles the legend; Escape and a click outside close it", () => {
+    const { container } = render(<TaskTable rows={[]} bots={[bot({ live: [run(2441, 9)] })]} now={NOW} />);
+    const btn = screen.getByRole("button", { name: "Work box legend" });
+    expect(btn.textContent).toBe("?");
+    expect(btn.getAttribute("title")).toBe("Legend");
+    expect(container.querySelector(".work-box")!.contains(btn)).toBe(true);
+    expect(container.querySelector(".wb-legend-pop")).toBeNull();
+    fireEvent.click(btn);
+    const pop = container.querySelector(".wb-legend-pop")!;
+    expect(btn.getAttribute("aria-expanded")).toBe("true");
+    expect(pop.textContent).toContain("Left to right: running php-check → queued #1, #2, #3 → active coding runs.");
+    expect([...pop.querySelectorAll("[data-tone]")].map((r) => [r.getAttribute("data-tone"), r.textContent])).toEqual([
+      ["running", "Amber (pulsing dot): Running php-check"], ["queued", "Blue (#N): Queued for php-check, in order"], ["coding", "Green: Active coding run"],
+      ["stalled", "Red: Stalled pickup (over 30m)"], ["handed", "Slate: Handed off (fresh wake)"],
+    ]);
+    expect(pop.querySelectorAll(".wb-legend-row .wb-car-dot").length).toBe(5);
+    expect(pop.textContent).toContain("Consecutive php-check failures. Hover any car for its last failure.");
+    fireEvent.click(btn);
+    expect(container.querySelector(".wb-legend-pop")).toBeNull();
+    fireEvent.click(btn);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(container.querySelector(".wb-legend-pop")).toBeNull();
+    fireEvent.click(btn);
+    fireEvent.mouseDown(container.querySelector(".wb-legend-pop")!);
+    expect(container.querySelector(".wb-legend-pop")).not.toBeNull();
+    fireEvent.mouseDown(document.body);
+    expect(container.querySelector(".wb-legend-pop")).toBeNull();
   });
 });

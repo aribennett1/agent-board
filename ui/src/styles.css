@@ -3927,5 +3927,15 @@ a.wb-car:hover { background: color-mix(in srgb, var(--car) 24%, transparent); }
 .wb-car-detail { color: var(--muted); font-weight: 400; }
 .wb-badge { padding: 0 6px; border-radius: 999px; background: var(--car); color: var(--bg); font-size: 11px; font-weight: 700; line-height: 16px; }
 .wb-fails { padding: 0 6px; border-radius: 999px; border: 1px solid var(--car-red); background: color-mix(in srgb, var(--car-red) 18%, transparent); color: var(--car-red); font-size: 11px; font-weight: 700; line-height: 16px; }
+.work-box { position: relative; padding-right: 30px; }
+.wb-legend { position: absolute; top: 5px; right: 8px; }
+.wb-legend-btn { width: 16px; height: 16px; padding: 0; border: 1px solid var(--faint); border-radius: 50%; background: transparent; color: var(--quiet); font-size: 10px; font-weight: 700; line-height: 14px; text-align: center; cursor: pointer; }
+.wb-legend-btn:hover, .wb-legend-btn:focus-visible, .wb-legend-btn[aria-expanded="true"] { color: var(--text); border-color: var(--text); }
+.wb-legend-pop { position: absolute; top: 22px; right: 0; z-index: 30; display: flex; flex-direction: column; gap: 3px; width: 300px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--header); color: var(--text); box-shadow: 0 8px 24px rgba(0, 0, 0, .35); font-size: 12px; line-height: 18px; white-space: normal; }
+.wb-legend-h { margin-top: 4px; font-weight: 700; }
+.wb-legend-h:first-child { margin-top: 0; }
+.wb-legend-p { color: var(--muted); }
+.wb-legend-row { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+.wb-legend-row strong { color: var(--text); font-weight: 600; }
 @media (prefers-reduced-motion: reduce) { .wb-car-dot { animation: none !important; } }
 @media (prefers-reduced-motion: reduce) { .wb-dot { animation: none !important; } }

@@ -1,10 +1,13 @@
-import { Fragment } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import type { BotStatus } from "./data/types";
 import type { PhpCheckQueue } from "./phpCheck";
-import { workStages, type StageItem } from "./workStages";
+import { CAR_TONES, TRAIN_ORDER, failsText, workStages, type CarTone, type StageItem } from "./workStages";
 
 // The one Engineer box at the top of In flight: what is being fixed, what is in php-check, and what was handed off but not started, each PR
 // once (workStages.ts). Fixing and php-check read as a train, cars in queue order joined by arrows; a car's colour is its state (CSS .wb-car-*).
+
+/** A car's colour classes, shared by the cars and the legend swatches. */
+const toneClass = (tone: CarTone): string => `wb-car-${tone}`;
 
 function Car({ it }: { it: StageItem }) {
   const inner = (
@@ -16,10 +19,41 @@ function Car({ it }: { it: StageItem }) {
       {it.fails && <span className="wb-fails">{it.fails}</span>}
     </>
   );
-  const cls = `wb-car wb-car-${it.tone}`;
+  const cls = `wb-car ${toneClass(it.tone)}`;
   return it.link && /^https?:\/\//.test(it.link)
     ? <a className={cls} href={it.link} target="_blank" rel="noopener noreferrer" title={it.title} data-tone={it.tone} data-stalled={it.stalled || undefined}>{inner}</a>
     : <span className={cls} title={it.title} data-tone={it.tone} data-stalled={it.stalled || undefined}>{inner}</span>;
+}
+
+/** The ? in the box's corner: a click toggles the legend; Escape or a click outside closes it. */
+function Legend() {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const key = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    const down = (e: MouseEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false); };
+    document.addEventListener("keydown", key);
+    document.addEventListener("mousedown", down);
+    return () => { document.removeEventListener("keydown", key); document.removeEventListener("mousedown", down); };
+  }, [open]);
+  return (
+    <span className="wb-legend" ref={ref}>
+      <button type="button" className="wb-legend-btn" aria-label="Work box legend" title="Legend" aria-expanded={open} onClick={() => setOpen((o) => !o)}>?</button>
+      {open && (
+        <span className="wb-legend-pop" role="dialog" aria-label="Legend">
+          <span className="wb-legend-h">Train order</span>
+          <span className="wb-legend-p">{TRAIN_ORDER}</span>
+          <span className="wb-legend-h">Colors</span>
+          {CAR_TONES.map((t) => (
+            <span key={t.tone} className={`wb-legend-row ${toneClass(t.tone)}`} data-tone={t.tone}><span className="wb-car-dot" aria-hidden="true" /><strong>{t.color}:</strong> {t.meaning}</span>
+          ))}
+          <span className="wb-legend-h">N fails</span>
+          <span className="wb-legend-row"><span className="wb-fails">{failsText(2)}</span> Consecutive php-check failures. Hover any car for its last failure.</span>
+        </span>
+      )}
+    </span>
+  );
 }
 
 export function WorkBox({ bots = [], queue, now }: { bots?: readonly BotStatus[]; queue?: PhpCheckQueue | null; now: number }) {
@@ -27,6 +61,7 @@ export function WorkBox({ bots = [], queue, now }: { bots?: readonly BotStatus[]
   if (!stages.length) return null;
   return (
     <div className="work-box" role="status" aria-label="Engineer right now">
+      <Legend />
       {stages.map((s) => (
         <div key={s.stage} className={["wb-row", `wb-${s.stage.replace("_", "-")}`, s.running ? "wb-running" : "", s.stalled ? "wb-stalled" : ""].filter(Boolean).join(" ")} data-stage={s.stage}>
           <span className="wb-head"><span className="wb-dot" aria-hidden="true" />{s.label} <span className="wb-n">{s.items.length}</span></span>

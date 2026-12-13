@@ -14,6 +14,16 @@ import type { PhpCheckHistory, PhpCheckJob } from "./phpCheck";
 export type StageKind = "fixing" | "php_check" | "handed";
 /** running: the php-check job running now; queued: waiting in php-check; coding: a live run not in php-check; handed / stalled: woken, no run yet. */
 export type CarTone = "running" | "queued" | "coding" | "handed" | "stalled";
+/** Each tone's colour and meaning, in the order the legend lists them: the one place the box's colours are named (CSS .wb-car-<tone> paints them). */
+export const CAR_TONES: readonly { tone: CarTone; color: string; meaning: string }[] = [
+  { tone: "running", color: "Amber (pulsing dot)", meaning: "Running php-check" },
+  { tone: "queued", color: "Blue (#N)", meaning: "Queued for php-check, in order" },
+  { tone: "coding", color: "Green", meaning: "Active coding run" },
+  { tone: "stalled", color: "Red", meaning: "Stalled pickup (over 30m)" },
+  { tone: "handed", color: "Slate", meaning: "Handed off (fresh wake)" },
+];
+/** The left-to-right order of a train, in words. */
+export const TRAIN_ORDER = "Left to right: running php-check → queued #1, #2, #3 → active coding runs.";
 export type StageItem = {
   key: string;
   /** "#2441", "ROWS-6810". */
@@ -47,7 +57,9 @@ const failuresOf = (r: LiveRunInfo, j: PhpCheckJob | undefined, history: readonl
   return { n: j?.recent_failures ?? h?.recent_failures ?? 0, last: j?.last_failure ?? h?.last_failure ?? null };
 };
 
-const failsBadge = (n: number, elapsedMs: number): string | null => (n >= 2 || (n >= 1 && elapsedMs > SLOW_RUN_MS) ? `${n} fail${n === 1 ? "" : "s"}` : null);
+/** "1 fail", "6 fails": the words on a car's fails badge. */
+export const failsText = (n: number): string => `${n} fail${n === 1 ? "" : "s"}`;
+const failsBadge = (n: number, elapsedMs: number): string | null => (n >= 2 || (n >= 1 && elapsedMs > SLOW_RUN_MS) ? failsText(n) : null);
 const withLast = (title: string, last: string | null): string => (last ? `${title}\nLast php-check failure: ${last}` : title);
 
 const jobDetail = (j: PhpCheckJob, now: number): string => {
