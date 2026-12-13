@@ -11,6 +11,10 @@
 //   watches the thread), slack_error {message, at, maybe_posted?} on failure (the card stays open and answerable).
 // - not_in_channel: the board joins the channel as Eric (conversations.join) and retries the post once. A failed join is shown with Slack's exact
 //   reason (not_in_channel (auto-join failed: missing_scope)); at most one join and one retry per Send (Eric, dr eggbot chat t120u, Dec 12 2026 9:37 PM ET).
+//   When the join fails, the board raises <card id>-slack-join: a slack_draft card with the same channel, thread and approved text that asks Eric
+//   to join the channel himself and tap Send to Slack (the normal Send path), or Don't send. The original card is superseded by it, so the
+//   background retry never posts it a second time. A failing Send on the join card leaves it open with the error (Eric, dr eggbot chat t125u,
+//   Dec 12 2026 9:47 PM ET: 'put up another card saying that I should manually join the channel, then try again').
 // - Success returns the notice for the bot (slack.sent): already posted as Eric, with the permalink, and not to be posted again.
 
 import { approvedFor, changedAfterApproval, dueRetries, markAttempt } from './message-approval.ts';
@@ -19,6 +23,8 @@ import { errText } from './gh.ts';
 import { hydrateRows } from './review-rows.ts';
 import { SLACK_PREFIX, isSlackDraft } from './slack-draft.ts';
 import { reportFailure } from './failure-hook.ts';
+import { cardEverExisted, forgetClosedCard, openCard, settleCards, writeCard as writeScriptCard } from './card-write.ts';
+import type { BoardBot } from '../ui/src/raisedBy.ts';
 
 type Json = Record<string, any>;
 
@@ -65,6 +71,21 @@ export const NO_TOKEN = 'Slack Send is off: SLACK_USER_TOKEN is not set';
 export function withPrefix(text: string): string {
   const t = text.trim();
   return t.startsWith(SLACK_PREFIX) ? t : `${SLACK_PREFIX}\n\n${t}`;
+}
+
+/** The join card's id is the original's plus this suffix, so it keeps the author's id prefix (raise-core). */
+export const JOIN_CARD_SUFFIX = '-slack-join';
+const JOIN_FAILED = /^Slack refused it: not_in_channel \((?:auto-join failed: ([^)]*)|after auto-joining the channel)\)/;
+
+/** Why the board could not get Eric into the channel, in plain words. */
+function joinReason(error: string): string | null {
+  const m = JOIN_FAILED.exec(error);
+  if (!m) return null;
+  const code = m[1];
+  if (code === undefined) return 'Slack still said you are not in the channel after the board joined it';
+  if (code === 'missing_scope') return 'the Slack token is missing the channels:write scope, so it cannot join channels (missing_scope)';
+  if (code === 'method_not_supported_for_channel_type') return 'it is a private channel, so someone in it has to invite you (method_not_supported_for_channel_type)';
+  return `Slack refused the join: ${code}`;
 }
 
 export type SendOutcome =
@@ -142,6 +163,36 @@ export function makeSlackSend(deps: SlackSendDeps) {
     const m = (Array.isArray(j.messages) ? j.messages : []).find((x: Json) => x?.user === user && typeof x.ts === 'string' && x.ts !== threadTs && same(x));
     return m ? { ts: m.ts } : null;
   }
+  /**
+   * After a failed auto-join: raises <id>-slack-join (once per original card; an open one is reused) and supersedes the original with it.
+   * Returns the join card id, or null when this is not a join failure, the card is already a join card, or the raise was refused.
+   */
+  function raiseJoinCard(card: Json, text: string, error: string): string | null {
+    const reason = joinReason(error);
+    if (!reason || String(card.id).endsWith(JOIN_CARD_SUFFIX)) return null;
+    const id = card.id + JOIN_CARD_SUFFIX;
+    const at = now();
+    if (!openCard(deps.db, id)) {
+      if (cardEverExisted(deps.db, id)) forgetClosedCard(deps.db, id, at);
+      const name = String(card.slack.channel ?? '').trim();
+      const chan = name ? `${name.startsWith('#') ? name : '#' + name} (${card.slack.channel_id})` : String(card.slack.channel_id);
+      const short = name ? (name.startsWith('#') ? name : '#' + name) : String(card.slack.channel_id);
+      const thread = typeof card.slack.thread_ts === 'string' && card.slack.thread_ts ? card.slack.thread_ts : undefined;
+      const r = writeScriptCard(deps.db, {
+        id, kind: 'slack_draft', raised_by: (typeof card.raised_by === 'string' ? card.raised_by : 'Grok Bot') as BoardBot, priority: 'medium',
+        title: `Join ${short} in Slack, then send again`,
+        context: `Your Slack message to ${chan} didn't go out: you're not in that channel, and the board couldn't join it for you because ${reason}.`,
+        question: `Join ${short} in Slack yourself, then tap Send to Slack to try again?`,
+        what_happens_after: `Send to Slack posts the message below as you${thread ? ' in the same thread' : ''}. If you're still not in the channel, the error shows here and this card stays open. Don't send drops it.`,
+        slack: { channel_id: String(card.slack.channel_id), channel: short, text, ...(thread ? { thread_ts: thread } : {}), ...(typeof card.slack.permalink === 'string' && card.slack.permalink ? { permalink: card.slack.permalink } : {}) },
+        ...(typeof card.group === 'string' && card.group ? { group: card.group } : {}),
+        ...(typeof card.card_ref === 'string' && card.card_ref ? { card_ref: card.card_ref } : {}),
+      }, at);
+      if (!r.ok) { void reportFailure(deps.db, { kind: 'slack-send', ref: id, error: `join card not raised: ${r.reason}${r.detail ? ` (${r.detail})` : ''}` }); return null; }
+    }
+    settleCards(deps.db, [String(card.id)], { by: id }, at);
+    return id;
+  }
   const writeCard = (args: string[]) => deps.runAb(args).then((r) => r.code === 0, () => false);
 
   /** Posts the answer's text for a Send on a slack_draft card. Never throws. */
@@ -188,8 +239,9 @@ export function makeSlackSend(deps: SlackSendDeps) {
         const msg = f.maybePosted ? `${f.message}. It may have been posted; tap Send again and the board will check Slack first.` : f.message;
         markAttempt(deps.db, appr.id, { ok: false, error: msg });
         await writeCard(['slack-error', cardId, '--message', msg, ...(f.maybePosted ? ['--maybe-posted'] : [])]);
+        const joinCard = f.maybePosted ? null : raiseJoinCard(card, text, f.message);
         void reportFailure(deps.db, { kind: 'slack-send', ref: cardId, error: msg });
-        return { ok: false, error: msg };
+        return { ok: false, error: joinCard ? `${msg}. Join the channel in Slack, then tap Send to Slack on card ${joinCard}.` : msg };
       }
     } catch (e) {
       return { ok: false, error: errText(e) };

@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { lintRaise, sqlBoardIO, writeLog, writeRaise } from './raise-core.ts';
 import type { BoardBot } from '../ui/src/raisedBy.ts';
+import type { SlackDraftFields } from './slack-draft.ts';
 
 // The cards the SCRIPT writes (the stuck-item card to Eric from Grok Bot in src/rewake.ts, the placeholder card for a new PR comment in
 // src/pr-comment-card.ts). Nothing is re-implemented here: the field rules, the lifecycle and the atomic board write are `ab raise`'s own
@@ -25,7 +26,9 @@ export type NewCard = {
   /** Head commit the card is about (7-40 hex): a card for an older head is stale. */
   sha?: string;
   /** 'statement': a card that needs no answer and is never on Eric's turn. A bot's re-raise of the id (no kind) turns it into a normal card. */
-  kind?: 'statement';
+  kind?: 'statement' | 'slack_draft';
+  /** With kind slack_draft: the message, channel and thread its Send to Slack posts (src/slack-send.ts). */
+  slack?: SlackDraftFields;
   /** 'quick': a card whose answer is a simple go / no-go (no diagram rule); left out, a decision. */
   tier?: 'quick' | 'decision';
 };
@@ -42,7 +45,7 @@ export function cardEverExisted(db: DatabaseSync, id: string): boolean {
 /** Writes the card exactly like `ab raise` would. A new id creates it; an id already on the board is `exists` unless `replace` re-raises it. */
 export function writeCard(db: DatabaseSync, card: NewCard, now: Date, opts: { replace?: boolean } = {}): WriteResult {
   const d: Json = { ...card, title: card.title.trim(), options: card.options ?? [], card_ref: card.card_ref ?? null };
-  if (d.kind !== 'statement') delete d.kind;
+  if (d.kind !== 'statement' && d.kind !== 'slack_draft') delete d.kind;
   const bad = lintRaise(d, 'raise', { statement: d.kind === 'statement' });
   if (bad) return { ok: false, reason: 'invalid', detail: bad.msg };
   const io = sqlBoardIO(db, { now: () => now });

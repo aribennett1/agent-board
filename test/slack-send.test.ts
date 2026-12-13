@@ -224,22 +224,75 @@ test('not_in_channel: joins the channel, retries the post once, and succeeds', a
   assert.equal(e.bot[0].event, 'slack.sent');
 });
 
-for (const joinError of ['missing_scope', 'method_not_supported_for_channel_type']) {
-  test(`not_in_channel with a failed join (${joinError}) shows the join error and does not retry the post`, async () => {
-    const s = mockSlack({
-      fail: (c) => (c.method === 'conversations.join' ? { ok: false, error: joinError } : c.method === 'chat.postMessage' ? { ok: false, error: 'not_in_channel' } : null),
-    });
-    const e = setup({ slack: s });
+const JOIN_ID = 'planner-rows-9001-slack-slack-join';
+const joinFails = (joinError: string, postOk: () => boolean = () => false) => mockSlack({
+  fail: (c) => (c.method === 'conversations.join' ? { ok: false, error: joinError } : c.method === 'chat.postMessage' && !postOk() ? { ok: false, error: 'not_in_channel' } : null),
+});
+const byId = (e: ReturnType<typeof setup>, id: string) => e.stored().decisions.find((d: Json) => d.id === id);
+
+for (const [joinError, why] of [['missing_scope', /channels:write scope/], ['method_not_supported_for_channel_type', /private channel/]] as const) {
+  test(`not_in_channel with a failed join (${joinError}): no retry, the exact join error, and a join card with the channel, the approved text, Send and Don't send`, async () => {
+    const s = joinFails(joinError);
+    const e = setup({ slack: s, card: card({}, { channel: '#documents', thread_ts: THREAD }) });
     const r = await e.tap(EDITED, { client_id: 'c-1' });
     assert.equal(r.status, 422);
     const msg = `Slack refused it: not_in_channel (auto-join failed: ${joinError})`;
-    assert.equal((await r.json()).message, msg);
-    assert.equal(e.cardNow().slack_error.message, msg);
+    assert.equal((await r.json()).message, `${msg}. Join the channel in Slack, then tap Send to Slack on card ${JOIN_ID}.`);
+    assert.equal(byId(e, 'planner-rows-9001-slack').slack_error.message, msg);
+    assert.equal(byId(e, 'planner-rows-9001-slack').superseded_by, JOIN_ID, 'the background retry never posts the original again');
     assert.equal(s.calls.filter((c) => c.method === 'conversations.join').length, 1);
     assert.equal(s.posts().length, 1, 'no retry after a failed join');
     assert.equal(e.bot.length, 0);
+    const j = byId(e, JOIN_ID);
+    assert.equal(j.kind, 'slack_draft', 'a slack_draft card: Send to Slack and Don\'t send are its buttons');
+    assert.deepEqual(j.options, []);
+    assert.equal(j.raised_by, 'Planner');
+    assert.equal(j.slack.channel, '#documents');
+    assert.equal(j.slack.channel_id, 'C01234567');
+    assert.equal(j.slack.thread_ts, THREAD);
+    assert.equal(j.slack.text, EDITED, 'the exact approved text');
+    assert.match(j.title, /Join #documents in Slack/);
+    assert.match(j.context, /#documents \(C01234567\)/);
+    assert.match(j.context, why);
+    assert.equal(j.answer, undefined);
   });
 }
+
+test('the join card: Send retries with the approved text, stays open with the error while he is not in, and posts once he joined', async () => {
+  let joined = false;
+  const s = joinFails('missing_scope', () => joined);
+  const e = setup({ slack: s, card: card({}, { channel: '#documents' }) });
+  assert.equal((await e.tap(EDITED, { client_id: 'c-1' })).status, 422);
+  const tapJoin = (cid: string) => e.tap(EDITED, { decision_id: JOIN_ID, client_id: cid });
+  const still = await tapJoin('c-2');
+  assert.equal(still.status, 422);
+  assert.equal((await still.json()).message, 'Slack refused it: not_in_channel (auto-join failed: missing_scope)', 'no second join card for the join card');
+  assert.equal(byId(e, JOIN_ID).answer, undefined, 'stays open for another tap');
+  assert.equal(e.stored().decisions.filter((d: Json) => String(d.id).endsWith('-slack-join')).length, 1);
+  joined = true;
+  const ok = await tapJoin('c-3');
+  assert.equal(ok.status, 200);
+  const last = s.posts().at(-1)!;
+  assert.equal(last.params.markdown_text, EDITED);
+  assert.equal(last.params.channel, 'C01234567');
+  const j = byId(e, JOIN_ID);
+  assert.equal(j.slack_posted.via, 'board');
+  assert.equal(j.answer.action, 'send');
+  assert.equal(j.slack_error, undefined);
+  assert.equal(e.bot.filter((p) => p.event === 'slack.sent').length, 1);
+  assert.equal(e.bot[0].to_bot, 'Planner');
+});
+
+test("the join card: Don't send closes it without posting", async () => {
+  const s = joinFails('missing_scope');
+  const e = setup({ slack: s });
+  await e.tap(EDITED, { client_id: 'c-1' });
+  const before = s.posts().length;
+  const r = await e.tap(null, { decision_id: JOIN_ID, action: 'decline', answer: 'decline', answer_label: "Don't send", client_id: 'c-2' });
+  assert.equal(r.status, 200);
+  assert.equal(s.posts().length, before);
+  assert.equal(byId(e, JOIN_ID).answer.action, 'decline');
+});
 
 test('not_in_channel again after joining shows the retry error and stops (one join, one retry)', async () => {
   const s = mockSlack({
@@ -248,7 +301,8 @@ test('not_in_channel again after joining shows the retry error and stops (one jo
   const e = setup({ slack: s });
   const r = await e.tap(EDITED, { client_id: 'c-1' });
   assert.equal(r.status, 422);
-  assert.equal((await r.json()).message, 'Slack refused it: not_in_channel (after auto-joining the channel)');
+  assert.equal((await r.json()).message, 'Slack refused it: not_in_channel (after auto-joining the channel). Join the channel in Slack, then tap Send to Slack on card planner-rows-9001-slack-slack-join.');
+  assert.match(byId(e, 'planner-rows-9001-slack-slack-join').context, /still said you are not in the channel/);
   assert.equal(s.calls.filter((c) => c.method === 'conversations.join').length, 1);
   assert.equal(s.posts().length, 2);
 });
@@ -259,6 +313,7 @@ test('another Slack error (channel_not_found) never tries to join', async () => 
   assert.equal((await e.tap()).status, 422);
   assert.equal(s.calls.filter((c) => c.method === 'conversations.join').length, 0);
   assert.equal(s.posts().length, 1);
+  assert.equal(e.stored().decisions.some((d: Json) => String(d.id).endsWith('-slack-join')), false, 'no join card');
 });
 
 test('an HTTP error from Slack fails the same way', async () => {
