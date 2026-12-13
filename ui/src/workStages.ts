@@ -1,5 +1,5 @@
 import { clockET, shortElapsed, type BlockedItem, type HandedItem, type LiveRunInfo } from "./liveWork";
-import type { PhpCheckHistory, PhpCheckJob } from "./phpCheck";
+import type { PhpCheckHistory, PhpCheckJob, PhpCheckSlots } from "./phpCheck";
 
 // The Engineer box at the top of In flight (Eric, Dec 12 2026, t1281u-t1283u: "really they should be combined", "DRY pills", "can I see how
 // long things are taking?"; t1286u: "make it like a train or chain - clear what the order is. Use colors"). One box, grouped by stage; each PR
@@ -69,13 +69,19 @@ const jobDetail = (j: PhpCheckJob, now: number): string => {
   if (j.status === "running") return `php-check ${j.step ?? "running"}${e ? ` (${e})` : ""}`;
   return `waiting${e ? ` ${e}` : ""}`;
 };
+/** Queue wait vs run time for a car tooltip: "; waited 3m, running 1m". */
+const jobTimes = (j: PhpCheckJob, now: number): string => {
+  const c = j.created_at ? Date.parse(j.created_at) : NaN, s = j.started_at ? Date.parse(j.started_at) : NaN;
+  if (Number.isNaN(c)) return "";
+  return Number.isNaN(s) ? "; waiting " + shortElapsed(now - c) : "; waited " + shortElapsed(s - c) + ", running " + shortElapsed(now - s);
+};
 const jobBadge = (j: PhpCheckJob): string => (j.status === "running" ? "running" : `#${j.position ?? 1}`);
 const jobTone = (j: PhpCheckJob): CarTone => (j.status === "running" ? "running" : "queued");
 
 /** Train order: the running job, then the queue by place, then the rest (rank by elapsed, longest first). Stable. */
 const trainRank = (j: PhpCheckJob | undefined, elapsed: number): number => (!j ? 1e6 - elapsed / 60_000 : j.status === "running" ? 0 : j.position ?? 1);
 
-export function workStages(bots: readonly BotLike[], jobs: readonly PhpCheckJob[], now: number, history: readonly PhpCheckHistory[] = []): Stage[] {
+export function workStages(bots: readonly BotLike[], jobs: readonly PhpCheckJob[], now: number, history: readonly PhpCheckHistory[] = [], slots?: PhpCheckSlots | null): Stage[] {
   const who = (bot: string) => (bot === "Engineer" ? "" : `${bot}: `);
   const folded = new Set<number>();
   const fixingPrs = new Set<number>();
@@ -90,7 +96,7 @@ export function workStages(bots: readonly BotLike[], jobs: readonly PhpCheckJob[
     const item: StageItem = {
       key: `run:${r.launch_id}`, name: `${who(b.bot)}${name}`, badge: j ? jobBadge(j) : null, detail: [age, ...(j ? [jobDetail(j, now)] : [])].join(" · "),
       fails: failsBadge(f.n, ms), tone: j ? jobTone(j) : "coding", link: r.link,
-      title: withLast(`${b.bot} fixing ${name}${r.title ? ` ${r.title}` : ""} since ${clockET(r.since, now)}${j ? `; php-check ${j.status === "running" ? "running" : `#${j.position ?? 1} in queue`}` : ""}`, f.last),
+      title: withLast(`${b.bot} fixing ${name}${r.title ? ` ${r.title}` : ""} since ${clockET(r.since, now)}${j ? `; php-check ${j.status === "running" ? "running" : `#${j.position ?? 1} in queue`}${jobTimes(j, now)}` : ""}`, f.last),
     };
     return { item, rank: trainRank(j, ms) };
   })).sort((a, b) => a.rank - b.rank).map((x) => x.item);
@@ -101,7 +107,7 @@ export function workStages(bots: readonly BotLike[], jobs: readonly PhpCheckJob[
     const ms = j.since ? now - Date.parse(j.since) : 0;
     return {
       key: `php:${j.id}`, name: j.key, badge: jobBadge(j), detail: jobDetail(j, now), fails: failsBadge(j.recent_failures ?? 0, ms), tone: jobTone(j), link: null,
-      title: withLast(j.status === "running" ? `php-check running ${j.key} since ${j.since ? clockET(j.since, now) : "?"}` : `php-check: ${j.key} #${j.position ?? 1} in queue, waiting since ${j.since ? clockET(j.since, now) : "?"}`, j.last_failure ?? null),
+      title: withLast((j.status === "running" ? `php-check running ${j.key} since ${j.since ? clockET(j.since, now) : "?"}` : `php-check: ${j.key} #${j.position ?? 1} in queue, waiting since ${j.since ? clockET(j.since, now) : "?"}`) + jobTimes(j, now), j.last_failure ?? null),
     };
   });
   // Blocked (t1298u): stopped runs with uncommitted work or a refused launch; a PR or ticket already fixing or in php-check is shown there instead.
@@ -120,7 +126,7 @@ export function workStages(bots: readonly BotLike[], jobs: readonly PhpCheckJob[
   }))).sort((a, b) => Number(!!b.stalled) - Number(!!a.stalled));
   const out: Stage[] = [];
   if (fixing.length) out.push({ stage: "fixing", label: "Fixing", items: fixing, train: true });
-  if (php.length) out.push({ stage: "php_check", label: "php-check", items: php, train: true, running: phpJobs.some((j) => j.status === "running") });
+  if (php.length) out.push({ stage: "php_check", label: slots ? "php-check " + slots.occupied + "/" + slots.configured + " slots" : "php-check", items: php, train: true, running: phpJobs.some((j) => j.status === "running") });
   if (blocked.length) out.push({ stage: "blocked", label: "Blocked", items: blocked, train: false });
   if (handed.length) out.push({ stage: "handed", label: "Handed off", items: handed, train: false, stalled: handed.some((h) => h.stalled) });
   return out;

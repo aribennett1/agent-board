@@ -57,7 +57,7 @@ function Legend() {
 }
 
 export function WorkBox({ bots = [], queue, now }: { bots?: readonly BotStatus[]; queue?: PhpCheckQueue | null; now: number }) {
-  const stages = workStages(bots, queue?.jobs ?? [], now, queue?.history ?? []);
+  const stages = workStages(bots, queue?.jobs ?? [], now, queue?.history ?? [], queue?.slots);
   if (!stages.length) return null;
   return (
     <div className="work-box" role="status" aria-label="Engineer right now">

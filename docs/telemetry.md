@@ -177,10 +177,16 @@ Rows in the same `events` table (exported hourly and snapshotted like every othe
 | Kind | Written by | Meaning |
 | --- | --- | --- |
 | `php_check.request` | php-check enqueue | every request; `outcome` = origin: `pre_commit`, `mini_ci`, `claude_explicit` (claude-php-check), `cli`; `meta.launch_id` |
-| `php_check.reuse` | php-check --reuse | `hit` (reused job id) or `miss` with `meta.invalidated_by` ⊆ content, deps, config, env, tool (or no_passed_job / legacy_fingerprint) |
+| `php_check.reuse` | php-check enqueue (Eric, Dec 13 2026, t1304u) | `hit` = every candidate file has a passing per-file receipt for every stage, nothing queued; `miss` = files need work; or `attached` to a running job with the same inputs fingerprint |
 | `php_check.job` | runner (existing) | `metrics.queue_wait_ms` = queue latency |
 | `php_check.preflight` | runner, before steps | ok / provisioned / failed, `meta.failures` causes, `meta.provisioned` actions |
 | `php_check.result` | runner | `outcome` = passed / code_failure / infra_failure / timeout / unknown_failure, `meta.cause`, `meta.evidence`, `metrics.infra_lost_ms`, `metrics.attempt` |
+| `php_check.scope` | runner, after planning | `outcome` = initial / incremental / failed_retry; `meta.basis` = unpushed+dirty (never the PR merge base); per stage `meta.<stage>_selected` / `_reused` counts and `meta.<stage>_reasons` ("reason:n"); reasons: no_receipt, previous_failure, content_changed, inputs_changed:<parts> |
+| `php_check.receipt` | runner, per stage | `meta.files` "path@sha reason" for the files the stage ran, `meta.stage_fp` (pint: config+deps+tool; phpstan: neon+deps+tool; tests: phpunit/.env+deps+test infra+env+tool) |
+| `php_check.test_files` | runner, after Pest | `meta.files` "path|status|ms|reason|failure_fp|same_failure"; an unattributable failure marks the whole selected set failed |
+| `php_check.slot` | runner loop | acquire / release with `meta.slot`, `metrics.held_ms`, `metrics.cpu_busy_pct`; job timing splits queue_wait, prep, scope, startup, pint, phpstan, testdb, tests, persist |
+| `gh.read_cache` | board `src/gh.ts` once a minute | hits, misses, inflight_joins, backoff_skips, failures for the shared gh read cache (TTL `AB_GH_READ_TTL_MS`, default 20 s; writes invalidate it) |
+| `work.dispatch_outcome` | work ledger, once per dispatch | `outcome` = changed / unchanged / pending_continuation; `meta.state_hash`, `prev_state_hash`, `state_changed`. A second redispatch with no state change escalates as unchanged_after_redispatch instead of waking again |
 | `php_check.recovery` | runner after infra failure, breaker | retrying / no_change / still_broken / recovered / healthy, attempts, duration |
 | `php_check.circuit` | breaker | `open`: a request refused because the last job was infra_failure and the env is still broken |
 | `php_check.interface` / `php_check.denied` | claude-php-check | allowed command, or denied with `meta.reason` (also a flow `rework.failed_or_rejected_operation`, cause php_check_interface_denied) |
