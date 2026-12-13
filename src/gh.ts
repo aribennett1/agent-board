@@ -48,9 +48,73 @@ export async function retryTransientRead<T>(fn: () => Promise<T>, delaysMs: numb
   }
 }
 
-/** Runs `gh <args>` and returns stdout. Read-only callers only; retries transient network errors; rejects with the first line of stderr. */
+
+// Shared read cache (Eric t1304u, Dec 13 2026: 2,378 gh calls in 36 minutes, 83.6% identical to the previous matching call). Every watcher in this
+// process reads through ghRun, so one short-lived cache keyed by the exact argv serves them all: a fresh entry is a hit, an identical call already
+// in flight is joined (dedupe), and a call that failed the same way twice in a row backs off (bounded exponential) instead of hammering GitHub.
+// Any board write (ghWrite) or GitHub webhook clears it, so a meaningful PR change is seen on the next read. Off under node --test unless
+// AB_GH_READ_TTL_MS is set; AB_GH_READ_TTL_MS=0 turns it off. Counters go out as one gh.read_cache telemetry event per minute.
+const readTtlMs = (): number => { const v = process.env.AB_GH_READ_TTL_MS; if (v !== undefined && v !== '') return Number(v) || 0; return process.env.NODE_TEST_CONTEXT ? 0 : 20_000; };
+export const GH_BACKOFF_BASE_MS = 10_000;
+export const GH_BACKOFF_MAX_MS = 5 * 60_000;
+const readCache = new Map<string, { at: number; out: string }>();
+const inflight = new Map<string, Promise<string>>();
+const failing = new Map<string, { n: number; err: string; until: number }>();
+const counters = { hits: 0, misses: 0, deduped: 0, backoff_skips: 0, failures: 0, repeat_failures: 0, invalidations: 0 };
+let countersSince = Date.now();
+function flushCounters(force = false): void {
+  if (!force && Date.now() - countersSince < 60_000) return;
+  if (Object.values(counters).some((n) => n > 0)) emit({ source: 'poller', kind: 'gh.read_cache', occurred_at: new Date(countersSince).toISOString(), ended_at: new Date().toISOString(), duration_ms: Date.now() - countersSince,
+    outcome: 'summary', metrics: { ...counters, entries: readCache.size, ttl_ms: readTtlMs(), backing_off: [...failing.values()].filter((f) => f.until > Date.now()).length } });
+  for (const k of Object.keys(counters) as (keyof typeof counters)[]) counters[k] = 0;
+  countersSince = Date.now();
+}
+/** Clears the shared read cache (after a write, or a webhook says something changed). match narrows it to argv keys containing that text. */
+export function invalidateGhReads(match?: string): void {
+  for (const k of [...readCache.keys()]) if (!match || k.includes(match)) readCache.delete(k);
+  if (!match) failing.clear();
+  counters.invalidations++;
+}
+/** Test hook: counters and sizes right now. */
+export const ghReadCacheStats = () => ({ ...counters, entries: readCache.size, inflight: inflight.size });
+/** One read through the shared cache: hit, join an identical call in flight, back off a repeated identical failure, else run. */
+async function cachedRead(args: string[], run: () => Promise<string>): Promise<string> {
+  const ttl = readTtlMs();
+  if (ttl <= 0) return run();
+  const key = JSON.stringify(args);
+  const now = Date.now();
+  const hit = readCache.get(key);
+  if (hit && now - hit.at < ttl) { counters.hits++; flushCounters(); return hit.out; }
+  const fail = failing.get(key);
+  if (fail && fail.until > now) { counters.backoff_skips++; flushCounters(); throw new Error(fail.err + ' (gh backoff: failed ' + fail.n + 'x in a row)'); }
+  const joined = inflight.get(key);
+  if (joined) { counters.deduped++; flushCounters(); return joined; }
+  counters.misses++;
+  const p = (async () => {
+    try {
+      const out = await run();
+      readCache.set(key, { at: Date.now(), out });
+      failing.delete(key);
+      if (readCache.size > 2000) for (const [k, v] of readCache) if (Date.now() - v.at >= ttl) readCache.delete(k);
+      return out;
+    } catch (e) {
+      const err = errText(e);
+      const prev = failing.get(key);
+      const n = prev && prev.err === err ? prev.n + 1 : 1;
+      counters.failures++;
+      if (n >= 2) counters.repeat_failures++;
+      // Only a repeat of the same failure backs off; a first failure (or a different one) is retried on the next pass as before.
+      failing.set(key, { n, err, until: n >= 2 ? Date.now() + Math.min(GH_BACKOFF_MAX_MS, GH_BACKOFF_BASE_MS * 2 ** (n - 2)) : 0 });
+      throw e;
+    } finally { inflight.delete(key); flushCounters(); }
+  })();
+  inflight.set(key, p);
+  return p;
+}
+
+/** Runs `gh <args>` and returns stdout. Read-only callers only; shared read cache (cachedRead); retries transient network errors; rejects with the first line of stderr. */
 export async function ghRun(args: string[], caller: string, subcommand: string, maxBuffer?: number): Promise<string> {
-  return retryTransientRead(async () => {
+  return cachedRead(args, () => retryTransientRead(async () => {
     const r = await execGh(args, caller, subcommand, undefined, maxBuffer);
     if (r.err) {
       // A gh run killed by the 60 s timeout, or one that exits with nothing on stderr, says only "Command failed: gh ...":
@@ -66,7 +130,7 @@ export async function ghRun(args: string[], caller: string, subcommand: string, 
     // connection (pr-watch "gh search returned unreadable output" + feed rows-backend#2085, Dec 3 2026 12:36 PM ET).
     if (expectsJson(args) && !parsesAsJson(r.stdout)) throw new Error(`gh ${args.slice(0, 2).join(' ')} returned cut-off output (${Buffer.byteLength(r.stdout)} bytes, unexpected EOF)`);
     return r.stdout;
-  });
+  }));
 }
 
 /** True when gh prints exactly one JSON document: `--json` lists and `gh api` without --jq/--template/--paginate (unslurped pages are several documents). */
@@ -98,6 +162,7 @@ export class GhApiError extends Error {
  */
 export async function ghWrite(args: string[], caller: string, subcommand: string, input?: string): Promise<string> {
   const r = await execGh(args, caller, subcommand, input, undefined, mayWrite(args, input));
+  invalidateGhReads(); // a write changes what the next read must see
   if (!r.err) return r.stdout;
   const text = `${r.stderr}\n${r.stdout}`.trim().replace(/\s+/g, ' ').slice(0, 300) || r.err.message;
   const status = /\bHTTP (\d{3})\b/.exec(r.stderr)?.[1];

@@ -2,7 +2,7 @@ import { closeSync, existsSync, fstatSync, openSync, readSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { phpCheckChipLabel } from '../ui/src/liveWork.ts';
-import type { PhpCheckChip, PhpCheckHistory, PhpCheckJob, PhpCheckQueue } from '../ui/src/phpCheck.ts';
+import { phpCheckProgressStep, type PhpCheckChip, type PhpCheckHistory, type PhpCheckJob, type PhpCheckProgress, type PhpCheckQueue } from '../ui/src/phpCheck.ts';
 
 // The box's php-check queue, read on each board read and only ever read: <board dir>/php-check/queue.db, table jobs (id, branch, bot,
 // checkout, status queued|running|passed|failed|cancelled, created_at, started_at). Running jobs first, then queued ones in id order.
@@ -23,7 +23,11 @@ export const FAILURE_WINDOW_MS = 4 * 60 * 60_000;
 const FAILURE_LOG_TAIL_BYTES = 16 * 1024;
 const FAILURE_MAX_CHARS = 200;
 
-type Row = { id: number; branch: string; bot: string; status: string; created_at: string | null; started_at: string | null; log_path: string | null };
+type Row = { id: number; branch: string; bot: string; status: string; created_at: string | null; started_at: string | null; log_path: string | null; progress?: string | null };
+
+/** The runner's slots (eric-skills php-check PHP_CHECK_SLOTS, default 4). */
+export const phpCheckSlotCount = (env: NodeJS.ProcessEnv = process.env): number => { const n = Number(env.PHP_CHECK_SLOTS ?? 4); return Number.isInteger(n) && n >= 1 ? Math.min(n, 4) : 4; };
+const parseProgress = (v: unknown): PhpCheckProgress | null => { if (typeof v !== 'string' || !v) return null; try { const p = JSON.parse(v); return p && typeof p === 'object' ? p as PhpCheckProgress : null; } catch { return null; } };
 
 /** "ROWS-6810" from a branch like "ericb/ROWS-6810-refuse-dual-company-hourly-pay"; null when it names none. */
 export const ticketOfBranch = (branch: string): string | null => /(?:^|[^A-Za-z0-9])([A-Z][A-Z0-9]+-\d+)(?![A-Za-z0-9])/.exec(branch)?.[1] ?? null;
@@ -83,7 +87,7 @@ export function phpCheckStep(log: string): string | null {
 export function failureSummary(summary: unknown, logTail: string = ''): string | null {
   const fromLog = [...logTail.replace(ANSI, '').matchAll(/^RESULT:\s*FAILED:?\s*(.*)$/gm)].pop()?.[1] ?? '';
   const raw = typeof summary === 'string' && summary.trim() ? summary : fromLog;
-  const t = raw.replace(/^\s*(?:RESULT:\s*)?FAILED:?\s*/i, '').replace(/\s*\[base [^\]]*\]\s*$/, '').replace(/\s+/g, ' ').trim();
+  const t = raw.replace(/^\s*(?:RESULT:\s*)?FAILED:?\s*/i, '').replace(/\s*\[(?:base|scope) [^\]]*\]\s*$/, '').replace(/\s+/g, ' ').trim();
   return t ? t.slice(0, FAILURE_MAX_CHARS) : null;
 }
 
@@ -122,7 +126,7 @@ export function readPhpCheckQueue(prs: readonly OpenPr[] = [], dbPath: string = 
     if (!existsSync(dbPath)) return { jobs: [] };
     const db = new DatabaseSync(dbPath, { readOnly: true });
     try {
-      rows = db.prepare("SELECT id, branch, bot, status, created_at, started_at, log_path FROM jobs WHERE status IN ('running', 'queued') ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, id ASC").all() as Row[];
+      rows = db.prepare("SELECT * FROM jobs WHERE status IN ('running', 'queued') ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, id ASC").all() as Row[];
     } finally { db.close(); }
   } catch { return { jobs: [] }; }
   const streaks = readFailureStreaks(dbPath, now);
@@ -137,17 +141,28 @@ export function readPhpCheckQueue(prs: readonly OpenPr[] = [], dbPath: string = 
     const iso = (v: unknown) => (typeof v === 'string' && !Number.isNaN(Date.parse(v)) ? v : null);
     const created_at = iso(r.created_at);
     const started_at = iso(r.started_at);
-    const step = r.status === 'running' && typeof r.log_path === 'string' && r.log_path ? phpCheckStep(readLogTail(r.log_path)) : null;
+    const progress = parseProgress(r.progress);
+    const step = r.status !== 'running' ? null : phpCheckProgressStep(progress, now.getTime()) ?? (typeof r.log_path === 'string' && r.log_path ? phpCheckStep(readLogTail(r.log_path)) : null);
     jobs.push({
       id: Number(r.id), status: r.status, key: pr !== null ? `#${pr}` : ticket ?? r.branch, pr, ticket, branch: r.branch, bot: String(r.bot ?? ''),
       since: r.status === 'running' ? started_at : created_at, created_at, started_at, step, position: r.status === 'queued' ? ++place : null,
-      recent_failures: streaks.get(r.branch)?.fails ?? 0, last_failure: streaks.get(r.branch)?.last_failure ?? null,
+      recent_failures: streaks.get(r.branch)?.fails ?? 0, last_failure: streaks.get(r.branch)?.last_failure ?? null, ...(progress ? { progress } : {}),
     });
   }
   const history: PhpCheckHistory[] = [...streaks].map(([branch, s]) => ({
     branch, pr: byBranch.get(branch) ?? null, ticket: ticketOfBranch(branch), recent_failures: s.fails, last_failure: s.last_failure,
   }));
-  return { jobs, ...(history.length ? { history } : {}) };
+  return { jobs, ...(history.length ? { history } : {}), ...(jobs.length ? { slots: { configured: phpCheckSlotCount(), occupied: jobs.filter((j) => j.status === 'running').length } } : {}) };
+}
+
+/** Branches with a php-check job queued or running: their owner gets a php_check.done wake when it ends, so the work ledger never dispatches on top
+ * of one (a pending continuation). Empty when the queue cannot be read. */
+export function phpCheckActiveBranches(dbPath: string = phpCheckDbPath()): Set<string> {
+  try {
+    if (!existsSync(dbPath)) return new Set();
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try { return new Set((db.prepare("SELECT DISTINCT branch FROM jobs WHERE status IN ('queued', 'running')").all() as { branch: string }[]).map((r) => String(r.branch))); } finally { db.close(); }
+  } catch { return new Set(); }
 }
 
 /** What identifies a row: a PR number, a branch, a ticket key. */

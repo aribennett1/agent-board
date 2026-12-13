@@ -15,6 +15,7 @@ import { DEFAULT_BRANCHES } from './my-pr-status.ts';
 import { ghRun } from './gh.ts';
 import { defaultJobs, JOB_MAX_MS, type Job, type JobRunner } from './work-jobs.ts';
 import { afterReady, requestTierReviewers } from './pr-ready-steps.ts';
+import { phpCheckActiveBranches } from './php-check-queue.ts';
 
 // Work ledger: the ONE record of who owns each actionable blocker on a monitored PR until GitHub proves it gone (Eric, Dec 10 2026, t1254u §8–§12).
 // Detectors stay where they are (src/pr-watch.ts reads Eric's PRs, src/review-push-watch.ts reads teammate PRs he is asked to review); after each PR
@@ -191,6 +192,8 @@ export type ExecFacts = {
   nextTryAt: number | null;
   /** A failed check only: when its pr-watch row was first seen and is still unsent (ms). Unsent for over STALLED_UNSENT_MS dispatches it (stalled_unsent). */
   unsentSince?: number | null;
+  /** The item looks exactly as it did at its last dispatch (workStateHash): no new information since. */
+  unchangedSinceDispatch?: boolean;
 };
 export type Decision = { state: WorkState; action: 'none' | 'dispatch' | 'escalate'; waiting_on: string | null; reason: string };
 
@@ -213,7 +216,16 @@ export function decideWork(f: ExecFacts): Decision {
   const state: WorkState = ran ? 'finished_unhandled' : 'failed_to_start';
   if (f.attempts >= MAX_DISPATCHES) return { state, action: 'escalate', waiting_on: null, reason: 'dispatches_exhausted' };
   if (f.nextTryAt !== null && f.now < f.nextTryAt) return { state, action: 'none', waiting_on: 'retry_backoff', reason: 'backoff' };
+  // Bounded and state-driven (t1304u): the owner already ran on a redispatch and nothing changed since; a third identical wake would not help.
+  if (ran && f.unchangedSinceDispatch && f.attempts >= 2) return { state, action: 'escalate', waiting_on: null, reason: 'unchanged_after_redispatch' };
   return { state, action: 'dispatch', waiting_on: null, reason: ran ? 'redispatch_unhandled' : 'redispatch_not_started' };
+}
+
+/** What the item looks like (kind, head, its detail minus timestamps and this ledger's bookkeeping): equal hashes mean no new information. */
+export function workStateHash(w: Pick<WorkItem, 'kind' | 'sha' | 'detail'>): string {
+  const d = detailOf(w);
+  const keep = Object.keys(d).filter((k) => !/_at$/.test(k) && !['dispatch_state', 'outcome_for', 'handled_sha'].includes(k)).sort();
+  return createHash('sha256').update(JSON.stringify([w.kind, w.sha, keep.map((k) => [k, d[k]])])).digest('hex').slice(0, 16);
 }
 
 /** True when an open item of this PR needs a fresh read now (its lease or backoff ran out), so pr-watch reads it even if GitHub shows no change. */
@@ -312,10 +324,12 @@ async function dispatch(db: DatabaseSync, due: Due[], send: WorkSend | undefined
     const attempt = attemptOf(w);
     const backoff = REDISPATCH_BACKOFF_MS[Math.min(attempt - 1, REDISPATCH_BACKOFF_MS.length - 1)];
     setWork(db, w.id, ok
-      ? { state: 'assigned', attempts: attempt, dispatched_at: at, assigned_at: w.assigned_at ?? at, lease_until: new Date(Date.parse(at) + LEASE_MS).toISOString(), next_try_at: new Date(Date.parse(at) + LEASE_MS + backoff).toISOString(), waiting_on: null }
+      ? { state: 'assigned', attempts: attempt, dispatched_at: at, assigned_at: w.assigned_at ?? at, lease_until: new Date(Date.parse(at) + LEASE_MS).toISOString(), next_try_at: new Date(Date.parse(at) + LEASE_MS + backoff).toISOString(), waiting_on: null,
+        detail: JSON.stringify({ ...detailOf(w), dispatch_state: workStateHash(w), dispatch_reason: reason }) }
       : { state: 'failed_to_start', attempts: attempt, next_try_at: new Date(Date.parse(at) + backoff).toISOString() }, ok ? `dispatched:${reason}` : `dispatch_refused:${reason}`, at);
     emit({ source: 'wake', kind: 'work.dispatch', occurred_at: at, outcome: ok ? 'delivered' : 'refused', bot: owner, pr: w.pr.split('#')[1] ?? null, repo: w.pr.split('#')[0], sha: w.sha, correlation_id: w.id, trigger: attempt > 1 ? 'retry' : 'event',
-      meta: { item: w.id, reason, attempt, of: MAX_DISPATCHES, batch: due.length, dedupe_key: `work:${w.sha ?? ''}:${attempt}`, lease_at_dispatch: w.lease_until, prior_state: w.state } });
+      meta: { item: w.id, reason, attempt, of: MAX_DISPATCHES, batch: due.length, state_hash: workStateHash(w), prev_state_hash: detailOf(w).dispatch_state ?? null,
+        state_changed: detailOf(w).dispatch_state ? detailOf(w).dispatch_state !== workStateHash(w) : null, dedupe_key: `work:${w.sha ?? ''}:${attempt}`, lease_at_dispatch: w.lease_until, prior_state: w.state } });
     automationOp({ op: 'dispatch', item: w.id, pr: w.pr, sha: w.sha, startedAt, outcome: ok ? 'ok' : 'refused', retries: attempt - 1, ai: true, escalated: null, recovered: attempt > 1 });
   }
   return ok ? due.map((d) => d.w.id) : [];
@@ -369,6 +383,8 @@ export function applyEscalationAnswers(db: DatabaseSync, at: string): void {
 
 // ── one PR of Eric's (pr-watch) ─────────────────────────────────────────
 export type PrWorkDeps = {
+  /** Branches with a php-check job queued or running (default: the box's queue). */
+  phpCheckBranches?: () => Set<string>;
   send?: WorkSend;
   dryRun?: boolean;
   /** Eric's own PR (author aribennett1): only these get infra reruns and auto-ready. */
@@ -715,7 +731,23 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
       attempts, nextTryAt: w.next_try_at ? Date.parse(w.next_try_at) : leaseUntil !== null ? leaseUntil + REDISPATCH_BACKOFF_MS[0] : null,
       ...(w.kind === 'failed_check' ? { unsentSince: t.unsentSince } : {}),
     };
-    const dec = decideWork(facts);
+    const d0 = detailOf(w);
+    const stateNow = workStateHash(w);
+    facts.unchangedSinceDispatch = !!d0.dispatch_state && d0.dispatch_state === stateNow;
+    let dec = decideWork(facts);
+    // No dispatch on top of a pending continuation (a php-check job on the branch wakes its bot when it ends), and an owner still cooling down
+    // keeps one stable waiting_on instead of flipping null <-> owner_cooldown every pass (the redispatch_unhandled churn, t1304u).
+    if (dec.action === 'dispatch' && !quiet) {
+      if (branch && (deps.phpCheckBranches ?? (() => phpCheckActiveBranches()))().has(branch)) dec = { state: 'waiting', action: 'none', waiting_on: 'php_check', reason: 'pending_continuation' };
+      else if (ownerCooling(db, w.owner ?? 'Engineer', now)) dec = { ...dec, action: 'none', waiting_on: 'owner_cooldown', reason: 'owner_cooldown' };
+    }
+    // Did the last dispatch start a Claude session, and did anything change? Recorded once per dispatch.
+    if (w.dispatched_at && d0.outcome_for !== w.dispatched_at && (facts.claudeRunning || (leaseUntil !== null && now.getTime() >= leaseUntil))) {
+      const ranSince = !!facts.lastCall && Date.parse(facts.lastCall) > Date.parse(w.dispatched_at);
+      emit({ source: 'wake', kind: 'work.dispatch_outcome', occurred_at: at, outcome: facts.claudeRunning ? 'session_started' : ranSince ? 'ran_no_session' : 'no_session', bot: w.owner, pr: w.pr.split('#')[1] ?? null, repo: w.pr.split('#')[0], sha: w.sha, correlation_id: w.id,
+        meta: { item: w.id, attempt: w.attempts, dispatched_at: w.dispatched_at, reason: d0.dispatch_reason ?? null, state_changed: d0.dispatch_state ? d0.dispatch_state !== stateNow : null } });
+      setWork(db, w.id, { detail: JSON.stringify({ ...d0, outcome_for: w.dispatched_at }) }, 'dispatch_outcome', at);
+    }
     setWork(db, w.id, { state: dec.state, waiting_on: dec.waiting_on }, dec.reason, at);
     if (attempts !== w.attempts) setWork(db, w.id, { attempts }, 'counted_watch_wake', at);
     if (dec.action === 'escalate') exhausted.push(getWork(db, w.id)!);
