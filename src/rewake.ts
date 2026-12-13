@@ -3,7 +3,7 @@ import { askTarget } from './context.ts';
 import { hydrateRows } from './review-rows.ts';
 import { deliverToBot, type DeliverOpts } from './deliver.ts';
 import { etTime, NOTICE_TAIL, recordWakeTarget, wakeBot, type WakeItem, type WakeKind, type WakeTarget } from './bot-wake.ts';
-import { cardNamesComment, namesComment, placeholderId } from './pr-comment-card.ts';
+import { blockerPlaceholderId, cardNamesComment, namesComment, placeholderId } from './pr-comment-card.ts';
 import { forgetClosedCard, openCard, openCardIds, settleCards, writeCard } from './card-write.ts';
 import { alertNoWakeLink, noWakeLinkCardId } from './wake-alert.ts';
 import { hasWakeLink, pausedBot } from './routing.ts';
@@ -45,7 +45,7 @@ export { noWakeLinkCardId };
 // - An answer's first re-wake is found here (ask_rewakes keeps the outcome per ask id); watcher wakes register through sendWake.
 // - Nothing fires on a closed item (card gone, cleared or superseded; draft comment posted, skipped or done).
 // - Run-aware (Eric, Dec 4 2026, card grok-rewake-busy-bot): a due item first checks the bot's ab calls (src/bot-activity.ts). An ab call in the
-//   last 10 minutes means busy: the reminder waits (at most MAX_BUSY_HOLD_MS past due). Any ab call also ends a silent stretch, so the
+//   last 10 minutes means busy: the reminder waits (at most MAX_BUSY_HOLD_MS past due, then it is re-woken or becomes a stuck card). Any ab call also ends a silent stretch, so the
 //   not-responding card keys off "no run started", not "no board write". The notice says which: never started, or ran and skipped the item.
 // - Never fires from Friday 1 PM to Saturday 9 PM ET; a deadline in that window waits until it ends.
 // - Only answers given after the backstop first ran count, so turning it on does not wake bots for old answers.
@@ -624,8 +624,21 @@ function hasHiddenDraft(b: Json, pr: string | null): boolean {
   return !!d && (d.comments ?? []).some(hiddenFromEric);
 }
 
+/**
+ * A PR item whose placeholder card (engineer-prc-<pr>-<comment>, or the -blk- card of a merge blocker) was superseded is handled, whoever superseded it:
+ * a real card took its place (Eric t1314u, Dec 13 2026). Cards the board no longer lists leave the item to its other proofs.
+ */
+export function placeholderSuperseded(b: Json, t: Pick<Target, 'pr' | 'comment_id' | 'item_key'>): boolean {
+  const n = Number(t.pr?.split('#')[1]);
+  if (!Number.isInteger(n)) return false;
+  const blk = /^blk:[^:]+:([a-z_]+):(([0-9a-f]{7,40})[^ ]*)$/.exec(t.item_key); // blk:<repo>/<n>:<kind>:<head sha>:<...>
+  const id = t.comment_id ? placeholderId(n, t.comment_id) : blk ? blockerPlaceholderId({ number: n, kind: blk[1], ext_id: blk[2], sha: blk[3] }) : null;
+  return !!id && (b.decisions ?? []).some((d: Json) => (d?.id === id || String(d?.id).startsWith(`${id}-`)) && !!d.superseded_by);
+}
+
 /** The one test for "has the woken bot already handled this wake?", shared by auto-nudge (runRetries) and the In flight table. */
 export function targetHandled(db: DatabaseSync, b: Json, t: Target): boolean {
+  if (t.kind === 'pr' && placeholderSuperseded(b, t)) return true;
   if (t.kind === 'ask') {
     const ids = JSON.parse(t.ask_ids || '[]') as string[];
     // A wake about an item with no ask of his (a product reply): the item itself is the target.
@@ -655,14 +668,16 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
   const callOf = (bot: string) => { const k = bot.toLowerCase(); if (!calls.has(k)) calls.set(k, lastAbCallAt(bot)); return calls.get(k); };
   const stateOf = (t: Target) => runStateOf(callOf(t.bot), t.woken_at, now);
   for (const t of db.prepare(`SELECT ${TARGET_COLS} FROM wake_targets WHERE state = 'waiting' ORDER BY rowid`).all() as Target[]) {
+    if (t.kind === 'pr' && placeholderSuperseded(b, t)) { endTarget(db, t, 'closed', at); continue; } // a real card took the placeholder's place: nothing is waiting
     const acted = targetHandled(db, b, t);
     if (acted) { endTarget(db, t, 'acted', at); continue; }
     if (pausedBot(db, t.bot)) continue; // a paused bot: no reminder, no stuck or unresponsive card, no retry used
     const dueAt = Date.parse(t.woken_at) + backoffMs(t.wake_kind, t.retries);
     if (now.getTime() < dueAt) continue;
     if (!legacyRewake() && ledgerOwned(t.item_key)) { endTarget(db, t, 'gave-up', at); releaseNotice(db, t.notification_id, at); continue; }
-    // Busy right now (an ab call in the last 10 minutes): hold and check again next tick (legacy: at most MAX_BUSY_HOLD_MS).
-    if (stateOf(t) === 'busy' && (!legacyRewake() || now.getTime() - dueAt < MAX_BUSY_HOLD_MS)) continue;
+    // Busy right now (an ab call in the last 10 minutes): hold and check again next tick, but never past MAX_BUSY_HOLD_MS after it came due. Then the item
+    // is re-woken or, with no retries left, raised as a stuck card, the same path as any other miss (Eric t1314u, Dec 13 2026: rows froze at 4h44m).
+    if (stateOf(t) === 'busy' && now.getTime() - dueAt < MAX_BUSY_HOLD_MS) continue;
     if (t.retries >= maxRetries() && !undelivered(db, t)) exhausted.push(t);
     else due.push({ t, n: t.retries + 1 });
   }

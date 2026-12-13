@@ -14,7 +14,7 @@ afterEach(cleanup);
 const NOW = Date.parse("2026-12-13T03:50:00.000Z"); // 10:50 PM ET, Dec 12
 const ago = (m: number) => new Date(NOW - m * 60_000).toISOString();
 const run = (pr: number | null, min: number, o: Partial<LiveRunInfo> = {}): LiveRunInfo => ({ launch_id: "r" + (pr ?? o.ticket), bot: "Engineer", pr, ticket: null, title: null, link: pr ? "https://github.com/acme/app/pull/" + pr : null, branch: pr ? "b-" + pr : null, since: ago(min), ...o });
-const item = (pr: number, min: number, stalled = false): HandedItem => ({ label: "#" + pr, repo: "app", pr, title: "Change " + pr, link: "https://github.com/acme/app/pull/" + pr, woken_at: ago(min), stalled });
+const item = (pr: number, min: number, stalled = false): HandedItem => ({ label: "#" + pr, repo: "app", pr, title: "Change " + pr, link: "https://github.com/acme/app/pull/" + pr, woken_at: ago(1), stalled, waiting_on: { text: "needs 1 human approval", source: "approvals", since: ago(min) } });
 let id = 0;
 const job = (o: Partial<PhpCheckJob> & Pick<PhpCheckJob, "status">): PhpCheckJob => ({ id: ++id, key: o.pr ? "#" + o.pr : o.ticket ?? "b", pr: null, ticket: null, branch: "x-" + id, bot: "hook", since: null, created_at: null, started_at: null, step: null, position: null, ...o });
 const bot = (o: Partial<BotStatus>): BotStatus => ({ bot: "Engineer", state: "working", current: null, last_wake: null, last_write: null, ...o });
@@ -33,7 +33,7 @@ describe("workStages", () => {
     expect(s.map((x) => [x.stage, x.items.map(words)])).toEqual([
       ["fixing", ["ROWS-6810 · running · no PR, 1h 29m · php-check phpstan (1m)", "#2441 · #1 · 9m · waiting 4m", "#2095 · #3 · 31m · waiting 2m"]],
       ["php_check", ["#2025 · #2 · waiting 6m"]],
-      ["handed", ["#2328 · 19m", "#2035 · 10m"]],
+      ["handed", ["#2328 · needs 1 human approval, waiting 19m", "#2035 · needs 1 human approval, waiting 10m"]],
     ]);
   });
   it("leaves out php-check when every job is inside Fixing, and empty stages altogether", () => {
@@ -51,11 +51,11 @@ describe("Engineer box", () => {
     expect(container.querySelectorAll(".work-box").length).toBe(1);
     const row = container.querySelector('[data-stage="handed"]')!;
     expect(row.querySelector(".wb-head")!.textContent).toBe("Handed off 2");
-    expect(row.querySelector(".wb-items")!.textContent).toBe("#2328" + "19m" + "#2035" + "10m");
+    expect(row.querySelector(".wb-items")!.textContent).toBe("#2328" + "needs 1 human approval, waiting 19m" + "#2035" + "needs 1 human approval, waiting 10m");
     expect(row.querySelector("a")!.getAttribute("href")).toBe("https://github.com/acme/app/pull/2328");
     expect(container.querySelector('[data-stage="fixing"]')).toBeNull();
     rerender(<TaskTable rows={[]} bots={[b]} now={NOW + 5 * 60_000} />);
-    expect(container.querySelector('[data-stage="handed"] .wb-items')!.textContent).toBe("#2328" + "24m" + "#2035" + "15m");
+    expect(container.querySelector('[data-stage="handed"] .wb-items')!.textContent).toBe("#2328" + "needs 1 human approval, waiting 24m" + "#2035" + "needs 1 human approval, waiting 15m");
   });
   it("a stalled pickup stands out: the item red, the stage dot amber", () => {
     const { container } = render(<TaskTable rows={[]} bots={[bot({ handed: [item(2328, 45, true), item(2035, 10)] })]} now={NOW} />);
@@ -63,8 +63,17 @@ describe("Engineer box", () => {
     expect(row.className).toContain("wb-stalled");
     const st = row.querySelectorAll("[data-stalled]");
     expect(st.length).toBe(1);
-    expect(st[0].textContent).toBe("#2328" + "45m");
+    expect(st[0].textContent).toBe("#2328" + "needs 1 human approval, waiting 45m");
     expect(st[0].getAttribute("title")).toContain("not picked up after 30m");
+  });
+  it("a handed PR says what it waits on; the clock is the wait on that reason, not the newest wake, and absent when unknown", () => {
+    const woken = { ...item(2328, 1), waiting_on: { text: "an unanswered review comment", source: "comments", since: ago(284) } };
+    const unknown = { ...item(2035, 1), waiting_on: { text: "fix built, waiting to push (2 commits)", source: "unpushed", since: null } };
+    const { container } = render(<TaskTable rows={[]} bots={[bot({ handed: [woken, unknown] })]} now={NOW} />);
+    const cars = container.querySelectorAll('[data-stage="handed"] .wb-car');
+    expect(cars[0].textContent).toBe("#2328" + "an unanswered review comment, waiting 4h 44m");
+    expect(cars[0].getAttribute("title")).toContain("waiting on an unanswered review comment since");
+    expect(cars[1].textContent).toBe("#2035" + "fix built, waiting to push (2 commits)");
   });
   it("nothing when no bot is fixing, nothing is handed and the queue is empty", () => {
     const { container } = render(<TaskTable rows={[]} bots={[bot({ handed: [] })]} phpCheck={{ jobs: [] }} now={NOW} />);
@@ -151,7 +160,7 @@ describe("legend (Eric t1292u: 'Add a little ? in a cicle ledged with this')", (
     expect(pop.textContent).toContain("Left to right: running php-check → queued #1, #2, #3 → active coding runs.");
     expect([...pop.querySelectorAll("[data-tone]")].map((r) => [r.getAttribute("data-tone"), r.textContent])).toEqual([
       ["running", "Amber (pulsing dot): Running php-check"], ["queued", "Blue (#N): Queued for php-check, in order"], ["coding", "Green: Active coding run"],
-      ["blocked", "Purple: Blocked: run ended with work uncommitted, or the environment is broken (work kept in its worktree)"], ["stalled", "Red: Stalled pickup (over 30m)"], ["handed", "Slate: Handed off (fresh wake)"],
+      ["blocked", "Purple: Blocked: run ended with work uncommitted, or the environment is broken (work kept in its worktree)"], ["stalled", "Red: Stalled pickup (over 30m)"], ["handed", "Slate: Handed off: says what it waits on and how long it has waited on that"],
     ]);
     expect(pop.querySelectorAll(".wb-legend-row .wb-car-dot").length).toBe(6);
     expect(pop.textContent).toContain("Consecutive php-check failures. Hover any car for its last failure.");

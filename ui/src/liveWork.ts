@@ -38,8 +38,11 @@ export function liveTitle(live: readonly LiveRunInfo[], now: number): string {
   return `Fixing ${live.length} PRs: ${live.map((r) => `${name(r)} (${age(r)})`).join(", ")}`;
 }
 
-/** A PR handed to a bot (woken or dispatched) that no live run is on yet, as bot_status lists it (src/live-work.ts handedItems). */
-export type HandedItem = { label: string; repo: string; pr: number; title: string | null; link: string | null; woken_at: string; stalled: boolean };
+/** What a handed-off PR is waiting on, in words, worked out by the server (src/handed-reason.ts). since: when it started waiting on that reason; null when the board has no start time for it. */
+export type WaitingOn = { text: string; source: string; since: string | null };
+
+/** A PR handed to a bot (woken or dispatched) that no live run is on yet, as bot_status lists it (src/live-work.ts handedItems). woken_at is the newest wake; waiting_on.since is the clock the panel shows. */
+export type HandedItem = { label: string; repo: string; pr: number; title: string | null; link: string | null; woken_at: string; stalled: boolean; waiting_on: WaitingOn };
 
 /**
  * Work that stopped and is waiting on something other than a bot (eric-skills claude-launch, t1298u): a Claude run that ended with changes
@@ -48,8 +51,11 @@ export type HandedItem = { label: string; repo: string; pr: number; title: strin
 export type BlockedItem = { key: string; bot: string; pr: number | null; ticket: string | null; branch: string | null; worktree: string;
   reason: "uncommitted_changes" | "infra_failure" | "env_preflight"; detail: string; since: string; uncommitted: number | null };
 
-/** One handed PR with its own ticking time: "#2328 (19m)". */
-export const handedPart = (h: Pick<HandedItem, "label" | "woken_at">, now: number): string => `${h.label} (${shortElapsed(now - Date.parse(h.woken_at))})`;
+/** What a handed PR waits on and for how long: "needs 1 human approval, waiting 2h 5m". No time when the board does not know when the wait began. */
+export const waitingPhrase = (w: WaitingOn, now: number): string => (w.since && !Number.isNaN(Date.parse(w.since)) ? `${w.text}, waiting ${shortElapsed(now - Date.parse(w.since))}` : w.text);
+
+/** One handed PR with its own ticking time: "#2328 needs 1 human approval, waiting 19m". */
+export const handedPart = (h: Pick<HandedItem, "label" | "waiting_on">, now: number): string => `${h.label} ${waitingPhrase(h.waiting_on, now)}`;
 
 /** "9:40 PM" in New York; with the weekday when it is not today (`now` is passed so tests are stable). */
 export function clockET(iso: string, now: number = Date.now()): string {

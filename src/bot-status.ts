@@ -68,7 +68,8 @@ export function liveCurrent(live: LiveRunInfo[], now: number = Date.now()): BotC
   return { title: liveTitle(live, now), link: live.find((r) => r.link)?.link ?? null, kind: 'pr', since };
 }
 
-export function botStatus(db: DatabaseSync, env: LiveWorkEnv = defaultEnv()): BotStatus[] {
+/** `myPrs`: Eric's PRs with their my_status (src/my-pr-inputs.ts withMyStatus); a handed PR's reason reads the blockers there (src/handed-reason.ts). Absent: the reason reads the board's tables only. */
+export function botStatus(db: DatabaseSync, env: LiveWorkEnv = defaultEnv(), myPrs: readonly Json[] = []): BotStatus[] {
   const feed = readFeed(db);
   const str = (v: unknown) => (typeof v === 'string' ? v : undefined);
   const prs = ((feed?.mine ?? []) as Json[]).map((p) => ({ repo: str(p.repo), repo_full: str(p.repo_full), number: Number(p.number), title: str(p.title), link: str(p.link), branch: str(p.branch) ?? null }));
@@ -108,7 +109,7 @@ export function botStatus(db: DatabaseSync, env: LiveWorkEnv = defaultEnv()): Bo
       : post ? { kind: post.kind, id: post.id, title: post.title, at: post.at, link: post.link } : null;
     const live = runs.filter((r) => r.bot.toLowerCase() === bot.toLowerCase());
     if (live.length) current = liveCurrent(live, env.now.getTime());
-    const handed = handedItems(db, bot, raw, openPrs, env);
+    const handed = handedItems(db, bot, raw, openPrs, env, (repoFull, n) => myPrs.find((p) => p.number === n && (!repoFull || p.repo_full === repoFull))?.my_status?.blockers ?? []);
     const blocked = allBlocked.filter((b) => b.bot.toLowerCase() === bot.toLowerCase());
     return { bot, state: current ? 'working' : 'idle', current, last_wake: later(wakes[0], wakes[1]), last_write, ...(live.length ? { live } : {}), ...(handed.length ? { handed } : {}), ...(blocked.length ? { blocked } : {}) };
   });

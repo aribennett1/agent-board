@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { pickReason, readReasonFacts, type BlockerLike } from './handed-reason.ts';
 import { clockET, sinceWords, type BlockedItem, type HandedItem, type LiveRunInfo, type LiveWork } from '../ui/src/liveWork.ts';
 
 // "Who is on this PR right now?", worked out on each board read from what already exists; nothing is stored.
@@ -168,7 +169,7 @@ type FeedPr = { repo?: string; repo_full?: string; number: number; title?: strin
  * out. Stalled = handed over NOT_PICKED_UP_MS ago and nothing since: no ab say / pr-status note on the PR and no unpushed commits (the row
  * chip's not_picked_up test). Oldest first.
  */
-export function handedItems(db: DatabaseSync, bot: string, runs: LiveRun[], feed: FeedPr[] | null, env: LiveWorkEnv = defaultEnv()): HandedItem[] {
+export function handedItems(db: DatabaseSync, bot: string, runs: LiveRun[], feed: FeedPr[] | null, env: LiveWorkEnv = defaultEnv(), blockersOf: (repoFull: string | undefined, n: number) => readonly BlockerLike[] = () => []): HandedItem[] {
   const now = env.now.getTime();
   const byPr = new Map<string, { repo: string; number: number; at: string }>();
   const add = (ref: unknown, at: unknown) => {
@@ -190,9 +191,10 @@ export function handedItems(db: DatabaseSync, bot: string, runs: LiveRun[], feed
     const key: PrKey = { repo: h.repo, repo_full: p?.repo_full, number: h.number, branch: p?.branch ?? null };
     if (runsOn(runs.filter((r) => r.bot.toLowerCase() === bot.toLowerCase()), key).length) continue;
     const wt = key.branch ? env.worktrees().get(key.branch) : undefined;
-    const unpushed = wt && key.branch ? (env.unpushed(wt, key.branch) ?? 0) > 0 : false;
-    const stalled = now - Date.parse(h.at) > NOT_PICKED_UP_MS && !unpushed && !activitySince(db, key, bot, h.at);
-    out.push({ label: `#${h.number}`, repo: h.repo, pr: h.number, title: p?.title ?? null, link: p?.link ?? null, woken_at: h.at, stalled });
+    const commits = wt && key.branch ? (env.unpushed(wt, key.branch) ?? 0) : 0;
+    const stalled = now - Date.parse(h.at) > NOT_PICKED_UP_MS && commits === 0 && !activitySince(db, key, bot, h.at);
+    const waiting_on = pickReason(readReasonFacts(db, refs(key) as [string, string], { bot, woken_at: h.at, blockers: blockersOf(p?.repo_full, h.number), unpushed: commits }));
+    out.push({ label: `#${h.number}`, repo: h.repo, pr: h.number, title: p?.title ?? null, link: p?.link ?? null, woken_at: h.at, stalled, waiting_on });
   }
   return out.sort((a, b) => Date.parse(a.woken_at) - Date.parse(b.woken_at));
 }

@@ -393,6 +393,7 @@ export function settleProof(db: DatabaseSync, pr: string, data: Json, at: string
   };
   for (const t of rows) {
     let proof = false;
+    let resolved = false;
     const check = checkNameOf(t);
     if (check) proof = checkPassed(data, check);
     else if (t.comment_id && t.link) {
@@ -402,10 +403,13 @@ export function settleProof(db: DatabaseSync, pr: string, data: Json, at: string
         const cs: Json[] = th?.comments?.nodes ?? [];
         if (!cs.some((c) => c?.url === t.link)) continue;
         proof = cs.some((c) => ignore.has(String(c?.author?.login ?? '').toLowerCase()) && Date.parse(c.createdAt) > afterMs);
+        resolved = !!th.isResolved;
       }
       if (!proof) proof = commentHasProof(db, boardDoc(), t);
     }
+    // A thread resolved on GitHub (read in this same pass, no extra call) closes its item too; 'closed', not 'acted': nobody on the board said anything (Eric t1314u, Dec 13 2026).
     if (proof) { endTarget(db, t, 'acted', at); closed.push(t.item_key); }
+    else if (resolved) { endTarget(db, t, 'closed', at); closed.push(t.item_key); }
   }
   return closed;
 }

@@ -1,4 +1,4 @@
-import { clockET, shortElapsed, type BlockedItem, type HandedItem, type LiveRunInfo } from "./liveWork";
+import { clockET, shortElapsed, waitingPhrase, type BlockedItem, type HandedItem, type LiveRunInfo } from "./liveWork";
 import type { PhpCheckHistory, PhpCheckJob, PhpCheckSlots } from "./phpCheck";
 
 // The Engineer box at the top of In flight (Eric, Dec 12 2026, t1281u-t1283u: "really they should be combined", "DRY pills", "can I see how
@@ -6,7 +6,8 @@ import type { PhpCheckHistory, PhpCheckJob, PhpCheckSlots } from "./phpCheck";
 // or ticket appears once, in its highest stage:
 //   fixing     a live Claude run is on it; its php-check job (running or queued) is folded into the same car
 //   php_check  a running or queued php-check job on something nobody is fixing right now
-//   handed     woken or dispatched to the bot (bot_status.handed), with no run and no php-check job yet; stalled ones come first
+//   handed     woken or dispatched to the bot (bot_status.handed), with no run and no php-check job yet; stalled ones come first. Each says what it
+//              waits on ("needs 1 human approval, waiting 2h 5m"): the server picks the reason (src/handed-reason.ts), the time is how long it has waited on that reason, not the newest wake
 // Fixing and php-check are trains: the running php-check car at the front, then the queued ones as #1, #2, #3, then runs not in php-check
 // (longest running first). A car with failed php-checks says so ("6 fails") and carries the last failure in its tooltip (t1287u).
 // Every time ticks with the page's clock. Empty stages are left out.
@@ -21,7 +22,7 @@ export const CAR_TONES: readonly { tone: CarTone; color: string; meaning: string
   { tone: "coding", color: "Green", meaning: "Active coding run" },
   { tone: "blocked", color: "Purple", meaning: "Blocked: run ended with work uncommitted, or the environment is broken (work kept in its worktree)" },
   { tone: "stalled", color: "Red", meaning: "Stalled pickup (over 30m)" },
-  { tone: "handed", color: "Slate", meaning: "Handed off (fresh wake)" },
+  { tone: "handed", color: "Slate", meaning: "Handed off: says what it waits on and how long it has waited on that" },
 ];
 /** The left-to-right order of a train, in words. */
 export const TRAIN_ORDER = "Left to right: running php-check → queued #1, #2, #3 → active coding runs.";
@@ -120,9 +121,9 @@ export function workStages(bots: readonly BotLike[], jobs: readonly PhpCheckJob[
       title: `${name} blocked since ${clockET(x.since, now)}: ${x.detail}. Work is kept in ${x.worktree}.` };
   });
   const handed: StageItem[] = bots.flatMap((b) => (b.handed ?? []).filter((h) => !fixingPrs.has(h.pr) && !phpPrs.has(h.pr) && !blockedPrs.has(h.pr)).map((h) => ({
-    key: `handed:${b.bot}:${h.repo}#${h.pr}`, name: `${who(b.bot)}${h.label}`, badge: null, detail: shortElapsed(now - Date.parse(h.woken_at)), fails: null,
+    key: `handed:${b.bot}:${h.repo}#${h.pr}`, name: `${who(b.bot)}${h.label}`, badge: null, detail: waitingPhrase(h.waiting_on, now), fails: null,
     tone: h.stalled ? "stalled" as const : "handed" as const, link: h.link, stalled: h.stalled,
-    title: `${h.label}${h.title ? ` ${h.title}` : ""}: handed to ${b.bot} ${clockET(h.woken_at, now)}${h.stalled ? ", not picked up after 30m" : ""}`,
+    title: `${h.label}${h.title ? ` ${h.title}` : ""}: waiting on ${h.waiting_on.text}${h.waiting_on.since ? ` since ${clockET(h.waiting_on.since, now)}` : ""}; handed to ${b.bot} ${clockET(h.woken_at, now)}${h.stalled ? ", not picked up after 30m" : ""}`,
   }))).sort((a, b) => Number(!!b.stalled) - Number(!!a.stalled));
   const out: Stage[] = [];
   if (fixing.length) out.push({ stage: "fixing", label: "Fixing", items: fixing, train: true });

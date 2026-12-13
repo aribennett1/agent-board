@@ -1,0 +1,111 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { open } from '../src/db.ts';
+import { pickReason, type ReasonFacts } from '../src/handed-reason.ts';
+import { handedItems, type LiveWorkEnv } from '../src/live-work.ts';
+import { ensureWorkLedger } from '../src/work-ledger.ts';
+import { waitingPhrase } from '../ui/src/liveWork.ts';
+
+// "What is this handed-off PR waiting on?" (Eric, Dec 13 2026, Engineer chat): one plain-words reason per PR, most specific source first, and
+// a clock that counts from when the PR started waiting on that reason, never from the newest wake. Synthetic data only (acme/app).
+
+const NOW = new Date('2026-12-13T20:30:00.000Z');
+const ago = (min: number) => new Date(NOW.getTime() - min * 60_000).toISOString();
+const base: ReasonFacts = { bot: 'Engineer', woken_at: ago(5), blockers: [], wakes: [], ledger: [], unpushed: null, gate: null };
+const facts = (o: Partial<ReasonFacts>): ReasonFacts => ({ ...base, ...o });
+const wake = (item_kind: string, o: Record<string, unknown> = {}) => ({ item_kind, item_ref: null, first_seen: null, woken_at: ago(5), bot: 'Engineer', ...o });
+
+test('pickReason: the most specific source wins, in order', () => {
+  const all = facts({
+    blockers: [{ who: 'eric', label: 'Answer: Bugbot: EIN filing rejected', since: ago(50) }, { who: 'product', label: 'x' }, { who: 'qa', label: 'x' }, { who: 'ci', label: 'x' }],
+    ledger: [{ kind: 'conflict', owner: 'Engineer', state: 'working', waiting_on: null, first_seen_at: ago(300), base: 'dev', check: null }],
+    unpushed: 2, wakes: [wake('comment'), wake('missing_approvals')], gate: { snippet: 'review gate (Tier 1): 0/1 human approvals', first_seen: ago(90) },
+  });
+  const order: [Partial<ReasonFacts>, string, string][] = [
+    [{}, 'card', 'your answer: Bugbot: EIN filing rejected'],
+    [{ blockers: all.blockers.slice(1) }, 'product', 'product answer'],
+    [{ blockers: all.blockers.slice(2) }, 'conflict', 'base conflict for Engineer to resolve'],
+    [{ blockers: all.blockers.slice(2), ledger: [] }, 'unpushed', 'fix built, waiting to push (2 commits)'],
+    [{ blockers: all.blockers.slice(2), ledger: [], unpushed: 0 }, 'comments', 'an unanswered review comment'],
+    [{ blockers: all.blockers.slice(2), ledger: [], unpushed: 0, wakes: [wake('missing_approvals')] }, 'qa', "QA's review of the newest commit"],
+    [{ blockers: all.blockers.slice(3), ledger: [], unpushed: 0, wakes: [wake('missing_approvals')] }, 'approvals', 'needs 1 human approval'],
+    [{ blockers: all.blockers.slice(3), ledger: [], unpushed: 0, wakes: [], gate: null }, 'ci', 'CI to finish'],
+  ];
+  for (const [o, source, text] of order) assert.deepEqual(pickReason({ ...all, ...o }), { ...pickReason({ ...all, ...o }), source, text });
+});
+
+test('pickReason: names only where the data has them, held and contradicted chips never count', () => {
+  assert.equal(pickReason(facts({ wakes: [wake('comment', { item_ref: 'app#1 comment 5 by zedatrix -> card x' }), wake('comment', { item_ref: 'app#1 comment 6 by cursor -> card y' }), wake('review', { item_ref: 'app#1 review 7' })] })).text, '3 unanswered review comments from zedatrix and Bugbot');
+  assert.equal(pickReason(facts({ wakes: [wake('comment', { item_ref: 'app#1 comment 5 -> card x' })] })).text, 'an unanswered review comment', 'no author in the wake: no name');
+  assert.equal(pickReason(facts({ wakes: [wake('missing_approvals')], gate: { snippet: 'review gate (Tier 3): 0/3 human approvals on the current commit; Approval from zedatrix', first_seen: ago(9) } })).text, 'needs 3 human approvals, including zedatrix');
+  assert.equal(pickReason(facts({ wakes: [wake('missing_approvals')], gate: { snippet: 'review gate (Tier 1): 0/1 human approvals', first_seen: ago(9) } })).text, 'needs 1 human approval');
+  assert.equal(pickReason(facts({ wakes: [wake('missing_approvals')] })).text, 'human approvals', 'a gate row we cannot read: no number made up');
+  assert.equal(pickReason(facts({ blockers: [{ who: 'reviewers', label: 'Ready, reviewers asked: joelsaxton1, zedatrix' }] })).text, 'review from joelsaxton1 and zedatrix');
+  const quiet = pickReason(facts({ blockers: [{ who: 'eric', label: 'You chose: keep draft', held: true }, { who: 'reviewers', label: 'Note says waiting on reviewers', contradicted: true }] }));
+  assert.deepEqual(quiet, { text: 'handed to Engineer, no specific reason recorded', source: 'handoff', since: ago(5) }, 'honest default');
+  assert.equal(pickReason(facts({ ledger: [{ kind: 'conflict', owner: 'script', state: 'waiting', waiting_on: 'merge_queued', first_seen_at: ago(1), base: 'dev', check: null }] })).text, "the board's merge of dev");
+  assert.equal(pickReason(facts({ ledger: [{ kind: 'failed_check', owner: 'Engineer', state: 'waiting', waiting_on: 'ci_running', first_seen_at: ago(1), base: null, check: 'test' }] })).text, 'CI to finish rerunning test');
+  assert.equal(pickReason(facts({ wakes: [wake('claude_code')] })).text, "a finished Claude Code run's result");
+});
+
+test('the clock is when the PR started waiting on the reason, not the newest wake', () => {
+  const p = pickReason(facts({ woken_at: ago(1), wakes: [wake('comment', { first_seen: ago(284), woken_at: ago(1) }), wake('comment', { first_seen: ago(40), woken_at: ago(1) })] }));
+  assert.equal(p.since, ago(284), 'the oldest open comment');
+  assert.equal(waitingPhrase(p, NOW.getTime()), '2 unanswered review comments, waiting 4h 44m');
+  assert.equal(waitingPhrase({ text: 'fix built, waiting to push (1 commit)', source: 'unpushed', since: null }, NOW.getTime()), 'fix built, waiting to push (1 commit)', 'no start time: no made-up clock');
+});
+
+// ---- the same, read from the board's tables through handedItems ----
+
+const EMPTY = mkdtempSync(join(tmpdir(), 'waiting-on-'));
+const env = (o: Partial<LiveWorkEnv> = {}): LiveWorkEnv => ({ runsDir: EMPTY, now: NOW, runsCacheMs: 0, alive: () => false, groupAlive: () => false, unpushed: () => null, worktrees: () => new Map(), ...o });
+const prRow = (n: number) => ({ repo: 'app', repo_full: 'acme/app', number: n, title: 'Change ' + n, link: 'https://github.com/acme/app/pull/' + n, branch: 'b-' + n });
+function seed() {
+  const db = open(':memory:');
+  ensureWorkLedger(db);
+  db.prepare("INSERT INTO ui_feed (key, json, updated_at) VALUES ('feed', ?, ?)").run(JSON.stringify({ tickets: [], mine: [prRow(10), prRow(11), prRow(12), prRow(13)], others: [], github: { ok: true } }), ago(0));
+  return db;
+}
+let k = 0;
+const wakeRow = (db: ReturnType<typeof open>, pr: string, key: string, o: { kind: string; ref?: string; link?: string; at?: string; comment?: string }) =>
+  db.prepare("INSERT INTO wake_targets (key, kind, bot, item_key, pr, label, link, woken_at, state, updated_at, wake_kind, item_kind, item_ref, comment_id) VALUES (?, 'pr', 'Engineer', ?, ?, 'x', ?, ?, 'waiting', ?, 'act', ?, ?, ?)")
+    .run('k' + ++k, key, pr, o.link ?? null, o.at ?? ago(2), ago(2), o.kind, o.ref ?? null, o.comment ?? null);
+const seen = (db: ReturnType<typeof open>, pr: string, kind: string, ext: string, url: string | null, snippet: string, at: string) =>
+  db.prepare("INSERT INTO pr_watch_seen (pr, kind, ext_id, author, url, snippet, first_seen, sent_at, delivery) VALUES (?, ?, ?, 'board', ?, ?, ?, ?, 'sent')").run(pr, kind, ext, url, snippet, at, at);
+
+test('handedItems: each PR says what it waits on, with the time it began, read from wakes, the gate row and the ledger', () => {
+  const db = seed();
+  // #10: gate approvals, woken again 2 minutes ago, first seen 4h 44m ago
+  wakeRow(db, 'app#10', 'blk:app/10:missing_approvals:abc1234:missing_approvals', { kind: 'missing_approvals' });
+  seen(db, 'app#10', 'missing_approvals', 'abc1234:missing_approvals', null, 'review gate (Tier 2): 0/2 human approvals on the current commit; Approval from zedatrix', ago(284));
+  // #11: two comments, one older
+  const u = (id: number) => 'https://github.com/acme/app/pull/11#discussion_r' + id;
+  wakeRow(db, 'app#11', 'prc:app/11:1', { kind: 'comment', ref: 'app#11 comment 1 by zedatrix -> card c1', link: u(1), comment: '1' });
+  wakeRow(db, 'app#11', 'prc:app/11:2', { kind: 'comment', ref: 'app#11 comment 2 by cursor -> card c2', link: u(2), comment: '2' });
+  seen(db, 'app#11', 'review_comment', u(1), u(1), 'x', ago(120));
+  seen(db, 'app#11', 'review_comment', u(2), u(2), 'y', ago(30));
+  // #12: a conflict in the ledger for Engineer, plus unpushed commits in its worktree
+  wakeRow(db, 'app#12', 'blk:app/12:conflict:def5678:conflict', { kind: 'conflict' });
+  db.prepare("INSERT INTO work_items (id, kind, pr, owner, state, attempts, first_seen_at, updated_at, detail) VALUES ('conflict:app/12', 'conflict', 'app#12', 'Engineer', 'working', 0, ?, ?, ?)").run(ago(95), ago(1), JSON.stringify({ base: 'dev' }));
+  // #13: only a wake of a kind we have no words for
+  wakeRow(db, 'app#13', 'weird:1', { kind: 'zzz' });
+  const blockers = (_r: string | undefined, n: number) => (n === 13 ? [{ who: 'qa', label: 'QA has not reviewed the push to abc' }] : []);
+  const h = Object.fromEntries(handedItems(db, 'Engineer', [], (JSON.parse((db.prepare("SELECT json FROM ui_feed WHERE key = 'feed'").get() as any).json).mine), env(), blockers).map((x) => [x.pr, x]));
+  assert.deepEqual(h[10].waiting_on, { text: 'needs 2 human approvals, including zedatrix', source: 'approvals', since: ago(284) });
+  assert.deepEqual(h[11].waiting_on, { text: '2 unanswered review comments from zedatrix and Bugbot', source: 'comments', since: ago(120) });
+  assert.deepEqual(h[12].waiting_on, { text: 'base conflict for Engineer to resolve', source: 'conflict', since: ago(95) });
+  assert.deepEqual(h[13].waiting_on, { text: "QA's review of the newest commit", source: 'qa', since: null });
+  for (const x of Object.values(h)) assert.equal(x.woken_at, ago(2), 'the newest wake stays on the item, but it is not the clock');
+});
+
+test('handedItems: unpushed commits read as a built fix; with nothing known the default is honest', () => {
+  const db = seed();
+  wakeRow(db, 'app#10', 'x:1', { kind: 'zzz' });
+  wakeRow(db, 'app#11', 'x:2', { kind: 'zzz' });
+  const e = env({ worktrees: () => new Map([['b-10', '/wt/10']]), unpushed: (wt) => (wt === '/wt/10' ? 3 : 0) });
+  const h = Object.fromEntries(handedItems(db, 'Engineer', [], [prRow(10), prRow(11)], e).map((x) => [x.pr, x.waiting_on.text]));
+  assert.deepEqual(h, { 10: 'fix built, waiting to push (3 commits)', 11: 'handed to Engineer, no specific reason recorded' });
+});
