@@ -1,0 +1,72 @@
+// @vitest-environment jsdom
+import { cleanup, render } from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
+import { TaskTable } from "../src/TaskTable";
+import { workStages } from "../src/workStages";
+import type { HandedItem, LiveRunInfo } from "../src/liveWork";
+import type { PhpCheckJob } from "../src/phpCheck";
+import type { BotStatus } from "../src/data/types";
+
+// The one Engineer box at the top of In flight (Eric t1281u-t1285u): Fixing, php-check and Handed off; each PR once, in its highest stage.
+
+afterEach(cleanup);
+
+const NOW = Date.parse("2026-12-13T03:50:00.000Z"); // 10:50 PM ET, Dec 12
+const ago = (m: number) => new Date(NOW - m * 60_000).toISOString();
+const run = (pr: number | null, min: number, o: Partial<LiveRunInfo> = {}): LiveRunInfo => ({ launch_id: "r" + (pr ?? o.ticket), bot: "Engineer", pr, ticket: null, title: null, link: pr ? "https://github.com/acme/app/pull/" + pr : null, branch: pr ? "b-" + pr : null, since: ago(min), ...o });
+const item = (pr: number, min: number, stalled = false): HandedItem => ({ label: "#" + pr, repo: "app", pr, title: "Change " + pr, link: "https://github.com/acme/app/pull/" + pr, woken_at: ago(min), stalled });
+let id = 0;
+const job = (o: Partial<PhpCheckJob> & Pick<PhpCheckJob, "status">): PhpCheckJob => ({ id: ++id, key: o.pr ? "#" + o.pr : o.ticket ?? "b", pr: null, ticket: null, branch: "x-" + id, bot: "hook", since: null, created_at: null, started_at: null, step: null, position: null, ...o });
+const bot = (o: Partial<BotStatus>): BotStatus => ({ bot: "Engineer", state: "working", current: null, last_wake: null, last_write: null, ...o });
+
+describe("workStages", () => {
+  it("folds a fixing PR's php-check job into its item, and lists php-check only for the rest", () => {
+    const b = bot({ live: [run(null, 89, { ticket: "ROWS-6810", launch_id: "t" }), run(2441, 9), run(2095, 31)], handed: [item(2328, 19), item(2035, 10), item(2025, 40, true)] });
+    const jobs = [
+      job({ status: "running", ticket: "ROWS-6810", key: "ROWS-6810", since: ago(1), step: "phpstan" }),
+      job({ status: "queued", pr: 2441, position: 1, since: ago(4) }),
+      job({ status: "queued", pr: 2025, position: 2, since: ago(6) }),
+      job({ status: "queued", pr: 2095, position: 3, since: ago(2) }),
+    ];
+    const s = workStages([b], jobs, NOW);
+    expect(s.map((x) => [x.stage, x.items.map((i) => i.text)])).toEqual([
+      ["fixing", ["ROWS-6810 (no PR, 1h 29m · php-check: phpstan · 1m)", "#2441 (9m · php-check: #1, waiting 4m)", "#2095 (31m · php-check: #3, waiting 2m)"]],
+      ["php_check", ["#2025 (#2, waiting 6m)"]],
+      ["handed", ["#2328 (19m)", "#2035 (10m)"]],
+    ]);
+  });
+  it("leaves out php-check when every job is inside Fixing, and empty stages altogether", () => {
+    const s = workStages([bot({ live: [run(2441, 9)] })], [job({ status: "running", pr: 2441, since: ago(2) })], NOW);
+    expect(s.map((x) => x.stage)).toEqual(["fixing"]);
+    expect(s[0].items[0].text).toBe("#2441 (9m · php-check: running 2m)");
+    expect(workStages([bot({})], [], NOW)).toEqual([]);
+  });
+});
+
+describe("Engineer box", () => {
+  it("one full-width box, a row per stage, handed PRs ticking even with no live run", () => {
+    const b = bot({ handed: [item(2328, 19), item(2035, 10)] });
+    const { container, rerender } = render(<TaskTable rows={[]} bots={[b]} now={NOW} />);
+    expect(container.querySelectorAll(".work-box").length).toBe(1);
+    const row = container.querySelector('[data-stage="handed"]')!;
+    expect(row.querySelector(".wb-head")!.textContent).toBe("Handed off 2");
+    expect(row.querySelector(".wb-items")!.textContent).toBe("#2328 (19m) · #2035 (10m)");
+    expect(row.querySelector("a")!.getAttribute("href")).toBe("https://github.com/acme/app/pull/2328");
+    expect(container.querySelector('[data-stage="fixing"]')).toBeNull();
+    rerender(<TaskTable rows={[]} bots={[b]} now={NOW + 5 * 60_000} />);
+    expect(container.querySelector('[data-stage="handed"] .wb-items')!.textContent).toBe("#2328 (24m) · #2035 (15m)");
+  });
+  it("a stalled pickup stands out: the item red, the stage dot amber", () => {
+    const { container } = render(<TaskTable rows={[]} bots={[bot({ handed: [item(2328, 45, true), item(2035, 10)] })]} now={NOW} />);
+    const row = container.querySelector('[data-stage="handed"]')!;
+    expect(row.className).toContain("wb-stalled");
+    const st = row.querySelectorAll("[data-stalled]");
+    expect(st.length).toBe(1);
+    expect(st[0].textContent).toBe("#2328 (45m)");
+    expect(st[0].getAttribute("title")).toContain("not picked up after 30m");
+  });
+  it("nothing when no bot is fixing, nothing is handed and the queue is empty", () => {
+    const { container } = render(<TaskTable rows={[]} bots={[bot({ handed: [] })]} phpCheck={{ jobs: [] }} now={NOW} />);
+    expect(container.querySelector(".work-box")).toBeNull();
+  });
+});

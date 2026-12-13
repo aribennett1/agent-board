@@ -9,9 +9,9 @@ import { useInflightHeight } from "./useInflightHeight";
 import { HelpKey } from "./HelpKey";
 import { STATE_LABEL, STATE_ORDER, TaskStateIcon } from "./TaskStateIcon";
 import { LiveWorkChip } from "./LiveWorkChip";
-import { PhpCheckChip, PhpCheckStrip } from "./PhpCheckChip";
+import { PhpCheckChip } from "./PhpCheckChip";
+import { WorkBox } from "./WorkBox";
 import type { PhpCheckQueue } from "./phpCheck";
-import { clockET, liveTitle } from "./liveWork";
 import type { BotStatus } from "./data/types";
 
 // The pinned bot task table at the top of Home: one row per task, worked out by the server (src/task-table.ts). Times are
@@ -35,10 +35,6 @@ const ago = (iso: string, now: number) => { const e = elapsed(Math.max(0, now - 
 
 /** A wake follow-through row whose bot can be woken from here (stuck, or still in automatic re-wakes). Not a failed webhook delivery. */
 export const canNudge = (r: TaskRow) => !r.id.startsWith("outbox:") && !r.id.startsWith("watcher:") && (r.state === "stuck" || r.id.startsWith("wake:"));
-
-/** One line per bot with a live run, each run with its own elapsed time (it ticks with `now`): "Engineer: Fixing 3 PRs: #2095 (2m), #2328 (35m), ROWS-6810 (no PR, 1h)". Without run details it falls back to the bot's current title and one "since". */
-export const liveLine = (b: Pick<BotStatus, "bot" | "current"> & { live?: BotStatus["live"] }, now: number): string =>
-  b.live?.length ? `${b.bot}: ${liveTitle(b.live, now)}` : `${b.bot}: ${b.current?.title ?? "working"}${b.current?.since ? ` since ${clockET(b.current.since, now)}` : ""}`;
 
 /** Next / blocked on text. A You row never shows an auto-nudge line. */
 export function nextText(r: Pick<TaskRow, "state" | "next">): string {
@@ -95,7 +91,7 @@ function NudgeBox({ r, now, onClose, onSent }: { r: TaskRow; now: number; onClos
   );
 }
 
-export function TaskTable({ rows = [], idle = [], live = [], phpCheck, now = Date.now() }: { rows?: readonly TaskRow[]; idle?: readonly BoardBot[]; live?: readonly BotStatus[]; phpCheck?: PhpCheckQueue | null; now?: number }) {
+export function TaskTable({ rows = [], idle = [], bots = [], phpCheck, now = Date.now() }: { rows?: readonly TaskRow[]; idle?: readonly BoardBot[]; bots?: readonly BotStatus[]; phpCheck?: PhpCheckQueue | null; now?: number }) {
   const h = useId();
   const section = useRef<HTMLElement>(null);
   const rz = useInflightHeight(section);
@@ -134,7 +130,7 @@ export function TaskTable({ rows = [], idle = [], live = [], phpCheck, now = Dat
                     <td className="icon"><TaskStateIcon state={r.state} /></td>
                     <td className="bot"><span className={botPillClass(r.bot)}>{r.bot}</span></td>
                     <td className="task" title={r.title}>{text ? <>{num}{linked(text)}</> : linked(num)}{r.draft && <span className="draft">draft</span>}</td>
-                    <td className="up" title={r.progress ?? undefined}><LiveWorkChip w={r.live_work} /><PhpCheckChip c={r.php_check} />{r.progress ?? (r.live_work || r.php_check ? "" : "—")}</td>
+                    <td className="up" title={r.progress ?? undefined}><LiveWorkChip w={r.live_work} /><PhpCheckChip c={r.php_check} now={now} />{r.progress ?? (r.live_work || r.php_check ? "" : "—")}</td>
                     <td className={`blocked ${NEXT_CLASS[r.state] ?? "blocked-wait"}`} title={nudgedAt ? `Last nudged ${weekdayTimeET(nudgedAt)}` : undefined}>
                       {recent ? <span className="task-nudged">Nudged {ago(recent, now)}</span>
                         : canNudge(r) && open !== r.id && <button type="button" className="btn small task-nudge" onClick={() => setOpen(r.id)}>Nudge</button>}
@@ -150,12 +146,7 @@ export function TaskTable({ rows = [], idle = [], live = [], phpCheck, now = Dat
           </table>
         </div>
       )}
-      {live.length > 0 && (
-        <div className="live-line" aria-label="Bots working right now">
-          {live.map((b) => <span key={b.bot} className="live-work lw-fixing" data-live-bot={b.bot} title={liveLine(b, now)}><span className="lw-dot" aria-hidden="true" />{liveLine(b, now)}</span>)}
-        </div>
-      )}
-      <PhpCheckStrip queue={phpCheck} now={now} />
+      <WorkBox bots={bots} queue={phpCheck} now={now} />
       {idle.length > 0 && rz.height > 0 && (
         <div className="idle-line">
           <span className="label">Idle</span>

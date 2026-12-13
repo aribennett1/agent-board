@@ -38,6 +38,12 @@ export function liveTitle(live: readonly LiveRunInfo[], now: number): string {
   return `Fixing ${live.length} PRs: ${live.map((r) => `${name(r)} (${age(r)})`).join(", ")}`;
 }
 
+/** A PR handed to a bot (woken or dispatched) that no live run is on yet, as bot_status lists it (src/live-work.ts handedItems). */
+export type HandedItem = { label: string; repo: string; pr: number; title: string | null; link: string | null; woken_at: string; stalled: boolean };
+
+/** One handed PR with its own ticking time: "#2328 (19m)". */
+export const handedPart = (h: Pick<HandedItem, "label" | "woken_at">, now: number): string => `${h.label} (${shortElapsed(now - Date.parse(h.woken_at))})`;
+
 /** "9:40 PM" in New York; with the weekday when it is not today (`now` is passed so tests are stable). */
 export function clockET(iso: string, now: number = Date.now()): string {
   const t = Date.parse(iso);
@@ -56,27 +62,25 @@ export function sinceWords(ms: number): string {
   return h < 24 ? `${h}h ${m % 60}m` : `${Math.floor(h / 24)}d ${h % 24}h`;
 }
 
-// The php-check queue strip and chip words (types in phpCheck.ts, server side in src/php-check-queue.ts). Shaped like PhpCheckJob, spelled out so this file imports nothing.
+// The php-check words (types in phpCheck.ts, server side in src/php-check-queue.ts). Shaped like PhpCheckJob, spelled out so this file imports nothing.
+// A running job counts from started_at and shows its step when the log names one (pint, phpstan, tests 4/8 files, 210 passed); a queued job
+// counts its wait from created_at. Both tick with the page's clock.
 type PhpCheckStatus = "running" | "queued";
-type PhpCheckJob = { status: PhpCheckStatus; key: string; since: string | null; position: number | null };
-/** The strip: "php-check: #2315 running (3m) · queued: #2025, ROWS-6810". Empty when nothing is running or queued. */
-export function phpCheckStripText(jobs: readonly PhpCheckJob[], now: number = Date.now()): string {
-  const running = jobs.filter((j) => j.status === "running").map((j) => {
-    const t = j.since ? Date.parse(j.since) : NaN;
-    return `${j.key} running${Number.isNaN(t) ? "" : ` (${shortElapsed(now - t)})`}`;
-  });
-  const queued = jobs.filter((j) => j.status === "queued").sort((a, b) => (a.position ?? 0) - (b.position ?? 0)).map((j) => j.key);
-  const parts = [...(running.length ? [running.join(", ")] : []), ...(queued.length ? [`queued: ${queued.join(", ")}`] : [])];
-  return parts.length ? `php-check: ${parts.join(" · ")}` : "";
+type PhpCheckTiming = { status: PhpCheckStatus; since: string | null; position: number | null; step?: string | null };
+const pcElapsed = (j: PhpCheckTiming, now: number): string => { const t = j.since ? Date.parse(j.since) : NaN; return Number.isNaN(t) ? "" : shortElapsed(now - t); };
+
+/** The short phrase the Engineer box uses: "phpstan · 1m", "running 3m", "#2, waiting 6m". */
+export function phpCheckPhrase(j: PhpCheckTiming, now: number = Date.now()): string {
+  const e = pcElapsed(j, now);
+  if (j.status === "running") return j.step ? (e ? `${j.step} · ${e}` : j.step) : (e ? `running ${e}` : "running");
+  return `#${j.position ?? 1}, waiting${e ? ` ${e}` : ""}`;
 }
 
-/** The chip's words: "php-check: running since 10:37 PM" or "php-check: #2 in queue". */
-export function phpCheckChipLabel(j: Pick<PhpCheckJob, "status" | "since" | "position">, now: number = Date.now()): string {
-  if (j.status === "running") {
-    const at = j.since ? clockET(j.since, now) : "";
-    return at ? `php-check: running since ${at}` : "php-check: running";
-  }
-  return `php-check: #${j.position ?? 1} in queue`;
+/** A row chip's words: "php-check: tests 4/8 files, 210 passed (2m)", "php-check: running 3m", "php-check: #2 in queue (6m)". */
+export function phpCheckChipLabel(j: PhpCheckTiming, now: number = Date.now()): string {
+  const e = pcElapsed(j, now);
+  if (j.status === "running") return j.step ? `php-check: ${j.step}${e ? ` (${e})` : ""}` : `php-check: running${e ? ` ${e}` : ""}`;
+  return `php-check: #${j.position ?? 1} in queue${e ? ` (${e})` : ""}`;
 }
 
 export const phpCheckChipClass = (s: PhpCheckStatus): string => `php-check-chip pc-${s}`;

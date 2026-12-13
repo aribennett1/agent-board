@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { phpCheckChipLabel } from '../ui/src/liveWork.ts';
@@ -18,12 +18,58 @@ export function phpCheckDbPath(env: NodeJS.ProcessEnv = process.env): string {
   return board ? join(dirname(resolve(board)), 'php-check', 'queue.db') : DEFAULT_PHP_CHECK_DB;
 }
 
-type Row = { id: number; branch: string; bot: string; status: string; created_at: string | null; started_at: string | null };
+type Row = { id: number; branch: string; bot: string; status: string; created_at: string | null; started_at: string | null; log_path: string | null };
 
 /** "ROWS-6810" from a branch like "ericb/ROWS-6810-refuse-dual-company-hourly-pay"; null when it names none. */
 export const ticketOfBranch = (branch: string): string | null => /(?:^|[^A-Za-z0-9])([A-Z][A-Z0-9]+-\d+)(?![A-Za-z0-9])/.exec(branch)?.[1] ?? null;
 
 type OpenPr = { number: number; branch?: string | null };
+
+/** How much of a log's end a board read looks at. */
+export const LOG_TAIL_BYTES = 512 * 1024;
+const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g;
+
+/** The last LOG_TAIL_BYTES of a file, read-only; '' when it cannot be read. */
+export function readLogTail(path: string, max: number = LOG_TAIL_BYTES): string {
+  let fd: number | null = null;
+  try {
+    fd = openSync(path, 'r');
+    const size = fstatSync(fd).size;
+    const len = Math.min(size, max);
+    const buf = Buffer.alloc(len);
+    readSync(fd, buf, 0, len, size - len);
+    return buf.toString('utf8');
+  } catch { return ''; } finally { if (fd !== null) try { closeSync(fd); } catch { /* closed */ } }
+}
+
+/**
+ * A running job's step from its log (eric-skills ops/php-check prints "===== 2/3 phpstan (12 file(s) in app/) =====" before each step).
+ * pint and phpstan print no running count, so they are just named. For tests the header gives the file count ("Found 8 modified test
+ * file(s)" when present), each finished file prints "Run <RESULT> for <file>", and each file's Pest summary prints "Tests: 1 failed, 60 passed":
+ * "tests 3/8 files, 270 passed, 1 failed". null before the first step (setup) or for an empty log.
+ */
+export function phpCheckStep(log: string): string | null {
+  const lines = log.replace(ANSI, '').split(/\r?\n/);
+  let at = -1;
+  let m: RegExpExecArray | null = null;
+  for (let i = lines.length - 1; i >= 0 && at < 0; i--) if ((m = /^=====\s*\d+\/\d+\s+([a-z][\w-]*)(?:\s+\((\d+)\s+file)?/i.exec(lines[i]))) at = i;
+  if (at < 0 || !m) return null;
+  const step = m[1].toLowerCase();
+  if (step !== 'tests') return step;
+  const rest = lines.slice(at + 1);
+  const found = rest.map((l) => /^Found (\d+) modified test file/.exec(l)).find(Boolean);
+  const total = found ? Number(found[1]) : m[2] ? Number(m[2]) : null;
+  const done = rest.filter((l) => /^Run \S+ for /.test(l)).length;
+  let passed = 0;
+  let failed = 0;
+  for (const l of rest) {
+    const t = /^\s*Tests:\s+(.*)$/.exec(l);
+    if (!t) continue;
+    passed += Number(/(\d+) passed/.exec(t[1])?.[1] ?? 0);
+    failed += Number(/(\d+) failed/.exec(t[1])?.[1] ?? 0);
+  }
+  return [`tests ${done}/${total ?? '?'} files`, ...(passed ? [`${passed} passed`] : []), ...(failed ? [`${failed} failed`] : [])].join(', ');
+}
 
 /** The jobs, mapped to PRs by the open PRs' head branches. [] when the queue cannot be read. */
 export function readPhpCheckQueue(prs: readonly OpenPr[] = [], dbPath: string = phpCheckDbPath()): PhpCheckQueue {
@@ -32,7 +78,7 @@ export function readPhpCheckQueue(prs: readonly OpenPr[] = [], dbPath: string = 
     if (!existsSync(dbPath)) return { jobs: [] };
     const db = new DatabaseSync(dbPath, { readOnly: true });
     try {
-      rows = db.prepare("SELECT id, branch, bot, status, created_at, started_at FROM jobs WHERE status IN ('running', 'queued') ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, id ASC").all() as Row[];
+      rows = db.prepare("SELECT id, branch, bot, status, created_at, started_at, log_path FROM jobs WHERE status IN ('running', 'queued') ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, id ASC").all() as Row[];
     } finally { db.close(); }
   } catch { return { jobs: [] }; }
   const byBranch = new Map<string, number>();
@@ -43,10 +89,13 @@ export function readPhpCheckQueue(prs: readonly OpenPr[] = [], dbPath: string = 
     if (typeof r.branch !== 'string' || (r.status !== 'running' && r.status !== 'queued')) continue;
     const pr = byBranch.get(r.branch) ?? null;
     const ticket = ticketOfBranch(r.branch);
-    const at = r.status === 'running' ? r.started_at : r.created_at;
+    const iso = (v: unknown) => (typeof v === 'string' && !Number.isNaN(Date.parse(v)) ? v : null);
+    const created_at = iso(r.created_at);
+    const started_at = iso(r.started_at);
+    const step = r.status === 'running' && typeof r.log_path === 'string' && r.log_path ? phpCheckStep(readLogTail(r.log_path)) : null;
     jobs.push({
       id: Number(r.id), status: r.status, key: pr !== null ? `#${pr}` : ticket ?? r.branch, pr, ticket, branch: r.branch, bot: String(r.bot ?? ''),
-      since: typeof at === 'string' && !Number.isNaN(Date.parse(at)) ? at : null, position: r.status === 'queued' ? ++place : null,
+      since: r.status === 'running' ? started_at : created_at, created_at, started_at, step, position: r.status === 'queued' ? ++place : null,
     });
   }
   return { jobs };
@@ -58,7 +107,7 @@ export type PhpCheckTarget = { number?: number | null; branch?: string | null; t
 /** The chip for one row: its running job, else its first queued one; null when no job is on it. A PR matches by number or branch, a ticket by key. */
 export function phpCheckChipFor(q: PhpCheckQueue, t: PhpCheckTarget, now: Date = new Date()): PhpCheckChip | null {
   const j = q.jobs.find((x) => (t.number != null && x.pr === t.number) || (!!t.branch && x.branch === t.branch) || (!!t.ticket && x.ticket === t.ticket));
-  return j ? { status: j.status, label: phpCheckChipLabel(j, now.getTime()), position: j.position, since: j.since } : null;
+  return j ? { status: j.status, label: phpCheckChipLabel(j, now.getTime()), position: j.position, since: j.since, step: j.step } : null;
 }
 
 type Row2 = { ref?: string | null; link?: string | null; php_check?: PhpCheckChip };

@@ -6,8 +6,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { open } from '../src/db.ts';
 import { boardFeed } from '../src/ui-routes.ts';
-import { phpCheckChipFor, phpCheckDbPath, readPhpCheckQueue, ticketOfBranch, withPhpCheckPrs, withPhpCheckRows } from '../src/php-check-queue.ts';
-import { phpCheckChipLabel, phpCheckStripText } from '../ui/src/liveWork.ts';
+import { phpCheckChipFor, phpCheckDbPath, phpCheckStep, readLogTail, readPhpCheckQueue, ticketOfBranch, withPhpCheckPrs, withPhpCheckRows } from '../src/php-check-queue.ts';
+import { phpCheckChipLabel, phpCheckPhrase } from '../ui/src/liveWork.ts';
 
 // The php-check queue reader, its chips, and its place in the board payload. Synthetic data only; never the box's real queue.
 
@@ -100,22 +100,61 @@ test('the database path: PHP_CHECK_DB, else beside the board database, else the 
   assert.equal(phpCheckDbPath({}), '/workspace/agent-board-data/php-check/queue.db');
 });
 
-test('the strip and chip words', () => {
+test('the chip and box words: a running job counts from started_at, a queued one its wait from created_at', () => {
   const q = readPhpCheckQueue(PRS, queueDb(BASE));
-  assert.equal(phpCheckStripText(q.jobs, NOW.getTime()), 'php-check: #2315 running (3m) · queued: #2025, ROWS-6810');
-  assert.equal(phpCheckStripText(q.jobs.slice(1), NOW.getTime()), 'php-check: queued: #2025, ROWS-6810');
-  assert.equal(phpCheckStripText(q.jobs.slice(0, 1), NOW.getTime()), 'php-check: #2315 running (3m)');
-  assert.equal(phpCheckStripText([], NOW.getTime()), '');
-  assert.equal(phpCheckChipLabel(q.jobs[0], NOW.getTime()), 'php-check: running since 10:47 PM');
-  assert.equal(phpCheckChipLabel(q.jobs[1], NOW.getTime()), 'php-check: #1 in queue');
-  assert.equal(phpCheckChipLabel(q.jobs[2], NOW.getTime()), 'php-check: #2 in queue');
+  assert.deepEqual(q.jobs.map((j) => [j.created_at, j.started_at]), [[T(30), T(3)], [T(20), null], [T(10), null]]);
+  assert.equal(phpCheckChipLabel(q.jobs[0], NOW.getTime()), 'php-check: running 3m');
+  assert.equal(phpCheckChipLabel(q.jobs[1], NOW.getTime()), 'php-check: #1 in queue (20m)');
+  assert.equal(phpCheckChipLabel(q.jobs[2], NOW.getTime() + 60_000), 'php-check: #2 in queue (11m)');
+  assert.equal(phpCheckChipLabel({ ...q.jobs[0], step: 'tests 4/8 files, 210 passed' }, NOW.getTime()), 'php-check: tests 4/8 files, 210 passed (3m)');
+  assert.equal(phpCheckPhrase(q.jobs[0], NOW.getTime()), 'running 3m');
+  assert.equal(phpCheckPhrase({ ...q.jobs[0], step: 'phpstan' }, NOW.getTime()), 'phpstan · 3m');
+  assert.equal(phpCheckPhrase(q.jobs[2], NOW.getTime()), '#2, waiting 10m');
+});
+
+const E = String.fromCharCode(27);
+const HEAD = 'php-check job 7 branch=b bot=hook checkout=/w started 2026-12-13T03:49:14.078Z\nbase origin/dev; 3 changed files\n  app/A.php\n';
+const PINT = '===== 1/3 pint (21 file(s)) =====\n$ php vendor/bin/pint app/A.php\n  .....\n';
+const STAN = PINT + '[exit 0 after 4s]\n===== 2/3 phpstan (12 file(s) in app/) =====\n$ php vendor/bin/phpstan analyse --no-progress\n';
+const TESTS = STAN + '[exit 1 after 22s]\n===== 3/3 tests (8 file(s)) =====\n$ php artisan test:modified a b\nFound 8 modified test file(s):\n  - tests/A.php\n'
+  + '  ' + E + '[90mTests:' + E + '[39m    ' + E + '[32;1m69 passed' + E + '[39;22m' + E + '[90m (415 assertions)' + E + '[39m\nRun PASSED for tests/A.php (44.47s)\n'
+  + '  ' + E + '[90mTests:' + E + '[39m    ' + E + '[31;1m1 failed' + E + '[39;22m, ' + E + '[32;1m60 passed' + E + '[39;22m (286 assertions)\nRun FAILED for tests/B.php (15.39s)\n'
+  + '  ' + E + '[90;1m.' + E + '[39;22m' + E + '[90;1m.' + E + '[39;22m\n';
+
+test('the step a running job is on, from the php-check log: setup, pint, phpstan, then tests with files done and tests passed / failed', () => {
+  assert.equal(phpCheckStep(''), null);
+  assert.equal(phpCheckStep(HEAD), null);
+  assert.equal(phpCheckStep(HEAD + PINT), 'pint');
+  assert.equal(phpCheckStep(HEAD + STAN), 'phpstan');
+  assert.equal(phpCheckStep(HEAD + STAN.replace('===== 2/3 phpstan', '===== 2/3 phpstan') + '[exit 0 after 3s]\n'), 'phpstan');
+  assert.equal(phpCheckStep(HEAD + TESTS), 'tests 2/8 files, 129 passed, 1 failed');
+  assert.equal(phpCheckStep(HEAD + STAN + '===== 3/3 tests (5 file(s)) =====\n$ php artisan test:modified\n'), 'tests 0/5 files');
+  assert.equal(phpCheckStep('===== 3/3 tests (3 file(s)) =====\nskipped (merge commit: --skip-tests)\n'), 'tests 0/3 files');
+});
+
+test('a running job carries its step from its log_path; a queued job, a missing log or an unreadable one carry none', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pcq-log-'));
+  const log = join(dir, '1.log');
+  writeFileSync(log, HEAD + TESTS);
+  const path = queueDb([{ branch: 'ericb/ROWS-6001-first', status: 'running', started: T(2) }, { branch: 'ericb/ROWS-5900-second', status: 'queued', created: T(6) }]);
+  const db = new DatabaseSync(path);
+  db.prepare('UPDATE jobs SET log_path = ?').run(log);
+  db.close();
+  const q = readPhpCheckQueue(PRS, path);
+  assert.deepEqual(q.jobs.map((j) => j.step), ['tests 2/8 files, 129 passed, 1 failed', null]);
+  assert.equal(phpCheckChipFor(q, { number: 2315 }, NOW)?.label, 'php-check: tests 2/8 files, 129 passed, 1 failed (2m)');
+  assert.equal(phpCheckChipFor(q, { number: 2025 }, NOW)?.label, 'php-check: #1 in queue (6m)');
+  assert.equal(readLogTail(join(dir, 'missing.log')), '');
+  assert.equal(readLogTail(log, 10).length, 10);
+  const db2 = new DatabaseSync(path); db2.prepare("UPDATE jobs SET log_path = '/nonexistent/x.log'").run(); db2.close();
+  assert.equal(readPhpCheckQueue(PRS, path).jobs[0].step, null);
 });
 
 test('a chip goes to the PR by number or branch and to a ticket row by key; rows with no job get none', () => {
   const q = readPhpCheckQueue(PRS, queueDb(BASE));
-  assert.equal(phpCheckChipFor(q, { number: 2315 }, NOW)?.label, 'php-check: running since 10:47 PM');
-  assert.equal(phpCheckChipFor(q, { number: 9, branch: 'ericb/ROWS-5900-second' }, NOW)?.label, 'php-check: #1 in queue');
-  assert.equal(phpCheckChipFor(q, { ticket: 'ROWS-6810' }, NOW)?.label, 'php-check: #2 in queue');
+  assert.equal(phpCheckChipFor(q, { number: 2315 }, NOW)?.label, 'php-check: running 3m');
+  assert.equal(phpCheckChipFor(q, { number: 9, branch: 'ericb/ROWS-5900-second' }, NOW)?.label, 'php-check: #1 in queue (20m)');
+  assert.equal(phpCheckChipFor(q, { ticket: 'ROWS-6810' }, NOW)?.label, 'php-check: #2 in queue (10m)');
   assert.equal(phpCheckChipFor(q, { number: 999, branch: 'other', ticket: 'ROWS-1' }, NOW), null);
   assert.equal(phpCheckChipFor(q, {}, NOW), null);
   const prs = withPhpCheckPrs([{ number: 2315, branch: 'ericb/ROWS-6001-first' }, { number: 7, branch: 'x' }], q, NOW);
@@ -124,7 +163,7 @@ test('a chip goes to the PR by number or branch and to a ticket row by key; rows
   const rows = withPhpCheckRows([
     { ref: '#2025', link: null }, { ref: 'ROWS-6810', link: null }, { ref: null, link: 'https://github.com/acme/app/pull/2315' }, { ref: '#5', link: null }, { ref: null, link: null },
   ], q, NOW);
-  assert.deepEqual(rows.map((r) => r.php_check?.label ?? null), ['php-check: #1 in queue', 'php-check: #2 in queue', 'php-check: running since 10:47 PM', null, null]);
+  assert.deepEqual(rows.map((r) => r.php_check?.label ?? null), ['php-check: #1 in queue (20m)', 'php-check: #2 in queue (10m)', 'php-check: running 3m', null, null]);
 });
 
 test('a PR with a running job and a PR with only a queued job each get their own chip; a running job beats a queued one on the same PR', () => {
@@ -147,7 +186,7 @@ test('the board payload carries php_check_queue and the My PRs chips; a PR with 
   const b = boardWith(queueDb(BASE), [mineRow(2315, 'ericb/ROWS-6001-first'), mineRow(2025, 'ericb/ROWS-5900-second'), mineRow(5, 'ericb/ROWS-5-idle')]);
   assert.deepEqual(b.php_check_queue.jobs.map((j: { key: string }) => j.key), ['#2315', '#2025', 'ROWS-6810']);
   const by = Object.fromEntries(b.glance.mine.map((p: { number: number; php_check?: { label: string } }) => [p.number, p.php_check?.label ?? null]));
-  assert.deepEqual(by, { 2315: 'php-check: running since 10:47 PM', 2025: 'php-check: #1 in queue', 5: null });
+  assert.deepEqual(by, { 2315: 'php-check: running 3m', 2025: 'php-check: #1 in queue (20m)', 5: null });
 });
 
 test('with nothing running or queued, or no queue file at all, the payload has no php_check_queue', () => {

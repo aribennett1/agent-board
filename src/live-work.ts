@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { clockET, sinceWords, type LiveRunInfo, type LiveWork } from '../ui/src/liveWork.ts';
+import { clockET, sinceWords, type HandedItem, type LiveRunInfo, type LiveWork } from '../ui/src/liveWork.ts';
 
 // "Who is on this PR right now?", worked out on each board read from what already exists; nothing is stored.
 // 1. Live Claude runs: eric-skills ops/claude-launch writes <CLAUDE_RUNS_DIR>/<launch id>/meta.json (status running, monitor_pid, claude_pid,
@@ -111,15 +111,20 @@ export const runsOn = (runs: LiveRun[], pr: PrKey): LiveRun[] => runs.filter((r)
 
 const refs = (pr: PrKey) => [`${pr.repo}#${pr.number}`, `${pr.repo_full ?? pr.repo}#${pr.number}`].map((s) => s.toLowerCase());
 
+/** The bot said or recorded something on the PR after `since` (activity_log by that bot, or a pr_notes status note). */
+export function activitySince(db: DatabaseSync, pr: PrKey, bot: string, since: string): boolean {
+  const [a, b] = refs(pr);
+  return !!(db.prepare("SELECT 1 FROM activity_log WHERE lower(pr) IN (?, ?) AND at > ? AND lower(bot) = lower(?) LIMIT 1").get(a, b, since, bot)
+    ?? db.prepare('SELECT 1 FROM pr_notes WHERE lower(pr) IN (?, ?) AND set_at > ? LIMIT 1').get(a, b, since));
+}
+
 /** The ledger's view: an open Engineer wake target for the PR. */
 export function ledgerWork(db: DatabaseSync, pr: PrKey, now: Date): LiveWork | null {
   const [a, b] = refs(pr);
   const wake = db.prepare("SELECT bot, woken_at FROM wake_targets WHERE kind = 'pr' AND lower(pr) IN (?, ?) AND state IN ('waiting','pending','woken') ORDER BY woken_at DESC LIMIT 1").get(a, b) as { bot: string; woken_at: string } | undefined;
   if (!wake || Number.isNaN(Date.parse(wake.woken_at))) return null;
-  const doneSince = db.prepare("SELECT 1 FROM activity_log WHERE lower(pr) IN (?, ?) AND at > ? AND lower(bot) = lower(?) LIMIT 1").get(a, b, wake.woken_at, wake.bot)
-    ?? db.prepare('SELECT 1 FROM pr_notes WHERE lower(pr) IN (?, ?) AND set_at > ? LIMIT 1').get(b, b, wake.woken_at);
   const at = clockET(wake.woken_at, now.getTime());
-  if (doneSince) return { kind: 'working', bot: wake.bot, label: `${wake.bot}: working since ${at}`, since: wake.woken_at };
+  if (activitySince(db, pr, wake.bot, wake.woken_at)) return { kind: 'working', bot: wake.bot, label: `${wake.bot}: working since ${at}`, since: wake.woken_at };
   const age = now.getTime() - Date.parse(wake.woken_at);
   if (age > NOT_PICKED_UP_MS) return { kind: 'not_picked_up', bot: wake.bot, label: `Not picked up: ${wake.bot} woken ${at}, ${sinceWords(age)} ago`, since: wake.woken_at };
   return { kind: 'assigned', bot: wake.bot, label: `${wake.bot}: woken ${at}, not started`, since: wake.woken_at };
@@ -146,4 +151,43 @@ export function liveRunInfos(runs: LiveRun[], prs: { number: number; title?: str
     const p = r.pr !== null ? prs.find((x) => x.number === r.pr) : undefined;
     return { launch_id: r.launch_id, bot: r.bot, pr: r.pr, ticket: r.ticket, title: p?.title ?? null, link: p?.link ?? null, branch: r.branch, since: r.started_at };
   });
+}
+
+type FeedPr = { repo?: string; repo_full?: string; number: number; title?: string; link?: string; branch?: string | null };
+
+/**
+ * PRs handed to `bot` (woken, or dispatched by the work ledger) that no live run of its is on yet: the "Handed to Engineer" pill beside
+ * the green "Fixing" pill. Sources: open wake_targets with kind pr (waiting, pending, woken) and work_items in state working with a
+ * dispatched_at, both owned by the bot. One entry per PR, at its newest wake or dispatch (the same wake the row chip reads). A PR with a live
+ * run (runsOn) is left out, so a PR is never in both pills. When the feed knows Eric's open PRs, a PR not among them (closed, merged) is left
+ * out. Stalled = handed over NOT_PICKED_UP_MS ago and nothing since: no ab say / pr-status note on the PR and no unpushed commits (the row
+ * chip's not_picked_up test). Oldest first.
+ */
+export function handedItems(db: DatabaseSync, bot: string, runs: LiveRun[], feed: FeedPr[] | null, env: LiveWorkEnv = defaultEnv()): HandedItem[] {
+  const now = env.now.getTime();
+  const byPr = new Map<string, { repo: string; number: number; at: string }>();
+  const add = (ref: unknown, at: unknown) => {
+    const m = typeof ref === 'string' ? /^(?:[^/#\s]+\/)?([^/#\s]+)#(\d+)$/.exec(ref.trim()) : null;
+    if (!m || typeof at !== 'string' || Number.isNaN(Date.parse(at))) return;
+    const key = `${m[1].toLowerCase()}#${m[2]}`;
+    const old = byPr.get(key);
+    if (!old || Date.parse(at) > Date.parse(old.at)) byPr.set(key, { repo: m[1], number: Number(m[2]), at });
+  };
+  for (const t of db.prepare("SELECT pr, woken_at FROM wake_targets WHERE kind = 'pr' AND pr IS NOT NULL AND lower(bot) = lower(?) AND state IN ('waiting','pending','woken')").all(bot) as Json[]) add(t.pr, t.woken_at);
+  let items: Json[] = [];
+  try { items = db.prepare("SELECT pr, dispatched_at FROM work_items WHERE lower(owner) = lower(?) AND state = 'working' AND dispatched_at IS NOT NULL").all(bot) as Json[]; } catch { /* no ledger table yet */ }
+  for (const w of items) add(w.pr, w.dispatched_at);
+
+  const out: HandedItem[] = [];
+  for (const h of byPr.values()) {
+    const p = feed?.find((x) => x.number === h.number && [x.repo, x.repo_full?.split('/').pop()].some((r) => r?.toLowerCase() === h.repo.toLowerCase()));
+    if (feed && !p) continue;
+    const key: PrKey = { repo: h.repo, repo_full: p?.repo_full, number: h.number, branch: p?.branch ?? null };
+    if (runsOn(runs.filter((r) => r.bot.toLowerCase() === bot.toLowerCase()), key).length) continue;
+    const wt = key.branch ? env.worktrees().get(key.branch) : undefined;
+    const unpushed = wt && key.branch ? (env.unpushed(wt, key.branch) ?? 0) > 0 : false;
+    const stalled = now - Date.parse(h.at) > NOT_PICKED_UP_MS && !unpushed && !activitySince(db, key, bot, h.at);
+    out.push({ label: `#${h.number}`, repo: h.repo, pr: h.number, title: p?.title ?? null, link: p?.link ?? null, woken_at: h.at, stalled });
+  }
+  return out.sort((a, b) => Date.parse(a.woken_at) - Date.parse(b.woken_at));
 }

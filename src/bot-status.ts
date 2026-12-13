@@ -1,9 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { botPosts } from './bot-posts.ts';
 import { BOARD_BOTS, raisedByFromId, raisedByOf, type BoardBot } from '../ui/src/raisedBy.ts';
-import { liveTitle, type LiveRunInfo } from '../ui/src/liveWork.ts';
+import { liveTitle, type HandedItem, type LiveRunInfo } from '../ui/src/liveWork.ts';
 import { readFeed } from './feed.ts';
-import { defaultEnv, liveRunInfos, liveRuns, type LiveWorkEnv } from './live-work.ts';
+import { defaultEnv, handedItems, liveRunInfos, liveRuns, type LiveWorkEnv } from './live-work.ts';
 
 // One in-flight line per board bot, worked out on each read from rows that already exist; nothing is stored.
 // Working = the bot has an open wake_target (waiting, pending, woken) or its latest `ab reply --status` is `working`.
@@ -14,10 +14,12 @@ import { defaultEnv, liveRunInfos, liveRuns, type LiveWorkEnv } from './live-wor
 // no owner on record, so they are skipped. done, passed:* and waiting:* make a bot idle; no third state.
 // A live Claude run (src/live-work.ts) overrides all of that: the bot is working, on the PRs its runs are fixing, since the earliest run started,
 // even when its wake targets are already acted or closed. `live` lists those runs.
+// `handed` lists the PRs handed to the bot (open wake or ledger dispatch) that no live run is on yet (src/live-work.ts handedItems): the
+// companion "Handed to Engineer" pill. A PR is never in both lists.
 
 export type BotCurrent = { title: string; link: string | null; kind: 'card' | 'pr'; since: string };
 export type BotWrite = { kind: 'card' | 'notice' | 'reply'; id: string; title: string; at: string; link: string | null };
-export type BotStatus = { bot: BoardBot; state: 'working' | 'idle'; current: BotCurrent | null; last_wake: string | null; last_write: BotWrite | null; live?: LiveRunInfo[] };
+export type BotStatus = { bot: BoardBot; state: 'working' | 'idle'; current: BotCurrent | null; last_wake: string | null; last_write: BotWrite | null; live?: LiveRunInfo[]; handed?: HandedItem[] };
 
 export type Json = Record<string, any>;
 export type Entry = { bot: BoardBot; key: string; title: string; link: string; at: string; status?: string; progress?: string };
@@ -67,8 +69,13 @@ export function liveCurrent(live: LiveRunInfo[], now: number = Date.now()): BotC
 }
 
 export function botStatus(db: DatabaseSync, env: LiveWorkEnv = defaultEnv()): BotStatus[] {
-  const prs = ((readFeed(db)?.mine ?? []) as Json[]).map((p) => ({ number: Number(p.number), title: typeof p.title === 'string' ? p.title : undefined, link: typeof p.link === 'string' ? p.link : undefined }));
-  const runs = liveRunInfos(liveRuns(env), prs);
+  const feed = readFeed(db);
+  const str = (v: unknown) => (typeof v === 'string' ? v : undefined);
+  const prs = ((feed?.mine ?? []) as Json[]).map((p) => ({ repo: str(p.repo), repo_full: str(p.repo_full), number: Number(p.number), title: str(p.title), link: str(p.link), branch: str(p.branch) ?? null }));
+  const raw = liveRuns(env);
+  const runs = liveRunInfos(raw, prs);
+  // Closed or merged PRs leave feed.mine; only filter on it when the feed has a list of Eric's PRs.
+  const openPrs = Array.isArray(feed?.mine) ? prs : null;
   const entries = threadEntries(db);
   const posts = new Map(botPosts(db).map((p) => [p.bot, p]));
   const open = openTargets(db);
@@ -100,6 +107,7 @@ export function botStatus(db: DatabaseSync, env: LiveWorkEnv = defaultEnv()): Bo
       : post ? { kind: post.kind, id: post.id, title: post.title, at: post.at, link: post.link } : null;
     const live = runs.filter((r) => r.bot.toLowerCase() === bot.toLowerCase());
     if (live.length) current = liveCurrent(live, env.now.getTime());
-    return { bot, state: current ? 'working' : 'idle', current, last_wake: later(wakes[0], wakes[1]), last_write, ...(live.length ? { live } : {}) };
+    const handed = handedItems(db, bot, raw, openPrs, env);
+    return { bot, state: current ? 'working' : 'idle', current, last_wake: later(wakes[0], wakes[1]), last_write, ...(live.length ? { live } : {}), ...(handed.length ? { handed } : {}) };
   });
 }

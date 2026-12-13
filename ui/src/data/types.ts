@@ -1,6 +1,6 @@
 import type { BoardBot } from "../raisedBy";
 import type { PageNote } from "../pageNote";
-import type { LiveRunInfo, LiveWork } from "../liveWork";
+import type { HandedItem, LiveRunInfo, LiveWork } from "../liveWork";
 import type { PhpCheckChip, PhpCheckQueue } from "../phpCheck";
 import type { WatcherDown } from "../WatcherBanner";
 export type { PageNote };
@@ -403,6 +403,8 @@ export type BotStatus = {
   last_write: { kind: "card" | "notice" | "reply"; id: string; title: string; at: string; link: string | null } | null;
   /** Live Claude runs for this bot (src/live-work.ts); present only while one is running. A bot with runs is working. */
   live?: LiveRunInfo[];
+  // PRs handed to the bot that no live run is on yet (src/live-work.ts handedItems): the "Handed to Engineer" pill.
+  handed?: HandedItem[];
 };
 
 export type TaskState = "you" | "working" | "ci" | "reviewer" | "stuck" | "done";

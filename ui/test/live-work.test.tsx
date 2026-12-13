@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { MyPrs } from "../src/LiveLists";
-import { TaskTable, canNudge, liveLine } from "../src/TaskTable";
+import { TaskTable, canNudge } from "../src/TaskTable";
 import { LiveWorkChip } from "../src/LiveWorkChip";
 import { WatcherBanner, watcherBannerText } from "../src/WatcherBanner";
 import { clockET, liveWorkClass, type LiveWork, type LiveWorkKind } from "../src/liveWork";
@@ -65,22 +65,15 @@ describe("In flight", () => {
     expect(cells[0].textContent).toBe(`${KINDS[4][1]}Verified php -l and pushed`);
     expect(cells[1].textContent).toBe(KINDS[0][1]);
   });
-  it("lists bots with a live run in their own green line, from bot_status", () => {
-    const b: BotStatus = { bot: "Engineer", state: "working", last_wake: null, last_write: null, current: { title: "Fixing 2 PRs: #77, #10", link: null, kind: "pr", since: "2026-12-13T02:40:00.000Z" } };
-    expect(liveLine(b, NOW)).toBe("Engineer: Fixing 2 PRs: #77, #10 since 9:40 PM");
-    const { container } = render(<TaskTable rows={[]} live={[b]} now={NOW} />);
-    expect(container.querySelector('[data-live-bot="Engineer"]')!.className).toContain("lw-fixing");
-  });
-  it("the green pill gives each run its own elapsed time, not one 'since' for all of them", () => {
+  it("the Engineer box gives each run its own elapsed time, not one 'since' for all of them", () => {
     const at = (min: number) => new Date(NOW - min * 60_000).toISOString();
     const run = (pr: number | null, min: number, ticket: string | null = null) => ({ launch_id: `r${pr ?? ticket}`, bot: "Engineer", pr, ticket, title: null, link: null, branch: null, since: at(min) });
     const b: BotStatus = { bot: "Engineer", state: "working", last_wake: null, last_write: null, current: { title: "Fixing 4 PRs", link: null, kind: "pr", since: at(60) }, live: [run(2095, 2), run(2328, 35), run(2315, 42), run(null, 60, "ROWS-6810")] };
-    const text = "Engineer: Fixing 4 PRs: #2095 (2m), #2328 (35m), #2315 (42m), ROWS-6810 (no PR, 1h)";
-    expect(liveLine(b, NOW)).toBe(text);
-    const { container } = render(<TaskTable rows={[]} live={[b]} now={NOW} />);
-    expect(container.querySelector('[data-live-bot="Engineer"]')!.textContent).toBe(text);
+    const { container } = render(<TaskTable rows={[]} bots={[b]} now={NOW} />);
+    const fixing = container.querySelector('[data-stage="fixing"]')!;
+    expect(fixing.querySelector(".wb-head")!.textContent).toBe("Fixing 4");
+    expect(fixing.querySelector(".wb-items")!.textContent).toBe("#2095 (2m) · #2328 (35m) · #2315 (42m) · ROWS-6810 (no PR, 1h)");
     expect(container.textContent).not.toContain("since");
-    expect(liveLine({ ...b, live: [run(2095, 0)] }, NOW)).toBe("Engineer: Fixing #2095 (<1m)");
   });
   it("the watcher-down row is stuck and has no Nudge button", () => {
     const w = row({ id: "watcher:down", state: "stuck", ref: null, title: "PR watcher down", link: null, progress: "PR watcher down since 9:13 PM, 24 events unsent", next: { who: "You", label: "Restart or fix pr-watch" }, unsent: 24 });

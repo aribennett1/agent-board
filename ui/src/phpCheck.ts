@@ -14,11 +14,16 @@ export type PhpCheckJob = {
   ticket: string | null;
   branch: string;
   bot: string;
-  /** started_at for a running job, created_at for a queued one. */
+  /** started_at for a running job, created_at for a queued one: what its time counts from. */
   since: string | null;
+  created_at: string | null;
+  started_at: string | null;
+  /** A running job's step from its log ("pint", "phpstan", "tests 4/8 files, 210 passed"); null when queued or unknown. */
+  step: string | null;
   /** 1-based place among the queued jobs; null for a running job. */
   position: number | null;
 };
 export type PhpCheckQueue = { jobs: PhpCheckJob[] };
 /** The chip on one PR or ticket row. */
-export type PhpCheckChip = { status: PhpCheckStatus; label: string; position: number | null; since: string | null };
+/** label is the server's words at read time; the page redraws them from status, position, since and step so the time ticks. */
+export type PhpCheckChip = { status: PhpCheckStatus; label: string; position: number | null; since: string | null; step?: string | null };
