@@ -4,6 +4,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { emit } from './telemetry.ts';
+import { onWorkTransition, ciChecks } from './telemetry-flow.ts';
 import { lastAbCallAt, lastAbCallForPr, BUSY_WINDOW_MS } from './bot-activity.ts';
 import { wakeBot, NOTICE_TAIL, etTime, type WakeEntry } from './bot-wake.ts';
 import { checkItemKey, itemKey as makeItemKey } from './item-keys.ts';
@@ -114,7 +115,8 @@ function markHandled(db: DatabaseSync, w: WorkItem, at: string): void {
   setWork(db, w.id, { state: 'blocked', owner: 'Eric', waiting_on: 'eric', detail: JSON.stringify({ ...detailOf(w), handled_sha: w.sha, handled_at: at }) }, 'eric_handles', at);
 }
 
-function telemetry(w: WorkItem, kind: string, f: { from?: string | null; reason?: string; evidence?: string | null; at: string }): void {
+function telemetry(w: WorkItem, kind: string, f: { from?: string | null; fromWaiting?: string | null; reason?: string; evidence?: string | null; at: string }): void {
+  onWorkTransition(w, { from: f.from ?? null, fromWaiting: f.fromWaiting ?? null, reason: f.reason ?? kind, at: f.at }); // flow telemetry: never throws
   const [repo, n] = w.pr.split('#');
   emit({ source: 'work', kind: `work.${kind}`, occurred_at: f.at, outcome: w.state, bot: w.owner, repo, pr: n ?? null, sha: w.sha, correlation_id: w.id,
     meta: { item: w.id, item_kind: w.kind, from: f.from ?? null, to: w.state, owner: w.owner, waiting_on: w.waiting_on, attempts: w.attempts, reason: f.reason ?? null, evidence: f.evidence ?? null, card: w.card_id, wake_key: w.wake_key } });
@@ -133,7 +135,7 @@ export function setWork(db: DatabaseSync, id: string, patch: WorkPatch, reason: 
   if (next.state !== old.state || next.owner !== old.owner || next.waiting_on !== old.waiting_on || patch.evidence) {
     db.prepare('INSERT INTO work_transitions (item_id, at, from_state, to_state, owner, waiting_on, reason, evidence, sha) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .run(id, at, old.state, next.state, next.owner, next.waiting_on, reason, patch.evidence ?? null, next.sha);
-    telemetry(next, next.state === old.state ? 'update' : next.state, { from: old.state, reason, evidence: patch.evidence ?? null, at });
+    telemetry(next, next.state === old.state ? 'update' : next.state, { from: old.state, fromWaiting: old.waiting_on, reason, evidence: patch.evidence ?? null, at });
   }
   return next;
 }
@@ -444,6 +446,7 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
   const quiet = !!deps.dryRun || !!deps.seedPass;
   const ci = ciState(data);
   const contexts = contextsOf(data);
+  ciChecks(pr, sha, contexts); // flow telemetry: ci_begins / ci_completes once per check and sha; never throws
   const byName = (name: string) => contexts.find((c) => (c?.__typename === 'StatusContext' ? c.context : c?.name) === name);
   const present = new Set<string>();
   applyEscalationAnswers(db, at);

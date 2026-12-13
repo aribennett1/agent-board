@@ -678,6 +678,10 @@ export function instrumentCli(tool: string, argv: string[], hooks?: CliHooks): {
             ...(prev ? { prev_same_uid: prev.uid, same_output_as_prev: !!out && prev.out === out, same_board_rev_as_prev: prev.board_rev != null && prev.board_rev === (cliObserved.meta.board_rev ?? null) } : {}),
           },
         });
+        // Engineer flow (docs/telemetry.md): a refused or failed bot command is a failed_or_rejected_operation rework event.
+        if (finalBot && (cliRule || code !== 0)) emit({ ...env, source: 'flow', kind: 'rework.failed_or_rejected_operation', occurred_at: new Date(ended).toISOString(), outcome: 'failed_or_rejected_operation',
+          correlation_id: correlation, parent_event_uid: uid, bot: finalBot, repo: a.pr ? a.repo : null, pr: a.pr, attribution: a.pr ? 'exact' : 'unknown',
+          meta: { category: 'failed_or_rejected_operation', cause: cliRule ? 'ab_refused:' + cliRule : 'ab_exit_' + String(code), command: cmd, invocation_id: env.invocation_id ?? null } });
       } catch { /* never affect the exit */ }
     });
     return { uid };

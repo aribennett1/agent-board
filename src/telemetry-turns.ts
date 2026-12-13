@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { existsSync } from 'node:fs';
 import { emit, fromEnv, hashOf, normalizeBot, withTelemetryDb, type CliHooks } from './telemetry.ts';
 import { invocationConfig, type InvocationConfig } from './provenance.ts';
+import { wakesBegin } from './telemetry-flow.ts';
 
 type Json = Record<string, any>;
 export type Snapshot = { cards: string; heads: string; ci: string; all: string };
@@ -85,14 +86,14 @@ export function recordTurn(db: DatabaseSync, t: { bot: string; session: string |
 }
 
 /** Wakes delivered to `bot` after `since` and up to `until` (board wake_outbox, read-only): the wakes a new turn may answer. */
-export function wakesBefore(boardDb: string, bot: string, since: string | null, until: string): { id: number; task: string; kind: string | null }[] {
+export function wakesBefore(boardDb: string, bot: string, since: string | null, until: string): { id: number; task: string; kind: string | null; completed_at?: string | null }[] {
   let db: DatabaseSync | null = null;
   try {
     if (!existsSync(boardDb)) return [];
     db = new DatabaseSync(boardDb, { readOnly: true, timeout: 250 });
     const from = since ?? new Date(Date.parse(until) - 24 * 3_600_000).toISOString();
-    return db.prepare("SELECT id, task, kind FROM wake_outbox WHERE lower(bot) = lower(?) AND state = 'completed' AND completed_at > ? AND completed_at <= ? ORDER BY id DESC LIMIT 20")
-      .all(bot, from, until) as { id: number; task: string; kind: string | null }[];
+    return db.prepare("SELECT id, task, kind, completed_at FROM wake_outbox WHERE lower(bot) = lower(?) AND state = 'completed' AND completed_at > ? AND completed_at <= ? ORDER BY id DESC LIMIT 20")
+      .all(bot, from, until) as { id: number; task: string; kind: string | null; completed_at: string | null }[];
   } catch {
     return [];
   } finally {
@@ -144,7 +145,9 @@ export function turnHooks(boardDb: string, env: Record<string, string | undefine
       // Text copies go to the live snapshot dir only outside a test runner (a test names its own AB_CONFIG_SNAPSHOT_DIR).
       const snapshotDir = env.AB_CONFIG_SNAPSHOT_DIR?.trim() || (env.NODE_TEST_CONTEXT || env.VITEST ? null : undefined);
       try { config = invocationConfig(bot, { snapshotDir }); } catch { /* hashes unavailable this turn */ }
-      turnStartedEvent({ bot, session: ids.session_id ?? null, invocation: ids.invocation_id!, at, wakes: wakesBefore(boardDb, bot, r.prevStartedAt, at), config });
+      const wakes = wakesBefore(boardDb, bot, r.prevStartedAt, at);
+      turnStartedEvent({ bot, session: ids.session_id ?? null, invocation: ids.invocation_id!, at, wakes: wakes.map(({ completed_at: _c, ...w }) => w), config });
+      wakesBegin({ bot, invocation: ids.invocation_id!, at, wakes });
     },
   };
 }

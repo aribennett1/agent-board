@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { lifecycle } from './telemetry-flow.ts';
 import { fileURLToPath } from 'node:url';
 import type { DeliverOpts } from './deliver.ts';
 import { etTime, makeBotSend, NOTICE_TAIL, wakeBot, withWake, type WakeEntry } from './bot-wake.ts';
@@ -553,6 +554,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
         if (now.getTime() - Date.parse(since) < CI_HOLD_CAP_MS) found.splice(i, 1);
       }
     }
+    for (const f of found) lifecycle('event_received', { pr: key, sha: f.sha ?? (sha || null), bot: 'Engineer' }, { uid: `flow:recv:${key}:${f.kind}:${f.ext_id}`, at, trigger: 'pr-watch', meta: { event_kind: f.kind, ext_id: String(f.ext_id).slice(0, 120) } });
     blockerKeys.set(key, new Set([...blockers.map((b) => `${b.kind}\n${b.ext_id}`), ...found.filter((f) => f.kind === 'failed_check').map((f) => `${f.kind}\n${f.ext_id}`)]));
     const rewakeBefore = new Date(now.getTime() - UNCOVERED_REWAKE_MS).toISOString();
     const seen = !!db.prepare('SELECT 1 FROM pr_watch_prs WHERE pr = ?').get(key);

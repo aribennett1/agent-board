@@ -10,6 +10,7 @@ import { withWake, type WakeItem, type WakeKind } from './wake-kind.ts';
 import { hasWakeLink, pausedBot } from './routing.ts';
 import { unprovableKeys, unprovableReason } from './item-keys.ts';
 import { wakeKeyEvent } from './telemetry-board.ts';
+import { wakeSent } from './telemetry-flow.ts';
 
 export { ACT_HEADER, ACT_PROOF, FYI_HEADER, WAKE_OF, wakeOf, withWake, type WakeItem, type WakeKind } from './wake-kind.ts';
 
@@ -191,10 +192,12 @@ export async function sendWake<P>(a: WakeAttempt<P>): Promise<boolean> {
     if (open) db.prepare("UPDATE wake_outbox SET state = 'sending', attempts = attempts + 1, refs = ?, targets = ?, payload = ?, updated_at = ? WHERE id = ?").run(refs, targets, body, a.at, open.id);
     else row = Number(db.prepare("INSERT INTO wake_outbox (idem_key, task, bot, kind, refs, targets, payload, state, attempts, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'sending', 1, ?, ?)").run(key, a.task, a.bot, a.kind ?? null, refs, targets, body, a.at, a.at).lastInsertRowid);
     let err = '';
+    const sendStarted = Date.now();
     for (let n = 1, max = a.maxAttempts ?? 1; !ok && n <= max; n++) {
       if (n > 1) db.prepare('UPDATE wake_outbox SET attempts = attempts + 1 WHERE id = ?').run(row);
       try { ok = await a.send(a.payload); err = ok ? '' : 'webhook did not accept'; } catch (e) { err = errText(e); }
     }
+    wakeSent(db, { row, task: a.task, bot: String(p.to_bot ?? a.bot), kind: a.kind ?? null, event: typeof p.event === 'string' ? p.event : null, refs: a.refs, targetKeys: (a.targets ?? []).map((t) => t.item_key), at: a.at, startedMs: sendStarted, ok, error: ok ? null : err }); // flow telemetry, before targets are re-registered; never throws
     if (!ok) {
       db.prepare("UPDATE wake_outbox SET state = 'failed', last_error = ?, updated_at = ? WHERE id = ?").run(err, a.at, row);
       db.prepare('INSERT INTO bot_wake_log (task, bot, at, ok, refs, kind) VALUES (?, ?, ?, 0, ?, ?)').run(a.task, a.bot, a.at, refs, a.kind ?? null);
