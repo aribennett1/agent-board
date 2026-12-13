@@ -2,7 +2,7 @@
 // board.reviews[]; an edited Post first saves his text as the row's body, answered.final_text), the server posts the stored comment text to GitHub as one inline PR review comment and QA is not woken.
 // Only a failed post wakes QA, with the usual review.answer payload plus auto_post_failed {reason, detail}.
 // - Safe to repeat: before every POST the PR's review comments are listed and an identical one by the same user is adopted.
-// - A finding whose url ends #discussion_r<id> answers that thread: it is posted as a reply under it (POST pulls/{pr}/comments/{id}/replies),
+// - A finding whose url ends #discussion_r<id> (or with a numeric in_reply_to, src/reply-target.ts) answers that thread: it is posted as a reply under it (POST pulls/{pr}/comments/{id}/replies),
 //   like a github_post card's answers_comment, never as a new thread on its path/line (rows-backend#2024, Dec 10 2026).
 //   One post per comment at a time (in-process lock); a posted or skipped row is never posted.
 // - State lives on the row: auto_post {state: posting|posted|failed, at, attempt, for (the answer it handled), reason?}; success also sets status posted,
@@ -39,6 +39,8 @@ import { withTelemetryDb } from './telemetry.ts';
 import { reportFailure } from './failure-hook.ts';
 import { onPrBranch, resolveFix, unfilledBlank } from './fix-claim.ts';
 import { resolveNote, resolveReplyThread } from './review-threads.ts';
+import { answersComment, replyTargetOf } from './reply-target.ts';
+export { replyTargetOf };
 
 type Json = Record<string, any>;
 
@@ -76,16 +78,8 @@ export function classify(e: unknown): AutoPostFailure {
 }
 
 const sameCommit = (a: string, b: string) => { const x = a.toLowerCase(), y = b.toLowerCase(); return x.startsWith(y) || y.startsWith(x); };
-/** The fix a finding's reply claims. A QA draft only counts a leftover {commit}; a reply to a thread (it has a url) also counts words like "Fixed". */
-const fixOf = (c: Json) => resolveFix(String(c.body ?? ''), c.fix_sha, typeof c.url === 'string' && c.url !== '');
-/** The review comment a card finding replies to: its id, null for a new line comment (QA drafts, Reviews rows), or 'invalid' when the finding answers a comment that is not a review-thread comment. */
-export function replyTargetOf(t: { cardId: string | null; c: Json }): string | null | 'invalid' {
-  if (!t.cardId) return null; // a Reviews row's url is its own posted link
-  const url = typeof t.c.url === 'string' ? t.c.url.trim() : '';
-  const id = /#discussion_r(\d+)$/.exec(url)?.[1];
-  if (id) return id;
-  return url || /-prc-\d+-\d+/.test(t.cardId) ? 'invalid' : null;
-}
+/** The fix a finding's reply claims. A QA draft only counts a leftover {commit}; a reply to a comment (url or in_reply_to) also counts words like "Fixed". */
+const fixOf = (c: Json) => resolveFix(String(c.body ?? ''), c.fix_sha, answersComment(c));
 const spanText = (start: number, end: number) => (start < end ? `lines ${start}-${end}` : `line ${start}`);
 
 class Fail extends Error {
@@ -245,7 +239,7 @@ export function makeAutoPost(deps: AutoPostDeps) {
       // every retry must post that same text (or its {commit} fill), so a body changed after his Post is never posted.
       const apprKey = `review:${t.repo}#${t.pr}:${t.cardId ?? ''}:${t.rowId}:${fresh.c.answered?.at ?? ''}`;
       const apprDest = `github:${t.repo.replace(/^ROWSHR\//i, '')}#${t.pr}`;
-      const appr = approvedFor(deps.db, apprKey, String(fresh.c.body ?? ''), (x) => [resolveFix(x, fresh.c.fix_sha, typeof fresh.c.url === 'string' && fresh.c.url !== '').body])
+      const appr = approvedFor(deps.db, apprKey, String(fresh.c.body ?? ''), (x) => [resolveFix(x, fresh.c.fix_sha, answersComment(fresh.c)).body])
         ?? (hasAnyApproval(deps.db, apprKey) ? null : approveMessage(deps.db, { cardId: apprKey, destination: apprDest, text: String(fresh.c.body ?? ''), askId: fresh.c.answered?.at ?? null, at: fresh.c.answered?.at ?? now().toISOString() }));
       if (!appr) {
         changedAfterApproval(apprKey, apprDest, String(fresh.c.body ?? ''), now().toISOString());
@@ -261,7 +255,7 @@ export function makeAutoPost(deps: AutoPostDeps) {
       // first and adopts an identical one, so a POST that landed despite the timeout is never doubled (rows-backend#2024, Dec 10 2026).
       for (let tries = 0; ; tries++) try {
         const replyTo = replyTargetOf({ cardId: t.cardId, c });
-        if (replyTo === 'invalid') throw new Fail('missing_anchor', `the comment it answers (${String(c.url ?? 'no link')}) is not a review-thread comment, so the board did not post it as a new line comment`);
+        if (replyTo === 'invalid') throw new Fail('missing_anchor', `the comment it answers (${String(c.url ?? c.in_reply_to ?? 'no link')}) is not a review-thread comment, so the board did not post it as a new line comment`);
         // A reply in a thread needs only its body; a new line comment needs its anchor too.
         const a = replyTo ? null : anchorOf(c);
         if (replyTo ? typeof c.body !== 'string' || !c.body.trim() : !a) throw new Fail('missing_anchor', replyTo ? 'the reply has no body' : 'the comment has no path, line or body');

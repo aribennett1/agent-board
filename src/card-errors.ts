@@ -34,6 +34,7 @@ const FIELD: Record<string, string> = {
   link_mismatch: 'card_ref', bad_details: 'details', bad_slack_draft: 'slack', use_slack_draft: 'options', review_card_needs_pr: 'group',
   unknown_repeat_of: 'repeat_of', nothing_to_answer: 'what_happens_after', ticket_link: 'context', not_object: '$', unknown_field: '$',
   bad_flag: '$', bad_triage: 'glance', post_approval_fields: 'post_text', edit_card_fields: 'current_text', no_finding_context: 'post_comments',
+  reply_needs_thread: 'post_comments', unknown_finding_key: 'post_comments',
   card_not_open: 'text', unstamped_commit: 'sha', fix_reply_no_sha: 'fix_sha', assistant_fields: '$', assistant_misuse: 'section', video_in_json: 'video', bad_video: 'video', not_posted: '$',
   waiting_card_hidden: 'id', ci_status_notice: 'text', push_card_retired: 'options', bad_answers: 'answers', no_authorization: 'pr', push_card_dirty: 'worktree', push_card_ci_failed: 'ci', push_card_stamp_failed: 'sha',
 };
@@ -73,6 +74,8 @@ const HINT: Record<string, string> = {
   push_card_retired: 'Stop. Do not ask Eric to push: run hooks/bin/ci, then hooks/bin/write-approval --action push --sha <HEAD> --authorization auto (or --standing <kind>), then hooks/bin/push. If the change departs from what he approved, raise ab build decision about the change itself.',
   no_authorization: 'No approved plan or decision covers this PR. A standing fix kind: write-approval --standing <kind>. A behavior change: raise ab build decision explaining it.',
   bad_answers: 'Pass the id of an open question Eric asked (an ask of kind custom or note on the board), or drop --answers: the statement then goes to the activity log.',
+  reply_needs_thread: 'Name the thread the reply goes in: "in_reply_to": <the review comment id> (the number in its #discussion_r<id> link), or a url ending #discussion_r<id>. Without it the board cannot post the reply.',
+  unknown_finding_key: 'Remove or rename the key (a reply thread is in_reply_to, not in_reply_to_id); the message lists every key a finding may carry.',
   waiting_card_hidden: 'The card is not on his Home (see the reason): raise a fresh card for what you need from him (ab build), or reply with --status working or done.',
 };
 

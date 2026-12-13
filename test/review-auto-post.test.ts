@@ -804,6 +804,27 @@ test('a prc finding whose comment is not a review-thread comment is refused, nev
   assert.equal(finding(e, 'engineer-prc-2001-501-2').auto_post.reason, 'missing_anchor');
 });
 
+test('a prc finding that names its thread only as in_reply_to (number or string) is posted as a reply under it', async () => {
+  for (const to of [501, '501']) {
+    const g = replyGh();
+    const e = setup(prcBoard(prcCard('engineer-prc-2001-501-2', 501, { url: undefined, in_reply_to: to })), { gh: g });
+    await e.app.autoPost.sweep(); await e.app.autoPost.idle();
+    assert.deepEqual(g.posts().map((p) => p.args[3]), ['repos/ROWSHR/rows-backend/pulls/2001/comments/501/replies'], String(to));
+    const f = finding(e, 'engineer-prc-2001-501-2');
+    assert.equal(f.status, 'posted');
+    assert.equal(f.posted_comment_id, '9901');
+    assert.equal(e.qa.length, 0);
+  }
+});
+
+test('a prc finding with no url and no in_reply_to is refused missing_anchor, never posted as a new line comment', async () => {
+  const g = replyGh();
+  const e = setup(prcBoard(prcCard('engineer-prc-2001-501-2', 501, { url: undefined })), { gh: g });
+  await e.app.autoPost.sweep(); await e.app.autoPost.idle();
+  assert.equal(g.posts().length, 0);
+  assert.equal(finding(e, 'engineer-prc-2001-501-2').auto_post.reason, 'missing_anchor');
+});
+
 test('ab review-status refuses a finding number that two cards share unless --card names one', () => {
   const dbPath = join(mkdtempSync(join(tmpdir(), 'review-status-card-')), 'board.db');
   const db = open(dbPath);

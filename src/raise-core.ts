@@ -8,6 +8,7 @@ import { contextInBodyError, missingContextError } from './comment-context.ts';
 import { carryDeclined, declinedForPr } from './declined.ts';
 import { carryPendingBot, findingNumber } from './finding-notes.ts';
 import { applyQuietSwap, quietSwapText } from './quiet-swap.ts';
+import { findingKeyError, replyThreadError } from './reply-target.ts';
 import { hiddenPendingRows, hydrateRows, rowVisibilityLabel, storeRows, type HiddenRow } from './review-rows.ts';
 import { writeDecision } from './review-decline.ts';
 import { isSlackDraft, misplacedSlackDraftError, normalizeSlack, slackDraftError } from './slack-draft.ts';
@@ -486,7 +487,7 @@ export function isSkipOption(o: any) {
 }
 export function postCommentsError(v: any) {
   if (v === undefined) return null;
-  if (!Array.isArray(v) || v.length === 0) return "post_comments must be a non-empty array of {label, path, line?, severity?, url?, body, n?}";
+  if (!Array.isArray(v) || v.length === 0) return "post_comments must be a non-empty array of {label, path, line?, severity?, url?, in_reply_to?, body, n?}";
   for (const [i, c] of v.entries()) {
     if (!c || typeof c !== "object" || Array.isArray(c)) return `post_comments[${i}] must be an object`;
     if (isBlank(c.label) || isBlank(c.path) || isBlank(c.body)) return `post_comments[${i}] needs label, path, and body`;
@@ -681,6 +682,8 @@ export const storedChecks = (d: any) => [
   ...bulkProblems(d.options).map((e: any) => ["bulk_options", e]),
   ...(d.section === "assistant" ? [["assistant_fields", assistantFieldError(d)]] : [["bad_triage", triageError(d)]]),
   ["post_approval_fields", postApprovalError(d)],
+  ["unknown_finding_key", findingKeyError(d)],
+  ["reply_needs_thread", replyThreadError(d)],
   ["fix_reply_no_sha", isSlackDraft(d) ? null : fixReplyError(d)],
   ["edit_card_fields", editCardError(d)],
 ].filter(([, e]) => e);

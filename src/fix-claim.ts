@@ -3,6 +3,7 @@
 // One shared rule for every path that posts a bot's reply: the raise check (fixReplyError, run by ab raise / ab reply / ab build),
 // the post-time resolve (resolveFix: fills a {commit} placeholder, adds "Fixed in <sha>") and the branch check (onPrBranch).
 // Nothing here involves a bot: the words are matched by regex, the branch by one GitHub compare call.
+import { answersComment } from './reply-target.ts';
 
 export const FIX_SHA_RE = /^[0-9a-f]{7,40}$/i;
 /** Where a build-then-reply card says the commit goes, before the fix exists. */
@@ -71,7 +72,7 @@ export function fixReplyError(d: any): string | null {
   for (let i = 0; i < found.length; i++) {
     const c = found[i];
     if (!c || c.status === 'posted' || c.status === 'skipped') continue;
-    const e = one(c.body, c.fix_sha, `post_comments[${i}].`, typeof c.url === 'string' && c.url !== '');
+    const e = one(c.body, c.fix_sha, `post_comments[${i}].`, answersComment(c));
     if (e) return e;
   }
   return null;
