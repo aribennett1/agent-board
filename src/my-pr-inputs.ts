@@ -132,11 +132,16 @@ export function newestSay(db: DatabaseSync, row: Json): SayView | null {
 /**
  * Whether Engineer's `ab pr-status` note has been overtaken: the PR head is not the one the note was written against (head), or a
  * newer say exists (say). A note from before heads were recorded uses the QA push ledger: it saw this head after the note was written.
+ * A note with no recorded head also expires when a push or a failed check landed after it (`since`: the head commit's date, and when a failed
+ * check was first seen), so a stale "Waiting on you" never sits over a failing test (rows-backend#2095, a Dec 9 note).
  */
-export function noteExpiry(note: { set_at: string; head_sha?: string | null } | undefined, head: string, say: SayView | null, ledger?: { last_sha: string; updated_at: string }): NoteExpiry | null {
+export function noteExpiry(note: { set_at: string; head_sha?: string | null } | undefined, head: string, say: SayView | null, ledger?: { last_sha: string; updated_at: string }, since?: { committedAt?: string | null; failedAt?: string | null }): NoteExpiry | null {
   if (!note) return null;
+  const set = Date.parse(note.set_at);
   if (head && note.head_sha && note.head_sha !== head) return 'head';
-  if (head && !note.head_sha && ledger && ledger.last_sha === head && Date.parse(ledger.updated_at) > Date.parse(note.set_at)) return 'head';
+  if (head && !note.head_sha && ledger && ledger.last_sha === head && Date.parse(ledger.updated_at) > set) return 'head';
+  if (!note.head_sha && since?.committedAt && Date.parse(since.committedAt) > set) return 'head';
+  if (!note.head_sha && since?.failedAt && Date.parse(since.failedAt) > set) return 'check';
   if (say && Date.parse(say.at) > Date.parse(note.set_at)) return 'say';
   return null;
 }
@@ -150,6 +155,15 @@ export function withMyStatus(db: DatabaseSync, b: Json, mine: Json[], others: Js
   const wakes = new Map((db.prepare("SELECT pr, woken_at FROM wake_targets WHERE kind = 'pr' AND bot = 'Engineer'").all() as { pr: string; woken_at: string }[]).map((r) => [r.pr.toLowerCase(), r.woken_at]));
   const ledgerOf = db.prepare('SELECT last_sha, skipped FROM review_push_seen WHERE repo = ? AND pr = ?');
   const pushLedger = db.prepare('SELECT last_sha, updated_at FROM review_push_seen WHERE repo = ? AND pr = ?');
+  // When a check of this PR last failed (first seen by pr-watch, not a seeded backlog row, or the ledger's item).
+  const failedAtOf = (row: Json): string | null => {
+    const at: string[] = [];
+    for (const sql of ["SELECT MAX(first_seen) AS at FROM pr_watch_seen WHERE pr = ? AND kind = 'failed_check' AND coalesce(delivery, '') <> 'seeded'",
+      "SELECT MAX(first_seen_at) AS at FROM work_items WHERE pr = ? AND kind IN ('failed_check', 'infra_check')"]) {
+      try { const r = db.prepare(sql).get(`${row.repo}#${row.number}`) as { at: string | null } | undefined; if (r?.at) at.push(r.at); } catch { /* table not there: no evidence */ }
+    }
+    return at.sort().pop() ?? null;
+  };
   const mergedPrs = mergedSet(db);
   const runs = liveRuns(liveEnv);
   const ctxOf = (p: MyPrRow): MyPrCtx => {
@@ -166,7 +180,7 @@ export function withMyStatus(db: DatabaseSync, b: Json, mine: Json[], others: Js
       productStage: stage?.stage === 'Waiting on product' ? { link: stage.product_link } : null,
       touch: newest([...cards.filter(isEngineer).map((c) => c.at), stage?.last_bot_touch, wakes.get(`${row.repo}#${row.number}`.toLowerCase())]),
       note,
-      noteExpired: noteExpiry(note, head, say, pushLedger.get(row.repo_full, row.number) as { last_sha: string; updated_at: string } | undefined),
+      noteExpired: noteExpiry(note, head, say, pushLedger.get(row.repo_full, row.number) as { last_sha: string; updated_at: string } | undefined, note && !note.head_sha ? { committedAt: typeof row.head_committed_at === 'string' ? row.head_committed_at : null, failedAt: failedAtOf(row) } : undefined),
       say,
       followUp: followUpOf(db, row, cards, now),
       qa: qaRecords(row.repo_full, row.number),

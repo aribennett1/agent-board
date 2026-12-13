@@ -106,15 +106,15 @@ test('dryRun posts no notice', async () => {
   assert.equal(e.notes().length, 0);
 });
 
-test('the notice is posted even when an open wake absorbs the event', async () => {
+test('a second failed check while an open wake carried the first gets its own wake and its own notice', async () => {
   const e = setup();
   await seeded(e);
   e.set({ 2114: pr(2114, { checks: [fail('one')] }) });
   assert.equal((await e.run(10 * MIN)).woke, true);
   e.set({ 2114: pr(2114, { checks: [fail('one'), fail('two')] }) });
   const r = await e.run(15 * MIN);
-  assert.equal(r.woke, false);
-  assert.equal(e.sent.length, 1);
+  assert.equal(r.woke, true, 'not absorbed by the first wake');
+  assert.equal(e.sent.length, 2);
   const n = e.notes();
   assert.equal(n.length, 2);
   assert.ok(n[1].text.includes(`[two](${run('two')}) failed at`) && !n[1].text.includes('[one]'));

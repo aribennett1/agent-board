@@ -13,8 +13,30 @@ export type LiveWork = { kind: LiveWorkKind; bot: string; label: string; since?:
 /** The CSS class each kind gets (styles.css .live-work.lw-*). */
 export const liveWorkClass = (k: LiveWorkKind): string => `live-work lw-${k.replaceAll("_", "-")}`;
 
+/** How long one run has been going, in the short form the green pill uses: "<1m", "2m", "35m", "1h", "1h 5m", "2d 3h". */
+export function shortElapsed(ms: number): string {
+  const m = Math.max(0, Math.floor(ms / 60_000));
+  if (m < 1) return "<1m";
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return m % 60 ? `${h}h ${m % 60}m` : `${h}h`;
+  return h % 24 ? `${Math.floor(h / 24)}d ${h % 24}h` : `${Math.floor(h / 24)}d`;
+}
+
 /** A live run, as bot_status lists it. */
 export type LiveRunInfo = { launch_id: string; bot: string; pr: number | null; ticket: string | null; title: string | null; link: string | null; branch: string | null; since: string };
+
+/**
+ * The green pill's words for a bot's live runs, each with its own time beside it (not one "since" for all of them):
+ * "Fixing #2328 Pay period start time (35m)" for one run, "Fixing 4 PRs: #2095 (2m), #2328 (35m), ROWS-6810 (no PR, 1h)" for several.
+ * A run with no PR says so ("no PR") and is named by its ticket.
+ */
+export function liveTitle(live: readonly LiveRunInfo[], now: number): string {
+  const name = (r: LiveRunInfo) => (r.pr !== null ? `#${r.pr}` : r.ticket ?? "a run");
+  const age = (r: LiveRunInfo) => { const e = shortElapsed(now - Date.parse(r.since)); return r.pr !== null ? e : `no PR, ${e}`; };
+  if (live.length === 1) return `Fixing ${name(live[0])}${live[0].title ? ` ${live[0].title}` : ""} (${age(live[0])})`;
+  return `Fixing ${live.length} PRs: ${live.map((r) => `${name(r)} (${age(r)})`).join(", ")}`;
+}
 
 /** "9:40 PM" in New York; with the weekday when it is not today (`now` is passed so tests are stable). */
 export function clockET(iso: string, now: number = Date.now()): string {

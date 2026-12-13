@@ -25,8 +25,15 @@ export const isRunning = (c: Json): boolean =>
 /** Only queued: no runner has taken it yet. */
 export const isQueued = (c: Json): boolean => c?.__typename === 'CheckRun' && ['QUEUED', 'WAITING', 'PENDING', 'REQUESTED'].includes(String(c.status ?? ''));
 
+/** Running for real: started and not finished. A check still QUEUED (or waiting, pending or requested) has no runner yet and never holds a known failure (rows-backend#2025: Run 5 failed 9:47 PM, `test` sat QUEUED since 9:44 PM). */
+export const isActivelyRunning = (c: Json): boolean => isRunning(c) && !isQueued(c);
+
+/** How long CI that is still running may hold a failure we already know about, counted from when it was first seen; a hung IN_PROGRESS check cannot hold it longer. */
+export const CI_HOLD_CAP_MS = 20 * 60_000;
+
+/** Whether checks are still running at the head that should hold a new failure: started ones only (queued checks and a fail-fast CANCELLED sibling, which is COMPLETED, never do). */
 export function checksRunning(data: Json, gates = HUMAN_GATES()): boolean {
-  return contextsOf(data).some((c) => !isHumanGate(c, gates) && isRunning(c));
+  return contextsOf(data).some((c) => !isHumanGate(c, gates) && isActivelyRunning(c));
 }
 
 const PASSED_RUN = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
@@ -37,12 +44,13 @@ export const isPassed = (c: Json): boolean => (c?.__typename === 'StatusContext'
 export const isFailed = (c: Json): boolean => (c?.__typename === 'StatusContext' ? FAILED_STATUS.has(String(c.state)) : FAILED_RUN.has(String(c?.conclusion ?? '')));
 
 /** The CI picture at the head: every check that is not a human gate. */
-export function ciState(data: Json, gates = HUMAN_GATES()): { failed: { name: string; conclusion: string; url: string }[]; running: string[]; queuedOnly: boolean; green: boolean; total: number } {
+export function ciState(data: Json, gates = HUMAN_GATES()): { failed: { name: string; conclusion: string; url: string }[]; running: string[]; /** running without the queued ones: the checks that can hold a failure (isActivelyRunning) */ active: string[]; queuedOnly: boolean; green: boolean; total: number } {
   const cs = contextsOf(data).filter((c) => !isHumanGate(c, gates));
   const failed = cs.filter(isFailed).map((c) => ({ name: nameOf(c), conclusion: String(c.conclusion ?? c.state ?? ''), url: String(c.detailsUrl ?? c.targetUrl ?? '') }));
   const running = cs.filter(isRunning).map(nameOf);
   const queuedOnly = running.length > 0 && cs.filter(isRunning).every(isQueued);
-  return { failed, running, queuedOnly, green: cs.length > 0 && cs.every(isPassed), total: cs.length };
+  const active = cs.filter(isActivelyRunning).map(nameOf);
+  return { failed, running, active, queuedOnly, green: cs.length > 0 && cs.every(isPassed), total: cs.length };
 }
 
 export type FailureClass = 'infra' | 'code';

@@ -97,9 +97,9 @@ test('a blocker pending but not yet sent is cancelled when it is gone before dis
   data[10] = prData(10, { mergeable: 'CONFLICTING', gate: ['- ⏳ 0/2 human approvals on the current commit'] });
   await e.run(5 * MIN); // sent
   data[10] = prData(10, { mergeable: 'CONFLICTING', sha: 'bbbbbbb2', gate: ['- ⏳ 0/2 human approvals on the current commit'] });
-  // absorbed? ABSORB is 15 min; run within it so the new-head conflict stays pending
-  const r = await e.run(10 * MIN);
-  assert.equal(r.woke, false);
+  // The new-head blockers are new events (not absorbed by the first wake); Engineer's webhook refuses this one, so they stay pending.
+  const refused = await runPrWatch(e.db, at(10 * MIN), async () => false, { listPrs: async () => [{ repo: 'rows-backend', number: 10 }], prData: () => data[10] });
+  assert.equal(refused.woke, false);
   data[10] = prData(10, { sha: 'bbbbbbb2' });
   await e.run(11 * MIN);
   const rows = e.db.prepare("SELECT kind, ext_id, delivery FROM pr_watch_seen WHERE kind IN ('conflict','missing_approvals') ORDER BY ext_id").all() as Json[];

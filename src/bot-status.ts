@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { botPosts } from './bot-posts.ts';
 import { BOARD_BOTS, raisedByFromId, raisedByOf, type BoardBot } from '../ui/src/raisedBy.ts';
-import type { LiveRunInfo } from '../ui/src/liveWork.ts';
+import { liveTitle, type LiveRunInfo } from '../ui/src/liveWork.ts';
 import { readFeed } from './feed.ts';
 import { defaultEnv, liveRunInfos, liveRuns, type LiveWorkEnv } from './live-work.ts';
 
@@ -60,13 +60,10 @@ export const signedOff = (target: Json, lastStatus: Entry | undefined): boolean 
 /** A bot's newest status-carrying reply. */
 export const latestStatus = (entries: Entry[]): Entry | undefined => entries.filter((e) => e.status).sort((a, b) => ms(b.at) - ms(a.at))[0];
 
-/** "Fixing #2328 Pay period start time", or "Fixing 3 PRs: #2328, #2104, #2025" when several runs are live. */
-export function liveCurrent(live: LiveRunInfo[]): BotCurrent {
+/** "Fixing #2328 Pay period start time (35m)", or "Fixing 3 PRs: #2328 (35m), #2104 (2m), ROWS-6810 (no PR, 1h)" when several runs are live: each run carries its own elapsed time (liveTitle). */
+export function liveCurrent(live: LiveRunInfo[], now: number = Date.now()): BotCurrent {
   const since = live.map((r) => r.since).sort((a, b) => ms(a) - ms(b))[0];
-  const named = live.map((r) => (r.pr !== null ? `#${r.pr}` : r.ticket ?? 'a run'));
-  const one = live.length === 1 ? live[0] : null;
-  const title = one ? `Fixing ${named[0]}${one.title ? ` ${one.title}` : ''}` : `Fixing ${live.length} PRs: ${named.join(', ')}`;
-  return { title, link: live.find((r) => r.link)?.link ?? null, kind: 'pr', since };
+  return { title: liveTitle(live, now), link: live.find((r) => r.link)?.link ?? null, kind: 'pr', since };
 }
 
 export function botStatus(db: DatabaseSync, env: LiveWorkEnv = defaultEnv()): BotStatus[] {
@@ -102,7 +99,7 @@ export function botStatus(db: DatabaseSync, env: LiveWorkEnv = defaultEnv()): Bo
       ? { kind: 'reply', id: reply.key, title: reply.title, at: reply.at, link: reply.link }
       : post ? { kind: post.kind, id: post.id, title: post.title, at: post.at, link: post.link } : null;
     const live = runs.filter((r) => r.bot.toLowerCase() === bot.toLowerCase());
-    if (live.length) current = liveCurrent(live);
+    if (live.length) current = liveCurrent(live, env.now.getTime());
     return { bot, state: current ? 'working' : 'idle', current, last_wake: later(wakes[0], wakes[1]), last_write, ...(live.length ? { live } : {}) };
   });
 }

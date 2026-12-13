@@ -9,7 +9,7 @@ import { useInflightHeight } from "./useInflightHeight";
 import { HelpKey } from "./HelpKey";
 import { STATE_LABEL, STATE_ORDER, TaskStateIcon } from "./TaskStateIcon";
 import { LiveWorkChip } from "./LiveWorkChip";
-import { clockET } from "./liveWork";
+import { clockET, liveTitle } from "./liveWork";
 import type { BotStatus } from "./data/types";
 
 // The pinned bot task table at the top of Home: one row per task, worked out by the server (src/task-table.ts). Times are
@@ -34,8 +34,9 @@ const ago = (iso: string, now: number) => { const e = elapsed(Math.max(0, now - 
 /** A wake follow-through row whose bot can be woken from here (stuck, or still in automatic re-wakes). Not a failed webhook delivery. */
 export const canNudge = (r: TaskRow) => !r.id.startsWith("outbox:") && !r.id.startsWith("watcher:") && (r.state === "stuck" || r.id.startsWith("wake:"));
 
-/** One line per bot with a live run: "Engineer: Fixing #2328 Pay period since 9:40 PM". */
-export const liveLine = (b: Pick<BotStatus, "bot" | "current">, now: number): string => `${b.bot}: ${b.current?.title ?? "working"}${b.current?.since ? ` since ${clockET(b.current.since, now)}` : ""}`;
+/** One line per bot with a live run, each run with its own elapsed time (it ticks with `now`): "Engineer: Fixing 3 PRs: #2095 (2m), #2328 (35m), ROWS-6810 (no PR, 1h)". Without run details it falls back to the bot's current title and one "since". */
+export const liveLine = (b: Pick<BotStatus, "bot" | "current"> & { live?: BotStatus["live"] }, now: number): string =>
+  b.live?.length ? `${b.bot}: ${liveTitle(b.live, now)}` : `${b.bot}: ${b.current?.title ?? "working"}${b.current?.since ? ` since ${clockET(b.current.since, now)}` : ""}`;
 
 /** Next / blocked on text. A You row never shows an auto-nudge line. */
 export function nextText(r: Pick<TaskRow, "state" | "next">): string {

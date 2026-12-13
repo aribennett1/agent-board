@@ -66,11 +66,17 @@ const GH_QUERY = `query($q: String!, $after: String) {
 }`;
 const MAX_PAGES = 5;
 
-function checksOf(pr: Json) {
+const CANCELLED_LIKE = new Set(['CANCELLED', 'STALE']);
+const FAILURE_ORDER = ['FAILURE', 'TIMED_OUT', 'STARTUP_FAILURE', 'ACTION_REQUIRED', 'ERROR'];
+/** Lower is shown first: FAILURE, TIMED_OUT, STARTUP_FAILURE, ACTION_REQUIRED, ERROR, anything else, then CANCELLED / STALE. */
+export const failureRank = (conclusion: string): number => (CANCELLED_LIKE.has(conclusion) ? 99 : FAILURE_ORDER.includes(conclusion) ? FAILURE_ORDER.indexOf(conclusion) : FAILURE_ORDER.length);
+
+export function checksOf(pr: Json) {
   const roll = pr.commits?.nodes?.[0]?.commit?.statusCheckRollup;
   const failing: string[] = [];
   let passed = 0, failed = 0, pending = 0, queued = 0;
   let queuedSince: string | null = null; // the oldest start time among the check runs GitHub still has queued (not yet picked up by a runner)
+  const bad: { name: string; conclusion: string }[] = [];
   for (const n of roll?.contexts?.nodes ?? []) {
     if (n.__typename === 'CheckRun') {
       if (n.status !== 'COMPLETED') {
@@ -78,13 +84,19 @@ function checksOf(pr: Json) {
         if (n.status === 'QUEUED' || n.status === 'WAITING' || n.status === 'PENDING') { queued++; if (n.startedAt && (!queuedSince || n.startedAt < queuedSince)) queuedSince = String(n.startedAt); }
       }
       else if (['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(n.conclusion)) passed++;
-      else { failed++; failing.push(String(n.name)); }
+      else { failed++; bad.push({ name: String(n.name), conclusion: String(n.conclusion ?? '') }); }
     } else if (n.__typename === 'StatusContext') {
       if (n.state === 'SUCCESS') passed++;
       else if (n.state === 'PENDING' || n.state === 'EXPECTED') pending++;
-      else { failed++; failing.push(String(n.context)); }
+      else { failed++; bad.push({ name: String(n.context), conclusion: String(n.state ?? 'FAILURE') }); }
     }
   }
+  // Real failures first. A fail-fast CANCELLED sibling is not a failure once a real one exists: it is left out of the list and the count
+  // (rows-backend#2025 showed "Flaky Test Check (Run 1) failing" for a cancelled run while Run 5 had actually failed). Cancelled alone still shows.
+  const real = bad.filter((b) => !CANCELLED_LIKE.has(b.conclusion));
+  const shown = real.length ? real : bad;
+  if (real.length) failed -= bad.length - real.length;
+  failing.push(...shown.sort((a, b) => failureRank(a.conclusion) - failureRank(b.conclusion)).map((b) => b.name));
   const s = roll?.state as string | undefined;
   const ci = !roll ? 'none' : s === 'SUCCESS' ? 'passing' : s === 'FAILURE' || s === 'ERROR' ? 'failing' : 'pending';
   return { ci, checks: { passed, failed, pending, queued, queued_since: queuedSince, failing: failing.slice(0, 8) } };
@@ -155,6 +167,8 @@ export function normalizePr(pr: Json, me: string): Json {
     additions: pr.additions ?? 0, deletions: pr.deletions ?? 0, files: pr.changedFiles ?? 0,
     unresolved_count: unresolved.count, unresolved: unresolved.list,
     head_sha: pr.headRefOid ?? null,
+    /** When the head commit was made (GitHub's committedDate of the last commit): a push after a note was written. */
+    head_committed_at: pr.commits?.nodes?.[0]?.commit?.committedDate ?? null,
     approved_by: (pr.latestReviews?.nodes ?? []).filter((r: Json) => r.state === 'APPROVED' && r.author?.login).map((r: Json) => r.author.login),
     change_requests: changeRequestsOf(pr),
     threads: threadsOf(pr, me),

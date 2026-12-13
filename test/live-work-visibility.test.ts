@@ -121,11 +121,11 @@ test('Engineer is working while any run is live, listing the PRs, even when ever
   const env = envOf(runsDir({ r1: run(10), r2: run(77, { started_at: '2026-12-13T02:50:00.000Z' }) }), { alivePids: [110, 177] });
   const two = botStatus(db, env).find((b) => b.bot === 'Engineer')!;
   assert.equal(two.state, 'working');
-  assert.equal(two.current?.title, 'Fixing 2 PRs: #77, #10');
+  assert.equal(two.current?.title, 'Fixing 2 PRs: #77 (10m), #10 (20m)');
   assert.equal(two.current?.since, '2026-12-13T02:40:00.000Z');
   assert.deepEqual(two.live?.map((r) => r.pr).sort(), [10, 77]);
   const one = botStatus(db, envOf(runsDir({ r1: run(10) }), { alivePids: [110] })).find((b) => b.bot === 'Engineer')!;
-  assert.deepEqual([one.state, one.current?.title, one.current?.link], ['working', 'Fixing #10 Round half up', 'https://github.com/acme/app/pull/10']);
+  assert.deepEqual([one.state, one.current?.title, one.current?.link], ['working', 'Fixing #10 Round half up (20m)', 'https://github.com/acme/app/pull/10']);
   assert.equal(botStatus(db, env).find((b) => b.bot === 'QA')!.state, 'idle');
 });
 

@@ -9,7 +9,7 @@ import { wakeBot, NOTICE_TAIL, etTime, type WakeEntry } from './bot-wake.ts';
 import { checkItemKey, itemKey as makeItemKey } from './item-keys.ts';
 import { blockerPlaceholderId } from './pr-comment-card.ts';
 import { openCardIds, writeCard } from './card-write.ts';
-import { ciState, classifyFailure, contextsOf, failureFingerprint, isPassed, isRunning, runIdOf } from './ci-checks.ts';
+import { ciState, CI_HOLD_CAP_MS, classifyFailure, contextsOf, failureFingerprint, isPassed, isRunning, runIdOf } from './ci-checks.ts';
 import { DEFAULT_BRANCHES } from './my-pr-status.ts';
 import { ghRun } from './gh.ts';
 import { defaultJobs, JOB_MAX_MS, type Job, type JobRunner } from './work-jobs.ts';
@@ -52,6 +52,10 @@ export const LEASE_MS = 45 * 60_000;
 export const REDISPATCH_BACKOFF_MS = [30 * 60_000, 90 * 60_000];
 /** Dispatches per item per head sha (the first plus the redispatches) before it goes on the owner's escalation card. */
 export const MAX_DISPATCHES = REDISPATCH_BACKOFF_MS.length + 1;
+/** An unsent pr_watch_seen row counts as an active target for this long (one pass, from its first_seen): pr-watch sends it itself in that pass. After that the ledger no longer waits on it. */
+export const UNSENT_ACTIVE_MS = 2 * 60_000;
+/** A failed check still unsent after this long on an open PR is dispatched by the ledger (stalled_unsent): a failure never sits unsent silently. */
+export const STALLED_UNSENT_MS = 10 * 60_000;
 /** At most one ledger wake per owner in this window (all due items of one PR go in it); the rest wait for the next pass. No wake storms after a deploy or an outage. */
 export const DISPATCH_COOLDOWN_MS = () => Number(process.env.AB_WORK_COOLDOWN_MS ?? 10 * 60_000);
 
@@ -183,6 +187,8 @@ export type ExecFacts = {
   cardOpen: boolean;
   attempts: number;
   nextTryAt: number | null;
+  /** A failed check only: when its pr-watch row was first seen and is still unsent (ms). Unsent for over STALLED_UNSENT_MS dispatches it (stalled_unsent). */
+  unsentSince?: number | null;
 };
 export type Decision = { state: WorkState; action: 'none' | 'dispatch' | 'escalate'; waiting_on: string | null; reason: string };
 
@@ -191,8 +197,12 @@ export function decideWork(f: ExecFacts): Decision {
   const lastBusy = f.lastItemCall !== undefined ? f.lastItemCall : f.lastCall;
   const busy = !!lastBusy && f.now - Date.parse(lastBusy) < BUSY_WINDOW_MS;
   if (f.cardOpen) return { state: 'blocked', action: 'none', waiting_on: 'eric_card', reason: 'card_open' };
-  if (f.waitingOn) return { state: 'waiting', action: 'none', waiting_on: f.waitingOn, reason: 'external_wait' };
   if (f.claudeRunning) return { state: 'working', action: 'none', waiting_on: 'claude_run', reason: 'claude_running' };
+  // The invariant: a failed check unsent for over STALLED_UNSENT_MS is never left to wait (not on running CI, not on a lease that ran out), unless a wake target is open
+  // (Engineer was woken), a lease is live, or its dispatch budget and backoff say not yet.
+  if (f.unsentSince != null && f.now - f.unsentSince > STALLED_UNSENT_MS && !f.activeTarget && !(f.leaseUntil !== null && f.now < f.leaseUntil)
+    && f.attempts < MAX_DISPATCHES && (f.nextTryAt === null || f.now >= f.nextTryAt)) return { state: 'unassigned', action: 'dispatch', waiting_on: null, reason: 'stalled_unsent' };
+  if (f.waitingOn) return { state: 'waiting', action: 'none', waiting_on: f.waitingOn, reason: 'external_wait' };
   if (f.activeTarget) return { state: ran ? 'working' : 'assigned', action: 'none', waiting_on: null, reason: 'wake_target_open' };
   if (f.leaseUntil !== null && f.now < f.leaseUntil) return { state: ran ? 'working' : 'assigned', action: 'none', waiting_on: null, reason: 'lease' };
   if (f.dispatchedAt === null) return { state: 'unassigned', action: 'dispatch', waiting_on: null, reason: 'never_dispatched' };
@@ -244,14 +254,23 @@ export function claudeRunningFor(prNumber: number, dir = CLAUDE_RUNS_DIR()): boo
   return false;
 }
 
-function targetFacts(db: DatabaseSync, wakeKey: string | null, pendingRow?: { pr: string; kind: string; ext_id: string } | null): { active: boolean; lastWoken: number | null } {
-  if (!wakeKey) return { active: false, lastWoken: null };
-  const t = db.prepare("SELECT MAX(CASE WHEN state = 'waiting' THEN 1 ELSE 0 END) AS active, MAX(woken_at) AS last FROM wake_targets WHERE item_key = ?").get(wakeKey) as { active: number | null; last: string | null } | undefined;
-  let queued = false;
+/**
+ * What the wake path holds for an item. A waiting wake target is active. An unsent pr-watch row is active only for UNSENT_ACTIVE_MS from its first_seen
+ * (pr-watch sends it in that pass); a row pr-watch keeps unsent longer used to make the ledger wait on pr-watch while pr-watch waited on the ledger
+ * (rows-backend#2095). `unsentSince` is that row's first_seen however old it is, for the stalled_unsent invariant.
+ */
+function targetFacts(db: DatabaseSync, wakeKey: string | null, pendingRow: { pr: string; kind: string; ext_id: string } | null | undefined, nowMs: number): { active: boolean; lastWoken: number | null; unsentSince: number | null } {
+  let unsentSince: number | null = null;
   if (pendingRow) {
-    try { queued = !!db.prepare('SELECT 1 FROM pr_watch_seen WHERE pr = ? AND kind = ? AND ext_id = ? AND sent_at IS NULL').get(pendingRow.pr, pendingRow.kind, pendingRow.ext_id); } catch { queued = false; }
+    try {
+      const r = db.prepare('SELECT first_seen FROM pr_watch_seen WHERE pr = ? AND kind = ? AND ext_id = ? AND sent_at IS NULL').get(pendingRow.pr, pendingRow.kind, pendingRow.ext_id) as { first_seen: string } | undefined;
+      if (r && !Number.isNaN(Date.parse(r.first_seen))) unsentSince = Date.parse(r.first_seen);
+    } catch { unsentSince = null; }
   }
-  return { active: !!t?.active || queued, lastWoken: t?.last ? Date.parse(t.last) : null };
+  const queued = unsentSince !== null && nowMs - unsentSince <= UNSENT_ACTIVE_MS;
+  if (!wakeKey) return { active: queued, lastWoken: null, unsentSince };
+  const t = db.prepare("SELECT MAX(CASE WHEN state = 'waiting' THEN 1 ELSE 0 END) AS active, MAX(woken_at) AS last FROM wake_targets WHERE item_key = ?").get(wakeKey) as { active: number | null; last: string | null } | undefined;
+  return { active: !!t?.active || queued, lastWoken: t?.last ? Date.parse(t.last) : null, unsentSince };
 }
 
 function boardDecisions(db: DatabaseSync): Json[] {
@@ -271,7 +290,7 @@ export function automationOp(f: { op: string; item?: string | null; pr?: string 
 export type WorkSend = (payload: Record<string, any>) => Promise<boolean>;
 export const DISPATCH_INSTRUCTION = `Work the board's scripts could not finish on their own. Each item is a blocker GitHub still shows on one of Eric's PRs. Fix it under the standing OK (hooks/bin/write-approval --standing <kind>) or, if it needs Eric's judgment, re-raise its placeholder card as a question. No notice or ab say is needed: the board checks GitHub and closes the item itself when the blocker is gone. ${NOTICE_TAIL}`;
 
-type Due = { w: WorkItem; entry: WakeEntry; reason: string };
+type Due = { w: WorkItem; entry: WakeEntry; reason: string; /** The pr-watch row this wake covers: marked sent once the wake is accepted, so pr-watch never wakes it a second time. */ pending?: { pr: string; kind: string; ext_id: string } };
 
 /** One wake for every due item of one owner (one PR's blockers, or one review request), deduped per item, head and attempt. */
 async function dispatch(db: DatabaseSync, due: Due[], send: WorkSend | undefined, at: string, instruction = DISPATCH_INSTRUCTION): Promise<string[]> {
@@ -286,6 +305,7 @@ async function dispatch(db: DatabaseSync, due: Due[], send: WorkSend | undefined
     ok = await wakeBot({ db, kind: 'act', bot: owner.toLowerCase(), items: due.map(({ w, entry }) => ({ ...entry, state: `work:${w.sha ?? ''}:${attemptOf(w)}` })), send, payload, task: 'work-ledger', at, refs: due.map((d) => d.w.id),
       okLine: `work-ledger: dispatched ${owner} on ${due.map((d) => `${d.w.id} (${d.reason}, ${attemptOf(d.w)}/${MAX_DISPATCHES})`).join(', ')}`, failLine: `work-ledger: ${owner}'s webhook did not accept ${due.map((d) => d.w.id).join(', ')}` });
   } catch (e) { console.error(`work-ledger: dispatch of ${due.map((d) => d.w.id).join(', ')} failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`); }
+  if (ok) for (const { pending } of due) if (pending) { try { db.prepare("UPDATE pr_watch_seen SET sent_at = ?, delivery = 'sent' WHERE pr = ? AND kind = ? AND ext_id = ? AND sent_at IS NULL").run(at, pending.pr, pending.kind, pending.ext_id); } catch { /* no pr-watch table: nothing to mark */ } }
   for (const { w, reason } of due) {
     const attempt = attemptOf(w);
     const backoff = REDISPATCH_BACKOFF_MS[Math.min(attempt - 1, REDISPATCH_BACKOFF_MS.length - 1)];
@@ -666,8 +686,9 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
     const w = getWork(db, p.w.id)!;
     if (w.state === 'resolved') continue;
     if ((w.state === 'escalated' && w.card_id) || ericHas(w.id)) continue;
-    const t = targetFacts(db, w.wake_key, p.pending);
-    const checkRunningNow = w.kind === 'failed_check' && ci.running.length > 0;
+    const t = targetFacts(db, w.wake_key, p.pending, now.getTime());
+    // Only started checks hold a failure (not QUEUED ones), and none for more than CI_HOLD_CAP_MS after the failure was first seen.
+    const checkRunningNow = w.kind === 'failed_check' && ci.active.length > 0 && now.getTime() - Date.parse(w.first_seen_at) < CI_HOLD_CAP_MS;
     // A wake from pr-watch's own path counts as the first dispatch: same lease, same budget.
     const dispatchedAt = [w.dispatched_at ? Date.parse(w.dispatched_at) : null, t.lastWoken].filter((x): x is number => x !== null).reduce<number | null>((m, x) => (m === null || x > m ? x : m), null);
     const leaseUntil = Math.max(w.lease_until ? Date.parse(w.lease_until) : 0, dispatchedAt !== null ? dispatchedAt + LEASE_MS : 0) || null;
@@ -680,12 +701,13 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
       waitingOn: checkRunningNow ? 'ci_running' : null,
       cardOpen: !!p.placeholder && openQuestion(ds, p.placeholder),
       attempts, nextTryAt: w.next_try_at ? Date.parse(w.next_try_at) : leaseUntil !== null ? leaseUntil + REDISPATCH_BACKOFF_MS[0] : null,
+      ...(w.kind === 'failed_check' ? { unsentSince: t.unsentSince } : {}),
     };
     const dec = decideWork(facts);
     setWork(db, w.id, { state: dec.state, waiting_on: dec.waiting_on }, dec.reason, at);
     if (attempts !== w.attempts) setWork(db, w.id, { attempts }, 'counted_watch_wake', at);
     if (dec.action === 'escalate') exhausted.push(getWork(db, w.id)!);
-    else if (dec.action === 'dispatch' && !quiet) due.push({ w: getWork(db, w.id)!, entry: p.entry, reason: dec.reason });
+    else if (dec.action === 'dispatch' && !quiet) due.push({ w: getWork(db, w.id)!, entry: p.entry, reason: dec.reason, ...(p.pending ? { pending: p.pending } : {}) });
     else if (dec.waiting_on) out.waiting.push(w.id);
   }
   for (const [owner, list] of groupBy(due, (d) => d.w.owner ?? 'Engineer')) {
@@ -825,7 +847,7 @@ export async function reconcileReviewWork(db: DatabaseSync, repo: string, reques
     if (card) { setWork(db, id, { state: 'blocked', waiting_on: waiting ?? 'eric_card', card_id: card }, 'human_review_card', at); continue; }
     if (waiting) { setWork(db, id, { state: 'waiting', waiting_on: waiting }, waiting, at); continue; }
     const w = getWork(db, id)!;
-    const t = targetFacts(db, key);
+    const t = targetFacts(db, key, null, now.getTime());
     const dispatchedAt = [w.dispatched_at ? Date.parse(w.dispatched_at) : null, t.lastWoken].filter((x): x is number => x !== null).reduce<number | null>((m, x) => (m === null || x > m ? x : m), null);
     const leaseUntil = Math.max(w.lease_until ? Date.parse(w.lease_until) : 0, dispatchedAt !== null ? dispatchedAt + LEASE_MS : 0) || null;
     const attempts = Math.max(w.attempts, t.lastWoken !== null ? 1 : 0);

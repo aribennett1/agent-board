@@ -16,7 +16,7 @@ import { reportFailure } from './failure-hook.ts';
 import { AUTHOR, TAKEN_OVER_AUTHORS, TAKEN_OVER_REPO } from './pr-authors.ts';
 import { BLOCKER_KINDS, FYI_BLOCKERS, githubBlockers, isBlockerKind, stuckDraftOf, type BlockerKind } from './pr-blockers.ts';
 import { checkItemKey, checkNameFromKey, itemKey as makeItemKey, unprovableKeys } from './item-keys.ts';
-import { checksRunning, contextsOf, FAILED_RUN, FAILED_STATUS, isPassed } from './ci-checks.ts';
+import { checksRunning, CI_HOLD_CAP_MS, contextsOf, FAILED_RUN, FAILED_STATUS, isPassed } from './ci-checks.ts';
 import { reconcilePrWork, workDue, type PrWorkDeps } from './work-ledger.ts';
 import { qaRecordsOf } from './feed.ts';
 import { draftHeld } from './pr-blockers.ts';
@@ -42,8 +42,8 @@ export { checksRunning };
 //   before placeholder cards existed never got one. A card that already names the comment (including one Engineer raised) is left alone.
 // - One wake carries every pending PR, grouped per PR, with file:line, the comment link, or the check name and run link, as structured `prs`
 //   and as plain `text` (one line per item). It goes to Engineer's own webhook (never Grok Bot's) and is logged in
-//   `wakes` (task pr-watch) like dev-merge does. A PR named in a still-open wake (sent in the last ABSORB_MS) absorbs its new events: they stay pending and ride
-//   in the next wake, so nothing is lost and Engineer is not woken twice about the same PR. Pending events of every other PR go out at once, in their own wake. When that window ends the old wake is closed, but only
+//   `wakes` (task pr-watch) like dev-merge does. An event already carried by a still-open wake (sent in the last ABSORB_MS) is absorbed: it stays pending and rides
+//   in the next wake (same pr:kind:ext_id; a comment or review also waits behind another of its kind on that PR). A failed check or merge blocker that wake did not carry is never absorbed, even on the same PR. Every other pending event goes out at once, in its own wake. When that window ends the old wake is closed, but only
 //   after checking wake_targets: still-waiting act items get outcome 'pass_through' (rewake.ts keeps following them); proved items get 'real_work';
 //   a wake with no act targets gets 'nothing'. A failed send leaves events pending for the next pass.
 //   Every attempt, ok or not, is also a row in bot_wake_log. An accepted wake is also a wake target per PR: src/rewake.ts wakes Engineer again if nothing from it lands on the board.
@@ -451,14 +451,29 @@ const reconcileMisses = new Map<string, number>();
 /** PR info (link, title, draft, sha) from the last full read, so a PR the gate skips can still be put in a payload. Per database. */
 const infoCaches = new WeakMap<DatabaseSync, Map<string, { link: string; title?: string; draft: boolean; sha: string | null }>>();
 
-/** The PRs named in still-open sent pr-watch wakes: their pending events are absorbed. */
-function absorbedPrs(db: DatabaseSync): Set<string> {
-  const out = new Set<string>();
+/** The key of one event in a wake's event_ids (next to the PR keys): `<pr>:<kind>:<ext_id>`. A PR key never holds a colon. */
+export const eventKeyOf = (r: { pr: string; kind: string; ext_id: string }): string => `${r.pr}:${r.kind}:${r.ext_id}`;
+/** Comments and reviews are chatty: a new one on a PR whose open wake already carried one of the same kind waits for the next wake. Failed checks and merge blockers never do. */
+const CHATTY = new Set<string>(['review_comment', 'issue_comment', 'review']);
+
+/**
+ * What the still-open sent pr-watch wakes already carry. An event is absorbed (stays pending for the next wake) only when it is one of them:
+ * the same `pr:kind:ext_id`, or (comments and reviews only) another event of a kind that wake carried on that PR. A new failed check, or any
+ * other kind, on a PR that was woken for something else always gets its own act wake (rows-backend#2095: a `missing_approvals` wake used to hold
+ * the failed `test` for 15 minutes). A wake recorded before event keys existed names only PRs: it still absorbs comments of that PR, nothing else.
+ */
+function openWakeCover(db: DatabaseSync): (r: { pr: string; kind: string; ext_id: string }) => boolean {
+  const prs = new Set<string>(), events = new Set<string>();
   for (const w of db.prepare("SELECT event_ids FROM wakes WHERE task_id = ? AND bot = 'engineer' AND done_at IS NULL AND send_ok = 1").all(TASK) as { event_ids: string }[]) {
-    try { for (const x of JSON.parse(w.event_ids) as unknown[]) if (typeof x === 'string') out.add(x); } catch { /* ignore */ }
+    try { for (const x of JSON.parse(w.event_ids) as unknown[]) if (typeof x === 'string') (x.includes(':') ? events : prs).add(x); } catch { /* ignore */ }
   }
-  return out;
+  const keys = [...events];
+  return (r) => events.has(eventKeyOf(r))
+    || (CHATTY.has(r.kind) && (keys.some((k) => k.startsWith(`${r.pr}:${r.kind}:`)) || (prs.has(r.pr) && !keys.some((k) => k.startsWith(`${r.pr}:`)))));
 }
+
+/** When a new failed check was first held back for running CI (pr_watch_meta, per PR and check): the cap is counted from it, since a held failure has no pr_watch_seen row yet. */
+const holdKey = (pr: string, extId: string) => `ci_hold\t${pr}\t${extId}`;
 
 /** Seconds-to-next-pass policy: slow when the rate limit is low, fast while something is pending, waiting or recent, otherwise idle. */
 export function nextPrWatchDelay(db: DatabaseSync, now: Date, rateRemaining: number | null = getLastRateRemaining()): number {
@@ -527,9 +542,16 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
     for (const b of blockers) found.push({ kind: b.kind, ext_id: b.ext_id, author: 'board', url: b.url, snippet: b.snippet, path: b.path, line: b.line, outdated: false, sha, bugbot: false, open: false, body: true });
     // A NEW failed check waits while other checks at this head still run (Eric, Dec 10 2026, card grok-ecost-q7: wake Engineer on the final result for the
     // current SHA), so one wake carries every failure of the run instead of one per check. A failure already recorded stays as it was.
+    // Only checks that started count (a QUEUED one has no runner and never holds a failure), and never for more than CI_HOLD_CAP_MS from the first time the failure was held.
     if (checksRunning(data)) {
       const known = db.prepare("SELECT 1 FROM pr_watch_seen WHERE pr = ? AND kind = 'failed_check' AND ext_id = ?");
-      for (let i = found.length - 1; i >= 0; i--) if (found[i].kind === 'failed_check' && !known.get(key, found[i].ext_id)) found.splice(i, 1);
+      for (let i = found.length - 1; i >= 0; i--) {
+        if (found[i].kind !== 'failed_check' || known.get(key, found[i].ext_id)) continue;
+        const hk = holdKey(key, found[i].ext_id);
+        const since = metaGet(db, hk) ?? at;
+        if (!deps.dryRun && !metaGet(db, hk)) db.prepare('INSERT OR IGNORE INTO pr_watch_meta (key, value) VALUES (?, ?)').run(hk, at);
+        if (now.getTime() - Date.parse(since) < CI_HOLD_CAP_MS) found.splice(i, 1);
+      }
     }
     blockerKeys.set(key, new Set([...blockers.map((b) => `${b.kind}\n${b.ext_id}`), ...found.filter((f) => f.kind === 'failed_check').map((f) => `${f.kind}\n${f.ext_id}`)]));
     const rewakeBefore = new Date(now.getTime() - UNCOVERED_REWAKE_MS).toISOString();
@@ -551,6 +573,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
           .run(key, f.kind, f.ext_id, f.author, f.url, f.snippet, at, quiet ? at : null, quiet ? 'seeded' : null, detail);
         if (r.changes) {
           item(quiet ? 'seeded' : 'new');
+          if (f.kind === 'failed_check' && !deps.dryRun) db.prepare('DELETE FROM pr_watch_meta WHERE key = ?').run(holdKey(key, f.ext_id));
           if (quiet) continue;
           result.found++;
           if (hasBlockerCard(f.kind) && isActEvent(f) && !deps.dryRun) ensureBlockerPlaceholder(db, blockerRef(ref.repo, ref.number, info.get(key)!.link, f), now);
@@ -654,8 +677,8 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
   // A wake sent in the last ABSORB_MS absorbs these events; older open wakes are closed so a new wake can go out.
   const cut = new Date(now.getTime() - ABSORB_MS).toISOString();
   closeExpiredWakes(db, cut, at);
-  const absorbed = absorbedPrs(db);
-  const open = pending.filter((r) => !absorbed.has(r.pr));
+  const absorbs = openWakeCover(db);
+  const open = pending.filter((r) => !absorbs(r));
   if (!open.length) { synced(); return result; }
 
   const actRows = open.filter((r) => isActEvent({ kind: r.kind, snippet: r.snippet, state: (r.detail ? JSON.parse(r.detail) : {}).state }));
@@ -706,10 +729,10 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
     for (const r of rows) upd.run(at, r.pr, r.kind, r.ext_id);
   };
 
-  const recordActWake = () => {
+  const recordActWake = (sent: Row[]) => {
     db.prepare("INSERT OR IGNORE INTO tasks (id, title, state) VALUES (?, 'Watch Eric''s open PRs for new feedback', 'building')").run(TASK);
     const w = db.prepare('INSERT INTO wakes (task_id, bot, reason, event_ids, cycle, sent_at, send_ok, created_at) VALUES (?, ?, ?, ?, 1, ?, 1, ?)')
-      .run(TASK, 'engineer', 'pr_watch', JSON.stringify([...new Set(actRows.map((r) => r.pr))]), at, at);
+      .run(TASK, 'engineer', 'pr_watch', JSON.stringify([...new Set(sent.map((r) => r.pr)), ...sent.map(eventKeyOf)]), at, at);
     wakeEvent('wake.sent', { id: Number(w.lastInsertRowid), task_id: TASK, bot: 'engineer', reason: 'pr_watch', cycle: 1 }, { outcome: 'delivered', at, reason: 'pr_watch' });
   };
 
@@ -743,7 +766,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
     // markSent (and the wakes row) run inside the delivery's own transaction, so a crash never leaves a sent wake unmarked.
     // A row whose item key its proof would be refused for was left out of the wake (wakeBot): it stays pending, and the rest still go out.
     const delivered = rows.filter((_, i) => !unprovableKeys([entries[i].key]).length);
-    const onDelivered = () => { markSent([...delivered, ...fyiRows]); recordActWake(); };
+    const onDelivered = () => { markSent([...delivered, ...fyiRows]); recordActWake(delivered); };
     const ok = await wakeBot({ db, kind: 'act', bot: 'engineer', items: entries, send, payload, task: TASK, at, refs, onDelivered, okLine: `pr-watch: woke Engineer (act) for ${rows.length} event(s) on ${groups.size} PR(s)${fyi.length ? ` plus ${fyiRows.length} FYI` : ''}`, failLine: `pr-watch: Engineer's webhook did not accept the act wake; ${rows.length} event(s) stay pending` });
     return ok;
   };
@@ -760,7 +783,7 @@ function closeExpiredWakes(db: DatabaseSync, cut: string, at: string): void {
   const rows = db.prepare('SELECT id, sent_at, event_ids FROM wakes WHERE task_id = ? AND done_at IS NULL AND sent_at <= ?').all(TASK, cut) as { id: number; sent_at: string; event_ids: string }[];
   for (const w of rows) {
     let prs: string[] = [];
-    try { prs = (JSON.parse(w.event_ids) as unknown[]).filter((x): x is string => typeof x === 'string'); } catch { /* leave empty */ }
+    try { prs = (JSON.parse(w.event_ids) as unknown[]).filter((x): x is string => typeof x === 'string' && !x.includes(':')); } catch { /* leave empty */ }
     const counts = prs.length
       ? db.prepare(`SELECT COUNT(*) FILTER (WHERE state = 'waiting') AS waiting, COUNT(*) FILTER (WHERE state = 'acted') AS acted
           FROM wake_targets WHERE bot = 'Engineer' AND wake_kind = 'act' AND pr IN (${prs.map(() => '?').join(',')})`).get(...prs) as { waiting: number; acted: number }

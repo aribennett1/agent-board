@@ -92,7 +92,7 @@ The SQLite file is `AGENT_BOARD_DB` (default `./agent-board.db`). On the box it 
 
 ## PR watch
 
-`src/pr-watch.ts` wakes Engineer when something new lands on one of the dev's open PRs. Every five minutes it lists the open PRs (`gh search prs`, read only), reads each with `prData` from `bin/gh-enrich.mjs`, and stores every review comment, review and failed check once in `pr_watch_seen`. The first pass marks what is already there as sent, so the backlog stays quiet. New events go to Engineer's own webhook in one wake, grouped per PR. A wake sent in the last 15 minutes absorbs newer events, which ride in the next wake. Nothing runs from Friday 1 PM to Saturday 9 PM ET. The dev's own account is ignored; `AB_PRWATCH_IGNORE` (comma list of logins) adds more. It never writes to GitHub.
+`src/pr-watch.ts` wakes Engineer when something new lands on one of the dev's open PRs. Every five minutes it lists the open PRs (`gh search prs`, read only), reads each with `prData` from `bin/gh-enrich.mjs`, and stores every review comment, review and failed check once in `pr_watch_seen`. The first pass marks what is already there as sent, so the backlog stays quiet. New events go to Engineer's own webhook in one wake, grouped per PR. An event an open wake (sent in the last 15 minutes) already carries is absorbed and rides in the next wake; a failed check or blocker it did not carry always gets its own wake (a comment waits only behind another comment of that PR). Nothing runs from Friday 1 PM to Saturday 9 PM ET. The dev's own account is ignored; `AB_PRWATCH_IGNORE` (comma list of logins) adds more. It never writes to GitHub.
 
 ## Auto-post of approved review drafts
 

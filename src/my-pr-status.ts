@@ -35,8 +35,8 @@ export type Who = (typeof WAITING_ON)[number];
  *  deferred: the bot already handled the revise note and left the card open (passive). idle: a conflict with a base that is itself passive. */
 export type Blocker = { who: Who; label: string; link?: string; since?: string; from_note?: boolean; contradicted?: boolean; held?: boolean; deferred?: boolean; idle?: boolean };
 export type Stage = 'draft' | 'ready' | 'approved';
-/** expired: why the note no longer describes the PR. head: a push landed after it (its head moved). say: a newer `ab say` on the PR. The note's chips stay; only its words stop being shown as where the work is up to. */
-export type NoteExpiry = 'head' | 'say';
+/** expired: why the note no longer describes the PR. head: a push landed after it (its head moved). say: a newer `ab say` on the PR. check: a check failed after a note that recorded no head.  The note's chips stay; only its words stop being shown as where the work is up to. */
+export type NoteExpiry = 'head' | 'say' | 'check';
 export type NoteView = { bot: string; text: string; set_at: string; card: string | null; kinds: Who[]; stale: boolean; expired?: NoteExpiry };
 /** The newest `ab say` line about the PR from a working bot (src/my-pr-inputs.ts sayOf). */
 export type SayView = { bot: string; text: string; at: string };

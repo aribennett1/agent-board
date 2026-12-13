@@ -71,6 +71,17 @@ describe("In flight", () => {
     const { container } = render(<TaskTable rows={[]} live={[b]} now={NOW} />);
     expect(container.querySelector('[data-live-bot="Engineer"]')!.className).toContain("lw-fixing");
   });
+  it("the green pill gives each run its own elapsed time, not one 'since' for all of them", () => {
+    const at = (min: number) => new Date(NOW - min * 60_000).toISOString();
+    const run = (pr: number | null, min: number, ticket: string | null = null) => ({ launch_id: `r${pr ?? ticket}`, bot: "Engineer", pr, ticket, title: null, link: null, branch: null, since: at(min) });
+    const b: BotStatus = { bot: "Engineer", state: "working", last_wake: null, last_write: null, current: { title: "Fixing 4 PRs", link: null, kind: "pr", since: at(60) }, live: [run(2095, 2), run(2328, 35), run(2315, 42), run(null, 60, "ROWS-6810")] };
+    const text = "Engineer: Fixing 4 PRs: #2095 (2m), #2328 (35m), #2315 (42m), ROWS-6810 (no PR, 1h)";
+    expect(liveLine(b, NOW)).toBe(text);
+    const { container } = render(<TaskTable rows={[]} live={[b]} now={NOW} />);
+    expect(container.querySelector('[data-live-bot="Engineer"]')!.textContent).toBe(text);
+    expect(container.textContent).not.toContain("since");
+    expect(liveLine({ ...b, live: [run(2095, 0)] }, NOW)).toBe("Engineer: Fixing #2095 (<1m)");
+  });
   it("the watcher-down row is stuck and has no Nudge button", () => {
     const w = row({ id: "watcher:down", state: "stuck", ref: null, title: "PR watcher down", link: null, progress: "PR watcher down since 9:13 PM, 24 events unsent", next: { who: "You", label: "Restart or fix pr-watch" }, unsent: 24 });
     expect(canNudge(w)).toBe(false);
