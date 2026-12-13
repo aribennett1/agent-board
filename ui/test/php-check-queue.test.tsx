@@ -26,10 +26,11 @@ describe("php-check in the Engineer box", () => {
   it("shows what runs and what waits, each with its own ticking time", () => {
     const { container, rerender } = render(<TaskTable rows={[]} phpCheck={QUEUE} now={NOW} />);
     const row = container.querySelector('[data-stage="php_check"]')!;
-    expect(row.querySelector(".wb-items")!.textContent).toBe("#2315 (running 3m) · #2025 (#1, waiting 20m) · ROWS-6810 (#2, waiting 10m)");
+    const cars = (el: Element) => [...el.querySelectorAll(".wb-car")].map((c) => [".wb-car-name", ".wb-badge", ".wb-car-detail"].map((s) => c.querySelector(s)!.textContent).join(" "));
+    expect(cars(row)).toEqual(["#2315 running php-check running (3m)", "#2025 #1 waiting 20m", "ROWS-6810 #2 waiting 10m"]);
     expect(row.className).toContain("wb-running");
     rerender(<TaskTable rows={[]} phpCheck={QUEUE} now={NOW + 4 * 60_000} />);
-    expect(container.querySelector('[data-stage="php_check"] .wb-items')!.textContent).toContain("#2315 (running 7m)");
+    expect(container.querySelector('[data-stage="php_check"] .wb-car-detail')!.textContent).toBe("php-check running (7m)");
   });
   it("is quieter while only jobs wait, and not there with no jobs", () => {
     const { container, rerender } = render(<TaskTable rows={[]} phpCheck={{ jobs: QUEUE.jobs.slice(1) }} now={NOW} />);

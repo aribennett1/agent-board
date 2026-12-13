@@ -3899,7 +3899,7 @@ table.tasks td.up .php-check-chip { margin-bottom: 2px; }
 .watcher-banner strong { font-weight: 700; }
 .watcher-banner span { opacity: .92; font-size: 13px; }
 
-/* The Engineer box at the top of In flight (WorkBox.tsx): one quiet card the table's width, a row per stage; only the dots carry colour. */
+/* The Engineer box at the top of In flight (WorkBox.tsx): one card the table's width, a row per stage; Fixing and php-check are trains of colour-coded cars. */
 .work-box { display: flex; flex-direction: column; gap: 2px; margin-top: 6px; padding: 5px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--side); font-size: 12px; line-height: 20px; }
 .wb-row { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
 .wb-head { flex: none; display: inline-flex; align-items: center; gap: 6px; width: 104px; font-weight: 600; color: var(--text); white-space: nowrap; }
@@ -3909,9 +3909,23 @@ table.tasks td.up .php-check-chip { margin-bottom: 2px; }
 .wb-php-check.wb-running .wb-dot { background: var(--fill-warn); animation: lw-pulse 1.2s ease-in-out infinite; }
 .wb-handed .wb-dot { background: #64748b; }
 .wb-handed.wb-stalled .wb-dot { background: var(--fill-warn); }
-.wb-items { min-width: 0; color: var(--muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-.wb-items a { color: inherit; text-decoration: none; }
-.wb-items a:hover { text-decoration: underline; }
-.wb-item.stalled { color: var(--high-text); font-weight: 600; }
-.wb-sep { color: var(--faint); }
+.work-box { --car-amber: #b45309; --car-sky: #1d4ed8; --car-green: #15803d; --car-slate: #475569; --car-red: #b91c1c; }
+:root[data-theme="dark"] .work-box { --car-amber: #fbbf24; --car-sky: #7dd3fc; --car-green: #6ee7b7; --car-slate: #94a3b8; --car-red: #fca5a5; }
+.wb-items { min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; font-variant-numeric: tabular-nums; }
+.wb-arrow { color: var(--faint); font-weight: 700; }
+/* A car: its colour (--car) is its state; the border and tint come from it. */
+.wb-car { --car: var(--car-slate); display: inline-flex; align-items: center; gap: 6px; padding: 0 9px; border: 1px solid color-mix(in srgb, var(--car) 60%, transparent); border-radius: 999px; background: color-mix(in srgb, var(--car) 14%, transparent); color: var(--text); text-decoration: none; white-space: nowrap; line-height: 20px; }
+a.wb-car:hover { background: color-mix(in srgb, var(--car) 24%, transparent); }
+.wb-car-running { --car: var(--car-amber); }
+.wb-car-queued { --car: var(--car-sky); }
+.wb-car-coding { --car: var(--car-green); }
+.wb-car-handed { --car: var(--car-slate); }
+.wb-car-stalled { --car: var(--car-red); font-weight: 600; }
+.wb-car-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--car); }
+.wb-car-running .wb-car-dot { animation: lw-pulse 1.2s ease-in-out infinite; }
+.wb-car-name { font-weight: 600; }
+.wb-car-detail { color: var(--muted); font-weight: 400; }
+.wb-badge { padding: 0 6px; border-radius: 999px; background: var(--car); color: var(--bg); font-size: 11px; font-weight: 700; line-height: 16px; }
+.wb-fails { padding: 0 6px; border-radius: 999px; border: 1px solid var(--car-red); background: color-mix(in srgb, var(--car-red) 18%, transparent); color: var(--car-red); font-size: 11px; font-weight: 700; line-height: 16px; }
+@media (prefers-reduced-motion: reduce) { .wb-car-dot { animation: none !important; } }
 @media (prefers-reduced-motion: reduce) { .wb-dot { animation: none !important; } }

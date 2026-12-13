@@ -1,49 +1,104 @@
-import { clockET, handedPart, phpCheckPhrase, shortElapsed, type HandedItem, type LiveRunInfo } from "./liveWork";
-import type { PhpCheckJob } from "./phpCheck";
+import { clockET, shortElapsed, type HandedItem, type LiveRunInfo } from "./liveWork";
+import type { PhpCheckHistory, PhpCheckJob } from "./phpCheck";
 
 // The Engineer box at the top of In flight (Eric, Dec 12 2026, t1281u-t1283u: "really they should be combined", "DRY pills", "can I see how
-// long things are taking?"). One box, grouped by stage; each PR or ticket appears once, in its highest stage:
-//   fixing     a live Claude run is on it; its php-check job (running or queued) is folded into the same item
+// long things are taking?"; t1286u: "make it like a train or chain - clear what the order is. Use colors"). One box, grouped by stage; each PR
+// or ticket appears once, in its highest stage:
+//   fixing     a live Claude run is on it; its php-check job (running or queued) is folded into the same car
 //   php_check  a running or queued php-check job on something nobody is fixing right now
-//   handed     woken or dispatched to the bot (bot_status.handed), with no run and no php-check job yet; stalled ones stand out
+//   handed     woken or dispatched to the bot (bot_status.handed), with no run and no php-check job yet; stalled ones come first
+// Fixing and php-check are trains: the running php-check car at the front, then the queued ones as #1, #2, #3, then runs not in php-check
+// (longest running first). A car with failed php-checks says so ("6 fails") and carries the last failure in its tooltip (t1287u).
 // Every time ticks with the page's clock. Empty stages are left out.
 
 export type StageKind = "fixing" | "php_check" | "handed";
-export type StageItem = { key: string; text: string; title: string; link: string | null; stalled?: boolean };
-export type Stage = { stage: StageKind; label: string; items: StageItem[]; running?: boolean; stalled?: boolean };
+/** running: the php-check job running now; queued: waiting in php-check; coding: a live run not in php-check; handed / stalled: woken, no run yet. */
+export type CarTone = "running" | "queued" | "coding" | "handed" | "stalled";
+export type StageItem = {
+  key: string;
+  /** "#2441", "ROWS-6810". */
+  name: string;
+  /** "running" for the php-check job running now, "#1" / "#2" for its place in the queue; null when the car is not in php-check. */
+  badge: string | null;
+  /** The car's times and step: "no PR, 1h 29m · php-check phpstan (1m)". */
+  detail: string;
+  /** "6 fails" when php-check keeps failing on it; null otherwise. */
+  fails: string | null;
+  tone: CarTone;
+  title: string;
+  link: string | null;
+  stalled?: boolean;
+};
+export type Stage = { stage: StageKind; label: string; items: StageItem[]; train: boolean; running?: boolean; stalled?: boolean };
 type BotLike = { bot: string; live?: readonly LiveRunInfo[]; handed?: readonly HandedItem[] };
 
-/** The php-check job on a live run: by PR number, else branch, else (a run with no PR) ticket key. Jobs come running first. */
-export const jobOnRun = (jobs: readonly PhpCheckJob[], r: LiveRunInfo): PhpCheckJob | undefined =>
-  jobs.find((j) => (r.pr !== null && j.pr === r.pr) || (!!r.branch && j.branch === r.branch) || (r.pr === null && !!r.ticket && j.ticket === r.ticket));
+/** Two failures in a row is a loop; one counts once the run has been going this long. */
+const SLOW_RUN_MS = 30 * 60_000;
 
-export function workStages(bots: readonly BotLike[], jobs: readonly PhpCheckJob[], now: number): Stage[] {
+type Target = { pr: number | null; branch: string | null; ticket: string | null };
+const sameTarget = (r: Target, x: Target): boolean => (r.pr !== null && x.pr === r.pr) || (!!r.branch && x.branch === r.branch) || (r.pr === null && !!r.ticket && x.ticket === r.ticket);
+
+/** The php-check job on a live run: by PR number, else branch, else (a run with no PR) ticket key. Jobs come running first. */
+export const jobOnRun = (jobs: readonly PhpCheckJob[], r: LiveRunInfo): PhpCheckJob | undefined => jobs.find((j) => sameTarget(r, j));
+
+/** A run's php-check failures: those on its queued job, else its branch's history (a run that failed php-check and is coding the next fix has no job). */
+const failuresOf = (r: LiveRunInfo, j: PhpCheckJob | undefined, history: readonly PhpCheckHistory[]): { n: number; last: string | null } => {
+  const h = history.find((x) => sameTarget(r, x));
+  return { n: j?.recent_failures ?? h?.recent_failures ?? 0, last: j?.last_failure ?? h?.last_failure ?? null };
+};
+
+const failsBadge = (n: number, elapsedMs: number): string | null => (n >= 2 || (n >= 1 && elapsedMs > SLOW_RUN_MS) ? `${n} fail${n === 1 ? "" : "s"}` : null);
+const withLast = (title: string, last: string | null): string => (last ? `${title}\nLast php-check failure: ${last}` : title);
+
+const jobDetail = (j: PhpCheckJob, now: number): string => {
+  const t = j.since ? Date.parse(j.since) : NaN;
+  const e = Number.isNaN(t) ? "" : shortElapsed(now - t);
+  if (j.status === "running") return `php-check ${j.step ?? "running"}${e ? ` (${e})` : ""}`;
+  return `waiting${e ? ` ${e}` : ""}`;
+};
+const jobBadge = (j: PhpCheckJob): string => (j.status === "running" ? "running" : `#${j.position ?? 1}`);
+const jobTone = (j: PhpCheckJob): CarTone => (j.status === "running" ? "running" : "queued");
+
+/** Train order: the running job, then the queue by place, then the rest (rank by elapsed, longest first). Stable. */
+const trainRank = (j: PhpCheckJob | undefined, elapsed: number): number => (!j ? 1e6 - elapsed / 60_000 : j.status === "running" ? 0 : j.position ?? 1);
+
+export function workStages(bots: readonly BotLike[], jobs: readonly PhpCheckJob[], now: number, history: readonly PhpCheckHistory[] = []): Stage[] {
   const who = (bot: string) => (bot === "Engineer" ? "" : `${bot}: `);
   const folded = new Set<number>();
   const fixingPrs = new Set<number>();
-  const fixing: StageItem[] = bots.flatMap((b) => (b.live ?? []).map((r) => {
+  const fixing = bots.flatMap((b) => (b.live ?? []).map((r) => {
     const name = r.pr !== null ? `#${r.pr}` : r.ticket ?? "a run";
     if (r.pr !== null) fixingPrs.add(r.pr);
-    const e = shortElapsed(now - Date.parse(r.since));
+    const ms = now - Date.parse(r.since);
+    const age = r.pr !== null ? shortElapsed(ms) : `no PR, ${shortElapsed(ms)}`;
     const j = jobOnRun(jobs, r);
     if (j) folded.add(j.id);
-    const inner = [r.pr !== null ? e : `no PR, ${e}`, ...(j ? [`php-check: ${phpCheckPhrase(j, now)}`] : [])].join(" · ");
-    return { key: `run:${r.launch_id}`, text: `${who(b.bot)}${name} (${inner})`, title: `${b.bot} fixing ${name}${r.title ? ` ${r.title}` : ""} since ${clockET(r.since, now)}`, link: r.link };
-  }));
+    const f = failuresOf(r, j, history);
+    const item: StageItem = {
+      key: `run:${r.launch_id}`, name: `${who(b.bot)}${name}`, badge: j ? jobBadge(j) : null, detail: [age, ...(j ? [jobDetail(j, now)] : [])].join(" · "),
+      fails: failsBadge(f.n, ms), tone: j ? jobTone(j) : "coding", link: r.link,
+      title: withLast(`${b.bot} fixing ${name}${r.title ? ` ${r.title}` : ""} since ${clockET(r.since, now)}${j ? `; php-check ${j.status === "running" ? "running" : `#${j.position ?? 1} in queue`}` : ""}`, f.last),
+    };
+    return { item, rank: trainRank(j, ms) };
+  })).sort((a, b) => a.rank - b.rank).map((x) => x.item);
   const seen = new Set<string>();
-  const phpJobs = jobs.filter((j) => !folded.has(j.id) && !(j.pr !== null && fixingPrs.has(j.pr)) && !seen.has(j.key) && !!seen.add(j.key));
+  const phpJobs = [...jobs].sort((a, b) => trainRank(a, 0) - trainRank(b, 0)).filter((j) => !folded.has(j.id) && !(j.pr !== null && fixingPrs.has(j.pr)) && !seen.has(j.key) && !!seen.add(j.key));
   const phpPrs = new Set(phpJobs.flatMap((j) => (j.pr !== null ? [j.pr] : [])));
-  const php: StageItem[] = phpJobs.map((j) => ({
-    key: `php:${j.id}`, text: `${j.key} (${phpCheckPhrase(j, now)})`, link: null,
-    title: j.status === "running" ? `php-check running ${j.key} since ${j.since ? clockET(j.since, now) : "?"}` : `php-check: ${j.key} #${j.position ?? 1} in queue, waiting since ${j.since ? clockET(j.since, now) : "?"}`,
-  }));
+  const php: StageItem[] = phpJobs.map((j) => {
+    const ms = j.since ? now - Date.parse(j.since) : 0;
+    return {
+      key: `php:${j.id}`, name: j.key, badge: jobBadge(j), detail: jobDetail(j, now), fails: failsBadge(j.recent_failures ?? 0, ms), tone: jobTone(j), link: null,
+      title: withLast(j.status === "running" ? `php-check running ${j.key} since ${j.since ? clockET(j.since, now) : "?"}` : `php-check: ${j.key} #${j.position ?? 1} in queue, waiting since ${j.since ? clockET(j.since, now) : "?"}`, j.last_failure ?? null),
+    };
+  });
   const handed: StageItem[] = bots.flatMap((b) => (b.handed ?? []).filter((h) => !fixingPrs.has(h.pr) && !phpPrs.has(h.pr)).map((h) => ({
-    key: `handed:${b.bot}:${h.repo}#${h.pr}`, text: `${who(b.bot)}${handedPart(h, now)}`, link: h.link, stalled: h.stalled,
+    key: `handed:${b.bot}:${h.repo}#${h.pr}`, name: `${who(b.bot)}${h.label}`, badge: null, detail: shortElapsed(now - Date.parse(h.woken_at)), fails: null,
+    tone: h.stalled ? "stalled" as const : "handed" as const, link: h.link, stalled: h.stalled,
     title: `${h.label}${h.title ? ` ${h.title}` : ""}: handed to ${b.bot} ${clockET(h.woken_at, now)}${h.stalled ? ", not picked up after 30m" : ""}`,
-  })));
+  }))).sort((a, b) => Number(!!b.stalled) - Number(!!a.stalled));
   const out: Stage[] = [];
-  if (fixing.length) out.push({ stage: "fixing", label: "Fixing", items: fixing });
-  if (php.length) out.push({ stage: "php_check", label: "php-check", items: php, running: phpJobs.some((j) => j.status === "running") });
-  if (handed.length) out.push({ stage: "handed", label: "Handed off", items: handed, stalled: handed.some((h) => h.stalled) });
+  if (fixing.length) out.push({ stage: "fixing", label: "Fixing", items: fixing, train: true });
+  if (php.length) out.push({ stage: "php_check", label: "php-check", items: php, train: true, running: phpJobs.some((j) => j.status === "running") });
+  if (handed.length) out.push({ stage: "handed", label: "Handed off", items: handed, train: false, stalled: handed.some((h) => h.stalled) });
   return out;
 }

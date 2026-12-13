@@ -2,7 +2,7 @@ import { closeSync, existsSync, fstatSync, openSync, readSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { phpCheckChipLabel } from '../ui/src/liveWork.ts';
-import type { PhpCheckChip, PhpCheckJob, PhpCheckQueue } from '../ui/src/phpCheck.ts';
+import type { PhpCheckChip, PhpCheckHistory, PhpCheckJob, PhpCheckQueue } from '../ui/src/phpCheck.ts';
 
 // The box's php-check queue, read on each board read and only ever read: <board dir>/php-check/queue.db, table jobs (id, branch, bot,
 // checkout, status queued|running|passed|failed|cancelled, created_at, started_at). Running jobs first, then queued ones in id order.
@@ -17,6 +17,11 @@ export function phpCheckDbPath(env: NodeJS.ProcessEnv = process.env): string {
   const board = env.AGENT_BOARD_DB?.trim();
   return board ? join(dirname(resolve(board)), 'php-check', 'queue.db') : DEFAULT_PHP_CHECK_DB;
 }
+
+/** How far back a failure streak looks, by a job's created_at. */
+export const FAILURE_WINDOW_MS = 4 * 60 * 60_000;
+const FAILURE_LOG_TAIL_BYTES = 16 * 1024;
+const FAILURE_MAX_CHARS = 200;
 
 type Row = { id: number; branch: string; bot: string; status: string; created_at: string | null; started_at: string | null; log_path: string | null };
 
@@ -71,8 +76,47 @@ export function phpCheckStep(log: string): string | null {
   return [`tests ${done}/${total ?? '?'} files`, ...(passed ? [`${passed} passed`] : []), ...(failed ? [`${failed} failed`] : [])].join(', ');
 }
 
-/** The jobs, mapped to PRs by the open PRs' head branches. [] when the queue cannot be read. */
-export function readPhpCheckQueue(prs: readonly OpenPr[] = [], dbPath: string = phpCheckDbPath()): PhpCheckQueue {
+/**
+ * One line for a failed job: its summary column ("pint: 0 files fixed | phpstan: 1 error (12 files) | tests: failed (8 files, exit 1)"), else the
+ * last "RESULT: FAILED: ..." line of its log tail. The "[base origin/dev ...]" note at the end and a leading "FAILED:" are dropped. null when neither says anything.
+ */
+export function failureSummary(summary: unknown, logTail: string = ''): string | null {
+  const fromLog = [...logTail.replace(ANSI, '').matchAll(/^RESULT:\s*FAILED:?\s*(.*)$/gm)].pop()?.[1] ?? '';
+  const raw = typeof summary === 'string' && summary.trim() ? summary : fromLog;
+  const t = raw.replace(/^\s*(?:RESULT:\s*)?FAILED:?\s*/i, '').replace(/\s*\[base [^\]]*\]\s*$/, '').replace(/\s+/g, ' ').trim();
+  return t ? t.slice(0, FAILURE_MAX_CHARS) : null;
+}
+
+type Finished = { id: number; branch: string; status: string; summary: string | null; log_path: string | null };
+
+/**
+ * Per branch, the failed jobs in a row since its last pass, among jobs created in the last 4 hours (a pass resets the streak; a cancelled job
+ * neither counts nor resets), with the latest failure's one line. Only branches with at least one failure appear. Never throws.
+ */
+export function readFailureStreaks(dbPath: string = phpCheckDbPath(), now: Date = new Date()): Map<string, { fails: number; last_failure: string | null }> {
+  const out = new Map<string, { fails: number; last_failure: string | null }>();
+  try {
+    if (!existsSync(dbPath)) return out;
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    let rows: Finished[] = [];
+    try {
+      rows = db.prepare("SELECT id, branch, status, summary, log_path FROM jobs WHERE status IN ('passed', 'failed') AND created_at >= ? ORDER BY id DESC LIMIT 5000").all(new Date(now.getTime() - FAILURE_WINDOW_MS).toISOString()) as Finished[];
+    } finally { db.close(); }
+    const ended = new Set<string>();
+    for (const r of rows) {
+      if (typeof r.branch !== 'string' || ended.has(r.branch)) continue;
+      if (r.status === 'passed') { ended.add(r.branch); continue; }
+      const cur = out.get(r.branch);
+      if (cur) { cur.fails++; continue; }
+      const log = typeof r.summary === 'string' && r.summary.trim() ? '' : typeof r.log_path === 'string' && r.log_path ? readLogTail(r.log_path, FAILURE_LOG_TAIL_BYTES) : '';
+      out.set(r.branch, { fails: 1, last_failure: failureSummary(r.summary, log) });
+    }
+  } catch { /* nothing to show */ }
+  return out;
+}
+
+/** The jobs, mapped to PRs by the open PRs' head branches, and each branch's recent failures. { jobs: [] } when the queue cannot be read. */
+export function readPhpCheckQueue(prs: readonly OpenPr[] = [], dbPath: string = phpCheckDbPath(), now: Date = new Date()): PhpCheckQueue {
   let rows: Row[] = [];
   try {
     if (!existsSync(dbPath)) return { jobs: [] };
@@ -81,6 +125,7 @@ export function readPhpCheckQueue(prs: readonly OpenPr[] = [], dbPath: string = 
       rows = db.prepare("SELECT id, branch, bot, status, created_at, started_at, log_path FROM jobs WHERE status IN ('running', 'queued') ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, id ASC").all() as Row[];
     } finally { db.close(); }
   } catch { return { jobs: [] }; }
+  const streaks = readFailureStreaks(dbPath, now);
   const byBranch = new Map<string, number>();
   for (const p of prs) if (p.branch && Number.isInteger(p.number)) byBranch.set(p.branch, p.number);
   let place = 0;
@@ -96,9 +141,13 @@ export function readPhpCheckQueue(prs: readonly OpenPr[] = [], dbPath: string = 
     jobs.push({
       id: Number(r.id), status: r.status, key: pr !== null ? `#${pr}` : ticket ?? r.branch, pr, ticket, branch: r.branch, bot: String(r.bot ?? ''),
       since: r.status === 'running' ? started_at : created_at, created_at, started_at, step, position: r.status === 'queued' ? ++place : null,
+      recent_failures: streaks.get(r.branch)?.fails ?? 0, last_failure: streaks.get(r.branch)?.last_failure ?? null,
     });
   }
-  return { jobs };
+  const history: PhpCheckHistory[] = [...streaks].map(([branch, s]) => ({
+    branch, pr: byBranch.get(branch) ?? null, ticket: ticketOfBranch(branch), recent_failures: s.fails, last_failure: s.last_failure,
+  }));
+  return { jobs, ...(history.length ? { history } : {}) };
 }
 
 /** What identifies a row: a PR number, a branch, a ticket key. */

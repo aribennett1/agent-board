@@ -72,7 +72,7 @@ describe("In flight", () => {
     const { container } = render(<TaskTable rows={[]} bots={[b]} now={NOW} />);
     const fixing = container.querySelector('[data-stage="fixing"]')!;
     expect(fixing.querySelector(".wb-head")!.textContent).toBe("Fixing 4");
-    expect(fixing.querySelector(".wb-items")!.textContent).toBe("#2095 (2m) · #2328 (35m) · #2315 (42m) · ROWS-6810 (no PR, 1h)");
+    expect([...fixing.querySelectorAll(".wb-car")].map((c) => [c.querySelector(".wb-car-name")!.textContent, c.querySelector(".wb-car-detail")!.textContent])).toEqual([["ROWS-6810", "no PR, 1h"], ["#2315", "42m"], ["#2328", "35m"], ["#2095", "2m"]]);
     expect(container.textContent).not.toContain("since");
   });
   it("the watcher-down row is stuck and has no Nudge button", () => {

@@ -22,8 +22,17 @@ export type PhpCheckJob = {
   step: string | null;
   /** 1-based place among the queued jobs; null for a running job. */
   position: number | null;
+  /** Consecutive failed php-check jobs on this branch since its last pass (within the last 4 hours): "6 fails". 0 when none. */
+  recent_failures?: number;
+  /** One line from the latest failed job ("pint: 0 files fixed | phpstan: 1 error (12 files) | tests: failed (8 files, exit 1)"); null when unknown. */
+  last_failure?: string | null;
 };
-export type PhpCheckQueue = { jobs: PhpCheckJob[] };
+/**
+ * A branch with recent failures, whether or not it has a job in the queue right now: a Claude run that just failed php-check and is coding its
+ * next fix has no job, yet its car still shows "6 fails" and the last failure. Matched to a run by PR number, branch or ticket key.
+ */
+export type PhpCheckHistory = { branch: string; pr: number | null; ticket: string | null; recent_failures: number; last_failure: string | null };
+export type PhpCheckQueue = { jobs: PhpCheckJob[]; history?: PhpCheckHistory[] };
 /** The chip on one PR or ticket row. */
 /** label is the server's words at read time; the page redraws them from status, position, since and step so the time ticks. */
 export type PhpCheckChip = { status: PhpCheckStatus; label: string; position: number | null; since: string | null; step?: string | null };

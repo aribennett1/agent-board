@@ -6,14 +6,14 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { open } from '../src/db.ts';
 import { boardFeed } from '../src/ui-routes.ts';
-import { phpCheckChipFor, phpCheckDbPath, phpCheckStep, readLogTail, readPhpCheckQueue, ticketOfBranch, withPhpCheckPrs, withPhpCheckRows } from '../src/php-check-queue.ts';
+import { failureSummary, phpCheckChipFor, phpCheckDbPath, phpCheckStep, readFailureStreaks, readLogTail, readPhpCheckQueue, ticketOfBranch, withPhpCheckPrs, withPhpCheckRows } from '../src/php-check-queue.ts';
 import { phpCheckChipLabel, phpCheckPhrase } from '../ui/src/liveWork.ts';
 
 // The php-check queue reader, its chips, and its place in the board payload. Synthetic data only; never the box's real queue.
 
 const NOW = new Date('2026-12-13T03:50:00.000Z'); // 10:50 PM ET on Dec 12
 const T = (min: number) => new Date(NOW.getTime() - min * 60_000).toISOString();
-type Job = { branch: string; status: string; created?: string; started?: string | null; bot?: string };
+type Job = { branch: string; status: string; created?: string; started?: string | null; bot?: string; summary?: string | null; log?: string };
 
 function queueDb(jobs: Job[]): string {
   const dir = mkdtempSync(join(tmpdir(), 'pcq-'));
@@ -21,8 +21,12 @@ function queueDb(jobs: Job[]): string {
   const db = new DatabaseSync(path);
   db.exec(`CREATE TABLE jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, branch TEXT NOT NULL, bot TEXT NOT NULL, checkout TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
     wake INTEGER NOT NULL DEFAULT 1, exit_code INTEGER, summary TEXT, delivery TEXT, log_path TEXT, created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, fingerprint TEXT, skip_tests INTEGER NOT NULL DEFAULT 0)`);
-  const ins = db.prepare('INSERT INTO jobs (branch, bot, checkout, status, created_at, started_at) VALUES (?, ?, ?, ?, ?, ?)');
-  for (const j of jobs) ins.run(j.branch, j.bot ?? 'hook', '/w/x', j.status, j.created ?? T(30), j.started ?? null);
+  const ins = db.prepare('INSERT INTO jobs (branch, bot, checkout, status, created_at, started_at, summary, log_path) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+  for (const j of jobs) {
+    let log: string | null = null;
+    if (j.log !== undefined) { log = join(dir, `job-${jobs.indexOf(j)}.log`); writeFileSync(log, j.log); }
+    ins.run(j.branch, j.bot ?? 'hook', '/w/x', j.status, j.created ?? T(30), j.started ?? null, j.summary ?? null, log);
+  }
   db.close();
   return path;
 }
@@ -192,4 +196,74 @@ test('the board payload carries php_check_queue and the My PRs chips; a PR with 
 test('with nothing running or queued, or no queue file at all, the payload has no php_check_queue', () => {
   assert.equal('php_check_queue' in boardWith(queueDb([BASE[3]]), [mineRow(1, 'b')]), false);
   assert.equal('php_check_queue' in boardWith('/nonexistent/php-check.db', [mineRow(1, 'b')]), false);
+});
+
+// Why a branch is taking long (Eric t1287u): its failed php-check jobs in a row since the last pass, and the last failure's one line.
+const B = 'ericb/ROWS-6810-refuse-dual-company-hourly-pay';
+const FAIL = 'pint: 0 files fixed | phpstan: 1 error (12 files) | tests: failed (8 files, exit 1) [base origin/dev (git config branch.x.eric-base)]';
+const failed = (min: number, summary: string | null = FAIL, o: Partial<Job> = {}): Job => ({ branch: B, status: 'failed', created: T(min), summary, ...o });
+
+test('counts the failed jobs in a row since the last pass, and a pass resets the streak', () => {
+  const db = queueDb([failed(200), { branch: B, status: 'passed', created: T(150) }, failed(120), failed(90), failed(60)]);
+  const s = readFailureStreaks(db, NOW);
+  assert.equal(s.get(B)?.fails, 3);
+  const passedLast = queueDb([failed(120), failed(90), { branch: B, status: 'passed', created: T(30) }]);
+  assert.equal(readFailureStreaks(passedLast, NOW).has(B), false);
+});
+
+test('only the last 4 hours count, a cancelled job neither counts nor resets, and each branch has its own streak', () => {
+  const db = queueDb([failed(300), failed(250), failed(100), { branch: B, status: 'cancelled', created: T(80) }, failed(60), { branch: 'ericb/ROWS-1-other', status: 'failed', created: T(10), summary: 'phpstan: 2 errors' }]);
+  const s = readFailureStreaks(db, NOW);
+  assert.equal(s.get(B)?.fails, 2);
+  assert.equal(s.get('ericb/ROWS-1-other')?.fails, 1);
+  assert.equal(s.get('ericb/ROWS-1-other')?.last_failure, 'phpstan: 2 errors');
+});
+
+test('last_failure is the latest failed job\'s line without the [base ...] note; the log\'s RESULT: FAILED: line stands in when the summary is empty', () => {
+  const s = readFailureStreaks(queueDb([failed(90, 'pint: 9 files fixed | tests: failed'), failed(60)]), NOW);
+  assert.equal(s.get(B)?.last_failure, 'pint: 0 files fixed | phpstan: 1 error (12 files) | tests: failed (8 files, exit 1)');
+  const log = 'noise\n\x1b[31mRun FAILED for x\x1b[0m\n[exit 1 after 265s]\n\nRESULT: FAILED: pint: 0 files fixed | phpstan: 0 errors (12 files) | tests: failed (8 files, exit 1) [base origin/dev]\nwake: skipped\n';
+  const fromLog = readFailureStreaks(queueDb([failed(60, null, { log })]), NOW);
+  assert.equal(fromLog.get(B)?.last_failure, 'pint: 0 files fixed | phpstan: 0 errors (12 files) | tests: failed (8 files, exit 1)');
+  assert.equal(failureSummary(null, 'RESULT: FAILED: tests: failed\nRESULT: FAILED: phpstan: 3 errors'), 'phpstan: 3 errors');
+  assert.equal(failureSummary('FAILED: pint: 1', ''), 'pint: 1');
+  assert.equal(failureSummary(null, ''), null);
+  assert.equal(failureSummary('x'.repeat(500)), 'x'.repeat(200));
+});
+
+test('the failure read never throws: no file, a missing log, a garbage file', () => {
+  assert.equal(readFailureStreaks('/nonexistent/queue.db', NOW).size, 0);
+  const noLog = readFailureStreaks(queueDb([failed(60, null)]), NOW);
+  assert.deepEqual(noLog.get(B), { fails: 1, last_failure: null });
+  const dir = mkdtempSync(join(tmpdir(), 'pcq-bad-'));
+  const bad = join(dir, 'queue.db');
+  writeFileSync(bad, 'not a database');
+  assert.equal(readFailureStreaks(bad, NOW).size, 0);
+  assert.deepEqual(readPhpCheckQueue([], bad, NOW), { jobs: [] });
+  assert.equal(readFailureStreaks(queueDb([failed(60, null, { log: 'x' })]), NOW).get(B)?.last_failure, null);
+});
+
+test('the failure count and last failure ride on the jobs and on a history for branches with no job right now', () => {
+  const db = queueDb([
+    failed(100), failed(80), failed(60),
+    { branch: B, status: 'running', created: T(5), started: T(3) },
+    { branch: 'ericb/ROWS-5900-second', status: 'failed', created: T(20), summary: 'tests: failed (2 files, exit 1)' },
+  ]);
+  const q = readPhpCheckQueue(PRS, db, NOW);
+  assert.equal(q.jobs.length, 1);
+  assert.equal(q.jobs[0].recent_failures, 3);
+  assert.equal(q.jobs[0].last_failure, 'pint: 0 files fixed | phpstan: 1 error (12 files) | tests: failed (8 files, exit 1)');
+  const h = Object.fromEntries((q.history ?? []).map((x) => [x.branch, x]));
+  assert.equal(h[B].recent_failures, 3);
+  assert.equal(h[B].ticket, 'ROWS-6810');
+  assert.equal(h['ericb/ROWS-5900-second'].pr, 2025);
+  assert.equal(h['ericb/ROWS-5900-second'].last_failure, 'tests: failed (2 files, exit 1)');
+  assert.equal(readPhpCheckQueue(PRS, queueDb([{ branch: B, status: 'queued' }]), NOW).history, undefined);
+  assert.equal(readPhpCheckQueue(PRS, queueDb([{ branch: B, status: 'queued' }]), NOW).jobs[0].recent_failures, 0);
+});
+
+test('a branch that only has recent failures (no job now) still reaches the payload, in php_check_queue.history', () => {
+  const b = boardWith(queueDb([failed(90), failed(60)]), [mineRow(1, 'b')]);
+  assert.deepEqual(b.php_check_queue.jobs, []);
+  assert.deepEqual(b.php_check_queue.history.map((h: { ticket: string; recent_failures: number }) => [h.ticket, h.recent_failures]), [['ROWS-6810', 2]]);
 });
