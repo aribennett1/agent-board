@@ -314,13 +314,12 @@ test('a bot with no wake link is told once, is not retried silently, and never g
   assert.deepEqual(e.targets().filter((t) => t.item_key.startsWith('prc:') || t.item_key.startsWith('chk:')).map((t) => t.state), e.targets().filter((t) => t.kind === 'pr').map(() => 'waiting'));
 });
 
-test('Shabbos holds the retries and the escalation', async () => {
+// No Shabbos lock (Eric, Dec 12 2026 8:59 PM ET: "Lift the whole thing").
+test('retries fire on Saturday like any day', async () => {
   const fri = Date.parse('2026-11-27T17:50:00Z'); // Fri 12:50 PM ET
   const e = setup();
   await wakeBot({ db: e.db, kind: 'act', bot: 'engineer', items: [{ key: 'prc:rows-backend/2014:31', kind: 'comment', ref: 'r', link: `${URL}#discussion_r31`, pr: 'rows-backend#2014', comment_id: '31' }], send: async () => true, payload: { event: 'pr.watch', to_bot: 'Engineer' }, task: 't', at: new Date(fri).toISOString(), refs: [], okLine: 'ok', failLine: 'fail' });
   await runRewakes(e.db, new Date(Date.parse('2026-11-28T15:00:00Z')), async () => (e.rewoken.push({} as any), true));
-  assert.equal(e.rewoken.length, 0);
-  await runRewakes(e.db, new Date(Date.parse('2026-11-29T02:01:00Z')), async () => (e.rewoken.push({} as any), true));
   assert.equal(e.rewoken.length, 1);
 });
 

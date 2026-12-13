@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { DeliverOpts } from './deliver.ts';
-import { etTime, makeBotSend, NOTICE_TAIL, shabbosGate, wakeBot, withWake, type WakeEntry } from './bot-wake.ts';
+import { etTime, makeBotSend, NOTICE_TAIL, wakeBot, withWake, type WakeEntry } from './bot-wake.ts';
 import { blockerPlaceholderId, closeBlockerPlaceholder, commentCovered, commentIdOf, commentKey, ensureBlockerPlaceholder, ensurePlaceholder, namesComment, placeholderIdFor } from './pr-comment-card.ts';
 import { commentHasProof, commentProofAfter, endTarget, type WakeTargetRow } from './rewake.ts';
 import { tx } from './board.ts';
@@ -66,7 +66,7 @@ export { checksRunning };
 //   and are marked sent with it. With only FYI rows pending nothing is sent and they wait for the next act wake.
 // - A cheap change gate (makePrGate) probes each PR's pulls / check-runs / status endpoints with ETags (a 304 costs no rate limit); a PR with no change
 //   is not read at all, except for a full read every FULL_READ_EVERY_MS. The first (seeding) pass, an injected prData and any probe failure read in full.
-// - Every pass not skipped by shabbos stores pr_watch_meta 'last_sync' (shown on the board). The timer is adaptive (nextPrWatchDelay): about a minute with active work, 3 minutes idle, 5 when GitHub's rate limit is low.
+// - Every pass stores pr_watch_meta 'last_sync' (shown on the board). The timer is adaptive (nextPrWatchDelay): about a minute with active work, 3 minutes idle, 5 when GitHub's rate limit is low.
 // - Merge blockers (GB-175, Dec 7 2026): besides comments, reviews and failed checks, each pass turns the PR's merge blockers into events, one per blocker per head SHA
 //   (src/pr-blockers.ts): merge conflicts, missing review-gate approvals, resolved review threads with no fix or reply, and a stuck draft. Each act blocker and each
 //   failed check gets a placeholder card (engineer-prc-<pr>-blk-...), named in the item line. Being behind the base branch is FYI only: the scheduled dev-merge loop
@@ -74,7 +74,6 @@ export { checksRunning };
 //   target is closed and its untouched placeholder is closed (clearGoneBlockers).
 // - Taken-over PRs: open rows-backend PRs by zachflower are watched like Eric's. The first time one is read, its old comments and reviews are seeded as backlog,
 //   but its current failed checks and merge blockers are sent.
-// - Nothing runs from Friday 1 PM to Saturday 9 PM ET (shabbosGate); whatever happened meanwhile goes out in one wake after.
 // - `node --env-file-if-exists=.env src/pr-watch.ts --dry-run` prints what the next pass would send, on a throwaway copy of the DB.
 //   `--once` runs one real pass.
 
@@ -156,7 +155,7 @@ export type PrWatchDeps = {
 };
 /** state: new, resent (a seeded Bugbot thread coming back), retry (pending from an earlier pass), sent, seeded (marked at the first pass, not sent). */
 export type PlanItem = { pr: string; draft: boolean; kind: Kind; state: 'new' | 'resent' | 'retry' | 'sent' | 'seeded'; where: string; url: string };
-export type PrWatchResult = { skipped?: 'shabbos'; prs: number; failed: number; found: number; resent: number; pending: number; cancelled: number; woke: boolean; items: PlanItem[]; payload?: PrWatchPayload };
+export type PrWatchResult = { prs: number; failed: number; found: number; resent: number; pending: number; cancelled: number; woke: boolean; items: PlanItem[]; payload?: PrWatchPayload };
 
 
 const clip = (s: unknown, n = SNIPPET) => {
@@ -479,8 +478,6 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
   const result: PrWatchResult = { prs: 0, failed: 0, found: 0, resent: 0, pending: 0, cancelled: 0, woke: false, items: [] };
   /** Per PR read this pass: the blockers present now (`kind\next_id`), to clear pending or tracked blockers that are gone. */
   const blockerKeys = new Map<string, Set<string>>();
-  const skipped = shabbosGate(now);
-  if (skipped) return { ...result, skipped };
   const at = now.toISOString();
   const ignore = new Set(ignoreList(deps.ignore));
   const read = deps.prData ?? ((repo: string, n: number) => retryTransientRead(() => prDataAsync(repo, n, 'ROWSHR') as Promise<Json>));
@@ -812,7 +809,6 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   }
   if (dry) {
     const r = await runPrWatch(scratchCopy(loadDbPath()), new Date(), async () => false, { dryRun: true });
-    if (r.skipped) console.log(`quiet hours (${r.skipped}): nothing would run`);
     console.log(`${r.prs} open PR(s) read, ${r.failed} unreadable; ${r.pending} event(s) would go in the next wake, ${r.cancelled} cancelled (PR no longer open)`);
     for (const i of r.items) console.log(show(i));
     if (r.payload) console.log(`--- text sent to Engineer ---\n${r.payload.text}`);
@@ -820,7 +816,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   } else {
     const db = open(loadDbPath());
     const r = await runPrWatch(db, new Date(), makePrWatchSend(db));
-    console.log(`woke=${r.woke} skipped=${r.skipped ?? 'no'} prs=${r.prs} failed=${r.failed} found=${r.found} resent=${r.resent} pending=${r.pending} cancelled=${r.cancelled}`);
+    console.log(`woke=${r.woke} prs=${r.prs} failed=${r.failed} found=${r.found} resent=${r.resent} pending=${r.pending} cancelled=${r.cancelled}`);
     for (const i of r.items.filter((x) => x.state === 'new' || x.state === 'resent' || x.state === 'retry')) console.log(show(i));
   }
 }

@@ -114,13 +114,16 @@ test('502 when the webhook refuses, and the attempt is still logged', async () =
   assert.equal(e.row('ROWS-9001').nudged_at, null);
 });
 
-test('423 during Shabbos', async () => {
-  const e = setup();
-  e.put([e.answered('planner-ROWS-9001-q', 'go', iso(-40))]);
-  now = new Date('2026-11-27T19:00:00.000Z'); // Friday 2 PM ET
-  const r = await e.nudge('ROWS-9001');
-  assert.deepEqual([r.status, r.body.error], [423, 'Shabbos: nudges resume Saturday 9 PM ET']);
-  assert.equal(e.up.length, 0);
+// No Shabbos lock (Eric, Dec 12 2026 8:59 PM ET: "Lift the whole thing").
+test('nudges go out on Friday afternoon and Saturday like any day', async () => {
+  for (const at of ['2026-11-27T19:00:00.000Z', '2026-11-28T15:00:00.000Z']) { // Friday 2 PM ET, Saturday 10 AM ET
+    const e = setup();
+    e.put([e.answered('planner-ROWS-9001-q', 'go', iso(-40))]);
+    now = new Date(at);
+    const r = await e.nudge('ROWS-9001');
+    assert.notEqual(r.status, 423, at);
+    assert.equal(e.up.length, 1, at);
+  }
 });
 
 test('a nudge ignored for 30 minutes shows Stalled with the bot named, and the backstop follows the ticket', async () => {

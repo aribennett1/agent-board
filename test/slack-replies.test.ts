@@ -79,7 +79,7 @@ test('the wake is followed until the bot acts: one redispatch, then one unrespon
   assert.deepEqual(ids.filter((id) => id.startsWith('grok-')), ['grok-unresponsive-planner'], 'one card for Eric: the bot is not responding (not one per item)');
 });
 
-test('a refused wake or a Slack error leaves the reply for the next check; Shabbos checks nothing', async () => {
+test('a refused wake or a Slack error leaves the reply for the next check; Friday afternoon checks like any day', async () => {
   const e = setup([{ ts: `${Number(POSTED) + 600}`, user: 'UALICE0001', text: 'Yes' }]);
   e.setOk(false);
   assert.deepEqual(await e.check(), []);
@@ -90,8 +90,7 @@ test('a refused wake or a Slack error leaves the reply for the next check; Shabb
   assert.deepEqual(await f.check(), []);
   assert.equal(f.sent.length, 0);
   const g = setup([{ ts: `${Number(POSTED) + 600}`, user: 'UALICE0001', text: 'Yes' }]);
-  assert.deepEqual(await g.check(new Date('2026-11-27T19:00:00Z')), []); // Fri 2 PM ET
-  assert.equal(g.calls.length, 0);
+  assert.deepEqual(await g.check(new Date('2026-11-27T19:00:00Z')), ['planner-rows-9001-slack']); // Fri 2 PM ET: no Shabbos lock
 });
 
 test('SLACK_USER_TOKEN is preferred over AB_SLACK_BOT_TOKEN, and neither means off', () => {

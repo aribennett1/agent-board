@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { autoNudgeLabel, taskTableOf, type TaskRow } from '../src/task-table.ts';
-import { afterShabbos } from '../src/bot-wake.ts';
 import { REWAKE_AFTER_MS } from '../src/rewake.ts';
 import { open } from '../src/db.ts';
 import { abEnv } from './helpers.ts';
@@ -18,7 +17,7 @@ process.env.AB_LEGACY_REWAKE ??= '1';
 const NOW = new Date('2026-11-26T12:00:00.000Z');
 const ago = (min: number) => new Date(NOW.getTime() - min * 60_000).toISOString();
 const autoNext = (minAgo: number, retries: number) =>
-  autoNudgeLabel(retries, afterShabbos(new Date(NOW.getTime() - minAgo * 60_000 + REWAKE_AFTER_MS)), NOW);
+  autoNudgeLabel(retries, new Date(NOW.getTime() - minAgo * 60_000 + REWAKE_AFTER_MS), NOW);
 const card = (id: string, extra: Record<string, unknown> = {}) => ({ id, title: `Title ${id}`, question: 'Q?', options: [], created_at: ago(300), ...extra });
 const mk = (decisions: unknown[] = [], details: Record<string, unknown> = {}) => {
   const db = open(':memory:');

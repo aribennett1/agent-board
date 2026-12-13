@@ -6,7 +6,7 @@ import { onEricsTurn } from './board-view.ts';
 import { lastTaskNudges } from './board-nudge.ts';
 import { lastNudges } from './planner-glance.ts';
 import { latestStatus, ms, signedOff, threadEntries, type Entry, type Json } from './bot-status.ts';
-import { afterShabbos, etTime } from './bot-wake.ts';
+import { etTime } from './bot-wake.ts';
 import { maxRetries, retryMsOf, targetHandled } from './rewake.ts';
 import type { WakeTargetRow } from './rewake.ts';
 import { lastAbCallAt, runStateOf } from './bot-activity.ts';
@@ -177,7 +177,7 @@ export function taskTable(i: TaskTableInput): TaskRow[] {
     const ref = ticketRef(t.item_key) ?? (t.kind === 'pr' ? prRef(t.link) : null);
     const link = typeof t.link === 'string' ? t.link : null;
     const wakeId = `wake:${t.key ?? `${bot}:${t.item_key}`}`;
-    const nextAt = auto ? afterShabbos(new Date(ms(t.woken_at) + retryMsOf(t.wake_kind))) : null;
+    const nextAt = auto ? new Date(ms(t.woken_at) + retryMsOf(t.wake_kind)) : null;
     add({
       id: wakeId, state: stuck ? 'stuck' : 'working', bot, ref, title: String(t.label), link,
       progress: stuck || auto ? waitLine(i.lastCalls?.[bot], String(t.woken_at), i.now) : null,

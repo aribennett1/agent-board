@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { DeliverOpts } from './deliver.ts';
-import { makeBotSend, NOTICE_TAIL, shabbosGate, wakeBot, type WakeEntry } from './bot-wake.ts';
+import { makeBotSend, NOTICE_TAIL, wakeBot, type WakeEntry } from './bot-wake.ts';
 import { tx } from './board.ts';
 import { loadDbPath, loadReviewPushConfig, type ReviewPushConfig } from './config.ts';
 import { reportFailure } from './failure-hook.ts';
@@ -15,7 +15,7 @@ import { prAuthors } from './pr-authors.ts';
 //   checks_green  every check at the current head passed (and the required ones ran: REQUIRED_CHECKS). Not for a stacked draft whose base PR is still open: it waits for base_merged.
 //   base_merged   its base or stack-parent PR merged: the base branch's PR is merged and no PR is open from that branch, or GitHub retargeted the draft off a base that has since merged.
 // - Same machinery as pr-opened-watch (src/pr-opened-watch.ts): an act wake through QA's own webhook (wakeBot), the same config (repo, QA agent id, interval),
-//   the same Shabbos gate and poller; reads GitHub only (`gh pr list`, one call per author, plus one per stack-parent branch it cannot place). One wake per PR.
+//   the same poller; reads GitHub only (`gh pr list`, one call per author, plus one per stack-parent branch it cannot place). One wake per PR.
 // - pr_ready_seen holds one row per (PR, head sha, reason), written only after the wake was delivered, so a failed delivery retries next tick and a wake is never repeated.
 //   A new head sha is a new row: checks going green again after a push wakes QA again. A draft that goes ready (or closes) just stops being listed.
 // - pr_draft_base remembers each draft's base between passes (a retarget is how a merged parent shows); pr_merged_seen remembers the PRs seen merged, which My PRs
@@ -48,7 +48,7 @@ export type ReadyPayload = {
 };
 export type ReadySend = (payload: ReadyPayload) => Promise<boolean>;
 export type ReadyDeps = { gh?: Gh; send: ReadySend; now?: () => Date; config?: ReviewPushConfig; required?: string[]; dryRun?: boolean };
-export type ReadyResult = { skipped?: 'shabbos'; seen: number; woke: ReadyPr[]; failed: number; delivered: boolean };
+export type ReadyResult = { seen: number; woke: ReadyPr[]; failed: number; delivered: boolean };
 
 const LIMIT = 100;
 const MERGED_LIMIT = 30;
@@ -76,8 +76,6 @@ export async function runPrReadyWatch(db: DatabaseSync | null, deps: ReadyDeps):
   const required = deps.required ?? (process.env.AB_PR_READY_REQUIRED?.trim() ? process.env.AB_PR_READY_REQUIRED.split(',').map((x) => x.trim()).filter(Boolean) : REQUIRED_CHECKS);
   const now = (deps.now ?? (() => new Date()))();
   const result: ReadyResult = { seen: 0, woke: [], failed: 0, delivered: false };
-  const skipped = shabbosGate(now);
-  if (skipped) return { ...result, skipped };
   const at = now.toISOString();
   const repoName = cfg.repo.split('/').pop()!;
   const authors = prAuthors(repoName);
@@ -185,7 +183,6 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   try { db = new DatabaseSync(loadDbPath(), { readOnly: true }); } catch { /* no ledger yet */ }
   const cfg = loadReviewPushConfig();
   const r = await runPrReadyWatch(db, { config: cfg, dryRun: true, send: async () => false });
-  if (r.skipped) console.log(`quiet hours (${r.skipped}): nothing would run`);
   console.log(`${r.seen} draft PR(s) of ${cfg.login}'s (and taken-over ones)`);
   for (const p of r.woke) console.log(`WAKE QA  #${p.number} [${p.reason}${p.detail ? ` ${p.detail}` : ''}] ${p.title}\n         ${p.url}\n         head=${p.head_sha} base=${p.base} author=${p.author}`);
   if (!r.woke.length) console.log('nothing would wake QA');

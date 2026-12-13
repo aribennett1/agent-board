@@ -165,23 +165,21 @@ test('PR retries: a refused webhook counts, the 3rd retry says last try, the fin
   assert.equal(e.sent.length, 3);
 });
 
-test('Shabbos: no PR retries or notices Friday 1 PM to Saturday 9 PM ET; the clock resumes after', async () => {
+// No Shabbos lock (Eric, Dec 12 2026 8:59 PM ET: "Lift the whole thing").
+test('PR retries and notices run on Saturday like any day', async () => {
   const e = setup();
   const fri = Date.parse('2026-11-27T17:40:00Z'); // Fri 12:40 PM ET
   await e.watcherWake(fri);
   await e.run(Date.parse('2026-11-28T15:00:00Z')); // Saturday morning
-  assert.equal(e.sent.length, 0);
-  assert.equal(e.notes().length, 0);
-  await e.run(Date.parse('2026-11-29T02:01:00Z')); // Sat 9:01 PM ET
   assert.equal(e.sent.length, 1);
-  assert.match(e.notes()[0].text, /Next retry about 9:\d\d PM ET/);
+  assert.equal(e.notes().length, 1);
 });
 
-test('the next retry time shown skips Shabbos', async () => {
+test('the next retry time shown is not pushed past Shabbos', async () => {
   const e = setup();
   const t = Date.parse('2026-11-27T17:40:00Z'); // Fri 12:40 PM ET
   await e.watcherWake(t - 30 * MIN);
   await e.run(t); // the wake is 30 minutes old
   assert.equal(e.sent.length, 1);
-  assert.match(e.notes()[0].text, /Next retry about 9:\d\d PM ET/, 'Saturday 9 PM, not 1:20 PM Friday');
+  assert.match(e.notes()[0].text, /Next retry about 1:\d\d PM ET/);
 });

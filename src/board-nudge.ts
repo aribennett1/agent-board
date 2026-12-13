@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { isBoardBot, type BoardBot } from '../ui/src/raisedBy.ts';
 import { elapsed } from '../ui/src/elapsed.ts';
-import { etTime, makeBotSend, shabbosGate, wakeBot } from './bot-wake.ts';
+import { etTime, makeBotSend, wakeBot } from './bot-wake.ts';
 import type { DeliverOpts } from './deliver.ts';
 import { answerText, lastNudges, NUDGE_COOLDOWN_MS, ticketCards } from './planner-glance.ts';
 import { recordEvent } from './ticket-events.ts';
@@ -52,7 +52,6 @@ export function nudgePayload(row: Json, bot: BoardBot, answer: string | null): N
 /** Runs one nudge of `ticket` (to `pick`, else the row's nudge bot) against the glance rows and board. Returns the HTTP status and body. */
 /** `text` (the In flight Nudge box, nudgeTask) replaces the built instruction: Eric's words go to the bot as he wrote them. */
 export async function nudgeTicket(db: DatabaseSync, board: Json, ticket: unknown, pick: unknown, now: Date, opts: DeliverOpts = {}, text?: string): Promise<{ status: number; body: Json }> {
-  if (shabbosGate(now)) return { status: 423, body: { error: 'Shabbos: nudges resume Saturday 9 PM ET' } };
   if (pick !== undefined && !isBoardBot(pick)) return { status: 400, body: { error: 'Unknown bot' } };
   const row = typeof ticket === 'string' ? (board.glance?.planner ?? []).find((r: Json) => r.id === ticket.toUpperCase()) : undefined;
   if (!row) return { status: 404, body: { error: 'No such ticket' } };
@@ -101,7 +100,6 @@ export async function nudgeTask(db: DatabaseSync, board: Json, id: unknown, text
   if (!row) return { status: 404, body: { error: 'That row is gone from In flight' } };
   if (String(row.id).startsWith('outbox:') || (row.state !== 'stuck' && !String(row.id).startsWith('wake:'))) return { status: 409, body: { error: `${row.bot} is not stuck on that row any more` } };
   if (String(row.id).startsWith('ticket:')) return nudgeTicket(db, board, row.ref, row.bot, now, opts, text);
-  if (shabbosGate(now)) return { status: 423, body: { error: 'Shabbos: nudges resume Saturday 9 PM ET' } };
   const t = String(row.id).startsWith('wake:') ? (db.prepare('SELECT bot, item_key, pr, label, link, item_kind FROM wake_targets WHERE key = ?').get(String(row.id).slice(5)) as Json | undefined) : undefined;
   const bot = t && isBoardBot(t.bot) ? t.bot : undefined;
   if (!t || !bot) return { status: 409, body: { error: 'That row has no bot wake to follow up' } };

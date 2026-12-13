@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { hydrateRows } from './review-rows.ts';
-import { makeBotSend, shabbosGate, wakeBot } from './bot-wake.ts';
+import { makeBotSend, wakeBot } from './bot-wake.ts';
 import type { DeliverOpts } from './deliver.ts';
 import { isBoardBot, type BoardBot } from '../ui/src/raisedBy.ts';
 import { errText, retryTransientRead, startPoller } from './gh.ts';
@@ -83,7 +83,6 @@ export async function checkSlackReplies(db: DatabaseSync, now: Date, deps: Slack
     saidOff = true;
     return [];
   }
-  if (shabbosGate(now)) return [];
   const fetchImpl = deps.fetchImpl ?? (fetch as unknown as SlackFetch);
   const row = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
   let cards: Json[] = [];

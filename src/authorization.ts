@@ -1,7 +1,7 @@
 // Persistent authorization (spec sec. 5): Eric's plan approval or decision authorizes implementing, testing, committing and pushing
 // within its scope. It is a row, not a sha: a new commit never invalidates it; only revocation (or completion) ends it. A material
 // departure from the scope needs a new decision card. eric-skills hooks/bin/write-approval --authorization mints the single-use push
-// approval from it (the CI stamp, revert check, Shabbos window and git guard all still apply); Track B's dispatch reads it too.
+// approval from it (the CI stamp, revert check and git guard all still apply); Track B's dispatch reads it too.
 import type { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { attentionEvent } from './attention-telemetry.ts';

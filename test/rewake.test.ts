@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { open } from '../src/db.ts';
-import { inShabbos, makeRewakeSend, ACT_RETRY_MS, REWAKE_AFTER_MS, runRewakes, type BotRewakePayload, type RewakePayload } from '../src/rewake.ts';
+import { makeRewakeSend, ACT_RETRY_MS, REWAKE_AFTER_MS, runRewakes, type BotRewakePayload, type RewakePayload } from '../src/rewake.ts';
 
 // These tests cover the reminder mechanics, kept behind AB_LEGACY_REWAKE=1 (rollback). The default is no re-wakes: test/ecost-admin.test.ts.
 process.env.AB_LEGACY_REWAKE ??= '1';
@@ -137,17 +137,11 @@ test('several answers on one item from him make one re-wake that carries all his
   assert.equal(e.notes().length, 1);
 });
 
-test('Shabbos: nothing fires Friday 1 PM to Saturday 9 PM ET; a deadline inside waits until it ends', async () => {
-  assert.equal(inShabbos(new Date('2026-11-27T17:59:00Z')), false); // Fri 12:59 PM ET
-  assert.equal(inShabbos(new Date('2026-11-27T18:00:00Z')), true); // Fri 1 PM ET
-  assert.equal(inShabbos(new Date('2026-11-29T01:59:00Z')), true); // Sat 8:59 PM ET
-  assert.equal(inShabbos(new Date('2026-11-29T02:00:00Z')), false); // Sat 9 PM ET
-  const fri = Date.parse('2026-11-27T17:55:00Z'); // Fri 12:55 PM ET: the 30 minute deadline falls inside Shabbos
+// No Shabbos lock (Eric, Dec 12 2026 8:59 PM ET: "Lift the whole thing").
+test('an answer Friday afternoon is re-woken on time, Saturday included', async () => {
+  const fri = Date.parse('2026-11-27T17:55:00Z'); // Fri 12:55 PM ET
   const e = setup({ decisions: [card('c1')], asks: [answer('c1', fri)] });
   await e.run(fri + ACT_RETRY_MS);
-  await e.run(Date.parse('2026-11-28T18:00:00Z'));
-  assert.equal(e.sent.length, 0);
-  await e.run(Date.parse('2026-11-29T02:01:00Z'));
   assert.equal(e.sent.length, 1);
 });
 

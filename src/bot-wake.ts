@@ -42,25 +42,11 @@ export { NOTICE_TAIL };
 
 const ZONE = 'America/New_York';
 
-/** Friday 1 PM ET through Saturday 9 PM ET. */
-export function inShabbos(d: Date): boolean {
-  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: ZONE, weekday: 'short', hour: 'numeric', hourCycle: 'h23' }).formatToParts(d).map((p) => [p.type, p.value]));
-  const h = Number(parts.hour);
-  return (parts.weekday === 'Fri' && h >= 13) || (parts.weekday === 'Sat' && h < 21);
-}
+// No Shabbos lock anywhere on the board: Eric keeps Shabbos and won't be around for those 25 hours, but nothing is gated or held for it
+// (Eric, board card eggbot-shabbos-window-and-guards, Dec 12 2026 8:59 PM ET: "Lift the whole thing").
 
 /** "9:05 PM ET", the way every time is shown to Eric. */
 export const etTime = (d: Date): string => `${new Intl.DateTimeFormat('en-US', { timeZone: ZONE, hour: 'numeric', minute: '2-digit' }).format(d)} ET`;
-
-/** The first moment at or after `d` when nothing is held back by Shabbos. */
-export function afterShabbos(d: Date): Date {
-  let t = d.getTime();
-  while (inShabbos(new Date(t))) t += 15 * 60_000;
-  return new Date(t);
-}
-
-/** 'shabbos' from Friday 1 PM to Saturday 9 PM ET: nothing runs, nothing is read. */
-export const shabbosGate = (now: Date): 'shabbos' | undefined => (inShabbos(now) ? 'shabbos' : undefined);
 
 /** Sends through the bot named in the payload's to_bot, on its own webhook only: with no webhook nothing is sent and it never falls back to Grok Bot's. */
 export function makeBotSend<P extends Record<string, any>>(db: DatabaseSync, opts: DeliverOpts = {}): (payload: P) => Promise<boolean> {

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { emit } from './telemetry.ts';
 import { lastAbCallAt, BUSY_WINDOW_MS } from './bot-activity.ts';
-import { inShabbos, wakeBot, NOTICE_TAIL, etTime, type WakeEntry } from './bot-wake.ts';
+import { wakeBot, NOTICE_TAIL, etTime, type WakeEntry } from './bot-wake.ts';
 import { itemKey as makeItemKey } from './item-keys.ts';
 import { blockerPlaceholderId } from './pr-comment-card.ts';
 import { openCardIds, writeCard } from './card-write.ts';
@@ -38,7 +38,6 @@ import { afterReady, requestTierReviewers } from './pr-ready-steps.ts';
 //      one ordinary merge through dev-merge-loop.sh --merge-one. Both run in the background (src/work-jobs.ts) and are verified on GitHub; Engineer
 //      is woken only when the script fails, Pint still fails at the pushed head, or the merge has a real conflict (then with --resolve <branch>).
 // Every transition is a work_transitions row and a telemetry event (source 'work'); script operations are 'automation' events (telemetry J).
-// Nothing runs from Friday 1 PM to Saturday 9 PM ET (inShabbos): observation still happens, dispatches and GitHub writes wait.
 
 type Json = Record<string, any>;
 
@@ -372,7 +371,7 @@ export type PrWorkDeps = {
 };
 
 /** ops/pint-fix exit codes (eric-skills ops/pint-fix header). */
-const PINT_EXIT: Record<number, string> = { 2: 'usage', 3: 'refused (not his open PR at this head, or Shabbos)', 4: 'Pint errored', 5: 'Pint changed nothing', 6: 'the local mini-CI failed after Pint', 7: 'the approval or push was refused' };
+const PINT_EXIT: Record<number, string> = { 2: 'usage', 3: 'refused (not his open PR at this head)', 4: 'Pint errored', 5: 'Pint changed nothing', 6: 'the local mini-CI failed after Pint', 7: 'the approval or push was refused' };
 
 const blkKey = (pr: string, kind: string, extId: string) => makeItemKey('blk', `${pr.replace('#', '/')}:${kind}:${extId}`);
 
@@ -417,7 +416,7 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
   const pr = `${ref.repo}#${ref.number}`;
   const sha = String(data?.headRefOid ?? '') || null;
   const branch = String(data?.headRefName ?? '');
-  const quiet = inShabbos(now) || !!deps.dryRun || !!deps.seedPass;
+  const quiet = !!deps.dryRun || !!deps.seedPass;
   const ci = ciState(data);
   const contexts = contextsOf(data);
   const byName = (name: string) => contexts.find((c) => (c?.__typename === 'StatusContext' ? c.context : c?.name) === name);
@@ -778,7 +777,6 @@ export async function reconcileReviewWork(db: DatabaseSync, repo: string, reques
   ensureWorkLedger(db);
   const at = now.toISOString();
   const out = { dispatched: [] as string[], resolved: [] as string[] };
-  const quiet = inShabbos(now);
   applyEscalationAnswers(db, at);
   const records = deps.qaRecords ?? (() => []);
   const drafted = (deps.drafted ?? (() => new Set<number>()))();
@@ -806,8 +804,7 @@ export async function reconcileReviewWork(db: DatabaseSync, repo: string, reques
     else if (verdict === 'approve') {
       // QA already passed this head. The request is addressed to Eric, so QA can never clear it on GitHub: the board puts the review-ready card to him
       // itself (never back to QA, never an escalation) and hands the item over.
-      if (quiet) waiting = 'quiet_hours';
-      else { const r = raiseReadyCard(db, p, now); card = 'id' in r ? r.id : null; waiting = 'waiting' in r ? r.waiting : null; }
+      const r = raiseReadyCard(db, p, now); card = 'id' in r ? r.id : null; waiting = 'waiting' in r ? r.waiting : null;
     }
     else if (verdict) waiting = 'author_addressing';
     else need = 'review';
@@ -829,8 +826,8 @@ export async function reconcileReviewWork(db: DatabaseSync, repo: string, reques
     const dec = decideWork({ now: now.getTime(), activeTarget: t.active, dispatchedAt, leaseUntil, lastCall: (deps.lastCall ?? ((b) => lastAbCallAt(b)))('QA'), claudeRunning: false, waitingOn: null, cardOpen: false, attempts,
       nextTryAt: w.next_try_at ? Date.parse(w.next_try_at) : leaseUntil !== null ? leaseUntil + REDISPATCH_BACKOFF_MS[0] : null });
     setWork(db, id, { state: dec.state, waiting_on: dec.waiting_on, attempts }, `${need}:${dec.reason}`, at);
-    if (dec.action === 'escalate' && !quiet) escalateWork(db, 'QA', [getWork(db, id)!], now, 'review requests QA did not pick up');
-    else if (dec.action === 'dispatch' && !quiet) {
+    if (dec.action === 'escalate') escalateWork(db, 'QA', [getWork(db, id)!], now, 'review requests QA did not pick up');
+    else if (dec.action === 'dispatch') {
       // recovered: the normal watch never woke QA for this request
       due.push({ w: getWork(db, id)!, reason: `${need}:${dec.reason}`, recovered: dispatchedAt === null, need, entry: { key, kind: 'review_request', ref: `${pr} review request, no QA review at ${p.sha.slice(0, 7)}: review it ${p.url}`, label: `#${p.number} review`, pr, sha: p.sha, link: p.url } });
     }

@@ -186,16 +186,14 @@ test('a refused send keeps the events pending and the next pass retries them; no
   assert.equal(e.sent.length, 2);
 });
 
-test('nothing is read or sent from Friday 1 PM to Saturday 9 PM ET; the events go out in one wake after', async () => {
+// No Shabbos lock (Eric, Dec 12 2026 8:59 PM ET: "Lift the whole thing").
+test('Friday afternoon and Saturday are read and sent like any day', async () => {
   const e = setup();
   const fri = Date.parse('2026-11-27T17:30:00.000Z') - T0; // Friday 12:30 PM ET
   await e.run(fri);
   e.set(pr({ comments: [comment(1)] }));
-  const during = await e.run(Date.parse('2026-11-28T15:00:00.000Z') - T0); // Saturday 10 AM ET
-  assert.equal(during.skipped, 'shabbos');
-  assert.equal(e.reads(), 1);
-  assert.equal(e.sent.length, 0);
-  await e.run(Date.parse('2026-11-29T02:30:00.000Z') - T0); // Saturday 9:30 PM ET
+  await e.run(Date.parse('2026-11-28T15:00:00.000Z') - T0); // Saturday 10 AM ET
+  assert.equal(e.reads(), 2);
   assert.equal(e.sent.length, 1);
 });
 

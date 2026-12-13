@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { DeliverOpts } from './deliver.ts';
-import { makeBotSend, NOTICE_TAIL, shabbosGate, wakeBot, type WakeEntry } from './bot-wake.ts';
+import { makeBotSend, NOTICE_TAIL, wakeBot, type WakeEntry } from './bot-wake.ts';
 import { tx } from './board.ts';
 import { loadDbPath, loadReviewPushConfig, type ReviewPushConfig } from './config.ts';
 import { allPosts } from './bot-posts.ts';
@@ -14,7 +14,7 @@ import { DEFAULT_TELEMETRY_DB, prOf } from './telemetry.ts';
 
 // Wakes QA (event pr.opened) once each time one of Eric's PRs opens, draft or not: his own and the ones he took over (src/pr-authors.json).
 // - Same machinery as the QA push watch (src/review-push-watch.ts): an act wake through QA's own webhook (wakeBot), the same config
-//   (repo, QA agent id, interval), the same Shabbos gate and poller. Reads GitHub only (`gh pr list --author`, one call per author).
+//   (repo, QA agent id, interval), the same poller. Reads GitHub only (`gh pr list --author`, one call per author).
 // - One wake per PR, opens and catch-up alike: one batched wake of 24 PRs reached QA cut off after #2328, the rest without title, draft or base (QA, Dec 9 2026 5:05 PM ET).
 //   Each PR's ledger row is written in its own wake's delivery transaction; the first failed send stops the pass and the rest retry next tick.
 // - pr_opened_seen holds each PR's state: 'open' while GitHub lists it, 'closed' once it is gone. A PR with no row, or a closed one that is listed again (a reopen),
@@ -51,7 +51,7 @@ export type HasProof = (repoFull: string, pr: number, head: string) => Promise<b
 /** The head commit's time (ISO), or null when GitHub could not say. */
 export type HeadAt = (repoFull: string, head: string) => Promise<string | null>;
 export type OpenedDeps = { gh?: Gh; send: OpenedSend; now?: () => Date; config?: ReviewPushConfig; hasProof?: HasProof; dryRun?: boolean };
-export type OpenedResult = { skipped?: 'shabbos'; seen: number; seeding: boolean; woke: OpenedPr[]; closed: number; failed: number; delivered: boolean };
+export type OpenedResult = { seen: number; seeding: boolean; woke: OpenedPr[]; closed: number; failed: number; delivered: boolean };
 
 const LIMIT = 100;
 const defaultGh: Gh = (args) => ghRun(args, 'pr-opened-watch', 'pr list');
@@ -114,8 +114,6 @@ export async function runPrOpenedWatch(db: DatabaseSync | null, deps: OpenedDeps
   const gh = deps.gh ?? defaultGh;
   const now = (deps.now ?? (() => new Date()))();
   const result: OpenedResult = { seen: 0, seeding: false, woke: [], closed: 0, failed: 0, delivered: false };
-  const skipped = shabbosGate(now);
-  if (skipped) return { ...result, skipped };
   const at = now.toISOString();
   const repoName = cfg.repo.split('/').pop()!;
 
@@ -206,7 +204,6 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const records = (repoFull: string, pr: number) => { try { return (tel?.prepare('SELECT sha FROM qa_reviews WHERE repo = ? AND pr = ? GROUP BY sha').all(repoFull, pr) ?? []) as { sha: string }[]; } catch { return []; } };
   const cfg = loadReviewPushConfig();
   const r = await runPrOpenedWatch(db, { config: cfg, dryRun: true, send: async () => false, hasProof: qaProofOf(db, headAtOf(defaultGh), records) });
-  if (r.skipped) console.log(`quiet hours (${r.skipped}): nothing would run`);
   console.log(`${r.seen} open PR(s) of ${cfg.login}'s${r.seeding ? ' (first run: open PRs with no QA proof would wake QA)' : ''}`);
   for (const p of r.woke) console.log(`WAKE QA  #${p.number} [${p.reason}${p.draft ? ', draft' : ''}] ${p.title}\n         ${p.url}\n         head=${p.head_sha} base=${p.base} author=${p.author}`);
   if (!r.woke.length) console.log('nothing would wake QA');

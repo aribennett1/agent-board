@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { DeliverOpts } from './deliver.ts';
-import { makeBotSend, NOTICE_TAIL, shabbosGate, wakeBot, type WakeEntry } from './bot-wake.ts';
+import { makeBotSend, NOTICE_TAIL, wakeBot, type WakeEntry } from './bot-wake.ts';
 import { tx } from './board.ts';
 import { loadDbPath, loadReviewPushConfig, type ReviewPushConfig } from './config.ts';
 import { emit } from './telemetry.ts';
@@ -44,7 +44,7 @@ export type Hide = (repoName: string, pr: number, sha: string) => Promise<string
 /** Retires the drafted review of repoName#pr, whose PR is no longer open (src/review-stale-drafts.ts). */
 export type Retire = (repoName: string, pr: number, state: 'merged' | 'closed') => Promise<unknown>;
 export type PushDeps = { gh?: Gh; hide?: Hide; retire?: Retire; send: PushSend; now?: () => Date; config?: ReviewPushConfig; dryRun?: boolean; work?: ReviewWorkDeps | false };
-export type PushResult = { skipped?: 'shabbos'; seen: number; requested?: { number: number; url: string; title: string; sha: string }[]; review_work?: { dispatched: string[]; resolved: string[] }; woke: PushPr[]; merged: PushPr[]; reviewed: PushPr[]; retired: { number: number; state: 'merged' | 'closed' }[]; failed: number; delivered: boolean };
+export type PushResult = { seen: number; requested?: { number: number; url: string; title: string; sha: string }[]; review_work?: { dispatched: string[]; resolved: string[] }; woke: PushPr[]; merged: PushPr[]; reviewed: PushPr[]; retired: { number: number; state: 'merged' | 'closed' }[]; failed: number; delivered: boolean };
 
 const defaultGh: Gh = (args) => ghRun(args, 'review-push-watch', args[0] === 'api' ? 'api compare' : 'pr list');
 
@@ -116,7 +116,7 @@ const messageText = (prs: PushPr[]) => `New commits on ${prs.length} PR(s) you a
 export async function runReviewPushWatch(db: DatabaseSync | null, deps: PushDeps): Promise<PushResult> {
   const result = await runPushPass(db, deps);
   // An injected gh (tests) runs coverage only when the test asks for it (deps.work).
-  if (!db || deps.dryRun || deps.work === false || (deps.gh && !deps.work) || result.skipped || !result.requested) return result;
+  if (!db || deps.dryRun || deps.work === false || (deps.gh && !deps.work) || !result.requested) return result;
   try {
     const cfg = deps.config ?? loadReviewPushConfig();
     const repoName = cfg.repo.split('/').pop()!;
@@ -134,8 +134,6 @@ async function runPushPass(db: DatabaseSync | null, deps: PushDeps): Promise<Pus
   const gh = deps.gh ?? defaultGh;
   const now = (deps.now ?? (() => new Date()))();
   const result: PushResult = { seen: 0, woke: [], merged: [], reviewed: [], retired: [], failed: 0, delivered: false };
-  const skipped = shabbosGate(now);
-  if (skipped) return { ...result, skipped };
   const at = now.toISOString();
   const repoName = cfg.repo.split('/').pop()!;
 
@@ -249,8 +247,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   } catch { /* no ledger yet: every PR is a first look */ }
   const cfg = loadReviewPushConfig();
   const r = await runReviewPushWatch(db, { config: cfg, dryRun: true, send: async () => false });
-  if (r.skipped) console.log(`quiet hours (${r.skipped}): nothing would run`);
-  else if (r.failed && !r.seen) console.log('gh failed: see error above');
+  if (r.failed && !r.seen) console.log('gh failed: see error above');
   console.log(`${r.seen} PR(s) in scope (asked to review or has reviewed) on ${cfg.repo} for ${cfg.login}`);
   for (const p of r.woke) console.log(`WAKE QA  #${p.number} ${p.title}\n         ${p.url}\n         prev=${p.prev_sha ?? 'null'} new=${p.new_sha}`);
   for (const p of r.merged) console.log(`SKIP     #${p.number} ${p.title} (base-merge only) prev=${p.prev_sha} new=${p.new_sha}`);

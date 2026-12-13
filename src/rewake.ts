@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { askTarget } from './context.ts';
 import { hydrateRows } from './review-rows.ts';
 import { deliverToBot, type DeliverOpts } from './deliver.ts';
-import { afterShabbos, etTime, inShabbos, NOTICE_TAIL, recordWakeTarget, wakeBot, type WakeItem, type WakeKind, type WakeTarget } from './bot-wake.ts';
+import { etTime, NOTICE_TAIL, recordWakeTarget, wakeBot, type WakeItem, type WakeKind, type WakeTarget } from './bot-wake.ts';
 import { cardNamesComment, namesComment, placeholderId } from './pr-comment-card.ts';
 import { forgetClosedCard, openCard, openCardIds, settleCards, writeCard } from './card-write.ts';
 import { alertNoWakeLink, noWakeLinkCardId } from './wake-alert.ts';
@@ -112,8 +112,6 @@ export type BotRewakePayload = {
 };
 
 export type RewakeSend = (payload: RewakePayload | BotRewakePayload) => Promise<boolean>;
-
-export { inShabbos };
 
 const clip = (s: unknown, n = TEXT_CLIP) => {
   const t = String(s ?? '').replace(/\s+/g, ' ').trim();
@@ -425,7 +423,7 @@ async function attemptMany(db: DatabaseSync, b: Json, now: Date, send: RewakeSen
     failLine: `rewake: ${bot}'s webhook did not accept reminder ${n} of ${maxRetries()} on ${group.length} items`,
   });
   const every = Math.min(...group.map((g) => backoffMs(g.t.wake_kind, g.n)));
-  const next = group.some((g) => g.n < maxRetries()) ? `Next retry about ${etTime(afterShabbos(new Date(now.getTime() + every)))}.` : 'Last try.';
+  const next = group.some((g) => g.n < maxRetries()) ? `Next retry about ${etTime(new Date(now.getTime() + every))}.` : 'Last try.';
   const mins = Math.round(every / 60_000);
   const text = ok
     ? `${missLine(bot, mins, state).replace('the item', 'these items')} Woke it again on ${group.length} items: ${what}${count}. ${next} Nothing needed from you. ${NOTICE_TAIL}`
@@ -452,7 +450,7 @@ async function attempt(db: DatabaseSync, b: Json, now: Date, send: RewakeSend, t
     failLine: `rewake: ${t.bot}'s webhook did not accept reminder ${n} of ${maxRetries()} on ${t.label}`,
   });
   const every = backoffMs(t.wake_kind, n);
-  const next = n < maxRetries() ? `Next retry about ${etTime(afterShabbos(new Date(now.getTime() + every)))}.` : 'Last try.';
+  const next = n < maxRetries() ? `Next retry about ${etTime(new Date(now.getTime() + every))}.` : 'Last try.';
   const said = asks.length ? ` (you said "${clip(asks.map((a) => a.text).join(' / '), 200)}")` : '';
   const what = `${t.label}${said}`;
   const mins = Math.round(every / 60_000);
@@ -661,7 +659,7 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
     if (acted) { endTarget(db, t, 'acted', at); continue; }
     if (pausedBot(db, t.bot)) continue; // a paused bot: no reminder, no stuck or unresponsive card, no retry used
     const dueAt = Date.parse(t.woken_at) + backoffMs(t.wake_kind, t.retries);
-    if (inShabbos(now) || now.getTime() < dueAt) continue;
+    if (now.getTime() < dueAt) continue;
     if (!legacyRewake() && ledgerOwned(t.item_key)) { endTarget(db, t, 'gave-up', at); releaseNotice(db, t.notification_id, at); continue; }
     // Busy right now (an ab call in the last 10 minutes): hold and check again next tick (legacy: at most MAX_BUSY_HOLD_MS).
     if (stateOf(t) === 'busy' && (!legacyRewake() || now.getTime() - dueAt < MAX_BUSY_HOLD_MS)) continue;
@@ -721,7 +719,6 @@ export async function runRewakes(db: DatabaseSync, now: Date, send: RewakeSend):
     if (handledAfter(db, b, a, it, bot, a.at)) { final(db, a.id, bot, it.key, 'handled', at); continue; }
     if (isClosed(db, b, a, it)) { final(db, a.id, bot, it.key, 'closed', at); continue; }
     if (pausedBot(db, bot)) continue; // picked up after the bot is unpaused
-    if (inShabbos(now)) continue;
     const k = `${bot}\u0000${it.key}`;
     const g = due.get(k) ?? { bot, it, asks: [] };
     g.asks.push(a);
