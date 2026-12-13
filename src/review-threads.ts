@@ -5,7 +5,7 @@
 //   replies (#discussion_r<id>) get here; a top-level PR comment has no thread. Never throws: the reply is on GitHub already, so a failed resolve is
 //   an outcome to record, never a reason to post the reply again. Used by src/github-post.ts and src/review-auto-post.ts.
 // - listReviewThreads: every thread with its comments' ids and authors, paginated; src/rereview.ts reads it to see whether a reviewer's threads are all resolved.
-// The mutation goes through ghWrite with its body on stdin, so it carries the gh-guard nonce (eric-skills hooks/bin/gh-guard guards resolveReviewThread).
+// The mutation goes through ghWrite with its body on stdin. gh-guard does not guard resolving (QA resolves threads Eric opened once fixed, Nov 26 2026).
 // eric-skills hooks/bin/reply-inline does the same for its own replies.
 
 import { errText } from './gh.ts';

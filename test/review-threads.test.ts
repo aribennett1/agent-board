@@ -80,7 +80,7 @@ test('resolveReplyThread resolves the thread holding the comment on an own PR, a
   assert.deepEqual(r, { resolved: true, thread_id: 'T3' });
   assert.equal(g.reads().length, 2, 'the second page was read');
   assert.equal(g.resolves().length, 1);
-  assert.deepEqual(g.resolves()[0].args, ['api', 'graphql', '--input', '-'], 'the mutation body is on stdin, so ghWrite mints the gh-guard nonce');
+  assert.deepEqual(g.resolves()[0].args, ['api', 'graphql', '--input', '-'], 'the mutation body is on stdin, never on argv');
   assert.match(JSON.parse(g.resolves()[0].input!).query, /resolveReviewThread/);
 });
 
