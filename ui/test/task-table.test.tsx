@@ -2,7 +2,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { nudgePrompt, nextText, TaskTable, titleAfterRef } from "../src/TaskTable";
-import { INFLIGHT_DEFAULT, INFLIGHT_KEY } from "../src/inflightHeight";
+import { INFLIGHT_KEY } from "../src/inflightHeight";
 import type { TaskRow } from "../src/data/types";
 
 // jsdom has no PointerEvent; stand one up on MouseEvent (as in sidebar-resize.test.tsx).
@@ -14,11 +14,11 @@ if (typeof window.PointerEvent === "undefined") {
   window.PointerEvent = PointerEventPolyfill as unknown as typeof PointerEvent;
 }
 
-// jsdom lays nothing out: report the table as CONTENT tall and the band's chrome as 60px.
+// jsdom lays nothing out: report the drawer body (table, work box, idle line) as CONTENT tall and the band's chrome as 60px.
 const CONTENT = 300;
 Object.defineProperty(HTMLElement.prototype, "offsetHeight", {
   configurable: true,
-  get(this: HTMLElement) { return this.tagName === "TABLE" ? CONTENT : this.classList.contains("inflight") ? 60 : 0; },
+  get(this: HTMLElement) { return this.classList.contains("inflight-body") ? CONTENT : this.classList.contains("inflight") ? 60 : 0; },
 });
 
 beforeEach(() => {
@@ -146,7 +146,7 @@ describe("TaskTable", () => {
   });
 
   describe("resize handle", () => {
-    const handle = () => screen.getByRole("separator", { name: "Resize In flight table" });
+    const handle = () => screen.getByRole("separator", { name: "Resize In flight" });
     const scroll = () => document.querySelector<HTMLElement>(".tasks-scroll");
     const ptr = (type: string, clientY: number) => act(() => {
       handle().dispatchEvent(new PointerEvent(type, { pointerId: 1, button: 0, clientY, bubbles: true, cancelable: true }));
@@ -154,10 +154,10 @@ describe("TaskTable", () => {
     const drag = (from: number, to: number) => { ptr("pointerdown", from); ptr("pointermove", to); ptr("pointerup", to); };
     const stored = () => JSON.parse(window.localStorage.getItem(INFLIGHT_KEY)!);
 
-    it("has an accessible horizontal separator and starts at the default, clamped to content", () => {
+    it("has an accessible horizontal separator and starts at the default (half the viewport), clamped to content", () => {
       render(<TaskTable rows={rows} now={NOW} />);
       expect(handle().getAttribute("aria-orientation")).toBe("horizontal");
-      expect(scroll()!.style.height).toBe(`${Math.min(INFLIGHT_DEFAULT, CONTENT)}px`);
+      expect(scroll()!.style.maxHeight).toBe(`${CONTENT}px`);
     });
 
     it("drag up collapses to the header line (handle stays, key still works); drag down grows, clamped to content", () => {
@@ -173,9 +173,9 @@ describe("TaskTable", () => {
       fireEvent.click(screen.getByRole("button", { name: "Got it" }));
 
       drag(0, 100);
-      expect(scroll()!.style.height).toBe("100px");
+      expect(scroll()!.style.maxHeight).toBe("100px");
       drag(100, 5000);
-      expect(scroll()!.style.height).toBe(`${CONTENT}px`);
+      expect(scroll()!.style.maxHeight).toBe(`${CONTENT}px`);
     });
 
     it("sets ns-resize and is-resizing while dragging, then restores", () => {
@@ -188,10 +188,17 @@ describe("TaskTable", () => {
       expect(document.body.style.cursor).toBe("");
     });
 
+    it("defaults to half the viewport when the content is taller", () => {
+      Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: 400 });
+      render(<TaskTable rows={rows} now={NOW} />);
+      expect(scroll()!.style.maxHeight).toBe("200px");
+    });
+
     it("caps at what the viewport leaves", () => {
       Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: 300 });
+      window.localStorage.setItem(INFLIGHT_KEY, JSON.stringify({ height: 5000, last: 5000 }));
       render(<TaskTable rows={rows} now={NOW} />);
-      expect(scroll()!.style.height).toBe(`${300 - 60 - 8 - 80}px`);
+      expect(scroll()!.style.maxHeight).toBe(`${300 - 60 - 8 - 80}px`);
     });
 
     it("saves only on pointer-up and restores on remount", () => {
@@ -200,30 +207,36 @@ describe("TaskTable", () => {
       ptr("pointermove", 400);
       expect(window.localStorage.getItem(INFLIGHT_KEY)).toBeNull();
       ptr("pointerup", 400);
-      const h = parseInt(scroll()!.style.height);
+      const h = parseInt(scroll()!.style.maxHeight);
       expect(stored()).toEqual({ height: h, last: h });
       first.unmount();
       render(<TaskTable rows={rows} now={NOW} />);
-      expect(scroll()!.style.height).toBe(`${h}px`);
+      expect(scroll()!.style.maxHeight).toBe(`${h}px`);
     });
 
-    it("double-click toggles collapsed and the last height", () => {
+    it("double-click resets a dragged height to the default", () => {
       window.localStorage.setItem(INFLIGHT_KEY, JSON.stringify({ height: 150, last: 150 }));
       render(<TaskTable rows={rows} now={NOW} />);
+      expect(scroll()!.style.maxHeight).toBe("150px");
       fireEvent.doubleClick(handle());
-      expect(scroll()).toBeNull();
-      expect(stored()).toEqual({ height: 0, last: 150 });
-      fireEvent.doubleClick(handle());
-      expect(scroll()!.style.height).toBe("150px");
-      expect(stored()).toEqual({ height: 150, last: 150 });
+      expect(scroll()!.style.maxHeight).toBe(`${CONTENT}px`);
+      expect(stored()).toEqual({ height: null, last: 150 });
     });
 
-    it("double-click from collapsed with no last uses the default", () => {
+    it("double-click from collapsed reopens at the default", () => {
       window.localStorage.setItem(INFLIGHT_KEY, JSON.stringify({ height: 0, last: null }));
       render(<TaskTable rows={rows} now={NOW} />);
       expect(scroll()).toBeNull();
       fireEvent.doubleClick(handle());
-      expect(scroll()!.style.height).toBe(`${Math.min(INFLIGHT_DEFAULT, CONTENT)}px`);
+      expect(scroll()!.style.maxHeight).toBe(`${CONTENT}px`);
+    });
+
+    it("the work box and idle line scroll inside the drawer with the table", () => {
+      const handedBot = { bot: "Engineer", handed: [{ repo: "rows-backend", pr: 2328, label: "#2328", link: "https://example.com/pull/2328", woken_at: iso(19), waiting_on: { text: "needs 1 human approval", since: iso(19) } }] };
+      render(<TaskTable rows={[]} idle={["dr eggbot"]} bots={[handedBot as never]} now={NOW} />);
+      const body = scroll()!.querySelector<HTMLElement>(".inflight-body")!;
+      expect(body.querySelector(".work-box")).toBeTruthy();
+      expect(within(body).getByText("Idle")).toBeTruthy();
     });
   });
   describe("Nudge box", () => {

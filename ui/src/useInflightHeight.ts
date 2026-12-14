@@ -1,19 +1,20 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
-import { clampInflight, INFLIGHT_DEFAULT, loadInflight, maxInflight, saveInflight, type InflightSaved } from "./inflightHeight";
+import { clampInflight, defaultInflight, loadInflight, maxInflight, saveInflight, type InflightSaved } from "./inflightHeight";
 
 const dragOn = (on: boolean) => {
   document.body.style.userSelect = on ? "none" : "";
   document.body.style.cursor = on ? "ns-resize" : "";
 };
 
-// Drag/resize state for the .inflight band. `section` is the band's element; the hook measures the table inside it.
+// Drag/resize state for the .inflight band. `section` is the band's element; the hook measures .inflight-body (table, work box, idle line).
+// No saved height = the default (defaultInflight); double-click goes back to it.
 export function useInflightHeight(section: RefObject<HTMLElement | null>) {
   const [saved, setSaved] = useState<InflightSaved>(() => loadInflight(window.localStorage));
   const [max, setMax] = useState(Infinity);
   const [dragging, setDragging] = useState(false);
   const drag = useRef<{ pointerId: number; startY: number; startHeight: number } | null>(null);
 
-  const height = clampInflight(saved.height ?? INFLIGHT_DEFAULT, max);
+  const height = clampInflight(saved.height ?? defaultInflight(window.innerHeight), max);
   const ref = useRef({ saved, height, max });
   ref.current = { saved, height, max };
 
@@ -21,8 +22,8 @@ export function useInflightHeight(section: RefObject<HTMLElement | null>) {
     const el = section.current;
     if (!el) return;
     const scroll = el.querySelector<HTMLElement>(".tasks-scroll");
-    const table = scroll?.querySelector<HTMLElement>("table");
-    setMax(maxInflight(table?.offsetHeight ?? 0, window.innerHeight, el.offsetHeight - (scroll?.offsetHeight ?? 0)));
+    const body = scroll?.querySelector<HTMLElement>(".inflight-body");
+    setMax(maxInflight(body?.offsetHeight ?? 0, window.innerHeight, el.offsetHeight - (scroll?.offsetHeight ?? 0)));
   }, [section]);
   useLayoutEffect(measure); // after every render, so max tracks the row count
   useEffect(() => {
@@ -63,7 +64,9 @@ export function useInflightHeight(section: RefObject<HTMLElement | null>) {
   }, []);
 
   const onDoubleClick = useCallback(() => {
-    apply(ref.current.height > 0 ? 0 : ref.current.saved.last || INFLIGHT_DEFAULT, true);
+    const s = { height: null, last: ref.current.saved.last };
+    setSaved(s);
+    saveInflight(s, window.localStorage);
   }, []);
 
   return { height, dragging, onPointerDown, onPointerMove, onPointerUp: endDrag, onPointerCancel: endDrag, onDoubleClick };

@@ -3666,6 +3666,7 @@ body.has-offline-banner { padding-top: 34px; }
 .task-key li { display: flex; align-items: center; gap: 8px; }
 .task-key-ok { padding: 3px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2); color: var(--text); font-size: 12px; cursor: pointer; }
 .tasks-scroll { overflow-y: auto; overflow-x: hidden; }
+.inflight-body { display: flow-root; }
 table.tasks { width: 100%; border-collapse: collapse; table-layout: fixed; }
 table.tasks th { position: sticky; top: 0; z-index: 1; background: var(--header); color: var(--quiet); font-weight: 500; text-align: left; font-size: 10px; text-transform: uppercase; letter-spacing: .04em; padding: 4px 10px 5px 0; border-bottom: 1px solid var(--border); }
 table.tasks th.icon, table.tasks td.icon { width: 28px; padding-right: 4px; text-align: center; }

@@ -109,9 +109,10 @@ export function TaskTable({ rows = [], idle = [], bots = [], phpCheck, now = Dat
         </HelpKey>
         <span className="inflight-sub">{rows.length ? `${active} active · ${rows.length - active} just finished` : "Nothing in flight"}</span>
       </div>
-      {rows.length > 0 && rz.height > 0 && (
-        <div className="tasks-scroll" style={{ height: rz.height }}>
-          <table className="tasks">
+      {rz.height > 0 && (
+        <div className="tasks-scroll" style={{ maxHeight: rz.height }}>
+          <div className="inflight-body">
+          {rows.length > 0 && <table className="tasks">
             <thead>
               <tr>{COLS.map(([c, t]) => <th key={t} className={c} scope="col">{c === "icon" ? <span className="visually">{t}</span> : t}</th>)}</tr>
             </thead>
@@ -143,21 +144,22 @@ export function TaskTable({ rows = [], idle = [], bots = [], phpCheck, now = Dat
                 );
               })}
             </tbody>
-          </table>
-        </div>
-      )}
-      <WorkBox bots={bots} queue={phpCheck} now={now} />
-      {idle.length > 0 && rz.height > 0 && (
-        <div className="idle-line">
-          <span className="label">Idle</span>
-          {idle.map((b) => <span key={b} className={botPillClass(b)}>{b}</span>)}
+          </table>}
+          <WorkBox bots={bots} queue={phpCheck} now={now} />
+          {idle.length > 0 && (
+            <div className="idle-line">
+              <span className="label">Idle</span>
+              {idle.map((b) => <span key={b} className={botPillClass(b)}>{b}</span>)}
+            </div>
+          )}
+          </div>
         </div>
       )}
       <div
         className="inflight-resize"
         role="separator"
         aria-orientation="horizontal"
-        aria-label="Resize In flight table"
+        aria-label="Resize In flight"
         onPointerDown={rz.onPointerDown}
         onPointerMove={rz.onPointerMove}
         onPointerUp={rz.onPointerUp}
