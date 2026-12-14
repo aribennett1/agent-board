@@ -307,7 +307,11 @@ CREATE TABLE IF NOT EXISTS wake_targets (
   item_ref TEXT,
   -- A PR comment or review item: its GitHub id, and the PR head SHA when the bot was woken (a new commit is proof).
   comment_id TEXT,
-  branch_sha_at_wake TEXT
+  branch_sha_at_wake TEXT,
+  -- The last re-wake (src/rewake.ts): a real change on the item after it lets the board re-wake once more.
+  rewoken_at TEXT,
+  -- Why the board stopped waking (an escalated target), e.g. 'no change after re-wake'.
+  cause TEXT
 );
 
 -- What the PR watcher (src/pr-watch.ts) has seen on Eric's open PRs: one row per review comment, review, issue comment or failed check.
@@ -590,11 +594,14 @@ CREATE TABLE IF NOT EXISTS message_approvals (
   UNIQUE (card_id, content_sha256)
 );
 
--- Identical context reads within one bot invocation get the unchanged response (sec. 13; src/context-reads.ts).
+-- Reads that get the unchanged response (sec. 13; src/context-reads.ts). invocation_id is the memo key: bot:<name> for ab context,
+-- session:<id> for help / rules / schema. bot and session_id record who made the call.
 CREATE TABLE IF NOT EXISTS context_reads (
   invocation_id TEXT NOT NULL,
   args_sha256 TEXT NOT NULL,
   rev TEXT NOT NULL,
   at TEXT NOT NULL,
+  bot TEXT,
+  session_id TEXT,
   PRIMARY KEY (invocation_id, args_sha256)
 );

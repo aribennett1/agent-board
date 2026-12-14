@@ -119,13 +119,13 @@ test('ab build push (a routine Push/Hold card) is refused as push_card_retired',
   assert.match(r.stdout + r.stderr, /push_card_retired/);
 });
 
-test('ab context: the same read again in one invocation at the same rev prints only the unchanged line; --fresh or another invocation prints it', () => {
+test('ab context: the same bot reading the same view again, in this run or a later one, prints only the unchanged line; --fresh prints it', () => {
   const db = join(dir(), 'b.db');
-  const ctx = (rid: string, ...more: string[]) => ab(db, ['context', '--bot', 'Engineer', ...more], { CURSOR_REQUEST_ID: rid });
+  const ctx = (rid: string, ...more: string[]) => ab(db, ['context', '--bot', 'Engineer', ...more], { CURSOR_REQUEST_ID: rid, CURSOR_CONVERSATION_ID: undefined } as any);
   const first = ctx('req-a');
   assert.equal(first.status, 0, first.stderr);
-  assert.doesNotMatch(first.stdout, /You already read this view/);
-  assert.match(ctx('req-a').stdout, /unchanged since rev .*You already read this view in this run/);
-  assert.doesNotMatch(ctx('req-a', '--fresh').stdout, /You already read this view/);
-  assert.doesNotMatch(ctx('req-b').stdout, /You already read this view/);
+  assert.doesNotMatch(first.stdout, /Same view as your last/);
+  assert.match(ctx('req-a').stdout, /unchanged since rev .*Same view as your last ab context read/);
+  assert.doesNotMatch(ctx('req-a', '--fresh').stdout, /Same view as your last/);
+  assert.match(ctx('req-b').stdout, /unchanged since rev /, 'a later run of the same bot: its view did not move');
 });

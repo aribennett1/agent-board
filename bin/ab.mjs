@@ -276,8 +276,9 @@
 //                                                      messages to it (unread first, marked NEW). Read this at the start of every run.
 //                                                      Every response is at most 24 KB: a longer one ends with the --page N to read
 //                                                      next. It ends with "rev <id>"; --since <that rev> prints only "unchanged" when
-//                                                      nothing changed. Without --since it always prints the view (a new session or a
-//                                                      reset context gets everything). Marks the shown messages read unless --no-mark.
+//                                                      nothing changed. In a bot run the board also remembers the bot's last read: the
+//                                                      same view again (this turn or a later one) prints one "unchanged since rev <id>"
+//                                                      line; --fresh prints it in full. Marks the shown messages read unless --no-mark.
 //   ab context --bot <name> --card <id> [--page N]   one card in full (any bot's, archived too): context, every thread message, unclipped.
 //   ab context --bot <name> --full --reason "why" [--page N]
 //                                                      every card of yours, closed too, unclipped, one 24 KB page at a time. Needs
@@ -298,8 +299,9 @@
 //                                                      the title/context/question rules above, including the 3-line paragraph
 //                                                      cap and a missing diagram on relationship/flow/timeline decisions; exit 1 if any (fix with ab raise, ab reply --at, or ab plan,
 //                                                      or ab backfill-titles for cards raised before titles were stored)
-//   ab rules                                        prints the shared board-usage note (docs/BOT-RULES.md), generated from the same
-//                                                      constants the CLI lints with
+//   ab rules [--fresh]                              prints the shared board-usage note (docs/BOT-RULES.md), generated from the same
+//                                                      constants the CLI lints with. Like ab help and ab schema (text, not --json): in full
+//                                                      once per bot session, then "unchanged (<hash>)" while it is the same; --fresh reprints.
 //   ab backfill-titles < map.json                   one-shot: {"<decision id>":"<title>"} sets the title on open cards that have
 //                                                      none (same title rules; any invalid title: exit 2, nothing written;
 //                                                      card stamps unchanged) -> {"ok","wrote","set","unknown","skipped_answered",
@@ -368,7 +370,8 @@ import { writeDecision } from "../src/review-decline.ts";
 import { adoptBot, boardOp, cliObserve, hashOf, instrumentCli, openTelemetryDb, setRefusalRule, telemetryDbPath, telemetryDisabled, withTelemetryDb } from "../src/telemetry.ts";
 import { logEvent } from "../src/ticket-events.ts";
 import { NOTICE_TAIL, eligibleAsk, postNotice, postNoticeOnce } from "../src/notices.ts";
-import { priorRead, readArgsHash, rememberRead } from "../src/context-reads.ts";
+import { botMemoKey, onceInSession, priorRead, readArgsHash, rememberRead, sessionOf } from "../src/context-reads.ts";
+import { migrateWake } from "../src/db.ts";
 import { COMPLETION_OUTCOMES, isOutcome, recordCompletion } from "../src/completion.ts";
 import { listActivity, recordActivity } from "../src/activity.ts";
 import { activeAuthorizationFor, authorizationsFor, authorizeFromAnswer, grantAuthorization, recordAuthorizationUse, revokeAuthorization } from "../src/authorization.ts";
@@ -411,6 +414,7 @@ function sql() {
   sqlDb.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
   sqlDb.exec(fs.readFileSync(path.join(ROOT, "schema.sql"), "utf8"));
   migratePrNotes(sqlDb);
+  migrateWake(sqlDb);
   const cols = sqlDb.prepare("PRAGMA table_info(ui_notifications)").all().map((c) => c.name);
   if (cols.includes("read_at") && !cols.includes("cleared_at")) sqlDb.exec("ALTER TABLE ui_notifications RENAME COLUMN read_at TO cleared_at");
   else if (cols.length && !cols.includes("cleared_at")) sqlDb.exec("ALTER TABLE ui_notifications ADD COLUMN cleared_at TEXT");
@@ -878,13 +882,23 @@ const isOpen = (d, b = {}) => onEricsTurn(d, b);
 
 
 const [cmd, ...args] = process.argv.slice(2);
+// help / --help / rules / schema print in full on the first read in a session (a bot's conversation, src/context-reads.ts sessionOf), then one
+// "unchanged (<hash>)" line while the text is the same; --fresh prints it again. Every call records its bot: the caller's own (--bot / AGENT_BOT),
+// else the bot its session named in an ab context read; telemetry carries it too (Eric, Dec 14 2026, card eggbot-bots-spend-cap: "Cut empty re-wakes").
+function printOnce(what, text) {
+  const fresh = args.includes("--fresh");
+  const r = onceInSession(sql(), { what, text, fresh, bot: callerBot() ?? null, session: sessionOf() });
+  if (r.bot) adoptBot(r.bot);
+  cliObserve({ meta: { unchanged: r.unchanged, text_hash: r.hash, caller_bot: r.bot } });
+  process.stdout.write(r.out.endsWith("\n") ? r.out : r.out + "\n");
+}
 // --help / -h / "ab help [cmd]" prints the usage from this file's header and exits 0: asking for help is never a refusal (no notice, no wake).
 if (cmd === "help" || cmd === "--help" || cmd === "-h" || args.includes("--help") || args.includes("-h")) {
   const want = cmd === "help" || cmd === "--help" || cmd === "-h" ? (args.find((a) => !a.startsWith("-")) ?? "") : cmd;
   const head = []; for (const l of fs.readFileSync(new URL(import.meta.url), "utf8").split("\n").slice(1)) { if (!l.startsWith("//")) break; head.push(l.replace(/^\/\/ ?/, "")); }
   let out = head;
   if (want) { const start = head.findIndex((l) => new RegExp("^\\s+ab " + want.replace(/[^\w-]/g, "") + "\\b").test(l)); if (start >= 0) { let end = start + 1; while (end < head.length && !/^\s+ab \w/.test(head[end])) end++; out = head.slice(start, end); } }
-  console.log(out.join("\n")); process.exit(0);
+  printOnce("ab help" + (want ? " " + want : ""), out.join("\n")); process.exit(0);
 }
 const input = () => (args[0] && args[0].trim().startsWith("{") ? args[0] : fs.readFileSync(0, "utf8"));
 // Input that is not valid JSON is bad input: exit 2, nothing written.
@@ -2375,7 +2389,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   }
   if (cmd === "check" && problems.length) process.exit(1);
 } else if (cmd === "context") {
-  const readSha = readArgsHash(args), invocation = process.env.CURSOR_REQUEST_ID?.trim() || null, fresh = args.includes("--fresh");
+  const readSha = readArgsHash(args), fresh = args.includes("--fresh"), session = sessionOf();
   if (fresh) args.splice(args.indexOf("--fresh"), 1);
   const bot = flag(args, "--bot") ?? process.env.AGENT_BOT;
   const intFlag = (name) => { const v = flag(args, name); if (v === undefined) return undefined; const n = Number(v); if (!Number.isInteger(n) || n < 1) die(2, "context: " + name + " must be a positive integer"); return n; };
@@ -2401,11 +2415,13 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   } else r = buildContext(b, o);
   const rev = contextRev(r.text);
   const mode = cardId !== undefined ? "card" : full ? "full" : "clipped";
-  // The same read again in this invocation with the same rev gets the unchanged line too (src/context-reads.ts); --fresh prints it again.
-  const prior = fresh ? null : priorRead(sql(), invocation, readSha);
+  // The same read again with the same rev gets the unchanged line too (src/context-reads.ts); --fresh prints it again.
+  // Keyed by the calling bot in a bot run (any turn: "unchanged since rev N" when its view has not moved since its last call); none outside one.
+  const memo = session ? botMemoKey(bot) : null;
+  const prior = fresh ? null : priorRead(sql(), memo, readSha);
   if ((since !== undefined && since === rev && page === 1) || (prior === rev && since === undefined)) {
     const auto = !(since !== undefined && since === rev);
-    console.log("ab context: unchanged since rev " + rev + ". Nothing new for " + bot + "." + (auto ? " You already read this view in this run; pass --fresh to print it again." : " Drop --since to print the view again."));
+    console.log("ab context: unchanged since rev " + rev + ". Nothing new for " + bot + "." + (auto ? " Same view as your last ab context read; pass --fresh to print it again." : " Drop --since to print the view again."));
     cliObserve({ meta: { mode, unchanged: true, auto_unchanged: auto, requested_rev: since ?? null, returned_rev: rev, page, reason: full ? reason : null, mark: false }, metrics: { returned_bytes: 0, full_bytes: Buffer.byteLength(r.text) } });
     process.exit(0);
   }
@@ -2415,7 +2431,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const again = ["ab context --bot " + JSON.stringify(bot).slice(1, -1), ...(cardId !== undefined ? ["--card", cardId] : []), ...(full ? ["--full", "--reason", JSON.stringify(reason)] : [])].join(" ");
   const foot = pages.length > 1 ? (page < pages.length ? "\n(page " + page + " of " + pages.length + "; next: " + again + " --page " + (page + 1) + ")" : "\n(page " + page + " of " + pages.length + ", the last)") : "";
   console.log(shownText + foot + "\nrev " + rev + " (ab context ... --since " + rev + " prints only \"unchanged\" if nothing changed)");
-  rememberRead(sql(), invocation, readSha, rev);
+  rememberRead(sql(), memo, readSha, rev, undefined, { bot, session });
   { const sec = sectionBytes(shownText); cliObserve({ meta: { mode, page, pages: pages.length, reason: full ? reason : null, unchanged: false, requested_rev: since ?? null, returned_rev: rev, identical_in_invocation: prior === rev, section_names: sec.names, section_bytes: sec.bytes, last: last ?? null, clip: clipN ?? null, asks: asksN ?? null, mark: !noMark }, metrics: { returned_bytes: Buffer.byteLength(shownText), full_bytes: Buffer.byteLength(r.text), records_read_keys: r.read_keys.length, records_open_cards: (b.decisions ?? []).filter((d) => isOpen(d, b)).length, ...cardBlockBytes(shownText) } }); }
   // Only what this page showed counts as read: a message on a later page stays NEW.
   if (!noMark) for (const k of r.read_keys) if (pages.length === 1 || shownText.includes(k.startsWith("decision:") ? "• " + k.slice(9) + " " : " " + k)) markRead(k);
@@ -2586,7 +2602,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const kind = args.find((a) => !a.startsWith("--"));
   if (kind && !BUILD_KINDS.includes(kind)) die(2, "usage: ab schema [" + BUILD_KINDS.join("|") + "] [--json]", "usage_schema");
   const sc = cardSchema(kind);
-  if (args.includes("--json")) console.log(JSON.stringify(sc, null, 2));
+  if (args.includes("--json")) console.log(JSON.stringify(sc, null, 2)); // machine output: always whole
   else {
     const out = ["Card schema (generated from the raise validator). Build cards with: ab build <kind> --bot <name> [--pr N] [--ticket ROWS-N] [--topic words] [--worktree path | --sha S] [--raise] < prose.json", "", "Limits:"];
     for (const [k, v] of Object.entries(sc.limits)) out.push("- " + k + ": " + v);
@@ -2594,7 +2610,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     out.push("", "Exit codes:"); for (const [k, v] of Object.entries(sc.exit_codes)) out.push("- " + k + ": " + v);
     out.push("", "Refusals (code [class, field, retry]: fix):"); for (const [k, v] of Object.entries(sc.refusals)) out.push("- " + k + " [" + v.class + ", " + v.field + ", " + v.retry + "]: " + v.hint);
     for (const [k, v] of Object.entries(sc.kinds)) out.push("", "## " + k, "you write: " + v.prose.join(", "), "filled for you: " + v.filled.join(", "), "example prose: " + JSON.stringify(v.example.prose), "example records: " + JSON.stringify(v.example.records));
-    console.log(out.join("\n"));
+    printOnce("ab schema" + (kind ? " " + kind : ""), out.join("\n"));
   }
 } else if (cmd === "build") {
   // ab build <kind> --bot <name> ... < prose.json: fills every mechanical field, preflights with the raise lint, prints the card (exit 0) or
@@ -2676,8 +2692,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (args.includes("--json")) console.log(JSON.stringify(r));
   else for (const w of r.items) console.log([w.id, w.state, w.owner ?? "-", w.waiting_on ?? "", "attempts " + w.attempts, w.card_id ?? "", w.evidence ?? ""].filter(Boolean).join("  "));
 } else if (cmd === "rules") {
-  if (args.length) die(2, "usage: ab rules");
-  process.stdout.write(rulesMarkdown());
+  if (args.some((a) => a !== "--fresh")) die(2, "usage: ab rules [--fresh]");
+  printOnce("ab rules", rulesMarkdown());
 } else {
   die(2, "usage: ab raise|build|schema|say|note|assistant|slack-draft|slack-posted|posted|send-error|post-hold|fix-sha|answer|heal-answers|read|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh|undo-pass|push-card|work|ready-push|done|activity|auth (see header of " + process.argv[1] + ")");
 }

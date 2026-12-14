@@ -90,7 +90,8 @@ export function migrateWake(db: DatabaseSync) {
     if (cols.length && !cols.includes(col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
   };
   add('wake_targets', 'wake_kind', "TEXT NOT NULL DEFAULT 'fyi'");
-  for (const c of ['item_kind', 'item_ref', 'comment_id', 'branch_sha_at_wake']) add('wake_targets', c, 'TEXT');
+  for (const c of ['item_kind', 'item_ref', 'comment_id', 'branch_sha_at_wake', 'rewoken_at', 'cause']) add('wake_targets', c, 'TEXT');
+  for (const c of ['bot', 'session_id']) add('context_reads', c, 'TEXT'); // who made each read (src/context-reads.ts)
   add('bot_wake_log', 'kind', 'TEXT');
   add('wake_outbox', 'payload', 'TEXT');
 }

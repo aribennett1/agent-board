@@ -59,11 +59,15 @@ export const ACT_RETRY_MS = 30 * 60_000;
 export const retryMsOf = (kind: WakeKind | null | undefined): number => (kind === 'act' ? ACT_RETRY_MS : REWAKE_AFTER_MS);
 export const REWAKE_TICK_MS = 60_000;
 /**
- * Re-wakes per item: 0 (Eric, Dec 10 2026 10:12 AM ET, card grok-ecost-q5: "No reminders when nothing changed"). A must-act item with no proof
- * after its wait goes straight to one grok-stuck card for Eric; an fyi item just ends. AB_LEGACY_REWAKE=1 brings back the old 3 reminders (rollback only).
+ * Re-wakes per unchanged item: 1 (Eric, Dec 14 2026 10:11 AM ET, card eggbot-bots-spend-cap: "Cut empty re-wakes"). An item nobody handled is
+ * re-woken once; if nothing on it changed since that re-wake (itemChangedAfter: his answer, a CI result, a new commit or comment), the board
+ * escalates it with UNCHANGED_CAUSE and stops waking: a must-act item to one grok-stuck card for Eric, an fyi item to the last notice. A real
+ * change after the re-wake resets the count, so the bot gets one wake for the new state. AB_LEGACY_REWAKE=1 brings back the old 3 reminders (rollback only).
  */
 export const legacyRewake = (): boolean => process.env.AB_LEGACY_REWAKE === '1';
-export const maxRetries = (): number => (legacyRewake() ? 3 : 2);
+export const maxRetries = (): number => (legacyRewake() ? 3 : 1);
+/** The cause an escalated wake target records (wake_targets.cause) when its re-wake changed nothing. */
+export const UNCHANGED_CAUSE = 'no change after re-wake';
 /**
  * Bounded redispatch (Eric, Dec 10 2026, t1254u §10, replacing the zero-retry of grok-ecost-q5 that dumped abandoned work on him): an item whose
  * bot finished a run without handling it, or never started one, is handed back up to maxRetries() times, the wait doubling each time
@@ -277,9 +281,22 @@ function handledAfter(db: DatabaseSync, b: Json, a: Json, it: Item, bot: BoardBo
   return false;
 }
 
-/** True when the board's PR feed saw a new head commit on pr (repo#n) after `after` (ISO). */
-function prCommittedAfter(db: DatabaseSync, pr: string, after: string): boolean {
-  return !!db.prepare("SELECT 1 FROM ticket_events WHERE kind = 'pr.commit' AND at > ? AND json_extract(detail, '$.pr') = ? LIMIT 1").get(after, pr);
+/** True when the board's PR feed saw one of `kinds` on pr (repo#n) after `after` (ISO); by default a new head commit. */
+function prEventAfter(db: DatabaseSync, pr: string, after: string, kinds: readonly string[] = ['pr.commit']): boolean {
+  return !!db.prepare(`SELECT 1 FROM ticket_events WHERE kind IN (${kinds.map(() => '?').join(', ')}) AND at > ? AND json_extract(detail, '$.pr') = ? LIMIT 1`).get(...kinds, after, pr);
+}
+const prCommittedAfter = (db: DatabaseSync, pr: string, after: string): boolean => prEventAfter(db, pr, after);
+
+/**
+ * A real change on a wake target's item after `after` (ISO): an answer or note of his on it, or on its PR a new commit, a CI result (checks
+ * failed / passed) or a new review, review comment or PR comment the PR watcher saw. Nothing else counts (the board's own bookkeeping, time passing).
+ */
+export function itemChangedAfter(db: DatabaseSync, b: Json, t: Pick<Target, 'item_key' | 'pr' | 'link'>, after: string): boolean {
+  if (((b.asks ?? []) as Json[]).some((a) => counts(a) && a.item_key === t.item_key && a.at > after)) return true;
+  const pr = t.pr ?? itemOf(b, { item_key: t.item_key, link: t.link }).commitPr ?? null;
+  if (!pr) return false;
+  return prEventAfter(db, pr, after, ['pr.commit', 'checks.failed', 'checks.passed'])
+    || !!db.prepare("SELECT 1 FROM pr_watch_seen WHERE pr = ? AND kind IN ('review_comment', 'review', 'issue_comment') AND first_seen > ? LIMIT 1").get(pr, after);
 }
 
 /** Answers that wait for a bot: everything he sends except "Not relevant anymore", which closes the card. */
@@ -330,9 +347,9 @@ export function botRewakePayload(bot: BoardBot, item: string, key: string, link:
   };
 }
 
-export type WakeTargetRow = { key: string; kind: 'ask' | 'pr'; bot: BoardBot; item_key: string; pr: string | null; label: string; link: string | null; ask_ids: string; woken_at: string; retries: number; notification_id: number | null; wake_kind: WakeKind; item_kind: string | null; item_ref: string | null; comment_id: string | null; branch_sha_at_wake: string | null };
+export type WakeTargetRow = { key: string; kind: 'ask' | 'pr'; bot: BoardBot; item_key: string; pr: string | null; label: string; link: string | null; ask_ids: string; woken_at: string; retries: number; notification_id: number | null; wake_kind: WakeKind; item_kind: string | null; item_ref: string | null; comment_id: string | null; branch_sha_at_wake: string | null; rewoken_at: string | null };
 type Target = WakeTargetRow;
-const TARGET_COLS = 'key, kind, bot, item_key, pr, label, link, ask_ids, woken_at, retries, notification_id, wake_kind, item_kind, item_ref, comment_id, branch_sha_at_wake';
+const TARGET_COLS = 'key, kind, bot, item_key, pr, label, link, ask_ids, woken_at, retries, notification_id, wake_kind, item_kind, item_ref, comment_id, branch_sha_at_wake, rewoken_at';
 
 /** The PR target as an item: the bot's own write must name the PR. */
 const prItem = (t: Target): Item => ({ key: t.item_key, pr: t.pr, strictBot: true });
@@ -430,7 +447,7 @@ async function attemptMany(db: DatabaseSync, b: Json, now: Date, send: RewakeSen
     : `${bot}'s webhook did not accept the reminder on ${group.length} items: ${what}${count}. ${next} Nothing needed from you. ${NOTICE_TAIL}`;
   const noteId = notify(db, text, noticeLink, at);
   for (const g of group) {
-    db.prepare('UPDATE wake_targets SET retries = ?, woken_at = ?, notification_id = ?, updated_at = ? WHERE key = ?').run(g.n, at, noteId, at, g.t.key);
+    db.prepare('UPDATE wake_targets SET retries = ?, woken_at = ?, rewoken_at = ?, notification_id = ?, updated_at = ? WHERE key = ?').run(g.n, at, at, noteId, at, g.t.key);
     rewakeEvent(ok ? 'woken' : 'wake-refused', { askId: g.t.key, bot, itemKey: g.t.item_key, link: g.t.link, attempts: g.n, at });
   }
   for (const id of new Set(group.map((g) => g.t.notification_id))) releaseNotice(db, id, at);
@@ -458,7 +475,7 @@ async function attempt(db: DatabaseSync, b: Json, now: Date, send: RewakeSend, t
     ? `${missLine(t.bot, mins, state)} Woke it again on ${what}: reminder ${n} of ${maxRetries()}. ${next} Nothing needed from you. ${NOTICE_TAIL}`
     : `${t.bot}'s webhook did not accept reminder ${n} of ${maxRetries()} on ${what}. ${next} Nothing needed from you. ${NOTICE_TAIL}`;
   const noteId = notify(db, text, t.link, at);
-  db.prepare('UPDATE wake_targets SET retries = ?, woken_at = ?, notification_id = ?, updated_at = ? WHERE key = ?').run(n, at, noteId, at, t.key);
+  db.prepare('UPDATE wake_targets SET retries = ?, woken_at = ?, rewoken_at = ?, notification_id = ?, updated_at = ? WHERE key = ?').run(n, at, at, noteId, at, t.key);
   releaseNotice(db, t.notification_id, at);
   rewakeEvent(ok ? 'woken' : 'wake-refused', { askId: t.key, bot: t.bot, itemKey: t.item_key, link: t.link, attempts: n, at });
   return ok;
@@ -502,8 +519,10 @@ function raiseStuck(db: DatabaseSync, t: Target, now: Date): boolean {
     const line = `- ${what}${link ? ` (${link})` : ''}, last woken ${etTime(new Date(t.woken_at))}`;
     const ctx = String(open?.context ?? '');
     if (ctx.includes(line)) return true;
-    const head = `${t.bot} was woken ${maxRetries() + 1} times about each of these and nothing from it on the board covers them:`;
-    const items = [...(!open ? [] : ctx.startsWith(head) ? ctx.slice(head.length).split('\n\n')[1]?.split('\n') ?? [] : [`- ${clip(open.title, 90)}`]), line];
+    const head = `${t.bot} was woken ${maxRetries() + 1} times about each of these and nothing from it on the board covers them${legacyRewake() ? '' : ` (escalated: ${UNCHANGED_CAUSE})`}:`;
+    // An open card keeps its item list whatever head it was written with (the head names the re-wake count, which changed on Dec 14 2026).
+    const prior = /^.+ was woken \d+ times about each of these[^\n]*:\n\n/.exec(ctx);
+    const items = [...(!open ? [] : prior ? ctx.slice(prior[0].length).split('\n\n')[0]?.split('\n') ?? [] : [`- ${clip(open.title, 90)}`]), line];
     // A re-raise keeps the first card's group and link (raise-core refuses a PR link without its PR group).
     const id = open ? String(open.id) : stuckCardId(t.bot, t.item_key);
     const grp = open ? (open.group ? { group: String(open.group) } : {}) : group ? { group } : {};
@@ -678,8 +697,10 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
     // Busy right now (an ab call in the last 10 minutes): hold and check again next tick, but never past MAX_BUSY_HOLD_MS after it came due. Then the item
     // is re-woken or, with no retries left, raised as a stuck card, the same path as any other miss (Eric t1314u, Dec 13 2026: rows froze at 4h44m).
     if (stateOf(t) === 'busy' && now.getTime() - dueAt < MAX_BUSY_HOLD_MS) continue;
-    if (t.retries >= maxRetries() && !undelivered(db, t)) exhausted.push(t);
-    else due.push({ t, n: t.retries + 1 });
+    // Cut empty re-wakes (card eggbot-bots-spend-cap): a real change on the item since its last re-wake resets the count; otherwise one re-wake, then escalate.
+    const used = !legacyRewake() && t.retries > 0 && t.rewoken_at && itemChangedAfter(db, b, t, t.rewoken_at) ? 0 : t.retries;
+    if (used >= maxRetries() && !undelivered(db, t)) exhausted.push(t);
+    else due.push({ t, n: used + 1 });
   }
   // A bot that took no turn through 2 delivered wakes gets one card and no more wakes, instead of a reminder or a stuck card per item.
   const silent = new Set<string>();
@@ -691,9 +712,10 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
   }
   for (const t of exhausted) {
     if (silent.has(t.bot.toLowerCase())) continue;
+    if (!legacyRewake()) db.prepare('UPDATE wake_targets SET cause = ? WHERE key = ?').run(UNCHANGED_CAUSE, t.key);
     // A must-act item is raised to Eric as a card; an fyi item only gets the last notice.
     if (!maxRetries() && t.wake_kind !== 'act') { endTarget(db, t, 'gave-up', at); releaseNotice(db, t.notification_id, at); continue; }
-    if (t.wake_kind !== 'act' || !raiseStuck(db, t, now)) notify(db, `${t.bot} never acted on ${t.label} after ${maxRetries()} reminders. You may want to message it directly. ${NOTICE_TAIL}`, t.link, at);
+    if (t.wake_kind !== 'act' || !raiseStuck(db, t, now)) notify(db, `${t.bot} never acted on ${t.label} after ${maxRetries()} ${maxRetries() === 1 ? 'reminder' : 'reminders'}${legacyRewake() ? '' : ` (escalated: ${UNCHANGED_CAUSE})`}. You may want to message it directly. ${NOTICE_TAIL}`, t.link, at);
     endTarget(db, t, 'gave-up', at);
     releaseNotice(db, t.notification_id, at);
   }

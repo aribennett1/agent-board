@@ -98,8 +98,8 @@ test('stale sha: a queued failed wake about an old head is expired once the same
   assert.match((db.prepare("SELECT last_error FROM wake_outbox WHERE state = 'expired'").get() as Json).last_error, /stale sha/);
 });
 
-test('default rewake: a failed check is the work ledger\'s (no reminder, no stuck card); other act items get bounded, doubling redispatch, then ONE card per bot', async () => {
-  assert.equal(maxRetries(), 2);
+test('default rewake: a failed check is the work ledger\'s (no reminder, no stuck card); other act items get one re-wake, then (nothing changed) ONE card per bot', async () => {
+  assert.equal(maxRetries(), 1);
   const db = open(':memory:');
   db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify({ decisions: [], asks: [] }));
   const sent: unknown[] = [];
@@ -118,8 +118,8 @@ test('default rewake: a failed check is the work ledger\'s (no reminder, no stuc
   const tick = (min: number) => { ran(min - 1); return quiet(() => runRewakes(db, new Date(later(min)), async (p) => (rewakes.push(p), true))); };
   await tick(71); assert.equal(rewakes.length, 1, 'redispatch 1 after 30 min');
   await tick(120); assert.equal(rewakes.length, 1, 'the wait doubles: not yet');
-  await tick(132); assert.equal(rewakes.length, 2, 'redispatch 2 after 60 more min');
-  await tick(253); assert.equal(rewakes.length, 2, 'no third reminder');
+  await tick(132); assert.equal(rewakes.length, 1, 'nothing changed since the re-wake: escalated, not woken again (card eggbot-bots-spend-cap)');
+  await tick(253); assert.equal(rewakes.length, 1, 'no second reminder');
   const stuck = (doc().decisions as Json[]).filter((d) => String(d.id).startsWith('grok-stuck-engineer') && !d.answer);
   assert.equal(stuck.length, 1, 'one card for the bot, not one per item');
   assert.match(stuck[0].context, /comment 11/);

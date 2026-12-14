@@ -79,8 +79,8 @@ test('ab reads record output hash, board revision, sections, test-board scope, a
   assert.equal(b.meta.board_rev, a.meta.board_rev);
   assert.ok(b.meta.prev_same_uid);
   assert.equal(typeof b.metrics.prev_same_gap_ms, 'number');
-  // same output twice: ab help prints a fixed text
-  run('help'); run('help');
+  // same output twice: ab help --fresh prints its fixed text in full every time (without --fresh the second read in a session is "unchanged (<hash>)")
+  run('help', '--fresh'); run('help', '--fresh');
   const r = rows("SELECT json_extract(meta, '$.same_output_as_prev') s FROM events WHERE kind = 'ab.help' ORDER BY id");
   assert.deepEqual(r.map((x) => x.s), [null, 1]);
 });
