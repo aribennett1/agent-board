@@ -185,6 +185,19 @@ describe("per-finding review helpers", () => {
     expect(isFindingSettled(d.post_comments![0] as never, "Don't post")).toBe(true);
     expect(allFindingsAnswered(d, asks)).toBe(true);
   });
+
+  it("shows a single reply in a review thread as one Post box, not as a review finding, even when its text says review", () => {
+    const d = {
+      id: "engineer-prc-2446-4907238272",
+      title: "Security: hourly refusal names a company out of scope",
+      question: "Keep naming the company?",
+      context: "**Cursor's security review said:** names the company.",
+      options: [{ id: "keep", label: "Keep the name, reply", post_text: "This is on purpose." }, { id: "hold", label: "Hold, no reply" }],
+      answers_comment: { author: "cursor", pr: 2446, url: "https://github.com/ROWSHR/rows-backend/pull/2446#discussion_r4907238272", body: "Security finding" },
+    } as unknown as Decision;
+    expect(isPerFindingReview(d)).toBe(false);
+    expect(isPerFindingReview({ ...d, answers_comment: undefined } as unknown as Decision)).toBe(true);
+  });
 });
 
 describe("per-finding review card UI", () => {

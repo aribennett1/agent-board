@@ -342,3 +342,96 @@ test('message approval is per exact text: a queued reply whose text changed afte
   assert.equal(e.cardNow().post_hold.reason, 'returned');
   assert.equal(e.cardNow().posted, undefined);
 });
+
+// A single-reply card shaped like engineer-prc-2446-4907238272: one reply in a Cursor review thread, its text says "review", no post_comments.
+const REPLY = 'This is on purpose. The ticket names the company that pays hourly.';
+const TAP_AT = '2026-12-14T19:01:04.738Z';
+const replyCard = (extra: Json = {}) => ({
+  id: 'engineer-prc-2446-4907238272', title: 'Security: hourly refusal names a company out of scope', raised_by: 'Engineer', group: '#2446', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2446',
+  context: "**Cursor's security review said:** names the company.", question: 'Keep naming the company?', what_happens_after: 'The reply posts.',
+  options: [{ id: 'keep', label: 'Keep the name, reply', post_text: REPLY }, { id: 'hide', label: 'Hide it when out of scope' }, { id: 'hold', label: 'Hold, no reply' }],
+  answers_comment: { author: 'cursor', pr: 2446, repo: 'ROWSHR/rows-backend', url: 'https://github.com/ROWSHR/rows-backend/pull/2446#discussion_r4907238272', body: 'Security finding' },
+  created_at: '2026-12-14T00:56:43.325Z', updated_at: '2026-12-14T08:53:33.055Z',
+  ...extra,
+});
+const reviewAnswer = (action: 'post' | 'skip', extra: Json = {}) => ({ event: 'review.answer', decision_id: 'engineer-prc-2446-4907238272:1', card_id: 'engineer-prc-2446-4907238272', repo: 'rows-backend', pr: 2446, comment_id: '1', finding: 1, action, answered_at: nextAt(), ...extra });
+const tapAsk = (id: string, text = 'Finding #1: Post', at = TAP_AT) => ({ id: id + ':1:post:' + at, at, item_key: 'decision:' + id, label: 'x', kind: 'review', text, ref: id + ':1' });
+const approvals = (dbPath: string, id: string) => open(dbPath).prepare('SELECT approved_at, status, text FROM message_approvals WHERE card_id = ?').all(id) as { approved_at: string; status: string; text: string }[];
+
+test('a Post tapped as a review finding on a single-reply card posts the reply in its thread once, records it, and wakes nobody', async () => {
+  const e = setup({ card: replyCard() });
+  assert.equal((await e.sendRaw(reviewAnswer('post'))).status, 200);
+  assert.equal(e.g.posts().length, 1);
+  assert.ok(e.g.posts()[0].args.includes('repos/ROWSHR/rows-backend/pulls/2446/comments/4907238272/replies'));
+  assert.deepEqual(JSON.parse(e.g.posts()[0].input!), { body: REPLY });
+  assert.equal(e.cardNow().posted.via, 'board');
+  assert.equal(e.bot.length, 0, 'forwarded to nobody');
+  assert.equal((await e.sendRaw(reviewAnswer('post'))).status, 200);
+  assert.equal(e.g.posts().length, 1, 'a second tap does not repost');
+});
+
+test("a Don't post tapped as a review finding on a single-reply card posts nothing and wakes nobody", async () => {
+  const e = setup({ card: replyCard() });
+  assert.equal((await e.sendRaw(reviewAnswer('skip'))).status, 200);
+  assert.equal(e.g.calls.length, 0);
+  assert.equal(e.bot.length, 0);
+});
+
+test('a review.answer Post on a card with post_comments is still the review path, not this poster', async () => {
+  const e = setup({ card: replyCard({ options: [], answers_comment: undefined, post_comments: [{ n: 1, label: '#1', path: 'a.php', line: 1, body: 'x' }] }) });
+  await e.sendRaw(reviewAnswer('post'));
+  assert.equal(e.g.posts().length, 0);
+});
+
+test('the sweep posts a recorded Post tap that never posted, approved as of the tap, exactly once', async () => {
+  const e = setup({ card: replyCard() });
+  e.write({ ...e.stored(), asks: [tapAsk('engineer-prc-2446-4907238272')] });
+  assert.equal(await e.sweepNotDue(), 1);
+  assert.equal(e.g.posts().length, 1);
+  assert.deepEqual(JSON.parse(e.g.posts()[0].input!), { body: REPLY });
+  assert.ok(e.g.posts()[0].args.includes('repos/ROWSHR/rows-backend/pulls/2446/comments/4907238272/replies'));
+  assert.equal(e.cardNow().posted.via, 'board');
+  assert.deepEqual(approvals(e.dbPath, 'engineer-prc-2446-4907238272').map((a) => [a.approved_at, a.status]), [[TAP_AT, 'delivered']]);
+  assert.equal(e.bot.length, 0);
+  await e.sweepNotDue();
+  await e.sweepNotDue();
+  assert.equal(e.g.posts().length, 1, 'later sweeps post nothing more');
+});
+
+test('the catch-up leaves a tap alone when a later ask followed it, the card was re-asked after it, it is not on the list, or the reply is on GitHub already', async () => {
+  const later = setup({ card: replyCard() });
+  later.write({ ...later.stored(), asks: [tapAsk('engineer-prc-2446-4907238272'), tapAsk('engineer-prc-2446-4907238272', "Finding #1: Don't post", '2026-12-14T19:05:00.000Z')] });
+  const reasked = setup({ card: replyCard({ updated_at: '2026-12-14T19:30:00.000Z' }) });
+  reasked.write({ ...reasked.stored(), asks: [tapAsk('engineer-prc-2446-4907238272')] });
+  const other = setup({ card: replyCard({ id: 'engineer-prc-2446-4907238264' }) });
+  other.write({ ...other.stored(), asks: [tapAsk('engineer-prc-2446-4907238264')] });
+  for (const e of [later, reasked, other]) { await e.sweepNotDue(); assert.equal(e.g.posts().length, 0); }
+  const there = setup({ card: replyCard(), gh: mockGh({ existing: [{ id: 77, html_url: 'https://github.example.test/c/77', user: { login: 'eric-login' }, body: REPLY, in_reply_to_id: 4907238272 }] }) });
+  there.write({ ...there.stored(), asks: [tapAsk('engineer-prc-2446-4907238272')] });
+  await there.sweepNotDue();
+  assert.equal(there.g.posts().length, 0, 'adopted, not posted twice');
+  assert.equal(there.cardNow().posted.url, 'https://github.example.test/c/77');
+});
+
+test('the catch-up posts a tapped reply with {commit} as the fix sha it carries, once the commit is on the PR branch (engineer-prc-2024-4912606273-2)', async () => {
+  const id = 'engineer-prc-2024-4912606273-2';
+  let onBranch = false;
+  const g = mockGh();
+  const gh: GhRunner = async (args, input) => {
+    if (args[1] === 'repos/ROWSHR/rows-backend/pulls/2024') return JSON.stringify({ state: 'open', head: { sha: 'h'.repeat(40) } });
+    if (args[1]?.includes('/compare/')) return JSON.stringify({ status: onBranch ? 'ahead' : 'diverged' });
+    return g.gh(args, input);
+  };
+  const e = setup({ gh: { ...g, gh }, card: replyCard({ id, group: '#2024', fix_sha: 'c2aeb9891', options: [{ id: 'post', label: 'Post reply', post_text: 'Updated in {commit}: the docs cover it.' }, { id: 'hold', label: 'Hold' }],
+    answers_comment: { author: 'vladutdb', pr: 2024, repo: 'ROWSHR/rows-backend', url: 'https://github.com/ROWSHR/rows-backend/pull/2024#discussion_r4912606273', body: 'Please document it' } }) });
+  e.write({ ...e.stored(), asks: [tapAsk(id, 'Finding #1: Post', '2026-12-14T19:02:59.651Z')] });
+  await e.sweepNotDue();
+  assert.equal(g.posts().length, 0, 'held while the commit is not on the branch');
+  onBranch = true;
+  await e.sweep();
+  assert.equal(g.posts().length, 1);
+  assert.deepEqual(JSON.parse(g.posts()[0].input!), { body: 'Updated in c2aeb98: the docs cover it.' });
+  assert.ok(g.posts()[0].args.includes('repos/ROWSHR/rows-backend/pulls/2024/comments/4912606273/replies'));
+  await e.sweep();
+  assert.equal(g.posts().length, 1);
+});

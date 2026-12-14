@@ -17,9 +17,12 @@
 // - A thread question with post_text (a bot's ab reply --question on a PR comment item) is the same thing: his Post on it ('Answer to "<q>": Post')
 //   goes through this same path under the question's id, and ab posted/post-hold/send-error/fix-sha write the question. Engineer's Post on
 //   prc:rows-backend/2365:4865303493 (Dec 10 2026 4:35 PM ET) was only forwarded as a message and never posted.
+// - An app that still showed a single-reply card as a review (its text has the word 'review') sent his tap as review.answer {card_id, action post|skip}
+//   instead of decision.answered; that Post posts and that Don't post declines the same way (engineer-prc-2014-4908229021 and engineer-prc-2446-4907238272,
+//   Dec 14 2026 2:01 PM ET). The sweep also finds such taps that never posted (tappedPostOf) and posts them once, approved at the tap's own time.
 
 import type { DatabaseSync } from 'node:sqlite';
-import { githubDraftOf, hiddenFromEric, picksPost, threadAnswerOf, threadQuestionById } from './card-lifecycle.ts';
+import { countsFor, githubDraftOf, hiddenFromEric, picksPost, threadAnswerOf, threadQuestionById } from './card-lifecycle.ts';
 import { itemMessageKey } from './wake-kind.ts';
 import { classify, type GhRunner, OWNER, realGh, sameBody } from './review-auto-post.ts';
 import { cardPr, hydrateRows } from './review-rows.ts';
@@ -76,6 +79,26 @@ export function destinationOf(card: Json): { repo: string; pr: number; replyTo: 
   if (!repo || !pr) return null;
   const reply = /#discussion_r(\d+)/.exec(String(a.url ?? ''))?.[1] ?? null;
   return { repo, pr, replyTo: reply };
+}
+
+/** The destination a message approval is recorded under (src/message-approval.ts): the PR, and the thread when it is a reply. */
+const destinationKey = (dest: { repo: string; pr: number; replyTo: string | null }): string => `github:${dest.repo}#${dest.pr}${dest.replyTo ? ':r' + dest.replyTo : ''}`;
+
+/** The card id a Post (verb 'post') or Don't post (verb 'decline') is about: his decision.answered, or the review.answer an app sent when it showed the card as a review. */
+function answeredCardId(p: Json, verb: 'post' | 'decline'): string | null {
+  if (p?.event === 'decision.answered' && p.action === (verb === 'post' ? 'send' : 'decline') && typeof p.decision_id === 'string') return p.decision_id;
+  if (p?.event === 'review.answer' && p.action === (verb === 'post' ? 'post' : 'skip') && typeof p.card_id === 'string') return p.card_id;
+  return null;
+}
+
+/** The cards Eric said yes to posting from their recorded taps (Dec 14 2026 2:19 PM ET "yes", for his 2:01 and 2:02 PM taps, #2024's added when Engineer reported it too); another unposted tap is his call, not this list's. */
+export const CATCH_UP_CARDS: ReadonlySet<string> = new Set(['engineer-prc-2014-4908229021', 'engineer-prc-2446-4907238272', 'engineer-prc-2024-4912606273-2']);
+
+/** His recorded tap on a github_post card that never posted: the card's last ask is a Post ("Finding #1: Post", from an app that showed it as a review) that is still current for the card. Null otherwise. */
+function tappedPostOf(b: Json, d: Json): { at: string } | null {
+  const mine = ((b.asks ?? []) as Json[]).filter((a) => a?.item_key === 'decision:' + d.id || String(a?.ref ?? '').startsWith(d.id + ':')).sort((x, y) => String(x.at).localeCompare(String(y.at)));
+  const last = mine[mine.length - 1];
+  return last && /^Finding #\d+(?: \([^)]*\))?: Post$/.test(String(last.text)) && countsFor(last.at, d) ? { at: String(last.at) } : null;
 }
 
 /** A thread question seen as a github_post card: its id, the bot that asked it as raised_by, and the item's PR as group (prc:<repo>/<pr>:<comment>). */
@@ -165,7 +188,7 @@ export function makeGithubSend(deps: GithubSendDeps) {
         queued = body;
         // Only the exact text Eric approved goes out (src/message-approval.ts): his tap recorded it; a retry of that text never asks again;
         // a text that changed since (a bot rewrote post_hold) is handed back to the bot to re-raise for his approval, and nothing is posted.
-        const destination = `github:${dest.repo}#${dest.pr}${dest.replyTo ? `:r${dest.replyTo}` : ''}`;
+        const destination = destinationKey(dest);
         let appr = approvedFor(deps.db, cardId, body, (t) => [resolveFix(t, card.fix_sha).body]);
         const answeredAt = String(card.answer?.answered_at ?? card.send_error?.at ?? card.post_hold?.at ?? '');
         if (!appr && !hasAnyApproval(deps.db, cardId) && answeredAt && answeredAt < APPROVAL_ENFORCED_AT) appr = approveMessage(deps.db, { cardId, destination, text: body, at: answeredAt });
@@ -259,8 +282,9 @@ export function makeGithubSend(deps: GithubSendDeps) {
         const draft = q ? githubDraftOf(q) : null;
         return q && draft !== null ? { cardId: q.id, text: draft } : null;
       }
-      if (p?.event !== 'decision.answered' || p.action !== 'send' || typeof p.decision_id !== 'string') return null;
-      const card = cardOf(p.decision_id);
+      const id = answeredCardId(p, 'post');
+      if (!id) return null;
+      const card = cardOf(id);
       const draft = card ? githubDraftOf(card) : null;
       if (!card || draft === null) return null;
       return { cardId: card.id, text: String(p.text ?? p.custom_text ?? '').trim() || draft };
@@ -286,16 +310,28 @@ export function makeGithubSend(deps: GithubSendDeps) {
           if (!asked) continue;
         }
         const dest = destinationOf(d);
-        if (dest && !hasAnyApproval(deps.db, d.id)) approveMessage(deps.db, { cardId: d.id, destination: `github:${dest.repo}#${dest.pr}${dest.replyTo ? `:r${dest.replyTo}` : ''}`, text, at: String(d.send_error.at ?? now().toISOString()) });
+        if (dest && !hasAnyApproval(deps.db, d.id)) approveMessage(deps.db, { cardId: d.id, destination: destinationKey(dest), text, at: String(d.send_error.at ?? now().toISOString()) });
         held.push({ ...d, post_hold: { text } });
       }
+      // His Post tapped as a review finding on a single-reply card (answeredCardId) that never posted, for the cards in CATCH_UP_CARDS: approved as of the tap, then posted like any queued reply.
+      // A card with an approval already (this ran before, or the stale path above) is left alone, so this is safe to run every minute.
+      try {
+        for (const d of b ? (b.decisions ?? []).filter((x: Json) => CATCH_UP_CARDS.has(x?.id) && !x?.posted && !x?.post_hold && !x?.send_error && !x?.answer && githubDraftOf(x) !== null && !hasAnyApproval(deps.db, x.id)) : []) {
+          const tap = tappedPostOf(b!, d), dest = destinationOf(d), text = githubDraftOf(d);
+          if (!tap || !dest || !text) continue;
+          approveMessage(deps.db, { cardId: d.id, destination: destinationKey(dest), text, at: tap.at });
+          quiet.add(d.id);
+          held.push({ ...d, post_hold: { text } });
+        }
+      } catch { /* next minute */ }
       let posted = 0;
       for (const d of held) if ('url' in (await post(d.id, d.post_hold.text, { wake: !quiet.has(d.id) }))) posted++;
       return posted;
     },
     /** Don't post on such a card is only saved: nobody is woken. */
     declinesQuietly(p: Json): boolean {
-      return p?.event === 'decision.answered' && p.action === 'decline' && typeof p.decision_id === 'string' && githubDraftOf(cardOf(p.decision_id) ?? {}) !== null;
+      const id = answeredCardId(p, 'decline');
+      return id !== null && githubDraftOf(cardOf(id) ?? {}) !== null;
     },
   };
 }

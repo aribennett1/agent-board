@@ -21,8 +21,10 @@ export function parseFindingNumber(label: string | undefined, fallback?: number)
   return null;
 }
 
-export function isPerFindingReview(d: Pick<Decision, "id" | "title" | "question" | "context" | "post_comments" | "options">): boolean {
+export function isPerFindingReview(d: Pick<Decision, "id" | "title" | "question" | "context" | "post_comments" | "options" | "answers_comment">): boolean {
   if (Array.isArray(d.post_comments) && d.post_comments.length > 0) return true;
+  // One reply in a review thread (answers_comment) is a single Post box, whatever its words say (src/github-post.ts).
+  if (d.answers_comment) return false;
   const text = [d.id, d.title, d.question, d.context].filter(Boolean).join(" ");
   if (!/\breview\b/i.test(text)) return false;
   const commentOpts = (d.options ?? []).filter((o) => o.post_text || o.path);
