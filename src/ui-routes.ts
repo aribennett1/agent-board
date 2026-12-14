@@ -690,6 +690,8 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
 
     await recordAsk(raw);
 
+    // His last answer on a PR's QA comments may be this Don't post: the ones he marked Post are posted now, each as its own comment.
+    if (p?.action === 'skip') autoPost.release(p);
     // Don't post is saved on the row and wakes nobody; a note sent with it is forwarded below.
     if (handleDecline(db, p).engaged) {
       webhookDelivery({ kind: 'forward.review.answer', event: p.event, recipient: null, via: null, http: null, ok: null, startedAt: Date.now(), outcome: 'declined', refs: [p.link], meta: { actor: 'human', decision_id: isStr(p.decision_id) ? p.decision_id : null, local } });

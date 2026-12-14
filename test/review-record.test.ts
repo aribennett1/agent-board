@@ -118,24 +118,26 @@ test('migration moves two-record cards onto the review, keeps his answers, and i
   assert.equal(served.post_comments[1].body, BODY2);
 });
 
-test('two cards on one PR: qa-<pr>-drafts takes the review slot, the other stays in decisions, in any order', () => {
-  const extra = () => ({ id: 'qa-7-extra-video', ...cardFields(), question: 'Post the video comment?', post_comments: [{ label: '#1 c1', n: 1, review: 'c1' }] });
+test('two open QA cards on one PR fold into one: the older card keeps the PR and every comment, in any order (Eric t1320u)', () => {
+  const extra = () => ({ id: 'qa-7-extra-video', ...cardFields(), created_at: '2026-11-27T11:00:00.000Z', question: 'Post the video comment?', post_comments: [{ label: '#1 c3: video', n: 1, review: 'c3' }] });
   for (const order of ['drafts-first', 'video-first']) {
     const drafts = { id: CARD_ID, ...cardFields(), post_comments: refs() };
-    const b: Record<string, any> = { ...base(), reviews: [{ repo: 'widgets', pr: 7, verdict: '2 low', comments: rows() }], decisions: order === 'drafts-first' ? [drafts, extra()] : [extra(), drafts] };
-    const r1 = migrateCards(b);
-    assert.equal(r1.migrated, 1, order);
-    assert.equal(r1.skipped, 1, order);
-    const stored = structuredClone(b.reviews[0].card);
-    assert.equal(stored.id, CARD_ID, order);
-    const left = b.decisions.filter((d: any) => d.id === 'qa-7-extra-video');
-    assert.equal(left.length, 1, order);
-    assert.equal(left[0].post_comments[0].review, 'c1');
-    assert.equal(left[0].post_comments[0].body, BODY1, 'hydrated copy for display');
-    const r2 = migrateCards(b);
-    assert.deepEqual([r2.migrated, r2.skipped, r2.done], [0, 1, 1], order);
-    assert.deepEqual(b.reviews[0].card, stored, order);
-    assert.equal(b.decisions.filter((d: any) => d.id === 'qa-7-extra-video').length, 1, order);
-    assert.equal(b.decisions.filter((d: any) => d.id === CARD_ID).length, 1, order);
+    const comments = [...rows(), { id: 'c3', severity: 'low', path: PATH, line: 70, context: 'The video tab.', body: 'Is the video size checked?', status: 'pending' }];
+    const b: Record<string, any> = { ...base(), reviews: [{ repo: 'widgets', pr: 7, verdict: '3 low', comments }], decisions: order === 'drafts-first' ? [drafts, extra()] : [extra(), drafts] };
+    const shown = hydrateRows(structuredClone(b));
+    const open = splitBoard(shown).openIds;
+    assert.ok(open.has(CARD_ID), order);
+    assert.equal(open.has('qa-7-extra-video'), false, order);
+    const card = shown.decisions.find((d: any) => d.id === CARD_ID);
+    assert.deepEqual(card.post_comments.map((f: any) => [f.n, f.review]), [[1, 'c1'], [2, 'c2'], [3, 'c3']], order);
+    assert.equal(card.post_comments[2].body, 'Is the video size checked?');
+    hydrateRows(b); // every read hydrates (ab, the server); the next write stores the fold
+    migrateCards(b);
+    assert.equal(b.reviews[0].card.id, CARD_ID, order);
+    assert.deepEqual(b.reviews[0].card.post_comments.map((f: any) => f.review), ['c1', 'c2', 'c3'], order);
+    assert.equal(b.decisions.filter((d: any) => d.id === 'qa-7-extra-video' && !d.superseded_by).length, 0, order);
+    const again = structuredClone(b.reviews[0].card);
+    migrateCards(b);
+    assert.deepEqual(b.reviews[0].card, again, `${order}: idempotent`);
   }
 });

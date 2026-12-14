@@ -148,19 +148,77 @@ test('the current head is used as commit_id, even when the row was drafted at an
   assert.equal(JSON.parse(e.gh.posts()[0].input!).commit_id, 'feedface1234');
 });
 
-test('a Post on a card finding settles the card and the row alike, and QA is not woken', async () => {
+test('QA comments on a PR wait for every answer: one Post holds, the last answer posts each Post comment as its own comment, and QA is not woken', async () => {
   const e = setup(cardBoard([{}, { body: BODY2, line: 40 }]));
   await e.tap(e.cardTap(1));
+  assert.equal(e.gh.posts().length, 0, 'nothing posts while #2 still waits on Eric');
+  assert.equal(e.rowOf('c1').status, 'pending');
+  assert.deepEqual([e.rowOf('c1').auto_post.state, e.rowOf('c1').auto_post.reason], ['holding', 'awaiting_group']);
+  await e.sweep();
+  assert.equal(e.gh.posts().length, 0, 'the sweep holds it too');
+  await e.tap(e.cardTap(2));
+  const posts = e.gh.posts();
+  assert.deepEqual(posts.map((p) => p.args[3]), ['repos/ROWSHR/rows-backend/pulls/2001/comments', 'repos/ROWSHR/rows-backend/pulls/2001/comments'], 'each comment as itself, no combined review');
+  assert.deepEqual(posts.map((p) => JSON.parse(p.input!).line), [20, 40]);
   assert.equal(e.rowOf('c1').status, 'posted');
-  assert.equal(e.rowOf('c2').status, 'pending');
+  assert.equal(e.rowOf('c2').status, 'posted');
   const feed = await (await e.app.request('/__ab/board')).json();
   const f = feed.decisions.find((d: Json) => d.id === 'qa-2001-drafts').post_comments;
   assert.equal(f[0].status, 'posted');
-  assert.match(f[0].posted_url, /discussion_r777$/);
-  assert.equal(f[0].auto_post.state, 'posted');
-  assert.equal(f[1].status, 'pending');
+  assert.match(f[0].posted_url, /discussion_r77\d$/);
   assert.equal(e.qa.length, 0);
+});
+
+test("only the comments marked Post go up, and a Don't post as the last answer releases them", async () => {
+  const BODY3 = 'Could this query use the existing index?';
+  const e = setup(cardBoard([{}, { body: BODY2, line: 40 }, { body: BODY3, line: 50 }]));
+  await e.tap(e.cardTap(1));
+  await e.tap(e.cardTap(3));
+  assert.equal(e.gh.posts().length, 0);
+  await e.tap(e.cardTap(2, 'skip'));
+  assert.deepEqual(e.gh.posts().map((p) => JSON.parse(p.input!).body), [BODY, BODY3]);
+  assert.equal(e.rowOf('c2').status, 'skipped');
+  assert.equal(e.qa.length, 0);
+});
+
+test("a card where every comment is Don't post posts nothing", async () => {
+  const e = setup(cardBoard([{}, { body: BODY2, line: 40 }]));
+  await e.tap(e.cardTap(1, 'skip'));
+  await e.tap(e.cardTap(2, 'skip'));
+  await e.sweep();
+  assert.equal(e.gh.calls.filter((c) => c.input !== undefined).length, 0);
+  assert.deepEqual([e.rowOf('c1').status, e.rowOf('c2').status], ['skipped', 'skipped']);
+});
+
+test('an answer older than the card it is on is never posted, and the card asks again (rows-backend#2153)', async () => {
+  // Eric's Dec 13 Post on c1 (its post failed); QA raised a NEW card on Dec 14 that holds c1. The old answer must not post as Eric.
+  const b = cardBoard([{ body: BODY2, line: 40 }]);
+  Object.assign(b.reviews[0].comments[0], { answered: { at: '2026-12-13T22:23:25.059Z', action: 'post' }, auto_post: { state: 'posting', at: '2026-12-13T22:24:00.000Z', attempt: 1, for: '2026-12-13T22:23:25.059Z', next_at: '2026-12-13T22:24:00.000Z' } });
+  Object.assign(b.decisions[0], { id: 'qa-2001-drafts-5e339cd', raised_by: 'QA', created_at: '2026-12-14T06:30:31.762Z', post_comments: [{ label: '#1 c1', n: 1, review: 'c1' }] });
+  const e = setup(b);
+  await e.sweep();
+  assert.equal(e.gh.calls.filter((c) => c.input !== undefined).length, 0, 'nothing is posted');
+  const feed = await (await e.app.request('/__ab/board')).json();
+  const f = feed.decisions.find((d: Json) => d.id === 'qa-2001-drafts-5e339cd').post_comments[0];
+  assert.equal(f.answered, undefined, 'the card shows it unanswered');
+  assert.equal(f.status, 'pending');
+  // His fresh Post on the new card does post.
+  await e.tap({ ...e.cardTap(1), decision_id: 'qa-2001-drafts-5e339cd:1', card_id: 'qa-2001-drafts-5e339cd', answered_at: '2026-12-14T07:00:00.000Z' });
   assert.equal(e.gh.posts().length, 1);
+  assert.equal(e.rowOf('c1').status, 'posted');
+});
+
+test('a QA re-raise that rewrites an answered comment drops the old answer', async () => {
+  const b = rowBoard([row('c1', { answered: { at: '2026-12-13T22:23:25.059Z', action: 'post' }, auto_post: { state: 'failed', at: '2026-12-13T22:24:00.000Z', attempt: 1, for: '2026-12-13T22:23:25.059Z', reason: 'unknown' } })]);
+  const { storeRows, hydrateRows } = await import('../src/review-rows.ts');
+  hydrateRows(b);
+  (b as Json).decisions = [{ id: 'qa-2001-drafts-new', raised_by: 'QA', group: '#2001', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2001', created_at: '2026-12-14T06:30:00.000Z', options: [],
+    post_comments: [{ label: '#1 c1: rewritten', n: 1, path: PATH, line: 20, severity: 'low', context: 'Why.', body: 'What do you think about a different fix here?', status: 'pending' }] }];
+  storeRows(b);
+  const c = (b as Json).reviews[0].comments[0];
+  assert.equal(c.body, 'What do you think about a different fix here?');
+  assert.equal(c.answered, undefined);
+  assert.equal(c.auto_post, undefined);
 });
 
 test("'all' posts every pending comment, one call each", async () => {

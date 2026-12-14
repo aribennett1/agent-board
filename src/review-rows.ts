@@ -14,7 +14,7 @@
 //   board.decisions (cleared, pruned) is dropped from the record.
 // A card on a PR with no drafted review stays in board.decisions: it is the only copy.
 
-import { findingOnEricsTurn, githubDraftOf, postFailed, releaseHandedBack } from './card-lifecycle.ts';
+import { findingOnEricsTurn, githubDraftOf, hiddenFromEric, postFailed, releaseHandedBack } from './card-lifecycle.ts';
 import { ericsTurn, type EricsTurn } from './board-view.ts';
 import { answersFromAsks, isFindingSettled, reviewFindings } from './ui-modules.ts';
 
@@ -327,9 +327,73 @@ export function hydrateRows(b: Json): Json {
   if (Array.isArray(b.decisions) || all.length) b.decisions = all;
   // Rows are copied onto the cards before ensureCards too: whether a card is still on his turn reads its findings' state.
   copyRows(b, thread);
+  foldQaCards(b);
   ensureCards(b);
   copyRows(b, thread);
   return b;
+}
+
+/** A QA card (raised by QA, or a derived qa-<pr>-drafts card). Only QA's comments are grouped and posted together (Eric, Dec 14 2026). */
+export const isQaCard = (d: Json | undefined): boolean => !!d && (d.raised_by === 'QA' || (d.raised_by === undefined && /^qa-/.test(String(d.id ?? ''))));
+
+/**
+ * Eric answers all of QA's comments on a PR on ONE card (t1320u, Dec 14 2026). When two or more QA cards on the same drafted review are open on his
+ * turn, the oldest one keeps the PR and the others are superseded by it: each of their row references moves onto it (a new finding number), so their
+ * answers, which live on the rows, come along. A card with an unlinked inline finding waits for the next write (storeRows links it first). Idempotent.
+ */
+function foldQaCards(b: Json) {
+  const v = vis(b);
+  for (const r of Array.isArray(b.reviews) ? b.reviews : []) {
+    if (!r || r.closed) continue;
+    const open = cards(b).filter((d) => !d.superseded_by && isQaCard(d) && draftFor(b, d) === r && turnOf(v, d).open
+      && d.post_comments.every((f: Json) => typeof f?.review === 'string'));
+    if (open.length < 2) continue;
+    const at = (d: Json) => { const t = Date.parse(String(d.created_at ?? '')); return Number.isFinite(t) ? t : Infinity; };
+    const [keep, ...rest] = [...open].sort((x, y) => at(x) - at(y) || String(x.id).localeCompare(String(y.id)));
+    for (const d of rest) {
+      for (const f of d.post_comments) {
+        if (keep.post_comments.some((k: Json) => k?.review === f.review)) continue;
+        const n = Math.max(0, ...keep.post_comments.map((k: Json, i: number) => findingN(k, i))) + 1;
+        keep.post_comments.push({ label: String(f.label ?? f.review).replace(/^#\d+\b/, `#${n}`), n, review: f.review });
+      }
+      d.superseded_by = keep.id;
+    }
+  }
+}
+
+/**
+ * An answer counts only for the card it was given on or a newer one: never when it is older than the card holding the finding (created_at) or than the
+ * finding's last rewrite (revision_at). rows-backend#2153 (Dec 14 2026 1:31 AM ET): a new QA card reused row c3 and the board posted a Dec 13 answer as Eric.
+ */
+export function answerIsCurrent(c: Json | undefined, card?: Json): boolean {
+  const at = Date.parse(String(c?.answered?.at ?? ''));
+  if (!Number.isFinite(at)) return false;
+  const since = [card?.created_at, c?.revision_at].map((x) => Date.parse(String(x ?? ''))).filter(Number.isFinite);
+  return since.every((t) => at >= t);
+}
+
+/** A comment Eric still has to answer before the PR's QA comments post: open, not hidden (code changed), and no current Post on it. */
+const waitsOnEric = (c: Json, card?: Json): boolean => !settled(c?.status) && !hiddenFromEric(c) && !(c.answered?.action === 'post' && answerIsCurrent(c, card));
+
+/**
+ * QA's comments on a PR post only once every one of them is answered (Eric t1320u, Dec 14 2026). The ones still waiting on him: every finding on a live
+ * QA card for the PR that he can answer, and every row of its drafted review that no live card holds. Empty means the board may post the PR's Post answers, each as its own
+ * comment. Call on a hydrated board.
+ */
+export function qaWaiting(b: Json, repo: string, pr: number): string[] {
+  const out: string[] = [];
+  const held = new Set<string>();
+  const v = vis(b);
+  const live = cards(b).filter((d) => !d.superseded_by && cardPr(d)?.repo === repo && cardPr(d)?.pr === pr);
+  // Only a card he can answer (on his turn, or his note parked with the bot) can hold the PR back; one he can't see never blocks it.
+  const asking = (d: Json) => { const t = turnOf(v, d); return t.open || t.held; };
+  for (const d of live) d.post_comments.forEach((f: Json, i: number) => {
+    if (typeof f?.review === 'string') held.add(f.review);
+    if (isQaCard(d) && f && asking(d) && waitsOnEric(f, d)) out.push(`${d.id}:${findingN(f, i)}`);
+  });
+  const r = draftOf(b, { repo, pr });
+  if (r && !r.closed) for (const c of r.comments ?? []) if (c?.id && !held.has(c.id) && waitsOnEric(c)) out.push(`${repo}#${pr}:${c.id}`);
+  return out;
 }
 
 /** Numbers each card's findings uniquely, hands parked notes back, and copies each row onto the findings that point at it. Idempotent. */
@@ -347,6 +411,8 @@ function copyRows(b: Json, thread: (k: string) => unknown) {
       const row = (draft.comments ?? []).find((r: Json) => r.id === f.review);
       if (!row) continue;
       for (const k of ROW_FIELDS) set(f, onCard(k), row[k]);
+      // An answer older than this card (or than the row's last rewrite) is not his answer here: the card asks again, and the row is left as is.
+      if (f.answered && !settled(f.status) && f.auto_post?.state !== 'posted' && !answerIsCurrent(f, d)) { delete f.answered; delete f.auto_post; }
       snapshots.set(f, shared(f));
     }
   }
@@ -380,6 +446,8 @@ function mergeInto(row: Json, f: Json, d: Json) {
   if (settled(row.status)) delete row.pending_bot;
   if (d.sha) row.head = d.sha;
   clearFailedPostOnReanchor(prev, row);
+  // A re-raise that rewrote an open comment is a new comment: his answer was to the old text, so it is asked again (rows-backend#2153, Dec 14 2026).
+  if (!settled(row.status) && norm(prev.body) !== norm(row.body) && f.answered === undefined) { delete row.answered; delete row.auto_post; }
 }
 
 /** Before a write: link inline findings to their row, write back what changed, strip copies off the cards, and fold each card of a drafted review into the review. Returns ids linked. */
@@ -394,7 +462,7 @@ export function storeRows(b: Json, onSuppressed?: (s: { repo: string; pr: number
     const draft = draftFor(b, d);
     if (draft && !owners.has(draft)) {
       const mine = decisions.filter((x) => x && Array.isArray(x.post_comments) && !x.superseded_by && draftFor(b, x) === draft);
-      owners.set(draft, (draft.card?.id ? mine.find((x) => x.id === draft.card.id) : mine.find((x) => x.id === `qa-${draft.pr}-drafts`) ?? mine[0]) as Json);
+      owners.set(draft, ((draft.card?.id ? mine.find((x) => x.id === draft.card.id) : undefined) ?? mine.find((x) => x.id === `qa-${draft.pr}-drafts`) ?? mine[0]) as Json);
     }
   }
   b.decisions = decisions.filter((d: Json) => {
@@ -577,11 +645,11 @@ export function postedAnswers(b: Json): AnswerTarget[] {
     d.post_comments.forEach((f: Json, i: number) => {
       const ref = typeof f?.review === 'string' ? f.review : String(findingN(f, i));
       if (typeof f?.review === 'string') seen.add(`${p.repo}#${p.pr}:${f.review}`);
-      if (open(f)) out.push({ ...p, ref, rowId: ref, cardId: d.id, n: findingN(f, i), c: f });
+      if (open(f) && answerIsCurrent(f, d)) out.push({ ...p, ref, rowId: ref, cardId: d.id, n: findingN(f, i), c: f });
     });
   }
   for (const r of Array.isArray(b.reviews) ? b.reviews : []) for (const c of r.comments ?? []) {
-    if (!seen.has(`${r.repo}#${r.pr}:${c.id}`) && open(c)) out.push({ repo: r.repo, pr: r.pr, ref: c.id, rowId: c.id, cardId: null, n: null, c });
+    if (!seen.has(`${r.repo}#${r.pr}:${c.id}`) && open(c) && answerIsCurrent(c)) out.push({ repo: r.repo, pr: r.pr, ref: c.id, rowId: c.id, cardId: null, n: null, c });
   }
   return out;
 }

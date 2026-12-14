@@ -50,6 +50,9 @@ import { AlreadyDecidedBanner } from "./PostApprovalBlock";
 import {
   allFindingsAnswered,
   findingAnswerLabel,
+  findingsProgress,
+  GROUP_HOLD_TEXT,
+  postsAsGroup,
   isFindingSettled,
   holdText,
   type FindingAction,
@@ -235,12 +238,20 @@ export function ReviewFindingsBlock({
   const [allError, setAllError] = useState(false);
   const done = allFindingsAnswered(decision, undefined, answered);
   void done;
+  const group = postsAsGroup(decision);
+  const progress = findingsProgress(findings, answered);
   return (
     <section className="review-findings" aria-label="Review comments">
       <AlreadyDecidedBanner decided={decision.already_decided} />
       <div className="post-approval-head">
         <span className="post-approval-kicker">Exact comments ({findings.length})</span>
+        {group && (
+          <span className={`review-flag${progress.done === progress.total ? " ok" : " skipped"}`} role="status">
+            {progress.done} of {progress.total} answered
+          </span>
+        )}
       </div>
+      {group && progress.done < progress.total && <p className="hint">{GROUP_HOLD_TEXT}</p>}
       <ol className="post-comments-list">
         {findings.map((f) => (
           <li key={f.n}>

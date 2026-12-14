@@ -22,6 +22,10 @@
 //   finding number 1 was marked posted with the same comment id.
 // - A thread reply on Eric's own PR (author aribennett1) then resolves its review thread, unless the finding says resolve: false (a question to the
 //   reviewer); a teammate's thread is never resolved, and a failed resolve is a notice, never a re-post (src/review-threads.ts).
+// - QA's comments on a PR post together (Eric t1320u and 10:29 AM ET, Dec 14 2026: "still posts each comment as itself"): a Post on a QA comment holds
+//   (auto_post {state: holding, reason: awaiting_group}) while any other QA comment on that PR still waits on him (qaWaiting in src/review-rows.ts). His last
+//   answer, a Post or a Don't post, releases the PR: each comment he marked Post is then posted as its own comment through post() below. All Don't post posts nothing.
+//   An answer older than the card it is on is never used (answerIsCurrent, rows-backend#2153).
 // - AUTO_POST_REVIEWS=0 turns it off (Post wakes QA as before).
 
 import { approvedFor, approveMessage, changedAfterApproval, hasAnyApproval, markAttempt } from './message-approval.ts';
@@ -34,7 +38,7 @@ import { isDue, nextTryAt, postErrorKind } from './post-retry.ts';
 import { NOTICE_TAIL } from './notices.ts';
 import { recordActivity } from './activity.ts';
 import { ghAuthBlocker } from './blocker-card.ts';
-import { answerTargets, hydrateRows, postedAnswers, type AnswerTarget } from './review-rows.ts';
+import { answerTargets, hydrateRows, isQaCard, postedAnswers, qaWaiting, type AnswerTarget } from './review-rows.ts';
 import { withTelemetryDb } from './telemetry.ts';
 import { reportFailure } from './failure-hook.ts';
 import { onPrBranch, resolveFix, unfilledBlank } from './fix-claim.ts';
@@ -166,6 +170,12 @@ export function makeAutoPost(deps: AutoPostDeps) {
     try { return row ? hydrateRows(JSON.parse(row.json)) : null; } catch { return null; }
   };
   const handedToQa = (t: AnswerTarget) => postFailed(t.c);
+  /** A QA comment (a QA card's finding, or a Reviews row no card holds) whose PR still has QA comments waiting on Eric: it is not posted yet. */
+  const isQa = (b: Json, t: AnswerTarget) => !t.cardId || isQaCard((b.decisions ?? []).find((x: Json) => x?.id === t.cardId));
+  const awaitingGroup = (b: Json, t: AnswerTarget) => isQa(b, t) && qaWaiting(b, t.repo, t.pr).length > 0;
+  /** The QA comments on these PRs that hold for the group (awaiting_group) and may post now: the PR has nothing left waiting on Eric. */
+  const releasable = (b: Json, prs: { repo: string; pr: number }[]) => postedAnswers(b).filter((t) => t.c.auto_post?.state === 'holding' && t.c.auto_post.reason === 'awaiting_group'
+    && prs.some((p) => p.repo === t.repo && p.pr === t.pr) && !inflight.has(keyOf(t)) && !awaitingGroup(b, t));
   const botOfCard = (id: string): string | undefined => { const d = (board()?.decisions ?? []).find((x: Json) => x?.id === id); return typeof d?.raised_by === 'string' ? d.raised_by : undefined; };
   // A post that failed before the board queued GitHub trouble (deploy of Dec 10 2026): a fix reply goes to holding, a GitHub blip back in the queue. Once each.
   const REQUEUE = new Set(['network', 'rate_limited', 'auth']);
@@ -198,7 +208,7 @@ export function makeAutoPost(deps: AutoPostDeps) {
   }
 
   /** Marks the row holding (only when what Eric sees would change). */
-  const hold = async (t: AnswerTarget, c: Json, reason: 'needs_sha' | 'not_on_branch', sha: string | null) => {
+  const hold = async (t: AnswerTarget, c: Json, reason: 'needs_sha' | 'not_on_branch' | 'awaiting_group', sha: string | null) => {
     const a = c.auto_post;
     if (a?.state === 'holding' && a.for === c.answered?.at && a.reason === reason && (a.sha ?? null) === sha) return;
     await setState(t, 'holding', 1, ['--auto-reason', reason, ...(sha ? ['--auto-sha', sha] : [])]);
@@ -228,8 +238,11 @@ export function makeAutoPost(deps: AutoPostDeps) {
       try { (deps.telemetry ?? ((x) => writeTelemetry(x, now().toISOString())))(row); } catch { /* observational */ }
     };
     try {
-      const fresh = (postedAnswers(board() ?? {}) as AnswerTarget[]).find((x) => keyOf(x) === key);
+      const now_ = board() ?? {};
+      const fresh = (postedAnswers(now_) as AnswerTarget[]).find((x) => keyOf(x) === key);
       if (!fresh) return { ok: null, skipped: 'settled' };
+      // QA's comments on a PR wait until he answered all of them (a row already on GitHub is still settled by the steps below).
+      if (fresh.c.auto_post?.state !== 'posted' && awaitingGroup(now_, fresh)) { await hold(t, fresh.c, 'awaiting_group', null); return { ok: null, skipped: 'holding' }; }
       const fx = fixOf(fresh.c);
       if (fx.needs) {
         const held = await holdUnlessOnBranch(t, fresh.c, fx);
@@ -379,8 +392,12 @@ export function makeAutoPost(deps: AutoPostDeps) {
         for (const t of needsFix) { const j = hold(t, t.c, 'needs_sha', null).catch(() => {}).finally(() => jobs.delete(j)); jobs.add(j); }
         return { engaged: false, started: 0 };
       }
-      if (todo.length) track(todo, p);
-      return { engaged: true, started: todo.length };
+      const b = board() ?? {};
+      const more = releasable(b, all).filter((x) => !todo.some((y) => keyOf(y) === keyOf(x)));
+      const order = postedAnswers(b).map(keyOf);
+      const batch = [...todo, ...more].sort((x, y) => order.indexOf(keyOf(x)) - order.indexOf(keyOf(y)));
+      if (batch.length) track(batch, p);
+      return { engaged: true, started: batch.length };
     },
     /** Resumes comments this board left in 'posting' or 'posted' (a restart mid-post, or a board write that failed after the post). */
     async sweep(): Promise<number> {
@@ -395,11 +412,22 @@ export function makeAutoPost(deps: AutoPostDeps) {
         if (handedToQa(t)) return false;
         // Only a post this board started is resumed: an answer with no state was sent to QA (before deploy or with the flag off).
         if (a?.state === 'posting') return isDue(t0, a); // queued: its next try time (src/post-retry.ts)
+        if (a?.state === 'holding' && a.reason === 'awaiting_group') return !awaitingGroup(b, t);
+        if (a?.state !== 'posted' && awaitingGroup(b, t)) return false;
         if (a?.state === 'holding') return !fixOf(t.c).unresolved && t0 - Date.parse(a.at) >= AGE_MIN_MS; // holding for a commit: nothing to check until the bot supplies one
         return a?.state === 'posted' && t0 - Date.parse(a.at) >= AGE_MIN_MS;
       });
       await run(due, null);
       return due.length;
+    },
+    /** Eric's Don't post may be the PR's last answer: posts the QA comments that were holding for it (each as its own comment). Returns how many started. */
+    release(p: Json): number {
+      if (!autoPostEnabled(deps.env) || p?.event !== 'review.answer') return 0;
+      const b = board() ?? {};
+      const prs = answerTargets(b, p);
+      const todo = releasable(b, prs.length ? prs : typeof p.repo === 'string' ? [{ repo: p.repo, pr: Number(p.pr) }] : []);
+      if (todo.length) track(todo, null);
+      return todo.length;
     },
     /** Resolves when every background post has finished (tests, shutdown). */
     async idle() { while (jobs.size) await Promise.all([...jobs]); },

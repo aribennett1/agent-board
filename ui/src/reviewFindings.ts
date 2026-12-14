@@ -2,6 +2,7 @@ import type { Ask, Decision, PostCommentDraft } from "./data/types";
 import { isEditedPost, type ReviewPayload } from "./delivery";
 import { postText } from "./entities";
 import { findingOnEricsTurn, postFailed } from "./cardLifecycle";
+import { raisedByFromId } from "./raisedBy";
 
 // ops review cards answer one finding at a time: Post, Don't post, or a free-text note.
 // Card-level multi-select and a "Post none" option are not used.
@@ -118,10 +119,24 @@ export function answersFromAsks(asks: Ask[] | undefined, cardId: string, finding
 }
 
 
+/** QA's comments on a PR post together (Eric, Dec 14 2026): one rule for the card's hint and a held comment's status line. */
+export const GROUP_HOLD_TEXT = "Posts once you've answered every comment on this PR, each as its own comment.";
+
+/** QA's cards post as a group: nothing goes to GitHub until every comment on the PR is answered (src/review-auto-post.ts). */
+export const postsAsGroup = (d: Pick<Decision, "id" | "raised_by">): boolean => raisedByFromId(d.id) === "QA" || d.raised_by === "QA";
+
+/** How many of a card's comments are answered (Post, Don't post, posted, or his note with the bot), for the "3 of 5 answered" line. */
+export function findingsProgress(findings: ReviewFinding[], answered: FindingAnswerMap): { done: number; total: number } {
+  const all = answered.get("all");
+  const done = findings.filter((f) => isFindingSettled(f, all ?? answered.get(String(f.n)))).length;
+  return { done, total: findings.length };
+}
+
 /** Why a finding's reply is not posted yet: it claims a fix, and its commit is missing or not on the PR branch (src/fix-claim.ts). Null when not held. */
 export const holdText = (c: { auto_post?: { state?: string; reason?: string; sha?: string } }): string | null => {
   const a = c.auto_post;
   if (a?.state !== "holding") return null;
+  if (a.reason === "awaiting_group") return GROUP_HOLD_TEXT;
   return a.reason === "needs_sha" || !a.sha
     ? "Waiting on the fix commit, posts by itself once it's on the PR."
     : `Waiting on the fix commit ${a.sha.slice(0, 7)}, posts by itself once it's on the PR.`;
