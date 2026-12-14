@@ -631,6 +631,9 @@ export function backfillAnswers(b: Json): string[] {
 /** A comment Eric answered, as the board's own Post needs it: where it lives (repo, PR), how `ab review-status` names it (ref), and its fields. */
 export type AnswerTarget = { repo: string; pr: number; ref: string; rowId: string; cardId: string | null; n: number | null; c: Json };
 
+/** One answered comment's identity: its PR, the card holding it (none for a Reviews row) and its row id. A finding with no row of its own has only its number for a row id, and every card on a PR has a finding #1 (rows-backend#2027 had six open ones), so the number alone is not an identity; a row linked from a card is one comment however it is reached. */
+export const answerKey = (t: Pick<AnswerTarget, 'repo' | 'pr' | 'cardId' | 'rowId' | 'c'>): string => `${t.repo}#${t.pr}:${typeof t.c?.review === 'string' ? '' : t.cardId ?? ''}:${t.rowId}`;
+
 const findingN = (c: Json, i: number) => (Number.isInteger(c.n) ? c.n : Number(/#(\d+)\b/.exec(String(c.label ?? ''))?.[1] ?? i + 1));
 
 /** Every comment on a hydrated board that Eric answered Post and that is not posted or skipped yet; a row linked from a card is listed once, from the card. */

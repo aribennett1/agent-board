@@ -8,7 +8,8 @@ import type { DatabaseSync } from 'node:sqlite';
 //   product    a Slack question to product is out
 //   conflict   a merge conflict the work ledger holds (Engineer's to resolve; the board's own merge while a script has it)
 //   unpushed   Engineer's worktree has commits origin lacks (a fix is built)
-//   comments   open review-comment wakes (pr-watch's prc: items), with the people's names when the wake names them
+//   comments   open review-comment wakes (pr-watch's prc: items): the bot picked them up and its cards are incoming, with the people's names when the wake names them.
+//              Only an open card of his (the card source) ever says "your answer"; this one waits on the bot
 //   check      a failed-check item in the ledger, or an open check wake
 //   qa         QA has not reviewed the newest push
 //   approvals  the review gate still lists human approvals (count and names from pr-watch's gate row)
@@ -23,7 +24,13 @@ export type WaitSource = 'card' | 'product' | 'conflict' | 'unpushed' | 'comment
 export type WaitReason = { text: string; source: WaitSource; since: string | null };
 
 /** The slice of a My PRs blocker chip (src/my-pr-status.ts Blocker) the reason reads. */
-export type BlockerLike = { who: string; label: string; since?: string; by?: string; contradicted?: boolean; held?: boolean };
+export type BlockerLike = { who: string; label: string; since?: string; by?: string; contradicted?: boolean; held?: boolean; from_note?: boolean };
+
+/**
+ * A chip that says a card waits on Eric: his own open card (the chip is only built for open, unparked cards), never Engineer's pr-status note that merely
+ * names him ("Waiting on you", from_note) with no card open. Dec 14 2026: #2328 read "your answer: Waiting on you, waiting 39m" with 0 open cards.
+ */
+export const asksEric = (b: BlockerLike): boolean => b.who === 'eric' && !b.held && !b.contradicted && !b.from_note;
 /** One open wake target on the PR, with the time its subject first appeared when pr-watch knows it. */
 export type WakeFact = { item_kind: string | null; item_ref: string | null; first_seen: string | null; woken_at: string; bot: string };
 export type LedgerFact = { kind: string; owner: string | null; state: string; waiting_on: string | null; first_seen_at: string; base: string | null; check: string | null };
@@ -74,14 +81,14 @@ const WAKE_WORDS: Record<string, string> = {
   stuck_draft: 'a stuck draft',
   resolved_unfixed: 'a resolved review thread with no fix',
   slack_reply: 'a Slack reply',
-  answer: "Eric's answer",
+  answer: 'Engineer acting on your answer',
   nudge: 'a nudge',
 };
 
 /** The one reason a handed-off PR shows. Pure: facts in, words out; the first source that has something wins. */
 export function pickReason(f: ReasonFacts): WaitReason {
   const live = f.blockers.filter((b) => !b.contradicted);
-  const eric = live.find((b) => b.who === 'eric' && !b.held);
+  const eric = live.find(asksEric);
   if (eric) return { text: `your answer: ${plain(eric.label.replace(/^Answer:\s*/i, ''))}`, source: 'card', since: eric.since ?? null };
   const product = live.find((b) => b.who === 'product');
   if (product) return { text: 'product answer', source: 'product', since: product.since ?? null };
@@ -96,8 +103,10 @@ export function pickReason(f: ReasonFacts): WaitReason {
   const comments = f.wakes.filter((w) => w.item_kind === 'comment' || w.item_kind === 'review');
   if (comments.length) {
     const names = [...new Set(comments.map((w) => authorOf(w.item_ref)).filter((x): x is string => !!x))];
-    const what = comments.length === 1 ? 'an unanswered review comment' : `${comments.length} unanswered review comments`;
-    return { text: names.length ? `${what} from ${joinNames(names)}` : what, source: 'comments', since: earliest(comments.map((w) => w.first_seen ?? w.woken_at)) };
+    // No card of his is open for them (the card source above won), so they wait on the bot, not on him: it is turning them into cards.
+    const one = comments.length === 1;
+    const what = `${one ? 'a review comment' : `${comments.length} review comments`}${names.length ? ` from ${joinNames(names)}` : ''}`;
+    return { text: `${f.bot} picked ${one ? 'it' : 'them'} up, ${one ? 'card' : 'cards'} incoming (${what})`, source: 'comments', since: earliest(comments.map((w) => w.first_seen ?? w.woken_at)) };
   }
   const check = f.ledger.find((w) => w.kind === 'failed_check' || w.kind === 'infra_check');
   const checkWake = f.wakes.find((w) => w.item_kind === 'check');

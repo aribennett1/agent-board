@@ -29,7 +29,7 @@ test('pickReason: the most specific source wins, in order', () => {
     [{ blockers: all.blockers.slice(1) }, 'product', 'product answer'],
     [{ blockers: all.blockers.slice(2) }, 'conflict', 'base conflict for Engineer to resolve'],
     [{ blockers: all.blockers.slice(2), ledger: [] }, 'unpushed', 'fix built, waiting to push (2 commits)'],
-    [{ blockers: all.blockers.slice(2), ledger: [], unpushed: 0 }, 'comments', 'an unanswered review comment'],
+    [{ blockers: all.blockers.slice(2), ledger: [], unpushed: 0 }, 'comments', 'Engineer picked it up, card incoming (a review comment)'],
     [{ blockers: all.blockers.slice(2), ledger: [], unpushed: 0, wakes: [wake('missing_approvals')] }, 'qa', "QA's review of the newest commit"],
     [{ blockers: all.blockers.slice(3), ledger: [], unpushed: 0, wakes: [wake('missing_approvals')] }, 'approvals', 'needs 1 human approval'],
     [{ blockers: all.blockers.slice(3), ledger: [], unpushed: 0, wakes: [], gate: null }, 'ci', 'CI to finish'],
@@ -38,8 +38,8 @@ test('pickReason: the most specific source wins, in order', () => {
 });
 
 test('pickReason: names only where the data has them, held and contradicted chips never count', () => {
-  assert.equal(pickReason(facts({ wakes: [wake('comment', { item_ref: 'app#1 comment 5 by zedatrix -> card x' }), wake('comment', { item_ref: 'app#1 comment 6 by cursor -> card y' }), wake('review', { item_ref: 'app#1 review 7' })] })).text, '3 unanswered review comments from zedatrix and Bugbot');
-  assert.equal(pickReason(facts({ wakes: [wake('comment', { item_ref: 'app#1 comment 5 -> card x' })] })).text, 'an unanswered review comment', 'no author in the wake: no name');
+  assert.equal(pickReason(facts({ wakes: [wake('comment', { item_ref: 'app#1 comment 5 by zedatrix -> card x' }), wake('comment', { item_ref: 'app#1 comment 6 by cursor -> card y' }), wake('review', { item_ref: 'app#1 review 7' })] })).text, 'Engineer picked them up, cards incoming (3 review comments from zedatrix and Bugbot)');
+  assert.equal(pickReason(facts({ wakes: [wake('comment', { item_ref: 'app#1 comment 5 -> card x' })] })).text, 'Engineer picked it up, card incoming (a review comment)', 'no author in the wake: no name');
   assert.equal(pickReason(facts({ wakes: [wake('missing_approvals')], gate: { snippet: 'review gate (Tier 3): 0/3 human approvals on the current commit; Approval from zedatrix', first_seen: ago(9) } })).text, 'needs 3 human approvals, including zedatrix');
   assert.equal(pickReason(facts({ wakes: [wake('missing_approvals')], gate: { snippet: 'review gate (Tier 1): 0/1 human approvals', first_seen: ago(9) } })).text, 'needs 1 human approval');
   assert.equal(pickReason(facts({ wakes: [wake('missing_approvals')] })).text, 'human approvals', 'a gate row we cannot read: no number made up');
@@ -54,7 +54,7 @@ test('pickReason: names only where the data has them, held and contradicted chip
 test('the clock is when the PR started waiting on the reason, not the newest wake', () => {
   const p = pickReason(facts({ woken_at: ago(1), wakes: [wake('comment', { first_seen: ago(284), woken_at: ago(1) }), wake('comment', { first_seen: ago(40), woken_at: ago(1) })] }));
   assert.equal(p.since, ago(284), 'the oldest open comment');
-  assert.equal(waitingPhrase(p, NOW.getTime()), '2 unanswered review comments, waiting 4h 44m');
+  assert.equal(waitingPhrase(p, NOW.getTime()), 'Engineer picked them up, cards incoming (2 review comments), waiting 4h 44m');
   assert.equal(waitingPhrase({ text: 'fix built, waiting to push (1 commit)', source: 'unpushed', since: null }, NOW.getTime()), 'fix built, waiting to push (1 commit)', 'no start time: no made-up clock');
 });
 
@@ -95,7 +95,7 @@ test('handedItems: each PR says what it waits on, with the time it began, read f
   const blockers = (_r: string | undefined, n: number) => (n === 13 ? [{ who: 'qa', label: 'QA has not reviewed the push to abc' }] : []);
   const h = Object.fromEntries(handedItems(db, 'Engineer', [], (JSON.parse((db.prepare("SELECT json FROM ui_feed WHERE key = 'feed'").get() as any).json).mine), env(), blockers).map((x) => [x.pr, x]));
   assert.deepEqual(h[10].waiting_on, { text: 'needs 2 human approvals, including zedatrix', source: 'approvals', since: ago(284) });
-  assert.deepEqual(h[11].waiting_on, { text: '2 unanswered review comments from zedatrix and Bugbot', source: 'comments', since: ago(120) });
+  assert.deepEqual(h[11].waiting_on, { text: 'Engineer picked them up, cards incoming (2 review comments from zedatrix and Bugbot)', source: 'comments', since: ago(120) });
   assert.deepEqual(h[12].waiting_on, { text: 'base conflict for Engineer to resolve', source: 'conflict', since: ago(95) });
   assert.deepEqual(h[13].waiting_on, { text: "QA's review of the newest commit", source: 'qa', since: null });
   for (const x of Object.values(h)) assert.equal(x.woken_at, ago(2), 'the newest wake stays on the item, but it is not the clock');
@@ -120,4 +120,24 @@ test('handedItems: a question card the bot raised on a PR (nothing woken) is lis
   assert.equal(h[0].stalled, false, 'it waits on Eric, not on a bot that has not picked it up');
   assert.deepEqual(handedItems(db, 'QA', [], [prRow(10), prRow(11)], env(), blockers).map((x) => x.pr), [11]);
   assert.deepEqual(handedItems(db, 'Engineer', [], null, env(), blockers), [], 'no PR list: nothing to look up');
+});
+
+// Dec 14 2026: #2328 read "your answer: Waiting on you, waiting 39m" with no card of his open (Engineer's pr-status note named him), and a fresh Bugbot item on #2027
+// read "3 unanswered review comments from Bugbot", which looked like it waited on him. Only an open card of his says "your answer".
+test('"your answer" needs an open card of his: a pr-status note that merely names him, or fresh comments the bot is turning into cards, never says it', () => {
+  const note = { who: 'eric', label: 'Waiting on you', since: ago(39), by: 'Engineer', from_note: true };
+  const withNote = pickReason(facts({ blockers: [note], wakes: [wake('answer')] }));
+  assert.deepEqual([withNote.source, withNote.text], ['wake', 'Engineer acting on your answer']);
+  assert.equal(pickReason(facts({ blockers: [note] })).source, 'handoff', 'a note alone is no card');
+  const fresh = pickReason(facts({ wakes: [wake('comment', { item_ref: 'app#1 comment 5 by cursor -> card x' }), wake('comment', { item_ref: 'app#1 comment 6 by cursor -> card y' }), wake('comment', { item_ref: 'app#1 comment 7 by cursor -> card z' })] }));
+  assert.equal(fresh.text, 'Engineer picked them up, cards incoming (3 review comments from Bugbot)');
+  assert.doesNotMatch(fresh.text, /you/i);
+  const card = pickReason(facts({ blockers: [note, { who: 'eric', label: 'Answer: Bugbot: EIN filing rejected', since: ago(50), by: 'Engineer' }], wakes: [wake('comment')] }));
+  assert.deepEqual([card.source, card.text], ['card', 'your answer: Bugbot: EIN filing rejected']);
+});
+
+test('handedItems: a note chip that names Eric is not a card of his, so the PR is not listed as "your answer"', () => {
+  const db = seed();
+  const blockers = (_r: string | undefined, n: number) => (n === 10 ? [{ who: 'eric', label: 'Waiting on you', since: ago(39), by: 'Engineer', from_note: true }] : []);
+  assert.deepEqual(handedItems(db, 'Engineer', [], [prRow(10)], env(), blockers), []);
 });

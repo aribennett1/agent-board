@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { pickReason, readReasonFacts, type BlockerLike } from './handed-reason.ts';
+import { asksEric, pickReason, readReasonFacts, type BlockerLike } from './handed-reason.ts';
 import { clockET, sinceWords, type BlockedItem, type HandedItem, type LiveRunInfo, type LiveWork } from '../ui/src/liveWork.ts';
 
 // "Who is on this PR right now?", worked out on each board read from what already exists; nothing is stored.
@@ -187,7 +187,7 @@ export function handedItems(db: DatabaseSync, bot: string, runs: LiveRun[], feed
   const onEric = new Set<string>();
   for (const p of feed ?? []) {
     const repo = p.repo ?? p.repo_full?.split('/').pop();
-    const card = repo ? blockersOf(p.repo_full, p.number).find((x) => x.who === 'eric' && !x.held && !x.contradicted && x.by?.toLowerCase() === bot.toLowerCase() && x.since) : undefined;
+    const card = repo ? blockersOf(p.repo_full, p.number).find((x) => asksEric(x) && x.by?.toLowerCase() === bot.toLowerCase() && x.since) : undefined;
     if (!repo || !card) continue;
     if (!byPr.has(`${repo.toLowerCase()}#${p.number}`)) onEric.add(`${repo.toLowerCase()}#${p.number}`);
     add(`${repo}#${p.number}`, card.since);

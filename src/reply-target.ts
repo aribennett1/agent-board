@@ -18,6 +18,16 @@ export function threadIdOf(c: Json): string | null {
   return /^[1-9]\d*$/.test(raw) ? raw : null;
 }
 
+/**
+ * The in_reply_to_id values a reply to comment replyTo may come back with: replyTo itself, and its thread's root, since GitHub threads every reply
+ * under the root (rows-backend#2360, Dec 14 2026: a reply to 4918644217 landed under root 4906714683, so the board refused to mark it posted).
+ * comments is the PR's review-comment list the poster already read, which holds replyTo.
+ */
+export function threadIds(comments: Json[], replyTo: string): string[] {
+  const root = comments.find((x) => String(x?.id) === replyTo)?.in_reply_to_id;
+  return root ? [replyTo, String(root)] : [replyTo];
+}
+
 /** True when a finding answers someone's comment (it names one by url or in_reply_to): its reply is held to the fix-claim rule for replies. */
 export const answersComment = (c: Json): boolean =>
   (typeof c.url === 'string' && c.url.trim() !== '') || (c.in_reply_to !== undefined && c.in_reply_to !== null && c.in_reply_to !== '');

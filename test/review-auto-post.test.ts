@@ -923,3 +923,52 @@ test('an identical reply already in that thread is adopted; the same text as a t
   await b.app.autoPost.sweep(); await b.app.autoPost.idle();
   assert.equal(stray.posts().length, 1);
 });
+
+// rows-backend#2027 (Dec 14 2026 2:36 PM ET): every card on a PR has a finding #1. His Post on one card's #1 was posted as an older card's still-open #1
+// (the key was the PR and the number), so the older card's reply was "adopted" and his own thread got nothing.
+test('a Post on finding #1 of one card posts that card\'s reply in its own thread, never another card\'s open finding #1', async () => {
+  const g = replyGh();
+  const older = prcCard('engineer-prc-2001-501-2', 501, { auto_post: undefined, answered: { at: '2026-12-10T16:44:15.382Z', action: 'post' } });
+  const mine = prcCard('engineer-prc-2001-502-2', 502, { answered: undefined, auto_post: undefined });
+  const e = setup(prcBoard(older, mine), { gh: g });
+  const at = '2026-12-14T19:36:11.731Z';
+  const r = await e.tap({ event: 'review.answer', decision_id: 'engineer-prc-2001-502-2:1', card_id: 'engineer-prc-2001-502-2', repo: 'rows-backend', pr: 2001, comment_id: '1', finding: 1, action: 'post', answered_at: at });
+  assert.equal(r.status, 200);
+  assert.deepEqual(g.posts().map((p) => [p.args[3], JSON.parse(p.input!).body]), [['repos/ROWSHR/rows-backend/pulls/2001/comments/502/replies', 'This is intended, see the plan (502).']]);
+  assert.equal(finding(e, 'engineer-prc-2001-502-2').status, 'posted');
+  assert.equal(finding(e, 'engineer-prc-2001-501-2').status, undefined);
+  const keys = (e.db.prepare('SELECT card_id FROM message_approvals').all() as { card_id: string }[]).map((a) => a.card_id);
+  assert.deepEqual(keys, [`review:rows-backend#2001:engineer-prc-2001-502-2:1:${at}`]);
+});
+
+test('a recorded tap the board lost is put back by the sweep: it posts once in its own thread and never again', async () => {
+  const id = 'engineer-prc-2027-blk-resolved-unfixed-d34fa34', at = '2026-12-14T19:36:11.731Z';
+  const card = { ...prcCard(id, 4730441461), group: '#2027', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2027' };
+  card.post_comments = [{ ...card.post_comments[0], url: 'https://github.com/ROWSHR/rows-backend/pull/2027#discussion_r4730441461', body: 'This is intended, see the plan.', answered: undefined, auto_post: undefined } as any];
+  const g = replyGh();
+  const e = setup({ ...prcBoard(card), asks: [{ id: `${id}:1:post:${at}`, at, item_key: `decision:${id}`, label: card.title, kind: 'review', text: 'Finding #1: Post', ref: `${id}:1` }] }, { gh: g });
+  await e.app.autoPost.sweep(); await e.app.autoPost.idle();
+  assert.deepEqual(g.posts().map((p) => [p.args[3], JSON.parse(p.input!).body]), [['repos/ROWSHR/rows-backend/pulls/2027/comments/4730441461/replies', 'This is intended, see the plan.']]);
+  const f = finding(e, id);
+  assert.deepEqual([f.status, f.answered.at], ['posted', at]);
+  const b = e.stored(); b.decisions[0].post_comments[0] = { ...card.post_comments[0] }; // a re-raise wiped the row
+  e.db.prepare("UPDATE ui_doc SET json = ? WHERE key = 'board'").run(JSON.stringify(b));
+  await e.app.autoPost.sweep(); await e.app.autoPost.idle();
+  assert.equal(g.posts().length, 1);
+});
+
+// rows-backend#2360 (Dec 14 2026 2:55 PM ET): a reply to comment 501, a later comment of a thread whose root is 500, comes back in_reply_to 500 (GitHub always
+// threads under the root). The board called that misplaced, did not mark it posted, and a retry would have posted it twice.
+test('a reply to a later comment of a thread lands under the thread root: it is marked posted, and a retry adopts it instead of posting again', async () => {
+  const g = replyGh({ under: () => 500 });
+  g.state.existing = [{ id: 501, in_reply_to_id: 500, user: { login: 'zedatrix' }, body: 'question' }, { id: 500, user: { login: 'zedatrix' }, body: 'root' }];
+  const e = setup(prcBoard(prcCard('engineer-prc-2001-501-2', 501)), { gh: g });
+  await e.app.autoPost.sweep(); await e.app.autoPost.idle();
+  assert.equal(g.posts().length, 1);
+  assert.equal(finding(e, 'engineer-prc-2001-501-2').status, 'posted');
+  const again = replyGh(); again.state.existing = [...g.state.existing, { id: 9, in_reply_to_id: 500, user: { login: 'eric-gh' }, body: 'This is intended, see the plan (501).', html_url: 'https://github.com/ROWSHR/rows-backend/pull/2001#discussion_r9' }];
+  const f = setup(prcBoard(prcCard('engineer-prc-2001-501-2', 501)), { gh: again });
+  await f.app.autoPost.sweep(); await f.app.autoPost.idle();
+  assert.equal(again.posts().length, 0);
+  assert.equal(finding(f, 'engineer-prc-2001-501-2').posted_comment_id, '9');
+});

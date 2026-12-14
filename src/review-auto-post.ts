@@ -38,12 +38,12 @@ import { isDue, nextTryAt, postErrorKind } from './post-retry.ts';
 import { NOTICE_TAIL } from './notices.ts';
 import { recordActivity } from './activity.ts';
 import { ghAuthBlocker } from './blocker-card.ts';
-import { answerTargets, hydrateRows, isQaCard, postedAnswers, qaWaiting, type AnswerTarget } from './review-rows.ts';
+import { answerKey, answerTargets, hydrateRows, isQaCard, postedAnswers, qaWaiting, settled, type AnswerTarget } from './review-rows.ts';
 import { withTelemetryDb } from './telemetry.ts';
 import { reportFailure } from './failure-hook.ts';
 import { onPrBranch, resolveFix, unfilledBlank } from './fix-claim.ts';
 import { resolveNote, resolveReplyThread } from './review-threads.ts';
-import { answersComment, replyTargetOf } from './reply-target.ts';
+import { answersComment, replyTargetOf, threadIds } from './reply-target.ts';
 export { replyTargetOf };
 
 type Json = Record<string, any>;
@@ -157,6 +157,18 @@ const writeTelemetry = (t: AutoPostTelemetry, at: string) => {
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(at, t.repo, t.pr, t.row_id, t.card_id, t.outcome, t.reason_code, t.http_status, t.latency_ms, t.bot_wake_avoided, t.comment_id, t.url));
 };
 
+/** The key his approval of one answer is recorded under (src/message-approval.ts): the comment's identity and the time of his tap. */
+const approvalKey = (t: Pick<AnswerTarget, 'repo' | 'pr' | 'cardId' | 'rowId'>, answeredAt: unknown): string => `review:${t.repo}#${t.pr}:${t.cardId ?? ''}:${t.rowId}:${answeredAt ?? ''}`;
+
+/**
+ * Posts he tapped that the board lost, to put back through the normal path (the sweep re-sends the recorded tap: the row is marked answered at the tap's own time,
+ * then it posts like any Post, approved by that tap). Only while the row has no answer, is not posted or skipped, and no approval was ever recorded for the tap.
+ * rows-backend#2027, Dec 14 2026 2:36 PM ET: his Post on finding #1 of the resolved-threads card was posted as another card's finding #1 (the key had no card), so r4730441461 got no reply.
+ */
+export const REPLAY_TAPS: readonly { card: string; n: number; at: string }[] = [
+  { card: 'engineer-prc-2027-blk-resolved-unfixed-d34fa34', n: 1, at: '2026-12-14T19:36:11.731Z' },
+];
+
 export function makeAutoPost(deps: AutoPostDeps) {
   const gh = deps.gh ?? realGh;
   const netRetryMs = deps.netRetryMs ?? [5_000, 20_000];
@@ -175,12 +187,11 @@ export function makeAutoPost(deps: AutoPostDeps) {
   const awaitingGroup = (b: Json, t: AnswerTarget) => isQa(b, t) && qaWaiting(b, t.repo, t.pr).length > 0;
   /** The QA comments on these PRs that hold for the group (awaiting_group) and may post now: the PR has nothing left waiting on Eric. */
   const releasable = (b: Json, prs: { repo: string; pr: number }[]) => postedAnswers(b).filter((t) => t.c.auto_post?.state === 'holding' && t.c.auto_post.reason === 'awaiting_group'
-    && prs.some((p) => p.repo === t.repo && p.pr === t.pr) && !inflight.has(keyOf(t)) && !awaitingGroup(b, t));
+    && prs.some((p) => p.repo === t.repo && p.pr === t.pr) && !inflight.has(answerKey(t)) && !awaitingGroup(b, t));
   const botOfCard = (id: string): string | undefined => { const d = (board()?.decisions ?? []).find((x: Json) => x?.id === id); return typeof d?.raised_by === 'string' ? d.raised_by : undefined; };
   // A post that failed before the board queued GitHub trouble (deploy of Dec 10 2026): a fix reply goes to holding, a GitHub blip back in the queue. Once each.
   const REQUEUE = new Set(['network', 'rate_limited', 'auth']);
   const migrates = (t: AnswerTarget) => postFailed(t.c) && (fixOf(t.c).needs || REQUEUE.has(String(t.c.auto_post?.reason)));
-  const keyOf = (t: AnswerTarget) => `${t.repo}#${t.pr}:${t.rowId}`;
   const setState = (t: AnswerTarget, state: 'posting' | 'posted' | 'failed' | 'holding', attempt: number, flags: string[] = [], status?: 'posted') =>
     deps.runAb(['review-status', `${t.repo}#${t.pr}`, t.ref, ...(status ? [status] : []), ...(t.cardId ? ['--card', t.cardId] : []), '--auto-post', state, '--auto-attempt', String(attempt), ...flags]).then((r) => r.code === 0, () => false);
 
@@ -229,7 +240,7 @@ export function makeAutoPost(deps: AutoPostDeps) {
 
   /** Posts one answered comment (or adopts an identical one already on the PR). Never throws. */
   async function post(t: AnswerTarget): Promise<Outcome> {
-    const key = keyOf(t);
+    const key = answerKey(t);
     if (inflight.has(key)) return { ok: null, skipped: 'inflight' };
     inflight.add(key);
     const started = Date.now();
@@ -239,7 +250,7 @@ export function makeAutoPost(deps: AutoPostDeps) {
     };
     try {
       const now_ = board() ?? {};
-      const fresh = (postedAnswers(now_) as AnswerTarget[]).find((x) => keyOf(x) === key);
+      const fresh = (postedAnswers(now_) as AnswerTarget[]).find((x) => answerKey(x) === key);
       if (!fresh) return { ok: null, skipped: 'settled' };
       // QA's comments on a PR wait until he answered all of them (a row already on GitHub is still settled by the steps below).
       if (fresh.c.auto_post?.state !== 'posted' && awaitingGroup(now_, fresh)) { await hold(t, fresh.c, 'awaiting_group', null); return { ok: null, skipped: 'holding' }; }
@@ -250,7 +261,7 @@ export function makeAutoPost(deps: AutoPostDeps) {
       }
       // Exact-content approval (src/message-approval.ts): his Post on this answer approves the row's text as it stands at the first try;
       // every retry must post that same text (or its {commit} fill), so a body changed after his Post is never posted.
-      const apprKey = `review:${t.repo}#${t.pr}:${t.cardId ?? ''}:${t.rowId}:${fresh.c.answered?.at ?? ''}`;
+      const apprKey = approvalKey(t, fresh.c.answered?.at);
       const apprDest = `github:${t.repo.replace(/^ROWSHR\//i, '')}#${t.pr}`;
       const appr = approvedFor(deps.db, apprKey, String(fresh.c.body ?? ''), (x) => [resolveFix(x, fresh.c.fix_sha, answersComment(fresh.c)).body])
         ?? (hasAnyApproval(deps.db, apprKey) ? null : approveMessage(deps.db, { cardId: apprKey, destination: apprDest, text: String(fresh.c.body ?? ''), askId: fresh.c.answered?.at ?? null, at: fresh.c.answered?.at ?? now().toISOString() }));
@@ -280,15 +291,16 @@ export function makeAutoPost(deps: AutoPostDeps) {
         if (hole) throw new Fail('unfilled_blank', `the comment text still has the unfilled blank ${hole}; the bot fills it in before it can post`);
         const base = `repos/${OWNER}/${t.repo.replace(/^ROWSHR\//i, '')}/pulls/${t.pr}`;
         const login = await whoami();
-        const existing = flatten(await gh(['api', '--paginate', '--slurp', `${base}/comments?per_page=100`]))
-          .find((x) => x.user?.login === login && sameBody(x.body, c.body) && (replyTo ? String(x.in_reply_to_id) === replyTo : x.path === a!.path));
+        const listed = flatten(await gh(['api', '--paginate', '--slurp', `${base}/comments?per_page=100`]));
+        const threads = replyTo ? threadIds(listed, replyTo) : [];
+        const existing = listed.find((x) => x.user?.login === login && sameBody(x.body, c.body) && (replyTo ? threads.includes(String(x.in_reply_to_id)) : x.path === a!.path));
         let id: string, url: string, adopted = false, moveFlags: string[] = [];
         if (existing) {
           id = String(existing.id); url = String(existing.html_url); adopted = true;
         } else if (replyTo) {
           const res = JSON.parse(await gh(['api', '--method', 'POST', `${base}/comments/${replyTo}/replies`, '--input', '-'], JSON.stringify({ body: c.body })));
           if (!res?.id || !res?.html_url) throw new Fail('unknown', 'GitHub accepted the reply but returned no id or url');
-          if (String(res.in_reply_to_id) !== replyTo) throw new Fail('unknown', `GitHub put the reply ${res.html_url} under ${res.in_reply_to_id ?? 'no comment'}, not ${replyTo}; it was not marked posted`);
+          if (!threads.includes(String(res.in_reply_to_id))) throw new Fail('unknown', `GitHub put the reply ${res.html_url} under ${res.in_reply_to_id ?? 'no comment'}, not ${replyTo}; it was not marked posted`);
           id = String(res.id); url = String(res.html_url);
         } else {
           let head = '';
@@ -365,7 +377,20 @@ export function makeAutoPost(deps: AutoPostDeps) {
     jobs.add(j);
   };
 
-  return {
+  /** REPLAY_TAPS: re-sends each lost tap the board has recorded, then posts it. Safe every minute: it stops at the first approval recorded for the tap. */
+  async function replayTaps(): Promise<void> {
+    for (const r of REPLAY_TAPS) {
+      const b = board() ?? {};
+      const tapOf = (where: { repo?: string; pr?: number }): Json => ({ event: 'review.answer', decision_id: `${r.card}:${r.n}`, card_id: r.card, finding: r.n, comment_id: String(r.n), action: 'post', answered_at: r.at, ...where });
+      const [t] = answerTargets(b, tapOf({}));
+      const recorded = (b.asks ?? []).some((a: Json) => a?.id === `${r.card}:${r.n}:post:${r.at}`);
+      if (!t || !recorded || t.c.answered || settled(t.c.status) || hasAnyApproval(deps.db, approvalKey(t, r.at))) continue;
+      const p = tapOf({ repo: t.repo, pr: t.pr });
+      if (await deps.runAb(['ask', '-'], JSON.stringify(p)).then((x) => x.code === 0, () => false)) api.handle(p);
+    }
+  }
+
+  const api = {
     get enabled() { return autoPostEnabled(deps.env); },
     /**
      * What to do with a review.answer Post just recorded: engaged is false when the board must send it to QA as before
@@ -380,7 +405,7 @@ export function makeAutoPost(deps: AutoPostDeps) {
       const settled = (t: AnswerTarget) => t.c.status === 'posted' || t.c.status === 'skipped';
       if (!all.length || all.some((t) => !settled(t) && t.c.answered?.action !== 'post')) return { engaged: false, started: 0 };
       const todo = all.filter((t) => {
-        if (settled(t) || inflight.has(keyOf(t))) return false;
+        if (settled(t) || inflight.has(answerKey(t))) return false;
         const a = t.c.auto_post;
         return !handedToQa(t); // already handed to QA for this answer
       });
@@ -393,20 +418,21 @@ export function makeAutoPost(deps: AutoPostDeps) {
         return { engaged: false, started: 0 };
       }
       const b = board() ?? {};
-      const more = releasable(b, all).filter((x) => !todo.some((y) => keyOf(y) === keyOf(x)));
-      const order = postedAnswers(b).map(keyOf);
-      const batch = [...todo, ...more].sort((x, y) => order.indexOf(keyOf(x)) - order.indexOf(keyOf(y)));
+      const more = releasable(b, all).filter((x) => !todo.some((y) => answerKey(y) === answerKey(x)));
+      const order = postedAnswers(b).map(answerKey);
+      const batch = [...todo, ...more].sort((x, y) => order.indexOf(answerKey(x)) - order.indexOf(answerKey(y)));
       if (batch.length) track(batch, p);
       return { engaged: true, started: batch.length };
     },
     /** Resumes comments this board left in 'posting' or 'posted' (a restart mid-post, or a board write that failed after the post). */
     async sweep(): Promise<number> {
       if (!autoPostEnabled(deps.env)) return 0;
+      await replayTaps();
       const b = board();
       if (!b) return 0;
       const t0 = now().getTime();
       const due = postedAnswers(b).filter((t) => {
-        if (inflight.has(keyOf(t))) return false;
+        if (inflight.has(answerKey(t))) return false;
         const a = t.c.auto_post;
         if (migrates(t)) return true;
         if (handedToQa(t)) return false;
@@ -432,6 +458,7 @@ export function makeAutoPost(deps: AutoPostDeps) {
     /** Resolves when every background post has finished (tests, shutdown). */
     async idle() { while (jobs.size) await Promise.all([...jobs]); },
   };
+  return api;
 }
 
 export type AutoPost = ReturnType<typeof makeAutoPost>;

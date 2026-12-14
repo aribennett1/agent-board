@@ -448,3 +448,43 @@ test('the catch-up posts a tapped reply with {commit} as the fix sha it carries,
   await e.sweep();
   assert.equal(g.posts().length, 1);
 });
+
+// rows-backend#2104 r4919057877 and #2328 r4918955649 (Dec 14 2026): "Thumbs up only" / "Just thumbs up the message" posted nothing. It is a +1 on that comment, once.
+const thumbsCard = (id = 'engineer-prc-2104-4919057877') => ({
+  id, title: 'Cally confirms the SSN 422s', raised_by: 'Engineer', group: 'pr:rows-backend/2104', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2104',
+  question: 'Reply?', post_text: null, created_at: '2026-12-14T19:39:56.914Z',
+  answers_comment: { author: 'zedatrix', pr: 2104, url: 'https://github.com/ROWSHR/rows-backend/pull/2104#discussion_r4919057877', body: 'ty ari' },
+  options: [{ id: 'only', label: 'Thumbs up only' }, { id: 'skip', label: 'Skip' }],
+  answer: { answer: 'only', answer_label: 'Thumbs up only', answered_by: 'app', answered_at: '2026-12-14T19:48:07.756Z' },
+});
+function reactGh(o: { mine?: boolean; author?: string } = {}) {
+  const calls: { args: string[]; input?: string }[] = [];
+  const gh: GhRunner = async (args, input) => {
+    calls.push({ args, input });
+    if (args[0] === 'api' && args[1] === 'user') return 'eric-login\n';
+    if (args[1] === 'graphql') return JSON.stringify({ data: { repository: { pullRequest: { author: { login: o.author ?? 'someone' }, reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [{ id: 'T1', isResolved: false, comments: { nodes: [{ databaseId: 4919057877, author: { login: 'zedatrix' } }] } }] } } } }, ...(args.includes('--input') ? { data: { resolveReviewThread: { thread: { isResolved: true } } } } : {}) });
+    if (args.includes('--slurp')) return JSON.stringify([o.mine ? [{ user: { login: 'eric-login' }, content: '+1' }] : []]);
+    if (args.includes('POST')) return JSON.stringify({ id: 1, content: '+1' });
+    throw new Error(`unexpected gh call ${args.join(' ')}`);
+  };
+  return { gh, calls, posts: () => calls.filter((c) => c.args.includes('POST')), mutations: () => calls.filter((c) => c.args[1] === 'graphql' && c.args.includes('--input')) };
+}
+
+test('an answer of Thumbs up only adds one +1 to that review comment, once; his thread is resolved only on his own PR', async () => {
+  for (const [author, resolves] of [['someone', 0], ['aribennett1', 1]] as const) {
+    const g = reactGh({ author });
+    const e = setup({ card: thumbsCard(), gh: g as any });
+    await e.sweepNotDue(); await e.sweepNotDue();
+    assert.deepEqual(g.posts().map((p) => [p.args.find((a) => a.startsWith('repos/')), p.input]), [['repos/ROWSHR/rows-backend/pulls/comments/4919057877/reactions', '{"content":"+1"}']]);
+    assert.equal(g.mutations().length, resolves, author);
+  }
+});
+
+test('a +1 of his already on the comment is adopted: nothing is posted, and a skip answer reacts to nothing', async () => {
+  const g = reactGh({ mine: true });
+  await setup({ card: thumbsCard(), gh: g as any }).sweepNotDue();
+  assert.equal(g.posts().length, 0);
+  const s = reactGh();
+  await setup({ card: { ...thumbsCard(), answer: { answer: 'skip', answer_label: 'Skip', answered_by: 'app', answered_at: '2026-12-14T19:48:07.756Z' } }, gh: s as any }).sweepNotDue();
+  assert.equal(s.calls.length, 0);
+});

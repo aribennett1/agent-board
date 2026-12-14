@@ -17,17 +17,22 @@
 // - A thread question with post_text (a bot's ab reply --question on a PR comment item) is the same thing: his Post on it ('Answer to "<q>": Post')
 //   goes through this same path under the question's id, and ab posted/post-hold/send-error/fix-sha write the question. Engineer's Post on
 //   prc:rows-backend/2365:4865303493 (Dec 10 2026 4:35 PM ET) was only forwarded as a message and never posted.
+// - A thumbs-up with no text (his answer "Thumbs up only" on a github_post card with no post_text, or a note "Just thumbs up the message" listed in
+//   REACTION_TAPS) is a +1 reaction on that review comment (POST pulls/comments/{id}/reactions through the same gh runner), from the 60 s sweep. It is
+//   approved by his own answer (one approval per card, text 👍), adopts a +1 of his already on the comment, and resolves the thread under the same rule
+//   as a reply (his own PR, resolve not false). rows-backend#2104 r4919057877 and #2328 r4918955649, Dec 14 2026 2:48 PM ET.
 // - An app that still showed a single-reply card as a review (its text has the word 'review') sent his tap as review.answer {card_id, action post|skip}
 //   instead of decision.answered; that Post posts and that Don't post declines the same way (engineer-prc-2014-4908229021 and engineer-prc-2446-4907238272,
 //   Dec 14 2026 2:01 PM ET). The sweep also finds such taps that never posted (tappedPostOf) and posts them once, approved at the tap's own time.
 
 import type { DatabaseSync } from 'node:sqlite';
-import { countsFor, githubDraftOf, hiddenFromEric, picksPost, threadAnswerOf, threadQuestionById } from './card-lifecycle.ts';
+import { cardKindOf, countsFor, githubDraftOf, hiddenFromEric, picksPost, threadAnswerOf, threadQuestionById } from './card-lifecycle.ts';
 import { itemMessageKey } from './wake-kind.ts';
 import { classify, type GhRunner, OWNER, realGh, sameBody } from './review-auto-post.ts';
 import { cardPr, hydrateRows } from './review-rows.ts';
 import { errText } from './gh.ts';
 import { holdMessage, onPrBranch, resolveFix } from './fix-claim.ts';
+import { threadIds } from './reply-target.ts';
 import { backoffMs, isDue, nextTryAt, postErrorKind, retryAfterHintMs } from './post-retry.ts';
 import { ghAuthBlocker } from './blocker-card.ts';
 import { recordActivity } from './activity.ts';
@@ -37,6 +42,7 @@ import { APPROVAL_ENFORCED_AT, approvedFor, approveMessage, changedAfterApproval
 
 type Json = Record<string, any>;
 
+const THUMBS_TEXT = '👍'; // the text his approval of a reaction is recorded under (the reaction itself is GitHub's +1)
 const MAX_TEXT = 65_000; // GitHub's comment limit is 65536 characters
 
 export type PostOutcome =
@@ -102,6 +108,33 @@ function tappedPostOf(b: Json, d: Json): { at: string } | null {
   const mine = ((b.asks ?? []) as Json[]).filter((a) => (a?.item_key === 'decision:' + d.id || String(a?.ref ?? '').startsWith(d.id + ':')) && !resend(a)).sort((x, y) => String(x.at).localeCompare(String(y.at)));
   const last = mine[mine.length - 1];
   return last && /^Finding #\d+(?: \([^)]*\))?: Post$/.test(String(last.text)) && countsFor(last.at, d) ? { at: String(last.at) } : null;
+}
+
+/** His words that ask for a thumbs-up and nothing else ("Thumbs up only", "Just thumbs up the message", 👍). */
+const THUMBS = /thumbs?[- ]?up|👍/i;
+
+/** Notes (not option answers) where he said just a thumbs-up: the card, and the ask (board.asks) that holds his words. Checked against that ask's text. */
+export const REACTION_TAPS: readonly { card: string; ask: string }[] = [{ card: 'engineer-prc-2328-4918955649', ask: 'engineer-prc-2328-4918955649:1:note:2026-12-14T19:43:42.001Z' }];
+
+export type Reaction = { card: Json; repo: string; pr: number; commentId: string; at: string };
+
+/** Every thumbs-up he asked for: an answered github_post card with no text whose chosen option says thumbs up, and each REACTION_TAPS note on a review finding. */
+function reactionsOf(b: Json): Reaction[] {
+  const out: Reaction[] = [];
+  const add = (card: Json, url: unknown, at: unknown) => {
+    const commentId = /#discussion_r(\d+)/.exec(String(url ?? ''))?.[1], where = cardPr(card);
+    if (commentId && where && typeof at === 'string') out.push({ card, ...where, commentId, at });
+  };
+  for (const d of b.decisions ?? []) {
+    const a = d?.answer, opt = (d?.options ?? []).find((o: Json) => o?.id === a?.answer || o?.label === a?.answer_label);
+    if (a && cardKindOf(d) === 'github_post' && githubDraftOf(d) === null && THUMBS.test(String(opt?.label ?? '')) && !/skip|don.?t/i.test(String(opt?.label))) add(d, d.answers_comment?.url, a.answered_at);
+  }
+  for (const t of REACTION_TAPS) {
+    const d = (b.decisions ?? []).find((x: Json) => x?.id === t.card), ask = (b.asks ?? []).find((x: Json) => x?.id === t.ask);
+    const n = Number(String(ask?.ref ?? '').slice(t.card.length + 1));
+    if (d && ask && THUMBS.test(String(ask.text).slice(String(ask.text).indexOf(': ') + 2))) add(d, (d.post_comments ?? []).find((f: Json, i: number) => (Number.isInteger(f.n) ? f.n : i + 1) === n)?.url, ask.at);
+  }
+  return out;
 }
 
 /** A thread question seen as a github_post card: its id, the bot that asked it as raised_by, and the item's PR as group (prc:<repo>/<pr>:<comment>). */
@@ -204,8 +237,9 @@ export function makeGithubSend(deps: GithubSendDeps) {
         const base = `repos/${OWNER}/${dest.repo}`;
         const login = await whoami();
         const list = dest.replyTo ? `${base}/pulls/${dest.pr}/comments?per_page=100` : `${base}/issues/${dest.pr}/comments?per_page=100`;
-        const existing = flatten(await gh(['api', '--paginate', '--slurp', list]))
-          .find((x) => x.user?.login === login && sameBody(x.body, body) && (!dest.replyTo || String(x.in_reply_to_id) === dest.replyTo));
+        const listed = flatten(await gh(['api', '--paginate', '--slurp', list]));
+        const threads = dest.replyTo ? threadIds(listed, dest.replyTo) : [];
+        const existing = listed.find((x) => x.user?.login === login && sameBody(x.body, body) && (!dest.replyTo || threads.includes(String(x.in_reply_to_id))));
         let id: string, url: string, adopted = false;
         if (existing) {
           id = String(existing.id); url = String(existing.html_url); adopted = true;
@@ -239,6 +273,28 @@ export function makeGithubSend(deps: GithubSendDeps) {
     } finally {
       inflight.delete(cardId);
     }
+  }
+
+  /** Adds his +1 to the review comment (a +1 of his already there is adopted), then resolves the thread like a reply does. Approved by his answer; retried by the sweep up to 5 tries. Never throws. */
+  async function react(r: Reaction): Promise<boolean> {
+    const key = r.card.id + ':reaction';
+    try {
+      const appr = approvedFor(deps.db, key, THUMBS_TEXT) ?? approveMessage(deps.db, { cardId: key, destination: `github:${r.repo}#${r.pr}:r${r.commentId}:reaction`, text: THUMBS_TEXT, at: r.at });
+      if (appr.status === 'delivered' || appr.attempts >= 5) return false;
+      const url = `https://github.com/${OWNER}/${r.repo}/pull/${r.pr}#discussion_r${r.commentId}`;
+      try {
+        const path = `repos/${OWNER}/${r.repo}/pulls/comments/${r.commentId}/reactions`, login = await whoami();
+        if (!flatten(await gh(['api', '--paginate', '--slurp', `${path}?per_page=100`])).some((x) => x.user?.login === login && x.content === '+1')) await gh(['api', '--method', 'POST', path, '--input', '-'], JSON.stringify({ content: '+1' }));
+        const resolved = await resolveReplyThread(gh, { repo: r.repo, pr: r.pr, commentId: r.commentId, resolve: r.card.answers_comment?.resolve });
+        const note = resolveNote(resolved, `${r.repo}#${r.pr}`, url);
+        recordActivity(deps.db, { kind: 'reaction', category: 'internal', bot: 'Grok Bot', text: `Added his 👍 on ${r.repo}#${r.pr} (card ${r.card.id}). ${note ?? ''} ${NOTICE_TAIL}`.replace(/ {2,}/g, ' '), source: 'script', data: { link: url }, at: now().toISOString() });
+        markAttempt(deps.db, appr.id, { ok: true, url, at: now().toISOString() });
+        return true;
+      } catch (e) {
+        markAttempt(deps.db, appr.id, { ok: false, error: `${postErrorKind(e)}: ${errText(e)}`, at: now().toISOString() });
+        return false;
+      }
+    } catch { return false; }
   }
 
   /** Tells the bot that wrote the card about his Post (a reply that needs its fix commit, or one GitHub refused for good). */
@@ -328,6 +384,7 @@ export function makeGithubSend(deps: GithubSendDeps) {
         }
       } catch { /* next minute */ }
       let posted = 0;
+      for (const r of b ? reactionsOf(b) : []) if (await react(r)) posted++;
       for (const d of held) if ('url' in (await post(d.id, d.post_hold.text, { wake: !quiet.has(d.id) }))) posted++;
       return posted;
     },
