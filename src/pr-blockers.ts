@@ -40,6 +40,15 @@ export type Blocker = {
 };
 
 const short = (sha: string) => sha.slice(0, 7);
+
+/**
+ * A real merge conflict: GitHub's mergeable is CONFLICTING and the head does not already contain its base's tip. A head with
+ * behindBy 0 merges as a fast-forward, so CONFLICTING there is GitHub's stale or failed check (#2014 at 8c3206b, which contains
+ * base 75ed240, flipped CONFLICTING/UNKNOWN all day and re-woke Engineer). UNKNOWN means not computed yet and is never a conflict.
+ */
+export const isConflicting = (data: Json): boolean => data?.mergeable === 'CONFLICTING' && data?.baseRef?.compare?.behindBy !== 0;
+/** "<base> (tip 75ed240)": the PR's base branch and its real tip, for conflict text (the blocker key carries the head SHA, not the base). */
+export const baseWithTip = (data: Json): string => `${data?.baseRefName ?? 'its base'}${data?.baseRefOid ? ` (tip ${short(String(data.baseRefOid))})` : ''}`;
 const prUrl = (data: Json, repo: string, n: number) => String(data?.url ?? `https://github.com/ROWSHR/${repo}/pull/${n}`);
 
 /** The blockers of one PR that can be read from GitHub data alone (everything but stuck_draft). */
@@ -49,8 +58,8 @@ export function githubBlockers(data: Json, repo: string, n: number): Blocker[] {
   const link = prUrl(data, repo, n);
   const base = String(data?.baseRefName ?? 'the base branch');
 
-  if (data?.mergeable === 'CONFLICTING') {
-    out.push({ kind: 'conflict', ext_id: `${sha}:conflict`, snippet: `merge conflicts with ${base}: fix them through ${DEV_MERGE_SCRIPT} --resolve ${data?.headRefName ?? '<branch>'}, never a hand merge`, url: link, path: null, line: null });
+  if (isConflicting(data)) {
+    out.push({ kind: 'conflict', ext_id: `${sha}:conflict`, snippet: `merge conflicts with ${baseWithTip(data)} at head ${short(sha)}: fix them through ${DEV_MERGE_SCRIPT} --resolve ${data?.headRefName ?? '<branch>'}, never a hand merge`, url: link, path: null, line: null });
   }
 
   const behind = Number(data?.baseRef?.compare?.behindBy ?? 0);

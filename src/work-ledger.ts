@@ -14,6 +14,7 @@ import { prIdentity } from './ui-modules.ts';
 import { openCardIds, settleCards, writeCard } from './card-write.ts';
 import { ciState, CI_HOLD_CAP_MS, classifyFailure, contextsOf, failureFingerprint, isActivelyRunning, isPassed, isRunning, runIdOf } from './ci-checks.ts';
 import { DEFAULT_BRANCHES } from './my-pr-status.ts';
+import { baseWithTip, isConflicting } from './pr-blockers.ts';
 import { ghRun } from './gh.ts';
 import { defaultJobs, JOB_MAX_MS, type Job, type JobRunner } from './work-jobs.ts';
 import { afterReady, requestTierReviewers } from './pr-ready-steps.ts';
@@ -457,7 +458,7 @@ export function draftPrerequisites(data: Json, qa: { sha: string; verdict: strin
   if (ci.running.length) out.push('checks_running');
   if (ci.failed.length) out.push('checks_failing');
   if (!ci.green && !ci.running.length && !ci.failed.length) out.push('checks_missing');
-  if (data?.mergeable === 'CONFLICTING') out.push('conflict');
+  if (isConflicting(data)) out.push('conflict');
   if ((data?.reviewThreads?.nodes ?? []).some((t: Json) => !t?.isResolved && !t?.isOutdated)) out.push('open_threads');
   if (!qa.some((r) => r.sha && head.startsWith(r.sha) && r.verdict === 'approve')) out.push('qa_pass_at_head');
   return out;
@@ -629,7 +630,7 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
     automationOp({ op: 'merge_attempt_start', item: id, pr, sha, startedAt: Date.parse(at), outcome: 'started', ai: false, meta: { branch, base: data?.baseRefName ?? null } });
     return { to: 'script' };
   };
-  if (data?.mergeable === 'CONFLICTING') {
+  if (isConflicting(data)) {
     const id = `conflict:${ref.repo}/${ref.number}`;
     present.add(id);
     const extId = `${sha}:conflict`;
@@ -639,13 +640,13 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
     if (step.to === 'engineer') {
       const w = getWork(db, id)!;
       const tried = step.why ? ` (the board's ordinary merge stopped: ${step.why})` : '';
-      plans.push({ w, entry: { key, kind: 'conflict', ref: `${pr} merge conflicts with ${data?.baseRefName ?? 'its base'} at ${(sha ?? '').slice(0, 7)}${tried}: resolve through /workspace/eric-skills/ops/dev-merge-loop.sh --resolve ${branch || '<branch>'}, never a hand merge`, label: `#${ref.number} merge conflict`, pr, sha, link: String(data?.url ?? prLink(pr)) },
+      plans.push({ w, entry: { key, kind: 'conflict', ref: `${pr} merge conflicts with ${baseWithTip(data)} at head ${(sha ?? '').slice(0, 7)}${tried}: resolve through /workspace/eric-skills/ops/dev-merge-loop.sh --resolve ${branch || '<branch>'}, never a hand merge`, label: `#${ref.number} merge conflict`, pr, sha, link: String(data?.url ?? prLink(pr)) },
         pending: { pr, kind: 'conflict', ext_id: extId }, placeholder: sha ? blockerPlaceholderId({ number: ref.number, kind: 'conflict', ext_id: extId, sha }) : undefined });
     }
   }
   // A head behind its base (no conflict) on Eric's own PR: the same ordinary merge, at most once per BEHIND_MERGE_MIN_MS; never Engineer's unless it conflicts.
   const behind = Number(data?.baseRef?.compare?.behindBy ?? 0);
-  if (deps.own && behind > 0 && data?.mergeable !== 'CONFLICTING') {
+  if (deps.own && behind > 0 && !isConflicting(data)) {
     const id = `behind:${ref.repo}/${ref.number}`;
     present.add(id);
     const extId = `${sha}:base_behind`;
@@ -714,7 +715,10 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
       if (w.state === 'waiting' && w.waiting_on === 'infra_rerun') automationOp({ op: 'ci_rerun_verified', item: w.id, pr, sha, startedAt: Date.parse(d.rerun_at ?? at), outcome: 'ok', ai: false, verified: true });
       if (d.pint_pushed_sha && w.owner === 'script') automationOp({ op: 'pint_fix_verified', item: w.id, pr, sha, startedAt: Date.parse(d.pint_done_at ?? at), outcome: c && isPassed(c) ? 'ok' : 'gone', ai: false, verified: true });
     } else if (w.kind === 'conflict' || w.kind === 'base_behind') {
-      resolveWork(db, w.id, w.kind === 'conflict' ? `github: mergeable ${String(data?.mergeable ?? 'UNKNOWN')} at ${(sha ?? '').slice(0, 7)}` : (data?.mergeable === 'CONFLICTING' ? `github: now a conflict at ${(sha ?? '').slice(0, 7)} (its own item)` : `github: behind ${data?.baseRefName ?? 'base'} by ${Number(data?.baseRef?.compare?.behindBy ?? 0)} at ${(sha ?? '').slice(0, 7)}`), at);
+      // UNKNOWN is GitHub not done computing: no change, so the item neither resolves nor re-opens (and re-dispatches) on the next CONFLICTING.
+      const contained = data?.baseRef?.compare?.behindBy === 0;
+      if (w.kind === 'conflict' && data?.mergeable === 'UNKNOWN' && !contained) continue;
+      resolveWork(db, w.id, w.kind === 'conflict' ? (contained && data?.mergeable !== 'MERGEABLE' ? `github: head ${(sha ?? '').slice(0, 7)} contains ${baseWithTip(data)}, so no conflict (mergeable ${String(data?.mergeable ?? 'UNKNOWN')})` : `github: mergeable ${String(data?.mergeable ?? 'UNKNOWN')} at ${(sha ?? '').slice(0, 7)}`) : (isConflicting(data) ? `github: now a conflict at ${(sha ?? '').slice(0, 7)} (its own item)` : `github: behind ${data?.baseRefName ?? 'base'} by ${Number(data?.baseRef?.compare?.behindBy ?? 0)} at ${(sha ?? '').slice(0, 7)}`), at);
       if (d.merge_done_at && w.owner === 'script') automationOp({ op: 'merge_verified', item: w.id, pr, sha, startedAt: Date.parse(d.merge_done_at), outcome: 'ok', ai: false, verified: true });
     }
     else if (w.kind === 'draft') resolveWork(db, w.id, 'github: ready for review', at);

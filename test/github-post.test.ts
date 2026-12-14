@@ -403,14 +403,27 @@ test('the catch-up leaves a tap alone when a later ask followed it, the card was
   later.write({ ...later.stored(), asks: [tapAsk('engineer-prc-2446-4907238272'), tapAsk('engineer-prc-2446-4907238272', "Finding #1: Don't post", '2026-12-14T19:05:00.000Z')] });
   const reasked = setup({ card: replyCard({ updated_at: '2026-12-14T19:30:00.000Z' }) });
   reasked.write({ ...reasked.stored(), asks: [tapAsk('engineer-prc-2446-4907238272')] });
-  const other = setup({ card: replyCard({ id: 'engineer-prc-2446-4907238264' }) });
-  other.write({ ...other.stored(), asks: [tapAsk('engineer-prc-2446-4907238264')] });
+  const other = setup({ card: replyCard({ id: 'engineer-prc-2446-1' }) });
+  other.write({ ...other.stored(), asks: [tapAsk('engineer-prc-2446-1')] });
   for (const e of [later, reasked, other]) { await e.sweepNotDue(); assert.equal(e.g.posts().length, 0); }
   const there = setup({ card: replyCard(), gh: mockGh({ existing: [{ id: 77, html_url: 'https://github.example.test/c/77', user: { login: 'eric-login' }, body: REPLY, in_reply_to_id: 4907238272 }] }) });
   there.write({ ...there.stored(), asks: [tapAsk('engineer-prc-2446-4907238272')] });
   await there.sweepNotDue();
   assert.equal(there.g.posts().length, 0, 'adopted, not posted twice');
   assert.equal(there.cardNow().posted.url, 'https://github.example.test/c/77');
+});
+
+test('a later note that only re-sends the card reply does not hide the Post tap (engineer-prc-2446-4907238264, 2:33 PM resend)', async () => {
+  const id = 'engineer-prc-2446-4907238264';
+  const e = setup({ card: replyCard({ id, answers_comment: { author: 'cursor', pr: 2446, repo: 'ROWSHR/rows-backend', url: 'https://github.com/ROWSHR/rows-backend/pull/2446#discussion_r4907238264', body: 'Security finding' } }) });
+  const note = { id: 'closed:n1', at: '2026-12-14T19:33:48.317Z', item_key: 'decision:' + id, label: 'x', kind: 'note', text: 'ANSWER ON A CLOSED CARD: His words, verbatim:\n' + REPLY };
+  e.write({ ...e.stored(), asks: [tapAsk(id), note] });
+  assert.equal(await e.sweepNotDue(), 1);
+  assert.ok(e.g.posts()[0].args.includes('repos/ROWSHR/rows-backend/pulls/2446/comments/4907238264/replies'));
+  const other = setup({ card: replyCard({ id }) });
+  other.write({ ...other.stored(), asks: [tapAsk(id), { ...note, text: 'Do not post this' }] });
+  await other.sweepNotDue();
+  assert.equal(other.g.posts().length, 0, 'any other note still hides the tap');
 });
 
 test('the catch-up posts a tapped reply with {commit} as the fix sha it carries, once the commit is on the PR branch (engineer-prc-2024-4912606273-2)', async () => {

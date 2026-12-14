@@ -92,11 +92,14 @@ function answeredCardId(p: Json, verb: 'post' | 'decline'): string | null {
 }
 
 /** The cards Eric said yes to posting from their recorded taps (Dec 14 2026 2:19 PM ET "yes", for his 2:01 and 2:02 PM taps, #2024's added when Engineer reported it too); another unposted tap is his call, not this list's. */
-export const CATCH_UP_CARDS: ReadonlySet<string> = new Set(['engineer-prc-2014-4908229021', 'engineer-prc-2446-4907238272', 'engineer-prc-2024-4912606273-2']);
+export const CATCH_UP_CARDS: ReadonlySet<string> = new Set(['engineer-prc-2014-4908229021', 'engineer-prc-2446-4907238272', 'engineer-prc-2024-4912606273-2', 'engineer-prc-2446-4907238264']);
 
 /** His recorded tap on a github_post card that never posted: the card's last ask is a Post ("Finding #1: Post", from an app that showed it as a review) that is still current for the card. Null otherwise. */
 function tappedPostOf(b: Json, d: Json): { at: string } | null {
-  const mine = ((b.asks ?? []) as Json[]).filter((a) => a?.item_key === 'decision:' + d.id || String(a?.ref ?? '').startsWith(d.id + ':')).sort((x, y) => String(x.at).localeCompare(String(y.at)));
+  // A note that only re-sends the card's own reply (his 2:33 PM resend on engineer-prc-2446-4907238264) restates the Post, so it does not hide the tap.
+  const draft = githubDraftOf(d);
+  const resend = (a: Json) => a?.kind === 'note' && !!draft && String(a.text ?? '').trimEnd().endsWith(draft.trim());
+  const mine = ((b.asks ?? []) as Json[]).filter((a) => (a?.item_key === 'decision:' + d.id || String(a?.ref ?? '').startsWith(d.id + ':')) && !resend(a)).sort((x, y) => String(x.at).localeCompare(String(y.at)));
   const last = mine[mine.length - 1];
   return last && /^Finding #\d+(?: \([^)]*\))?: Post$/.test(String(last.text)) && countsFor(last.at, d) ? { at: String(last.at) } : null;
 }

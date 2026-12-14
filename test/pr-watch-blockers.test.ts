@@ -16,7 +16,7 @@ function prData(n: number, o: Json = {}): Json {
     url: url(n), number: n, headRefOid: o.sha ?? 'aaaaaaa1', isDraft: !!o.draft, title: `PR ${n}`,
     mergeable: o.mergeable ?? 'MERGEABLE', baseRefName: o.base ?? 'dev', headRefName: `ericb/pr-${n}`,
     updatedAt: o.updatedAt ?? new Date(T0).toISOString(),
-    baseRef: { compare: { behindBy: o.behind ?? 0 } },
+    baseRef: { compare: o.mergeable === 'CONFLICTING' && o.behind === undefined ? null : { behindBy: o.behind ?? 0 } }, // a CONFLICTING head with no compare: GitHub's word stands (src/pr-blockers.ts isConflicting)
     comments: { nodes: o.gate ? [{ author: { login: 'github-actions' }, body: GATE(o.gate) }] : [] },
     reviews: { nodes: [] },
     reviewThreads: { nodes: o.threads ?? [] },

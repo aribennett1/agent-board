@@ -27,7 +27,7 @@ function prData(n: number, o: Json = {}): Json {
   return {
     url: url(n), number: n, headRefOid: o.sha ?? 'aaaaaaa1', isDraft: !!o.draft, title: `PR ${n}`, author: { login: o.author ?? 'aribennett1' },
     mergeable: o.mergeable ?? 'MERGEABLE', baseRefName: o.base ?? 'dev', headRefName: `ericb/pr-${n}`, updatedAt: new Date(T0).toISOString(),
-    baseRef: { compare: { behindBy: 0 } }, comments: { nodes: [] }, reviews: { nodes: [] }, reviewThreads: { nodes: o.threads ?? [] },
+    baseRef: { compare: o.mergeable === 'CONFLICTING' ? null : { behindBy: 0 } }, comments: { nodes: [] }, reviews: { nodes: [] }, reviewThreads: { nodes: o.threads ?? [] },
     commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: o.checks ?? [] } } } }] },
   };
 }
@@ -258,4 +258,32 @@ test("the owner's own open card on the PR at its head puts the item to Eric: no 
   t += 120 * MIN; await e.run(t);
   assert.equal(e.sent.length, sent, 'no wake while the card is open');
   assert.equal(getWork(e.db, id)!.waiting_on, 'eric_card');
+});
+
+test('CONFLICTING on a head that already contains its base tip is no conflict: no item, no wake (#2014 at 8c3206b)', async () => {
+  const data = { 50: prData(50) };
+  const e = setup([{ number: 50 }], data, { jobs: { start: () => null, result: () => 'lost' } });
+  await e.run(0);
+  data[50] = { ...prData(50, { mergeable: 'CONFLICTING' }), baseRef: { compare: { behindBy: 0 } } };
+  await e.run(5 * MIN);
+  assert.equal(getWork(e.db, 'conflict:rows-backend/50') ?? null, null);
+  assert.equal(e.sent.length, 0);
+});
+
+test('UNKNOWN is no change for a real conflict: the item neither resolves nor re-opens and re-dispatches on the next CONFLICTING', async () => {
+  const pr = (mergeable: string) => ({ ...prData(51, { mergeable }), baseRefOid: 'b'.repeat(40), baseRef: { compare: { behindBy: 2 } } });
+  const data: Record<number, Json> = { 51: prData(51) };
+  const e = setup([{ number: 51 }], data, { jobs: { start: () => null, result: () => 'lost' }, lastCall: () => null });
+  await e.run(0);
+  data[51] = pr('CONFLICTING');
+  await e.run(5 * MIN);
+  assert.notEqual(getWork(e.db, 'conflict:rows-backend/51')?.state, 'resolved');
+  assert.ok(e.sent.some((p) => JSON.stringify(p).includes('merge conflicts with dev (tip bbbbbbb) at head aaaaaaa')), 'names the real base tip, not the head');
+  data[51] = pr('UNKNOWN');
+  await e.run(7 * MIN);
+  assert.notEqual(getWork(e.db, 'conflict:rows-backend/51')?.state, 'resolved');
+  data[51] = pr('CONFLICTING');
+  await e.run(9 * MIN);
+  const reasons = (e.db.prepare("SELECT reason FROM work_transitions WHERE item_id = 'conflict:rows-backend/51'").all() as { reason: string }[]).map((r) => r.reason);
+  assert.ok(!reasons.includes('reopened') && !reasons.includes('verified'), reasons.join(','));
 });
