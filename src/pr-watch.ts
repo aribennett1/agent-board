@@ -808,12 +808,40 @@ export function makePrWatchSend(db: DatabaseSync, opts: DeliverOpts = {}): PrWat
 /** pr_watch_meta.last_sync older than this means the watcher is not finishing passes. */
 export const STALE_SYNC_MS = 10 * 60_000;
 
-/** Reports (once per failure-hook dedupe window, the age digits are normalized) when pr-watch has not finished a pass in STALE_SYNC_MS. Returns whether it is stale. */
-export function syncWatchdog(db: DatabaseSync, now: Date): boolean {
+/** A heartbeat tick due every FREEZE_TICK_MS that lands more than FREEZE_GAP_MS late means the box (or this process) was frozen in between. */
+const FREEZE_TICK_MS = 5_000;
+const FREEZE_GAP_MS = 30_000;
+
+/** Frozen time seen by the heartbeat: tick() records how late each tick landed past FREEZE_GAP_MS; frozenSince() sums the frozen time after a moment. */
+export function freezeClock(startMs: number) {
+  let last = startMs;
+  const gaps: { end: number; ms: number }[] = [];
+  return {
+    tick(atMs: number) {
+      const late = atMs - last - FREEZE_TICK_MS;
+      if (late > FREEZE_GAP_MS) gaps.push({ end: atMs, ms: late });
+      if (gaps.length > 100) gaps.shift();
+      last = atMs;
+    },
+    frozenSince: (sinceMs: number) => gaps.reduce((sum, g) => sum + Math.max(0, Math.min(g.ms, g.end - sinceMs)), 0),
+  };
+}
+export type FreezeClock = ReturnType<typeof freezeClock>;
+
+/**
+ * Reports (once per failure-hook dedupe window, the age digits are normalized) when pr-watch has not finished a pass in STALE_SYNC_MS. Returns whether it is stale.
+ * Frozen box time is not counted (Eric, Dec 14 2026, card grok-bots-pr-watch-box-freeze: "Yes, skip frozen time"), and the pass that just ended
+ * (it stamped last_sync at passStart) is fresh however long it ran.
+ */
+export function syncWatchdog(db: DatabaseSync, now: Date, frozen?: FreezeClock, passStart?: Date): boolean {
   const last = metaGet(db, 'last_sync');
-  const age = last ? now.getTime() - Date.parse(last) : 0;
-  if (!last || !(age > STALE_SYNC_MS)) return false;
-  void reportFailure(db, { kind: 'pr-watch', ref: 'last_sync stale', error: `pr_watch_meta.last_sync is ${Math.round(age / 60_000)} min old (${last}); pr-watch is not finishing passes`, now });
+  if (!last) return false;
+  const lastMs = Date.parse(last);
+  if (passStart && lastMs >= passStart.getTime()) return false;
+  frozen?.tick(now.getTime());
+  const age = now.getTime() - lastMs - (frozen?.frozenSince(lastMs) ?? 0);
+  if (!(age > STALE_SYNC_MS)) return false;
+  void reportFailure(db, { kind: 'pr-watch', ref: 'last_sync stale', error: `pr_watch_meta.last_sync is ${Math.round(age / 60_000)} min old not counting frozen box time (${last}); pr-watch is not finishing passes`, now });
   return true;
 }
 
@@ -822,8 +850,12 @@ export function startPrWatchTimer(db: DatabaseSync, send: PrWatchSend, deps: PrW
   const how = everyMs ? `every ${Math.round(everyMs / 60_000)} min` : `adaptive (${PR_WATCH_ACTIVE_MS / 60_000} min with active work, ${PR_WATCH_IDLE_MS / 60_000} min idle, ${PR_WATCH_SLOW_MS / 60_000} min when the rate limit is low)`;
   console.log(`pr-watch timer on: ${how}, reads GitHub only, wakes Engineer on new comments, reviews and failed checks`);
   // A wedged poller is never silent: a pass that throws or hangs leaves last_sync behind, and the watchdog reports that once per failure-hook window.
-  const tick = async () => { try { return await runPrWatch(db, now(), send, deps); } finally { syncWatchdog(db, now()); } };
-  return everyMs ? startPoller('pr-watch', tick, everyMs) : startAdaptivePoller('pr-watch', tick, () => nextPrWatchDelay(db, now()));
+  const clock = freezeClock(now().getTime());
+  const beat = setInterval(() => clock.tick(now().getTime()), FREEZE_TICK_MS);
+  beat.unref?.();
+  const tick = async () => { const start = now(); try { return await runPrWatch(db, start, send, deps); } finally { syncWatchdog(db, now(), clock, start); } };
+  const stop = everyMs ? startPoller('pr-watch', tick, everyMs) : startAdaptivePoller('pr-watch', tick, () => nextPrWatchDelay(db, now()));
+  return () => { clearInterval(beat); stop(); };
 }
 
 // ---------- backfill CLI ----------

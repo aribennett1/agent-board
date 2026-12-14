@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { open } from '../src/db.ts';
 import { assertProvableKeys, checkItemKey, checkNameFromKey, isItemKey, itemKey, parseSayRef, unprovableKeys } from '../src/item-keys.ts';
 import { recordWakeTarget, wakeBot } from '../src/bot-wake.ts';
-import { runPrWatch, settleProof, syncWatchdog, STALE_SYNC_MS, type PrWatchPayload } from '../src/pr-watch.ts';
+import { freezeClock, runPrWatch, settleProof, syncWatchdog, STALE_SYNC_MS, type PrWatchPayload } from '../src/pr-watch.ts';
 import { decideWork, LEASE_MS, type ExecFacts } from '../src/work-ledger.ts';
 import { lastAbCallForPr, BUSY_WINDOW_MS } from '../src/bot-activity.ts';
 import { _resetTelemetryForTests, closeTelemetry, emit } from '../src/telemetry.ts';
@@ -133,6 +133,19 @@ test('the watchdog flags a last_sync older than 10 minutes and nothing else', ()
   db.prepare("INSERT INTO pr_watch_meta (key, value) VALUES ('last_sync', ?)").run(iso(0));
   assert.equal(syncWatchdog(db, at(STALE_SYNC_MS - MIN)), false);
   assert.equal(syncWatchdog(db, at(STALE_SYNC_MS + MIN)), true);
+});
+
+test('Dec 14 2026: the watchdog skips frozen box time and the pass that just finished, and still flags real staleness', () => {
+  const db = open(':memory:');
+  db.prepare("INSERT INTO pr_watch_meta (key, value) VALUES ('last_sync', ?)").run(iso(0));
+  assert.equal(syncWatchdog(db, at(39 * MIN), undefined, at(0)), false, 'a 39 min pass that stamped last_sync at its start is fresh');
+  const clock = freezeClock(T0);
+  for (let s = 5; s <= 60; s += 5) clock.tick(T0 + s * 1000);
+  clock.tick(T0 + 60_000 + 30 * MIN); // the heartbeat lands 30 min late: the box was frozen
+  assert.equal(syncWatchdog(db, at(31 * MIN + 30_000), clock), false, '30 min frozen of 31.5 min is not staleness');
+  assert.equal(syncWatchdog(db, at(31 * MIN + 30_000)), true, 'without the clock the same age is stale');
+  for (let ms = 31 * MIN + 35_000; ms <= 42 * MIN; ms += 5_000) clock.tick(T0 + ms); // awake again, heartbeat on time
+  assert.equal(syncWatchdog(db, at(42 * MIN), clock, at(41 * MIN)), true, 'over 10 min awake with no finished pass is stale');
 });
 
 // ── 3. a new head re-arms a finished failed-check target ────────────────
