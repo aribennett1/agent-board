@@ -6,7 +6,8 @@ import { onEricsTurn } from './board-view.ts';
 import type { PlannerGlanceConfig } from './config.ts';
 import { BOARD_BOTS, type BoardBot } from '../ui/src/raisedBy.ts';
 import { readTimeline } from './ticket-events.ts';
-import { LINEAR, openPrByTicket, prBrief } from './ticket-pr-link.ts';
+import { cardsOnPr, LINEAR, openPrByTicket, prBrief } from './ticket-pr-link.ts';
+import { prIdentity } from './ui-modules.ts';
 import { nudgeEmphasized, reportedHandoff, ticketProgress } from './ticket-progress.ts';
 
 // A board glance per Planner ticket: its stage and how long since a bot last touched it. Built here from board data and the
@@ -252,7 +253,10 @@ export function plannerGlance(db: DatabaseSync, cfg: PlannerGlanceConfig, b: Jso
     const engineer = cards.some(isEngineer);
     const approve = cards.find((d) => new RegExp(`^planner-${id}-approve`, 'i').test(String(d.id)));
     const sentToQa = !!approve?.answer && /\bqa\b/i.test(answerText(approve)) && !/\b(don'?t|do not|not)\b/i.test(answerText(approve));
-    const openCards = cards.filter((d) => isPlanner(d) && onEricsTurn(d, b)); // the one rule Home uses (src/board-view.ts)
+    const pr = livePr.get(id);
+    // Planner's cards in the group, plus any other bot's card on the ticket's PR (Engineer's question about it): all wait on Eric by the one rule Home uses (src/board-view.ts).
+    const onPr = pr ? cardsOnPr(decisions, prIdentity(`${pr.repo}#${pr.number}`)!).filter((d) => !isPlanner(d)) : [];
+    const openCards = [...new Map([...cards.filter(isPlanner), ...onPr].map((d) => [d.id, d])).values()].filter((d) => onEricsTurn(d, b));
     const posted = cards.filter((d) => d.slack_posted?.ts).sort((x, y) => Number(y.slack_posted.ts) - Number(x.slack_posted.ts))[0]?.slack_posted;
     const threadOf = (d: Json) => ((b.details?.[`decision:${d.id}`]?.thread ?? []) as Json[]).filter((t) => t?.from === 'bot');
     const sentWaiting = cards.filter(isSent).some((d) => {
@@ -270,7 +274,6 @@ export function plannerGlance(db: DatabaseSync, cfg: PlannerGlanceConfig, b: Jso
     if (!lin && fetchedAt && (newest([touch, raised.get(id), routed.has(id) ? routedAt : null]) ?? '') < fetchedAt) continue;
 
     const events = readTimeline(db, id);
-    const pr = livePr.get(id);
     let stage: PlannerStage = 'Planning';
     const started = isStarted(lin);
     if (!received) stage = started ? 'Outside Planner' : 'Not started';

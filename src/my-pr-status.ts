@@ -33,7 +33,7 @@ export type Who = (typeof WAITING_ON)[number];
 /** from_note: only Engineer's note says so. contradicted: the note says so but the board sees something else (shown small). */
 /** held: Eric's own choice to wait (a draft kept as a draft); who is eric but it is not waiting on him.
  *  deferred: the bot already handled the revise note and left the card open (passive). idle: a conflict with a base that is itself passive. */
-export type Blocker = { who: Who; label: string; link?: string; since?: string; from_note?: boolean; contradicted?: boolean; held?: boolean; deferred?: boolean; idle?: boolean };
+export type Blocker = { who: Who; label: string; link?: string; since?: string; /** The bot that raised the card an eric chip is for. */ by?: string; from_note?: boolean; contradicted?: boolean; held?: boolean; deferred?: boolean; idle?: boolean };
 export type Stage = 'draft' | 'ready' | 'approved';
 /** expired: why the note no longer describes the PR. head: a push landed after it (its head moved). say: a newer `ab say` on the PR. check: a check failed after a note that recorded no head.  The note's chips stay; only its words stop being shown as where the work is up to. */
 export type NoteExpiry = 'head' | 'say' | 'check';
@@ -204,7 +204,7 @@ export function classifyMine(pr: MyPrRow, ctx: MyPrCtx, now: Date, base?: { numb
   const baseLive = (base?.blockers ?? []).filter((x) => !x.contradicted);
   const baseIdle = baseLive.length > 0 && baseLive.every(passive);
 
-  for (const c of open.filter((x) => !x.parked).slice(0, MAX_CHIPS)) add({ who: 'eric', label: `${c.draft ? 'Send or change' : 'Answer'}: ${c.title}`, link: cardLink(c.id), since: c.at });
+  for (const c of open.filter((x) => !x.parked).slice(0, MAX_CHIPS)) add({ who: 'eric', label: `${c.draft ? 'Send or change' : 'Answer'}: ${c.title}`, link: cardLink(c.id), since: c.at, ...(c.raised_by ? { by: c.raised_by } : {}) });
   // A parked revise note is with the bot that raised the card, not Eric.
   for (const c of open.filter((x) => x.parked).slice(0, MAX_CHIPS)) add({ who: 'engineer', label: `${c.raised_by || 'Engineer'} ${c.deferred ? 'deferred' : 'owes a rework'}: ${c.title}`, link: cardLink(c.id), since: c.parked!.at, ...(c.deferred ? { deferred: true } : {}) });
   // Eric chose to keep the draft a draft: shown, never his to act on.

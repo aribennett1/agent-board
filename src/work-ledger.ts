@@ -9,7 +9,9 @@ import { lastAbCallAt, lastAbCallForPr, BUSY_WINDOW_MS } from './bot-activity.ts
 import { wakeBot, NOTICE_TAIL, etTime, type WakeEntry } from './bot-wake.ts';
 import { checkItemKey, itemKey as makeItemKey } from './item-keys.ts';
 import { blockerPlaceholderId } from './pr-comment-card.ts';
-import { openCardIds, writeCard } from './card-write.ts';
+import { cardsOnPr } from './ticket-pr-link.ts';
+import { prIdentity } from './ui-modules.ts';
+import { openCardIds, settleCards, writeCard } from './card-write.ts';
 import { ciState, CI_HOLD_CAP_MS, classifyFailure, contextsOf, failureFingerprint, isActivelyRunning, isPassed, isRunning, runIdOf } from './ci-checks.ts';
 import { DEFAULT_BRANCHES } from './my-pr-status.ts';
 import { ghRun } from './gh.ts';
@@ -291,6 +293,11 @@ function boardDecisions(db: DatabaseSync): Json[] {
   try { const r = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined; return r ? (JSON.parse(r.json).decisions ?? []) : []; } catch { return []; }
 }
 const openQuestion = (ds: Json[], id: string) => ds.some((d) => d.id === id && d.kind !== 'statement' && !d.answer && !d.superseded_by && !d.settled);
+/** An open question card the item's owner raised on its PR at its head sha (a card with no sha, or another one, is not about this head): the owner already put the item to Eric. */
+const ownerCardAtHead = (ds: Json[], w: Pick<WorkItem, 'pr' | 'owner' | 'sha'>): Json | undefined => {
+  const head = w.sha ?? '';
+  return cardsOnPr(ds, prIdentity(w.pr)!).find((d) => d.raised_by === w.owner && openQuestion(ds, d.id) && !!head && !!d.sha && (head.startsWith(d.sha) || d.sha.startsWith(head)));
+};
 
 // ── automation telemetry (J) ────────────────────────────────────────────
 export function automationOp(f: { op: string; item?: string | null; pr?: string | null; sha?: string | null; startedAt: number; outcome: string; retries?: number; ai?: boolean; escalated?: string | null; recovered?: boolean; verified?: boolean; meta?: Json }): void {
@@ -713,6 +720,13 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
   for (const p of plans) {
     const w = getWork(db, p.w.id)!;
     if (w.state === 'resolved') continue;
+    // The owner's own card on this PR at its head overrides the escalation: the item waits on that card, and the escalation card closes once no item is on it.
+    const own = w.state === 'escalated' && w.card_id && !ericHas(w.id) ? ownerCardAtHead(ds, w) : undefined;
+    if (own) {
+      setWork(db, w.id, { state: 'blocked', waiting_on: 'eric_card', card_id: own.id, attempts: 0 }, 'owner_card_open', at);
+      if (!openWork(db).some((x) => x.card_id === w.card_id)) settleCards(db, [w.card_id!], { by: own.id }, now);
+      continue;
+    }
     if ((w.state === 'escalated' && w.card_id) || ericHas(w.id)) continue;
     const t = targetFacts(db, w.wake_key, p.pending, now.getTime());
     // Only started checks hold a failure (not QUEUED ones), and none for more than CI_HOLD_CAP_MS after the failure was first seen.
@@ -727,7 +741,7 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
       lastItemCall: deps.lastItemCall ? deps.lastItemCall(w.owner ?? 'Engineer', ref.repo, ref.number) : deps.lastCall ? deps.lastCall(w.owner ?? 'Engineer') : lastAbCallForPr(w.owner ?? 'Engineer', ref.repo, ref.number),
       claudeRunning: (deps.claudeRunning ?? claudeRunningFor)(ref.number),
       waitingOn: checkRunningNow ? 'ci_running' : null,
-      cardOpen: !!p.placeholder && openQuestion(ds, p.placeholder),
+      cardOpen: (!!p.placeholder && openQuestion(ds, p.placeholder)) || !!ownerCardAtHead(ds, w),
       attempts, nextTryAt: w.next_try_at ? Date.parse(w.next_try_at) : leaseUntil !== null ? leaseUntil + REDISPATCH_BACKOFF_MS[0] : null,
       ...(w.kind === 'failed_check' ? { unsentSince: t.unsentSince } : {}),
     };

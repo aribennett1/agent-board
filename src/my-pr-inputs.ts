@@ -7,8 +7,7 @@ import { classifyAllMine, PR_STALLED_AFTER_MS, type MyPrCard, type MyPrCtx, type
 import { defaultEnv, liveRuns, liveWorkFor, type LiveWorkEnv } from './live-work.ts';
 import { readPrNotes, prKey } from './pr-note.ts';
 import { shaCovers } from './pr-status.ts';
-import { ticketIn } from './ticket-pr-link.ts';
-import { prIdentity } from './ui-modules.ts';
+import { cardPrIds, ticketIn } from './ticket-pr-link.ts';
 import { hydrateRows } from './review-rows.ts';
 
 // Reads what the board knows about each of Eric's open PRs (cards, Planner glance, Engineer's notes and wakes, the QA ledger) and
@@ -28,8 +27,7 @@ function tiedCards(pr: Json, board: Json, decisions: Json[], cleared: Set<string
   const ticket = ticketIn(pr.title, pr.branch);
   const tied = decisions.filter((d) => {
     if (isStatement(d)) return false; // a statement waits on nobody: it is never a card tied to the PR
-    const ids = [d.card_ref, d.group, d.glance?.pr?.link, d.glance?.pr?.number ? `${d.glance.pr.repo ?? ''}#${d.glance.pr.number}` : null].map((s) => prIdentity(s));
-    return ids.includes(me) || (!!ticket && ticketIn(d.group, d.id) === ticket);
+    return cardPrIds(d).includes(me) || (!!ticket && ticketIn(d.group, d.id) === ticket);
   });
   // The nudge in the question's thread: another tied Slack card in the same channel with a thread_ts (and maybe a permalink).
   const followUpOf = (d: Json) => tied.find((x) => x !== d && isSlackDraft(x) && x.slack?.thread_ts && x.slack?.channel_id === d.slack?.channel_id);

@@ -23,7 +23,7 @@ export type WaitSource = 'card' | 'product' | 'conflict' | 'unpushed' | 'comment
 export type WaitReason = { text: string; source: WaitSource; since: string | null };
 
 /** The slice of a My PRs blocker chip (src/my-pr-status.ts Blocker) the reason reads. */
-export type BlockerLike = { who: string; label: string; since?: string; contradicted?: boolean; held?: boolean };
+export type BlockerLike = { who: string; label: string; since?: string; by?: string; contradicted?: boolean; held?: boolean };
 /** One open wake target on the PR, with the time its subject first appeared when pr-watch knows it. */
 export type WakeFact = { item_kind: string | null; item_ref: string | null; first_seen: string | null; woken_at: string; bot: string };
 export type LedgerFact = { kind: string; owner: string | null; state: string; waiting_on: string | null; first_seen_at: string; base: string | null; check: string | null };

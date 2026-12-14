@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { open } from '../src/db.ts';
 import { runPrWatch, type PrWatchPayload } from '../src/pr-watch.ts';
 import { decideWork, getWork, LEASE_MS, MAX_DISPATCHES, openWork, REDISPATCH_BACKOFF_MS, unownedWork, type ExecFacts, type PrWorkDeps } from '../src/work-ledger.ts';
+import { writeCard } from '../src/card-write.ts';
 import { checksRunning, classifyFailure, _resetCiPatterns } from '../src/ci-checks.ts';
 
 type Json = Record<string, any>;
@@ -229,4 +230,32 @@ test('review coverage: QA findings drafted for Eric and an author addressing the
   await reconcileReviewWork(db, 'rows-backend', req, at(MIN), { send: async (p) => (sent.push(p), true), lastCall: () => null, qaRecords: () => [{ sha: 'eeeeeee', verdict: 'request_changes' }], drafted: () => new Set() });
   assert.equal(getWork(db, 'review:rows-backend/71')!.waiting_on, 'author_addressing');
   assert.equal(sent.length, 0);
+});
+
+test("the owner's own open card on the PR at its head puts the item to Eric: no dispatch, and an escalated item moves to that card and closes the escalation card", async () => {
+  const data = { 62: prData(62, { sha: 'bbbbbbb2', checks: [run('test', 'FAILURE')] }) };
+  const e = setup([{ number: 62 }], data, { lastCall: () => null });
+  data[62] = prData(62, { sha: 'bbbbbbb2' });
+  await e.run(0);
+  data[62] = prData(62, { sha: 'bbbbbbb2', checks: [run('test', 'FAILURE')] });
+  let t = 5 * MIN;
+  await e.run(t);
+  for (let i = 0; i < 12; i++) { e.db.prepare("UPDATE wake_targets SET state = 'gave-up'").run(); t += 60 * MIN; await e.run(t); }
+  const id = 'ci:rows-backend/62:test';
+  assert.equal(getWork(e.db, id)!.state, 'escalated');
+  const esc = board(e.db).find((d) => String(d.id).startsWith('grok-work-escalation-engineer-'))!;
+  const mk = (cid: string, sha: string) => writeCard(e.db, { id: cid, raised_by: 'Engineer', priority: 'high', tier: 'quick', title: 'Pay codes lose groups', group: '#62', card_ref: url(62), sha, context: 'Pay codes lose five earning groups after this change, and the failing test shows it clearly.', question: 'Should the pay code groups mapping keep the five earning groups?', what_happens_after: 'Engineer keeps the change as it is.', options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }] }, at(t));
+  const r0 = mk('engineer-pr-62-old', 'ccccccc3');
+  assert.ok(r0.ok, JSON.stringify(r0));
+  t += 60 * MIN; await e.run(t);
+  assert.equal(getWork(e.db, id)!.state, 'escalated', 'a card at another head does not count');
+  assert.ok(mk('engineer-pr-62-now', 'bbbbbbb2').ok);
+  const sent = e.sent.length;
+  t += 60 * MIN; await e.run(t);
+  const w = getWork(e.db, id)!;
+  assert.deepEqual([w.state, w.waiting_on, w.card_id], ['blocked', 'eric_card', 'engineer-pr-62-now']);
+  assert.equal(board(e.db).find((d) => d.id === esc.id)!.superseded_by, 'engineer-pr-62-now', 'the escalation card is closed');
+  t += 120 * MIN; await e.run(t);
+  assert.equal(e.sent.length, sent, 'no wake while the card is open');
+  assert.equal(getWork(e.db, id)!.waiting_on, 'eric_card');
 });

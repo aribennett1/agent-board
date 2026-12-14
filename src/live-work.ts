@@ -167,7 +167,7 @@ type FeedPr = { repo?: string; repo_full?: string; number: number; title?: strin
  * dispatched_at, both owned by the bot. One entry per PR, at its newest wake or dispatch (the same wake the row chip reads). A PR with a live
  * run (runsOn) is left out, so a PR is never in both pills. When the feed knows Eric's open PRs, a PR not among them (closed, merged) is left
  * out. Stalled = handed over NOT_PICKED_UP_MS ago and nothing since: no ab say / pr-status note on the PR and no unpushed commits (the row
- * chip's not_picked_up test). Oldest first.
+ * chip's not_picked_up test). Also listed: a PR where the bot has an open question card waiting on Eric (my_status eric chip raised by the bot), as "your answer", never stalled. Oldest first.
  */
 export function handedItems(db: DatabaseSync, bot: string, runs: LiveRun[], feed: FeedPr[] | null, env: LiveWorkEnv = defaultEnv(), blockersOf: (repoFull: string | undefined, n: number) => readonly BlockerLike[] = () => []): HandedItem[] {
   const now = env.now.getTime();
@@ -183,16 +183,25 @@ export function handedItems(db: DatabaseSync, bot: string, runs: LiveRun[], feed
   let items: Json[] = [];
   try { items = db.prepare("SELECT pr, dispatched_at FROM work_items WHERE lower(owner) = lower(?) AND state = 'working' AND dispatched_at IS NOT NULL").all(bot) as Json[]; } catch { /* no ledger table yet */ }
   for (const w of items) add(w.pr, w.dispatched_at);
+  // A question card the bot raised on one of Eric's PRs is the bot's work waiting on him: listed as "your answer: <card>" (handed-reason's card source), never as stalled.
+  const onEric = new Set<string>();
+  for (const p of feed ?? []) {
+    const repo = p.repo ?? p.repo_full?.split('/').pop();
+    const card = repo ? blockersOf(p.repo_full, p.number).find((x) => x.who === 'eric' && !x.held && !x.contradicted && x.by?.toLowerCase() === bot.toLowerCase() && x.since) : undefined;
+    if (!repo || !card) continue;
+    if (!byPr.has(`${repo.toLowerCase()}#${p.number}`)) onEric.add(`${repo.toLowerCase()}#${p.number}`);
+    add(`${repo}#${p.number}`, card.since);
+  }
 
   const out: HandedItem[] = [];
-  for (const h of byPr.values()) {
+  for (const [k, h] of byPr) {
     const p = feed?.find((x) => x.number === h.number && [x.repo, x.repo_full?.split('/').pop()].some((r) => r?.toLowerCase() === h.repo.toLowerCase()));
     if (feed && !p) continue;
     const key: PrKey = { repo: h.repo, repo_full: p?.repo_full, number: h.number, branch: p?.branch ?? null };
     if (runsOn(runs.filter((r) => r.bot.toLowerCase() === bot.toLowerCase()), key).length) continue;
     const wt = key.branch ? env.worktrees().get(key.branch) : undefined;
     const commits = wt && key.branch ? (env.unpushed(wt, key.branch) ?? 0) : 0;
-    const stalled = now - Date.parse(h.at) > NOT_PICKED_UP_MS && commits === 0 && !activitySince(db, key, bot, h.at);
+    const stalled = !onEric.has(k) && now - Date.parse(h.at) > NOT_PICKED_UP_MS && commits === 0 && !activitySince(db, key, bot, h.at);
     const waiting_on = pickReason(readReasonFacts(db, refs(key) as [string, string], { bot, woken_at: h.at, blockers: blockersOf(p?.repo_full, h.number), unpushed: commits }));
     out.push({ label: `#${h.number}`, repo: h.repo, pr: h.number, title: p?.title ?? null, link: p?.link ?? null, woken_at: h.at, stalled, waiting_on });
   }

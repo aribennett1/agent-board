@@ -109,3 +109,15 @@ test('handedItems: unpushed commits read as a built fix; with nothing known the 
   const h = Object.fromEntries(handedItems(db, 'Engineer', [], [prRow(10), prRow(11)], e).map((x) => [x.pr, x.waiting_on.text]));
   assert.deepEqual(h, { 10: 'fix built, waiting to push (3 commits)', 11: 'handed to Engineer, no specific reason recorded' });
 });
+
+test('handedItems: a question card the bot raised on a PR (nothing woken) is listed as your answer, never stalled; another bot\'s card and a held choice are not', () => {
+  const db = seed();
+  const chip = (by: string, o: Record<string, unknown> = {}) => ({ who: 'eric', label: 'Answer: Pay codes lose five earning groups', since: ago(300), by, ...o });
+  const blockers = (_r: string | undefined, n: number) => (n === 10 ? [chip('Engineer')] : n === 11 ? [chip('QA')] : n === 12 ? [chip('Engineer', { held: true })] : []);
+  const h = handedItems(db, 'Engineer', [], [prRow(10), prRow(11), prRow(12), prRow(13)], env(), blockers);
+  assert.deepEqual(h.map((x) => x.pr), [10]);
+  assert.deepEqual(h[0].waiting_on, { text: 'your answer: Pay codes lose five earning groups', source: 'card', since: ago(300) });
+  assert.equal(h[0].stalled, false, 'it waits on Eric, not on a bot that has not picked it up');
+  assert.deepEqual(handedItems(db, 'QA', [], [prRow(10), prRow(11)], env(), blockers).map((x) => x.pr), [11]);
+  assert.deepEqual(handedItems(db, 'Engineer', [], null, env(), blockers), [], 'no PR list: nothing to look up');
+});

@@ -379,3 +379,14 @@ test('closed in Linear: a fresh open-tickets file without the ticket drops it fr
   e.plan('ROWS-9001', '# Routed ticket\n', 30);
   assert.deepEqual(ids(), ['ROWS-9001'], 'a bot touch after the fetch keeps it until the next fetch');
 });
+
+test("a ticket row waits on Eric for another bot's open card on the ticket's PR, not only for Planner's cards", () => {
+  const pr = { repo: 'rows-backend', number: 2441, title: 'ROWS-9001 Pay code groups', branch: 'ericb/rows-9001', link: 'https://github.com/ROWSHR/rows-backend/pull/2441', state: 'ready', ci: 'failing', updated_at: iso(-5) };
+  const eng = card('engineer-pr-2441-pay-code-groups-regression', { raised_by: 'Engineer', group: '#2441', card_ref: pr.link });
+  const e = setup({ decisions: [eng, card('engineer-pr-9-other', { raised_by: 'Engineer', group: '#9', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/9' })], asks: [] });
+  const r = plannerGlance(e.db, e.cfg, e.board, NOW, [pr]).find((x) => x.id === 'ROWS-9001')!;
+  assert.deepEqual(r.open_cards.map((c: Json) => c.id), [eng.id]);
+  assert.ok(r.blockers.includes('Waiting on you'));
+  const none = plannerGlance(e.db, e.cfg, { decisions: [{ ...eng, answer: { answer: 'a', answered_at: iso(-1) } }], asks: [] }, NOW, [pr]).find((x) => x.id === 'ROWS-9001')!;
+  assert.deepEqual(none.open_cards, [], 'answered: not waiting');
+});
