@@ -1,8 +1,8 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { useNow } from "./useNow";
 import { Markdown } from "./markdown";
 import { TIME_ZONE } from "./config";
-import { PR_DETAIL_PATH } from "./useLiveBoard";
+import { PR_DETAIL_PATH, useLazyDetail } from "./useLiveBoard";
 import { GhPrHead, GhPrRow, Labels } from "./GhPrRow";
 import { useColumnWidths } from "./useColumnWidths";
 import type { Ticket } from "./data/types";
@@ -62,28 +62,10 @@ const withRef = (p: FeedPr): FeedPr => {
 };
 
 // The description and open comments of a row the board sent without them, loaded the first time the row opens.
-type PrDetail = Pick<FeedPr, "body" | "unresolved">;
+type PrDetail = Pick<FeedPr, "body" | "unresolved" | "threads">;
 const prDetails = new Map<string, PrDetail>();
 function usePrDetail(p: FeedPr, open: boolean): { detail?: PrDetail; failed: boolean } {
-  const key = `${p.link}@${p.updated_at ?? ""}`;
-  const [, setTick] = useState(0);
-  const [failed, setFailed] = useState(false);
-  const need = open && !!p.detail_deferred && !!p.link && !prDetails.has(key);
-  useEffect(() => {
-    if (!need) return;
-    let live = true;
-    fetch(`${PR_DETAIL_PATH}?link=${encodeURIComponent(p.link)}`, { cache: "no-store", signal: AbortSignal.timeout(15000) })
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
-      .then((d: PrDetail) => {
-        prDetails.set(key, { body: d.body, unresolved: d.unresolved });
-        if (live) setTick((n) => n + 1);
-      })
-      .catch(() => live && setFailed(true));
-    return () => {
-      live = false;
-    };
-  }, [need, key, p.link]);
-  return { detail: prDetails.get(key), failed };
+  return useLazyDetail(prDetails, `${p.link}@${p.updated_at ?? ""}`, `${PR_DETAIL_PATH}?link=${encodeURIComponent(p.link)}`, open && !!p.detail_deferred && !!p.link, ({ body, unresolved, threads }) => ({ body, unresolved, threads }));
 }
 
 // The opened part of a row: failing checks, comments left to address, the description and the branch.
@@ -123,7 +105,7 @@ function PrBody({ p, waiting, failed }: { p: FeedPr; waiting: boolean; failed: b
 function PrRow({ p: raw }: { p: FeedPr }) {
   const [open, setOpen] = useState(false);
   const lazy = usePrDetail(raw, open);
-  const p = withRef(lazy.detail ? { ...raw, ...lazy.detail } : raw);
+  const p = withRef(lazy.detail ? { ...raw, ...lazy.detail, detail_deferred: undefined } : raw);
   return (
     <GhPrRow p={p} open={open} onToggle={() => setOpen((o) => !o)}>
       <PrBody p={p} waiting={!!raw.detail_deferred && !lazy.detail} failed={lazy.failed} />

@@ -17,7 +17,7 @@ export type Who = "You" | "Assistant" | "assistant" | "ops" | BoardBot;
 // A message in a topic's thread. `status` marks one of the human's own messages (it gets checks); `card` marks an
 // answered decision card, shown as one line (title + answer) that expands to its question.
 // `cleared`: his note on a card (a written answer, a revise or a finding note), which clears the card until a re-raise.
-export type HistoryMsg = { at: string; who: Who; text: string; key: string; to?: string; status?: CheckStatus; card?: { title: string; answer: string; body: string; raisedBy?: BoardBot; to?: string }; raisedBy?: BoardBot; cleared?: boolean };
+export type HistoryMsg = { at: string; who: Who; text: string; key: string; to?: string; status?: CheckStatus; card?: { title: string; answer: string; body: string; raisedBy?: BoardBot; to?: string; deferred?: Decision }; raisedBy?: BoardBot; cleared?: boolean };
 export type TopicQuestion = {
   uid: string; // unique on the page: one question renders once
   label?: string; // "Q4", "Q3b"
@@ -128,6 +128,10 @@ const planContext = (q: PlanQuestion) => {
   return rest || undefined;
 };
 const short = (t: string) => (t.length > 140 ? `${t.slice(0, 137)}...` : t);
+
+/** An answered card's line opens to its question and context. The live board sends a stub (detail_deferred) with only a lead of the context, so its line opens to the question until the whole card is fetched (useFullDecision). */
+export const cardBody = (d?: Decision) => (d ? `**${d.question}**${d.context && !d.detail_deferred ? `\n\n${d.context}` : ""}` : "");
+const deferredOf = (d?: Decision) => (d?.detail_deferred ? { deferred: d } : {});
 
 export function buildTopics(
   board: Pick<Board, "decisions" | "details" | "asks" | "ticket_summaries">,
@@ -259,21 +263,20 @@ export function buildTopics(
     answered.sort((a, b) => order(a) - order(b));
 
     // An answered decision card collapses into one row: its title and what he said, with the question inside.
-    const cardBody = (d?: Decision) => (d ? `**${d.question}**${d.context ? `\n\n${d.context}` : ""}` : "");
     const isCardAsk = (a: Ask) => a.item_key.startsWith("decision:") && (a.kind === "answer" || a.kind === "custom");
     const cardAsks = tAsks.filter(isCardAsk);
     const collapsed = new Set(tDecisions.filter((d) => d.answer || cardAsks.some((a) => a.item_key === `decision:${d.id}`)).map((d) => `decision:${d.id}`));
     const history: HistoryMsg[] = [
       ...tAsks.map((a) => {
         const d = decisions.get(a.item_key);
-        return { at: a.at, who: "You" as Who, text: a.text, key: a.item_key, ...(isCardNoteAsk(a) ? { cleared: true } : {}), ...(a.to_bot ? { to: a.to_bot } : {}), status: (a.status ?? "sent") as CheckStatus, ...(isCardAsk(a) ? { card: { title: a.label, answer: a.text, body: cardBody(d), raisedBy: d ? raisedByOf(d, details) : raisedByFromId(a.item_key), ...(a.to_bot ? { to: a.to_bot } : {}) } } : {}) };
+        return { at: a.at, who: "You" as Who, text: a.text, key: a.item_key, ...(isCardNoteAsk(a) ? { cleared: true } : {}), ...(a.to_bot ? { to: a.to_bot } : {}), status: (a.status ?? "sent") as CheckStatus, ...(isCardAsk(a) ? { card: { title: a.label, answer: a.text, body: cardBody(d), ...deferredOf(d), raisedBy: d ? raisedByOf(d, details) : raisedByFromId(a.item_key), ...(a.to_bot ? { to: a.to_bot } : {}) } } : {}) };
       }),
       ...tThread.filter((e) => e.text.trim() || e.question).map((e) => ({ at: e.at, who: whoOf(e), text: [e.text.trim(), e.question ? `**${e.question.text}**` : ""].filter(Boolean).join("\n\n"), key: e.key })),
       ...tDecisions.filter((d) => !collapsed.has(`decision:${d.id}`)).flatMap((d) => (d.created_at ? [{ at: d.created_at, who: "Assistant" as Who, text: `**${d.title ?? d.question}**\n\n${d.context}`, key: `decision:${d.id}` }] : [])),
       ...tDecisions.flatMap((d) => {
         const said = ansText(d);
         if (!d.answer || !said || cardAsks.some((a) => a.item_key === `decision:${d.id}`)) return [];
-        return [{ at: d.answer.answered_at ?? d.created_at ?? "", who: "You" as Who, text: `You chose: ${said}`, key: `decision:${d.id}`, card: { title: d.title ?? d.question, answer: said, body: cardBody(d), raisedBy: raisedByOf(d, details) } }];
+        return [{ at: d.answer.answered_at ?? d.created_at ?? "", who: "You" as Who, text: `You chose: ${said}`, key: `decision:${d.id}`, card: { title: d.title ?? d.question, answer: said, body: cardBody(d), ...deferredOf(d), raisedBy: raisedByOf(d, details) } }];
       }),
     ].sort(byAt);
 
@@ -346,8 +349,9 @@ const sameItem = (p: Decision, d: Decision) => {
   const a = itemLinkOf(p), b = itemLinkOf(d);
   return !a || !b || a === b;
 };
+// A stub (detail_deferred) cannot say which item it was about; the server sets already_decided from the whole card (board-view.ts).
 export function priorDecision(d: Decision, all: Decision[]): AlreadyDecided | undefined {
-  const p = all.find((p) => p.id !== d.id && p.answer &&
+  const p = all.find((p) => p.id !== d.id && p.answer && !p.detail_deferred &&
     ((p.group && d.group && p.group === d.group) || (!d.group && !p.group)) &&
     sameItem(p, d) &&
     (d.kind === "slack_draft" || p.kind === "slack_draft"

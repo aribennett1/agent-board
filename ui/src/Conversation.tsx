@@ -9,7 +9,7 @@ import { isCommentEdit } from "./commentDiff";
 import { GithubDraftBlock, isPostOption } from "./GithubDraft";
 import { isDraftChoice, type AppChoice } from "./delivery";
 import type { AnsweredQuestion, Topic, TopicQuestion } from "./topics";
-import { sentKey, summaryLine } from "./topics";
+import { cardBody, sentKey, summaryLine } from "./topics";
 import { NoteBox, whenLabel as when } from "./ItemExpand";
 import { CardSvg, CardVideo, AssistantFacts, AssistantTable, DecisionCard, NotRelevantControl, type ClarifyState, type NotRelevantState } from "./DecisionCard";
 import { ErrorBoundary } from "./ErrorBoundary";
@@ -24,7 +24,7 @@ import { DEFAULT_BOT, RecipientPicker } from "./sendTo";
 import type { HistoryMsg } from "./topics";
 import { authorOf, sortReviews, type ReviewKey } from "./reviewSort";
 import { SortLabel, useReviewSort } from "./ReviewSortControl";
-import { loadMoreDone, useDoneInfo } from "./useLiveBoard";
+import { loadMoreDone, useDoneInfo, useFullDecision } from "./useLiveBoard";
 
 // The landing view (t102u): one card per topic (ticket, PR or plan). Each card says what it is, what's happening and
 // who has the ball, then "Your turn" with only the open questions (context inline, options, own words + mic), answered
@@ -343,24 +343,29 @@ function DontPostAny({
 
 // One message in a topic's thread. The assistant's replies and the human's notes are chat bubbles (Markdown); an answered
 // decision card is one line, title and answer, that opens to its question. The human's own messages carry the checks.
-function ThreadMessage({ m }: { m: HistoryMsg }) {
+export function ThreadCard({ card, checks }: { card: NonNullable<HistoryMsg["card"]>; checks: ReactNode }) {
   const [open, setOpen] = useState(false);
+  const full = useFullDecision(card.deferred, open);
+  const body = card.deferred ? cardBody(full.decision) : card.body;
+  return (
+    <li className="msg msg-you msg-card" data-thread-card>
+      <button type="button" className="msg-card-line" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+        {card.raisedBy && <span className={botPillClass(card.raisedBy)}>{card.raisedBy}</span>}
+        <span className="msg-card-title">{card.title}</span>
+        <span className="msg-card-answer">{card.answer}</span>
+        {card.to && <span className="msg-to">→ {card.to}</span>}
+        {checks}
+      </button>
+      {open && body && <Markdown text={body} className="md msg-text" />}
+      {open && (full.loading || full.failed) && <p className="live-empty">{full.failed ? "Could not load the rest of this card." : "Loading…"}</p>}
+    </li>
+  );
+}
+
+function ThreadMessage({ m }: { m: HistoryMsg }) {
   const mine = m.who === "You";
   const checks = mine && m.status ? <Checks status={m.status} /> : null;
-  if (m.card) {
-    return (
-      <li className="msg msg-you msg-card" data-thread-card>
-        <button type="button" className="msg-card-line" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
-          {m.card.raisedBy && <span className={botPillClass(m.card.raisedBy)}>{m.card.raisedBy}</span>}
-          <span className="msg-card-title">{m.card.title}</span>
-          <span className="msg-card-answer">{m.card.answer}</span>
-          {m.card.to && <span className="msg-to">→ {m.card.to}</span>}
-          {checks}
-        </button>
-        {open && m.card.body && <Markdown text={m.card.body} className="md msg-text" />}
-      </li>
-    );
-  }
+  if (m.card) return <ThreadCard card={m.card} checks={checks} />;
   return (
     <li className={`msg msg-${mine ? "you" : "bot"}`}>
       <p className="msg-who">

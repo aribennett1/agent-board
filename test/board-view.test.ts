@@ -284,7 +284,7 @@ test('?since=<rev> sends only what changed, an empty change when nothing did, an
   assert.equal(d.delta, true);
   assert.equal(d.since, first.rev);
   assert.notEqual(d.version, first.rev);
-  assert.deepEqual(Object.keys(d.set).sort(), ['bot_status', 'decisions\u0001qa-new', 'decisions\u0001qa-open']);
+  assert.deepEqual(Object.keys(d.set).sort(), ['bot_status', 'decisions\u0001qa-new', 'decisions\u0001qa-open', 'task_table']);
   assert.deepEqual(d.order.decisions, ['qa-open', 'qa-new']);
   const unknown = await e.get('/__ab/board?since=deadbeef');
   assert.equal(unknown.delta, undefined);
@@ -356,4 +356,56 @@ test('the live board keeps the compact review fields of My PRs rows and still de
   assert.equal(row.body, undefined);
   assert.equal(row.unresolved, undefined);
   assert.equal(row.detail_deferred, true);
+});
+
+test('an answered card in a topic still being handled is a stub: title, question, answer and a lead of its context; /__ab/decision sends it whole', async () => {
+  const long = 'Lead sentence. '.repeat(60);
+  const full = answered('qa-finished', { context: long, svg: '<svg/>', details: [{ label: 'x', items: ['y'] }], options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }], recommendation: { option_id: 'a', reason: 'r' }, post_text: 'text' });
+  const b = { ...BOARD, decisions: [card('qa-open'), full], details: {}, asks: [{ id: 'qa-finished:answer', at: '2026-11-26T09:05:00Z', item_key: 'decision:qa-finished', label: 'qa-finished', kind: 'answer', text: 'A' }] };
+  const stub = liveView(b).decisions.find((d: any) => d.id === 'qa-finished');
+  assert.equal(stub.detail_deferred, true);
+  assert.equal(stub.answer.answer_label, 'A');
+  assert.equal(stub.question, full.question);
+  assert.equal(stub.context, long.slice(0, 400));
+  assert.deepEqual([stub.svg, stub.details, stub.recommendation, stub.post_text], [undefined, undefined, undefined, undefined]);
+  assert.deepEqual(stub.options, []);
+  const open = liveView(b).decisions.find((d: any) => d.id === 'qa-open');
+  assert.equal(open.detail_deferred, undefined);
+  assert.equal(open.options.length, 1);
+  const e = setup();
+  e.put(b);
+  const whole = await e.get('/__ab/decision?id=qa-finished');
+  assert.equal(whole.context, long);
+  assert.equal(whole.options.length, 2);
+  assert.equal(whole.detail_deferred, undefined);
+  assert.equal((await e.app.request('/__ab/decision?id=nope')).status, 404);
+});
+
+test('a per-finding review and an open card are never stubbed, and an open card keeps the answer of a stub that cannot tell its item', () => {
+  const review = answered('qa-review', { title: 'Review: which comments to post', post_comments: [{ n: 1, label: 'a', severity: 'low', path: 'p', line: 1, body: 'b', status: 'pending' }] });
+  const prior = answered('qa-prior', { group: 'pr:rows-backend/7', question: 'Same question?' });
+  const again = card('qa-again', { group: 'pr:rows-backend/7', question: 'Same question?' });
+  const b = { ...BOARD, decisions: [review, prior, again], details: {}, asks: [] };
+  const v = liveView({ ...b, asks: [{ id: 'x', at: '2026-11-26T09:05:00Z', item_key: 'decision:qa-prior', label: 'qa-prior', kind: 'answer', text: 'A' }, { id: 'y', at: '2026-11-26T09:05:00Z', item_key: 'decision:qa-review', label: 'qa-review', kind: 'answer', text: 'A' }] });
+  const byId = (id: string) => v.decisions.find((d: any) => d.id === id);
+  assert.equal(byId('qa-review').detail_deferred, undefined);
+  assert.equal(byId('qa-review').post_comments.length, 1);
+  assert.equal(byId('qa-prior').detail_deferred, true);
+  assert.equal(byId('qa-again').already_decided.answer, 'A');
+});
+
+test('the live board leaves out what ticks every second and what no row shows: step timers, threads of other people\'s PRs, the text of answered threads', async () => {
+  const step = { key: 'received', label: 'Planner received', state: 'current', at: '2026-11-26T09:00:00Z', elapsed_ms: 1234, marks: [] };
+  const answeredThread = { id: 'T1', author: 'bo', path: 'a.php', url: 'https://x/1', at: 'x', gist: 'why', resolved: false, reply: { gist: 'because', at: 'y', url: 'https://x/2' } };
+  const openThread = { id: 'T2', author: 'bo', path: 'b.php', url: 'https://x/3', at: 'x', gist: 'and this', resolved: false, reply: null };
+  const b = { ...BOARD, glance: { ...BOARD.glance, tickets: [{ id: 'ROWS-1', title: 't', status: 's', progress: { steps: [step] } }], mine: [pr(3, { threads: [answeredThread, openThread] })], others: [pr(7, { threads: [openThread] })] } };
+  const v = liveView(b);
+  assert.equal('elapsed_ms' in v.glance.tickets[0].progress.steps[0], false);
+  assert.equal(v.glance.tickets[0].progress.steps[0].label, 'Planner received');
+  assert.equal(v.glance.others[0].threads, undefined);
+  const [t1, t2] = v.glance.mine[0].threads;
+  assert.deepEqual([t1.author, t1.gist, !!t1.reply, t1.resolved], ['bo', '', true, false]);
+  assert.equal(t2.gist, 'and this');
+  assert.equal(v.glance.mine[0].detail_deferred, true);
+  assert.equal(prDetail(b, pr(3).link)!.threads[0].gist, 'why');
 });

@@ -29,7 +29,7 @@ import { ghExec, readFeed, refreshFeed, type FeedDeps } from './feed.ts';
 import { makeTimelineFetcher, parsePrLink } from './pr-timeline.ts';
 import { withMyStatus } from './my-pr-inputs.ts';
 import { withTicketLinks } from './ticket-pr-link.ts';
-import { boardDeltas, doneView, liveView, prDetail } from './board-view.ts';
+import { boardDeltas, decisionDetail, doneView, liveView, prDetail } from './board-view.ts';
 import { claimClosesCard, closedCardNote, isRevise, NOT_RELEVANT_REASON, reviseAskId, storesAnswer } from './card-lifecycle.ts';
 import { isBoardBot, raisedByOf, type BoardBot } from '../ui/src/raisedBy.ts';
 import { randomUUID } from 'node:crypto';
@@ -211,6 +211,9 @@ function asksWithStatus(db: DatabaseSync, asks: Json[]): Json[] {
   return asks.map((a) => ({ ...a, status: (read.get(a.item_key) ?? '') >= a.at ? 'read' : delivered.has(a.id) ? 'delivered' : 'sent' }));
 }
 
+/** Every card the board holds: the ab-written ones and those derived from task notes. */
+const storedDecisions = (db: DatabaseSync, b: Json): Json[] => [...(Array.isArray(b.decisions) ? b.decisions : []), ...derivedDecisions(db)];
+
 /** The board the UI renders: the ab-written document plus derived task decisions and the project tab. */
 export function boardFeed(db: DatabaseSync, planner?: PlannerGlanceConfig, now: Date = new Date()): Json {
   const b: Json = doc(db, 'board') ?? EMPTY_BOARD();
@@ -226,7 +229,7 @@ export function boardFeed(db: DatabaseSync, planner?: PlannerGlanceConfig, now: 
   const glance = { ...(b.glance ?? {}), tickets, mine: withPhpCheckPrs(withTicketLinks(withMyStatus(db, b, f?.mine ?? [], f?.others ?? [], stages, now), stages), phpCheck, now), others: f?.others ?? [], ...(planner ? { planner: stages, planner_linear: hasOpenTickets(planner) } : {}) };
   const watchSynced = (db.prepare("SELECT value FROM pr_watch_meta WHERE key = 'last_sync'").get() as { value: string } | undefined)?.value ?? null;
   const feed = f ? { fetched_at: f.fetched_at, github: f.github, linear: f.linear, watch_synced_at: watchSynced } : null;
-  const decisions = [...(Array.isArray(b.decisions) ? b.decisions : []), ...derivedDecisions(db)];
+  const decisions = storedDecisions(db, b);
   return { ...b, ...(Array.isArray(b.reviews) ? { reviews: b.reviews.map(({ card: _card, ...r }: Json) => r) } : {}), glance, feed, ...(Array.isArray(b.asks) ? { asks: asksWithStatus(db, b.asks) } : {}), decisions, project: doc(db, 'project') ?? EMPTY_PROJECT(), notifications, page_notes: listNotes(db), bot_status: botStatus(db, undefined, glance.mine), task_table: withPhpCheckRows(taskTableOf(db, { decisions, details: b.details, asks: b.asks, stamps: b.stamps, heads: b.heads }, glance, now), phpCheck, now), ...(phpCheck.jobs.length || phpCheck.history?.length ? { php_check_queue: phpCheck } : {}) };
 }
 
@@ -370,6 +373,11 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     const offset = Number(c.req.query('offset')) || 0;
     const limit = Number(c.req.query('limit')) || 20;
     return c.json(doneView(fullFeed(), { bot: c.req.query('bot') || undefined, offset, limit }), 200, { 'Cache-Control': 'no-store' });
+  });
+  // One card whole, which the live board leaves as a stub once it is answered, fetched when its line in a topic's history opens.
+  app.get('/__ab/decision', (c) => {
+    const d = decisionDetail(storedDecisions(db, doc(db, 'board') ?? EMPTY_BOARD()), c.req.query('id') ?? '');
+    return d ? c.json(d, 200, { 'Cache-Control': 'no-store' }) : c.json({ error: 'no such card' }, 404);
   });
   // A PR row's description and open comments, which the live board leaves out until the row is opened.
   app.get('/__ab/pr-detail', (c) => {

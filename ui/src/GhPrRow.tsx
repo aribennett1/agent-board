@@ -132,7 +132,7 @@ function CommentsTable({ p }: { p: FeedPr }) {
           {shown.map((r) => (
             <tr key={r.key}>
               <td className="who"><Face login={r.who} title={r.who} />{r.who}</td>
-              <td className="gist"><Link href={r.url}>{clip(r.gist || "(no text)", GIST)}</Link></td>
+              <td className="gist"><Link href={r.url}>{clip(r.gist || (p.detail_deferred ? "Loading…" : "(no text)"), GIST)}</Link></td>
               <td className={`st st-${r.status}`}>{{ yes: "Yes", no: "No", resolved: "Resolved", changes: "Changes requested" }[r.status]}</td>
               <td>{r.reply ? <Link href={r.reply}>reply</Link> : DASH}</td>
             </tr>

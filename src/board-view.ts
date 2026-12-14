@@ -9,7 +9,8 @@ import { WATCHER_ROW_ID, WATCHER_STALE_MS } from './watcher-down.ts';
 // live list of asks is only the ones on your-turn and in-progress cards (and a still-open PR thread). GET
 // /__ab/board/done pages through the done topics when he opens "Show done". A PR row's description, comments, asks
 // and thread come from /__ab/pr-detail when the row opens. ?view=all is the whole board, unchanged (bin/ab.mjs reads
-// that one).
+// that one). An answered card the page only lists in a topic's history is cut to a stub (title, question, answer, a short lead of
+// its context): the rest comes from /__ab/decision when it is opened. A My PRs row's answered threads are cut the same way.
 
 type Json = Record<string, any>;
 type Topic = { key: string; keys: string[]; group: 'you' | 'progress' | 'done'; at: string; startedAt: string; raisedBy?: string };
@@ -113,11 +114,22 @@ export function splitBoard(b: Json): Split {
 }
 
 /** topics.ts finds an earlier answered card with the same question; when that card is left out, carry its answer on the open card. */
-function withAlreadyDecided(d: Json, all: Json[], kept: Set<string>): Json {
+function withAlreadyDecided(d: Json, all: Json[]): Json {
   if (d.already_decided) return d;
   const prior = all.find((p) => p.id !== d.id && p.answer && priorDecision(d, [p]));
-  if (!prior || kept.has(String(prior.id))) return d;
-  return { ...d, already_decided: priorDecision(d, [prior]) };
+  return prior ? { ...d, already_decided: priorDecision(d, [prior]) } : d;
+}
+
+// What an answered card keeps on the live board: the page shows it only as one line in a topic's history (title, answer, who
+// raised it) that opens to its question. The rest (context past its lead, details, options, diagram, post text) is what
+// /__ab/decision sends when the line or the card's own page opens. Per-finding reviews and drafts are left whole: the page
+// reads their comments and posted state. A stub's lead is as long as topics.ts needs for a topic's summary.
+const STUB_DROPS = ['details', 'svg', 'video', 'answers_comment', 'post_text', 'current_text', 'recommendation', 'glance', 'slack', 'slack_posted', 'posted', 'fixes', 'draft', 'joke', 'post_hold', 'proposed_fix', 'seen'];
+const STUB_CONTEXT_CHARS = 400;
+const stubbable = (d: Json) => Boolean(d.answer) && !isPerFindingReview(d) && d.kind !== 'slack_draft' && d.kind !== 'undo_pass';
+function stubOf(d: Json): Json {
+  const rest = Object.fromEntries(Object.entries(d).filter(([k]) => !STUB_DROPS.includes(k)));
+  return { ...rest, options: [], what_happens_after: '', ...(typeof d.context === 'string' ? { context: d.context.slice(0, STUB_CONTEXT_CHARS) } : {}), detail_deferred: true };
 }
 
 /**
@@ -152,14 +164,24 @@ export function liveView(b: Json, now: Date = new Date()): Json {
   const byBot: Record<string, number> = {};
   for (const t of hidden) byBot[t.raisedBy ?? UNKNOWN_BOT] = (byBot[t.raisedBy ?? UNKNOWN_BOT] ?? 0) + 1;
   // A PR row's description and open review comments show only when the row is opened: /__ab/pr-detail sends them then.
-  const slim = (rows: unknown) => (Array.isArray(rows) ? rows.map(({ body, unresolved, ...row }: Json) => (body || (Array.isArray(unresolved) && unresolved.length) ? { ...row, detail_deferred: true } : row)) : rows);
+  // Its threads too: the row's face rings and counts read only who and whether each is answered, so an answered thread keeps just that.
+  const answered = (t: Json) => Boolean(t.reply || t.resolved);
+  const stubThread = (t: Json): Json => (answered(t) ? { id: t.id, author: t.author, at: t.at, resolved: t.resolved, path: '', url: '', gist: '', reply: t.reply ? { gist: '', at: t.reply.at, url: '' } : null } : t);
+  const slim = (rows: unknown) => (Array.isArray(rows) ? rows.map(({ body, unresolved, threads, ...row }: Json) => {
+    const deferred = body || (Array.isArray(unresolved) && unresolved.length) || (Array.isArray(threads) && threads.some(answered));
+    return { ...row, ...(Array.isArray(threads) ? { threads: threads.map(stubThread) } : {}), ...(deferred ? { detail_deferred: true } : {}) };
+  }) : rows);
+  // Others' PR rows are listed by title, author and what they wait on: their threads are never shown.
+  const unthreaded = (rows: unknown) => (Array.isArray(rows) ? rows.map(({ threads: _t, ...row }: Json) => row) : rows);
+  // progress.steps[].elapsed_ms counts up every second and the page never reads it: sent, every poll would carry both rows lists again.
+  const unclocked = (rows: unknown) => (Array.isArray(rows) ? rows.map((r: Json) => (r.progress?.steps ? { ...r, progress: { ...r.progress, steps: r.progress.steps.map(({ elapsed_ms: _ms, ...step }: Json) => step) } } : r)) : rows);
   // Asks for on-screen cards (your-turn, in-progress, or any card the live board still shows) stay; done, gone, and
   // finished PR threads wait for Show done or /__ab/pr-detail.
   const askKeys = new Set([...onScreenKeys, ...[...kept].map((id) => `decision:${id}`)]);
   return {
     ...b,
-    glance: { ...g, ...(Array.isArray(g.others) ? { others: slim(g.others) } : {}), ...(Array.isArray(g.mine) ? { mine: slim(g.mine) } : {}) },
-    decisions: decisions.map((d) => (openIds.has(String(d.id)) ? withAlreadyDecided(d, all, kept) : d)),
+    glance: { ...g, ...(Array.isArray(g.others) ? { others: unthreaded(slim(g.others)) } : {}), ...(Array.isArray(g.mine) ? { mine: slim(g.mine) } : {}), ...(Array.isArray(g.tickets) ? { tickets: unclocked(g.tickets) } : {}), ...(Array.isArray(g.planner) ? { planner: unclocked(g.planner) } : {}) },
+    decisions: decisions.map((d) => (openIds.has(String(d.id)) ? withAlreadyDecided(d, all) : stubbable(d) ? stubOf(d) : d)),
     ...(Array.isArray(b.asks) ? { asks: b.asks.filter((a: Json) => askKeys.has(String(a.item_key))) } : {}),
     ...(b.details ? { details } : {}),
     ...(Array.isArray(b.reviews) ? { reviews: feedKnown ? b.reviews.filter((r: Json) => prs.has(`${r.repo}/${r.pr}`)) : b.reviews } : {}),
@@ -205,7 +227,13 @@ export function boardDeltas(keep = 32) {
   };
 }
 
-/** The description, open review comments, asks and thread of one PR row, by its link. */
+/** One card whole, as the stubs on the live board point to it. */
+export const decisionDetail = (decisions: Json[], id: string): Json | null => {
+  const d = decisions.find((x) => String(x.id) === id);
+  return d ? settledCard(d, []) : null;
+};
+
+/** The description, open review comments, every thread, asks and thread of one PR row, by its link. */
 export function prDetail(b: Json, link: string): Json | null {
   const g = b.glance ?? {};
   const row = [...arr(g.others), ...arr(g.mine)].find((p) => p.link === link);
@@ -217,6 +245,7 @@ export function prDetail(b: Json, link: string): Json | null {
     link,
     body: row.body ?? '',
     unresolved: Array.isArray(row.unresolved) ? row.unresolved : [],
+    threads: Array.isArray(row.threads) ? row.threads : [],
     asks: arr(b.asks).filter((a) => keys.includes(String(a.item_key))),
     details,
   };

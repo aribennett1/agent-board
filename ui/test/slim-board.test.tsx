@@ -2,9 +2,9 @@
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { applyDelta, diffBoard, fingerprint, flattenBoard, unflattenBoard } from "../src/boardDelta";
-import { BOARD_DONE_PATH, BOARD_PATH, PR_DETAIL_PATH, createPoller, resetLiveFeed, useLiveBoard } from "../src/useLiveBoard";
+import { BOARD_DONE_PATH, BOARD_PATH, DECISION_PATH, PR_DETAIL_PATH, createPoller, resetLiveFeed, useLiveBoard } from "../src/useLiveBoard";
 import { VERSION_PATH } from "../src/useLiveRefresh";
-import { Conversation } from "../src/Conversation";
+import { Conversation, ThreadCard } from "../src/Conversation";
 import { MyPrs } from "../src/LiveLists";
 import { buildTopics } from "../src/topics";
 import type { Board, Decision } from "../src/data/types";
@@ -141,6 +141,30 @@ describe("a PR row loads its description when it opens", () => {
     await act(async () => release());
     await waitFor(() => expect(document.querySelector(".live-desc")?.textContent).toContain("The full description"));
     expect(document.querySelector(".live-threads")?.textContent).toContain("please fix");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("an answered card's line loads the rest of the card when it opens", () => {
+  it("builds the line from the stub, then fetches the whole card once and shows its context", async () => {
+    const answer = { answer: "yes", answer_label: "Yes", answered_by: "app", answered_at: "2026-11-26T17:05:00.000Z" } as never;
+    const stub = d("qa-finished", { answer, context: "Lead.", detail_deferred: true, options: [], what_happens_after: "", updated_at: "2026-11-26T17:05:00.000Z" });
+    const topic = buildTopics(base([stub], { asks: [], details: {} }), {}, () => false)[0];
+    const card = topic.history.find((m) => m.card)!.card!;
+    expect(card.deferred?.id).toBe("qa-finished");
+    expect(card.body).toBe("**Decide qa-finished?**");
+    const fetchMock = vi.fn(async (url: string) => {
+      expect(url).toBe(`${DECISION_PATH}?id=qa-finished`);
+      return new Response(JSON.stringify(d("qa-finished", { answer, context: "The whole context of the card." })));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<ThreadCard card={card} checks={null} />);
+    expect(fetchMock).not.toHaveBeenCalled();
+    fireEvent.click(document.querySelector<HTMLButtonElement>(".msg-card-line")!);
+    expect(document.querySelector(".msg-card")?.textContent).toContain("Loading…");
+    await waitFor(() => expect(document.querySelector(".msg-card .msg-text")?.textContent).toContain("The whole context of the card."));
+    fireEvent.click(document.querySelector<HTMLButtonElement>(".msg-card-line")!);
+    fireEvent.click(document.querySelector<HTMLButtonElement>(".msg-card-line")!);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { afterLiveUpdate, beforeLiveUpdate, installInteractionTracker } from "./scrollAnchor";
 import { isBoard } from "./data/parse";
 import type { Ask, Board, Decision, ItemDetail, Project } from "./data/types";
@@ -12,6 +12,7 @@ import { createPoller as createLivePoller, type Poller as LivePoller } from "./u
 export const BOARD_PATH = "/__ab/board";
 export const BOARD_DONE_PATH = "/__ab/board/done";
 export const PR_DETAIL_PATH = "/__ab/pr-detail";
+export const DECISION_PATH = "/__ab/decision";
 export const TICKET_EVENTS_PATH = (id: string) => `/__ab/tickets/${encodeURIComponent(id)}/events`;
 export { POLL_MS, VERSION_PATH, VERSION_RE, versionInfo, userBusy } from "./useLiveRefresh";
 
@@ -59,6 +60,35 @@ export function createPoller(opts: {
       return { board: board as Board, project: project ?? null };
     },
   });
+}
+
+/** What the board left out of a row or card, fetched once when `need` first holds and kept in `cache` by `key`. */
+export function useLazyDetail<T>(cache: Map<string, T>, key: string, url: string, need: boolean, pick: (json: T) => T = (json) => json): { detail?: T; failed: boolean } {
+  const [, setTick] = useState(0);
+  const [failed, setFailed] = useState(false);
+  const want = need && !cache.has(key);
+  useEffect(() => {
+    if (!want) return;
+    let live = true;
+    fetch(url, { cache: "no-store", signal: AbortSignal.timeout(15000) })
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
+      .then((d: T) => {
+        cache.set(key, pick(d));
+        if (live) setTick((n) => n + 1);
+      })
+      .catch(() => live && setFailed(true));
+    return () => {
+      live = false;
+    };
+  }, [want, key, url]);
+  return { detail: cache.get(key), failed };
+}
+
+// An answered card the board sent as a stub (detail_deferred), whole once `open`. Until then it is the stub.
+const fullDecisions = new Map<string, Decision>();
+export function useFullDecision(d: Decision | undefined, open = true): { decision?: Decision; loading: boolean; failed: boolean } {
+  const { detail, failed } = useLazyDetail(fullDecisions, `${d?.id}@${d?.updated_at ?? ""}`, `${DECISION_PATH}?id=${encodeURIComponent(d?.id ?? "")}`, open && !!d?.detail_deferred);
+  return { decision: d && detail ? { ...d, ...detail, detail_deferred: undefined } : d, loading: !!d?.detail_deferred && !detail && !failed, failed };
 }
 
 // Done topics the board left out, paged in per bot section when "Show done" opens. Merged under the live board.

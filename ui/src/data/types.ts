@@ -239,6 +239,9 @@ export type Decision = {
   // Set by the server on the live board (never stored): a review card whose findings are all settled in the stored
   // board. Answered, whether or not the payload carries the asks or row state that settled them.
   settled?: boolean;
+  // Set by the server on an answered card the live board sends as a stub (src/board-view.ts): options, details, diagram and the
+  // rest of the context come from /__ab/decision when the card's line opens (useFullDecision).
+  detail_deferred?: boolean;
 };
 
 export type WaitingItem = { title: string; who: string; link?: string };
@@ -474,6 +477,6 @@ export type Project = {
 };
 
 // A ticket's progress strip (src/ticket-progress.ts) and one event of its ledger (src/ticket-events.ts, GET /__ab/tickets/:id/events).
-export type ProgressStep = { key: string; label: string; state: "done" | "current" | "pending" | "unknown"; at: string | null; elapsed_ms: number | null; marks: { label: string; at: string }[] };
+export type ProgressStep = { key: string; label: string; state: "done" | "current" | "pending" | "unknown"; at: string | null; elapsed_ms?: number | null; marks: { label: string; at: string }[] };
 export type TicketProgress = { steps: ProgressStep[]; current: string | null };
 export type TicketEvent = { id: number; ticket: string; bot: string | null; kind: string; at: string; detail: Record<string, any> };

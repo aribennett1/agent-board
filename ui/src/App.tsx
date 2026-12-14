@@ -73,7 +73,7 @@ import { setTicketSummaries } from "./ticketRefs";
 import { draftSummary, reviewKey, ReviewDrafts, type OnReview, type ReviewLocal, type ReviewLocals } from "./ReviewDrafts";
 import { effectivePriority, groupByPriority, PRIORITY_LABEL, PRIORITY_PATH, sortByPriority } from "./priority";
 import { headerDate } from "./stamp";
-import { useLiveBoard, useLiveReady } from "./useLiveBoard";
+import { useFullDecision, useLiveBoard, useLiveReady } from "./useLiveBoard";
 import { useTurnSounds } from "./useTurnSounds";
 import { isBoardBot, prRowOwner, raisedByOf, type BoardBot } from "./raisedBy";
 import { SoundControl } from "./SoundControl";
@@ -163,6 +163,17 @@ type Entry = {
   owner?: BoardBot;
 };
 const detailKey = (kind: Kind, id: string) => `${kind}:${id}`;
+
+// An answered card's own page: the live board sent it as a stub, so the rest of the card is fetched when the page opens.
+function WholeCard({ d, children }: { d: Decision; children: (full: Decision) => ReactNode }) {
+  const { decision, loading, failed } = useFullDecision(d);
+  return (
+    <>
+      {children(decision ?? d)}
+      {(loading || failed) && <p className="panel-empty">{failed ? "Could not load the rest of this card." : "Loading…"}</p>}
+    </>
+  );
+}
 
 
 export default function App({ view, onSelect, project, projectLabel, focus, onFocus }: AppProps = {}) {
@@ -1036,19 +1047,23 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
         <FocusView backLabel={back.label} onBack={() => go(back.view)} kind="Decision" title={d?.title ?? d?.question ?? id}>
           {d ? (
             d.answer ? (
-              <>
-                <ContextBody text={d.context} />
-                <CardSvg src={d.svg} />
-                <CardVideo src={d.video} />
-                <p className="panel-empty">Answered: {String(d.answer.answer_label ?? d.answer.answer)}</p>
-                <ItemDetails
-                  detail={details[detailKey("decision", d.id)]}
-                  itemKey={detailKey("decision", d.id)}
-                  asks={(board.asks ?? []).filter((a) => a.item_key === detailKey("decision", d.id))}
-                  actions={[]}
-                  onSend={(t) => sendNote(decisionItem(d), t)}
-                />
-              </>
+              <WholeCard d={d}>
+                {(full) => (
+                  <>
+                    <ContextBody text={full.context} />
+                    <CardSvg src={full.svg} />
+                    <CardVideo src={full.video} />
+                    <p className="panel-empty">Answered: {String(d.answer!.answer_label ?? d.answer!.answer)}</p>
+                    <ItemDetails
+                      detail={details[detailKey("decision", d.id)]}
+                      itemKey={detailKey("decision", d.id)}
+                      asks={(board.asks ?? []).filter((a) => a.item_key === detailKey("decision", d.id))}
+                      actions={[]}
+                      onSend={(t) => sendNote(decisionItem(d), t)}
+                    />
+                  </>
+                )}
+              </WholeCard>
             ) : (
               <ErrorBoundary name={`card:${d.id}`}>
               <DecisionCard
