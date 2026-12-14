@@ -35,8 +35,8 @@ export { ACT_HEADER, ACT_PROOF, FYI_HEADER, WAKE_OF, wakeOf, withWake, type Wake
 // An act wake's instruction (and a pr.watch / pr.review_push text) starts with exactly ACT_HEADER, then one line
 // per item with its exact id, then ACT_PROOF, and the payload has `items: [{key, kind, ref, link, proof}]`. An fyi wake starts with FYI_HEADER.
 // wake_outbox.state 'completed' = delivered (webhook accepted), not acted; acted is wake_targets.state. A bot with 2+ delivered wakes and no board write since is
-// unresponsive (src/rewake.ts): re-waking stops and one grok-unresponsive-<bot> card goes to Eric.
-// No re-wakes when nothing changed (Eric, Dec 10 2026, grok-ecost-q5): an item with no proof goes straight to a card for Eric (src/rewake.ts), and a wake
+// unresponsive (src/rewake.ts): re-waking stops; the activity log and the bot itself are told, never a card for Eric (Dec 14 2026).
+// No re-wakes when nothing changed (Eric, Dec 10 2026, grok-ecost-q5): an item with no proof after its re-wake is handed back to its bot (src/rewake.ts), and a wake
 // whose every item was already delivered is not sent at all (wakeStateKey below).
 
 export { NOTICE_TAIL };

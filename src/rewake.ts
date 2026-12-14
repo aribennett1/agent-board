@@ -4,17 +4,17 @@ import { hydrateRows } from './review-rows.ts';
 import { deliverToBot, type DeliverOpts } from './deliver.ts';
 import { etTime, NOTICE_TAIL, recordWakeTarget, wakeBot, type WakeItem, type WakeKind, type WakeTarget } from './bot-wake.ts';
 import { blockerPlaceholderId, cardNamesComment, namesComment, placeholderId } from './pr-comment-card.ts';
-import { forgetClosedCard, openCard, openCardIds, settleCards, writeCard } from './card-write.ts';
+import { openCard, openCardIds, settleCards } from './card-write.ts';
 import { alertNoWakeLink, noWakeLinkCardId } from './wake-alert.ts';
 import { hasWakeLink, pausedBot } from './routing.ts';
 import { createHash } from 'node:crypto';
 import { hiddenFromEric } from './card-lifecycle.ts';
 import { BOARD_BOTS, type BoardBot } from '../ui/src/raisedBy.ts';
-import { openItemLine } from '../ui/src/itemLink.ts';
 import { rewakeEvent } from './telemetry-board.ts';
 import { ticketCards } from './planner-glance.ts';
 import { recordEvent } from './ticket-events.ts';
 import { clearNotices, postNotice } from './notices.ts';
+import { recordActivity } from './activity.ts';
 import { allPosts } from './bot-posts.ts';
 import { reportFailure } from './failure-hook.ts';
 import { lastAbCallAt, runStateOf, type RunState } from './bot-activity.ts';
@@ -114,6 +114,9 @@ export type BotRewakePayload = {
   instruction: string;
   read_more: string;
 };
+
+/** The one wake a bot gets about items the board stopped following (stuck after its re-wake, or the bot is silent): see tellStuck. */
+export type BotStuckPayload = { event: 'bot.stuck'; to_bot: BoardBot; item_key: string; instruction: string; read_more: string };
 
 export type RewakeSend = (payload: RewakePayload | BotRewakePayload) => Promise<boolean>;
 
@@ -500,58 +503,50 @@ export function endTarget(db: DatabaseSync, t: Pick<Target, 'key' | 'kind' | 'bo
 
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 
-/** The id of the card Eric gets when a bot never acts on an item: one per bot and item, so raising it again is a no-op. */
-export const stuckCardId = (bot: string, itemKey: string): string => `grok-stuck-${slug(bot)}-${createHash('sha256').update(`${bot}\u0000${itemKey}`).digest('hex').slice(0, 10)}`;
+/** The activity-log kind of a stuck or silent bot's statement (src/activity.ts); its data.key makes it once per bot and state. */
+export const STUCK_KIND = 'wake.stuck';
 
-/** After the last miss of a must-act item (the first, with no re-wakes): one card to Eric from Grok Bot, through the shared raise core (src/raise-core.ts, via src/card-write.ts). False when the card could not be written. */
-function raiseStuck(db: DatabaseSync, t: Target, now: Date): boolean {
-  const what = clip(t.label, 90);
-  const mins = Math.round(retryMsOf(t.wake_kind) / 60_000);
-  const link = t.link && /^https?:\/\/\S+$/.test(t.link) ? t.link : null;
-  // The same group + link rule a raise has: a PR or Linear link needs its matching group; any other link is kept as a plain link.
-  const pr = /^https:\/\/github\.com\/ROWSHR\/([^/]+)\/pull\/(\d+)/i.exec(link ?? '');
-  const ticket = /^https:\/\/linear\.app\/rows\/issue\/(ROWS-\d+)(?:\/|$|\?)/i.exec(link ?? '');
-  const group = pr ? `${pr[1]}#${pr[2]}` : ticket ? ticket[1].toUpperCase() : undefined;
-  const plain = link && (group || !/^https:\/\/(?:linear\.app\/|github\.com\/[^/]+\/[^/]+\/pull\/)/i.test(link)) ? link : null;
-  // One card per bot (t1254u §10: consolidate repeated failures): a later stuck item of the same bot joins the open card instead of a card of its own.
-  const open = legacyRewake() ? undefined : openCardIds(db, `grok-stuck-${slug(t.bot)}-`).map((id) => openCard(db, id)).find((d) => d && !String(d.id).startsWith(`grok-stuck-${slug(t.bot)}-batch`) && d.raised_by === 'Grok Bot');
-  if (open || !legacyRewake()) {
-    const line = `- ${what}${link ? ` (${link})` : ''}, last woken ${etTime(new Date(t.woken_at))}`;
-    const ctx = String(open?.context ?? '');
-    if (ctx.includes(line)) return true;
-    const head = `${t.bot} was woken ${maxRetries() + 1} times about each of these and nothing from it on the board covers them${legacyRewake() ? '' : ` (escalated: ${UNCHANGED_CAUSE})`}:`;
-    // An open card keeps its item list whatever head it was written with (the head names the re-wake count, which changed on Dec 14 2026).
-    const prior = /^.+ was woken \d+ times about each of these[^\n]*:\n\n/.exec(ctx);
-    const items = [...(!open ? [] : prior ? ctx.slice(prior[0].length).split('\n\n')[0]?.split('\n') ?? [] : [`- ${clip(open.title, 90)}`]), line];
-    // A re-raise keeps the first card's group and link (raise-core refuses a PR link without its PR group).
-    const id = open ? String(open.id) : stuckCardId(t.bot, t.item_key);
-    const grp = open ? (open.group ? { group: String(open.group) } : {}) : group ? { group } : {};
-    const ref = open ? open.card_ref ?? null : plain && group ? plain.replace(/[#?].*$/, '') : plain;
-    const r2 = writeCard(db, { id, raised_by: 'Grok Bot', priority: 'high', ...grp, card_ref: ref,
-      title: clip(items.length === 1 ? `${t.bot} has not acted: ${what}` : `${t.bot} has not acted on ${items.length} items`, 60),
-      context: `${head}\n\n${items.join('\n')}\n\n${NOTICE_TAIL}`,
-      question: `How should ${t.bot}'s stuck items be handled?`,
-      what_happens_after: `Grok Bot wakes ${t.bot} again on these items if you pick re-wake; otherwise they stay with you.`,
-      options: [{ id: 'rewake', label: 'Re-wake it now' }, { id: 'handle', label: "I'll handle it" }] }, now, { replace: !!open });
-    if (!r2.ok && r2.reason === 'invalid') console.error(`rewake: stuck card ${id} refused: ${r2.detail}`);
-    return r2.ok || r2.reason !== 'invalid';
-  }
-  const r = writeCard(db, {
-    id: stuckCardId(t.bot, t.item_key), raised_by: 'Grok Bot', priority: 'high', card_ref: plain && group ? plain.replace(/[#?].*$/, '') : plain, ...(group ? { group } : {}),
-    title: clip(`${t.bot} has not acted: ${what}`, 60),
-    context: `${t.bot} was woken ${maxRetries() ? `${maxRetries() + 1} times` : 'once'} about ${what} and nothing from it on the board covers that item.${maxRetries() ? '' : ' Nothing changed since, so it was not woken again.'}\n\n${link ? `${openItemLine(link)}\n\n` : ''}The last wake was ${mins} minutes ago, at ${etTime(new Date(t.woken_at))}.\n\n${NOTICE_TAIL}`,
-    question: `How should ${t.bot}'s stuck item be handled?`,
-    what_happens_after: `Grok Bot wakes ${t.bot} again on just that item if you pick re-wake; otherwise it stays with you.`,
-    options: [{ id: 'rewake', label: 'Re-wake it now' }, { id: 'handle', label: "I'll handle it" }],
+/**
+ * A stuck or silent bot never becomes a card on Eric's Home (Eric, Dec 14 2026 10:13 AM ET, card grok-stuck-engineer-c86c4af481: "I don't want to see
+ * these cards"). It goes to the activity log as one script statement (like ab say) and to the bot itself as one act wake listing the items; nothing
+ * follows that wake (track: false) and the items stay the bot's. Once per bot and `state` (a stuck batch, or one silent stretch).
+ */
+async function tellStuck(db: DatabaseSync, send: RewakeSend, bot: BoardBot, targets: Target[], o: { state: string; text: string; instruction: string }, now: Date): Promise<void> {
+  if (!targets.length) return;
+  const at = now.toISOString();
+  const key = `${bot}:${o.state}`;
+  if (db.prepare("SELECT 1 FROM activity_log WHERE kind = ? AND json_extract(data, '$.key') = ? LIMIT 1").get(STUCK_KIND, key)) return;
+  const links = [...new Set(targets.map((t) => t.link ?? null))];
+  recordActivity(db, { kind: STUCK_KIND, category: 'recovery', bot: 'Grok Bot', source: 'script', itemKey: targets.length === 1 ? targets[0].item_key : null, text: clip(`${o.text} ${NOTICE_TAIL}`, 800),
+    data: { key, bot, items: targets.map((t) => t.item_key), ...(links.length === 1 && links[0] ? { link: links[0] } : {}) }, at });
+  const act = targets.filter((t) => t.wake_kind === 'act');
+  if (!act.length) return;
+  await wakeBot<BotStuckPayload>({
+    // The same webhook sender as the re-wakes (a recording test sender sees this payload too).
+    db, send: send as unknown as (p: BotStuckPayload) => Promise<boolean>, kind: 'act', track: false, task: 'stuck', bot: bot.toLowerCase(), at,
+    items: act.map((t) => ({ ...itemOfTarget(t), state: o.state })), refs: [...act.map((t) => t.item_key), o.state],
+    payload: { event: 'bot.stuck', to_bot: bot, item_key: act[0].item_key, instruction: o.instruction, read_more: `ab context --bot ${bot}` },
+    okLine: `rewake: told ${bot} about ${act.length} stuck items (${o.state})`, failLine: `rewake: ${bot}'s webhook did not accept the stuck-items wake (${o.state})`,
+  });
+}
+
+/** The items a bot never acted on after its last re-wake: one activity statement and one wake to the bot, never a card for Eric. */
+function stuckItems(db: DatabaseSync, send: RewakeSend, bot: BoardBot, targets: Target[], now: Date): Promise<void> {
+  const why = legacyRewake() ? '' : ` (escalated: ${UNCHANGED_CAUSE})`;
+  const lines = targets.map((t) => `${clip(t.label, 90)}${t.link ? ` (${t.link})` : ''}, last woken ${etTime(new Date(t.woken_at))}`).join('; ');
+  const n = `${targets.length} item${targets.length === 1 ? '' : 's'}`;
+  const state = `stuck:${createHash('sha256').update(targets.map((t) => `${t.key}@${t.woken_at}`).join('\n')).digest('hex').slice(0, 10)}`;
+  return tellStuck(db, send, bot, targets, {
+    state,
+    text: `${bot} has not acted on ${n} after ${maxRetries() + 1} wakes${why}: ${lines}. Handed back to ${bot}; the board stopped re-waking it on these.`,
+    instruction: `The board stopped re-waking you on ${n}${why}: you were woken ${maxRetries() + 1} times and nothing from you on the board covers them. They are still yours and Eric gets no card about them: work each one, or say on the board why not (ab say --ref <key>).`,
   }, now);
-  if (!r.ok && r.reason === 'invalid') console.error(`rewake: stuck card for ${t.key} refused: ${r.detail}`);
-  return r.ok || r.reason !== 'invalid';
 }
 
 /** Delivered wakes with no write by that bot since: a bot with this many is not taking turns. */
 export const UNRESPONSIVE_AFTER = 2;
 
-/** The id of the one card Eric gets when a bot takes no turns at all; the per-item stuck cards for it fold into it. */
+/** The id of the card Eric used to get when a bot took no turns (before Dec 14 2026); closeRecovered still settles an open one. */
 export const unresponsiveCardId = (bot: string): string => `grok-unresponsive-${slug(bot)}`;
 
 /** Board ops that are a bot writing (by the bot named on the log row). Eric's answers and the script's own ops are not. */
@@ -593,38 +588,17 @@ function unrespondingBot(db: DatabaseSync, bot: string): string[] | null {
   return d.length >= UNRESPONSIVE_AFTER ? d : null;
 }
 
-/** Eric's latest ask on a card (board asks plus pruned archive_asks): `at` of the latest ask of any kind, and the text of his latest 'answer' (else the latest ask), unwrapped from a closed-card note. undefined when he never said anything. */
-function lastEricAnswer(db: DatabaseSync, cardId: string): { at: string; text: string } | undefined {
-  let archived: Json[] = [];
-  try { archived = (db.prepare('SELECT json FROM archive_asks WHERE item_key = ?').all(`decision:${cardId}`) as { json: string }[]).map((r) => JSON.parse(r.json)); } catch { /* no archive yet */ }
-  const asks = [...(boardDoc(db).asks ?? []), ...archived].filter((a: Json) => a?.item_key === `decision:${cardId}` && a.at).sort((a: Json, b: Json) => String(a.at).localeCompare(String(b.at)));
-  const latest = asks.at(-1), answer = asks.findLast((a: Json) => a.kind === 'answer') ?? latest;
-  return latest && { at: String(latest.at), text: String(answer.text ?? '').replace(/^[\s\S]*?verbatim:\n/, '') };
-}
-
-/** One card per silent bot (a refresh of its context if it is already open, a reopen if it was closed), then the bot's per-item stuck cards fold into it.
- *  `since` is where the silent stretch began. A card Eric answered stays answered for that stretch; only once the bot has written since is it raised again, quoting his last answer. */
-function raiseUnresponsive(db: DatabaseSync, bot: string, delivered: string[], since: string, now: Date): void {
-  const id = unresponsiveCardId(bot);
-  const keys = (db.prepare("SELECT item_key FROM wake_targets WHERE state = 'waiting' AND lower(bot) = ? ORDER BY rowid").all(bot.toLowerCase()) as { item_key: string }[]).map((r) => clip(r.item_key, 45));
+/** A bot taking no turns: one activity statement and one wake to it per silent stretch (`since` is where it began), never a card for Eric. */
+function silentBot(db: DatabaseSync, send: RewakeSend, bot: BoardBot, delivered: string[], since: string, now: Date): Promise<void> {
+  const targets = db.prepare(`SELECT ${TARGET_COLS} FROM wake_targets WHERE state = 'waiting' AND lower(bot) = ? ORDER BY rowid`).all(bot.toLowerCase()) as Target[];
+  const keys = targets.map((t) => clip(t.item_key, 45));
   const shown = keys.slice(0, 4).join(', ') + (keys.length > 4 ? ` and ${keys.length - 4} more` : '');
   const last = delivered.slice(-3).map((a) => etTime(new Date(a))).join(', ');
-  const open = openCard(db, id);
-  const said = lastEricAnswer(db, id);
-  if (!open && said && said.at > since) return; // Eric answered this silent stretch: keep his answer, do not ask again
-  const before = said ? `Last time, at ${etTime(new Date(said.at))}, you answered: "${clip(said.text, 120)}".\n\n` : '';
-  const context = `${bot} was woken ${delivered.length} times and every webhook said 200, but it has written nothing on the board since. Re-waking it is paused.\n\nStill waiting on: ${shown}.\n\nLast delivered wakes: ${last}.\n\n${before}${NOTICE_TAIL}`;
-  if (open?.context === context) return;
-  if (!open) forgetClosedCard(db, id, now); // the bot has written since any answer, so the closed card is dropped and raised fresh
-  const r = writeCard(db, {
-    id, raised_by: 'Grok Bot', priority: 'high', title: clip(`${bot} is not taking turns`, 60), context,
-    question: `Can you get ${bot} taking turns again?`,
-    what_happens_after: `Re-wakes for ${bot} resume on their own once it writes on the board again.`,
-    options: [{ id: 'restart', label: "I'll restart it" }, { id: 'wait', label: 'Leave it for now' }],
-  }, now, { replace: !!open });
-  if (!r.ok) { if (r.reason === 'invalid') console.error(`rewake: unresponsive card for ${bot} refused: ${r.detail}`); return; }
-  const stuck = new RegExp(`^grok-stuck-${slug(bot)}-[0-9a-f]{10}$`);
-  settleCards(db, openCardIds(db, 'grok-stuck-').filter((c) => stuck.test(c)), { by: id }, now);
+  return tellStuck(db, send, bot, targets, {
+    state: `silent:${since || 'never'}`,
+    text: `${bot} is not taking turns: woken ${delivered.length} times, every webhook said 200, and it has written nothing on the board since. Re-waking it is paused. Still waiting on: ${shown}. Last delivered wakes: ${last}.`,
+    instruction: `You were woken ${delivered.length} times and wrote nothing on the board, so the board paused re-waking you. These are still yours: ${shown}. Write on the board (ab reply or ab say --ref <key>) as you pick them up; re-wakes resume once you do.`,
+  }, now);
 }
 
 /** Closes each open grok-unresponsive card once its bot has written since the card was raised. Closed by the script (by: 'script'), so it never reads as a bot write. */
@@ -695,30 +669,31 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
     if (now.getTime() < dueAt) continue;
     if (!legacyRewake() && ledgerOwned(t.item_key)) { endTarget(db, t, 'gave-up', at); releaseNotice(db, t.notification_id, at); continue; }
     // Busy right now (an ab call in the last 10 minutes): hold and check again next tick, but never past MAX_BUSY_HOLD_MS after it came due. Then the item
-    // is re-woken or, with no retries left, raised as a stuck card, the same path as any other miss (Eric t1314u, Dec 13 2026: rows froze at 4h44m).
+    // is re-woken or, with no retries left, handed back as stuck, the same path as any other miss (Eric t1314u, Dec 13 2026: rows froze at 4h44m).
     if (stateOf(t) === 'busy' && now.getTime() - dueAt < MAX_BUSY_HOLD_MS) continue;
     // Cut empty re-wakes (card eggbot-bots-spend-cap): a real change on the item since its last re-wake resets the count; otherwise one re-wake, then escalate.
     const used = !legacyRewake() && t.retries > 0 && t.rewoken_at && itemChangedAfter(db, b, t, t.rewoken_at) ? 0 : t.retries;
     if (used >= maxRetries() && !undelivered(db, t)) exhausted.push(t);
     else due.push({ t, n: used + 1 });
   }
-  // A bot that took no turn through 2 delivered wakes gets one card and no more wakes, instead of a reminder or a stuck card per item.
+  // A bot that took no turn through 2 delivered wakes gets no more wakes: one activity statement and one wake to it, instead of a reminder or a stuck notice per item.
   const silent = new Set<string>();
   for (const bot of new Set([...due.map((g) => g.t.bot), ...exhausted.map((t) => t.bot)])) {
     const delivered = unrespondingBot(db, bot);
     if (!delivered) continue;
     silent.add(bot.toLowerCase());
-    raiseUnresponsive(db, bot, delivered, silenceStart(db, bot), now);
+    await silentBot(db, send, bot, delivered, silenceStart(db, bot), now);
   }
+  // Items still unhandled after the last re-wake leave the board's follow-up: per bot, one activity statement and one wake (src/rewake.ts tellStuck).
+  const stuck = new Map<BoardBot, Target[]>();
   for (const t of exhausted) {
     if (silent.has(t.bot.toLowerCase())) continue;
     if (!legacyRewake()) db.prepare('UPDATE wake_targets SET cause = ? WHERE key = ?').run(UNCHANGED_CAUSE, t.key);
-    // A must-act item is raised to Eric as a card; an fyi item only gets the last notice.
-    if (!maxRetries() && t.wake_kind !== 'act') { endTarget(db, t, 'gave-up', at); releaseNotice(db, t.notification_id, at); continue; }
-    if (t.wake_kind !== 'act' || !raiseStuck(db, t, now)) notify(db, `${t.bot} never acted on ${t.label} after ${maxRetries()} ${maxRetries() === 1 ? 'reminder' : 'reminders'}${legacyRewake() ? '' : ` (escalated: ${UNCHANGED_CAUSE})`}. You may want to message it directly. ${NOTICE_TAIL}`, t.link, at);
+    stuck.set(t.bot, [...(stuck.get(t.bot) ?? []), t]);
     endTarget(db, t, 'gave-up', at);
     releaseNotice(db, t.notification_id, at);
   }
+  for (const [bot, ts] of stuck) await stuckItems(db, send, bot, ts, now);
   const byBot = new Map<string, { t: Target; n: number }[]>();
   for (const g of due) {
     if (silent.has(g.t.bot.toLowerCase())) continue;

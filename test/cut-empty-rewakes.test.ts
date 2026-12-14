@@ -1,5 +1,6 @@
 // Cut empty re-wakes (Eric, Dec 14 2026 10:11 AM ET, card eggbot-bots-spend-cap: "Cut empty re-wakes"), default (non-legacy) mode:
-// 1) an unhandled item is re-woken once; nothing changed since -> escalated with the cause "no change after re-wake", no more wakes;
+// 1) an unhandled item is re-woken once; nothing changed since -> escalated with the cause "no change after re-wake", no more wakes; the escalation
+//    goes to the activity log and back to the bot, never a card on Eric's Home (Dec 14 2026);
 // 2) a real change after the re-wake (his answer, CI result, new commit, new comment) resets that: one more wake for the new state;
 // 3) ab context in a bot run prints one "unchanged since rev N" line when the bot's view has not moved since its last call;
 // 4) ab help / --help / rules / schema print in full once per session, then "unchanged (<hash>)"; each call records its bot. Synthetic fixtures only.
@@ -12,7 +13,7 @@ import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { open } from '../src/db.ts';
 import { wakeBot } from '../src/bot-wake.ts';
-import { itemChangedAfter, runRewakes, UNCHANGED_CAUSE } from '../src/rewake.ts';
+import { itemChangedAfter, runRewakes, STUCK_KIND, UNCHANGED_CAUSE } from '../src/rewake.ts';
 import { abEnv } from './helpers.ts';
 
 delete process.env.AB_LEGACY_REWAKE;
@@ -26,18 +27,19 @@ const item = (id: string) => ({ key: `prc:rows-backend/2365:${id}`, kind: 'comme
 function setup() {
   const db = open(':memory:');
   db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify({ decisions: [], asks: [] }));
-  const rewakes: Json[] = [];
+  const rewakes: Json[] = [], told: Json[] = [];
   // Engineer keeps taking turns (it writes on other cards) but never handles the item: finished_unhandled, not silent.
   const tick = (min: number) => {
     db.prepare('INSERT INTO ui_log (json) VALUES (?)').run(JSON.stringify({ op: 'raise', bot: 'Engineer', id: `other-${min}`, at: later(min - 1) }));
-    return quiet(() => runRewakes(db, new Date(later(min)), async (p) => (rewakes.push(p as Json), true)));
+    return quiet(() => runRewakes(db, new Date(later(min)), async (p) => (((p as Json).event === 'bot.stuck' ? told : rewakes).push(p as Json), true)));
   };
   const target = () => db.prepare('SELECT state, retries, cause, rewoken_at FROM wake_targets').get() as Json;
-  const stuck = () => (JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json).json).decisions as Json[]).filter((d) => String(d.id).startsWith('grok-stuck-'));
+  const cards = () => (JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json).json).decisions as Json[]).filter((d) => String(d.id).startsWith('grok-stuck-'));
+  const said = () => db.prepare('SELECT text FROM activity_log WHERE kind = ?').all(STUCK_KIND) as Json[];
   const comment = (min: number, kind = 'review_comment', author = 'teammate') =>
     db.prepare("INSERT INTO pr_watch_seen (pr, kind, ext_id, author, first_seen) VALUES (?, ?, ?, ?, ?)").run(PR, kind, `c${min}${kind}`, author, later(min));
   const event = (min: number, kind: string) => db.prepare('INSERT INTO ticket_events (ticket, kind, at, detail) VALUES (?, ?, ?, ?)').run('ROWS-1', kind, later(min), JSON.stringify({ pr: PR }));
-  return { db, rewakes, tick, target, stuck, comment, event,
+  return { db, rewakes, told, tick, target, cards, said, comment, event,
     wake: () => quiet(() => wakeBot({ db, send: async () => true, kind: 'act', bot: 'engineer', task: 'pr-watch', at: AT, refs: ['x'], items: [item('11')], payload: { to_bot: 'Engineer' }, okLine: 'ok', failLine: 'fail' } as any)) };
 }
 
@@ -50,10 +52,15 @@ test('an unchanged item gets ONE re-wake, then the board escalates it with the c
   await e.tick(92);
   assert.equal(e.rewakes.length, 1, 'nothing changed since the re-wake: no second wake');
   assert.deepEqual([e.target().state, e.target().cause], ['gave-up', UNCHANGED_CAUSE]);
-  assert.equal(e.stuck().length, 1, 'escalated to one card');
-  assert.match(e.stuck()[0].context, /escalated: no change after re-wake/);
+  // Not a Home card (Eric, Dec 14 2026, card grok-stuck-engineer-c86c4af481: "I don't want to see these cards"): the activity log and the bot.
+  assert.equal(e.cards().length, 0, 'no card for Eric');
+  assert.equal(e.said().length, 1);
+  assert.match(e.said()[0].text, /^Engineer has not acted on 1 item after 2 wakes \(escalated: no change after re-wake\): #2365 comment 11/);
+  assert.equal(e.told.length, 1, 'handed back to Engineer once');
+  assert.equal(e.told[0].item_key, 'prc:rows-backend/2365:11');
   await e.tick(400);
   assert.equal(e.rewakes.length, 1, 'never woken again');
+  assert.deepEqual([e.told.length, e.said().length], [1, 1], 'handed back once, never again');
 });
 
 test('a real change after the re-wake (a new review comment) resets the count: one more wake for the new state, then escalation', async () => {

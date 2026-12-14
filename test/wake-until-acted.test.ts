@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { open } from '../src/db.ts';
 import { sendWake, NOTICE_TAIL } from '../src/bot-wake.ts';
-import { ACT_RETRY_MS, REWAKE_AFTER_MS, runRewakes, stuckCardId, type BotRewakePayload, type RewakePayload } from '../src/rewake.ts';
+import { ACT_RETRY_MS, REWAKE_AFTER_MS, runRewakes, type BotRewakePayload, type RewakePayload } from '../src/rewake.ts';
 
 // These tests cover the reminder mechanics, kept behind AB_LEGACY_REWAKE=1 (rollback). The default is no re-wakes: test/ecost-admin.test.ts.
 process.env.AB_LEGACY_REWAKE ??= '1';
@@ -37,7 +37,7 @@ function setup(board: Json = { decisions: [], asks: [] }) {
 const card = (id: string, extra: Json = {}) => ({ id, title: id, question: 'Push it?', options: [], ...extra });
 const answer = (id: string, at: number) => ({ id: `${id}:answer`, at: iso(at), item_key: `decision:${id}`, label: 'Plan approval', kind: 'answer', text: 'Send to QA', to_bot: 'Planner' });
 
-test('an answer nobody acts on (act): 3 reminders 30 minutes apart, each with a notice and a wake log row, then ONE card to Eric from Grok Bot and nothing more', async () => {
+test('an answer nobody acts on (act): 3 reminders 30 minutes apart, each with a notice and a wake log row, then handed back to Planner (activity log + one wake), no card for Eric, and nothing more', async () => {
   const e = setup({ decisions: [card('planner-ROWS-9001-approve')], asks: [answer('planner-ROWS-9001-approve', T0)] });
   const at = (n: number) => T0 + n * (ACT_RETRY_MS + MIN);
   // Planner keeps writing on another item, so it is slow on this one, not silent (a silent bot gets the unresponsive card instead: test/unresponsive-bot.test.ts).
@@ -56,17 +56,17 @@ test('an answer nobody acts on (act): 3 reminders 30 minutes apart, each with a 
   assert.match(e.notes()[0].text, /Next retry about 6:\d\d AM ET/);
   busy(at(3) + ACT_RETRY_MS + MIN);
   await e.run(at(3) + ACT_RETRY_MS + MIN);
-  // The stuck card replaces the "never acted" notice: one card, Grok Bot, high, ending in the script notice tail.
-  const cards = JSON.parse((e.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as any).json).decisions.filter((d: Json) => d.id.startsWith('grok-stuck-'));
-  assert.equal(cards.length, 1);
-  assert.equal(cards[0].id, stuckCardId('Planner', 'decision:planner-ROWS-9001-approve'));
-  assert.deepEqual([cards[0].raised_by, cards[0].priority], ['Grok Bot', 'high']);
-  assert.ok(cards[0].context.endsWith(NOTICE_TAIL));
-  assert.match(cards[0].title, /Planner has not acted/);
-  assert.deepEqual(cards[0].options.map((o: Json) => o.label), ['Re-wake it now', "I'll handle it"]);
+  // No stuck card for Eric (Dec 14 2026, card grok-stuck-engineer-c86c4af481): one script statement in the activity log and one wake to Planner.
+  const cards = JSON.parse((e.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as any).json).decisions.filter((d: Json) => /^grok-(stuck|unresponsive)-/.test(d.id));
+  assert.equal(cards.length, 0);
+  const told = e.notes().at(-1)!;
+  assert.match(told.text, /^Planner has not acted on 1 item after 4 wakes: Plan approval/);
+  assert.ok(told.text.endsWith(NOTICE_TAIL));
+  assert.equal((e.sent[3] as any).event, 'bot.stuck');
+  assert.deepEqual((e.sent[3] as any).items.map((i: Json) => i.key), ['decision:planner-ROWS-9001-approve']);
   assert.equal((e.db.prepare('SELECT count(*) AS n FROM ui_notifications').get() as Json).n, 0);
   await e.run(at(3) + 10 * ACT_RETRY_MS);
-  assert.equal(e.sent.length, 3, 'never more than 3 retries');
+  assert.equal(e.sent.length, 4, 'never more than 3 retries, then the one hand-back');
   assert.equal(e.db.prepare("SELECT count(*) AS n FROM bot_wake_log WHERE task = 'rewake'").get()!.n, 3);
   assert.equal(e.target()[0].state, 'gave-up');
 });
@@ -160,9 +160,9 @@ test('PR retries: a refused webhook counts, the 3rd retry says last try, the fin
   assert.match(e.notes().at(-1)!.text, /Last try\./);
   busy(T0 + 4 * step);
   await e.run(T0 + 4 * step);
-  assert.match(e.notes().at(-1)!.text, /^QA never acted on #9027 failed check test after 3 reminders\. You may want to message it directly\./);
+  assert.match(e.notes().at(-1)!.text, /^QA has not acted on 1 item after 4 wakes: #9027 failed check test .*Handed back to QA/);
   await e.run(T0 + 20 * step);
-  assert.equal(e.sent.length, 3);
+  assert.equal(e.sent.length, 3, 'an fyi item is only noted in the activity log: no extra wake');
 });
 
 // No Shabbos lock (Eric, Dec 12 2026 8:59 PM ET: "Lift the whole thing").

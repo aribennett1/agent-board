@@ -73,7 +73,7 @@ test('a bot that keeps calling ab holds a due item, but only for MAX_BUSY_HOLD_M
   assert.equal(e.sent.length, 1, 'past the bound a busy bot is re-woken like any other miss');
 });
 
-test('a busy bot with no retries left ends in the stuck card once the hold runs out, never frozen', async () => {
+test('a busy bot with no retries left is handed its item back once the hold runs out, never frozen', async () => {
   const e = setup();
   await e.wake(T0);
   e.db.prepare("UPDATE wake_targets SET retries = 2, woken_at = ?").run(iso(T0));
@@ -85,8 +85,8 @@ test('a busy bot with no retries left ends in the stuck card once the hold runs 
   abCall('Engineer', late - MIN);
   await e.run(late);
   assert.deepEqual(e.states(), [['pr:rows-backend/9027', 'gave-up']], 'escalated through the usual path');
-  const board = JSON.parse((e.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json).json) as Json;
-  assert.ok((board.decisions as Json[]).some((d) => String(d.id).startsWith('grok-stuck-engineer-')), 'one stuck card for Eric');
+  const said = e.db.prepare("SELECT text FROM activity_log WHERE kind = 'wake.stuck'").all() as Json[];
+  assert.match(said[0]?.text ?? '', /^Engineer has not acted on 1 item/, 'stated in the activity log, not a card for Eric');
 });
 
 // ---------- 2: a superseded placeholder closes its wake target ----------

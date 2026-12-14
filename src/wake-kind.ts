@@ -31,6 +31,7 @@ export const WAKE_OF: Record<string, WakeKind> = {
   'slack.reply': 'act', // a reply in a product thread
   'board.nudge': 'act', // Eric pressed Nudge
   'resource.alert': 'act', // untracked: triage, no per-item proof exists
+  'bot.stuck': 'act', // items the board stopped following (stuck after the re-wake, or the bot is silent): still the bot's, nothing follows this wake
   'board.failure': 'act', // something on the board failed (src/failure-hook.ts): Grok Bot triages and works out how to prevent it
   'task.answered': 'act',
   'task.message': 'act',

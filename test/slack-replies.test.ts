@@ -57,7 +57,7 @@ test('a new non-bot reply wakes the posting bot once, through sendWake, and is n
   assert.deepEqual(e.sent[1].replies.map((r) => r.text), ['Also, ship Monday.']);
 });
 
-test('the wake is followed until the bot acts: one redispatch, then one unresponsive-bot card to Eric', async () => {
+test('the wake is followed until the bot acts: one redispatch, then the silent bot is stated in the activity log and told, with no card for Eric', async () => {
   const e = setup([{ ts: `${Number(POSTED) + 600}`, user: 'UALICE0001', text: 'Yes' }]);
   await e.check();
   const t = (e.db.prepare('SELECT * FROM wake_targets').all() as Json[])[0];
@@ -75,8 +75,11 @@ test('the wake is followed until the bot acts: one redispatch, then one unrespon
   assert.equal(stuck().length, 0, 'not on Eric yet');
   for (const h of [2, 5, 10]) await runRewakes(e.db, new Date(later.getTime() + h * 3_600_000), send);
   const ids = (JSON.parse((e.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string }).json).decisions as Json[]).map((d) => String(d.id));
-  assert.equal(resent.length, 1, 'two delivered wakes and no board write from Planner: no more wakes');
-  assert.deepEqual(ids.filter((id) => id.startsWith('grok-')), ['grok-unresponsive-planner'], 'one card for Eric: the bot is not responding (not one per item)');
+  assert.deepEqual(resent.map((p) => p.event), ['bot.rewake', 'bot.stuck'], 'two delivered wakes and no board write from Planner: no more re-wakes, one hand-back');
+  assert.deepEqual(ids.filter((id) => id.startsWith('grok-')), [], 'no card for Eric (Dec 14 2026)');
+  const said = e.db.prepare("SELECT text FROM activity_log WHERE kind = 'wake.stuck'").all() as Json[];
+  assert.equal(said.length, 1);
+  assert.match(said[0].text, /^Planner is not taking turns/);
 });
 
 test('a refused wake or a Slack error leaves the reply for the next check; Friday afternoon checks like any day', async () => {

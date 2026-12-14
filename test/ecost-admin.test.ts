@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { open } from '../src/db.ts';
 import { claimWake, retryFailedWakes, wakeBot, wakeStateKey } from '../src/bot-wake.ts';
-import { maxRetries, runRewakes } from '../src/rewake.ts';
+import { maxRetries, runRewakes, STUCK_KIND } from '../src/rewake.ts';
 import { checkSlackReplies, slackThreads, type SlackFetch } from '../src/slack-replies.ts';
 import { checksRunning } from '../src/pr-watch.ts';
 import { invocationConfig, scrubText, _resetSecretPatterns } from '../src/provenance.ts';
@@ -98,7 +98,7 @@ test('stale sha: a queued failed wake about an old head is expired once the same
   assert.match((db.prepare("SELECT last_error FROM wake_outbox WHERE state = 'expired'").get() as Json).last_error, /stale sha/);
 });
 
-test('default rewake: a failed check is the work ledger\'s (no reminder, no stuck card); other act items get one re-wake, then (nothing changed) ONE card per bot', async () => {
+test('default rewake: a failed check is the work ledger\'s (no reminder, no stuck card); other act items get one re-wake, then (nothing changed) one activity statement and one hand-back wake per bot, no card', async () => {
   assert.equal(maxRetries(), 1);
   const db = open(':memory:');
   db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify({ decisions: [], asks: [] }));
@@ -115,15 +115,18 @@ test('default rewake: a failed check is the work ledger\'s (no reminder, no stuc
   await wake(db, async () => true, [item('11'), item('12')], later(40));
   // Engineer keeps taking turns (it writes on other cards) but never handles these two: finished_unhandled, not silent.
   const ran = (min: number) => db.prepare('INSERT INTO ui_log (json) VALUES (?)').run(JSON.stringify({ op: 'raise', bot: 'Engineer', id: `other-${min}`, at: later(min) }));
-  const tick = (min: number) => { ran(min - 1); return quiet(() => runRewakes(db, new Date(later(min)), async (p) => (rewakes.push(p), true))); };
+  const told: Json[] = [];
+  const tick = (min: number) => { ran(min - 1); return quiet(() => runRewakes(db, new Date(later(min)), async (p) => (((p as Json).event === 'bot.stuck' ? told : rewakes).push(p as Json), true))); };
   await tick(71); assert.equal(rewakes.length, 1, 'redispatch 1 after 30 min');
   await tick(120); assert.equal(rewakes.length, 1, 'the wait doubles: not yet');
   await tick(132); assert.equal(rewakes.length, 1, 'nothing changed since the re-wake: escalated, not woken again (card eggbot-bots-spend-cap)');
   await tick(253); assert.equal(rewakes.length, 1, 'no second reminder');
-  const stuck = (doc().decisions as Json[]).filter((d) => String(d.id).startsWith('grok-stuck-engineer') && !d.answer);
-  assert.equal(stuck.length, 1, 'one card for the bot, not one per item');
-  assert.match(stuck[0].context, /comment 11/);
-  assert.match(stuck[0].context, /comment 12/);
+  assert.equal((doc().decisions as Json[]).filter((d) => String(d.id).startsWith('grok-stuck-')).length, 0, 'no card on Eric\'s Home');
+  const said = db.prepare('SELECT text FROM activity_log WHERE kind = ?').all(STUCK_KIND) as Json[];
+  assert.equal(said.length, 1, 'one statement for the bot, not one per item');
+  assert.match(said[0].text, /comment 11.*comment 12/);
+  assert.equal(told.length, 1, 'one hand-back wake for both items');
+  assert.deepEqual(told[0].items.map((i: Json) => i.key), ['prc:rows-backend/2365:11', 'prc:rows-backend/2365:12']);
 });
 
 test('Slack: one owner per thread (the newest open card), closed cards never wake, and a reply is handed over once per thread', async () => {

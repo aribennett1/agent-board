@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { ACT_HEADER, ACT_PROOF, FYI_HEADER, NOTICE_TAIL, WAKE_OF, recordWakeTarget, wakeBot, withWake } from '../src/bot-wake.ts';
 import { slimPayload } from '../src/context.ts';
 import { runPrWatch, settleProof, type PrWatchPayload } from '../src/pr-watch.ts';
-import { ACT_RETRY_MS, REWAKE_AFTER_MS, makeRewakeSend, noWakeLinkCardId, runRewakes, stuckCardId, type BotRewakePayload } from '../src/rewake.ts';
+import { ACT_RETRY_MS, REWAKE_AFTER_MS, makeRewakeSend, noWakeLinkCardId, runRewakes, STUCK_KIND, type BotRewakePayload } from '../src/rewake.ts';
 import { cardEverExisted, writeCard } from '../src/card-write.ts';
 import { abEnv, PRC_SHOWS } from './helpers.ts';
 
@@ -252,35 +252,37 @@ test('an act item with no proof is re-woken after 30 minutes with a wake listing
   assert.ok((f.rewoken[0] as any).instruction.startsWith(`${FYI_HEADER}\n`));
 });
 
-test('after the third miss one Grok Bot card is raised to Eric, high priority, ending in the notice tail, and never again', async () => {
+test('after the third miss nothing goes to Eric\'s Home: one activity statement and one wake hand both items back to Engineer, and never again', async () => {
   const e = await woken(data([thread([c(31, 'teammate-a', 6 * MIN)]), thread([c(32, 'teammate-a', 6 * MIN)])]));
   const step = ACT_RETRY_MS + MIN;
-  // Engineer keeps writing on another item, so it is slow on these two, not silent (a silent bot gets the unresponsive card instead: test/unresponsive-bot.test.ts).
+  // Engineer keeps writing on another item, so it is slow on these two, not silent (a silent bot: test/unresponsive-bot.test.ts).
   const busy = (ms: number) => e.log({ op: 'reply', key: 'decision:other', at: iso(ms - 1), bot: 'Engineer' });
+  const stuckRows = () => e.db.prepare('SELECT bot, text, data, source FROM activity_log WHERE kind = ?').all(STUCK_KIND) as Json[];
   for (let n = 1; n <= 3; n++) {
     busy(5 * MIN + n * step);
     await e.rewake(5 * MIN + n * step);
   }
   assert.equal(e.rewoken.length, 3, 'three grouped retries, one webhook per cycle for both items');
-  assert.equal(e.cards().filter((d) => d.id.startsWith('grok-stuck-')).length, 0, 'no card before the third miss has run out');
+  assert.equal(stuckRows().length, 0, 'nothing before the third miss has run out');
   busy(5 * MIN + 4 * step);
   await e.rewake(5 * MIN + 4 * step);
-  const stuck = e.cards().filter((d) => d.id.startsWith('grok-stuck-'));
-  assert.deepEqual(stuck.map((d) => d.id).sort(), [stuckCardId('Engineer', 'prc:rows-backend/2014:31'), stuckCardId('Engineer', 'prc:rows-backend/2014:32')].sort());
-  for (const d of stuck) {
-    assert.deepEqual([d.raised_by, d.priority], ['Grok Bot', 'high']);
-    assert.ok(d.context.endsWith(NOTICE_TAIL));
-    assert.match(d.title, /^Engineer has not acted: \[#2014\]\(https:\/\/github\.com\/ROWSHR\/rows-backend\/pull\/2014\) comment 3[12]$/);
-    assert.match(d.context, /Engineer was woken 4 times/);
-    assert.ok(d.context.includes(`${URL}#discussion_r`));
-    assert.deepEqual(d.options.map((o: Json) => o.label), ['Re-wake it now', "I'll handle it"]);
-  }
+  // Eric, Dec 14 2026 (card grok-stuck-engineer-c86c4af481): "I don't want to see these cards".
+  assert.equal(e.cards().filter((d) => /^grok-(stuck|unresponsive)-/.test(d.id)).length, 0, 'no stuck card on Home');
+  const rows = stuckRows();
+  assert.equal(rows.length, 1, 'one activity statement for both items');
+  assert.deepEqual([rows[0].bot, rows[0].source], ['Grok Bot', 'script']);
+  assert.match(rows[0].text, /^Engineer has not acted on 2 items after 4 wakes: .*comment 31.*comment 32.*Handed back to Engineer/);
+  assert.ok(rows[0].text.endsWith(NOTICE_TAIL));
+  assert.ok(rows[0].text.includes(`${URL}#discussion_r`));
+  const told = e.rewoken.slice(3) as Json[];
+  assert.equal(told.length, 1, 'one wake to the owning bot');
+  assert.equal(told[0].event, 'bot.stuck');
+  assert.deepEqual(told[0].items.map((i: Json) => i.key).sort(), ['prc:rows-backend/2014:31', 'prc:rows-backend/2014:32']);
+  assert.match(told[0].instruction, /still yours and Eric gets no card/);
   for (let n = 5; n < 12; n++) await e.rewake(5 * MIN + n * step);
-  assert.equal(e.cards().filter((d) => d.id.startsWith('grok-stuck-')).length, 2, 'no duplicates');
-  assert.equal(e.rewoken.length, 3);
+  assert.equal(stuckRows().length, 1, 'no duplicates');
+  assert.equal(e.rewoken.length, 4, 'never woken again on these');
   assert.deepEqual(e.targets().map((t) => t.state), ['gave-up', 'gave-up']);
-  // Re-waking the same item later reuses the card id: still no duplicate.
-  assert.equal(writeCard(e.db, { id: stuckCardId('Engineer', 'prc:rows-backend/2014:31'), raised_by: 'Grok Bot', priority: 'high', title: 'Engineer has not acted: again', context: 'Engineer was woken again about this one comment and nothing covers it.', question: 'How should it be handled now?', what_happens_after: 'Grok Bot wakes it again if you pick re-wake.', options: [{ id: 'a', label: 'One' }, { id: 'b', label: 'Two' }] }, at(0)).ok, false);
 });
 
 test('due items for the same bot go out as one rewake and one webhook, listing every pending item', async () => {
