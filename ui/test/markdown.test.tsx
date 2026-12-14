@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { render } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { Markdown, RichText, hasFence, inline } from "../src/markdown";
+import { Markdown, RichText, hasFence, hasTable, inline } from "../src/markdown";
+import { ContextBody } from "../src/contextBody";
 
 const PHP = `\`\`\`php
 $code = DeductionPayCode::query()->lockForUpdate()->findOrFail($id);
@@ -147,5 +148,34 @@ describe("inline code spans in prose", () => {
   it("still promotes a bare code line", () => {
     const { container } = render(<Markdown text={"$x = $repo->find(1);"} />);
     expect(container.querySelector("pre")).not.toBeNull();
+  });
+});
+
+// Eric, Dec 14 2026: the #1838 decision card's who-wants table showed as one line of raw pipes.
+const TABLE_CONTEXT = "**Bottom line:** product doesn't agree yet.\n\n| Who | Wants |\n|---|---|\n| Noah, Asli | Cancel the request |\n| Brachie | Don't cancel unless there's an exact overlap |\n\n[Slack thread](https://example.slack.com/x)";
+
+describe("tables in card text", () => {
+  it("detects a pipe table only with its separator row", () => {
+    expect(hasTable(TABLE_CONTEXT)).toBe(true);
+    expect(hasTable("a | b | c")).toBe(false);
+    expect(hasTable("| just | one row |")).toBe(false);
+  });
+
+  it("renders a card context table as a table, with the text around it", () => {
+    const { container } = render(<ContextBody text={TABLE_CONTEXT} />);
+    const rows = [...container.querySelectorAll("table.md-table tr")].map((r) => [...r.children].map((c) => c.textContent));
+    expect(rows).toEqual([
+      ["Who", "Wants"],
+      ["Noah, Asli", "Cancel the request"],
+      ["Brachie", "Don't cancel unless there's an exact overlap"],
+    ]);
+    expect(container.textContent).not.toContain("|---|");
+    expect(container.querySelector("strong")!.textContent).toBe("Bottom line:");
+    expect(container.querySelector("a")!.textContent).toBe("Slack thread");
+  });
+
+  it("renders a table in RichText as a table", () => {
+    const { container } = render(<RichText text={"Options:\n\n| A | B |\n|---|---|\n| 1 | 2 |"} />);
+    expect(container.querySelectorAll("table.md-table td")).toHaveLength(2);
   });
 });

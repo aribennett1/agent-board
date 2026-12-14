@@ -12,10 +12,22 @@ export function hasFence(text: string | null | undefined): boolean {
   return typeof text === "string" && /^\s*(```|~~~)/m.test(text);
 }
 
+// A GFM table: a pipe row followed by a |---| separator row.
+export function hasTable(text: string | null | undefined): boolean {
+  return typeof text === "string" && /^\s*\|.*\n\s*\|?\s*:?-{2,}/m.test(text);
+}
+
+// Block syntax only the block renderer shows right: fences and tables.
+export function hasBlockSyntax(text: string | null | undefined): boolean {
+  return hasFence(text) || hasTable(text);
+}
+
+const needsBlocks = (text: string) => hasBlockSyntax(text) || looksLikeCodeText(text);
+
 export function RichText({ text, k = "t", className = "md md-frag" }: { text: string | null | undefined; k?: string; className?: string }) {
   if (typeof text !== "string" || !text) return null;
   const promoted = promoteBareCode(text);
-  if (hasFence(promoted) || looksLikeCodeText(promoted)) return <Markdown text={promoted} className={className} />;
+  if (needsBlocks(promoted)) return <Markdown text={promoted} className={className} />;
   return <>{inline(text, k)}</>;
 }
 
@@ -70,7 +82,7 @@ type ListItem = { depth: number; text: string; ordered: boolean };
 
 function itemBody(text: string, key: string): ReactNode {
   const promoted = promoteBareCode(text);
-  return hasFence(promoted) || looksLikeCodeText(promoted) ? <Markdown text={promoted} className="md-li" /> : inline(text, key);
+  return needsBlocks(promoted) ? <Markdown text={promoted} className="md-li" /> : inline(text, key);
 }
 
 function renderList(items: ListItem[], ordered: boolean, key: string): ReactNode {
