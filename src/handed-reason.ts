@@ -42,6 +42,13 @@ export type ReasonFacts = {
   ledger: readonly LedgerFact[];
   /** Commits in the worktree that the PR branch lacks; 0 or null: none or unknown. */
   unpushed: number | null;
+  /**
+   * Whether an Engineer run has taken the PR since it was handed over: the bot said or recorded something on it since the wake, or a live run of
+   * its is on it (live-work activitySince / runsOn). Dec 14 2026 3:14-4:21 PM ET: wakes reached Engineer's Board answers routine runs, which read
+   * context and stopped, and nothing reached Engineer for an hour, while Handed off read "Engineer picked them up, cards incoming".
+   * false: the comments line says the wake is queued for the bot. Absent: unknown, read as taken.
+   */
+  taken?: boolean;
   /** The newest missing-approvals gate row: its snippet and when pr-watch first saw it. */
   gate: { snippet: string; first_seen: string } | null;
 };
@@ -106,6 +113,7 @@ export function pickReason(f: ReasonFacts): WaitReason {
     // No card of his is open for them (the card source above won), so they wait on the bot, not on him: it is turning them into cards.
     const one = comments.length === 1;
     const what = `${one ? 'a review comment' : `${comments.length} review comments`}${names.length ? ` from ${joinNames(names)}` : ''}`;
+    if (f.taken === false) return { text: `wake queued for ${f.bot}, not picked up yet (${what})`, source: 'comments', since: earliest(comments.map((w) => w.first_seen ?? w.woken_at)) };
     return { text: `${f.bot} picked ${one ? 'it' : 'them'} up, ${one ? 'card' : 'cards'} incoming (${what})`, source: 'comments', since: earliest(comments.map((w) => w.first_seen ?? w.woken_at)) };
   }
   const check = f.ledger.find((w) => w.kind === 'failed_check' || w.kind === 'infra_check');
@@ -134,7 +142,7 @@ const WAKE_STATES = "('waiting','pending','woken')";
 const safe = <T>(f: () => T, none: T): T => { try { return f(); } catch { return none; } };
 
 /** Reads the board's own tables for one PR: its open wakes, the ledger's open items, the gate row. refs: the PR as "repo#n" and "owner/repo#n", lower case. */
-export function readReasonFacts(db: DatabaseSync, refs: [string, string], f: Pick<ReasonFacts, 'bot' | 'woken_at' | 'blockers' | 'unpushed'>): ReasonFacts {
+export function readReasonFacts(db: DatabaseSync, refs: [string, string], f: Pick<ReasonFacts, 'bot' | 'woken_at' | 'blockers' | 'unpushed' | 'taken'>): ReasonFacts {
   const [a, b] = refs;
   const seen = (kind: string, ext: string | null, url: string | null): string | null => {
     if (ext) return (safe(() => db.prepare('SELECT first_seen FROM pr_watch_seen WHERE lower(pr) IN (?, ?) AND kind = ? AND ext_id = ?').get(a, b, kind, ext), undefined) as Row | undefined)?.first_seen ?? null;

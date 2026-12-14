@@ -95,7 +95,7 @@ test('handedItems: each PR says what it waits on, with the time it began, read f
   const blockers = (_r: string | undefined, n: number) => (n === 13 ? [{ who: 'qa', label: 'QA has not reviewed the push to abc' }] : []);
   const h = Object.fromEntries(handedItems(db, 'Engineer', [], (JSON.parse((db.prepare("SELECT json FROM ui_feed WHERE key = 'feed'").get() as any).json).mine), env(), blockers).map((x) => [x.pr, x]));
   assert.deepEqual(h[10].waiting_on, { text: 'needs 2 human approvals, including zedatrix', source: 'approvals', since: ago(284) });
-  assert.deepEqual(h[11].waiting_on, { text: 'Engineer picked them up, cards incoming (2 review comments from zedatrix and Bugbot)', source: 'comments', since: ago(120) });
+  assert.deepEqual(h[11].waiting_on, { text: 'wake queued for Engineer, not picked up yet (2 review comments from zedatrix and Bugbot)', source: 'comments', since: ago(120) }, 'nothing said on #11 since the wake: not picked up');
   assert.deepEqual(h[12].waiting_on, { text: 'base conflict for Engineer to resolve', source: 'conflict', since: ago(95) });
   assert.deepEqual(h[13].waiting_on, { text: "QA's review of the newest commit", source: 'qa', since: null });
   for (const x of Object.values(h)) assert.equal(x.woken_at, ago(2), 'the newest wake stays on the item, but it is not the clock');
@@ -140,4 +140,22 @@ test('handedItems: a note chip that names Eric is not a card of his, so the PR i
   const db = seed();
   const blockers = (_r: string | undefined, n: number) => (n === 10 ? [{ who: 'eric', label: 'Waiting on you', since: ago(39), by: 'Engineer', from_note: true }] : []);
   assert.deepEqual(handedItems(db, 'Engineer', [], [prRow(10)], env(), blockers), []);
+});
+
+// Dec 14 2026 3:14-4:21 PM ET: Engineer's wakes were delivered to its Board answers routine runs, which read context and stopped; nothing reached Engineer
+// for an hour, yet Handed off read "Engineer picked them up, cards incoming". "Picked up" needs the bot to have taken the PR since it was handed over.
+test('handedItems: comments read "picked up" only once the bot said or recorded something on the PR since the wake', () => {
+  const db = seed();
+  const u = (id: number) => 'https://github.com/acme/app/pull/11#discussion_r' + id;
+  wakeRow(db, 'app#11', 'prc:app/11:1', { kind: 'comment', ref: 'app#11 comment 1 by cursor -> card c1', link: u(1), comment: '1', at: ago(60) });
+  const say = (at: string, bot = 'Engineer') =>
+    db.prepare("INSERT INTO activity_log (at, bot, kind, category, item_key, pr, text, template, source) VALUES (?, ?, 'bot.statement', 'engineer_work', 'prc:app/11:1', 'app#11', 'x', 'x', 'bot')").run(at, bot);
+  const text = () => handedItems(db, 'Engineer', [], [prRow(11)], env())[0].waiting_on.text;
+  say(ago(90)); // before the wake: not this hand-off
+  say(ago(10), 'QA'); // another bot's line is not Engineer taking it
+  assert.equal(text(), 'wake queued for Engineer, not picked up yet (a review comment from Bugbot)');
+  say(ago(5));
+  assert.equal(text(), 'Engineer picked it up, card incoming (a review comment from Bugbot)');
+  assert.equal(pickReason(facts({ wakes: [wake('comment')], taken: false })).text, 'wake queued for Engineer, not picked up yet (a review comment)');
+  assert.equal(pickReason(facts({ wakes: [wake('comment')], taken: true })).text, 'Engineer picked it up, card incoming (a review comment)');
 });

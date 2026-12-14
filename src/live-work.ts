@@ -202,7 +202,9 @@ export function handedItems(db: DatabaseSync, bot: string, runs: LiveRun[], feed
     const wt = key.branch ? env.worktrees().get(key.branch) : undefined;
     const commits = wt && key.branch ? (env.unpushed(wt, key.branch) ?? 0) : 0;
     const stalled = !onEric.has(k) && now - Date.parse(h.at) > NOT_PICKED_UP_MS && commits === 0 && !activitySince(db, key, bot, h.at);
-    const waiting_on = pickReason(readReasonFacts(db, refs(key) as [string, string], { bot, woken_at: h.at, blockers: blockersOf(p?.repo_full, h.number), unpushed: commits }));
+    // Taken = the bot said or recorded something on the PR since it was handed over, or it has unpushed commits there. A PR with a live run is not listed.
+    const taken = commits > 0 || activitySince(db, key, bot, h.at);
+    const waiting_on = pickReason(readReasonFacts(db, refs(key) as [string, string], { bot, woken_at: h.at, blockers: blockersOf(p?.repo_full, h.number), unpushed: commits, taken }));
     out.push({ label: `#${h.number}`, repo: h.repo, pr: h.number, title: p?.title ?? null, link: p?.link ?? null, woken_at: h.at, stalled, waiting_on });
   }
   return out.sort((a, b) => Date.parse(a.woken_at) - Date.parse(b.woken_at));
