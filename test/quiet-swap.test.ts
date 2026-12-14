@@ -8,7 +8,7 @@ import { open } from '../src/db.ts';
 import { applyQuietSwap, quietSwapBody, quietSwapText } from '../src/quiet-swap.ts';
 import { slimPayload } from '../src/context.ts';
 import { lintRaise } from '../src/raise-core.ts';
-import { abEnv } from './helpers.ts';
+import { abEnv, PRC_SHOWS } from './helpers.ts';
 
 const LONG = [
   '`EmployeePosition` has an observer, so this `update()` runs its side effects, and the other `$secondaryPosition` changes in this file use `updateQuietly()` (lines 261, 1233, 1246). What do you think about `updateQuietly()` here too?',
@@ -87,7 +87,7 @@ test('ab reviews stores a quiet-swap comment trimmed and leaves the others alone
 const REPLY = 'Good catch. Switched it to `updateOrCreateQuietly()` in {commit}, so the setup no longer fires the `PayClassification` observers.';
 const replyCard = (raised_by: string, id: string) => ({
   id, raised_by, title: 'Bugbot: test setup should write quietly', group: '#2446', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2446',
-  priority: 'medium', context: 'Bugbot says one test helper line fires observers. Every other row in that helper is made quietly.',
+  priority: 'medium', context: 'Bugbot says one test helper line fires observers. Every other row in that helper is made quietly.' + PRC_SHOWS,
   question: 'Switch the test helper to updateOrCreateQuietly?',
   what_happens_after: 'If you pick "Fix it, push, then reply": I make the change, push, and reply. If you pick "Leave it, reply only": I reply only.',
   options: [{ id: 'fix', label: 'Fix it, push, then reply' }, { id: 'leave', label: 'Leave it, reply only' }],

@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { open } from '../src/db.ts';
 import { reopenForEric, reraise, sentOut } from '../src/card-lifecycle.ts';
 import { ericsTurn } from '../src/board-view.ts';
-import { abEnv } from './helpers.ts';
+import { abEnv, PRC_SHOWS } from './helpers.ts';
 
 // A card whose text the board already sent (posted to GitHub, sent to Slack) has nothing left for Eric: it is never his
 // turn, and neither a waiting:eric reply nor a re-raise brings it back (engineer-prc-2095-4861008319-ptr, Dec 10 2026).
@@ -17,7 +17,7 @@ const ID = 'engineer-prc-95-1-ptr';
 const URL = 'https://github.com/ROWSHR/rows-backend/pull/95#discussion_r1';
 const CARD = {
   id: ID, title: 'Reply to sam on the same-day cancel case', priority: 'medium', group: '#95', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/95',
-  context: 'sam asked what happens when a cancel lands the same day. The commit on the branch handles it, with tests.',
+  context: 'sam asked what happens when a cancel lands the same day. The commit on the branch handles it, with tests.' + PRC_SHOWS,
   question: 'Post this reply to sam on [#95](https://github.com/ROWSHR/rows-backend/pull/95)?',
   what_happens_after: "Post puts this reply in sam's thread. Don't post leaves the thread without a reply.",
   answers_comment: { author: 'sam', pr: 95, repo: 'ROWSHR/rows-backend', path: 'app/A.php', url: URL, body: 'What about the same day?' },

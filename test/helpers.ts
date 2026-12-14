@@ -33,6 +33,8 @@ export function env(start = T0) {
  * AB_TELEMETRY_DISABLE: undefined to turn it back on.
  */
 // CURSOR_REQUEST_ID is dropped so one test's ab context reads never count as the same invocation (src/context-reads.ts); pass it in extra to test that.
+// What an engineer-prc-* decision card must show beside its prose (src/raise-core.ts prcContextError): the reviewer's comment quoted, and a Today: / Proposed: pair.
+export const PRC_SHOWS = '\n\n> The reviewer asked about this.\n\nToday: it returns early. Proposed: keep it.';
 export const abEnv = (extra: Record<string, string | undefined> = {}): NodeJS.ProcessEnv => ({ ...process.env, CURSOR_REQUEST_ID: undefined, AB_TELEMETRY_DISABLE: '1', ...extra });
 
 /** Clears the one-correction strike state next to a temp board DB, for a test that checks many separate refusals one by one

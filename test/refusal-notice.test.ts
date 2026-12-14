@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { open } from '../src/db.ts';
-import { abEnv } from './helpers.ts';
+import { abEnv, PRC_SHOWS } from './helpers.ts';
 import { NOTICE_TAIL } from '../src/notices.ts';
 
 // AB_LEGACY_STRIKES=1 (the rollback switch) restores the Dec 7-8 strike rules; the legacy tests below set it.
@@ -159,7 +159,7 @@ test('re-raising an id the bot just cleared is a quiet first strike that names t
 test('re-raising an answered id is a quiet first strike that names ab reply; a second try wakes (Engineer, Dec 8 2026)', () => {
   const db = fresh();
   const good = (id: string) => JSON.stringify({ id, title: 'Policy dates author reply', group: '#2279', link: 'https://github.com/ROWSHR/rows-backend/pull/2279', priority: 'medium',
-    context: 'The policy assignment dates pull request still has one open comment from the review with no reply from the author yet.',
+    context: 'The policy assignment dates pull request still has one open comment from the review with no reply from the author yet.' + PRC_SHOWS,
     question: 'Keep waiting for the author on the policy dates pull request?', what_happens_after: 'Engineer checks the thread again tomorrow.',
     options: [{ id: 'wait', label: 'Wait' }, { id: 'drop', label: 'Drop' }] });
   const first = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', good('engineer-prc-2279-1'));
@@ -268,7 +268,7 @@ test('legacy (AB_LEGACY_STRIKES=1): a long paragraph refused again but shorter i
 test('re-raising a cleared PR-comment placeholder names ab say --ref prc:..., not ab reply on a card that is gone (Engineer, Dec 10 2026)', () => {
   const db = fresh();
   const card = JSON.stringify({ id: 'engineer-prc-2365-4865303493', title: 'Bugbot note on interior time off', group: '#2365', link: 'https://github.com/ROWSHR/rows-backend/pull/2365', priority: 'medium',
-    context: 'Bugbot says the late and early grace gates keep only the first piece of the shift once interior time off is removed from it.',
+    context: 'Bugbot says the late and early grace gates keep only the first piece of the shift once interior time off is removed from it.' + PRC_SHOWS,
     question: 'Should Engineer fix the grace gates for interior time off in the Baylor eligibility check?', what_happens_after: 'Engineer replaces this card with its fix.', options: [{ id: 'ok', label: 'OK' }, { id: 'hold', label: 'Hold' }] });
   const first = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', card);
   assert.equal(first.code, 0, first.stderr);

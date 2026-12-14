@@ -12,15 +12,15 @@ export type ErrorClass = 'terminal' | 'format' | 'structural' | 'transient';
 export type ErrorCategory = 'substantive' | 'mechanical' | 'tooling';
 export type RaiseError = { code: string; class: ErrorClass; category: ErrorCategory; field: string; message: string; hint: string; retry: 'none' | 'once' };
 
-const TERMINAL = new Set(['push_card_retired', 'answered', 'answered_note_unchanged', 'cleared', 'archived', 'identical_resubmit', 'card_blocked', 'duplicate_question', 'already_sent', 'ci_status_notice']);
+const TERMINAL = new Set(['push_card_retired', 'answered', 'answered_note_unchanged', 'cleared', 'archived', 'identical_resubmit', 'card_blocked', 'duplicate_question', 'already_sent', 'ci_status_notice', 'repeat_ok']);
 const FORMAT = new Set(['long_paragraph', 'bad_context', 'no_context', 'vague_question', 'no_question', 'bad_title', 'raw_ticket_text', 'ticket_link',
-  'missing_diagram', 'bad_svg', 'bulk_options', 'no_after', 'no_finding_context', 'card_not_open']);
+  'missing_diagram', 'bad_svg', 'bulk_options', 'no_after', 'no_finding_context', 'card_not_open', 'prc_no_context']);
 const TRANSIENT = new Set(['not_posted', 'lock_timeout']);
 
 const SUBSTANTIVE = new Set(['no_context', 'bad_context', 'vague_question', 'no_question', 'missing_diagram', 'duplicate_question', 'nothing_to_answer', 'no_after',
-  'fix_reply_no_sha', 'no_finding_context', 'answered', 'answered_note_unchanged', 'already_sent', 'ci_status_notice', 'bad_answers', 'use_slack_draft', 'bulk_options']);
+  'fix_reply_no_sha', 'no_finding_context', 'answered', 'answered_note_unchanged', 'already_sent', 'ci_status_notice', 'bad_answers', 'use_slack_draft', 'bulk_options', 'repeat_ok', 'prc_no_context']);
 const TOOLING = new Set(['not_posted', 'lock_timeout', 'card_blocked', 'push_card_retired', 'push_card_stamp_failed', 'push_card_ci_failed', 'push_card_dirty', 'unstamped_commit',
-  'cleared', 'archived', 'identical_resubmit', 'waiting_card_hidden', 'card_not_open', 'no_authorization']);
+  'cleared', 'archived', 'identical_resubmit', 'waiting_card_hidden', 'card_not_open', 'no_authorization', 'slack_only_wait']);
 export const errorCategory = (code: string): ErrorCategory => SUBSTANTIVE.has(code) ? 'substantive' : TOOLING.has(code) ? 'tooling' : 'mechanical';
 
 export const errorClass = (code: string): ErrorClass => TERMINAL.has(code) ? 'terminal' : FORMAT.has(code) ? 'format' : TRANSIENT.has(code) ? 'transient' : 'structural';
@@ -34,7 +34,7 @@ const FIELD: Record<string, string> = {
   link_mismatch: 'card_ref', bad_details: 'details', bad_slack_draft: 'slack', use_slack_draft: 'options', review_card_needs_pr: 'group',
   unknown_repeat_of: 'repeat_of', nothing_to_answer: 'what_happens_after', ticket_link: 'context', not_object: '$', unknown_field: '$',
   bad_flag: '$', bad_triage: 'glance', post_approval_fields: 'post_text', edit_card_fields: 'current_text', no_finding_context: 'post_comments',
-  reply_needs_thread: 'post_comments', unknown_finding_key: 'post_comments',
+  reply_needs_thread: 'post_comments', unknown_finding_key: 'post_comments', repeat_ok: 'id', prc_no_context: 'context', slack_only_wait: 'status',
   card_not_open: 'text', unstamped_commit: 'sha', fix_reply_no_sha: 'fix_sha', assistant_fields: '$', assistant_misuse: 'section', video_in_json: 'video', bad_video: 'video', not_posted: '$',
   waiting_card_hidden: 'id', ci_status_notice: 'text', push_card_retired: 'options', bad_answers: 'answers', no_authorization: 'pr', push_card_dirty: 'worktree', push_card_ci_failed: 'ci', push_card_stamp_failed: 'sha',
 };
@@ -76,6 +76,9 @@ const HINT: Record<string, string> = {
   bad_answers: 'Pass the id of an open question Eric asked (an ask of kind custom or note on the board), or drop --answers: the statement then goes to the activity log.',
   reply_needs_thread: 'Name the thread the reply goes in: "in_reply_to": <the review comment id> (the number in its #discussion_r<id> link), or a url ending #discussion_r<id>. Without it the board cannot post the reply.',
   unknown_finding_key: 'Remove or rename the key (a reply thread is in_reply_to, not in_reply_to_id); the message lists every key a finding may carry.',
+  repeat_ok: 'Stop. Eric already answered this on the card named above: act on that answer (post it, push it, hand it over) and report on that card with ab reply <id> "text" --status <working|done|waiting:eric>. If something NEW must be asked, raise it with "repeat_of": "<that card id>" and say what is new.',
+  prc_no_context: 'Add the reviewer\'s comment as a markdown blockquote (> text) and the code in a fenced block, or a Today: / Proposed: pair; the eric-context-story skill shows the shape.',
+  slack_only_wait: 'Use --status waiting:product (or done): the ticket waits on the Slack reply already sent, not on Eric. A product reply wakes you; a new question for him is a new card.',
   waiting_card_hidden: 'The card is not on his Home (see the reason): raise a fresh card for what you need from him (ab build), or reply with --status working or done.',
 };
 

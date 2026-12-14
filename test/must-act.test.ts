@@ -11,7 +11,7 @@ import { slimPayload } from '../src/context.ts';
 import { runPrWatch, settleProof, type PrWatchPayload } from '../src/pr-watch.ts';
 import { ACT_RETRY_MS, REWAKE_AFTER_MS, makeRewakeSend, noWakeLinkCardId, runRewakes, stuckCardId, type BotRewakePayload } from '../src/rewake.ts';
 import { cardEverExisted, writeCard } from '../src/card-write.ts';
-import { abEnv } from './helpers.ts';
+import { abEnv, PRC_SHOWS } from './helpers.ts';
 
 // These tests cover the reminder mechanics, kept behind AB_LEGACY_REWAKE=1 (rollback). The default is no re-wakes: test/ecost-admin.test.ts.
 process.env.AB_LEGACY_REWAKE ??= '1';
@@ -419,7 +419,7 @@ test('Engineer re-raising the same id with ab raise replaces the placeholder, pa
   const dbPath = join(dir, 'board.db');
   const e = await woken(data([thread([c(31, 'teammate-a', 6 * MIN)]), thread([c(32, 'teammate-a', 6 * MIN)])]), setup(data(), dbPath));
   e.db.close();
-  const card = { id: CARD('31'), title: 'Null case on teammate-a comment', context: 'teammate-a asked about the null case in the totals code. I drafted a guard and a test for it.', question: 'Which way should the null case be handled?', what_happens_after: 'Engineer applies the choice and answers the thread.', options: [{ id: 'guard', label: 'Add the guard' }, { id: 'hold', label: 'Leave as it is' }], priority: 'medium', card_ref: URL };
+  const card = { id: CARD('31'), title: 'Null case on teammate-a comment', context: 'teammate-a asked about the null case in the totals code. I drafted a guard and a test for it.' + PRC_SHOWS, question: 'Which way should the null case be handled?', what_happens_after: 'Engineer applies the choice and answers the thread.', options: [{ id: 'guard', label: 'Add the guard' }, { id: 'hold', label: 'Leave as it is' }], priority: 'medium', card_ref: URL };
   const env = abEnv({ AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '', AGENT_BOT: 'Engineer' });
   const out = JSON.parse(execFileSync(process.execPath, ['bin/ab.mjs', 'raise', '--bot', 'Engineer', JSON.stringify(card)], { env, encoding: 'utf8' }));
   assert.equal(out.ok, true);

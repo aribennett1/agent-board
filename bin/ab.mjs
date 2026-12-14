@@ -354,6 +354,8 @@ import { applyPrune, boardAfter, countsOf, planPrune } from "../src/prune.ts";
 import { cardTicketLinkError, linkBarePrs, linkBareTickets, refRepo, ticketLinkError } from "../src/ticket-links.ts";
 import { applyCodeFences, fenceBareCode } from "../src/code-fences.ts";
 import { isSlackDraft, misplacedSlackDraftError, normalizeSlack, slackDraftError } from "../src/slack-draft.ts";
+import { repeatOk, repeatOkMessage } from "../src/repeat-ok.ts";
+import { slackOnlyReplyError } from "../src/slack-only-wait.ts";
 import { applyQuietSwap, quietSwapText } from "../src/quiet-swap.ts";
 import { contextInBodyError, missingContext, missingContextError, recoverBoardContext, splitBoardContext } from "../src/comment-context.ts";
 import { carryDeclined, declinedForPr, declinedOf } from "../src/declined.ts";
@@ -485,7 +487,7 @@ const LEGACY_STRIKES = process.env.AB_LEGACY_STRIKES === "1";
 const MAX_QUIET_STRIKES = LEGACY_STRIKES ? 3 : 1;
 // A refusal that is the answer, not a mistake to fix: never a strike, a Grok Bot wake or a notice to Eric (a CI-status notice with nothing to tell him: keep waiting).
 const NEVER_WAKE_RULES = new Set(["ci_status_notice", "push_card_retired"]);
-const TERMINAL_RULES = new Set(["push_card_retired", "answered", "answered_note_unchanged", "cleared", "archived", "identical_resubmit", "duplicate_question", "already_sent"]);
+const TERMINAL_RULES = new Set(["push_card_retired", "answered", "answered_note_unchanged", "cleared", "archived", "identical_resubmit", "duplicate_question", "already_sent", "repeat_ok"]);
 // (legacy) A length refusal retried shorter but still over counted as progress, not a repeat (Dec 8 2026 8:22 AM and 10:24 AM ET).
 const lengthOf = (msg) => {
   const ns = [...String(msg ?? "").matchAll(/\b(?:is|paragraph of) (\d+) visible char(?:s|acters)\b/g)].map((m) => Number(m[1]));
@@ -1023,6 +1025,26 @@ function refuseDuplicateQuestion(cmdName, bot, d) {
   if (dup) dieRefuse(4, "duplicate_question: " + cmdName + " " + d.id + " asks the same question as your " + dup.state + " card " + dup.id + " on " + d.group + ". " + TERMINAL_TAIL, "duplicate_question");
 }
 
+// An OK Eric already gave on another card for the same post target or blocker, within 7 days: terminal too (src/repeat-ok.ts). repeat_of is the way to ask again.
+function refuseRepeatOk(cmdName, d) {
+  if (LEGACY_STRIKES || typeof d.id !== "string") return;
+  let cards = [];
+  try { const f = boardIO().load(); cards = "b" in f ? (f.b.decisions ?? []) : []; } catch { return; }
+  if (cards.some((c) => c?.id === d.id)) return;
+  const hit = repeatOk(cards, d);
+  if (hit) dieRefuse(4, "repeat_ok: " + repeatOkMessage(cmdName, d, hit) + " " + TERMINAL_TAIL, "repeat_ok");
+}
+
+// The refusals of a bot reply on a card whose text is already out: a sent card is terminal (exit 4, already_sent); an answered card that only a sent Slack
+// draft is left beside must not go back to Eric's turn (exit 2, slack_only_wait; src/slack-only-wait.ts). Runs on the peeked board for --check too.
+function refuseSentReply(board, card, status, question) {
+  const sent = sentOutReplyError(card, status, question);
+  if (sent) dieRefuse(4, "reply: " + sent, "already_sent");
+  const replied = new Set(sql().prepare("SELECT card_id FROM slack_reply_seen").all().map((r) => String(r.card_id)));
+  const only = slackOnlyReplyError(board, card, status, question, replied);
+  if (only) dieRefuse(2, "reply: " + only, "slack_only_wait");
+}
+
 if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const asAssistant = cmd === "assistant";
   const asSlack = cmd === "slack-draft";
@@ -1039,6 +1061,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   try { raiseDraft = structuredClone(d); } catch { raiseDraft = null; }
   refuseIdenticalResubmit(cmdName, raisedByFlag, d);
   refuseDuplicateQuestion(cmdName, raisedByFlag, d);
+  refuseRepeatOk(cmdName, d);
   const link = d.link; delete d.link;                 // card-only field, not board schema
   if (link && !d.card_ref) d.card_ref = link;
   if (asAssistant) {
@@ -1964,8 +1987,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (slackMisuse) dieRefuse(2, "reply: " + slackMisuse, "use_slack_draft");
   const needsStatusPeek = atFlag === undefined && replyStatusError(peekCard, status, question);
   if (needsStatusPeek) dieRefuse(2, "reply: " + needsStatusPeek, "reply_needs_status");
-  const sentPeek = atFlag === undefined && sentOutReplyError(peekCard, status, question);
-  if (sentPeek) dieRefuse(4, "reply: " + sentPeek, "already_sent");
+  if (atFlag === undefined) refuseSentReply(peek, peekCard, status, question);
   if (CHECK_ONLY) { console.log(JSON.stringify({ ok: true, check: true, note: "passes the reply rules; nothing written. Run the same command without --check to post." })); process.exit(0); }
   await requireSameLiveDb(load(true).b);
   lock(); const f = load();
@@ -1983,8 +2005,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const card = key.startsWith("decision:") ? (f.b.decisions ?? []).find((x) => x.id === key.slice(9)) : undefined;
   const needsStatus = atFlag === undefined && replyStatusError(card, status, question);
   if (needsStatus) dieRefuse(2, "reply: " + needsStatus, "reply_needs_status");
-  const sent = atFlag === undefined && sentOutReplyError(card, status, question);
-  if (sent) dieRefuse(4, "reply: " + sent, "already_sent");
+  if (atFlag === undefined) refuseSentReply(f.b, card, status, question);
   if (atFlag !== undefined) {
     if (!nonBlank(atFlag) || Number.isNaN(Date.parse(atFlag))) die(2, "reply: --at must be an ISO timestamp of an existing reply");
     if (question !== undefined || image !== undefined || video !== undefined || svg !== undefined || suggestion !== undefined || qContext !== undefined || supersedes !== undefined || status !== undefined || progress !== undefined || options.length) die(2, "reply: --at only updates the reply text");
@@ -2613,6 +2634,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (!prose || typeof prose !== "object" || Array.isArray(prose)) bail([raiseError("not_object", "build: prose must be a JSON object")]);
   const built = buildCard(kind, prose, { bot, pr: prS ? Number(prS.replace("#", "")) : undefined, repo, ticket, topic, sha, priority, id: idFlag, hunks });
   if (!built.ok) bail(built.errors);
+  refuseRepeatOk("build", built.card);
   if (!doRaise) { console.log(JSON.stringify({ ok: true, card: built.card }, null, 2)); process.exit(0); }
   const r = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "raise", "--bot", bot], { input: JSON.stringify(built.card), stdio: ["pipe", "inherit", "inherit"], env: process.env });
   process.exit(r.status ?? 1);

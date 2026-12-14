@@ -63,6 +63,8 @@ Limits (from the validator's constants; the builder never bypasses them):
 ${Object.entries(cardSchema().limits).map(([k, v]) => '- \`' + k + '\`: ' + v).join('\n')}
 - \`group\`: a ticket key (\`ROWS-1234\`) or a PR (\`#1234\` or \`repo#1234\`) with a matching link; bot-setup cards use ${setup} or omit it
 - a card with no options whose \`what_happens_after\` says "No answer needed" is refused (\`nothing_to_answer\`): post it with \`ab say --ref <card>\`
+- a card for a post target (the PR plus its thread, comment or review) or a blocker that already has his Post or Yes from the last 7 days is refused terminally (exit 4, \`repeat_ok\`): act on that earlier card's answer; name it in \`repeat_of\` only when something new must be asked
+- an \`engineer-prc-*\` decision card must quote the reviewer's comment as a markdown blockquote and show a fenced code block or a \`Today:\` / \`Proposed:\` pair (\`prc_no_context\`)
 - optional \`--video\` is an \`.mp4\` of ${VIDEO_MAX_MB} MB or smaller
 
 Ticket and PR mentions in visible text must be markdown links, except the card's own group. No bulk-accept options. A re-raise of the same id replaces the card in place, so to reword a card re-raise it; never ab clear it first (a cleared id is refused).
@@ -102,6 +104,8 @@ Three channels, enforced by the board: a card is for a decision or action Eric m
 Optional: \`--image\`, \`--video\`, \`--svg\`, \`--question\` with at least two \`--option\`s and \`--context\` (${QUESTION_CONTEXT_MAX} characters or fewer), \`--status working|done|passed:assistant|passed:ops|waiting:<who>\`, or \`--at <iso>\` to replace an existing reply's text. \`--progress "one short line"\` (90 characters or fewer) sets what the Where it's up to column shows.
 
 On a card Eric already answered, a reply must carry \`--status\` (else refused, rule \`reply_needs_status\`) unless it asks a \`--question\`. \`--status waiting:eric\` puts that card back on his turn (Home and In flight) until he answers again, and is refused (rule \`waiting_card_hidden\`) when the card still would not be on his Home (stale SHA, settled, his note with you); with a \`--question\` it does not reopen the card, the question alone is his turn.
+
+A reply \`--status waiting:eric\` (no \`--question\`) on an answered card is refused (rule \`slack_only_wait\`) while the only thing left on its ticket or PR is a Slack draft already sent and unanswered: that waits on product, so use \`--status waiting:product\`.
 
 The same Slack-draft rule applies: \`ab reply\` refuses a Slack message draft on a regular decision card; use \`ab slack-draft\`. \`ab reply --check\` runs the reply rules, writes nothing and leaves no refusal notice.
 

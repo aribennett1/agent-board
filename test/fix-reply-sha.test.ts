@@ -9,7 +9,7 @@ import { createApp } from '../src/server.ts';
 import { GhApiError } from '../src/gh.ts';
 import { claimsFix, fixReplyError, onPrBranch, resolveFix } from '../src/fix-claim.ts';
 import { findingOnEricsTurn } from '../src/card-lifecycle.ts';
-import { abEnv, env } from './helpers.ts';
+import { abEnv, env, PRC_SHOWS } from './helpers.ts';
 
 // A reply that claims a fix must name a commit, and the board holds it until that commit is on the PR branch (Engineer's "Done" on #2095 went out before the push).
 // Synthetic fixtures only: gh and the bot webhook are mocks. Nothing here reaches GitHub or a live database.
@@ -78,7 +78,7 @@ test('onPrBranch: ahead/identical is on the branch, 404 or behind is not yet, a 
 const run = (db: string, ...args: string[]) =>
   spawnSync(process.execPath, ['bin/ab.mjs', ...args], { env: { ...abEnv(), AGENT_BOARD_DB: db, AB_NO_SERVER: '1', AB_NO_FORWARD: '1', AB_FILE: '' }, encoding: 'utf8' });
 const replyCard = (extra: Json = {}, text = 'Done. Added the test.') => JSON.stringify({
-  id: 'engineer-prc-9001-5551', title: 'Reply to the widget reviewer', context: 'The reviewer asked for a test of the narrow screen case. The test is added and passes.',
+  id: 'engineer-prc-9001-5551', title: 'Reply to the widget reviewer', context: 'The reviewer asked for a test of the narrow screen case. The test is added and passes.' + PRC_SHOWS,
   what_happens_after: 'The board posts the reply in their thread once the commit is on the PR branch.',
   question: 'Post this reply to the reviewer on the widget pull request?',
   priority: 'medium', group: '#9001', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/9001',

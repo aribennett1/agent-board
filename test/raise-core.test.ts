@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { open } from '../src/db.ts';
 import { lintRaise, raiseShapeError } from '../src/raise-core.ts';
 import { writeCard, type NewCard } from '../src/card-write.ts';
-import { abEnv } from './helpers.ts';
+import { abEnv, PRC_SHOWS } from './helpers.ts';
 
 // The one raise implementation (src/raise-core.ts): `ab raise` and the script cards use the same rules and the same atomic board write.
 
@@ -105,7 +105,7 @@ test('a real card naming a comment supersedes its leftover placeholder; others, 
   assert.ok(writeCard(db, phCard('engineer-prc-2014-98', { context: 'A new review note arrived on the totals code and Engineer is looking into it. https://github.com/ROWSHR/rows-backend/pull/2014#discussion_r98' }), new Date()).ok);
   assert.ok(writeCard(db, phCard('engineer-core-st', { context: `A new review note arrived on the totals code and Engineer is looking into it. ${URL}` }), new Date()).ok);
   assert.equal(supersededBy(PH), undefined, 'a statement does not supersede');
-  assert.ok(writeCard(db, base({ id: PH, context: `A new review note arrived on the totals code and this asks about it. ${URL}`, card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2014', group: 'rows-backend#2014' }), new Date(), { replace: true }).ok);
+  assert.ok(writeCard(db, base({ id: PH, context: `A new review note arrived on the totals code and this asks about it. ${URL}${PRC_SHOWS}`, card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2014', group: 'rows-backend#2014' }), new Date(), { replace: true }).ok);
   assert.equal(supersededBy(PH), undefined, 're-raising the placeholder id does not self-supersede');
   assert.ok(writeCard(db, phCard(`${PH}-2`), new Date()).ok);
   assert.ok(writeCard(db, base({ id: 'engineer-core-real', context: `A new review note arrived on the totals code and this asks about it. ${URL}` }), new Date()).ok);

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { open } from '../src/db.ts';
-import { abEnv } from './helpers.ts';
+import { abEnv, PRC_SHOWS } from './helpers.ts';
 
 // ab supersede <id> --by <id> refuses to close a live unanswered question against a card for a different PR or comment,
 // unless --force is passed.
@@ -24,7 +24,7 @@ const fresh = () => {
   return dbPath;
 };
 const boardOf = (db: string) => JSON.parse((open(db).prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string }).json);
-const CONTEXT = 'A review comment landed on the totals code and Engineer drafted a reply.';
+const CONTEXT = 'A review comment landed on the totals code and Engineer drafted a reply.' + PRC_SHOWS;
 const card = (id: string, pr: number) => JSON.stringify({
   id, raised_by: 'Engineer', priority: 'medium', title: `Totals reply on #${pr}`,
   context: CONTEXT, question: 'Which way should totals round?',

@@ -688,6 +688,23 @@ export const storedChecks = (d: any) => [
   ["fix_reply_no_sha", isSlackDraft(d) ? null : fixReplyError(d)],
   ["edit_card_fields", editCardError(d)],
 ].filter(([, e]) => e);
+// An engineer-prc-* decision card (Engineer's answer to a reviewer's comment) must show Eric what the reviewer said and what the code does: the comment as a
+// markdown blockquote, and a code block or a Today: / Proposed: pair. A skill edit on Dec 8 2026 did not hold (Eric Dec 9 2:48 PM ET "does not show The comment
+// that I'm responding to And A snippet", Dec 12 9:11 PM ET "You didn't give me context"; approved on eggbot-bots-prc-context-check, Dec 14 10:12 AM ET).
+// The -blk- placeholders and statements are the script's, not questions.
+const PRC_QUESTION = /^engineer-prc-\d+-(?!blk-)/;
+const BLOCKQUOTE = /^[ \t]{0,3}>[ \t]*\S/m;
+const SHOWS_CODE = (t: string) => t.includes("```") || (/\bToday:/.test(t) && /\bProposed:/.test(t));
+export function prcContextError(d: any) {
+  if (!PRC_QUESTION.test(String(d.id ?? "")) || d.kind === "statement" || d.section === "assistant" || isSlackDraft(d)) return null;
+  const parts = [d.context, d.question, d.what_happens_after, ...(Array.isArray(d.details) ? d.details.flatMap((x: any) => (typeof x === "string" ? [x] : Array.isArray(x?.items) ? x.items : [])) : []),
+    ...(Array.isArray(d.post_comments) ? d.post_comments.map((c: any) => c?.context) : [])];
+  const text = parts.filter((x) => typeof x === "string").join("\n");
+  const missing = [BLOCKQUOTE.test(text) ? null : "quote the reviewer's comment as a markdown blockquote (a line starting with >)", SHOWS_CODE(text) ? null : "show the code in a ```code``` block, or a Today: / Proposed: pair"].filter(Boolean);
+  return missing.length ? "this review-comment card needs context Eric can read cold: " + missing.join(", and ") : null;
+}
+/** Everything a raise is checked against: the stored-field rules plus the rules that only apply to a new raise. */
+export const raiseChecks = (d: any) => [...storedChecks(d), ["prc_no_context", prcContextError(d)]].filter(([, e]) => e);
 export const storedProblems = (d: any) => storedChecks(d).map(([, e]) => e);
 // details: a non-empty array of non-blank strings or {label, items, ordered?} objects. Returns an error or null.
 export function detailsError(v: any) {
@@ -872,7 +889,7 @@ export function allRaiseProblems(input: any): [string, string][] {
     if (typeof d.context === 'string') d.context = splitLongParagraphs(d.context);
     if (Array.isArray(d.details)) d.details = splitLongDetails(d.details);
     splitProseFields(d);
-    for (const [r, e] of storedChecks(d)) add(r as string, e);
+    for (const [r, e] of raiseChecks(d)) add(r as string, e);
     if (d.section !== "assistant") { add("no_after", afterError(d.what_happens_after)); add("bad_options", optionsShapeError(d)); }
     const gl = groupLinkError(d); if (gl) add(gl.rule, gl.msg);
     if (!isPriority(d.priority)) add("no_priority", "priority is required and must be high, medium or low");
@@ -922,7 +939,7 @@ export function lintRaise(d: Json, cmd: string, opts: { statement?: boolean } = 
   // A script statement (a placeholder, a notice) is not a decision for Eric: quoted review text may mention a ticket or a timeline word.
   // A PR number given as "1838" or "#1838" is the PR number (Engineer raise refused, Dec 2 2026 10:15 AM ET).
   if (d.answers_comment && typeof d.answers_comment === 'object' && typeof d.answers_comment.pr === 'string' && /^#?\d+$/.test(d.answers_comment.pr.trim())) d.answers_comment.pr = Number(d.answers_comment.pr.trim().replace('#', ''));
-  const checks = storedChecks(d).filter(([rule]) => !(statement && (rule === 'missing_diagram' || rule === 'raw_ticket_text')));
+  const checks = raiseChecks(d).filter(([rule]) => !(statement && (rule === 'missing_diagram' || rule === 'raw_ticket_text')));
   // Name a missing what_happens_after in the same refusal, so one retry fixes everything (Engineer needed 4 tries, Dec 2 2026 10:15 AM ET).
   const after = statement ? null : afterError(d.what_happens_after);
   if (checks.length) return refuse(checks[0][0] as string, [...checks.map(([, e]) => e), ...(after ? [after] : [])].join('\nab: '));
