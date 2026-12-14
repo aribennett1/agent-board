@@ -26,7 +26,7 @@
 //   Dec 14 2026 2:01 PM ET). The sweep also finds such taps that never posted (tappedPostOf) and posts them once, approved at the tap's own time.
 
 import type { DatabaseSync } from 'node:sqlite';
-import { cardKindOf, countsFor, githubDraftOf, hiddenFromEric, picksPost, threadAnswerOf, threadQuestionById } from './card-lifecycle.ts';
+import { cardKindOf, countsFor, githubDraftOf, hiddenFromEric, picksPost, threadAnswerOf, threadPostWords, threadQuestionById } from './card-lifecycle.ts';
 import { itemMessageKey } from './wake-kind.ts';
 import { classify, type GhRunner, OWNER, realGh, sameBody } from './review-auto-post.ts';
 import { cardPr, hydrateRows } from './review-rows.ts';
@@ -332,14 +332,15 @@ export function makeGithubSend(deps: GithubSendDeps) {
   return {
     /** Whether a payload is a Post on a GitHub card the board handles, and the card's id and the text to post (his submitted text, else the draft). */
     target(p: Json): { cardId: string; text: string } | null {
-      // His Post on a thread question that carries post_text: the question's own text goes (the thread has no edit field).
+      // His Post on a thread question that carries post_text: the text he left in the thread's editable field goes, else the question's own text.
       if (p?.event === 'item.message' && typeof p.text === 'string') {
         const b = board();
         const hit = b ? threadAnswerOf(b, itemMessageKey(p), p.text) : null;
         if (!hit || hit.question.superseded_by || !picksPost(hit.question, hit.answer)) return null;
         const q = cardOf(hit.question.id);
         const draft = q ? githubDraftOf(q) : null;
-        return q && draft !== null ? { cardId: q.id, text: draft } : null;
+        // The text left in the thread's Post field (threadPostWords), else the question's own text.
+        return q && draft !== null ? { cardId: q.id, text: threadPostWords(hit.answer).text ?? draft } : null;
       }
       const id = answeredCardId(p, 'post');
       if (!id) return null;

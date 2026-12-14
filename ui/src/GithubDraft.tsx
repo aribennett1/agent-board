@@ -1,6 +1,6 @@
-import type { Decision } from "./data/types";
+import type { Decision, ReplyQuestion } from "./data/types";
 import { githubDraftOf } from "./cardLifecycle";
-import type { AppChoice } from "./delivery";
+import { isDraftChoice, type AppChoice } from "./delivery";
 import { DraftEditor } from "./DraftEditor";
 import { Link } from "./linkify";
 
@@ -38,3 +38,19 @@ export function GithubDraftBlock({ decision, onAnswer }: { decision: Decision; o
 
 /** The options still worth a button on a GitHub comment card: the Post / Edit / Don't post options give way to the field. */
 export const isPostOption = (o: { id: string; post_text?: string }) => Boolean(o.post_text) || o.id === "edit" || o.id === "skip";
+
+// A thread question with post_text (a bot's ab reply --question) is a GitHub comment card too: the same editable field, Post and Don't post.
+// The question is seen as that card (its id names the field), so GithubDraftBlock and githubDraftOf are reused, never copied.
+export const threadQuestionDraft = (q: ReplyQuestion): Decision => ({ ...(q as unknown as Decision), title: q.text, question: q.text } as Decision);
+export const threadQuestionHasDraft = (q: ReplyQuestion | undefined): boolean => !!q && githubDraftOf(threadQuestionDraft(q)) !== null;
+
+/**
+ * His answer on a thread question, as the board reads it (src/card-lifecycle.ts picksPost / threadPostWords): Post carries the text left
+ * in the field after a newline, so an edit reaches the poster; Don't post is the decline.
+ */
+export const threadPostAnswer = (pick: AppChoice): string =>
+  isDraftChoice(pick) ? (pick.action === "decline" ? "Don't post" : `Post\n${pick.text}`) : "";
+
+/** The options still worth a button beside the block: not a post option, and none of the made-up "Post ..." / "Don't post" labels. */
+export const isThreadPostOption = (o: { id: string; label: string; post_text?: string }): boolean =>
+  isPostOption(o) || /^\s*(post\b|don.?t post\b)/i.test(o.label);

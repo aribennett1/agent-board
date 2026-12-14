@@ -173,9 +173,23 @@ export function threadQuestionById(b: Json, id: string): { key: string; entry: J
   return null;
 }
 
-/** Whether his answer on a question picks the option that posts its text: the option holding post_text, else one labelled Post (never Don't post). */
+/**
+ * The thread's Post / Don't post block (ui/src/GithubDraft.tsx) answers 'Post\n<the text left in the field>', so an edited reply
+ * reaches the poster inside the item message. Returns that answer word ('Post') and the edited text; any other answer is unchanged.
+ */
+export function threadPostWords(answer: string): { words: string; text?: string } {
+  const m = /^(Post)\n([\s\S]+)$/i.exec(String(answer ?? '').trim());
+  return m && m[2].trim() ? { words: 'Post', text: m[2].trim() } : { words: String(answer ?? '').trim() };
+}
+
+/**
+ * Whether his answer on a question picks the option that posts its text: the option holding post_text, else one labelled Post (never Don't post).
+ * The block's own Post (with or without an edited text) posts whenever the question carries post_text, whatever its options are labelled.
+ */
 export function picksPost(q: Json, answer: string): boolean {
-  const opt = (Array.isArray(q?.options) ? q.options : []).find((o: Json) => str(o?.label) && o.label.trim().toLowerCase() === answer.trim().toLowerCase());
+  const words = threadPostWords(answer).words;
+  if (/^post$/i.test(words) && typeof q?.post_text === 'string') return true;
+  const opt = (Array.isArray(q?.options) ? q.options : []).find((o: Json) => str(o?.label) && o.label.trim().toLowerCase() === words.toLowerCase());
   return !!opt && (!!str(opt.post_text) || (/^post\b/i.test(opt.label.trim()) && !/don.?t post/i.test(opt.label)));
 }
 

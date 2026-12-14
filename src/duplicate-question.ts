@@ -1,5 +1,5 @@
 // The same question under a NEW card id (Eric, Dec 10 2026 10:20 AM ET: already-answered and duplicate refusals are terminal). A raise whose bot already
-// has a card in the same group (PR or ticket) asking the same question, answered or still open, is refused with exit 4 before it is written:
+// has a card still open (cardStillOpen, src/board-view.ts: the rule Home uses) in the same group (PR or ticket) asking the same question, is refused with exit 4 before it is written:
 // an open one is updated by re-raising ITS id, an answered one is reported on with ab reply. repeat_of (the card names what it repeats) is the
 // one way to ask again. Same word matching as ab decisions (src/decision-search.ts stemWords). Slack drafts all ask the same generic question,
 // so they are compared by their message text instead.
@@ -33,18 +33,19 @@ const hunkKeys = (d: Json): string[] => (Array.isArray(d?.undo_pass?.hunks) ? d.
 const sameUndoPass = (a: Json, b: Json): boolean => sameSha(a.sha, b.sha) && JSON.stringify(hunkKeys(a)) === JSON.stringify(hunkKeys(b));
 
 /** The bot's earlier card this raise repeats, or null. Never matches the card's own id, a replaced card, or a raise that names repeat_of. */
-export function duplicateQuestion(cards: Json[], d: Json, bot: string | undefined): { id: string; state: 'answered' | 'open'; score: number } | null {
+export function duplicateQuestion(cards: Json[], d: Json, bot: string | undefined, stillOpen: (c: Json) => boolean): { id: string; state: 'open'; score: number } | null {
   const who = norm(bot ?? d?.raised_by);
   const group = norm(d?.group);
   if (!who || !group || d?.repeat_of || d?.kind === 'statement') return null;
   const mine = textOf(d);
-  let best: { id: string; state: 'answered' | 'open'; score: number } | null = null;
+  let best: { id: string; state: 'open'; score: number } | null = null;
   for (const c of cards) {
     if (!c?.id || c.id === d.id || c.superseded_by || c.kind === 'statement' || norm(c.raised_by) !== who || norm(c.group) !== group) continue;
     if ((c.kind === 'slack_draft') !== (d.kind === 'slack_draft' || !!d?.slack?.text)) continue;
     if ((c.kind === 'undo_pass' || d.kind === 'undo_pass') && !(c.kind === 'undo_pass' && d.kind === 'undo_pass' && sameUndoPass(c, d))) continue;
+    if (!stillOpen(c)) continue; // answered or closed, as Home sees it: a new card may ask again
     const score = similarity(mine, textOf(c));
-    if (score >= SAME_QUESTION && (!best || score > best.score)) best = { id: String(c.id), state: c.answer ? 'answered' : 'open', score };
+    if (score >= SAME_QUESTION && (!best || score > best.score)) best = { id: String(c.id), state: 'open', score };
   }
   return best;
 }

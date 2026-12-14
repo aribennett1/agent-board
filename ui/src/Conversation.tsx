@@ -6,7 +6,7 @@ import type { Decision, ItemDetail, Priority, ReplyQuestion, TicketBrief as Brie
 import { TicketBrief } from "./TicketBrief";
 import { botRepliedAfter, githubDraftOf } from "./cardLifecycle";
 import { isCommentEdit } from "./commentDiff";
-import { GithubDraftBlock, isPostOption } from "./GithubDraft";
+import { GithubDraftBlock, isPostOption, isThreadPostOption, threadPostAnswer, threadQuestionDraft, threadQuestionHasDraft } from "./GithubDraft";
 import { isDraftChoice, type AppChoice } from "./delivery";
 import type { AnsweredQuestion, Topic, TopicQuestion } from "./topics";
 import { cardBody, sentKey, summaryLine } from "./topics";
@@ -141,7 +141,9 @@ function OpenQuestionBox({ q, a, onDone }: { q: TopicQuestion; a: Answerers; onD
   const sending = useRef(false);
   // A GitHub comment card posts from its own editable field; the Post / Edit / Don't post options give way to it.
   const githubDraft = q.kind === "decision" && q.decision !== undefined && githubDraftOf(q.decision) !== null && !isCommentEdit(q.decision);
-  const options = githubDraft ? q.options.filter((o) => !isPostOption(o)) : q.options;
+  // A thread question with post_text gets the same block (Thread.tsx draws it the same way).
+  const threadDraft = q.kind === "thread" && threadQuestionHasDraft(q.thread);
+  const options = githubDraft ? q.options.filter((o) => !isPostOption(o)) : threadDraft ? q.options.filter((o) => !isThreadPostOption(o)) : q.options;
   const send = async (text: string) => {
     if (sending.current) return false;
     sending.current = true;
@@ -223,6 +225,19 @@ function OpenQuestionBox({ q, a, onDone }: { q: TopicQuestion; a: Answerers; onD
               sending.current = true;
               a.onAnswerDecision(q.decision, choice, toBot);
               onDone(isDraftChoice(choice) && choice.action === "send" ? choice.text : "Don't post", to);
+            }}
+          />
+        </>
+      ) : threadDraft && q.thread ? (
+        <>
+          <PostApprovalBlock answersComment={q.answers_comment} />
+          <GithubDraftBlock
+            decision={threadQuestionDraft(q.thread)}
+            onAnswer={(choice) => {
+              const words = threadPostAnswer(choice);
+              void send(words).then((ok) => {
+                if (ok) onDone(isDraftChoice(choice) && choice.action === "decline" ? "Don't post" : "Post", to);
+              });
             }}
           />
         </>

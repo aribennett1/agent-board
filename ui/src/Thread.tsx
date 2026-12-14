@@ -1,11 +1,15 @@
 import { useRef, useState } from "react";
-import type { Ask, ThreadEntry } from "./data/types";
+import type { Ask, ReplyQuestion, ThreadEntry } from "./data/types";
 import { openThreadQuestions, statusText } from "./convoModel";
 import { NoteBox, whenLabel as when } from "./ItemExpand";
 import { Markdown } from "./markdown";
 import { AlreadyDecidedBanner, PostApprovalBlock } from "./PostApprovalBlock";
+import { GithubDraftBlock, isThreadPostOption, threadPostAnswer, threadQuestionDraft, threadQuestionHasDraft } from "./GithubDraft";
 import { Checks, type CheckStatus } from "./Checks";
 import { isCardVideo } from "./DecisionCard";
+import { threadPostWords } from "./cardLifecycle";
+
+const threadOptions = (q: ReplyQuestion) => q.options.filter((o) => !threadQuestionHasDraft(q) || !isThreadPostOption(o));
 
 // The reply thread on one item: the owner's notes from this browser and Assistant's replies (ab reply), oldest first.
 // A reply can carry a question with one-click answers; an answer goes to Assistant like any note on the item.
@@ -96,7 +100,7 @@ export function Thread({
     try {
       ok = await onSend(`Answer to "${q.text}": ${label}`);
       if (ok) {
-        rememberMyNote(itemKey, { at: new Date().toISOString(), text: label, reply: q.id });
+        rememberMyNote(itemKey, { at: new Date().toISOString(), text: threadPostWords(label).words, reply: q.id });
         setTick((n) => n + 1);
       }
     } finally {
@@ -144,14 +148,21 @@ export function Thread({
                   ) : (
                     <>
                       <AlreadyDecidedBanner decided={x.t.question.already_decided} />
-                      <PostApprovalBlock answersComment={x.t.question.answers_comment} postText={x.t.question.post_text} />
-                      <div className="quick-actions" role="group" aria-label={x.t.question.text}>
-                        {x.t.question.options.map((o) => (
+                      {threadQuestionHasDraft(x.t.question) ? (
+                        <>
+                          <PostApprovalBlock answersComment={x.t.question.answers_comment} />
+                          <GithubDraftBlock decision={threadQuestionDraft(x.t.question)} onAnswer={(pick) => void answer(x.t, threadPostAnswer(pick))} />
+                        </>
+                      ) : (
+                        <PostApprovalBlock answersComment={x.t.question.answers_comment} postText={x.t.question.post_text} />
+                      )}
+                      {threadOptions(x.t.question).length > 0 && <div className="quick-actions" role="group" aria-label={x.t.question.text}>
+                        {threadOptions(x.t.question).map((o) => (
                           <button key={o.id} type="button" className="btn small" disabled={busyQ === x.t.question!.id} onClick={() => void answer(x.t, o.label)}>
                             {o.label}
                           </button>
                         ))}
-                      </div>
+                      </div>}
                       <NoteBox draftKey={`${itemKey}#${x.t.question.id}`} label="Or answer in your own words" button="Send to assistant" onSend={(t) => answer(x.t, t)} />
                     </>
                   )}

@@ -84,6 +84,16 @@ function turnOfSettled(c: Json, b: Json): EricsTurn {
 export const ericsTurn = (d: Json, b: Json): EricsTurn => turnOfSettled(settledCard(d, arr(b.asks)), b);
 export const onEricsTurn = (d: Json, b: Json): boolean => ericsTurn(d, b).open;
 
+/**
+ * Whether a card is still open work: on Eric's turn, or held with the bot by his note. An answered, settled (every finding answered),
+ * posted, stale or superseded card is not. ab's duplicate_question check asks this too, so an answered card never blocks a new one
+ * while Home treats it as answered (Engineer's -v3 rebuild of engineer-prc-2360-4918644217, Dec 14 2026).
+ */
+export function cardStillOpen(d: Json, b: Json): boolean {
+  const t = ericsTurn(d, b);
+  return t.open || (!t.open && t.held);
+}
+
 /** A topic still has a card or a PR/ticket item; leftover asks for a card that left the board do not count. */
 function topicHasItem(t: Topic, knownIds: Set<string>): boolean {
   return t.keys.some((k) => (k.startsWith('decision:') ? knownIds.has(k.slice('decision:'.length)) : true));

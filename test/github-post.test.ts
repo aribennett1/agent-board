@@ -488,3 +488,21 @@ test('a +1 of his already on the comment is adopted: nothing is posted, and a sk
   await setup({ card: { ...thumbsCard(), answer: { answer: 'skip', answer_label: 'Skip', answered_by: 'app', answered_at: '2026-12-14T19:48:07.756Z' } }, gh: s as any }).sweepNotDue();
   assert.equal(s.calls.length, 0);
 });
+
+test('Post from the thread question post block posts the text Eric left in the field, even when no option is labelled Post, and records his answer as Post', async () => {
+  const e = setupQ({ q: question({ options: [{ id: 'o1', label: 'Post the reply only' }, { id: 'o2', label: 'Hold for now' }] }) });
+  assert.equal((await e.answer('Post\nEric rewrote the pushback.')).status, 200);
+  const posts = e.g.posts();
+  assert.equal(posts.length, 1);
+  assert.ok(posts[0].args.includes('repos/ROWSHR/rows-backend/pulls/1917/comments/5551/replies'));
+  assert.deepEqual(JSON.parse(posts[0].input!), { body: 'Eric rewrote the pushback.' });
+  assert.equal(e.qNow().posted.text, 'Eric rewrote the pushback.');
+  assert.ok(e.stored().asks.some((a: Json) => a.reply_to === 'post-the-pushback-q1' && a.text === 'Post'), 'the answer is recorded as Post');
+  assert.equal(e.bot.length, 0, 'no bot is woken');
+});
+
+test("Don't post from the thread question post block posts nothing", async () => {
+  const e = setupQ();
+  assert.equal((await e.answer("Don't post")).status, 200);
+  assert.equal(e.g.posts().length, 0);
+});

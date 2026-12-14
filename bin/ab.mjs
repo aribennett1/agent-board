@@ -362,7 +362,7 @@ import { applyQuietSwap, quietSwapText } from "../src/quiet-swap.ts";
 import { contextInBodyError, missingContext, missingContextError, recoverBoardContext, splitBoardContext } from "../src/comment-context.ts";
 import { carryDeclined, declinedForPr, declinedOf } from "../src/declined.ts";
 import { healAnswers, recordResponse } from "../src/answered.ts";
-import { clearNote, NOT_RELEVANT_REASON, githubDraftOf, threadAnswerOf, threadQuestionById, isRevise, isStatement, reaskItem, retireAnswerAsks, reviseAskId, carryItem, reopenForEric, replyStatusError, sentOutReplyError } from "../src/card-lifecycle.ts";
+import { clearNote, NOT_RELEVANT_REASON, githubDraftOf, threadAnswerOf, threadPostWords, threadQuestionById, isRevise, isStatement, reaskItem, retireAnswerAsks, reviseAskId, carryItem, reopenForEric, replyStatusError, sentOutReplyError } from "../src/card-lifecycle.ts";
 import { relatedForSupersede } from "../src/pr-comment-card.ts";
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
 import { backfillAnswers, closeReview, declinedHit, dismissCardRows, hiddenPendingRows, hydrateRows, isDeclinedRow, clearFailedPostOnReanchor, keepsApproved, migrateCards, rowVisibility, rowVisibilityLabel } from "../src/review-rows.ts";
@@ -393,7 +393,7 @@ import { FIX_SHA_RE, fixReplyError } from "../src/fix-claim.ts";
 import { hiddenCardIds } from "../src/notice-card-ids.ts";
 import { ciStatusOnly, CI_STATUS_MESSAGE } from "../src/ci-status-notice.ts";
 import { PUSH_CARD_USAGE, runPushCard } from "../src/push-card.ts";
-import { ericsTurn, onEricsTurn } from "../src/board-view.ts";
+import { cardStillOpen, ericsTurn, onEricsTurn } from "../src/board-view.ts";
 import { BUILD_KINDS, buildCard, cardSchema, slackDraftCard, undoHunksOf } from "../src/card-builders.ts";
 import { TERMINAL_TAIL, isUndoPassCard, UNDO_PASS_YES } from "../src/card-lifecycle.ts";
 
@@ -742,7 +742,8 @@ function askOfBase(p, b) {
     const a = { id: p.message_id, at: p.sent_at ?? new Date().toISOString(), item_key: key, label: short(p.item_title) || key, kind: "note", text: short(p.text) };
     if (nonBlank(p.item_link)) a.link = p.item_link;
     const q = threadAnswerOf(b, key, a.text);
-    if (q) Object.assign(a, { kind: "answer", reply_to: q.question.id, text: q.answer });
+    // The thread's Post block answers 'Post\n<edited text>': the answer is "Post"; the text went to the poster (src/github-post.ts).
+    if (q) Object.assign(a, { kind: "answer", reply_to: q.question.id, text: threadPostWords(q.answer).words });
     return a;
   }
   if (p.event === "decision.answered" || p.event === "decision.clarify" || p.event === "decision.not_relevant") {
@@ -1032,10 +1033,11 @@ function refuseIdenticalResubmit(cmdName, bot, d) {
 // The same question from the same bot on the same PR or ticket under a new id: terminal (src/duplicate-question.ts). A re-raise of an existing id is not a new id.
 function refuseDuplicateQuestion(cmdName, bot, d) {
   if (LEGACY_STRIKES || typeof d.id !== "string") return;
-  let cards = [];
-  try { const f = boardIO().load(); cards = "b" in f ? (f.b.decisions ?? []) : []; } catch { return; }
+  let cards = [], board = {};
+  try { const f = boardIO().load(); board = "b" in f ? f.b : {}; cards = board.decisions ?? []; } catch { return; }
   if (cards.some((c) => c?.id === d.id)) return;
-  const dup = duplicateQuestion(cards, d, bot);
+  // Only a card still open, by the rule Home uses (cardStillOpen), blocks a new one: an answered card does not.
+  const dup = duplicateQuestion(cards, d, bot, (c) => cardStillOpen(c, board));
   if (dup) dieRefuse(4, "duplicate_question: " + cmdName + " " + d.id + " asks the same question as your " + dup.state + " card " + dup.id + " on " + d.group + ". " + TERMINAL_TAIL, "duplicate_question");
 }
 
@@ -1975,6 +1977,11 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (supersedes !== undefined && (question === undefined || !nonBlank(supersedes))) die(2, "reply: --supersedes <question-id,...> needs --question");
   const bulk = bulkProblems(options.map((label) => ({ label })));
   if (bulk.length) die(2, "reply: " + bulk[0]);
+  // A thread question with post_text gets the app's GitHub post block (editable text, Post, Don't post), so a made-up "Post ..." option
+  // would hand Eric the comment outside that card (Engineer's "Post the reply only" on #2360, Dec 14 2026 2:42-2:49 PM ET).
+  if (question !== undefined && typeof parsedPostText === "string" && parsedPostText.trim() && options.some((label) => /^\s*post\b/i.test(label))) {
+    dieRefuse(2, "reply: a question with --post-text must not offer an option starting with \"Post\". Give --post-text plus --answers-comment only, with options that are not about posting: the app draws the editable text with Post and Don't post itself.", "post_option");
+  }
   if (image !== undefined && !fs.existsSync(image)) die(2, "reply: image not found: " + image);
   if (image !== undefined && !/\.(png|jpe?g|gif|webp|svg)$/i.test(image)) die(2, "reply: image must be png, jpg, gif, webp or svg");
   const peek = load(true).b;
