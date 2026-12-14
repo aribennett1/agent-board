@@ -167,10 +167,13 @@ export type BlockerRef = { repo: string; number: number; prLink: string; kind: s
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 
 /** `engineer-prc-<pr>-blk-<blocker>-<sha7>`; a failed check adds its check name. */
+/** What every head's placeholder id for one PR and blocker kind starts with (failed checks add their check name after it). */
+const blockerPlaceholderPrefix = (number: number, kind: string): string => 'engineer-prc-' + number + '-blk-' + slug(kind) + '-';
+
 export function blockerPlaceholderId(b: Pick<BlockerRef, 'number' | 'kind' | 'ext_id' | 'sha'>): string {
   // Several checks can fail on one head: the check name (tail of the ext id) tells them apart.
   const thread = b.kind === 'failed_check' ? `-${slug(b.ext_id.split(':').pop() ?? '')}` : '';
-  return `engineer-prc-${b.number}-blk-${slug(b.kind)}${thread}-${slug(short(b.sha))}`;
+  return `${blockerPlaceholderPrefix(b.number, b.kind).slice(0, -1)}${thread}-${slug(short(b.sha))}`;
 }
 const short = (sha: string) => sha.slice(0, 7);
 
@@ -205,4 +208,16 @@ export function closeBlockerPlaceholder(db: DatabaseSync, cardId: string, now: D
   const d = loadDecisions(db).find((x) => x.id === cardId);
   if (!d || !isStatement(d) || d.answer || d.superseded_by) return false;
   return settleCards(db, [cardId], { answer: 'Cleared: this blocker is gone.' }, now).length > 0;
+}
+
+/**
+ * The PR's head moved: close its untouched placeholders of this blocker kind for older heads (not the current head's, never one Engineer
+ * re-raised or Eric answered), noting the new head. Returns the closed ids. Engineer used to close these by hand: 79 "older head X is
+ * superseded" statements on Dec 14 2026 between 12:09 and 2:05 PM ET.
+ */
+export function supersedeOlderBlockerPlaceholders(db: DatabaseSync, number: number, kind: string, headSha: string, now: Date): string[] {
+  const prefix = blockerPlaceholderPrefix(number, kind);
+  const current = blockerPlaceholderId({ number, kind, ext_id: headSha + ':' + kind, sha: headSha });
+  const old = loadDecisions(db).filter((d) => typeof d.id === 'string' && d.id.startsWith(prefix) && d.id !== current && isStatement(d) && !d.answer && !d.superseded_by).map((d) => d.id as string);
+  return old.length ? settleCards(db, old, { answer: 'Not needed: superseded by ' + short(headSha) + '.' }, now) : [];
 }

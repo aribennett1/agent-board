@@ -313,6 +313,13 @@ export const DISPATCH_INSTRUCTION = `Work the board's scripts could not finish o
 
 type Due = { w: WorkItem; entry: WakeEntry; reason: string; /** The pr-watch row this wake covers: marked sent once the wake is accepted, so pr-watch never wakes it a second time. */ pending?: { pr: string; kind: string; ext_id: string } };
 
+/**
+ * The dedup state of a dispatch: the item's own state (workStateHash: kind, head, blocker detail) and the try, capped at 2. Unchanged work is
+ * handed over once and re-handed once; a later try on the same state is not sent (wakeBot suppresses it, which counts as handed over, so the
+ * attempts still run out and the item escalates). A try per attempt used to re-wake the owner about work that had not moved (Eric, Dec 14 2026).
+ */
+const dispatchState = (w: WorkItem): string => `work:${workStateHash(w)}:${Math.min(w.attempts + 1, 2)}`;
+
 /** One wake for every due item of one owner (one PR's blockers, or one review request), deduped per item, head and attempt. */
 async function dispatch(db: DatabaseSync, due: Due[], send: WorkSend | undefined, at: string, instruction = DISPATCH_INSTRUCTION): Promise<string[]> {
   const owner = due[0]?.w.owner;
@@ -323,7 +330,7 @@ async function dispatch(db: DatabaseSync, due: Due[], send: WorkSend | undefined
   const payload = { event: 'work.dispatch', to_bot: owner, text, instruction, read_more: `ab context --bot ${owner}` };
   let ok = false;
   try {
-    ok = await wakeBot({ db, kind: 'act', bot: owner.toLowerCase(), items: due.map(({ w, entry }) => ({ ...entry, state: `work:${w.sha ?? ''}:${attemptOf(w)}` })), send, payload, task: 'work-ledger', at, refs: due.map((d) => d.w.id),
+    ok = await wakeBot({ db, kind: 'act', bot: owner.toLowerCase(), items: due.map(({ w, entry }) => ({ ...entry, state: dispatchState(w) })), send, payload, task: 'work-ledger', at, refs: due.map((d) => d.w.id),
       okLine: `work-ledger: dispatched ${owner} on ${due.map((d) => `${d.w.id} (${d.reason}, ${attemptOf(d.w)}/${MAX_DISPATCHES})`).join(', ')}`, failLine: `work-ledger: ${owner}'s webhook did not accept ${due.map((d) => d.w.id).join(', ')}` });
   } catch (e) { console.error(`work-ledger: dispatch of ${due.map((d) => d.w.id).join(', ')} failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`); }
   if (ok) for (const { pending } of due) if (pending) { try { db.prepare("UPDATE pr_watch_seen SET sent_at = ?, delivery = 'sent' WHERE pr = ? AND kind = ? AND ext_id = ? AND sent_at IS NULL").run(at, pending.pr, pending.kind, pending.ext_id); } catch { /* no pr-watch table: nothing to mark */ } }

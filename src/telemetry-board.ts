@@ -276,7 +276,7 @@ export type { TelemetryEvent };
  * Wake dedup outcomes (src/bot-wake.ts wakeBot): delivered (a webhook call, so a bot turn may follow), suppressed (nothing new: no webhook, no model call)
  * or in_flight (another worker is sending the same wake). One event per wake; the state keys tie it to later turns (turn.wake_link) and outcomes.
  */
-export function wakeKeyEvent(kind: 'wake.delivered' | 'wake.suppressed' | 'wake.in_flight', f: { bot: string; task: string; kind: string; at: string; keys: { key: string; subject: string; sha: string | null; version: string }[] }): void {
+export function wakeKeyEvent(kind: 'wake.delivered' | 'wake.suppressed' | 'wake.in_flight' | 'wake.coalesced', f: { bot: string; task: string; kind: string; at: string; keys: { key: string; subject: string; sha: string | null; version: string }[] }): void {
   safe(() => {
     const a = attribute({ refs: f.keys.map((k) => k.subject) });
     emit({

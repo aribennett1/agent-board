@@ -19,6 +19,8 @@ import { tiedCardsOf } from './my-pr-inputs.ts';
 
 type Json = Record<string, any>;
 
+/** Appended to a missing_approvals snippet when the gate comment predates the head; not part of the blocker's state (src/pr-watch.ts wake items). */
+export const GATE_STALE_NOTE = ' (the gate has not re-run since the last push)';
 export const BLOCKER_KINDS = ['conflict', 'base_behind', 'missing_approvals', 'resolved_unfixed', 'stuck_draft'] as const;
 export type BlockerKind = (typeof BLOCKER_KINDS)[number];
 export const isBlockerKind = (k: unknown): k is BlockerKind => (BLOCKER_KINDS as readonly unknown[]).includes(k);
@@ -62,7 +64,7 @@ export function githubBlockers(data: Json, repo: string, n: number): Blocker[] {
     if (g && !g.met) {
       const missing = g.items.filter((i) => !i.ok && (i.kind === 'approvals' || i.kind === 'required'));
       if (missing.length) {
-        const stale = g.stale ? ' (the gate has not re-run since the last push)' : '';
+        const stale = g.stale ? GATE_STALE_NOTE : '';
         out.push({ kind: 'missing_approvals', ext_id: `${sha}:missing_approvals`, snippet: `review gate (Tier ${g.tier}): ${missing.map((i) => i.text.replace(/`/g, '')).join('; ')}${stale}`, url: link, path: null, line: null });
       }
     }

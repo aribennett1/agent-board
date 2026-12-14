@@ -6,7 +6,8 @@ import { tx } from './board.ts';
 import { recordEvent } from './ticket-events.ts';
 import { clearNotices, postNotice, NOTICE_TAIL } from './notices.ts';
 import { reportFailure, reportWakeFailure } from './failure-hook.ts';
-import { withWake, type WakeItem, type WakeKind } from './wake-kind.ts';
+import { wakeHeader, withWake, type WakeItem, type WakeKind } from './wake-kind.ts';
+import { slimPayload } from './context.ts';
 import { hasWakeLink, pausedBot } from './routing.ts';
 import { unprovableKeys, unprovableReason } from './item-keys.ts';
 import { wakeKeyEvent } from './telemetry-board.ts';
@@ -252,7 +253,10 @@ export async function wakeBot<P extends Record<string, any>>(a: WakeBotArgs<P>):
   }));
   const db = a.db;
   const bot = String(a.payload.to_bot ?? a.bot);
-  if (!db || DEDUP_EXEMPT_TASKS.has(a.task) || !a.items.length) return sendWake({ ...a, payload, targets, kind: a.kind });
+  if (!db || DEDUP_EXEMPT_TASKS.has(a.task) || !a.items.length) {
+    if (db && holdWake(db, { ...a, payload, targets, kind: a.kind }, bot, [])) return true;
+    return sendWake({ ...a, payload, targets, kind: a.kind });
+  }
   const keys = a.items.map((e) => wakeStateKey(bot, a.task, e));
   const gate = claimWake(db, keys, a.at);
   if (gate.verdict !== 'send') {
@@ -263,6 +267,8 @@ export async function wakeBot<P extends Record<string, any>>(a: WakeBotArgs<P>):
     console.log(`${a.task}: ${gate.verdict === 'delivered' ? 'not waking' : 'already waking'} ${bot}: nothing new since the last wake (${keys.length} item(s))`);
     return gate.verdict === 'delivered';
   }
+  // A burst: the keys stay claimed (a watcher's next tick sees 'already waking') until flushHeldWakes sends the held wake and marks them delivered.
+  if (holdWake(db, { ...a, payload, targets, kind: a.kind }, bot, keys)) return true;
   let ok = false;
   try {
     ok = await sendWake({ ...a, payload, targets, kind: a.kind });
@@ -287,10 +293,21 @@ export type WakeStateKey = { key: string; bot: string; subject: string; sha: str
 
 const h16 = (x: unknown): string => createHash('sha256').update(JSON.stringify(x)).digest('hex').slice(0, 32);
 
+/**
+ * Items whose state does not move with the PR head: a comment or review (its id is its identity) and the review-gate blockers (their state is
+ * the blocker text, e.g. which approvals are missing). A new commit alone does not make them new: they dedup on bot + subject without the head
+ * SHA + trigger + state, for DEDUP_TTL_MS. Every push used to re-wake Engineer about the same missing approvals (82 of 181 pr-watch wakes were
+ * only that, Dec 13-14 2026) and about every still-unanswered comment (Eric, Dec 14 2026 1:57 PM ET: "no unneeded wakes").
+ */
+export const SHA_FREE_KINDS: ReadonlySet<string> = new Set(['comment', 'review', 'missing_approvals', 'resolved_unfixed']);
+const SHA_RE = /\b[0-9a-f]{40}\b/g;
+
 export function wakeStateKey(bot: string, task: string, e: WakeEntry): WakeStateKey {
   const b = bot.toLowerCase();
-  const subject = e.pr ? `${e.pr}|${e.key}` : e.key;
-  const sha = e.sha ?? null;
+  const shaFree = SHA_FREE_KINDS.has(e.kind);
+  const raw = e.pr ? e.pr + '|' + e.key : e.key;
+  const subject = shaFree ? raw.replace(SHA_RE, '') : raw;
+  const sha = shaFree ? null : e.sha ?? null;
   const version = h16([e.kind ?? null, e.comment_id ?? null, uniq(e.ask_ids ?? []), e.state ?? null]).slice(0, 16);
   return { key: h16([b, subject, sha, task, version]), bot: b, subject, sha, trigger: task, version };
 }
@@ -333,6 +350,103 @@ function settleClaims(db: DatabaseSync, keys: WakeStateKey[], prev: Map<string, 
       else db.prepare('UPDATE wake_state_keys SET state = ?, updated_at = ? WHERE state_key = ?').run(p.state, p.updated_at, k.key);
     }
   });
+}
+
+// Wake bursts (Eric, Dec 14 2026 1:57 PM ET: "no unneeded wakes"). A wake to a bot within coalesceMs() of the last wake it was delivered, or
+// while another wake to it is already held, is held in wake_outbox (state 'held'). flushHeldWakes sends every held wake of that bot as ONE
+// webhook call once the window ends. Engineer was handed 107 wakes within a minute of the one before on Dec 13-14 2026, each a full turn
+// re-reading its context. Eric's own actions never wait: his answers go out through the answer forward (src/ui-routes.ts), and Nudge is exempt.
+export const COALESCE_EXEMPT_TASKS = new Set(['board-nudge', 'resource-watch']);
+/** The burst window (AB_WAKE_COALESCE_MS, default 3 minutes); 0 turns holding off, the default under a test runner so a test that sends twice sees two webhooks. */
+export const coalesceMs = (env: NodeJS.ProcessEnv = process.env): number => {
+  const v = Number(env.AB_WAKE_COALESCE_MS ?? (env.NODE_TEST_CONTEXT ? 0 : 180_000));
+  return Number.isFinite(v) && v > 0 ? v : 0;
+};
+
+const lastDeliveredMs = (db: DatabaseSync, bot: string): number => {
+  const r = db.prepare("SELECT max(completed_at) AS at FROM wake_outbox WHERE lower(bot) = ? AND state = 'completed'").get(bot.toLowerCase()) as { at: string | null } | undefined;
+  return r?.at ? Date.parse(r.at) : 0;
+};
+
+/**
+ * Holds a wake that lands inside its bot's burst window (see above) and returns true; returns false when it should go out now. The held row
+ * keeps everything a send needs (payload, targets, refs) plus the dedup keys it claimed, so the flush marks them delivered.
+ */
+function holdWake<P>(db: DatabaseSync, a: WakeAttempt<P>, bot: string, keys: WakeStateKey[]): boolean {
+  const win = coalesceMs();
+  const b = bot.toLowerCase();
+  if (!win || COALESCE_EXEMPT_TASKS.has(a.task) || pausedBot(db, bot)) return false;
+  const held = !!db.prepare("SELECT 1 FROM wake_outbox WHERE lower(bot) = ? AND state = 'held' AND completed_at IS NULL LIMIT 1").get(b);
+  if (!held && Date.parse(a.at) - lastDeliveredMs(db, b) >= win) return false;
+  const key = a.idempotencyKey ?? idemKey(a);
+  const refs = JSON.stringify(a.refs), targets = a.targets ? JSON.stringify(a.targets) : null, body = JSON.stringify(a.payload), sk = JSON.stringify(keys.map((k) => k.key));
+  const ok = tx(db, () => {
+    const open = db.prepare('SELECT id, state FROM wake_outbox WHERE idem_key = ? AND completed_at IS NULL').get(key) as { id: number; state: string } | undefined;
+    if (open && open.state !== 'held') return false; // already sending, failed or paused: its own path finishes it
+    if (open) db.prepare('UPDATE wake_outbox SET refs = ?, targets = ?, payload = ?, state_keys = ?, updated_at = ? WHERE id = ?').run(refs, targets, body, sk, a.at, open.id);
+    else db.prepare("INSERT INTO wake_outbox (idem_key, task, bot, kind, refs, targets, payload, state, attempts, last_error, created_at, updated_at, state_keys) VALUES (?, ?, ?, ?, ?, ?, ?, 'held', 0, 'held: coalescing a burst', ?, ?, ?)")
+      .run(key, a.task, b, a.kind ?? null, refs, targets, body, a.at, a.at, sk);
+    return true;
+  });
+  if (!ok) return false;
+  wakeKeyEvent('wake.coalesced', { bot: b, task: a.task, kind: a.kind ?? 'act', at: a.at, keys });
+  console.log(a.task + ': holding the wake to ' + b + ' (another went out under ' + Math.round(win / 1000) + 's ago); it goes out with any others as one wake');
+  return true;
+}
+
+type HeldRow = { id: number; idem_key: string; task: string; bot: string; kind: WakeKind | null; refs: string; targets: string | null; payload: string | null; state_keys: string | null };
+
+/**
+ * Sends each bot's held wakes once its burst window has ended: one wake as it was, or several as one 'wake.batch' (the union of their items
+ * under one header, each original in 'wakes'). A held wake whose refs a later held wake of the same task carries is folded into it (a watcher
+ * re-sends its whole pending list). A failed send stays in the outbox as 'failed' for retryFailedWakes. Returns how many webhook calls it made.
+ */
+export async function flushHeldWakes(db: DatabaseSync, at: string, opts: { send?: (payload: Record<string, unknown>) => Promise<boolean>; envFile?: string } = {}): Promise<number> {
+  const rows = db.prepare("SELECT id, idem_key, task, bot, kind, refs, targets, payload, state_keys FROM wake_outbox WHERE state = 'held' AND completed_at IS NULL ORDER BY id").all() as HeldRow[];
+  if (!rows.length) return 0;
+  const win = coalesceMs(), now = Date.parse(at);
+  const send = opts.send ?? makeBotSend(db, { envFile: opts.envFile, allowDefaultFor: 'Grok Bot' });
+  const byBot = new Map<string, HeldRow[]>();
+  for (const r of rows) byBot.set(r.bot.toLowerCase(), [...(byBot.get(r.bot.toLowerCase()) ?? []), r]);
+  let calls = 0;
+  for (const [b, list] of byBot) {
+    if (pausedBot(db, b) || (win && now - lastDeliveredMs(db, b) < win)) continue;
+    const refsOf = (r: HeldRow) => JSON.parse(r.refs) as string[];
+    const live = list.filter((r, i) => r.payload && !list.slice(i + 1).some((l) => l.task === r.task && refsOf(r).every((x) => refsOf(l).includes(x))));
+    const keys = list.flatMap((r) => (r.state_keys ? JSON.parse(r.state_keys) as string[] : []));
+    const close = (d: DatabaseSync, ids: number[], why: string) => {
+      const up = d.prepare("UPDATE wake_outbox SET state = 'coalesced', completed_at = ?, updated_at = ?, payload = NULL, last_error = ? WHERE id = ? AND state = 'held'");
+      for (const id of ids) up.run(at, at, why, id);
+    };
+    const onDelivered = (d: DatabaseSync) => { const up = d.prepare("UPDATE wake_state_keys SET state = 'delivered', updated_at = ? WHERE state_key = ?"); for (const k of keys) up.run(at, k); };
+    if (!live.length) { close(db, list.map((r) => r.id), 'coalesced: nothing left to send'); continue; }
+    const one = live.length === 1 ? live[0] : null;
+    close(db, list.filter((r) => r !== one).map((r) => r.id), 'coalesced into the next wake to ' + b);
+    const payloads = live.map((r) => JSON.parse(r.payload!) as Record<string, any>);
+    const targets = live.flatMap((r) => (r.targets ? JSON.parse(r.targets) as WakeTarget[] : []));
+    const refs = uniq(live.flatMap(refsOf));
+    if (one) {
+      calls++;
+      await sendWake({ db, send, payload: payloads[0], task: one.task, bot: one.bot, at, kind: one.kind ?? undefined, refs: refsOf(one), targets: one.targets ? targets : undefined,
+        idempotencyKey: one.idem_key, onDelivered, okLine: 'wake-coalesce: sent the held ' + one.task + ' wake to ' + b, failLine: 'wake-coalesce: the held ' + one.task + ' wake to ' + b + ' was not accepted; the outbox retries it' });
+      continue;
+    }
+    const kind: WakeKind = live.some((r) => (r.kind ?? 'act') === 'act') ? 'act' : 'fyi';
+    const items = [...new Map(payloads.flatMap((p) => (Array.isArray(p.items) ? p.items as WakeItem[] : [])).map((i) => [i.key, i] as const)).values()];
+    const toBot = payloads.find((p) => typeof p.to_bot === 'string')?.to_bot ?? b;
+    const payload = {
+      event: 'wake.batch', to_bot: toBot, wake: kind, items,
+      instruction: wakeHeader(kind, items) + '\n\n' + payloads.length + ' board events for you came within ' + Math.round(win / 60_000) + ' minutes of each other, so they arrive as this one wake. Each is in "wakes", as it would have come alone.',
+      wakes: payloads.map((p) => slimPayload(p, null)),
+      read_more: 'ab context --bot ' + toBot,
+    };
+    calls++;
+    await sendWake({ db, send, payload, task: 'wake-coalesce', bot: b, at, kind, refs, targets: targets.length ? targets : undefined,
+      idempotencyKey: 'coalesced:' + createHash('sha256').update(live.map((r) => r.id).join(',')).digest('hex').slice(0, 24),
+      onDelivered, okLine: 'wake-coalesce: woke ' + b + ' once for ' + live.length + ' held wakes (' + uniq(live.map((r) => r.task)).join(', ') + ')',
+      failLine: 'wake-coalesce: ' + b + "'s webhook did not accept " + live.length + ' held wakes; the outbox retries them as one' });
+  }
+  return calls;
 }
 
 /** A queued or retried wake whose PR item was since delivered at a different head SHA is stale: drop it rather than wake about an old commit. */

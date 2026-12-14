@@ -94,4 +94,5 @@ export function migrateWake(db: DatabaseSync) {
   for (const c of ['bot', 'session_id']) add('context_reads', c, 'TEXT'); // who made each read (src/context-reads.ts)
   add('bot_wake_log', 'kind', 'TEXT');
   add('wake_outbox', 'payload', 'TEXT');
+  add('wake_outbox', 'state_keys', 'TEXT'); // a held wake's claimed dedup keys (src/bot-wake.ts holdWake)
 }

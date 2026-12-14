@@ -13,7 +13,7 @@ import { boardVersion } from './version.ts';
 import { recordDeploy } from './deploy-record.ts';
 import { startFeedTimer } from './feed.ts';
 import { makeRewakeSend, startRewakeTimer } from './rewake.ts';
-import { completeAckedWakes, retryFailedWakes } from './bot-wake.ts';
+import { completeAckedWakes, flushHeldWakes, retryFailedWakes } from './bot-wake.ts';
 import { makePrWatchSend, startPrWatchTimer } from './pr-watch.ts';
 import { makeReviewPushSend, startReviewPushTimer } from './review-push-watch.ts';
 import { makePrOpenedSend, startPrOpenedTimer } from './pr-opened-watch.ts';
@@ -231,6 +231,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   startPoller('wake-outbox-retry', async () => {
     const now = new Date();
     await retryFailedWakes(db, now.toISOString(), { envFile, missing: outboxMissing });
+    // Wakes held as part of a burst go out as one per bot once its window ends (src/bot-wake.ts holdWake).
+    await flushHeldWakes(db, now.toISOString(), { envFile });
   }, 15_000);
   // Answers with no bot reply after 30 minutes: one re-wake of that bot, and a notification for Eric (src/rewake.ts).
   startRewakeTimer(db, makeRewakeSend(db, { envFile }));

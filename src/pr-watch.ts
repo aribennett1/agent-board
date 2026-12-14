@@ -3,9 +3,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { lifecycle } from './telemetry-flow.ts';
 import { fileURLToPath } from 'node:url';
 import type { DeliverOpts } from './deliver.ts';
-import { etTime, makeBotSend, NOTICE_TAIL, wakeBot, withWake, type WakeEntry } from './bot-wake.ts';
-import { blockerPlaceholderId, closeBlockerPlaceholder, commentCovered, commentIdOf, commentKey, ensureBlockerPlaceholder, ensurePlaceholder, namesComment, placeholderIdFor } from './pr-comment-card.ts';
+import { etTime, makeBotSend, NOTICE_TAIL, SHA_FREE_KINDS, wakeBot, withWake, type WakeEntry } from './bot-wake.ts';
+import { blockerPlaceholderId, closeBlockerPlaceholder, supersedeOlderBlockerPlaceholders, commentCovered, commentIdOf, commentKey, ensureBlockerPlaceholder, ensurePlaceholder, namesComment, placeholderIdFor } from './pr-comment-card.ts';
 import { commentHasProof, commentProofAfter, endTarget, type WakeTargetRow } from './rewake.ts';
+import { recordCompletion } from './completion.ts';
 import { tx } from './board.ts';
 import { postNotice } from './notices.ts';
 import { loadAttentionConfig, loadDbPath } from './config.ts';
@@ -15,7 +16,7 @@ import { prWatchFound, wakeEvent, wakesAboutToClose } from './telemetry-board.ts
 import { errText, getLastRateRemaining, ghProbe, ghRun, ghWrite, retryTransientRead, startAdaptivePoller, startPoller, TRANSIENT_NET } from './gh.ts';
 import { reportFailure } from './failure-hook.ts';
 import { AUTHOR, TAKEN_OVER_AUTHORS, TAKEN_OVER_REPO } from './pr-authors.ts';
-import { BLOCKER_KINDS, FYI_BLOCKERS, githubBlockers, isBlockerKind, stuckDraftOf, type BlockerKind } from './pr-blockers.ts';
+import { BLOCKER_KINDS, FYI_BLOCKERS, GATE_STALE_NOTE, githubBlockers, isBlockerKind, stuckDraftOf, type BlockerKind } from './pr-blockers.ts';
 import { checkItemKey, checkNameFromKey, itemKey as makeItemKey, unprovableKeys } from './item-keys.ts';
 import { checksRunning, CI_HOLD_CAP_MS, contextsOf, failedAtHead, isPassed } from './ci-checks.ts';
 import { reconcilePrWork, workDue, type PrWorkDeps } from './work-ledger.ts';
@@ -92,6 +93,26 @@ function blockerRef(repo: string, number: number, prLink: string, f: { kind: Kin
 
 /** The wake-target item key of a merge blocker row (failed checks keep their existing `chk:` key). */
 const blockerItemKey = (pr: string, kind: string, extId: string) => makeItemKey('blk', `${pr.replace('#', '/')}:${kind}:${extId}`);
+
+/**
+ * A PR's head moved and a review-gate blocker (SHA_FREE_KINDS: its state is not the head) showed up at the new head: the same blocker's items
+ * for older heads are closed, never woken. Their untouched placeholder cards are settled "superseded by <head>", their waiting wake targets are
+ * closed with a not_needed completion, so only the current head's item can wake Engineer (Eric, Dec 14 2026: Engineer was closing these by hand).
+ */
+export function supersedeOlderHeads(db: DatabaseSync, pr: string, kind: string, headSha: string, now: Date): number {
+  if (!SHA_FREE_KINDS.has(kind) || !headSha) return 0;
+  const at = now.toISOString(), note = 'superseded by ' + headSha.slice(0, 7);
+  const prefix = blockerItemKey(pr, kind, '');
+  const targets = (db.prepare("SELECT key, kind, bot, item_key, label, link, ask_ids, notification_id FROM wake_targets WHERE state = 'waiting' AND substr(item_key, 1, ?) = ? AND instr(item_key, ?) = 0")
+    .all(prefix.length, prefix, headSha) as Pick<WakeTargetRow, 'key' | 'kind' | 'bot' | 'item_key' | 'label' | 'link' | 'ask_ids' | 'notification_id'>[]);
+  for (const t of targets) {
+    endTarget(db, t, 'closed', at);
+    recordCompletion(db, { itemKey: t.item_key, bot: t.bot, outcome: 'not_needed', sha: headSha, evidence: { note }, source: 'script', at });
+  }
+  const cards = supersedeOlderBlockerPlaceholders(db, Number(pr.split('#')[1]), kind, headSha, now);
+  if (targets.length || cards.length) console.log('pr-watch: ' + pr + ' ' + kind + ' ' + note + ': closed ' + targets.length + ' older-head item(s) and ' + cards.length + ' card(s); nobody woken');
+  return targets.length + cards.length;
+}
 
 export const PR_WATCH_ACTIVE_MS = 60_000;
 export const PR_WATCH_IDLE_MS = 3 * 60_000;
@@ -582,7 +603,11 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
           if (f.kind === 'failed_check' && !deps.dryRun) db.prepare('DELETE FROM pr_watch_meta WHERE key = ?').run(holdKey(key, f.ext_id));
           if (quiet) continue;
           result.found++;
-          if (hasBlockerCard(f.kind) && isActEvent(f) && !deps.dryRun) ensureBlockerPlaceholder(db, blockerRef(ref.repo, ref.number, info.get(key)!.link, f), now);
+          if (hasBlockerCard(f.kind) && isActEvent(f) && !deps.dryRun) {
+            const bref = blockerRef(ref.repo, ref.number, info.get(key)!.link, f);
+            ensureBlockerPlaceholder(db, bref, now);
+            supersedeOlderHeads(db, key, f.kind, bref.sha, now);
+          }
           else if (f.kind !== 'failed_check' && !isBlockerKind(f.kind) && f.body && isActEvent(f) && !deps.dryRun) ensurePlaceholder(db, { repo: ref.repo, number: ref.number, prLink: info.get(key)!.link, author: f.author, url: f.url, snippet: f.snippet, path: f.path, line: f.line, review: f.kind === 'review' }, now);
           if (f.kind === 'failed_check') { failedNow.push({ name: f.check ?? f.snippet, run: f.run }); failedExt.push(f.ext_id); }
           prWatchFound({ pr: key, kind: f.kind, author: f.author, extId: f.ext_id, at, snippetState: f.kind === 'review' ? (/^(APPROVED|CHANGES_REQUESTED|COMMENTED|DISMISSED)\b/.exec(f.snippet)?.[1] ?? null) : null });
@@ -716,7 +741,8 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
         if (r.kind === 'base_behind') return { ...base, key: blockerItemKey(r.pr, r.kind, r.ext_id), kind: r.kind, ref: `${r.pr} ${r.snippet}`, label: `#${num} behind base` };
         const cardId = deps.dryRun ? blockerPlaceholderId(bref) : ensureBlockerPlaceholder(db, bref, now);
         const key = r.kind === 'failed_check' ? checkItemKey(repo, num, d.check ?? r.snippet) : blockerItemKey(r.pr, r.kind, r.ext_id);
-        return { ...base, key, kind: r.kind === 'failed_check' ? 'check' : r.kind, ref: `${r.pr} ${what} at ${at7} -> card ${cardId} (re-raise this id)`, label: `#${num} ${what}`.trim(), link: r.kind === 'failed_check' ? (d.run ?? r.url ?? null) : base.link };
+        // A review-gate blocker's state is its text (which approvals are missing), not the head: bot-wake's SHA_FREE_KINDS dedups it across pushes.
+        return { ...base, key, kind: r.kind === 'failed_check' ? 'check' : r.kind, ...(SHA_FREE_KINDS.has(r.kind) ? { state: r.snippet.replace(GATE_STALE_NOTE, '') } : {}), ref: `${r.pr} ${what} at ${at7} -> card ${cardId} (re-raise this id)`, label: `#${num} ${what}`.trim(), link: r.kind === 'failed_check' ? (d.run ?? r.url ?? null) : base.link };
       }
       const id = commentIdOf(r.url) ?? `x${createHash('sha256').update(r.ext_id).digest('hex').slice(0, 10)}`;
       const noun = r.kind === 'review' ? 'review' : 'comment';

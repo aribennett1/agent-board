@@ -33,6 +33,7 @@ export const WAKE_OF: Record<string, WakeKind> = {
   'resource.alert': 'act', // untracked: triage, no per-item proof exists
   'bot.stuck': 'act', // items the board stopped following (stuck after the re-wake, or the bot is silent): still the bot's, nothing follows this wake
   'board.failure': 'act', // something on the board failed (src/failure-hook.ts): Grok Bot triages and works out how to prevent it
+  'wake.batch': 'act', // several held wakes to one bot sent as one (src/bot-wake.ts flushHeldWakes); fyi when every one was fyi
   'task.answered': 'act',
   'task.message': 'act',
   'decision.not_relevant': 'fyi', // the card is closed

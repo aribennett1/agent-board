@@ -12,13 +12,15 @@ import type { DeliverOpts } from './deliver.ts';
 // The ONE failure hook. Anything on the board that fails (a request that threw, a poller pass, a failed wake, a failed Slack send or GitHub
 // post, a linter refusal) calls reportFailure(), which wakes Grok Bot through the normal wake path (wakeBot -> sendWake -> wake_outbox -> its
 // own webhook) so it can triage and work out how to stop it happening again. It adds the wake only: every existing notice to Eric stays.
-//   - Deduped: the same kind + ref + normalised error inside DEDUPE_MS sends one wake (looked up in wake_outbox by idem_key).
+//   - Deduped: the same kind + ref + normalised error inside DEDUPE_MS (2 hours) sends one wake (looked up in wake_outbox by idem_key).
 //   - No loops: a failed wake to Grok Bot (this hook's own included) is only logged loudly, never reported again.
 //   - Never throws and never blocks: callers `void reportFailure(...)`; every error in here is caught and logged.
 //   - Never carries secrets: the error, ref and detail are scrubbed of URLs, auth values and token-shaped strings, then clipped.
 // Unwired (no sender) it does nothing, so tests and one-off scripts stay silent; the server calls wireFailureHook() at boot.
 
-export const DEDUPE_MS = 10 * 60_000;
+// Two hours, not ten minutes: a failure that keeps happening (pr-watch's stale-sync alarm, 33 of 59 failure wakes on Dec 13-14 2026) woke Grok
+// Bot every ten minutes about the same thing (Eric, Dec 14 2026: "no unneeded wakes").
+export const DEDUPE_MS = 2 * 60 * 60_000;
 export const FAILURE_BOT = 'Grok Bot';
 const TASK = 'failure-hook';
 

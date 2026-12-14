@@ -474,7 +474,8 @@ CREATE TABLE IF NOT EXISTS wake_outbox (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   acked_at TEXT,
-  completed_at TEXT
+  completed_at TEXT,
+  state_keys TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS wake_outbox_open ON wake_outbox(idem_key) WHERE completed_at IS NULL;
 
