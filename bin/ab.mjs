@@ -365,6 +365,7 @@ import { healAnswers, recordResponse } from "../src/answered.ts";
 import { clearNote, NOT_RELEVANT_REASON, githubDraftOf, threadAnswerOf, threadPostWords, threadQuestionById, isRevise, isStatement, reaskItem, retireAnswerAsks, reviseAskId, carryItem, reopenForEric, replyStatusError, sentOutReplyError } from "../src/card-lifecycle.ts";
 import { relatedForSupersede } from "../src/pr-comment-card.ts";
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
+import { markMergeOnly } from "../src/merge-only-cards.ts";
 import { backfillAnswers, closeReview, declinedHit, dismissCardRows, hiddenPendingRows, hydrateRows, isDeclinedRow, clearFailedPostOnReanchor, keepsApproved, migrateCards, rowVisibility, rowVisibilityLabel } from "../src/review-rows.ts";
 import { writeDecision } from "../src/review-decline.ts";
 import { adoptBot, boardOp, cliObserve, hashOf, instrumentCli, openTelemetryDb, setRefusalRule, telemetryDbPath, telemetryDisabled, withTelemetryDb } from "../src/telemetry.ts";
@@ -635,7 +636,7 @@ function lock(dir = LOCK) {
 function load(soft) {
   const json = docGet("board");
   if (json === undefined) return { b: EMPTY_BOARD() };
-  try { const b = hydrateRows(JSON.parse(json)); cliObserve({ meta: { board_rev: typeof b.updated_at === "string" ? b.updated_at : null } }); return { b }; } catch (e) { return soft ? { error: "board is corrupt in " + DB_PATH } : die(2, "board is corrupt in " + DB_PATH + "; refusing to read or write it"); }
+  try { const b = hydrateRows(JSON.parse(json)); try { markMergeOnly(b, sql()); } catch { /* git or feed unreadable: cards stay as stamped */ } cliObserve({ meta: { board_rev: typeof b.updated_at === "string" ? b.updated_at : null } }); return { b }; } catch (e) { return soft ? { error: "board is corrupt in " + DB_PATH } : die(2, "board is corrupt in " + DB_PATH + "; refusing to read or write it"); }
 }
 // A re-raise of a draft Eric declined is dropped: say so on stderr (stdout stays the command's JSON), log it, count it.
 function declinedNotice(repo, pr, rowId, cardId = null) {

@@ -26,10 +26,14 @@ export function sameSha(a?: string, b?: string): boolean {
 export type StaleContext = {
   stamps?: Record<string, string>;
   heads?: Record<string, string>;
+  /** Server-computed (src/merge-only-cards.ts): stamp-stale review/decision cards whose PR's own edits are the same at the card's sha and the PR head, and that still have something open for Eric. */
+  merge_only?: string[];
+  /** Server-computed: stamp-stale cards raised on a commit newer than the stamp. */
+  card_newer?: string[];
 };
 
-export function staleContext(board: Pick<Board, "stamps" | "heads">): StaleContext {
-  return { stamps: board.stamps, heads: board.heads };
+export function staleContext(board: Pick<Board, "stamps" | "heads"> & { merge_only?: string[]; card_newer?: string[] }): StaleContext {
+  return { stamps: board.stamps, heads: board.heads, merge_only: board.merge_only, card_newer: board.card_newer };
 }
 
 export function isPushCard(d: Pick<Decision, "title" | "question" | "sha">): boolean {
@@ -43,7 +47,12 @@ export function cardStale(d: Decision, ctx: StaleContext = {}): { stale: boolean
   if (isUndoPassCard(d)) return { stale: false };
   const key = d.group;
   if (d.sha && key && ctx.stamps?.[key] && !sameSha(d.sha, ctx.stamps[key])) {
-    return { stale: true, reason: `Stamped SHA moved to ${ctx.stamps[key].slice(0, 9)}` };
+    // Only merges moved the PR since the card was raised, and the card still has something open for Eric: it stays visible.
+    if (ctx.merge_only?.includes(d.id) && !isPushCard(d)) return { stale: false };
+    const stamp = ctx.stamps[key].slice(0, 9);
+    // "Moved to" is wrong when the card was raised on a newer commit than the stamp (#2035 at c91195d06, stamped 0e7a3fcb7).
+    if (ctx.card_newer?.includes(d.id)) return { stale: true, reason: `Card is on ${d.sha.slice(0, 9)}, newer than the stamped ${stamp}` };
+    return { stale: true, reason: `Stamped SHA moved to ${stamp}` };
   }
   if (d.sha && key && ctx.heads?.[key] && !sameSha(d.sha, ctx.heads[key]) && isPushCard(d)) {
     return { stale: true, reason: `PR head is now ${ctx.heads[key].slice(0, 9)}, not the stamped ${d.sha.slice(0, 9)}` };

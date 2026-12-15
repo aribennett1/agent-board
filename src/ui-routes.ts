@@ -24,6 +24,7 @@ import { slimPayload } from './context.ts';
 import { itemOfEvent, wakeOf, withWake } from './wake-kind.ts';
 import { trackActWake } from './bot-wake.ts';
 import { hydrateRows } from './review-rows.ts';
+import { markMergeOnly } from './merge-only-cards.ts';
 import { deliveryLogEntry } from './deliver.ts';
 import { ghExec, readFeed, refreshFeed, type FeedDeps } from './feed.ts';
 import { makeTimelineFetcher, parsePrLink } from './pr-timeline.ts';
@@ -217,6 +218,7 @@ const storedDecisions = (db: DatabaseSync, b: Json): Json[] => [...(Array.isArra
 /** The board the UI renders: the ab-written document plus derived task decisions and the project tab. */
 export function boardFeed(db: DatabaseSync, planner?: PlannerGlanceConfig, now: Date = new Date()): Json {
   const b: Json = doc(db, 'board') ?? EMPTY_BOARD();
+  markMergeOnly(b, db);
   const notifications = db.prepare('SELECT id, bot, text, next_update, link, title, created_at, cleared_at FROM ui_notifications WHERE cleared_at IS NULL ORDER BY created_at DESC, id DESC').all();
   // My tickets, My PRs and Others' PRs come only from the server's own fetch (src/feed.ts), never from the ab document.
   const f = readFeed(db);

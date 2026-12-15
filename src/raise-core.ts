@@ -1123,6 +1123,8 @@ export function sqlBoardIO(db: DatabaseSync, o: { onDeclined?: RaiseOpts['onDecl
       b.updated_at = (o.now?.() ?? new Date()).toISOString();
       // One record per drafted review: its Home card is folded into it and card findings are references to its rows (src/review-rows.ts).
       storeRows(b, o.onDeclined);
+      // Read-time marks (src/merge-only-cards.ts) are never stored.
+      delete b.merge_only; delete b.card_newer;
       try {
         stampAuthors(b, () => (db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined)?.json);
         db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at").run(JSON.stringify(b), b.updated_at);
