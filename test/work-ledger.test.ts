@@ -37,7 +37,7 @@ function setup(prs: { number: number; takeover?: boolean }[], data: Record<numbe
   const sent: PrWatchPayload[] = [];
   const send = async (p: PrWatchPayload) => (sent.push(p), true);
   const deps = { listPrs: async () => prs.map((p) => ({ repo: 'rows-backend', ...p })), prData: (_r: string, n: number) => data[n] ?? null, work };
-  return { db, sent, data, run: (ms: number) => runPrWatch(db, at(ms), send, deps) };
+  return { db, sent, data, prs, run: (ms: number) => runPrWatch(db, at(ms), send, deps) };
 }
 const board = (db: ReturnType<typeof open>): Json[] => { const r = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json | undefined; return r ? JSON.parse(r.json).decisions ?? [] : []; };
 const keysOf = (p: Json | undefined) => ((p?.items ?? p?.wake?.items ?? []) as Json[]).map((i) => i.key);
@@ -143,10 +143,11 @@ test('dispatches exhausted: ONE escalation card for the owner, no more wakes', a
   assert.ok(openWork(e.db).every((w) => w.state === 'escalated'));
 });
 
-test('an infra failure on Eric\'s own PR is rerun by the script, never woken to Engineer; failing again on 2 PRs is one card', async () => {
+test('an infra failure on Eric\'s own PR is rerun by the script, never woken to Engineer; failing again on 2 PRs is one activity line and one wake to Grok Bot, no card', async () => {
   const reruns: string[] = [];
-  const data = { 40: prData(40), 41: prData(41) };
-  const e = setup([{ number: 40 }, { number: 41 }], data, { failureLog: async () => 'Error: The runner has received a shutdown signal.', rerun: async (a) => (reruns.push(a.pr), true) });
+  const grok: Json[] = [];
+  const data: Record<number, Json> = { 40: prData(40), 41: prData(41) };
+  const e = setup([{ number: 40 }, { number: 41 }], data, { failureLog: async () => 'Error: The runner has received a shutdown signal.', rerun: async (a) => (reruns.push(a.pr), true), grokSend: async (p) => (grok.push(p), true) });
   await e.run(0);
   data[40] = prData(40, { checks: [run('test', 'FAILURE', 1)] });
   data[41] = prData(41, { checks: [run('test', 'FAILURE', 2)] });
@@ -160,10 +161,42 @@ test('an infra failure on Eric\'s own PR is rerun by the script, never woken to 
   data[41] = prData(41, { checks: [run('test', 'FAILURE', 4)] });
   await e.run(20 * MIN);
   assert.equal(reruns.length, 2, 'one rerun per check per head');
-  const infra = board(e.db).filter((d) => String(d.id).startsWith('grok-ci-infra-'));
-  assert.equal(infra.length, 1);
-  assert.match(infra[0].context, /2 PRs/);
-  assert.equal(e.sent.length, 0);
+  assert.equal(board(e.db).filter((d) => String(d.id).startsWith('grok-ci-infra-')).length, 0, 'no card on Eric\'s Home');
+  const lines = e.db.prepare("SELECT text, data FROM activity_log WHERE kind = 'wake.ci_infra'").all() as Json[];
+  assert.equal(lines.length, 1, 'one activity-log line');
+  assert.match(lines[0].text, /2 PRs/);
+  assert.equal(grok.length, 1, 'one wake to Grok Bot');
+  assert.equal(grok[0].to_bot, 'Grok Bot');
+  assert.equal(grok[0].event, 'ci.infra');
+  assert.equal(e.sent.length, 0, 'Engineer is not woken');
+  assert.ok(openWork(e.db, { kind: 'infra_check' }).every((w) => w.card_id?.startsWith('grok-ci-infra-')), 'items are marked escalated');
+
+  // The same cause again within 2 hours (a third PR hits it): no second line, no second wake.
+  e.prs.push({ number: 42 });
+  data[42] = prData(42);
+  await e.run(25 * MIN);
+  data[42] = prData(42, { checks: [run('test', 'FAILURE', 5)] });
+  await e.run(30 * MIN);
+  data[42] = prData(42, { checks: [run('test', null, 6)] });
+  await e.run(35 * MIN);
+  data[42] = prData(42, { checks: [run('test', 'FAILURE', 6)] });
+  await e.run(45 * MIN);
+  const count = () => (e.db.prepare("SELECT count(*) AS n FROM activity_log WHERE kind = 'wake.ci_infra'").get() as Json).n;
+  const w42 = getWork(e.db, 'ci:rows-backend/42:test');
+  assert.equal(count(), 1, 'same cause within 2 hours: still one line');
+  assert.equal(grok.length, 1, 'same cause within 2 hours: still one wake');
+  assert.equal(board(e.db).filter((d) => String(d.id).startsWith('grok-ci-infra-')).length, 0);
+});
+
+test('an old open grok-ci-infra card is closed by the script', async () => {
+  const e = setup([{ number: 50 }], { 50: prData(50) }, { grokSend: async () => true });
+  writeCard(e.db, { id: 'grok-ci-infra-abcdefabcdef', raised_by: 'Grok Bot', priority: 'high', tier: 'quick', group: 'bots', title: 'CI infrastructure failure on 1 PR',
+    context: 'The same CI failure hit this PR and it is the platform, not the code.', what_happens_after: 'Rerun: the board reruns the failed job once more.', question: 'How should this CI infrastructure failure be handled?', options: [{ id: 'retry', label: 'Rerun them once more' }, { id: 'handle', label: "I'll handle it" }] }, at(0));
+  await e.run(0); // seeding pass
+  await e.run(5 * MIN);
+  const c = board(e.db).find((d) => d.id === 'grok-ci-infra-abcdefabcdef');
+  assert.ok(c?.answer, 'closed');
+  assert.equal(c?.answer.answered_by, 'script');
 });
 
 test('a code failure keeps its category; Pint is code, not infra', () => {

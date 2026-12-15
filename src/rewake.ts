@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { askTarget } from './context.ts';
 import { hydrateRows } from './review-rows.ts';
 import { deliverToBot, type DeliverOpts } from './deliver.ts';
-import { etTime, NOTICE_TAIL, recordWakeTarget, wakeBot, type WakeItem, type WakeKind, type WakeTarget } from './bot-wake.ts';
+import { etTime, NOTICE_TAIL, recordWakeTarget, wakeBot, type WakeEntry, type WakeItem, type WakeKind, type WakeTarget } from './bot-wake.ts';
 import { blockerPlaceholderId, cardNamesComment, namesComment, placeholderId } from './pr-comment-card.ts';
 import { openCard, openCardIds, settleCards } from './card-write.ts';
 import { alertNoWakeLink, noWakeLinkCardId } from './wake-alert.ts';
@@ -511,23 +511,54 @@ export const STUCK_KIND = 'wake.stuck';
  * these cards"). It goes to the activity log as one script statement (like ab say) and to the bot itself as one act wake listing the items; nothing
  * follows that wake (track: false) and the items stay the bot's. Once per bot and `state` (a stuck batch, or one silent stretch).
  */
+/** One activity statement and one untracked act wake, the shape of every alert that must not become a card on Eric's Home. */
+export type BotAlert = {
+  kind: string; key: string; bot: BoardBot; category: Parameters<typeof recordActivity>[1]['category'];
+  itemKey: string | null; text: string; data: Record<string, unknown>;
+  items: WakeEntry[]; refs: string[]; payload: Record<string, any>; task: string; okLine: string; failLine: string;
+  /** Only a statement of the same kind and key written within this long ago holds it back (none: any earlier one does). */
+  withinMs?: number;
+};
+
+/**
+ * The one path for an alert Eric does not want as a card (stuck and silent bots since Dec 14 2026, CI infrastructure failures since Dec 14 2026
+ * 9:09 PM ET): one script activity_log row, then one act wake (track: false) to the bot, through the given sender. Once per kind and key, or once per
+ * withinMs. Returns whether it was written and sent.
+ */
+export async function tellBotNoCard(db: DatabaseSync, send: (p: Record<string, any>) => Promise<boolean>, a: BotAlert, now: Date): Promise<boolean> {
+  const at = now.toISOString();
+  const since = a.withinMs === undefined ? '' : ' AND at > ?';
+  const args = a.withinMs === undefined ? [] : [new Date(now.getTime() - a.withinMs).toISOString()];
+  if (db.prepare("SELECT 1 FROM activity_log WHERE kind = ? AND json_extract(data, '$.key') = ?" + since + " LIMIT 1").get(a.kind, a.key, ...args)) return false;
+  recordActivity(db, { kind: a.kind, category: a.category, bot: 'Grok Bot', source: 'script', itemKey: a.itemKey, text: a.text, data: a.data, at });
+  if (!a.items.length) return true;
+  await wakeBot<Record<string, any>>({
+    // The same webhook sender as the re-wakes (a recording test sender sees this payload too).
+    db, send, kind: 'act', track: false, task: a.task, bot: a.bot.toLowerCase(), at,
+    items: a.items, refs: a.refs,
+    payload: a.payload,
+    okLine: a.okLine, failLine: a.failLine,
+  });
+  return true;
+}
+
+/**
+ * A stuck or silent bot never becomes a card on Eric's Home (Eric, Dec 14 2026 10:13 AM ET, card grok-stuck-engineer-c86c4af481: "I don't want to see
+ * these cards"). It goes to the activity log as one script statement (like ab say) and to the bot itself as one act wake listing the items; nothing
+ * follows that wake (track: false) and the items stay the bot's. Once per bot and state (a stuck batch, or one silent stretch).
+ */
 async function tellStuck(db: DatabaseSync, send: RewakeSend, bot: BoardBot, targets: Target[], o: { state: string; text: string; instruction: string }, now: Date): Promise<void> {
   if (!targets.length) return;
-  const at = now.toISOString();
-  const key = `${bot}:${o.state}`;
-  if (db.prepare("SELECT 1 FROM activity_log WHERE kind = ? AND json_extract(data, '$.key') = ? LIMIT 1").get(STUCK_KIND, key)) return;
+  const key = bot + ':' + o.state;
   const links = [...new Set(targets.map((t) => t.link ?? null))];
-  recordActivity(db, { kind: STUCK_KIND, category: 'recovery', bot: 'Grok Bot', source: 'script', itemKey: targets.length === 1 ? targets[0].item_key : null, text: clip(`${o.text} ${NOTICE_TAIL}`, 800),
-    data: { key, bot, items: targets.map((t) => t.item_key), ...(links.length === 1 && links[0] ? { link: links[0] } : {}) }, at });
   const act = targets.filter((t) => t.wake_kind === 'act');
-  if (!act.length) return;
-  await wakeBot<BotStuckPayload>({
-    // The same webhook sender as the re-wakes (a recording test sender sees this payload too).
-    db, send: send as unknown as (p: BotStuckPayload) => Promise<boolean>, kind: 'act', track: false, task: 'stuck', bot: bot.toLowerCase(), at,
+  await tellBotNoCard(db, send as unknown as (p: Record<string, any>) => Promise<boolean>, {
+    kind: STUCK_KIND, key, bot, category: 'recovery', itemKey: targets.length === 1 ? targets[0].item_key : null, text: clip(o.text + ' ' + NOTICE_TAIL, 800),
+    data: { key, bot, items: targets.map((t) => t.item_key), ...(links.length === 1 && links[0] ? { link: links[0] } : {}) },
     items: act.map((t) => ({ ...itemOfTarget(t), state: o.state })), refs: [...act.map((t) => t.item_key), o.state],
-    payload: { event: 'bot.stuck', to_bot: bot, item_key: act[0].item_key, instruction: o.instruction, read_more: `ab context --bot ${bot}` },
-    okLine: `rewake: told ${bot} about ${act.length} stuck items (${o.state})`, failLine: `rewake: ${bot}'s webhook did not accept the stuck-items wake (${o.state})`,
-  });
+    payload: { event: 'bot.stuck', to_bot: bot, item_key: act[0]?.item_key, instruction: o.instruction, read_more: 'ab context --bot ' + bot },
+    task: 'stuck', okLine: 'rewake: told ' + bot + ' about ' + act.length + ' stuck items (' + o.state + ')', failLine: 'rewake: ' + bot + "'s webhook did not accept the stuck-items wake (" + o.state + ')',
+  }, now);
 }
 
 /** The items a bot never acted on after its last re-wake: one activity statement and one wake to the bot, never a card for Eric. */

@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { emit } from './telemetry.ts';
 import { onWorkTransition, ciChecks } from './telemetry-flow.ts';
@@ -19,6 +20,8 @@ import { ghRun } from './gh.ts';
 import { defaultJobs, JOB_MAX_MS, type Job, type JobRunner } from './work-jobs.ts';
 import { afterReady, requestTierReviewers } from './pr-ready-steps.ts';
 import { phpCheckActiveBranches } from './php-check-queue.ts';
+import { makeRewakeSend, tellBotNoCard } from './rewake.ts';
+import { DEDUPE_MS } from './failure-hook.ts';
 
 // Work ledger: the ONE record of who owns each actionable blocker on a monitored PR until GitHub proves it gone (Eric, Dec 10 2026, t1254u §8–§12).
 // Detectors stay where they are (src/pr-watch.ts reads Eric's PRs, src/review-push-watch.ts reads teammate PRs he is asked to review); after each PR
@@ -401,6 +404,8 @@ export type PrWorkDeps = {
   /** Branches with a php-check job queued or running (default: the box's queue). */
   phpCheckBranches?: () => Set<string>;
   send?: WorkSend;
+  /** Where a CI infrastructure escalation wakes Grok Bot (default: Grok Bot's own board webhook, as the re-wakes and the failure hook use). */
+  grokSend?: (payload: Record<string, any>) => Promise<boolean>;
   dryRun?: boolean;
   /** Eric's own PR (author aribennett1): only these get infra reruns and auto-ready. */
   own?: boolean;
@@ -788,7 +793,7 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
       const id = escalateWork(db, owner, list, now, 'dispatches exhausted');
       if (id) out.escalated.push(...list.map((w) => w.id));
     }
-    out.escalated.push(...escalateInfra(db, now));
+    out.escalated.push(...await escalateInfra(db, now, deps.grokSend));
   }
   return out;
 }
@@ -799,30 +804,43 @@ function groupBy<T>(xs: T[], k: (x: T) => string): Map<string, T[]> {
   return m;
 }
 
-/** Infra failures that a rerun did not clear, and the same infra fingerprint on 2+ PRs: one card per fingerprint, covering every PR it hit. */
-export function escalateInfra(db: DatabaseSync, now: Date): string[] {
+/** The activity-log kind of a CI infrastructure escalation (one per cause per 2 hours). */
+export const INFRA_KIND = 'wake.ci_infra';
+const GROK_ENV = fileURLToPath(new URL('../.env', import.meta.url));
+
+/**
+ * Infra failures that a rerun did not clear, and the same infra fingerprint on 2+ PRs: one activity-log line and one wake to Grok Bot per
+ * fingerprint (cause), at most once per 2 hours, never a card on Eric's Home (Eric, Dec 14 2026 9:09 PM ET, card grok-ci-infra-75b735af7eb2:
+ * "I don't want to see this"). Same path as the stuck and silent bot alerts (rewake.ts tellBotNoCard); the 2 hours is the failure hook's DEDUPE_MS.
+ * The items are marked with the old card id (grok-ci-infra-<fingerprint>) so they count as escalated and are not escalated again every pass.
+ */
+export async function escalateInfra(db: DatabaseSync, now: Date, grokSend?: (payload: Record<string, any>) => Promise<boolean>): Promise<string[]> {
   const at = now.toISOString();
+  // Cards this path wrote before are Eric's no longer: any still open is closed by the script.
+  settleCards(db, openCardIds(db, 'grok-ci-infra-'), { answer: 'Not needed: CI infrastructure failures go to the activity log and Grok Bot.' }, now);
   const infra = openWork(db, { kind: 'infra_check' }).filter((w) => !w.card_id);
   const done: string[] = [];
   for (const [fp, list] of groupBy(infra, (w) => String(detailOf(w).fingerprint ?? w.id))) {
     const prs = new Set(list.map((w) => w.pr));
     const failedAgain = list.some((w) => w.waiting_on === 'infra_escalation');
     if (!failedAgain && prs.size < 2) continue;
-    const id = `grok-ci-infra-${fp.slice(0, 12)}`;
-    const existing = boardDecisions(db).find((d) => d.id === id);
+    const id = 'grok-ci-infra-' + fp.slice(0, 12);
     const all = [...new Map([...openWork(db, { kind: 'infra_check' }).filter((w) => w.card_id === id), ...list].map((w) => [w.id, w])).values()];
     const d0 = detailOf(list[0]);
-    const lines = all.map((w) => `- [${w.pr}](${prLink(w.pr)}) "${detailOf(w).check}" at ${(w.sha ?? '').slice(0, 7)}${detailOf(w).run ? ` ([run](${detailOf(w).run}))` : ''}`);
-    if (!existing || (!existing.answer && !existing.superseded_by)) {
-      const r = writeCard(db, {
-        id, raised_by: 'Grok Bot', priority: 'high', tier: 'quick', group: 'bots', title: `CI infrastructure failure on ${prs.size} PR${prs.size === 1 ? '' : 's'}`,
-        context: `The same CI failure hit ${prs.size === 1 ? 'this PR' : `${prs.size} PRs`} and it is the platform's, not the code's (matched ${String(d0.rule ?? 'infra').slice(0, 80)}). ${failedAgain ? 'The board reran the failed jobs once and they failed the same way again.' : 'It reran each failed job once.'} Engineer was not woken: no code change fixes this.\n\n${lines.join('\n')}\n\nEach item closes by itself once its check passes.\n\n${NOTICE_TAIL}`,
-        question: 'How should this CI infrastructure failure be handled?',
-        what_happens_after: 'Rerun: the board reruns each failed job once more. I\'ll handle it: the board leaves them to you.',
-        options: [{ id: 'retry', label: 'Rerun them once more' }, { id: 'handle', label: "I'll handle it" }],
-      }, now, { replace: !!existing });
-      if (!r.ok && r.reason === 'invalid') { console.error(`work-ledger: infra card ${id} refused: ${r.detail}`); continue; }
-    }
+    const lines = all.map((w) => w.pr + ' "' + detailOf(w).check + '" at ' + (w.sha ?? '').slice(0, 7) + (detailOf(w).run ? ' (' + detailOf(w).run + ')' : ''));
+    const what = 'CI infrastructure failure on ' + prs.size + ' PR' + (prs.size === 1 ? '' : 's') + ': the same CI failure hit ' + (prs.size === 1 ? 'this PR' : prs.size + ' PRs') + " and it is the platform's, not the code's (matched " + String(d0.rule ?? 'infra').slice(0, 80) + '). ' + (failedAgain ? 'The board reran the failed jobs once and they failed the same way again.' : 'It reran each failed job once.') + ' Engineer was not woken: no code change fixes this.';
+    const key = 'ci-infra:' + fp.slice(0, 12);
+    await tellBotNoCard(db, grokSend ?? (makeRewakeSend(db, { envFile: GROK_ENV }) as unknown as (p: Record<string, any>) => Promise<boolean>), {
+      kind: INFRA_KIND, key, bot: 'Grok Bot', category: 'ci', itemKey: all.length === 1 ? all[0].wake_key : null, withinMs: DEDUPE_MS,
+      text: (what + ' ' + lines.join('; ') + '. Each item closes by itself once its check passes. ' + NOTICE_TAIL).slice(0, 800),
+      data: { key, bot: 'Grok Bot', fingerprint: fp, prs: [...prs], items: all.map((w) => w.id) },
+      items: all.map((w) => ({ key: w.wake_key ?? w.id, kind: 'pr', ref: w.pr + ' ' + detailOf(w).check, pr: w.pr, link: prLink(w.pr), state: key })),
+      refs: [key, ...all.map((w) => w.id)],
+      payload: { event: 'ci.infra', to_bot: 'Grok Bot', item_key: key, prs: [...prs],
+        instruction: what + ' ' + lines.join('; ') + '. Eric gets no card about this. Look into the platform cause if it keeps happening; each item closes by itself once its check passes.',
+        read_more: 'ab context --bot Grok Bot' },
+      task: 'ci-infra', okLine: 'work-ledger: told Grok Bot about ' + id, failLine: "work-ledger: Grok Bot's webhook did not accept the CI infrastructure wake " + id,
+    }, now);
     for (const w of list) { setWork(db, w.id, { state: 'escalated', card_id: id, waiting_on: null }, prs.size > 1 ? 'infra_cross_pr' : 'infra_repeat', at); done.push(w.id); }
     emit({ source: 'automation', kind: 'op.infra_escalation', occurred_at: at, outcome: 'escalated', correlation_id: id, meta: { fingerprint: fp, prs: [...prs], items: list.length, failed_again: failedAgain } });
   }
