@@ -398,7 +398,7 @@ import { importQaFindings, parseQaEscape, parseQaFinding, parseQaRecord, parseQa
 import { turnHooks } from "../src/telemetry-turns.ts";
 import { sectionBytes, cardBlockBytes } from "../src/telemetry-exec.ts";
 import { migratePrNotes, parsePrNote, savePrNote } from "../src/pr-note.ts";
-import { afterError, allRaiseProblems, botOfKey, wokenBotOf, callerBot, fillAuthor, groupLinkError, optionsShapeError, lintRaise, sqlBoardIO, writeLog, writeRaise, ALLOWED, BOARD_BOTS, BULK_RE, EMPTY_BOARD, ID_RE, PRIORITIES, SAY_MAX, SAY_MIN_WORDS, assistantFieldError, cardKnownIn, bulkProblems, contextParaError, detailsError, detailsText, findingNumberOf, isBlank, isPerFindingReviewCard, isPriority, isPushCard, nonBlank, PUSH_CARD_RETIRED, paragraphError, postApprovalError, priorityOf, raiseShapeError, rawTicketError, sameSha, sanitizeSvg, splitLongParagraphs, storedChecks, visibleLen, storedProblems, svgError, titleError, words } from "../src/raise-core.ts";
+import { afterError, allRaiseProblems, botOfKey, wokenBotOf, callerBot, fillAuthor, groupLinkError, optionsShapeError, lintRaise, sqlBoardIO, writeLog, writeRaise, ALLOWED, BOARD_BOTS, BULK_RE, EMPTY_BOARD, ID_RE, PRIORITIES, SAY_MAX, SAY_MIN_WORDS, assistantFieldError, cardKnownIn, bulkProblems, contextParaError, detailsError, detailsText, findingNumberOf, isBlank, isPerFindingReviewCard, isPriority, isPushCard, nonBlank, PUSH_CARD_RETIRED, paragraphError, postApprovalError, priorityOf, raiseShapeError, rawTicketError, sameSha, storedQaReadyId, openQaReadyDuplicate, sanitizeSvg, splitLongParagraphs, storedChecks, visibleLen, storedProblems, svgError, titleError, words } from "../src/raise-core.ts";
 import { detailKeyOf, isItemKey, parseSayRef } from "../src/item-keys.ts";
 import { rulesMarkdown } from "../src/bot-rules.ts";
 import { raiseError } from "../src/card-errors.ts";
@@ -505,7 +505,7 @@ const LEGACY_STRIKES = process.env.AB_LEGACY_STRIKES === "1";
 const MAX_QUIET_STRIKES = LEGACY_STRIKES ? 3 : 1;
 // A refusal that is the answer, not a mistake to fix: never a strike, a Grok Bot wake or a notice to Eric (a CI-status notice with nothing to tell him: keep waiting).
 const NEVER_WAKE_RULES = new Set(["ci_status_notice", "push_card_retired"]);
-const TERMINAL_RULES = new Set(["push_card_retired", "answered", "answered_note_unchanged", "cleared", "archived", "identical_resubmit", "duplicate_question", "already_sent", "repeat_ok"]);
+const TERMINAL_RULES = new Set(["push_card_retired", "answered", "answered_note_unchanged", "cleared", "archived", "identical_resubmit", "duplicate_question", "duplicate_qa_ready", "already_sent", "repeat_ok"]);
 // (legacy) A length refusal retried shorter but still over counted as progress, not a repeat (Dec 8 2026 8:22 AM and 10:24 AM ET).
 const lengthOf = (msg) => {
   const ns = [...String(msg ?? "").matchAll(/\b(?:is|paragraph of) (\d+) visible char(?:s|acters)\b/g)].map((m) => Number(m[1]));
@@ -1060,6 +1060,16 @@ function refuseDuplicateQuestion(cmdName, bot, d) {
   if (dup) dieRefuse(4, "duplicate_question: " + cmdName + " " + d.id + " asks the same question as your " + dup.state + " card " + dup.id + " on " + d.group + ". " + TERMINAL_TAIL, "duplicate_question");
 }
 
+// A new QA ready card for a PR and commit that already have an open ready card, in either id format (openQaReadyDuplicate, src/raise-core.ts): terminal.
+function refuseDuplicateQaReady(d) {
+  if (LEGACY_STRIKES || typeof d.id !== "string") return;
+  let cards = [];
+  try { const f = boardIO().load(); cards = "b" in f ? (f.b.decisions ?? []) : []; } catch { return; }
+  if (cards.some((c) => c?.id === d.id)) return;
+  const msg = openQaReadyDuplicate(cards, d.id);
+  if (msg) dieRefuse(4, "duplicate_qa_ready: " + msg, "duplicate_qa_ready");
+}
+
 // An OK Eric already gave on another card for the same post target or blocker, within 7 days: terminal too (src/repeat-ok.ts). repeat_of is the way to ask again.
 function refuseRepeatOk(cmdName, d) {
   if (LEGACY_STRIKES || typeof d.id !== "string") return;
@@ -1093,8 +1103,11 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const d = asSlack && !jsonInput ? slackDraftFromFlags(args, raisedByFlag) : parseInput(input());
   if (!d || typeof d !== "object" || Array.isArray(d)) dieRefuse(2, cmdName + ": input must be a JSON object", "not_object");
   if (typeof d.id === "string" && d.id.trim()) strikeItem = d.id.trim();
+  // QA ready ids: the short format is stored as qa-pr-<N>-ready-<sha> (storedQaReadyId, src/raise-core.ts), so the duplicate checks see the stored id.
+  if (typeof d.id === "string") { try { const f = boardIO().load(); if ("b" in f) d.id = storedQaReadyId(f.b, d.id); } catch { /* writeRaise decides */ } }
   try { raiseDraft = structuredClone(d); } catch { raiseDraft = null; }
   refuseIdenticalResubmit(cmdName, raisedByFlag, d);
+  refuseDuplicateQaReady(d);
   refuseDuplicateQuestion(cmdName, raisedByFlag, d);
   refuseRepeatOk(cmdName, d);
   const link = d.link; delete d.link;                 // card-only field, not board schema

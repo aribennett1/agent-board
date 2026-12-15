@@ -991,6 +991,39 @@ function clearedTail(d: Json): string {
   return 'Terminal (exit 4): do not retry, and do not raise the same ask under another id. This PR comment\'s card was taken down on purpose. To report what you did on the comment, run ab say --ref prc:' + repo + '/' + m[1] + ':' + m[2] + ' "text".';
 }
 
+// QA "ready" cards (Dec 15 2026): QA raised qa-pr-2439-ready-879ee09 and qa-2439-ready-879ee09 for the same PR and commit, because it uses both
+// id formats. One format is stored, qa-pr-<N>-ready-<sha>, and a second open ready card for the same PR and commit is refused.
+const QA_READY_ID = /^qa-(pr-)?(\d+)-ready-([0-9a-f]{7,40})$/i;
+/** The PR and commit a QA ready card id names, in either format, or null. */
+export function qaReadyKey(id: unknown): { pr: string; sha: string; short: boolean } | null {
+  const m = QA_READY_ID.exec(String(id ?? ''));
+  return m ? { pr: m[2], sha: m[3].toLowerCase(), short: !m[1] } : null;
+}
+/**
+ * The id a raise is stored under: qa-<N>-ready-<sha> becomes qa-pr-<N>-ready-<sha>, unless that short id is already on the board (raised before
+ * this rule), which keeps its id so re-raising it still updates that card.
+ */
+export function storedQaReadyId(b: Json, id: string): string {
+  if (!qaReadyKey(id)?.short) return id;
+  return (Array.isArray(b?.decisions) ? b.decisions : []).some((x: Json) => x?.id === id) ? id : canonicalQaReadyId(id);
+}
+/** qa-<N>-ready-<sha> stored as qa-pr-<N>-ready-<sha>. */
+export const canonicalQaReadyId = (id: string): string => { const k = qaReadyKey(id); return k?.short ? 'qa-pr-' + k.pr + '-ready-' + k.sha : id; };
+
+/**
+ * A new QA ready card whose PR and commit (from its id, either format) already have an open ready card under another id: the refusal message
+ * naming that card, or null. An answered or replaced card does not block, and neither does another commit.
+ */
+export function openQaReadyDuplicate(cards: Json[], id: string): string | null {
+  const ready = qaReadyKey(id);
+  if (!ready) return null;
+  const open = (Array.isArray(cards) ? cards : []).find((x: Json) => {
+    const o = x?.id !== id && !x?.answer && !x?.superseded_by ? qaReadyKey(x?.id) : null;
+    return !!o && o.pr === ready.pr && sameSha(o.sha, ready.sha);
+  });
+  return open ? 'refusing: ' + id + ' repeats the open QA ready card ' + open.id + ' for #' + ready.pr + ' at ' + ready.sha + '. Update that card by re-raising its id. ' + TERMINAL_TAIL : null;
+}
+
 /**
  * The board part of a raise, atomic (see the header): refuses a cleared or archived id, applies the shared reraise() lifecycle, the shape rules that
  * need the stored card (author, group, link kept on a re-raise), stamps created_at / updated_at / reraised_at and stores the board. d must have
@@ -1000,15 +1033,19 @@ export function writeRaise(io: BoardIO, d: Json, o: RaiseOpts): RaiseOk | Fail {
   const now = () => (o.now ?? new Date()).toISOString();
   const title = d.title.trim();
   return io.tx((): RaiseOk | Fail => {
-    if (io.isCleared(d.id)) return refuse('cleared', 'refusing: ' + d.id + ' was cleared before. ' + clearedTail(d), 4);
     const f = io.load();
     if ('error' in f) return refuse(undefined, f.error);
     const b = f.b;
     b.decisions = Array.isArray(b.decisions) ? b.decisions : [];
+    // A short-format id already on the board keeps its id, so re-raising it still updates that card.
+    d.id = storedQaReadyId(b, d.id);
+    if (io.isCleared(d.id)) return refuse('cleared', 'refusing: ' + d.id + ' was cleared before. ' + clearedTail(d), 4);
     const prGroup = /^pr:([^/]+)\/(\d+)$/.exec(d.group || '');
     if (prGroup && Array.isArray(d.post_comments)) d.post_comments = carryDeclined(declinedForPr(b, prGroup[1], Number(prGroup[2])), d.post_comments).comments;
     const k = b.decisions.findIndex((x: Json) => x.id === d.id);
     if (k < 0 && io.archived(d.id)) return refuse('archived', 'refusing: ' + d.id + ' was answered and archived. ' + TERMINAL_TAIL, 4);
+    const dupReady = k < 0 ? openQaReadyDuplicate(b.decisions, d.id) : null;
+    if (dupReady) return refuse('duplicate_qa_ready', dupReady, 4);
     // The shared card lifecycle decides: a final answer is never restored; a card his note cleared comes back fresh when
     // the ask changed (his old answer asks stay as history under a retired id); an unchanged re-raise keeps his note parked.
     const again = reraise(k >= 0 ? b.decisions[k] : undefined, d);

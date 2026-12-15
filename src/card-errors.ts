@@ -12,7 +12,7 @@ export type ErrorClass = 'terminal' | 'format' | 'structural' | 'transient';
 export type ErrorCategory = 'substantive' | 'mechanical' | 'tooling';
 export type RaiseError = { code: string; class: ErrorClass; category: ErrorCategory; field: string; message: string; hint: string; retry: 'none' | 'once' };
 
-const TERMINAL = new Set(['push_card_retired', 'answered', 'answered_note_unchanged', 'cleared', 'archived', 'identical_resubmit', 'card_blocked', 'duplicate_question', 'already_sent', 'ci_status_notice', 'repeat_ok']);
+const TERMINAL = new Set(['push_card_retired', 'answered', 'answered_note_unchanged', 'cleared', 'archived', 'identical_resubmit', 'card_blocked', 'duplicate_question', 'duplicate_qa_ready', 'already_sent', 'ci_status_notice', 'repeat_ok']);
 const FORMAT = new Set(['long_paragraph', 'bad_context', 'no_context', 'vague_question', 'no_question', 'bad_title', 'raw_ticket_text', 'ticket_link',
   'missing_diagram', 'bad_svg', 'bulk_options', 'no_after', 'no_finding_context', 'card_not_open', 'prc_no_context']);
 const TRANSIENT = new Set(['not_posted', 'lock_timeout']);
