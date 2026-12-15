@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { open } from '../src/db.ts';
 import { openTelemetryDb, closeTelemetry } from '../src/telemetry.ts';
 import { flushHeldWakes } from '../src/bot-wake.ts';
-import { checkWakePickup } from '../src/wake-pickup.ts';
+import { checkWakePickup, pickupKey, notPickedUpKey } from '../src/wake-pickup.ts';
+import { isItemKey, parseSayRef } from '../src/item-keys.ts';
 
 // GB-272: wakes to Engineer from 10:23 to 11:38 AM ET on Dec 15 2026 were delivered, but no Engineer turn started until 11:41 AM ET.
 type Json = Record<string, any>;
@@ -55,7 +56,7 @@ test('delivered wakes with no Engineer turn: one wake to the main session after 
   assert.equal(sent[1].to_bot, 'Grok Bot');
   await tick('2026-12-15T16:30:00Z');
   assert.equal(sent.length, 2, 'once per cause');
-  const log = db.prepare("SELECT text FROM activity_log WHERE kind = 'wake.stuck' AND json_extract(data, '$.key') LIKE 'not-picked-up:engineer:%'").all() as Json[];
+  const log = db.prepare("SELECT text FROM activity_log WHERE kind = 'wake.stuck' AND json_extract(data, '$.key') LIKE '%not-picked-up:engineer:%'").all() as Json[];
   assert.equal(log.length, 1);
   assert.match(log[0].text, /Engineer did not pick up/);
   const cards = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json | undefined;
@@ -98,4 +99,35 @@ test('the held-wake sender marks a held pr-watch wake\'s events sent when it del
   assert.equal(by('rows-backend#2446', 'review_comment').delivery, 'sent');
   assert.equal(by('rows-backend#2312', 'missing_approvals').delivery, 'sent');
   assert.equal(by('rows-backend#2095', 'review').sent_at, null, 'an event the held wake did not carry stays pending');
+});
+
+test('pickup keys are item keys: attn:pickup:<bot>:<id> and attn:not-picked-up:<bot>:<id>, accepted by ab say --ref and ab done; the wakes carry them', async () => {
+  assert.equal(pickupKey('Engineer', 1961), 'attn:pickup:engineer:1961');
+  assert.equal(notPickedUpKey('dr eggbot', 7), 'attn:not-picked-up:dr%20eggbot:7');
+  for (const k of [pickupKey('engineer', 1961), notPickedUpKey('engineer', 2027)]) {
+    assert.ok(isItemKey(k), k);
+    assert.equal(parseSayRef(k).kind, 'item', k);
+  }
+  assert.equal(parseSayRef('pickup:engineer:1961').kind, 'bad', 'the old key was refused');
+  const db = open(':memory:');
+  const sent: Json[] = [];
+  const send = async (p: Json) => (sent.push(p), true);
+  outbox(db, 1961, 'rewake', iso('2026-12-15T15:23:22Z'));
+  await checkWakePickup(db, new Date('2026-12-15T15:34:00Z'), send);
+  await checkWakePickup(db, new Date('2026-12-15T15:45:00Z'), send);
+  const main = (db.prepare("SELECT id FROM wake_outbox WHERE task = 'pickup-main'").get() as Json).id;
+  assert.deepEqual(sent.map((p) => p.items.map((i: Json) => i.key)), [['attn:pickup:engineer:1961'], ['attn:not-picked-up:engineer:' + main]]);
+});
+
+test('an escalation already told under the old not-picked-up key is not told again', async () => {
+  const db = open(':memory:');
+  const sent: Json[] = [];
+  const send = async (p: Json) => (sent.push(p), true);
+  outbox(db, 1961, 'rewake', iso('2026-12-15T15:23:22Z'));
+  await checkWakePickup(db, new Date('2026-12-15T15:34:00Z'), send);
+  const main = (db.prepare("SELECT id FROM wake_outbox WHERE task = 'pickup-main'").get() as Json).id;
+  db.prepare("INSERT INTO activity_log (at, bot, kind, category, text, template, data, source) VALUES (?, 'Grok Bot', 'wake.stuck', 'recovery', 'old', 'script', ?, 'script')")
+    .run(iso('2026-12-15T15:44:00Z'), JSON.stringify({ key: 'not-picked-up:engineer:' + main }));
+  await checkWakePickup(db, new Date('2026-12-15T15:45:00Z'), send);
+  assert.equal(sent.length, 1, 'no second escalation');
 });

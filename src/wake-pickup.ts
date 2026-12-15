@@ -3,6 +3,7 @@ import { wakeBot, NOTICE_TAIL } from './bot-wake.ts';
 import { tellBotNoCard, STUCK_KIND } from './rewake.ts';
 import { withTelemetryDb } from './telemetry.ts';
 import { pausedBot } from './routing.ts';
+import { itemKey } from './item-keys.ts';
 import { BOARD_BOTS, type BoardBot } from '../ui/src/raisedBy.ts';
 
 // A wake no bot ever picks up (GB-272, Eric, Dec 15 2026 11:49 AM ET: "Yes, build it").
@@ -65,10 +66,15 @@ export async function checkWakePickup(db: DatabaseSync, now: Date, send: Send): 
   }
 }
 
+/** `attn:pickup:<bot>:<outbox id>`: an attn key, so `ab done` and `ab say --ref` accept it (card eggbot-bots-pickup-item-keys). */
+export const pickupKey = (b: string, id: number): string => itemKey('attn', `pickup:${b.toLowerCase()}:${id}`);
+/** `attn:not-picked-up:<bot>:<main-session outbox id>`; the dedupe key of the escalation to Grok Bot. */
+export const notPickedUpKey = (b: string, mainId: number): string => itemKey('attn', `not-picked-up:${b.toLowerCase()}:${mainId}`);
+
 async function mainWake(db: DatabaseSync, send: Send, bot: BoardBot, b: string, ids: number[], at: string): Promise<void> {
   await wakeBot<Record<string, any>>({
     db, send, kind: 'act', track: false, task: MAIN_TASK, bot: b, at,
-    items: [{ key: `pickup:${b}:${ids[0]}`, kind: 'pickup', ref: `pickup:${b}`, label: `${ids.length} wake(s) not picked up`, link: null }],
+    items: [{ key: pickupKey(b, ids[0]), kind: 'pickup', ref: `pickup:${b}`, label: `${ids.length} wake(s) not picked up`, link: null }],
     refs: ids.map((id) => `wake:${id}`),
     payload: { event: 'wake.not_picked_up', to_bot: bot, wake_outbox_ids: ids,
       instruction: `${ids.length} wake(s) to you were delivered, but no turn of yours started on them (or it only read the board) within 10 minutes. This goes to your main session: pick them up. ab context --bot "${bot}" lists what is waiting.`,
@@ -79,7 +85,9 @@ async function mainWake(db: DatabaseSync, send: Send, bot: BoardBot, b: string, 
 }
 
 async function escalate(db: DatabaseSync, send: Send, bot: BoardBot, b: string, ids: number[], mainId: number, now: Date): Promise<void> {
-  const key = `not-picked-up:${b}:${mainId}`;
+  const key = notPickedUpKey(b, mainId);
+  // Told already under the old key (before Dec 15 2026 4:21 PM ET, `not-picked-up:<bot>:<id>`): still once per cause.
+  if (db.prepare("SELECT 1 FROM activity_log WHERE kind = ? AND json_extract(data, '$.key') = ? LIMIT 1").get(STUCK_KIND, `not-picked-up:${b}:${mainId}`)) return;
   await tellBotNoCard(db, send, {
     kind: STUCK_KIND, key, bot: 'Grok Bot', category: 'recovery', itemKey: null,
     text: `${bot} did not pick up ${ids.length} delivered wake(s) (outbox ${ids.join(', ')}), and did not pick up the follow-up wake to its main session (outbox ${mainId}) within 10 minutes either. ${NOTICE_TAIL}`,

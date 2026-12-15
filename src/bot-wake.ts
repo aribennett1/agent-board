@@ -9,7 +9,7 @@ import { reportFailure, reportWakeFailure } from './failure-hook.ts';
 import { wakeHeader, withWake, type WakeItem, type WakeKind } from './wake-kind.ts';
 import { slimPayload } from './context.ts';
 import { hasWakeLink, pausedBot } from './routing.ts';
-import { unprovableKeys, unprovableReason } from './item-keys.ts';
+import { isHttpRef, isItemKey, unprovableReason } from './item-keys.ts';
 import { wakeKeyEvent } from './telemetry-board.ts';
 import { wakeSent } from './telemetry-flow.ts';
 
@@ -254,8 +254,9 @@ export type WakeBotArgs<P> = Omit<WakeAttempt<P>, 'targets' | 'kind' | 'payload'
  * Throws only when the board DB cannot record the wake (see sendWake); returns whether the webhook accepted it.
  */
 export async function wakeBot<P extends Record<string, any>>(a: WakeBotArgs<P>): Promise<boolean> {
-  if (a.track !== false) {
-    const bad = new Set(unprovableKeys(a.items.map((e) => e.key)));
+  // Also untracked wakes (track: false): wake-pickup minted `pickup:` and `not-picked-up:` keys that ab say --ref refused (card eggbot-bots-pickup-item-keys).
+  {
+    const bad = new Set(a.items.map((e) => e.key).filter((k) => /^[a-z][a-z0-9_-]*:/.test(k) && !isItemKey(k) && !isHttpRef(k)));
     if (bad.size) {
       console.error(`${a.task}: ${bad.size} wake item(s) left out, their key would be refused by ab say --ref: ${[...bad].map(unprovableReason).join('; ')}`);
       void reportFailure(a.db, { kind: 'wake', ref: `${a.task}:unprovable item key`, error: [...bad].map(unprovableReason).join('; ') });
