@@ -28,7 +28,7 @@
 //   An answer older than the card it is on is never used (answerIsCurrent, rows-backend#2153).
 // - AUTO_POST_REVIEWS=0 turns it off (Post wakes QA as before).
 
-import { approvedFor, approveMessage, changedAfterApproval, hasAnyApproval, markAttempt } from './message-approval.ts';
+import { approvedFor, approveMessage, changedAfterApproval, hasAnyApproval, markAttempt, supersedeDeliveredTo } from './message-approval.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { postFailed } from './card-lifecycle.ts';
 import { contextInBodyError } from './comment-context.ts';
@@ -158,22 +158,37 @@ const writeTelemetry = (t: AutoPostTelemetry, at: string) => {
 };
 
 /** The key his approval of one answer is recorded under (src/message-approval.ts): the comment's identity and the time of his tap. */
-const approvalKey = (t: Pick<AnswerTarget, 'repo' | 'pr' | 'cardId' | 'rowId'>, answeredAt: unknown): string => `review:${t.repo}#${t.pr}:${t.cardId ?? ''}:${t.rowId}:${answeredAt ?? ''}`;
+const approvalKey = (t: Pick<AnswerTarget, 'repo' | 'pr' | 'cardId' | 'rowId'>, answeredAt: unknown): string => `${approvalPrefix(t)}${answeredAt ?? ''}`;
+/** Every approval of one comment, whatever tap it was for. */
+const approvalPrefix = (t: Pick<AnswerTarget, 'repo' | 'pr' | 'cardId' | 'rowId'>): string => `review:${t.repo}#${t.pr}:${t.cardId ?? ''}:${t.rowId}:`;
 
 /**
- * Posts he tapped that the board lost, to put back through the normal path (the sweep re-sends the recorded tap: the row is marked answered at the tap's own time,
- * then it posts like any Post, approved by that tap). Only while the row has no answer, is not posted or skipped, and no approval was ever recorded for the tap.
+ * Posts he tapped that the board lost, to put back through the normal path (the sweep re-sends the recorded tap, then it posts like any Post, approved by that tap).
+ * Only for a recorded tap whose row is not posted or skipped and has no approval recorded for that tap, and only when the tap was lost: the row has no answer
+ * (it is marked answered at the tap's own time first), or it holds that very answer with no post state (the tap was dropped before any post started).
+ * wrongPost: the row was marked posted with another comment's reply (that id). Its approvals delivered as that reply are superseded and the row goes back to
+ * pending with no post state, then the tap is replayed. An identical reply already in the row's own thread is adopted, never posted twice.
  * rows-backend#2027, Dec 14 2026 2:36 PM ET: his Post on finding #1 of the resolved-threads card was posted as another card's finding #1 (the key had no card), so r4730441461 got no reply.
+ * rows-backend#2027, Dec 11 2026 2:36 AM ET, the same key bug over his five Posts in 9 seconds: 497's post took the holiday grant card's (467) text into 467's
+ * thread as r4884625986 and marked 497 posted, 505 adopted r4884625986 and was marked posted, 449 and 484 were skipped as in flight and kept no state, and 467
+ * was never marked. Eric, Dec 14 2026 10:59 PM ET: "Fix the board to replay my Dec 11 taps for those four and fix their records".
  */
-export const REPLAY_TAPS: readonly { card: string; n: number; at: string }[] = [
+export type ReplayTap = { card: string; n: number; at: string; wrongPost?: string };
+export const REPLAY_TAPS: readonly ReplayTap[] = [
   { card: 'engineer-prc-2027-blk-resolved-unfixed-d34fa34', n: 1, at: '2026-12-14T19:36:11.731Z' },
+  { card: 'engineer-prc-2027-4846073467-r2', n: 1, at: '2026-12-11T07:36:31.958Z' },
+  { card: 'engineer-prc-2027-4846073497-r2', n: 1, at: '2026-12-11T07:36:34.275Z', wrongPost: '4884625986' },
+  { card: 'engineer-prc-2027-4846073449-r2', n: 1, at: '2026-12-11T07:36:36.075Z' },
+  { card: 'engineer-prc-2027-4846073505-r3', n: 1, at: '2026-12-11T07:36:38.487Z', wrongPost: '4884625986' },
+  { card: 'engineer-prc-2027-4846073484-r2', n: 1, at: '2026-12-11T07:36:40.753Z' },
 ];
 
 export function makeAutoPost(deps: AutoPostDeps) {
   const gh = deps.gh ?? realGh;
   const netRetryMs = deps.netRetryMs ?? [5_000, 20_000];
   const now = deps.now ?? (() => new Date());
-  const inflight = new Set<string>();
+  /** Posts running now, by answerKey, with the answer each one handled (answered.at), so a tap that lands meanwhile is queued after it (queueAfter). */
+  const inflight = new Map<string, { done: Promise<unknown>; at?: string }>();
   const jobs = new Set<Promise<unknown>>();
   let me: string | null = null;
 
@@ -242,7 +257,31 @@ export function makeAutoPost(deps: AutoPostDeps) {
   async function post(t: AnswerTarget): Promise<Outcome> {
     const key = answerKey(t);
     if (inflight.has(key)) return { ok: null, skipped: 'inflight' };
-    inflight.add(key);
+    const run: { done: Promise<unknown>; at?: string } = { done: Promise.resolve() };
+    const done = postNow(t, key, run);
+    run.done = done;
+    inflight.set(key, run);
+    try { return await done; } finally { inflight.delete(key); }
+  }
+
+  /**
+   * A Post tapped while that comment is posting is never dropped: once the running post ends, a row still answered Post and not settled whose answer is not
+   * the one that post handled is queued for the sweep (auto_post posting, due now). rows-backend#2027, Dec 11 2026: 449 and 484 were skipped as in flight and lost.
+   */
+  function queueAfter(t: AnswerTarget): void {
+    const key = answerKey(t), running = inflight.get(key);
+    if (!running) return;
+    const j = running.done.catch(() => {}).then(async () => {
+      const fresh = (postedAnswers(board() ?? {}) as AnswerTarget[]).find((x) => answerKey(x) === key);
+      if (!fresh || inflight.has(key) || fresh.c.answered?.at === running.at) return;
+      const a = fresh.c.auto_post;
+      if ((a?.state === 'posting' || a?.state === 'holding') && a.for === fresh.c.answered?.at) return;
+      await setState(fresh, 'posting', 0, ['--auto-next', now().toISOString()]);
+    }).finally(() => jobs.delete(j));
+    jobs.add(j);
+  }
+
+  async function postNow(t: AnswerTarget, key: string, run: { at?: string }): Promise<Outcome> {
     const started = Date.now();
     const rec = (o: Partial<AutoPostTelemetry> & Pick<AutoPostTelemetry, 'outcome'>) => {
       const row: AutoPostTelemetry = { repo: t.repo, pr: t.pr, row_id: t.rowId, card_id: t.cardId, reason_code: null, http_status: null, latency_ms: Date.now() - started, bot_wake_avoided: 0, comment_id: null, url: null, ...o };
@@ -252,6 +291,7 @@ export function makeAutoPost(deps: AutoPostDeps) {
       const now_ = board() ?? {};
       const fresh = (postedAnswers(now_) as AnswerTarget[]).find((x) => answerKey(x) === key);
       if (!fresh) return { ok: null, skipped: 'settled' };
+      run.at = fresh.c.answered?.at;
       // QA's comments on a PR wait until he answered all of them (a row already on GitHub is still settled by the steps below).
       if (fresh.c.auto_post?.state !== 'posted' && awaitingGroup(now_, fresh)) { await hold(t, fresh.c, 'awaiting_group', null); return { ok: null, skipped: 'holding' }; }
       const fx = fixOf(fresh.c);
@@ -348,8 +388,6 @@ export function makeAutoPost(deps: AutoPostDeps) {
       const failure: AutoPostFailure = { reason: 'unknown', detail: errText(e), http: null };
       rec({ outcome: 'failed', reason_code: 'unknown' });
       return { ok: false, failure };
-    } finally {
-      inflight.delete(key);
     }
   }
 
@@ -382,11 +420,21 @@ export function makeAutoPost(deps: AutoPostDeps) {
     for (const r of REPLAY_TAPS) {
       const b = board() ?? {};
       const tapOf = (where: { repo?: string; pr?: number }): Json => ({ event: 'review.answer', decision_id: `${r.card}:${r.n}`, card_id: r.card, finding: r.n, comment_id: String(r.n), action: 'post', answered_at: r.at, ...where });
-      const [t] = answerTargets(b, tapOf({}));
+      let [t] = answerTargets(b, tapOf({}));
       const recorded = (b.asks ?? []).some((a: Json) => a?.id === `${r.card}:${r.n}:post:${r.at}`);
-      if (!t || !recorded || t.c.answered || settled(t.c.status) || hasAnyApproval(deps.db, approvalKey(t, r.at))) continue;
+      if (!t || !recorded || inflight.has(answerKey(t))) continue;
+      if (r.wrongPost && t.c.status === 'posted' && String(t.c.posted_comment_id) === r.wrongPost && t.c.answered?.at === r.at) {
+        supersedeDeliveredTo(deps.db, approvalPrefix(t), r.wrongPost);
+        const reset = await deps.runAb(['review-status', `${t.repo}#${t.pr}`, t.ref, 'pending', ...(t.cardId ? ['--card', t.cardId] : []), '--clear-post']).then((x) => x.code === 0, () => false);
+        [t] = answerTargets(board() ?? {}, tapOf({}));
+        if (!reset || !t) continue;
+      }
+      if (settled(t.c.status) || hasAnyApproval(deps.db, approvalKey(t, r.at))) continue;
+      const lost = !t.c.answered;
+      const dropped = t.c.answered?.action === 'post' && t.c.answered.at === r.at && !t.c.auto_post;
+      if (!lost && !dropped) continue;
       const p = tapOf({ repo: t.repo, pr: t.pr });
-      if (await deps.runAb(['ask', '-'], JSON.stringify(p)).then((x) => x.code === 0, () => false)) api.handle(p);
+      if (dropped || await deps.runAb(['ask', '-'], JSON.stringify(p)).then((x) => x.code === 0, () => false)) api.handle(p);
     }
   }
 
@@ -404,6 +452,7 @@ export function makeAutoPost(deps: AutoPostDeps) {
       if (all.some((t) => t.c.answered?.edited && !t.c.answered.final_text)) return { engaged: false, started: 0 };
       const settled = (t: AnswerTarget) => t.c.status === 'posted' || t.c.status === 'skipped';
       if (!all.length || all.some((t) => !settled(t) && t.c.answered?.action !== 'post')) return { engaged: false, started: 0 };
+      for (const t of all) if (!settled(t) && inflight.has(answerKey(t))) queueAfter(t);
       const todo = all.filter((t) => {
         if (settled(t) || inflight.has(answerKey(t))) return false;
         const a = t.c.auto_post;

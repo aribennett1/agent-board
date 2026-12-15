@@ -1736,6 +1736,10 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const autoFlag = flag(args, "--auto-post"), autoReason = flag(args, "--auto-reason"), autoAttempt = flag(args, "--auto-attempt"), commentIdFlag = flag(args, "--comment-id");
   // --card <id>: only that card's finding. Finding numbers are per card, so "1" on a PR with two cards named both (rows-backend#2024, Dec 10 2026).
   const cardFlag = flag(args, "--card");
+  // --clear-post (with pending; board-only, src/review-auto-post.ts REPLAY_TAPS wrongPost): the row was marked posted with a reply that is not its own, so its
+  // posted link, comment id and post state go.
+  const clearPost = args.includes("--clear-post");
+  if (clearPost && !args.includes("pending")) die(2, "review-status: --clear-post goes with pending");
   if (autoFlag !== undefined && !["posting", "posted", "failed", "holding"].includes(autoFlag)) die(2, "review-status: --auto-post must be posting, posted, failed or holding");
   const autoSha = flag(args, "--auto-sha"), autoNext = flag(args, "--auto-next");
   if (autoNext !== undefined && Number.isNaN(Date.parse(autoNext))) die(2, "review-status: --auto-next must be an ISO time");
@@ -1755,7 +1759,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const clearStart = startFlag === "0" || startFlag === "none";
   if (startFlag !== undefined && !clearStart && !/^[1-9]\d*$/.test(startFlag)) die(2, "review-status: --start-line must be a positive whole number (0 or none clears it)");
   if (lineFlag !== undefined && !/^[1-9]\d*$/.test(lineFlag)) die(2, "review-status: --line must be a positive whole number");
-  const done = args.includes("--done"), undone = args.includes("--undone"); const rest = args.filter((a) => a !== "--done" && a !== "--undone");
+  const done = args.includes("--done"), undone = args.includes("--undone"); const rest = args.filter((a) => a !== "--done" && a !== "--undone" && a !== "--clear-post");
   const m = /^([\w.-]+)#(\d+)$/.exec(rest[0] ?? "");
   const hasRewrite = answerQFlag !== undefined || bodyFlag !== undefined || contextFlag !== undefined;
   const hasAnchor = startFlag !== undefined || lineFlag !== undefined;
@@ -1793,6 +1797,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
       if (addressed) { c.addressed = { at: new Date().toISOString(), by: "QA" }; delete c.code_changed; }
       if (codeChangedFlag !== undefined && c.status !== "posted" && c.status !== "skipped") c.code_changed = { head: codeChangedFlag, at: new Date().toISOString() };
       if (headFlag !== undefined) c.head = headFlag;
+      if (clearPost) { delete c[row ? "url" : "posted_url"]; delete c.posted_comment_id; delete c.auto_post; }
       stampAuto(c);
     };
     const rows = new Set(), found = new Set(), out = [];

@@ -33,6 +33,11 @@ export function approvedFor(db: DatabaseSync, cardId: string, text: string, vari
   return rows.find((r) => r.content_sha256 === want || variants(r.text).some((v) => contentHash(v) === want)) ?? null;
 }
 
+/** Approvals under keyPrefix (one comment's, any tap) marked delivered as comment commentId: superseded, because that comment is not theirs. */
+export function supersedeDeliveredTo(db: DatabaseSync, keyPrefix: string, commentId: string): number {
+  return Number(db.prepare("UPDATE message_approvals SET status = 'superseded' WHERE substr(card_id, 1, length(?)) = ? AND status = 'delivered' AND delivered_url LIKE ?").run(keyPrefix, keyPrefix, `%#discussion_r${commentId}`).changes);
+}
+
 export const hasAnyApproval = (db: DatabaseSync, cardId: string): boolean => !!db.prepare('SELECT 1 FROM message_approvals WHERE card_id = ? LIMIT 1').get(cardId);
 
 export function markAttempt(db: DatabaseSync, id: number, r: { ok: boolean; error?: string; url?: string; at?: string }): void {

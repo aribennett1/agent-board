@@ -972,3 +972,83 @@ test('a reply to a later comment of a thread lands under the thread root: it is 
   assert.equal(again.posts().length, 0);
   assert.equal(finding(f, 'engineer-prc-2001-501-2').posted_comment_id, '9');
 });
+
+
+// rows-backend#2027 (Dec 11 2026 2:36 AM ET): his five Posts in 9 seconds hit the PR-and-number key bug. 497 posted 467's text into 467's thread (r4884625986) and was
+// marked posted, 505 adopted that reply, 449 and 484 were skipped as in flight with no state, and 467 was never marked. REPLAY_TAPS replays the four lost taps
+// (and marks 467 with its own reply): each posts once in its own thread with his approved text, and a later sweep posts nothing.
+test('the Dec 11 #2027 taps replay: dropped and wrongly marked rows post once in their own threads, the misplaced reply is adopted by its own card, and the bad approvals are superseded', async () => {
+  const PR = 'https://github.com/ROWSHR/rows-backend/pull/2027';
+  const WRONG = '4884625986';
+  const taps: [string, number, string][] = [
+    ['engineer-prc-2027-4846073467-r2', 4846073467, '2026-12-11T07:36:31.958Z'],
+    ['engineer-prc-2027-4846073497-r2', 4846073497, '2026-12-11T07:36:34.275Z'],
+    ['engineer-prc-2027-4846073449-r2', 4846073449, '2026-12-11T07:36:36.075Z'],
+    ['engineer-prc-2027-4846073505-r3', 4846073505, '2026-12-11T07:36:38.487Z'],
+    ['engineer-prc-2027-4846073484-r2', 4846073484, '2026-12-11T07:36:40.753Z'],
+  ];
+  const wrongly = new Set([4846073497, 4846073505]);
+  const cards = taps.map(([id, comment, at]) => {
+    const d = { ...prcCard(id, comment), group: '#2027', card_ref: PR };
+    d.post_comments = [{ ...d.post_comments[0], url: `${PR}#discussion_r${comment}`, body: `Reply for ${comment}.`, answered: { at, action: 'post' },
+      auto_post: wrongly.has(comment) ? { state: 'posted', at, attempt: 1, for: at } : undefined,
+      ...(wrongly.has(comment) ? { status: 'posted', posted_url: `${PR}#discussion_r${WRONG}`, posted_comment_id: WRONG } : {}) } as any];
+    return d;
+  });
+  const g = replyGh();
+  g.state.existing = [
+    ...taps.map(([, comment]) => ({ id: comment, user: { login: 'alexmglover' }, body: 'root' })),
+    { id: Number(WRONG), in_reply_to_id: 4846073467, user: { login: 'eric-gh' }, body: 'Reply for 4846073467.', html_url: `${PR}#discussion_r${WRONG}` },
+  ];
+  const asks = taps.map(([id, , at]) => ({ id: `${id}:1:post:${at}`, at, item_key: `decision:${id}`, label: 'x', kind: 'review', text: 'Finding #1: Post', ref: `${id}:1` }));
+  const e = setup({ ...prcBoard(...cards), asks }, { gh: g });
+  const bad = (id: string) => e.db.prepare("INSERT INTO message_approvals (card_id, destination, content_sha256, text, approved_at, status, attempts, delivered_url, delivered_at) VALUES (?, 'github:rows-backend#2027', 'x', 'Reply for 4846073467.', ?, 'delivered', 1, ?, ?)")
+    .run(`review:rows-backend#2027:${id}:1:2026-12-11T07:36:31.958Z`, taps[0][2], `${PR}#discussion_r${WRONG}`, taps[0][2]);
+  bad('engineer-prc-2027-4846073497-r2'); bad('engineer-prc-2027-4846073505-r3');
+  await e.app.autoPost.sweep(); await e.app.autoPost.idle();
+  const sent = g.posts().map((p) => [p.args[3].replace('repos/ROWSHR/rows-backend/pulls/2027/comments/', ''), JSON.parse(p.input!).body]).sort();
+  assert.deepEqual(sent, [4846073449, 4846073484, 4846073497, 4846073505].map((c) => [`${c}/replies`, `Reply for ${c}.`]));
+  const f = (id: string) => finding(e, id);
+  assert.deepEqual([f(taps[0][0]).status, f(taps[0][0]).posted_comment_id], ['posted', WRONG]);
+  const ids = taps.slice(1).map(([id]) => f(id));
+  for (const x of ids) assert.equal(x.status, 'posted');
+  assert.equal(new Set(ids.map((x) => x.posted_comment_id)).size, 4);
+  assert.ok(!ids.some((x) => x.posted_comment_id === WRONG));
+  const st = (k: string) => (e.db.prepare('SELECT status FROM message_approvals WHERE card_id = ?').get(k) as { status: string }).status;
+  assert.equal(st('review:rows-backend#2027:engineer-prc-2027-4846073497-r2:1:2026-12-11T07:36:31.958Z'), 'superseded');
+  assert.equal(st('review:rows-backend#2027:engineer-prc-2027-4846073505-r3:1:2026-12-11T07:36:31.958Z'), 'superseded');
+  for (const [id, , at] of taps.slice(1)) assert.equal(st(`review:rows-backend#2027:${id}:1:${at}`), 'delivered');
+  await e.app.autoPost.sweep(); await e.app.autoPost.idle();
+  assert.equal(g.posts().length, 4);
+});
+
+// rows-backend#2027 (Dec 11 2026): a Post that landed while a post of that comment was running was skipped as in flight and kept no state, so nothing ever
+// posted it. It is queued now: once the running post ends without handling his newer answer, the row is queued for the sweep.
+test('a Post tapped while that comment is posting is queued after it, never dropped', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const g = replyGh();
+  const inner = g.gh;
+  let n = 0;
+  const gh: GhRunner = async (args, input) => {
+    if (args.includes('POST') && ++n === 1) { g.calls.push({ args, input }); await gate; throw new GhApiError('HTTP 422: Validation Failed (pull_request_review_thread.line must be part of the diff)', 422); }
+    return inner(args, input);
+  };
+  const id = 'engineer-prc-2001-501-2';
+  const e = setup(prcBoard(prcCard(id, 501, { answered: undefined, auto_post: undefined })), { gh: { ...g, gh } });
+  const tap = (at: string) => ({ event: 'review.answer', decision_id: `${id}:1`, card_id: id, repo: 'rows-backend', pr: 2001, comment_id: '1', finding: 1, action: 'post', answered_at: at });
+  const T1 = '2026-12-14T10:00:00.000Z', T2 = '2026-12-14T10:00:05.000Z';
+  await e.send(tap(T1));
+  for (let i = 0; i < 200 && n === 0; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(n, 1, 'the first post is running');
+  await e.send(tap(T2));
+  release();
+  await e.app.autoPost.idle();
+  const queued = finding(e, id);
+  assert.deepEqual([queued.answered.at, queued.auto_post.state], [T2, 'posting']);
+  await e.app.autoPost.sweep(); await e.app.autoPost.idle();
+  assert.equal(g.posts().length, 2);
+  assert.equal(finding(e, id).status, 'posted');
+  const keys = (e.db.prepare('SELECT card_id FROM message_approvals ORDER BY id').all() as { card_id: string }[]).map((a) => a.card_id);
+  assert.deepEqual(keys, [`review:rows-backend#2001:${id}:1:${T1}`, `review:rows-backend#2001:${id}:1:${T2}`]);
+});
