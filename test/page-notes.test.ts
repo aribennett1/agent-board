@@ -53,12 +53,11 @@ test('re-post after Eric edited: his body stays, only the bot\'s latest version 
   assert.equal(postNote(db, note({ body: '- Bot v3.' }), T3).note.body, '- Bot v3.');
 });
 
-test('an edit that equals the bot\'s version is not an edit; a blank or huge edit and an unknown id are refused', () => {
+test('an edit that equals the bot\'s version is not an edit; a blank edit and an unknown id are refused', () => {
   const { db } = env();
   postNote(db, note(), T1);
   assert.equal(editNote(db, 'grok-prep-demo', note().body, T2)!.edited_at, null);
   assert.equal(editNote(db, 'grok-prep-demo', '   ', T2), null);
-  assert.equal(editNote(db, 'grok-prep-demo', 'x'.repeat(20_001), T2), null);
   assert.equal(editNote(db, 'grok-nope', 'text', T2), null);
 });
 
@@ -101,7 +100,6 @@ test('noteError: bot, id and its prefix, title and body rules', () => {
   assert.equal(rule({ title: '  ' }), 'note_no_title');
   assert.equal(rule({ title: 'x'.repeat(101) }), 'note_bad_title');
   assert.equal(rule({ body: ' \n' }), 'note_no_body');
-  assert.equal(rule({ body: 'x'.repeat(20_001) }), 'note_too_long');
 });
 
 // ---- the board feed, version, routes
@@ -254,4 +252,18 @@ test('ab note is in the help and a note is not a card or a notification', () => 
     assert.equal((d.prepare('SELECT COUNT(*) AS n FROM ui_notifications').get() as { n: number }).n, 0);
     assert.equal(JSON.parse((d.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as any)?.json ?? '{"decisions":[]}').decisions.length, 0);
   } finally { d.close(); }
+});
+
+test('notes have no size limit: a body over 20,000 characters posts, and Eric can save an edit that long (Eric, Dec 15 2026)', async () => {
+  const e = setup();
+  const long = '- Line of prep notes.\n'.repeat(1_500);
+  assert.ok(long.length > 20_000);
+  assert.equal(noteError(note({ body: long })), null);
+  assert.equal(postNote(e.db, note({ body: long }), T1).note.body, long.trim());
+  const mine = '- My edit.\n'.repeat(2_500);
+  assert.ok(mine.length > 20_000);
+  assert.equal((await e.post('/__ab/notes/edit', { id: 'grok-prep-demo', body: mine })).status, 200);
+  assert.equal(listNotes(e.db)[0].body, mine.trim());
+  const cli = ab(fresh(), ['note', 'grok-prep-cli', '--title', 'Prep notes (demo)', '--bot', 'Grok Bot', '--check'], long);
+  assert.equal(cli.code, 0, cli.stderr);
 });

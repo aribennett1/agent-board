@@ -100,7 +100,7 @@
 //                                                      Acknowledging one never wakes a bot.
 //   ab note <id> --title "short line" --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> [--check] [--body "..."] < body.md
 //                                                      posts or replaces a GENERAL NOTE on the Notes tab (under Planner), by id: the id starts with the bot's prefix (grok-, planner-, ...),
-//                                                      --title is one short line (100 visible chars or fewer), the body is markdown with bullets, from stdin (or --body "..." / --body -; 20000 chars or fewer).
+//                                                      --title is one short line (100 visible chars or fewer), the body is markdown with bullets, from stdin (or --body "..." / --body -; no size limit).
 //                                                      Same id again replaces your version. Not a card: no options, never "your turn", never in a badge or the favicon, nobody is woken.
 //                                                      Eric can edit a note's body and dismiss it. If he edited it, your re-post does NOT overwrite his text: it only updates
 //                                                      your latest version (he can switch to it). A dismissed note stays dismissed (a re-post is saved but stays hidden).

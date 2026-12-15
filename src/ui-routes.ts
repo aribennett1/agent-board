@@ -2,7 +2,7 @@ import { clearNotices } from './notices.ts';
 import { approveMessage } from './message-approval.ts';
 import { attentionEvent } from './attention-telemetry.ts';
 import { listActivity } from './activity.ts';
-import { dismissNote, editNote, listNotes, NOTE_BODY_MAX, restoreNote, useBotVersion } from './page-notes.ts';
+import { dismissNote, editNote, listNotes, restoreNote, useBotVersion } from './page-notes.ts';
 import { botStatus } from './bot-status.ts';
 import { taskTableOf } from './task-table.ts';
 import { readPhpCheckQueue, withPhpCheckPrs, withPhpCheckRows } from './php-check-queue.ts';
@@ -525,16 +525,14 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     const act = NOTE_ACTIONS[c.req.param('action')];
     if (!act) return fail(404);
     if (!jsonOnly(c.req.header('Content-Type'))) return fail(415);
-    const raw = await body(c.req.raw, NOTE_BODY_MAX * 4 + 1024);
-    if (raw === null) return fail(400);
     let b: Json;
     try {
-      b = JSON.parse(raw);
+      b = JSON.parse(await c.req.raw.text());
     } catch {
       return fail(400);
     }
     if (!b || typeof b !== 'object' || Array.isArray(b) || !isId(b.id)) return fail(400);
-    if (c.req.param('action') === 'edit' && (!isStr(b.body) || !b.body.trim() || b.body.trim().length > NOTE_BODY_MAX)) return fail(400);
+    if (c.req.param('action') === 'edit' && (!isStr(b.body) || !b.body.trim())) return fail(400);
     return act(b.id, b, clock.now().toISOString()) ? c.json({ ok: true }, 200) : fail(404);
   });
 

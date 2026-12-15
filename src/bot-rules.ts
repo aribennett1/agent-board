@@ -1,6 +1,5 @@
 import { MAX_VISIBLE } from './first-sentence.ts';
 import { HANDOFF_MAX } from './item-brief.ts';
-import { NOTE_BODY_MAX } from './page-notes.ts';
 import { ITEM_KEY_KINDS, proofCommand, replyCommand } from './item-keys.ts';
 import { BUILD_KINDS, cardSchema } from './card-builders.ts';
 import {
@@ -100,7 +99,7 @@ Three channels, enforced by the board: a card is for a decision or action Eric m
 \`ab note <id> --title "short line" --bot <name> [--check] < body.md\` posts or replaces a general note on the Notes tab (under Planner): a markdown body with bullets, for things Eric reads or keeps, like the weekly pods prep. It is not a card and not a notice: no options, never his turn, never in a badge or the favicon, and nobody is woken.
 
 - the id starts with your bot's prefix (see the id prefixes above); the same id again replaces your version
-- \`--title\`: required, one line of ${MAX_VISIBLE} visible characters or fewer. The body comes from stdin, or \`--body "..."\`: required, ${NOTE_BODY_MAX} characters or fewer; bare ticket ids and PR numbers are linked for you
+- \`--title\`: required, one line of ${MAX_VISIBLE} visible characters or fewer. The body comes from stdin, or \`--body "..."\`: required, no size limit; bare ticket ids and PR numbers are linked for you
 - Eric can edit a note's body and dismiss it. After he edits, your re-post does not overwrite his text: it only updates your latest version, which he can switch to. A dismissed note stays dismissed
 - \`--check\` runs the rules and writes nothing. The output says \`created\`, \`updated\` or \`unchanged\`, and whether his edit was kept
 

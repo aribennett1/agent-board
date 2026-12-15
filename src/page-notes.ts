@@ -12,7 +12,7 @@ export type { PageNote };
 // Edit rule: `body` is what Eric reads. Until he edits, a bot re-post replaces it (and `bot_body`). Once he has edited it
 // (`edited_at` set), a re-post only replaces `bot_body`, the bot's latest version, and `body` stays his until he picks "Use <bot>'s version".
 
-export const NOTE_BODY_MAX = 20_000;
+// No size limit on a note's body (Eric, Dec 15 2026 11:39 AM ET: "Update the board that notes have no size limit").
 export const NOTE_USAGE = 'usage: ab note <id> --title "short line" --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> [--check] [--body "..."] < body.md  |  ab note <id> --dismiss [--reason "..."]  |  ab note <id> --restore';
 
 export type NoteIn = { id: string; bot: string; title: string; body: string };
@@ -31,7 +31,6 @@ export function noteError(n: Partial<NoteIn>): { rule: string; error: string } |
   const te = noticeTitleError(n.title);
   if (te) return bad('note_bad_title', te);
   if (typeof n.body !== 'string' || !n.body.trim()) return bad('note_no_body', 'the body is required: write the markdown on stdin (ab note <id> --title ... --bot ... < body.md) or pass --body "..."');
-  if (n.body.trim().length > NOTE_BODY_MAX) return bad('note_too_long', `the body is ${n.body.trim().length} characters; keep it to ${NOTE_BODY_MAX} or fewer`);
   return null;
 }
 
@@ -53,7 +52,7 @@ export function postNote(db: DatabaseSync, n: NoteIn, at: string): { note: PageN
 export function editNote(db: DatabaseSync, id: string, body: string, at: string): PageNote | null {
   const old = get(db, id);
   const text = body.trim();
-  if (!old || !text || text.length > NOTE_BODY_MAX) return null;
+  if (!old || !text) return null;
   db.prepare('UPDATE ui_page_notes SET body = ?, edited_at = ? WHERE id = ?').run(text, text === old.bot_body ? null : at, id);
   return get(db, id)!;
 }
