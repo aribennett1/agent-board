@@ -22,6 +22,12 @@ export function grantAuthorization(db: DatabaseSync, g: GrantIn): AuthRow {
   const ticket = g.ticket ? g.ticket.toUpperCase() : null;
   const r = db.prepare('INSERT OR IGNORE INTO authorizations (id, source_kind, source_id, quote, granted_at, scope, repo, pr, ticket, work_item, branch, status, created_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
     .run(id, g.sourceKind, g.sourceId, g.quote.slice(0, 2000), g.grantedAt, g.scope.slice(0, 2000), repoName(g.repo) ?? (pr ? 'rows-backend' : null), pr, ticket, g.workItem ?? null, g.branch ?? null, 'active', g.createdBy ?? 'board', now);
+  // A card answered again after a bot reopened it (a written note, then his real answer) keeps one row per card: a later grant from his
+  // answer replaces an earlier answer's quote and time, so the row quotes the answer that approved, not the note before it.
+  if (!Number(r.changes) && g.createdBy === 'answer') {
+    db.prepare("UPDATE authorizations SET quote = ?, granted_at = ?, scope = ?, updated_at = ? WHERE id = ? AND status = 'active' AND created_by = 'answer' AND granted_at < ? AND quote <> ?")
+      .run(g.quote.slice(0, 2000), g.grantedAt, g.scope.slice(0, 2000), now, id, g.grantedAt, g.quote.slice(0, 2000));
+  }
   const row = db.prepare('SELECT * FROM authorizations WHERE id = ?').get(id) as AuthRow;
   if (Number(r.changes)) attentionEvent('auth.granted', { refs: [pr ? `pr:${row.repo}/${pr}` : null, ticket], at: g.grantedAt, uid: `auth:${id}:granted`, meta: { auth_id: id, source_kind: g.sourceKind, source_id: g.sourceId, ticket, work_item: g.workItem ?? null, created_by: g.createdBy ?? 'board' } });
   return row;
@@ -105,6 +111,17 @@ export function undoExceptionEvent(d: Json, at: string): void {
     meta: { card: d.id, sha: d.sha ?? null, rule: 'revert-check', file_hashes: fileHashes }, metrics: { hunks: hunks.length, files: fileHashes.length } });
 }
 
+/**
+ * A plan approval card offers an OK option ("OK, send to QA then Engineer"). His own written words on it (answer "custom": a question, a
+ * clarification) are a note to the bot, not his OK, so they authorize nothing (Dec 14 2026: the ROWS-6393, ROWS-6516 and ROWS-6300 plan rows
+ * quoted his questions). Picking the OK option, or typing its label, still approves.
+ */
+function noteOnApprovalCard(d: Json, a: Json, labels: string[]): boolean {
+  if (a.answer !== 'custom' || !(/^planner-/i.test(String(d.id)) || /\bplan\b/i.test(String(d.question ?? '')))) return false;
+  const ok = (Array.isArray(d.options) ? d.options : []).map((o: Json) => String(o?.label ?? '').trim()).filter((l: string) => /^(ok|yes)\b/i.test(l));
+  return ok.length > 0 && !labels.some((l) => ok.includes(l.trim()));
+}
+
 export function authorizeFromAnswer(db: DatabaseSync, d: Json, at: string): AuthRow | null {
   try { undoExceptionEvent(d, at); } catch { /* telemetry only */ }
   try {
@@ -112,6 +129,7 @@ export function authorizeFromAnswer(db: DatabaseSync, d: Json, at: string): Auth
     if (!a || (nonCodeCard(d) && !reviewFix(d, a))) return null;
     const labels: string[] = (Array.isArray(a.answer_label) ? a.answer_label : [a.answer_label ?? a.custom_text ?? a.answer]).map((x: unknown) => String(x ?? ''));
     if (a.action === 'decline' || !labels.some((l) => l.trim() && !HOLD_RE.test(l))) return null;
+    if (noteOnApprovalCard(d, a, labels)) return null;
     const { repo, pr, ticket } = cardScope(d);
     if (!pr && !ticket) return null;
     const plan = /^planner-/i.test(String(d.id)) || /\bplan\b/i.test(String(d.question ?? ''));

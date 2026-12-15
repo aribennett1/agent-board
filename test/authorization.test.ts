@@ -69,3 +69,43 @@ test('Slack drafts, undo-pass, statement and comment-edit cards still grant noth
     assert.equal(activeAuthorizationFor(db, { repo: 'ROWSHR/rows-backend', pr: 9001 }), null);
   } finally { db.close(); }
 });
+
+// Plan approval cards (Dec 14 2026): his written question on the ROWS-6393, ROWS-6516 and ROWS-6300 plan cards was stored as the plan's
+// authorization quote, and his later OK on the same card (after Planner reopened it) was ignored by INSERT OR IGNORE.
+const planCard = (over: Record<string, unknown> = {}) => ({ id: 'planner-rows-6393-plan', title: 'Plan: a policy end date is the last day covered', group: 'ROWS-6393',
+  question: 'Is this plan for making a policy end date the last day covered OK to send to QA for review, then to Engineer to build?',
+  options: [{ id: 'ok', label: 'OK, send to QA then Engineer' }, { id: 'changes', label: 'Changes needed' }], ...over });
+const custom = (text: string, at: string) => ({ answer: 'custom', answer_label: text, custom_text: text, answered_by: 'app', answered_at: at });
+const okPick = (at: string) => ({ answer: 'ok', answer_label: 'OK, send to QA then Engineer', answered_by: 'app', answered_at: at });
+
+test('plan approval card: his written question grants nothing; his later OK grants and quotes the OK', () => {
+  const db = fresh();
+  try {
+    assert.equal(authorizeFromAnswer(db, planCard({ answer: custom('I already asked you if we should replace end_date with unassigned_at in the scopes', '2026-12-15T02:35:23.591Z') }), AT), null);
+    const a = authorizeFromAnswer(db, planCard({ answer: okPick('2026-12-15T02:46:37.262Z') }), AT);
+    assert.equal(a?.quote, 'OK, send to QA then Engineer');
+    assert.equal(a?.granted_at, '2026-12-15T02:46:37.262Z');
+    assert.equal(a?.ticket, 'ROWS-6393');
+  } finally { db.close(); }
+});
+
+test('plan approval card: a row left by an earlier written answer takes his later OK as its quote and time', () => {
+  const db = fresh();
+  try {
+    const first = authorizeFromAnswer(db, planCard({ id: 'planner-rows-6300-intake', question: 'How do you think remembering the end date on deactivate should be built?', options: [{ id: 'log-walk', label: 'Activity log: walk back to the last change from a future date' }], answer: custom('How about the resource does a lookup?', '2026-12-14T22:38:28.613Z') }), AT);
+    assert.ok(first, 'an intake card with no OK option still grants on his written direction');
+    const later = authorizeFromAnswer(db, planCard({ id: 'planner-rows-6300-intake', question: 'How do you think remembering the end date on deactivate should be built?', options: [{ id: 'log-walk', label: 'Activity log: walk back to the last change from a future date' }], answer: { answer: 'log-walk', answer_label: 'Activity log: walk back to the last change from a future date', answered_at: '2026-12-14T22:49:45.239Z' } }), AT);
+    assert.equal(later?.id, first.id);
+    assert.equal(later?.quote, 'Activity log: walk back to the last change from a future date');
+    assert.equal(later?.granted_at, '2026-12-14T22:49:45.239Z');
+    const older = authorizeFromAnswer(db, planCard({ id: 'planner-rows-6300-intake', question: 'How do you think remembering the end date on deactivate should be built?', options: [{ id: 'log-walk', label: 'Activity log: walk back to the last change from a future date' }], answer: custom('an older note replayed', '2026-12-14T22:40:00.000Z') }), AT);
+    assert.equal(older?.quote, 'Activity log: walk back to the last change from a future date', 'an older answer never replaces a newer one');
+  } finally { db.close(); }
+});
+
+test('plan approval card: typing the OK label still approves', () => {
+  const db = fresh();
+  try {
+    assert.equal(authorizeFromAnswer(db, planCard({ answer: custom('OK, send to QA then Engineer', AT) }), AT)?.quote, 'OK, send to QA then Engineer');
+  } finally { db.close(); }
+});
