@@ -109,6 +109,26 @@ test('ab build --raise and ab raise refuse a repeat of an OK with exit 4 (repeat
   assert.equal(hatch.status, 0, hatch.stderr);
 });
 
+test('repeat_of may name a card that was cleared (kept only in ui_tombstones), and still refuses an id the board never had', () => {
+  const e = setup();
+  const first = e.cli(JSON.stringify(base({ question: 'Post this reply to zed on the widget pull request?' })), 'build', 'decision', '--bot', 'Engineer', '--pr', '9001', '--topic', 'widget-reply', '--raise');
+  assert.equal(first.status, 0, first.stderr);
+  const id = 'engineer-pr-9001-widget-reply';
+  e.answer(id, { answer: 'post', answer_label: 'Post', answered_by: 'app', answered_at: new Date(Date.now() - 3_600_000).toISOString() });
+  const cleared = e.cli(null, 'clear', id, '--reason', 'test: cleared after his answer');
+  assert.equal(cleared.status, 0, cleared.stderr);
+  assert.equal(e.board().decisions.some((d: Json) => d.id === id), false, 'cleared off the board');
+  const other = { ...base({ question: 'Should the board put the test reply into the reviewer thread now?' }) };
+  const card = JSON.parse(e.cli(JSON.stringify({ ...other, answers_comment: { ...other.answers_comment, url: other.answers_comment.url + '9' } }), 'build', 'decision', '--bot', 'Engineer', '--pr', '9001', '--topic', 'hatch-cleared').stdout).card;
+  card.answers_comment.url = other.answers_comment.url;
+  const unknown = e.cli(JSON.stringify({ ...card, repeat_of: 'engineer-pr-9001-never-existed' }), 'raise', '--check', '--bot', 'Engineer');
+  assert.notEqual(unknown.status, 0, unknown.stdout);
+  assert.match(unknown.stdout + unknown.stderr, /unknown_repeat_of/);
+  const hatch = e.cli(JSON.stringify({ ...card, repeat_of: id }), 'raise', '--bot', 'Engineer');
+  assert.equal(hatch.status, 0, hatch.stdout + hatch.stderr);
+  assert.equal(e.board().decisions.find((d: Json) => d.repeat_of === id)?.repeat_of, id);
+});
+
 test('repeat_ok is terminal and is listed in the refusal catalog (ab schema)', () => {
   const e = raiseError('repeat_ok', 'raise x asks for an OK Eric already gave on y');
   assert.equal(e.class, 'terminal');

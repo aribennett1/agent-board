@@ -386,7 +386,7 @@ import { importQaFindings, parseQaEscape, parseQaFinding, parseQaRecord, parseQa
 import { turnHooks } from "../src/telemetry-turns.ts";
 import { sectionBytes, cardBlockBytes } from "../src/telemetry-exec.ts";
 import { migratePrNotes, parsePrNote, savePrNote } from "../src/pr-note.ts";
-import { afterError, allRaiseProblems, botOfKey, wokenBotOf, callerBot, fillAuthor, groupLinkError, optionsShapeError, lintRaise, sqlBoardIO, writeLog, writeRaise, ALLOWED, BOARD_BOTS, BULK_RE, EMPTY_BOARD, ID_RE, PRIORITIES, SAY_MAX, SAY_MIN_WORDS, assistantFieldError, bulkProblems, contextParaError, detailsError, detailsText, findingNumberOf, isBlank, isPerFindingReviewCard, isPriority, isPushCard, nonBlank, PUSH_CARD_RETIRED, paragraphError, postApprovalError, priorityOf, raiseShapeError, rawTicketError, sameSha, sanitizeSvg, splitLongParagraphs, storedChecks, visibleLen, storedProblems, svgError, titleError, words } from "../src/raise-core.ts";
+import { afterError, allRaiseProblems, botOfKey, wokenBotOf, callerBot, fillAuthor, groupLinkError, optionsShapeError, lintRaise, sqlBoardIO, writeLog, writeRaise, ALLOWED, BOARD_BOTS, BULK_RE, EMPTY_BOARD, ID_RE, PRIORITIES, SAY_MAX, SAY_MIN_WORDS, assistantFieldError, cardKnownIn, bulkProblems, contextParaError, detailsError, detailsText, findingNumberOf, isBlank, isPerFindingReviewCard, isPriority, isPushCard, nonBlank, PUSH_CARD_RETIRED, paragraphError, postApprovalError, priorityOf, raiseShapeError, rawTicketError, sameSha, sanitizeSvg, splitLongParagraphs, storedChecks, visibleLen, storedProblems, svgError, titleError, words } from "../src/raise-core.ts";
 import { detailKeyOf, isItemKey, parseSayRef } from "../src/item-keys.ts";
 import { rulesMarkdown } from "../src/bot-rules.ts";
 import { raiseError } from "../src/card-errors.ts";
@@ -841,7 +841,7 @@ const tombstones = () => sql().prepare("SELECT json FROM ui_tombstones ORDER BY 
 const lastTomb = (id) => tombstones().filter((t) => t.id === id).pop();
 // A card id the board knows: on the board (open or answered) or archived. Used by repeat_of.
 const inArchive = (id) => Boolean(sql().prepare("SELECT 1 FROM archive_cards WHERE card_id = ?").get(id));
-const cardKnown = (b, id) => b.decisions.some((x) => x.id === id) || inArchive(id);
+const cardKnown = (b, id) => cardKnownIn(sql(), b, id);
 // ab say / notify / note refuse text that names a bot card id Eric cannot see waiting on him (hidden, stale, answered, cleared, archived, unknown): src/notice-card-ids.ts.
 function refuseHiddenCardIds(label, b, ...texts) {
   const bad = hiddenCardIds(texts, b, (id) => { const t = lastTomb(id); return t && !t.restored ? "cleared" : inArchive(id) ? "archived" : null; });

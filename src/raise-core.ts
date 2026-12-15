@@ -1102,6 +1102,10 @@ export const reportHiddenRows = (gaps: HiddenRow[]): void => {
   for (const g of gaps) console.error(`ab: visibility check: ${g.repo}#${g.pr} ${g.row} is ${rowVisibilityLabel({ state: 'hidden', card: g.card, why: g.why })}`);
 };
 
+/** A card id the board knows: on the board (open or answered), archived, or cleared (kept in ui_tombstones so ab restore can bring it back). Used by repeat_of. */
+export function cardKnownIn(db: DatabaseSync, b: Json, id: string): boolean {
+  return (b.decisions ?? []).some((x: Json) => x.id === id) || !!db.prepare('SELECT 1 FROM archive_cards WHERE card_id = ?').get(id) || !!db.prepare('SELECT 1 FROM ui_tombstones WHERE card_id = ?').get(id);
+}
 export function sqlBoardIO(db: DatabaseSync, o: { onDeclined?: RaiseOpts['onDeclined']; now?: () => Date; where?: string; onHiddenRows?: (gaps: HiddenRow[]) => void } = {}): BoardIO {
   return {
     tx: (fn) => {
@@ -1142,7 +1146,7 @@ export function sqlBoardIO(db: DatabaseSync, o: { onDeclined?: RaiseOpts['onDecl
     },
     archived: (id) => !!db.prepare('SELECT 1 FROM archive_cards WHERE card_id = ?').get(id),
     itemReadAt: (key) => (db.prepare('SELECT read_at FROM ui_item_read WHERE item_key = ?').get(key) as { read_at?: string } | undefined)?.read_at ?? '',
-    cardKnown: (b, id) => b.decisions.some((x: Json) => x.id === id) || !!db.prepare('SELECT 1 FROM archive_cards WHERE card_id = ?').get(id),
+    cardKnown: (b, id) => cardKnownIn(db, b, id),
   };
 }
 const rollback = Symbol('rollback');
