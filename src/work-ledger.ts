@@ -417,6 +417,9 @@ export type PrWorkDeps = {
   lastItemCall?: (bot: string, repo: string, pr: number) => string | null | undefined;
   /** The failed job's log (tail), for classification. Null when it cannot be read. */
   failureLog?: (runUrl: string) => Promise<string | null>;
+  /** Annotations of a cancelled check run's job (timeout or not), and its log. */
+  cancelAnnotations?: (jobUrl: string) => Promise<string | null>;
+  jobLog?: (jobUrl: string) => Promise<string | null>;
   /** Rerun the failed jobs of one run under the standing infra OK. Resolves to whether GitHub accepted the rerun. */
   rerun?: (a: { pr: string; runId: string; branch: string; check: string; sha: string }) => Promise<boolean>;
   /** Mark a draft ready for review. */
@@ -451,6 +454,42 @@ export async function defaultFailureLog(runUrl: string): Promise<string | null> 
   if (!id) return null;
   try { return (await ghRun(['run', 'view', id, '--repo', 'ROWSHR/rows-backend', '--log-failed'], 'work-ledger', 'run view', 32 << 20)).slice(-20_000); } catch { return null; }
 }
+
+/**
+ * Cancelled CI runs (GB-273, Eric, Dec 15 2026 12:03 PM ET: "Yes. Preferably the script should also send the hang and save some AI use").
+ * A check run cancelled because it hit the job timeout is a hang: Engineer's, as a failing check, not infra. The job's annotations say so
+ * ("The job has exceeded the maximum execution time of ..."). The likely hung test comes from the job log: the last test that started but
+ * never finished, else the last 30 log lines. Cancels for any other reason keep today's behavior.
+ */
+const TIMEOUT_CANCEL = /exceeded the maximum execution time|maximum execution time of \d+/i;
+const jobIdOf = (url: string): string | null => /\/job\/(\d+)/.exec(url)?.[1] ?? null;
+
+export async function cancelAnnotations(jobUrl: string): Promise<string | null> {
+  const job = jobIdOf(jobUrl);
+  if (!job) return null;
+  try { return await ghRun(['api', `repos/ROWSHR/rows-backend/check-runs/${job}/annotations`, '--jq', '[.[].message] | join("\\n")'], 'work-ledger', 'api annotations'); } catch { return null; }
+}
+
+export async function jobLog(jobUrl: string): Promise<string | null> {
+  const job = jobIdOf(jobUrl);
+  if (!job) return null;
+  try { return await ghRun(['api', `repos/ROWSHR/rows-backend/actions/jobs/${job}/logs`], 'work-ledger', 'api job logs', 32 << 20); } catch { return null; }
+}
+
+/** Pure. The likely hung test from a job log, or its last 30 lines. */
+export function hangExcerpt(log: string | null): string {
+  if (!log) return 'job log not available';
+  const lines = log.split('\n').map((l) => l.replace(/^\uFEFF/, '').replace(/^\S+Z\s/, '').trimEnd()).filter((l) => l.trim());
+  // Pest / PHPUnit progress: a finished test prints ✓, ✔, ⨯, - or a result word; a started test prints its name with no result.
+  const done = /^\s*(✓|✔|⨯|✘|ⅹ|-|!|\?)\s|^\s*(PASS|FAIL|WARN|SKIP|TODO|INCOMPLETE)\b|^\s*(OK|FAILURES!|ERRORS!)\b/;
+  const noise = /^\s*(##\[|Running|\d+\)|Run |composer|npm|>|Post |Complete|Cleaning|\[)/i;
+  let lastDone = -1;
+  lines.forEach((l, i) => { if (done.test(l)) lastDone = i; });
+  const started = lines.map((l, i) => ({ l, i })).filter(({ l, i }) => i > lastDone && !noise.test(l) && !/^\s*$/.test(l));
+  if (started.length) return `likely hung test: ${started[0].l.trim()}`;
+  return `last ${Math.min(30, lines.length)} log lines:\n${lines.slice(-30).join('\n')}`;
+}
+
 export const defaultRerun: NonNullable<PrWorkDeps['rerun']> = (a) => new Promise((resolve) => {
   execFile(CI_RERUN_CMD(), ['--pr', a.pr.split('#')[1], '--run-id', a.runId, '--branch', a.branch, '--sha', a.sha, '--check', a.check], { timeout: 120_000 }, (err, _out, stderr) => {
     if (err) console.error(`work-ledger: ci-rerun refused ${a.pr} run ${a.runId}: ${String(stderr ?? '').trim().split('\n').slice(-2).join(' ').slice(0, 300)}`);
@@ -524,6 +563,15 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
       detail = { ...detail, cls: c.cls, category: c.category, rule: c.rule, fingerprint: failureFingerprint(f.name, c), reruns: 0 };
     }
     w = observeWork(db, { id, kind: 'failed_check', pr, sha, owner: 'Engineer', wake_key: key, detail }, at);
+    // A timeout cancel is a hang: route it to Engineer as a failing check, with the likely hung test.
+    if (String(f.conclusion).toUpperCase() === 'CANCELLED' && detailOf(w).hang_checked !== f.url && deps.own) {
+      const notes = await (deps.cancelAnnotations ?? cancelAnnotations)(f.url).catch(() => null);
+      if (notes && TIMEOUT_CANCEL.test(notes)) {
+        const hang = hangExcerpt(await (deps.jobLog ?? jobLog)(f.url).catch(() => null));
+        patchDetail(id, { cls: 'code', category: 'test', rule: 'timeout_hang', hang, hang_checked: f.url, kind_note: 'cancelled by the job timeout (hang)' }, { kind: 'failed_check', owner: 'Engineer' }, 'timeout_hang');
+      } else patchDetail(id, { hang_checked: f.url }, {}, 'cancel_reason_checked');
+      w = getWork(db, id)!;
+    }
     if (ericHas(id)) continue; // Eric took it ("I'll handle it"): no rerun, no wake, until a new head
     const d = detailOf(w);
     if (d.cls === 'infra' && deps.own) {
@@ -554,7 +602,7 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
         setWork(db, id, { detail: JSON.stringify({ ...d, cls: 'code', rule: `rerun_refused:${d.rule ?? ''}` }) }, 'infra_rerun_refused', at);
       }
     }
-    checkPlans.push({ w: getWork(db, id)!, entry: { key, kind: 'check', ref: `${pr} failed check "${f.name}" at ${(sha ?? '').slice(0, 7)} ${f.url}`.trim(), label: `#${ref.number} failed check "${f.name}"`, pr, sha, link: f.url || null },
+    checkPlans.push({ w: getWork(db, id)!, entry: { key, kind: 'check', ref: `${pr} failed check "${f.name}" at ${(sha ?? '').slice(0, 7)} ${f.url}${detailOf(getWork(db, id)!).hang ? ` (cancelled by the job timeout, a hang; ${String(detailOf(getWork(db, id)!).hang).slice(0, 1500)})` : ''}`.trim(), label: `#${ref.number} failed check "${f.name}"`, pr, sha, link: f.url || null },
       pending: { pr, kind: 'failed_check', ext_id: `${sha}:${f.name}` }, placeholder: sha ? blockerPlaceholderId({ number: ref.number, kind: 'failed_check', ext_id: `${sha}:failed_check:${f.name}`, sha }) : undefined });
   }
   // Pint-only failures on Eric's own PR: ops/pint-fix first (one run per head); Engineer only if it fails or Pint still fails at its push.

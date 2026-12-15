@@ -745,10 +745,14 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
         const at7 = bref.sha.slice(0, 7);
         const what = r.kind === 'failed_check' ? `failed check "${d.check ?? r.snippet}"` : BLOCKER_WORDS[r.kind] ?? r.kind;
         if (r.kind === 'base_behind') return { ...base, key: blockerItemKey(r.pr, r.kind, r.ext_id), kind: r.kind, ref: `${r.pr} ${r.snippet}`, label: `#${num} behind base` };
+        // A check cancelled by its job timeout is a hang: the ledger stored the likely hung test (detail.hang), so the card carries it.
+        const hang = r.kind === 'failed_check' ? (db.prepare("SELECT json_extract(detail, '$.hang') AS hang FROM work_items WHERE pr = ? AND kind = 'failed_check' AND json_extract(detail, '$.check') = ?").get(r.pr, d.check ?? r.snippet) as { hang: string | null } | undefined)?.hang : null;
+        if (hang) bref.text = `${bref.text} (cancelled by the job timeout, a hang; ${String(hang).slice(0, 1500)})`;
+        const hangNote = hang ? ` (cancelled by the job timeout, a hang; ${String(hang).slice(0, 300).replace(/\s+/g, ' ')})` : '';
         const cardId = deps.dryRun ? blockerPlaceholderId(bref) : ensureBlockerPlaceholder(db, bref, now);
         const key = r.kind === 'failed_check' ? checkItemKey(repo, num, d.check ?? r.snippet) : blockerItemKey(r.pr, r.kind, r.ext_id);
         // A review-gate blocker's state is its text (which approvals are missing), not the head: bot-wake's SHA_FREE_KINDS dedups it across pushes.
-        return { ...base, key, kind: r.kind === 'failed_check' ? 'check' : r.kind, ...(SHA_FREE_KINDS.has(r.kind) ? { state: r.snippet.replace(GATE_STALE_NOTE, '') } : {}), ref: `${r.pr} ${what} at ${at7} -> card ${cardId} (re-raise this id)`, label: `#${num} ${what}`.trim(), link: r.kind === 'failed_check' ? (d.run ?? r.url ?? null) : base.link };
+        return { ...base, key, kind: r.kind === 'failed_check' ? 'check' : r.kind, ...(SHA_FREE_KINDS.has(r.kind) ? { state: r.snippet.replace(GATE_STALE_NOTE, '') } : {}), ref: `${r.pr} ${what} at ${at7}${hangNote} -> card ${cardId} (re-raise this id)`, label: `#${num} ${what}`.trim(), link: r.kind === 'failed_check' ? (d.run ?? r.url ?? null) : base.link };
       }
       const id = commentIdOf(r.url) ?? `x${createHash('sha256').update(r.ext_id).digest('hex').slice(0, 10)}`;
       const noun = r.kind === 'review' ? 'review' : 'comment';

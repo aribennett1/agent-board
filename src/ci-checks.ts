@@ -51,9 +51,21 @@ export const isCancelled = (c: Json): boolean => c?.__typename === 'CheckRun' &&
  * rows-backend#2361 (Eric, Engineer chat t768u, Dec 13 2026 11:23 AM ET: "We should be dealing with canceled tests"): Flaky Test Check
  * (Run 8) hit the 30-minute timeout and ended CANCELLED next to 14 green checks; leaving CANCELLED out stuck the PR in checks_missing.
  */
+/**
+ * A CANCELLED check replaced by a newer run of the same check on the same head, where that newer run passed or is still running, is not a
+ * failure (rows-backend#2122, Dec 15 2026: job 152628643794 `test` was cancelled about 4 minutes in, a newer run passed `test` at e295ef7,
+ * and the board still filed it as infra_check waiting on infra_escalation).
+ */
+export function supersededCancel(c: Json, cs: Json[]): boolean {
+  if (!isCancelled(c)) return false;
+  const started = (x: Json) => Date.parse(x?.startedAt ?? '') || 0;
+  return cs.some((o) => o !== c && o?.__typename === 'CheckRun' && nameOf(o) === nameOf(c) && started(o) > started(c)
+    && (isPassed(o) || (o.status !== 'COMPLETED')));
+}
+
 export function failedAtHead(cs: Json[]): Json[] {
   const real = cs.filter(isFailed);
-  return real.length ? real : cs.filter(isCancelled);
+  return real.length ? real : cs.filter((c) => isCancelled(c) && !supersededCancel(c, cs));
 }
 
 /** The CI picture at the head: every check that is not a human gate. */
