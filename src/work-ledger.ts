@@ -9,7 +9,7 @@ import { onWorkTransition, ciChecks } from './telemetry-flow.ts';
 import { lastAbCallAt, lastAbCallForPr, BUSY_WINDOW_MS } from './bot-activity.ts';
 import { wakeBot, NOTICE_TAIL, etTime, type WakeEntry } from './bot-wake.ts';
 import { checkItemKey, itemKey as makeItemKey } from './item-keys.ts';
-import { blockerPlaceholderId } from './pr-comment-card.ts';
+import { blockerPlaceholderId, setBlockerPlaceholderQueued } from './pr-comment-card.ts';
 import { cardsOnPr } from './ticket-pr-link.ts';
 import { prIdentity } from './ui-modules.ts';
 import { openCardIds, settleCards, writeCard } from './card-write.ts';
@@ -244,7 +244,9 @@ export function workDue(db: DatabaseSync, pr: string, now: Date): boolean {
 /** Open items with no owner doing anything, no legit wait and no card: what the invariant forbids. Read-only. */
 export function unownedWork(db: DatabaseSync, now: Date): WorkItem[] {
   return openWork(db).filter((w) => {
-    if (w.card_id || w.waiting_on) return false;
+    // A stale owner_cooldown (the window has passed) is no wait: it hid #2095 from this invariant on Dec 15 2026.
+    const waiting = w.waiting_on === 'owner_cooldown' && !ownerCooling(db, w.owner ?? 'Engineer', now) ? null : w.waiting_on;
+    if (w.card_id || waiting) return false;
     if (w.lease_until && Date.parse(w.lease_until) > now.getTime()) return false;
     return !['assigned', 'working', 'blocked', 'escalated', 'waiting'].includes(w.state);
   });
@@ -315,7 +317,7 @@ export function automationOp(f: { op: string; item?: string | null; pr?: string 
 export type WorkSend = (payload: Record<string, any>) => Promise<boolean>;
 export const DISPATCH_INSTRUCTION = `Work the board's scripts could not finish on their own. Each item is a blocker GitHub still shows on one of Eric's PRs. Fix it under the standing OK (hooks/bin/write-approval --standing <kind>) or, if it needs Eric's judgment, re-raise its placeholder card as a question. No notice or ab say is needed: the board checks GitHub and closes the item itself when the blocker is gone. ${NOTICE_TAIL}`;
 
-type Due = { w: WorkItem; entry: WakeEntry; reason: string; /** The pr-watch row this wake covers: marked sent once the wake is accepted, so pr-watch never wakes it a second time. */ pending?: { pr: string; kind: string; ext_id: string } };
+export type Due = { w: WorkItem; entry: WakeEntry; reason: string; /** The pr-watch row this wake covers: marked sent once the wake is accepted, so pr-watch never wakes it a second time. */ pending?: { pr: string; kind: string; ext_id: string } };
 
 /**
  * The dedup state of a dispatch: the item's own state (workStateHash: kind, head, blocker detail) and the try, capped at 2. Unchanged work is
@@ -431,6 +433,12 @@ export type PrWorkDeps = {
   afterReady?: (repo: string, n: number) => Promise<{ autoMerge: boolean; label: boolean }>;
   /** Once the gate labeled the tier: request the shortfall of reviewers. done = nothing more to do. */
   requestReviewers?: (repo: string, n: number) => Promise<{ done: boolean; requested: boolean; tier: number | null; need: number; have: string[]; add: string[]; reason: string }>;
+  /**
+   * Collect this PR's due items here instead of dispatching them, so the caller (pr-watch, after every PR of its pass) hands them to
+   * flushDeferredDispatches: one wake per owner per cooldown window carrying its due items across all PRs, oldest first. Dispatching per PR
+   * in pr-watch's newest-first order let newer PRs take every window, and older ones (#2095, Dec 15 2026) never got a turn.
+   */
+  deferDispatch?: Due[];
 };
 
 /** ops/pint-fix exit codes (eric-skills ops/pint-fix header). */
@@ -784,16 +792,43 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
     else if (dec.action === 'dispatch' && !quiet) due.push({ w: getWork(db, w.id)!, entry: p.entry, reason: dec.reason, ...(p.pending ? { pending: p.pending } : {}) });
     else if (dec.waiting_on) out.waiting.push(w.id);
   }
-  for (const [owner, list] of groupBy(due, (d) => d.w.owner ?? 'Engineer')) {
+  if (deps.deferDispatch) {
+    for (const d of due) { deps.deferDispatch.push(d); if (ownerCooling(db, d.w.owner ?? 'Engineer', now)) setWork(db, d.w.id, { waiting_on: 'owner_cooldown' }, 'owner_cooldown', at); }
+  } else for (const [owner, list] of groupBy(due, (d) => d.w.owner ?? 'Engineer')) {
     if (ownerCooling(db, owner, now)) { for (const d of list) setWork(db, d.w.id, { waiting_on: 'owner_cooldown' }, 'owner_cooldown', at); continue; }
     out.dispatched.push(...await dispatch(db, list, deps.send, at));
   }
+  // A blocker placeholder says Engineer is on it only once the item was dispatched; until then it says it is queued.
+  for (const p of plans) if (p.placeholder) setBlockerPlaceholderQueued(db, p.placeholder, !getWork(db, p.w.id)?.dispatched_at, now);
   if (!quiet) {
     for (const [owner, list] of groupBy(exhausted, (w) => w.owner ?? 'Engineer')) {
       const id = escalateWork(db, owner, list, now, 'dispatches exhausted');
       if (id) out.escalated.push(...list.map((w) => w.id));
     }
     out.escalated.push(...await escalateInfra(db, now, deps.grokSend));
+  }
+  return out;
+}
+
+/**
+ * The deferred dispatches of one pr-watch pass (PrWorkDeps.deferDispatch): per owner, one wake per cooldown window carrying every due item
+ * across PRs, oldest first (first seen). While the owner cools down they wait as owner_cooldown; the next pass after the window sends them.
+ */
+export async function flushDeferredDispatches(db: DatabaseSync, due: Due[], now: Date, send: WorkSend | undefined): Promise<string[]> {
+  const at = now.toISOString();
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const live = due.filter((d) => !seen.has(d.w.id) && seen.add(d.w.id)).map((d) => ({ ...d, w: getWork(db, d.w.id) })).filter((d): d is Due => !!d.w && d.w.state !== 'resolved')
+    .sort((a, b) => a.w.first_seen_at.localeCompare(b.w.first_seen_at) || a.w.id.localeCompare(b.w.id));
+  for (const [owner, list] of groupBy(live, (d) => d.w.owner ?? 'Engineer')) {
+    if (ownerCooling(db, owner, now)) { for (const d of list) setWork(db, d.w.id, { waiting_on: 'owner_cooldown' }, 'owner_cooldown', at); continue; }
+    out.push(...await dispatch(db, list, send, at));
+    for (const d of list) {
+      const w = getWork(db, d.w.id);
+      const ph = w?.kind === 'conflict' && w.sha ? blockerPlaceholderId({ number: Number(w.pr.split('#')[1]), kind: 'conflict', ext_id: `${w.sha}:conflict`, sha: w.sha })
+        : w?.kind === 'failed_check' && w.sha ? blockerPlaceholderId({ number: Number(w.pr.split('#')[1]), kind: 'failed_check', ext_id: `${w.sha}:failed_check:${detailOf(w).check}`, sha: w.sha }) : null;
+      if (ph) setBlockerPlaceholderQueued(db, ph, !w?.dispatched_at, now);
+    }
   }
   return out;
 }

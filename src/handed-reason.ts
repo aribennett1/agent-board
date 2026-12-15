@@ -33,7 +33,7 @@ export type BlockerLike = { who: string; label: string; since?: string; by?: str
 export const asksEric = (b: BlockerLike): boolean => b.who === 'eric' && !b.held && !b.contradicted && !b.from_note;
 /** One open wake target on the PR, with the time its subject first appeared when pr-watch knows it. */
 export type WakeFact = { item_kind: string | null; item_ref: string | null; first_seen: string | null; woken_at: string; bot: string };
-export type LedgerFact = { kind: string; owner: string | null; state: string; waiting_on: string | null; first_seen_at: string; base: string | null; check: string | null };
+export type LedgerFact = { kind: string; owner: string | null; state: string; waiting_on: string | null; first_seen_at: string; base: string | null; check: string | null; dispatched_at?: string | null };
 export type ReasonFacts = {
   bot: string;
   woken_at: string;
@@ -53,6 +53,9 @@ export type ReasonFacts = {
   gate: { snippet: string; first_seen: string } | null;
 };
 
+/** The owner's item is not sent yet: never dispatched and sitting unassigned or finished unhandled (held, e.g. owner_cooldown). */
+const notSent = (w: LedgerFact): boolean => !w.dispatched_at && (w.state === 'unassigned' || w.state === 'finished_unhandled');
+const NOT_SENT = (bot: string) => `not sent to ${bot} yet`;
 const BOT_LOGINS = /^(cursor|cursor\[bot\]|cursoragent|bugbot)$/i;
 const plural = (n: number, one: string, many = one + 's') => `${n} ${n === 1 ? one : many}`;
 const earliest = (xs: (string | null | undefined)[]): string | null => xs.filter((x): x is string => !!x && !Number.isNaN(Date.parse(x))).sort()[0] ?? null;
@@ -103,6 +106,7 @@ export function pickReason(f: ReasonFacts): WaitReason {
   const conflict = f.ledger.find((w) => w.kind === 'conflict');
   if (conflict) {
     const onScript = conflict.owner === 'script' || conflict.owner === null;
+    if (!onScript && notSent(conflict)) return { text: `conflict, ${NOT_SENT(f.bot)}`, source: 'conflict', since: conflict.first_seen_at };
     return { text: onScript ? `the board's merge of ${conflict.base ?? 'the base branch'}` : 'base conflict for Engineer to resolve', source: 'conflict', since: conflict.first_seen_at };
   }
   if (f.unpushed && f.unpushed > 0) return { text: `fix built, waiting to push (${plural(f.unpushed, 'commit')})`, source: 'unpushed', since: null };
@@ -121,7 +125,8 @@ export function pickReason(f: ReasonFacts): WaitReason {
   if (check || checkWake) {
     const name = check?.check;
     const rerun = !!check && /ci_running|infra_rerun/.test(check.waiting_on ?? '');
-    return { text: rerun ? `CI to finish rerunning ${name ?? 'a check'}` : name ? `failing check ${name}` : 'a failing check', source: 'check', since: check?.first_seen_at ?? checkWake?.first_seen ?? checkWake?.woken_at ?? null };
+    const held = !!check && !rerun && notSent(check);
+    return { text: rerun ? `CI to finish rerunning ${name ?? 'a check'}` : `${name ? `failing check ${name}` : 'a failing check'}${held ? `, ${NOT_SENT(f.bot)}` : ''}`, source: 'check', since: check?.first_seen_at ?? checkWake?.first_seen ?? checkWake?.woken_at ?? null };
   }
   const qa = live.find((b) => b.who === 'qa');
   if (qa) return { text: "QA's review of the newest commit", source: 'qa', since: qa.since ?? null };
@@ -154,7 +159,7 @@ export function readReasonFacts(db: DatabaseSync, refs: [string, string], f: Pic
       const blk = /^blk:[^:]+:([a-z_]+):(.+)$/.exec(key); // blk:<repo>/<n>:<kind>:<ext id>
       return { item_kind: w.item_kind ?? null, item_ref: w.item_ref ?? null, woken_at: w.woken_at, bot: w.bot, first_seen: blk ? seen(blk[1], blk[2], null) : w.item_kind === 'comment' || w.item_kind === 'review' ? seen('', null, w.link ?? null) : null };
     });
-  const ledger = safe(() => db.prepare("SELECT id, kind, owner, state, waiting_on, first_seen_at, detail FROM work_items WHERE lower(pr) IN (?, ?) AND state <> 'resolved' AND kind IN ('conflict', 'failed_check', 'infra_check') ORDER BY first_seen_at").all(a, b) as Row[], [] as Row[])
+  const ledger = safe(() => db.prepare("SELECT id, kind, owner, state, waiting_on, first_seen_at, dispatched_at, detail FROM work_items WHERE lower(pr) IN (?, ?) AND state <> 'resolved' AND kind IN ('conflict', 'failed_check', 'infra_check') ORDER BY first_seen_at").all(a, b) as Row[], [] as Row[])
     .map((w): LedgerFact => {
       let d: Row = {};
       try { d = w.detail ? JSON.parse(w.detail) : {}; } catch { /* no detail */ }
@@ -162,7 +167,7 @@ export function readReasonFacts(db: DatabaseSync, refs: [string, string], f: Pic
       // The item id has no sha and first_seen_at is never reset, so it counted from the first failure ever (#2024 "waiting 3d 16h"
       // on Dec 14 2026, when today's failure was about 38 minutes old). Display only: ledger history is not changed.
       const since = w.kind === 'conflict' ? null : (safe(() => db.prepare("SELECT at FROM work_transitions WHERE item_id = ? AND reason IN ('detected', 'reopened', 'new_head') ORDER BY at DESC, id DESC LIMIT 1").get(w.id), undefined) as Row | undefined)?.at ?? null;
-      return { kind: w.kind, owner: w.owner ?? null, state: w.state, waiting_on: w.waiting_on ?? null, first_seen_at: since ?? w.first_seen_at, base: d.base ?? null, check: d.check ?? null };
+      return { kind: w.kind, owner: w.owner ?? null, state: w.state, dispatched_at: w.dispatched_at ?? null, waiting_on: w.waiting_on ?? null, first_seen_at: since ?? w.first_seen_at, base: d.base ?? null, check: d.check ?? null };
     });
   const gate = wakes.some((w) => w.item_kind === 'missing_approvals')
     ? (safe(() => db.prepare("SELECT snippet, first_seen FROM pr_watch_seen WHERE lower(pr) IN (?, ?) AND kind = 'missing_approvals' ORDER BY first_seen DESC LIMIT 1").get(a, b), undefined) as Row | undefined)

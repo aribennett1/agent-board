@@ -194,13 +194,37 @@ export function ensureBlockerPlaceholder(db: DatabaseSync, b: BlockerRef, now: D
   const card: NewCard = {
     id: cardId, raised_by: 'Engineer', priority: 'medium', kind: 'statement', card_ref: b.prLink, group: `${b.repo}#${b.number}`,
     title: `${what} on #${b.number}`,
-    context: `${what} on [#${b.number}](${b.prLink}) at ${short(b.sha)}:\n\n${clip(b.text, PARA_MAX)}${b.url && b.url !== b.prLink ? `\n\n[See it on GitHub](${b.url})` : ''}\n\nEngineer is on it and will replace this card with what it did.\n\n${NOTICE_TAIL}`,
-    question: `Engineer is handling a merge blocker on #${b.number}. Nothing is needed from you yet.`,
+    context: `${what} on [#${b.number}](${b.prLink}) at ${short(b.sha)}:\n\n${clip(b.text, PARA_MAX)}${b.url && b.url !== b.prLink ? `\n\n[See it on GitHub](${b.url})` : ''}\n\n${HANDLING_LINE}\n\n${NOTICE_TAIL}`,
+    question: handlingQuestion(b.number),
     what_happens_after: 'Engineer replaces this card with its fix or with a question for you.',
   };
   const r = writeCard(db, card, now);
   if (!r.ok && r.reason === 'invalid') console.error(`pr-watch: placeholder card ${cardId} refused: ${r.detail}`);
+  if (r.ok) setBlockerPlaceholderQueued(db, cardId, true, now);
   return cardId;
+}
+
+
+/**
+ * A blocker placeholder is written when pr-watch finds the blocker, before the work ledger dispatches it. Until dispatched_at is set it says
+ * the blocker is queued, not that Engineer is on it (Dec 15 2026: engineer-prc-2095-blk-conflict-a5b2908 said "Engineer is handling" while
+ * the conflict sat undispatched on owner_cooldown).
+ */
+const HANDLING_LINE = 'Engineer is on it and will replace this card with what it did.';
+const QUEUED_LINE = 'Queued for Engineer, not sent yet: Engineer replaces this card with what it did once it picks it up.';
+const handlingQuestion = (n: number | string) => `Engineer is handling a merge blocker on #${n}. Nothing is needed from you yet.`;
+const queuedQuestion = (n: number | string) => `A merge blocker on #${n} is queued for Engineer, not sent yet. Nothing is needed from you yet.`;
+
+/** Rewords an untouched blocker placeholder: queued while its ledger item has no dispatched_at, handling once it has. A card Engineer re-raised is left alone. */
+export function setBlockerPlaceholderQueued(db: DatabaseSync, cardId: string, queued: boolean, now: Date): boolean {
+  const d = loadDecisions(db).find((x) => x.id === cardId);
+  if (!d || !isStatement(d) || d.answer || d.superseded_by || typeof d.context !== 'string') return false;
+  const n = /-prc-(\d+)-/.exec(cardId)?.[1] ?? '';
+  const [fromLine, toLine, fromQ, toQ] = queued ? [HANDLING_LINE, QUEUED_LINE, handlingQuestion(n), queuedQuestion(n)] : [QUEUED_LINE, HANDLING_LINE, queuedQuestion(n), handlingQuestion(n)];
+  if (!d.context.includes(fromLine) && d.question !== fromQ) return false;
+  const next: Json = { ...d, context: d.context.replace(fromLine, toLine), question: d.question === fromQ ? toQ : d.question };
+  delete next.updated_at;
+  return writeCard(db, next as NewCard, now, { replace: true }).ok;
 }
 
 /** The blocker is gone: close its placeholder card if it is still the untouched handling placeholder (a re-raised card is Engineer's and stays). */

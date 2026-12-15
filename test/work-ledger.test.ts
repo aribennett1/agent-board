@@ -76,14 +76,13 @@ test('no wake storm: a backlog of unowned failures on several PRs goes out one l
   await e.run(5 * MIN);
   const ledger = () => e.sent.filter((p) => p.event as string === 'work.dispatch');
   assert.equal(ledger().length, 1, 'one wake, not three');
-  assert.deepEqual(keysOf(ledger()[0]).sort(), ['chk:rows-backend/50:lint', 'chk:rows-backend/50:test']);
-  assert.equal(getWork(e.db, 'ci:rows-backend/51:test')!.waiting_on, 'owner_cooldown');
+  // Dec 15 2026: one wake per cooldown window now carries the owner's due items across all PRs, oldest first.
+  assert.deepEqual(keysOf(ledger()[0]).sort(), ['chk:rows-backend/50:lint', 'chk:rows-backend/50:test', 'chk:rows-backend/51:test', 'chk:rows-backend/52:test']);
+  assert.equal(getWork(e.db, 'ci:rows-backend/51:test')!.state, 'assigned');
   await e.run(10 * MIN);
-  assert.equal(ledger().length, 1, 'still cooling down');
   await e.run(16 * MIN);
-  assert.equal(ledger().length, 2);
   await e.run(27 * MIN);
-  assert.equal(ledger().length, 3, 'the whole backlog is owned within half an hour');
+  assert.equal(ledger().length, 1, 'still one wake: the whole backlog went out together');
   assert.deepEqual(unownedWork(e.db, at(27 * MIN)), []);
 });
 

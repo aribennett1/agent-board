@@ -19,7 +19,7 @@ import { AUTHOR, TAKEN_OVER_AUTHORS, TAKEN_OVER_REPO } from './pr-authors.ts';
 import { BLOCKER_KINDS, FYI_BLOCKERS, GATE_STALE_NOTE, githubBlockers, isBlockerKind, stuckDraftOf, type BlockerKind } from './pr-blockers.ts';
 import { checkItemKey, checkNameFromKey, itemKey as makeItemKey, unprovableKeys } from './item-keys.ts';
 import { checksRunning, CI_HOLD_CAP_MS, contextsOf, failedAtHead, isPassed } from './ci-checks.ts';
-import { reconcilePrWork, workDue, type PrWorkDeps } from './work-ledger.ts';
+import { flushDeferredDispatches, reconcilePrWork, workDue, type Due, type PrWorkDeps } from './work-ledger.ts';
 import { qaRecordsOf } from './feed.ts';
 import { draftHeld } from './pr-blockers.ts';
 import { rerequestChangesReviewers } from './rereview.ts';
@@ -530,6 +530,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
   const changed = deps.changed ?? (deps.prData || firstRun ? undefined : (sharedGate ??= makePrGate()));
   (changed as Partial<PrGate> | undefined)?.keep?.(keys);
 
+  const deferred: Due[] = [];
   for (const ref of prs) {
     const key = `${ref.repo}#${ref.number}`;
     if (changed && info.has(key) && !(await changed(ref)) && !workDue(db, key, now)) continue; // nothing changed on GitHub and no ledger item is due: no read, nothing to settle
@@ -641,7 +642,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
       try {
         const inert: PrWorkDeps = { failureLog: async () => null, rerun: async () => false, markReady: async () => false, lastCall: () => undefined, claudeRunning: () => false, qaRecords: () => [],
           jobs: { start: () => null, result: () => 'running' }, afterReady: async () => ({ autoMerge: false, label: false }), requestReviewers: async () => ({ done: false, requested: false, tier: null, need: 0, have: [], add: [], reason: 'inert' }) };
-        const w = await reconcilePrWork(db, ref, data, now, { ...(deps.prData ? inert : { qaRecords: qaRecordsOf }), ...(deps.work ?? {}), send: send as unknown as (p: Json) => Promise<boolean>, own: !ref.takeover, seedPass: seed, heldDraft: draftHeld(db, data, ref.repo, ref.number) });
+        const w = await reconcilePrWork(db, ref, data, now, { ...(deps.prData ? inert : { qaRecords: qaRecordsOf }), ...(deps.work ?? {}), send: send as unknown as (p: Json) => Promise<boolean>, own: !ref.takeover, seedPass: seed, heldDraft: draftHeld(db, data, ref.repo, ref.number), deferDispatch: deferred });
         // What a script owns (an infra rerun or card, a Pint fix, an ordinary merge for a conflict or a base the head is behind) is never an
         // Engineer wake: its pending row is handed to the ledger, which wakes Engineer itself only if the script fails.
         const scripted = db.prepare("SELECT kind, json_extract(detail, '$.check') AS check_name FROM work_items WHERE pr = ? AND state <> 'resolved' AND (kind = 'infra_check' OR owner = 'script')").all(key) as { kind: string; check_name: string | null }[];
@@ -668,6 +669,11 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
         void reportFailure(db, { kind: 'pr-watch', ref: `rereview ${key}`, error: e });
       }
     }
+  }
+  // Due ledger items from every PR of this pass: one wake per owner per cooldown window, across PRs, oldest first.
+  if (deferred.length) {
+    try { await flushDeferredDispatches(db, deferred, now, send as unknown as (p: Json) => Promise<boolean>); }
+    catch (e) { console.error(`pr-watch: ledger dispatch failed: ${errText(e)}`); void reportFailure(db, { kind: 'pr-watch', ref: 'work dispatch', error: e }); }
   }
   if (firstRun && prs.length && !result.failed) db.prepare("INSERT OR IGNORE INTO pr_watch_meta (key, value) VALUES ('seeded', ?)").run(at);
 

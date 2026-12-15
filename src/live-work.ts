@@ -183,6 +183,16 @@ export function handedItems(db: DatabaseSync, bot: string, runs: LiveRun[], feed
   let items: Json[] = [];
   try { items = db.prepare("SELECT pr, dispatched_at FROM work_items WHERE lower(owner) = lower(?) AND state = 'working' AND dispatched_at IS NOT NULL").all(bot) as Json[]; } catch { /* no ledger table yet */ }
   for (const w of items) add(w.pr, w.dispatched_at);
+  // The owner's ledger items not sent yet (unassigned, or finished without being handled) and on hold, e.g. owner_cooldown: no wake and no dispatch, so
+  // they were missing from Handed off (#2095 and five other conflicts, Dec 15 2026). Listed since the hold began (updated_at), never stalled.
+  let held: Json[] = [];
+  try { held = db.prepare("SELECT pr, updated_at FROM work_items WHERE lower(owner) = lower(?) AND state IN ('unassigned', 'finished_unhandled') AND dispatched_at IS NULL AND card_id IS NULL").all(bot) as Json[]; } catch { /* no ledger table yet */ }
+  const heldKeys = new Set<string>();
+  for (const w of held) {
+    const m = typeof w.pr === 'string' ? /^([^/#\s]+)#(\d+)$/.exec(w.pr) : null;
+    if (m && !byPr.has(`${m[1].toLowerCase()}#${m[2]}`)) heldKeys.add(`${m[1].toLowerCase()}#${m[2]}`);
+    add(w.pr, w.updated_at);
+  }
   // A question card the bot raised on one of Eric's PRs is the bot's work waiting on him: listed as "your answer: <card>" (handed-reason's card source), never as stalled.
   const onEric = new Set<string>();
   for (const p of feed ?? []) {
@@ -201,7 +211,7 @@ export function handedItems(db: DatabaseSync, bot: string, runs: LiveRun[], feed
     if (runsOn(runs.filter((r) => r.bot.toLowerCase() === bot.toLowerCase()), key).length) continue;
     const wt = key.branch ? env.worktrees().get(key.branch) : undefined;
     const commits = wt && key.branch ? (env.unpushed(wt, key.branch) ?? 0) : 0;
-    const stalled = !onEric.has(k) && now - Date.parse(h.at) > NOT_PICKED_UP_MS && commits === 0 && !activitySince(db, key, bot, h.at);
+    const stalled = !heldKeys.has(k) && !onEric.has(k) && now - Date.parse(h.at) > NOT_PICKED_UP_MS && commits === 0 && !activitySince(db, key, bot, h.at);
     // Taken = the bot said or recorded something on the PR since it was handed over, or it has unpushed commits there. A PR with a live run is not listed.
     const taken = commits > 0 || activitySince(db, key, bot, h.at);
     const waiting_on = pickReason(readReasonFacts(db, refs(key) as [string, string], { bot, woken_at: h.at, blockers: blockersOf(p?.repo_full, h.number), unpushed: commits, taken }));
