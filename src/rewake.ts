@@ -18,6 +18,7 @@ import { recordActivity } from './activity.ts';
 import { allPosts } from './bot-posts.ts';
 import { reportFailure } from './failure-hook.ts';
 import { lastAbCallAt, runStateOf, type RunState } from './bot-activity.ts';
+import { checkWakePickup } from './wake-pickup.ts';
 
 export { noWakeLinkCardId };
 
@@ -805,6 +806,13 @@ export function startRewakeTimer(db: DatabaseSync, send: RewakeSend, now: () => 
       await runRewakes(db, now(), send);
     } catch (e) {
       console.error(`rewake pass failed: ${(e instanceof Error ? e.message : String(e)).slice(0, 200)}`);
+      void reportFailure(db, { kind: 'rewake', ref: 'pass', error: e });
+    }
+    // Delivered wakes no bot picked up: one wake to its main session, then Grok Bot (src/wake-pickup.ts).
+    try {
+      await checkWakePickup(db, now(), send as unknown as (p: Record<string, any>) => Promise<boolean>);
+    } catch (e) {
+      console.error(`wake-pickup check failed: ${(e instanceof Error ? e.message : String(e)).slice(0, 200)}`);
       void reportFailure(db, { kind: 'rewake', ref: 'pass', error: e });
     } finally {
       running = false;

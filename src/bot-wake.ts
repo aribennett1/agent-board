@@ -138,6 +138,22 @@ const errText = (e: unknown): string => String((e as Error)?.message ?? e).repla
 type Outbox = { id: number; state: string; targets: string | null };
 
 /**
+ * A held pr-watch wake delivered later by the held-wake sender (alone or coalesced into a wake.batch) never ran pr-watch's onDelivered,
+ * so its pr_watch_seen events stayed unsent until the next pass and the watcher banner counted them as "events unsent" (Dec 15 2026).
+ * Every delivered wake marks the pending pr-watch events its refs name as sent. A ref is `<pr>:<kind>:<ext_id tail>` (eventKeyOf, tail after # and /).
+ */
+function markPrWatchSeenSent(db: DatabaseSync, refs: string[], at: string): void {
+  const keys = new Set(refs.filter((r) => r.includes('#') && r.split(':').length >= 3));
+  if (!keys.size) return;
+  try {
+    const prs = [...new Set([...keys].map((k) => k.split(':')[0]))];
+    const rows = db.prepare(`SELECT pr, kind, ext_id FROM pr_watch_seen WHERE sent_at IS NULL AND pr IN (${prs.map(() => '?').join(',')})`).all(...prs) as { pr: string; kind: string; ext_id: string }[];
+    const upd = db.prepare("UPDATE pr_watch_seen SET sent_at = ?, delivery = 'sent' WHERE pr = ? AND kind = ? AND ext_id = ? AND sent_at IS NULL");
+    for (const r of rows) if (keys.has(`${r.pr}:${r.kind}:${r.ext_id.split('#').pop()!.split('/').pop()}`)) upd.run(at, r.pr, r.kind, r.ext_id);
+  } catch { /* no pr_watch_seen table yet */ }
+}
+
+/**
  * Registers the wake's targets, logs it and closes its outbox row; the caller's `extra` runs in the same transaction.
  * 'completed' means DELIVERED: the webhook accepted the wake (HTTP 200). It is the delivery and crash-safety record, never proof the bot took a turn;
  * whether the bot acted lives on wake_targets.state (see src/rewake.ts).
@@ -147,6 +163,7 @@ function complete(db: DatabaseSync, row: number, at: string, task: string, bot: 
     db.prepare('INSERT INTO bot_wake_log (task, bot, at, ok, refs, kind) VALUES (?, ?, ?, 1, ?, ?)').run(task, bot, at, JSON.stringify(refs), kind ?? null);
     for (const t of targets ?? []) recordWakeTarget(db, t, at);
     extra?.(db);
+    markPrWatchSeenSent(db, refs, at);
     db.prepare("UPDATE wake_outbox SET state = 'completed', completed_at = ?, updated_at = ?, payload = NULL WHERE id = ?").run(at, at, row);
   });
 }
