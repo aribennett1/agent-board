@@ -4,7 +4,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { open } from '../src/db.ts';
-import { pickReason, type ReasonFacts } from '../src/handed-reason.ts';
+import { pickReason, readReasonFacts, type ReasonFacts } from '../src/handed-reason.ts';
 import { handedItems, type LiveWorkEnv } from '../src/live-work.ts';
 import { ensureWorkLedger } from '../src/work-ledger.ts';
 import { waitingPhrase } from '../ui/src/liveWork.ts';
@@ -158,4 +158,23 @@ test('handedItems: comments read "picked up" only once the bot said or recorded 
   assert.equal(text(), 'Engineer picked it up, card incoming (a review comment from Bugbot)');
   assert.equal(pickReason(facts({ wakes: [wake('comment')], taken: false })).text, 'wake queued for Engineer, not picked up yet (a review comment)');
   assert.equal(pickReason(facts({ wakes: [wake('comment')], taken: true })).text, 'Engineer picked it up, card incoming (a review comment)');
+});
+
+test('a failing check counts from its current failure: the latest detected, reopened or new_head transition', () => {
+  const db = seed();
+  const item = (id: string, pr: string, first: string) =>
+    db.prepare("INSERT INTO work_items (id, kind, pr, owner, state, attempts, first_seen_at, updated_at, detail) VALUES (?, 'failed_check', ?, 'Engineer', 'waiting', 0, ?, ?, ?)").run(id, pr, first, ago(1), JSON.stringify({ check: 'test' }));
+  const tr = (id: string, at: string, reason: string) =>
+    db.prepare("INSERT INTO work_transitions (item_id, at, from_state, to_state, owner, reason) VALUES (?, ?, 'waiting', 'unassigned', 'Engineer', ?)").run(id, at, reason);
+  // #2024 shape: first failed days ago, passed, failed again yesterday, then a new head failed 38 minutes ago.
+  item('ci:app/20:test', 'app#20', ago(3 * 24 * 60 + 16 * 60));
+  tr('ci:app/20:test', ago(3 * 24 * 60 + 16 * 60), 'detected');
+  tr('ci:app/20:test', ago(30 * 60), 'reopened');
+  tr('ci:app/20:test', ago(38), 'new_head');
+  tr('ci:app/20:test', ago(5), 'check_running');
+  // No such transition recorded: the item's first sighting stays.
+  item('ci:app/21:test', 'app#21', ago(50));
+  const f = (n: number) => readReasonFacts(db, ['app#' + n, 'acme/app#' + n], { bot: 'Engineer', woken_at: ago(5), blockers: [], unpushed: null });
+  assert.deepEqual(pickReason(f(20)), { text: 'failing check test', source: 'check', since: ago(38) });
+  assert.deepEqual(pickReason(f(21)), { text: 'failing check test', source: 'check', since: ago(50) });
 });

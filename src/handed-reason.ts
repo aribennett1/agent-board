@@ -154,11 +154,15 @@ export function readReasonFacts(db: DatabaseSync, refs: [string, string], f: Pic
       const blk = /^blk:[^:]+:([a-z_]+):(.+)$/.exec(key); // blk:<repo>/<n>:<kind>:<ext id>
       return { item_kind: w.item_kind ?? null, item_ref: w.item_ref ?? null, woken_at: w.woken_at, bot: w.bot, first_seen: blk ? seen(blk[1], blk[2], null) : w.item_kind === 'comment' || w.item_kind === 'review' ? seen('', null, w.link ?? null) : null };
     });
-  const ledger = safe(() => db.prepare("SELECT kind, owner, state, waiting_on, first_seen_at, detail FROM work_items WHERE lower(pr) IN (?, ?) AND state <> 'resolved' AND kind IN ('conflict', 'failed_check', 'infra_check') ORDER BY first_seen_at").all(a, b) as Row[], [] as Row[])
+  const ledger = safe(() => db.prepare("SELECT id, kind, owner, state, waiting_on, first_seen_at, detail FROM work_items WHERE lower(pr) IN (?, ?) AND state <> 'resolved' AND kind IN ('conflict', 'failed_check', 'infra_check') ORDER BY first_seen_at").all(a, b) as Row[], [] as Row[])
     .map((w): LedgerFact => {
       let d: Row = {};
       try { d = w.detail ? JSON.parse(w.detail) : {}; } catch { /* no detail */ }
-      return { kind: w.kind, owner: w.owner ?? null, state: w.state, waiting_on: w.waiting_on ?? null, first_seen_at: w.first_seen_at, base: d.base ?? null, check: d.check ?? null };
+      // A failing check's clock starts at its current failure: the latest time the item was detected, reopened, or saw a new head.
+      // The item id has no sha and first_seen_at is never reset, so it counted from the first failure ever (#2024 "waiting 3d 16h"
+      // on Dec 14 2026, when today's failure was about 38 minutes old). Display only: ledger history is not changed.
+      const since = w.kind === 'conflict' ? null : (safe(() => db.prepare("SELECT at FROM work_transitions WHERE item_id = ? AND reason IN ('detected', 'reopened', 'new_head') ORDER BY at DESC, id DESC LIMIT 1").get(w.id), undefined) as Row | undefined)?.at ?? null;
+      return { kind: w.kind, owner: w.owner ?? null, state: w.state, waiting_on: w.waiting_on ?? null, first_seen_at: since ?? w.first_seen_at, base: d.base ?? null, check: d.check ?? null };
     });
   const gate = wakes.some((w) => w.item_kind === 'missing_approvals')
     ? (safe(() => db.prepare("SELECT snippet, first_seen FROM pr_watch_seen WHERE lower(pr) IN (?, ?) AND kind = 'missing_approvals' ORDER BY first_seen DESC LIMIT 1").get(a, b), undefined) as Row | undefined)
