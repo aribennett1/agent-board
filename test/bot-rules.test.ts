@@ -50,8 +50,8 @@ test('the rules note states every lint limit and every wake-key kind from the co
   assert.match(doc, new RegExp(proofCommand('<key>').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
 });
 
-test('ab rules prints that same note', () => {
-  const out = execFileSync(process.execPath, [join(ROOT, 'bin/ab.mjs'), 'rules'], {
+test('ab rules --full prints that same note', () => {
+  const out = execFileSync(process.execPath, [join(ROOT, 'bin/ab.mjs'), 'rules', '--full'], {
     env: { ...abEnv(), AB_TELEMETRY_DISABLE: '1' },
     encoding: 'utf8',
   });

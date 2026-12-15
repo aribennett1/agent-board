@@ -606,3 +606,15 @@ CREATE TABLE IF NOT EXISTS context_reads (
   session_id TEXT,
   PRIMARY KEY (invocation_id, args_sha256)
 );
+
+-- Handoff notes (ab handoff <item> --bot <name>, src/item-brief.ts): what a fresh per-item session did and what is left, shown by the next
+-- ab brief for the item. item: "<repo>#<n>" for a PR, "decision:<id>" for a card. head_sha: the PR head when the note was written.
+CREATE TABLE IF NOT EXISTS handoff_notes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  item TEXT NOT NULL,
+  bot TEXT NOT NULL,
+  note TEXT NOT NULL,
+  head_sha TEXT,
+  at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS handoff_notes_item ON handoff_notes (item, at);

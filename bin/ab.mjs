@@ -42,8 +42,9 @@
 //   ab done <item key> --bot <name> --outcome <done|fixed|replied|waiting|not_needed|escalated|failed> [--sha S] [--url U] [--note "..."]
 //                                                      records structured completion evidence for a wake item (src/completion.ts). Nothing reaches Eric.
 //                                                      A claim only: pr-watch still needs GitHub state (passing check, thread reply) to close the item.
-//   ab activity [--bot B] [--pr repo#N] [--since ISO] [--limit N] [--json]
+//   ab activity [--bot B] [--pr repo#N] [--since ISO] [--limit N] [--json] [--full]
 //                                                      reads the activity log (newest first): routine work that is neither a card nor a notification.
+//                                                      15 rows by default, --limit up to 50, texts clipped; --full lifts both.
 //   ab auth check|list|grant|revoke ...               persistent authorization (src/authorization.ts): see `ab auth --help`.
 //   ab assistant '<json>' | ab assistant < finding.json
 //                                                      posts an assistant finding or proposed bot change on the Dr. Assistant tab
@@ -258,6 +259,13 @@
 //                                                      PR and comment; pass --force to close it against an unrelated card.
 //                                                      The existing form ab supersede <item> <question-id> [--by <question-id>]
 //                                                      still marks a thread question as replaced.
+//   ab brief <item> --bot <name>                    prints one compact brief for one work item (a PR: 2095, #2095, rows-backend#2095, a PR wake key;
+//                                                      or a card id): the PR (title, branch, base, head, CI), its unresolved review threads with the
+//                                                      comment text, its open and answered cards with Eric's answers, the work ledger and wait reason,
+//                                                      the files changed, the last handoff notes and the commands you will likely need. About 4k tokens
+//                                                      at most; long text is cut with where to read it whole. Start a fresh subagent with it for each item.
+//   ab handoff <item> --bot <name> < note.txt       stores a short handoff note (1500 characters at most; longer is refused, exit 2) on the item with
+//                                                      the time and the PR's head sha; the next ab brief for the item shows it. Run it when the work ends.
 //   ab brief '<json>' | ab brief < brief.json       stores a ticket brief on board.briefs[group]: {group, title, summary,
 //                                                      ticket?, svg?, pr_stand?, decisions?, gaps?, plan_link?, ticket_link?}.
 //                                                      Concise plain words and an optional diagram; never a raw ticket dump.
@@ -299,9 +307,13 @@
 //                                                      the title/context/question rules above, including the 3-line paragraph
 //                                                      cap and a missing diagram on relationship/flow/timeline decisions; exit 1 if any (fix with ab raise, ab reply --at, or ab plan,
 //                                                      or ab backfill-titles for cards raised before titles were stored)
-//   ab rules [--fresh]                              prints the shared board-usage note (docs/BOT-RULES.md), generated from the same
-//                                                      constants the CLI lints with. Like ab help and ab schema (text, not --json): in full
+//   ab rules [--full] [--fresh]                     prints the shared board-usage note (docs/BOT-RULES.md), generated from the same
+//                                                      constants the CLI lints with: short by default (each section's heading and first
+//                                                      paragraph), --full for every rule. Like ab help and ab schema (text, not --json): printed
 //                                                      once per bot session, then "unchanged (<hash>)" while it is the same; --fresh reprints.
+//   ab help [cmd] [--full]                          the one-line index of every command; ab help <cmd> (or ab <cmd> --help) prints that
+//                                                      command's section; --full prints this whole header. ab schema and ab activity are
+//                                                      short by default too; --full prints everything.
 //   ab backfill-titles < map.json                   one-shot: {"<decision id>":"<title>"} sets the title on open cards that have
 //                                                      none (same title rules; any invalid title: exit 2, nothing written;
 //                                                      card stamps unchanged) -> {"ok","wrote","set","unknown","skipped_answered",
@@ -396,6 +408,7 @@ import { ciStatusOnly, CI_STATUS_MESSAGE } from "../src/ci-status-notice.ts";
 import { PUSH_CARD_USAGE, runPushCard } from "../src/push-card.ts";
 import { cardStillOpen, ericsTurn, onEricsTurn } from "../src/board-view.ts";
 import { BUILD_KINDS, buildCard, cardSchema, slackDraftCard, undoHunksOf } from "../src/card-builders.ts";
+import { ACTIVITY, FULL_FLAG, helpIndex, markdownSection, markdownSummary } from "../src/short-output.ts";
 import { TERMINAL_TAIL, isUndoPassCard, UNDO_PASS_YES } from "../src/card-lifecycle.ts";
 
 if (process.env.AB_FILE) { console.error("ab: AB_FILE file mode was retired: ab only uses the SQLite board (AGENT_BOARD_DB). Unset AB_FILE."); process.exit(2); }
@@ -898,9 +911,14 @@ function printOnce(what, text) {
 if (cmd === "help" || cmd === "--help" || cmd === "-h" || args.includes("--help") || args.includes("-h")) {
   const want = cmd === "help" || cmd === "--help" || cmd === "-h" ? (args.find((a) => !a.startsWith("-")) ?? "") : cmd;
   const head = []; for (const l of fs.readFileSync(new URL(import.meta.url), "utf8").split("\n").slice(1)) { if (!l.startsWith("//")) break; head.push(l.replace(/^\/\/ ?/, "")); }
-  let out = head;
-  if (want) { const start = head.findIndex((l) => new RegExp("^\\s+ab " + want.replace(/[^\w-]/g, "") + "\\b").test(l)); if (start >= 0) { let end = start + 1; while (end < head.length && !/^\s+ab \w/.test(head[end])) end++; out = head.slice(start, end); } }
-  printOnce("ab help" + (want ? " " + want : ""), out.join("\n")); process.exit(0);
+  // Short by default (src/short-output.ts): one command's section (from this header, else its ab rules section), else the one-line index; --full prints the whole header.
+  const full = args.includes(FULL_FLAG);
+  let out = null;
+  if (want && !full) { const start = head.findIndex((l) => new RegExp("^\\s+ab " + want.replace(/[^\w-]/g, "") + "\\b").test(l)); if (start >= 0) { let end = start + 1; while (end < head.length && !/^\s+ab \w/.test(head[end])) end++; out = head.slice(start, end).join("\n"); } else out = markdownSection(rulesMarkdown(), want); }
+  if (out !== null) printOnce("ab help " + want, out);
+  else if (full) printOnce("ab help --full", head.join("\n"));
+  else printOnce("ab help", helpIndex(head));
+  process.exit(0);
 }
 const input = () => (args[0] && args[0].trim().startsWith("{") ? args[0] : fs.readFileSync(0, "utf8"));
 // Input that is not valid JSON is bad input: exit 2, nothing written.
@@ -1266,11 +1284,20 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   log({ op: "done", key: itemKey, outcome, completion_id: id });
   console.log(JSON.stringify({ ok: true, id, item_key: itemKey, outcome, created_at: at }));
 } else if (cmd === "activity") {
-  // ab activity [--bot B] [--pr repo#N] [--since ISO] [--limit N] [--json]: the activity log, newest first (read-only).
-  const lim = flag(args, "--limit"), json = args.includes("--json");
-  const rows = listActivity(sql(), { bot: flag(args, "--bot"), pr: flag(args, "--pr"), since: flag(args, "--since"), limit: lim ? Number(lim) : 30 });
-  if (json) console.log(JSON.stringify({ ok: true, rows }));
-  else for (const r of rows) console.log(r.at + "  " + r.template + (r.text ? "\n    " + String(r.text).replace(/\s+/g, " ").slice(0, 200) : ""));
+  // ab activity [--bot B] [--pr repo#N] [--since ISO] [--limit N] [--json] [--full]: the activity log, newest first (read-only).
+  // Short by default (src/short-output.ts): ACTIVITY.limit rows, --limit up to ACTIVITY.maxLimit, each text clipped; --full lifts both.
+  const lim = flag(args, "--limit"), json = args.includes("--json"), full = args.includes(FULL_FLAG);
+  const asked = lim ? Number(lim) : ACTIVITY.limit;
+  if (!Number.isInteger(asked) || asked < 1) die(2, "activity: --limit must be a positive integer");
+  const limit = full ? asked : Math.min(asked, ACTIVITY.maxLimit);
+  const rows = listActivity(sql(), { bot: flag(args, "--bot"), pr: flag(args, "--pr"), since: flag(args, "--since"), limit });
+  const cut = (t, n) => { const x = String(t ?? "").replace(/\s+/g, " ").trim(); return full || x.length <= n ? x : x.slice(0, n - 1) + "…"; };
+  const capped = !full && asked > limit;
+  if (json) console.log(JSON.stringify({ ok: true, rows: full ? rows : rows.map((r) => (r.text ? { ...r, text: cut(r.text, ACTIVITY.jsonText) } : r)), ...(full ? {} : { short: true }), ...(capped ? { limit_capped_at: limit } : {}) }));
+  else {
+    for (const r of rows) console.log(r.at + "  " + r.template + (r.text ? "\n    " + cut(r.text, ACTIVITY.text) : ""));
+    if (!full && (capped || rows.length === limit)) console.log("(newest " + rows.length + (capped ? ", --limit capped at " + limit : "") + "; texts clipped; --full for more rows and whole texts)");
+  }
 } else if (cmd === "auth") {
   // ab auth check|list|grant|revoke: persistent authorization (src/authorization.ts). A new sha never invalidates it.
   const sub = args.shift();
@@ -2264,6 +2291,39 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   log({ op: "supersede", key, question: qid, by: t.question.superseded_by });
   console.log(JSON.stringify({ ok: true, live, key, question: qid, superseded_by: t.question.superseded_by }));
   }
+} else if ((cmd === "brief" && (args.includes("--bot") || (args[0] !== undefined && !args[0].trim().startsWith("{")))) || cmd === "handoff") {
+  // ab brief <item> --bot B / ab handoff <item> --bot B < note (src/item-brief.ts): one fresh session per work item.
+  const { parseBriefItem, briefKey, itemArg, renderBrief, handoffNoteError, saveHandoff } = await import("../src/item-brief.ts");
+  const { gatherBrief, clipCardText, feedPrs, findFeedPr } = await import("../src/item-brief-facts.ts");
+  const bot = flag(args, "--bot") ?? process.env.AGENT_BOT;
+  const usage = "usage: ab " + cmd + " <PR number | repo#N | card id> --bot <" + [...BOARD_BOTS].join("|") + ">" + (cmd === "handoff" ? " < note.txt" : "");
+  const raw = args.find((a) => !a.startsWith("--"));
+  if (!BOARD_BOTS.has(bot) || raw === undefined) die(2, cmd + ": " + usage);
+  const feed = feedPrs(sql());
+  const bare = /^#?(\d+)$/.exec(raw.trim());
+  const item = parseBriefItem(raw, (bare ? findFeedPr(feed.prs, null, Number(bare[1]))?.repo : null) ?? "rows-backend");
+  if (!item) die(2, cmd + ": " + JSON.stringify(raw) + " is not a PR or a card id. " + usage);
+  const b = load().b;
+  let card = null;
+  if (item.kind === "card") {
+    card = (b.decisions ?? []).find((x) => x.id === item.id) ?? null;
+    if (!card) { const row = sql().prepare("SELECT json FROM archive_cards WHERE card_id = ?").get(item.id); card = row ? JSON.parse(row.json) : null; }
+    if (!card) die(5, cmd + ": no card " + item.id + " on the board or in the archive");
+  }
+  if (cmd === "handoff") {
+    const note = fs.readFileSync(0, "utf8");
+    const bad = handoffNoteError(note);
+    if (bad) die(2, "handoff: " + bad, "handoff_note");
+    const facts = gatherBrief(sql(), item, bot, b, card, { now: new Date(), defaultRepo: "rows-backend", files: () => null });
+    const saved = saveHandoff(sql(), { item: briefKey(item), bot, note, head_sha: facts.pr?.head_sha ?? card?.sha ?? null, at: new Date().toISOString() });
+    log({ op: "handoff", item: saved.item, bot });
+    console.log(JSON.stringify({ ok: true, id: saved.id, item: saved.item, head_sha: saved.head_sha, at: saved.at, chars: saved.note.length, next: "ab brief " + itemArg(item) + " shows it" }));
+  } else {
+    const o = { bot, now: new Date(), timeZone: process.env.AGENT_BOARD_TIMEZONE || "America/New_York", full: true, isOpen: (d) => isOpen(d, b), isRead: () => true };
+    const text = renderBrief(gatherBrief(sql(), item, bot, b, card, { now: o.now, defaultRepo: "rows-backend", cardText: (d) => clipCardText(cardDetail(b, d, o).split("\n").slice(2).join("\n"), d.id, bot) }));
+    cliObserve({ meta: { item: briefKey(item), kind: item.kind }, metrics: { returned_bytes: Buffer.byteLength(text) } });
+    console.log(text);
+  }
 } else if (cmd === "brief") {
   const brief = parseInput(args[0] && args[0].trim().startsWith("{") ? args[0] : fs.readFileSync(0, "utf8"));
   if (!brief || typeof brief !== "object" || Array.isArray(brief)) die(2, "brief: input must be a JSON object");
@@ -2608,7 +2668,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
 } else if (cmd === "schema") {
   // ab schema [push|decision|review|slack] [--json]: THE card schema, generated from the validator's constants and the builders (src/card-builders.ts).
   const kind = args.find((a) => !a.startsWith("--"));
-  if (kind && !BUILD_KINDS.includes(kind)) die(2, "usage: ab schema [" + BUILD_KINDS.join("|") + "] [--json]", "usage_schema");
+  if (kind && !BUILD_KINDS.includes(kind)) die(2, "usage: ab schema [" + BUILD_KINDS.join("|") + "] [--json] [--full]", "usage_schema");
   const sc = cardSchema(kind);
   if (args.includes("--json")) console.log(JSON.stringify(sc, null, 2)); // machine output: always whole
   else {
@@ -2616,9 +2676,13 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     for (const [k, v] of Object.entries(sc.limits)) out.push("- " + k + ": " + v);
     out.push("", "Required: " + sc.required.join(", "));
     out.push("", "Exit codes:"); for (const [k, v] of Object.entries(sc.exit_codes)) out.push("- " + k + ": " + v);
-    out.push("", "Refusals (code [class, field, retry]: fix):"); for (const [k, v] of Object.entries(sc.refusals)) out.push("- " + k + " [" + v.class + ", " + v.field + ", " + v.retry + "]: " + v.hint);
-    for (const [k, v] of Object.entries(sc.kinds)) out.push("", "## " + k, "you write: " + v.prose.join(", "), "filled for you: " + v.filled.join(", "), "example prose: " + JSON.stringify(v.example.prose), "example records: " + JSON.stringify(v.example.records));
-    printOnce("ab schema" + (kind ? " " + kind : ""), out.join("\n"));
+    // Short by default (src/short-output.ts): refusal codes without their fixes (a refusal prints its own fix), and examples only for one kind; --full prints all.
+    const full = args.includes(FULL_FLAG);
+    if (full) { out.push("", "Refusals (code [class, field, retry]: fix):"); for (const [k, v] of Object.entries(sc.refusals)) out.push("- " + k + " [" + v.class + ", " + v.field + ", " + v.retry + "]: " + v.hint); }
+    else out.push("", "Refusal codes (each refusal prints its own fix; ab schema --full lists them all): " + Object.keys(sc.refusals).join(", "));
+    for (const [k, v] of Object.entries(sc.kinds)) out.push("", "## " + k, "you write: " + v.prose.join(", "), "filled for you: " + v.filled.join(", "), ...(full || kind ? ["example prose: " + JSON.stringify(v.example.prose), "example records: " + JSON.stringify(v.example.records)] : []));
+    if (!full && !kind) out.push("", "(Short form. ab schema <kind> adds that kind's working example; ab schema --full prints everything.)");
+    printOnce("ab schema" + (kind ? " " + kind : "") + (full ? " --full" : ""), out.join("\n"));
   }
 } else if (cmd === "build") {
   // ab build <kind> --bot <name> ... < prose.json: fills every mechanical field, preflights with the raise lint, prints the card (exit 0) or
@@ -2700,8 +2764,9 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (args.includes("--json")) console.log(JSON.stringify(r));
   else for (const w of r.items) console.log([w.id, w.state, w.owner ?? "-", w.waiting_on ?? "", "attempts " + w.attempts, w.card_id ?? "", w.evidence ?? ""].filter(Boolean).join("  "));
 } else if (cmd === "rules") {
-  if (args.some((a) => a !== "--fresh")) die(2, "usage: ab rules [--fresh]");
-  printOnce("ab rules", rulesMarkdown());
+  if (args.some((a) => a !== "--fresh" && a !== FULL_FLAG)) die(2, "usage: ab rules [--full] [--fresh]");
+  if (args.includes(FULL_FLAG)) printOnce("ab rules --full", rulesMarkdown());
+  else printOnce("ab rules", markdownSummary(rulesMarkdown(), "ab rules --full"));
 } else {
-  die(2, "usage: ab raise|build|schema|say|note|assistant|slack-draft|slack-posted|posted|send-error|post-hold|fix-sha|answer|heal-answers|read|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh|undo-pass|push-card|work|ready-push|done|activity|auth (see header of " + process.argv[1] + ")");
+  die(2, "usage: ab raise|build|schema|say|note|assistant|slack-draft|slack-posted|posted|send-error|post-hold|fix-sha|answer|heal-answers|read|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh|undo-pass|push-card|work|ready-push|done|activity|auth|brief|handoff (see header of " + process.argv[1] + ")");
 }

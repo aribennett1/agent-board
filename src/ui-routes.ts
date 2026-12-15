@@ -313,7 +313,7 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     // Eric's answer is an act wake: the header, its item line and `items` go out with it (src/wake-kind.ts). trackActWake starts the 30-minute re-wake clock and In flight auto-nudge at delivery.
     const item = itemOfEvent(p);
     const kind = wakeOf(p);
-    const sent = JSON.stringify(slimPayload(withWake(p, kind, item ? [item] : []), route.bot));
+    const sent = JSON.stringify(slimPayload(withWake(p, kind, item ? [item] : [], route.bot ?? null), route.bot));
     try {
       const up = await fetchImpl(hook.url, { method: 'POST', headers, body: sent, signal: AbortSignal.timeout(15000) });
       status = up.status;

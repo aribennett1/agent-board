@@ -1,0 +1,108 @@
+import { execFileSync } from 'node:child_process';
+import type { DatabaseSync } from 'node:sqlite';
+import { clipKeepLines } from './context.ts';
+import { pickReason, readReasonFacts, type BlockerLike } from './handed-reason.ts';
+import { briefKey, handoffNotes, type BriefCard, type BriefFacts, type BriefItem, type BriefPr } from './item-brief.ts';
+import { DEFAULT_REPO_DIR } from './live-work.ts';
+import { tiedCardsOf } from './my-pr-inputs.ts';
+import { prKey, readPrNotes } from './pr-note.ts';
+import { cardPrIds } from './ticket-pr-link.ts';
+import { openWork } from './work-ledger.ts';
+
+// The facts ab brief prints, each from the helper that already computes it for the board (src/item-brief.ts says why briefs exist):
+// the PR from the feed the board server keeps (its cached gh reads: no GitHub call here), the tied cards from tiedCardsOf (My PRs),
+// the wait reason from handed-reason's pickReason (In flight), the open work from the work ledger, the status note from pr_notes,
+// and the changed files from the local rows-backend clone (git, no network). Read-only.
+
+type Json = Record<string, any>;
+
+/** Eric's PRs and the others' PRs the feed lists. */
+export function feedPrs(db: DatabaseSync): { prs: Json[]; at: string | null } {
+  try {
+    const row = db.prepare("SELECT json, updated_at FROM ui_feed WHERE key = 'feed'").get() as { json: string; updated_at: string } | undefined;
+    const f = row ? JSON.parse(row.json) : {};
+    return { prs: [...(Array.isArray(f.mine) ? f.mine : []), ...(Array.isArray(f.others) ? f.others : [])], at: row?.updated_at ?? null };
+  } catch { return { prs: [], at: null }; }
+}
+
+const repoOf = (p: Json): string => String(p.repo ?? String(p.repo_full ?? '').split('/').pop() ?? '').toLowerCase();
+export const findFeedPr = (prs: Json[], repo: string | null, n: number): Json | undefined => prs.find((p) => p?.number === n && (!repo || repoOf(p) === repo.toLowerCase()));
+
+const strs = (v: unknown): string[] => (Array.isArray(v) ? v.map((x) => (typeof x === 'string' ? x : x?.login ?? x?.author ?? '')).filter(Boolean) : []);
+const numOrNull = (v: unknown): number | null => (typeof v === 'number' ? v : null);
+
+export function briefPrOf(p: Json): BriefPr {
+  return {
+    repo: repoOf(p), repo_full: p.repo_full ?? null, number: p.number, title: p.title ?? null, link: p.link ?? null, branch: p.branch ?? null, base: p.base ?? null,
+    head_sha: p.head_sha ?? null, head_committed_at: p.head_committed_at ?? null, state: p.state ?? null, ci: p.ci ?? null, checks: p.checks ?? null,
+    requested: strs(p.other_requested), approved_by: strs(p.approved_by), changes_requested_by: strs(p.changes_requested_by ?? p.change_requests),
+    additions: numOrNull(p.additions), deletions: numOrNull(p.deletions), files_count: numOrNull(p.files),
+    unresolved_count: typeof p.unresolved_count === 'number' ? p.unresolved_count : (p.unresolved ?? []).length,
+    unresolved: (Array.isArray(p.unresolved) ? p.unresolved : []).map((t: Json) => ({ author: String(t.author ?? 'unknown'), path: String(t.path ?? ''), body: String(t.body ?? ''), url: String(t.url ?? '') })),
+  };
+}
+
+/** Changed files from the local clone: origin/<base>...<head>, else ...origin/<branch>. Null when git cannot tell (head not fetched, no clone). */
+export function changedFiles(pr: BriefPr, repoDir: string = process.env.ROWS_BACKEND_DIR || DEFAULT_REPO_DIR): string[] | null {
+  if (!pr.base) return null;
+  for (const head of [pr.head_sha, pr.branch ? 'origin/' + pr.branch : null]) {
+    if (!head) continue;
+    try {
+      const out = execFileSync('git', ['-C', repoDir, 'diff', '--name-only', 'origin/' + pr.base + '...' + head], { encoding: 'utf8', timeout: 10_000, maxBuffer: 8 << 20, stdio: ['ignore', 'pipe', 'ignore'] });
+      return out.split('\n').map((l) => l.trim()).filter(Boolean);
+    } catch { /* try the next head */ }
+  }
+  return null;
+}
+
+export type BriefDeps = { now: Date; cardText?: (card: Json) => string; files?: (pr: BriefPr) => string[] | null; defaultRepo: string };
+
+/** Everything renderBrief prints for one item. board: the board document; card: the item's card when it is a card (from the board or the archive). */
+export function gatherBrief(db: DatabaseSync, item: BriefItem, bot: string, board: Json, card: Json | null, deps: BriefDeps): BriefFacts {
+  const feed = feedPrs(db);
+  let prRef: { repo: string; number: number } | null = item.kind === 'pr' ? { repo: item.repo, number: item.number } : null;
+  if (card) { const id = cardPrIds(card).find((x): x is string => !!x); if (id) { const [repo, n] = id.split('/'); prRef = { repo, number: Number(n) }; } }
+  const raw = prRef ? findFeedPr(feed.prs, prRef.repo, prRef.number) : undefined;
+  const pr = raw ? briefPrOf(raw) : null;
+  const keys = [briefKey(item)];
+  if (prRef && item.kind === 'card') keys.push(prRef.repo.toLowerCase() + '#' + prRef.number);
+
+  const tied = prRef ? tiedCardsOf(db, { repo: prRef.repo, number: prRef.number, title: pr?.title ?? undefined, branch: pr?.branch ?? undefined }) : [];
+  // tiedCards keeps only a chosen option as the answer; the brief also shows a Post / Send answer and Eric's own words on a custom one.
+  const raw0 = new Map(((board.decisions ?? []) as Json[]).map((d) => [String(d.id), d]));
+  const answerOf = (id: string): BriefCard['answer'] => {
+    const a = raw0.get(id)?.answer;
+    if (!a?.answered_at) return undefined;
+    const words = typeof a.note === 'string' && a.note.trim() ? a.note : a.answer === 'custom' && typeof a.text === 'string' ? a.text : undefined;
+    return { label: String(a.answer_label ?? a.answer ?? 'answered'), at: String(a.answered_at), ...(words ? { words } : {}) };
+  };
+  const cards = tied
+    .map((c) => { const answer = answerOf(c.id); return { id: c.id, title: c.title, open: c.open, raised_by: c.raised_by, at: c.at, question: c.question, ...(answer ? { answer } : {}), ...(c.draft ? { draft: true } : {}), ...(c.parked ? { parked: true } : {}) }; })
+    .sort((a, b) => Number(b.open) - Number(a.open) || (a.at < b.at ? 1 : a.at > b.at ? -1 : a.id.localeCompare(b.id)));
+  if (item.kind === 'card') keys.push(...cards.filter((c) => c.id !== item.id && c.open).map((c) => 'decision:' + c.id));
+
+  let wait: BriefFacts['wait'] = null, ledger: BriefFacts['ledger'] = [], status_note: BriefFacts['status_note'] = null;
+  if (prRef) {
+    const repoFull = pr?.repo_full ?? prRef.repo;
+    const refs: [string, string] = [prRef.repo.toLowerCase() + '#' + prRef.number, prKey(repoFull, prRef.number)];
+    // The card chip My PRs builds for an open, unparked card on Eric's turn: the "your answer" reason.
+    const blockers: BlockerLike[] = cards.filter((c) => c.open && !c.parked).map((c) => ({ who: 'eric', label: c.title, since: c.at, by: c.raised_by }));
+    const woke = db.prepare("SELECT max(woken_at) AS at FROM wake_targets WHERE kind = 'pr' AND lower(pr) IN (?, ?) AND lower(bot) = lower(?)").get(refs[0], refs[1], bot) as { at: string | null } | undefined;
+    // In flight's reason for an open PR the feed lists; a PR the board does not follow has none.
+    if (pr) { const r = pickReason(readReasonFacts(db, refs, { bot, woken_at: woke?.at ?? feed.at ?? deps.now.toISOString(), blockers, unpushed: null })); wait = { text: r.text, since: r.since }; }
+    ledger = openWork(db, { pr: prRef.repo.toLowerCase() + '#' + prRef.number }).map((w) => ({ id: w.id, kind: w.kind, state: w.state, owner: w.owner ?? null, waiting_on: w.waiting_on ?? null, attempts: w.attempts }));
+    const note = readPrNotes(db).get(prKey(repoFull, prRef.number));
+    if (note) status_note = { bot: note.bot, note: note.note, set_at: note.set_at, head_sha: note.head_sha ?? null };
+  }
+  return {
+    item, bot, pr, feed_at: pr ? feed.at : null,
+    pr_missing: prRef && !pr ? prRef.repo + '#' + prRef.number + ' is not in the board feed (closed, merged, or not one the board follows): gh pr view ' + prRef.number + ' --repo <owner>/' + prRef.repo : null,
+    card_text: card && deps.cardText ? deps.cardText(card) : null,
+    wait, cards, ledger, status_note,
+    files: pr ? (deps.files ?? changedFiles)(pr) : null,
+    notes: handoffNotes(db, keys, 3),
+  };
+}
+
+/** A card's own text for its brief, cut at max with the command that prints it whole. */
+export const clipCardText = (text: string, id: string, bot: string, max = 3000): string => (text.length <= max ? text : clipKeepLines(text, max) + '\n(cut; whole card: ab context --bot ' + bot + ' --card ' + id + ')');

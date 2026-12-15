@@ -246,7 +246,7 @@ export async function wakeBot<P extends Record<string, any>>(a: WakeBotArgs<P>):
       if (!a.items.length) return false;
     }
   }
-  const payload = withWake(a.payload, a.kind, a.items.map(({ state: _s, ...e }) => e));
+  const payload = withWake(a.payload, a.kind, a.items.map(({ state: _s, ...e }) => e), a.payload.to_bot ?? a.bot);
   const targets: WakeTarget[] | undefined = a.track === false ? undefined : a.items.map((e) => ({
     kind: e.pr ? 'pr' : 'ask', bot: (a.payload.to_bot ?? a.bot) as BoardBot, item_key: e.key, pr: e.pr, label: e.label ?? e.ref, link: e.link, ask_ids: e.ask_ids,
     wake_kind: a.kind, item_kind: e.kind, item_ref: e.ref, comment_id: e.comment_id, sha: e.sha,
@@ -436,7 +436,7 @@ export async function flushHeldWakes(db: DatabaseSync, at: string, opts: { send?
     const toBot = payloads.find((p) => typeof p.to_bot === 'string')?.to_bot ?? b;
     const payload = {
       event: 'wake.batch', to_bot: toBot, wake: kind, items,
-      instruction: wakeHeader(kind, items) + '\n\n' + payloads.length + ' board events for you came within ' + Math.round(win / 60_000) + ' minutes of each other, so they arrive as this one wake. Each is in "wakes", as it would have come alone.',
+      instruction: wakeHeader(kind, items, toBot) + '\n\n' + payloads.length + ' board events for you came within ' + Math.round(win / 60_000) + ' minutes of each other, so they arrive as this one wake. Each is in "wakes", as it would have come alone.',
       wakes: payloads.map((p) => slimPayload(p, null)),
       read_more: 'ab context --bot ' + toBot,
     };

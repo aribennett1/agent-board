@@ -1,6 +1,12 @@
 # Board rules for bots
 
-This is the shared usage note. Bot-specific rules stay in each bot's own profile. Print this with `ab rules`. If a command's error text disagrees with this file, trust the command — and update this file so the facts match the code (a test fails when they drift).
+This is the shared usage note. Bot-specific rules stay in each bot's own profile. Print this with `ab rules --full` (`ab rules` prints each section's first paragraph). If a command's error text disagrees with this file, trust the command — and update this file so the facts match the code (a test fails when they drift).
+
+## One fresh session per item
+
+When a wake names a PR or a card: run `ab brief <item> --bot <name>`, start a fresh subagent with only that brief as its context (not your running chat), and when it is done have it run `ab handoff <item> --bot <name> < note.txt` (1500 characters or fewer).
+
+The wake prints the exact brief command. The brief covers that one item: the PR, its open review threads, its cards and Eric's answers, the work ledger, the files, the last handoff notes and the commands you will need; the note says what was done and what is left, and the next brief shows it. `ab help`, `ab rules`, `ab schema` and `ab activity` are short by default; `--full` prints everything.
 
 ## Did it post?
 

@@ -5,6 +5,8 @@
 //      with the exact id the bot must act on, and the payload has a structured `items` array. Each item is followed to proof (src/rewake.ts).
 // fyi: a status notice. Its instruction starts with FYI_HEADER and nothing is followed.
 
+import { wakeBriefLines } from './item-brief.ts';
+
 type Json = Record<string, any>;
 
 export type WakeKind = 'act' | 'fyi';
@@ -90,10 +92,14 @@ const itemRank = (i: WakeItem): number =>
 /** The items in wake order: ranked by itemRank, each rank keeping the order it came in. */
 export const wakeOrder = <T extends WakeItem>(items: T[]): T[] => items.map((i, n) => [i, n] as const).sort((x, y) => itemRank(x[0]) - itemRank(y[0]) || x[1] - y[1]).map(([i]) => i);
 
-/** The header block of a wake: the kind's header, then one line per item (`- <ref> <link>`), then (for act) what counts as proof. */
-export function wakeHeader(kind: WakeKind, items: WakeItem[]): string {
-  const lines = [kind === 'act' ? ACT_HEADER : FYI_HEADER, ...wakeOrder(items).map((i) => `- ${i.ref}${i.link && !i.ref.includes(i.link) ? ` ${i.link}` : ''}`)];
-  if (kind === 'act') lines.push(ACT_PROOF);
+/**
+ * The header block of a wake: the kind's header, then one line per item (`- <ref> <link>`), then (for act) what counts as proof and, when the
+ * bot is known, the fresh-session line and the exact `ab brief <item> --bot <bot>` per PR or card item (src/item-brief.ts).
+ */
+export function wakeHeader(kind: WakeKind, items: WakeItem[], bot?: string | null): string {
+  const ordered = wakeOrder(items);
+  const lines = [kind === 'act' ? ACT_HEADER : FYI_HEADER, ...ordered.map((i) => `- ${i.ref}${i.link && !i.ref.includes(i.link) ? ` ${i.link}` : ''}`)];
+  if (kind === 'act') lines.push(ACT_PROOF, ...wakeBriefLines(ordered.map((i) => i.key), bot));
   return lines.join('\n');
 }
 
@@ -101,9 +107,9 @@ export function wakeHeader(kind: WakeKind, items: WakeItem[]): string {
  * The payload as the bot gets it: `wake`, the structured `items`, and an instruction that starts with the header block (a `text` field, when
  * the payload has one, starts with it too). A wake that already carries the header is returned as it is, so applying this twice is safe.
  */
-export function withWake<P extends Json>(p: P, kind: WakeKind = wakeOf(p), items: WakeItem[] = []): P & { wake: WakeKind } {
+export function withWake<P extends Json>(p: P, kind: WakeKind = wakeOf(p), items: WakeItem[] = [], bot: string | null = str(p.to_bot)): P & { wake: WakeKind } {
   if (typeof p.instruction === 'string' && (p.instruction.startsWith(ACT_HEADER) || p.instruction.startsWith(FYI_HEADER))) return { ...p, wake: kind };
-  const header = wakeHeader(kind, items);
+  const header = wakeHeader(kind, items, bot);
   const out: Json = { ...p, wake: kind };
   if (items.length || kind === 'act') out.items = wakeOrder(items).map(({ key, kind: k, ref, link }) => ({ key, kind: k, ref, link, proof: `ab say --ref ${key}` }));
   out.instruction = typeof p.instruction === 'string' && p.instruction ? `${header}\n\n${p.instruction}` : header;
