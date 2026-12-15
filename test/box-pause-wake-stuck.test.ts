@@ -88,11 +88,12 @@ test('before the recovery line is written, the watchdog state file shows the pau
   const dir = mkdtempSync(join(tmpdir(), 'box-pause-'));
   const state = join(dir, 'tailscale-watch.state');
   writeFileSync(state, `fails=0\nlast_restart=0\nlast_pass=${Math.floor(Date.parse(at(24)) / 1000)}\n`); // last pass 1:09 PM ET
-  process.env.AB_TS_WATCH_STATE = state;
   try {
     e.wrote(0);
     await e.wake(2, [item(2446, '1'), item(2378, '2')]);
     await e.run(33, false);
+    // The box is back only now: the stale state file shows the pause just ended.
+    process.env.AB_TS_WATCH_STATE = state;
     e.db.prepare("INSERT INTO bot_wake_log (task, bot, at, ok, refs, kind) VALUES ('rewake', 'engineer', ?, 1, '[]', 'act')").run(at(69));
     const before = rewakes(e).length;
     await e.run(95); // 2:20 PM ET, no recovery line in the log
@@ -105,4 +106,51 @@ test('before the recovery line is written, the watchdog state file shows the pau
     assert.equal(rewakes(e).length, before + 1, 'once per recovery');
     assert.equal(e.home().length, 0);
   } finally { delete process.env.AB_TS_WATCH_STATE; }
+});
+
+// Card eggbot-bots-stuck-bot-rewake-cap (Eric, Dec 15 2026 4:21 PM ET: "Yes, build it"): Engineer got "reminder 1 of 1, last try" five times
+// (2:29, 2:53, 3:35, 3:47 and 4:11 PM ET), because every pause recovery re-woke it again, even after it was marked stuck at 3:24 PM ET.
+const reminders = (e: ReturnType<typeof setup>) => e.sent.filter((p) => p.event === 'bot.rewake');
+
+test('a pause recovery never resets the 1 of 1 count, and a bot gets one recovery re-wake across recoveries until it acts', async () => {
+  const e = setup();
+  e.wrote(0);
+  await e.wake(2, [item(2446, '1')]);
+  await e.run(33); // reminder 1 of 1
+  assert.equal(reminders(e).length, 1);
+  assert.deepEqual(e.targets().map((t) => t.retries), [1]);
+  e.recovery(100, 600); // a pause from minute 90 to 100
+  await e.run(130);
+  assert.equal(reminders(e).length, 2, 'one recovery re-wake');
+  assert.deepEqual(e.targets().map((t) => [t.state, t.retries]), [['waiting', 1]], 'count not reset');
+  e.recovery(160, 600); // another pause
+  await e.run(190);
+  e.recovery(220, 600);
+  await e.run(250);
+  assert.equal(reminders(e).length, 2, 'no second recovery re-wake until Engineer acts');
+  assert.ok(e.targets().every((t) => t.retries === 1), 'count never reset');
+  // Engineer acts on its own: a later recovery may re-wake it once more.
+  e.wrote(260);
+  e.recovery(290, 600);
+  await e.run(320);
+  assert.equal(reminders(e).length, 3, 'after a turn, one more recovery re-wake');
+  assert.equal(e.home().length, 0);
+});
+
+test('a bot marked wake.stuck gets no reminders and no recovery re-wakes until it takes a turn on its own', async () => {
+  const e = setup();
+  e.wrote(0);
+  await e.wake(2, [item(2446, '1')]);
+  e.db.prepare("INSERT INTO activity_log (at, bot, kind, category, text, template, data, source) VALUES (?, 'Grok Bot', ?, 'recovery', 'Engineer is not taking turns', 'script', ?, 'script')")
+    .run(at(10), STUCK_KIND, JSON.stringify({ key: 'Engineer:silent:x', bot: 'Engineer' }));
+  await e.run(40);
+  assert.equal(reminders(e).length, 0, 'no reminder while marked stuck');
+  e.recovery(60, 600);
+  await e.run(90);
+  assert.equal(reminders(e).length, 0, 'no recovery re-wake while marked stuck');
+  e.wrote(100); // takes a turn on its own
+  e.recovery(130, 600);
+  await e.run(160);
+  assert.equal(reminders(e).length, 1, 'after its own turn, re-wakes resume');
+  assert.equal(e.home().length, 0);
 });

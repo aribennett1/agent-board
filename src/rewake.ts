@@ -690,20 +690,31 @@ function undelivered(db: DatabaseSync, t: Target): boolean {
   return ids.every((id) => !got.get(id));
 }
 
+const metaGet = (db: DatabaseSync, key: string): string | undefined => (db.prepare('SELECT value FROM ask_rewake_meta WHERE key = ?').get(key) as { value: string } | undefined)?.value;
+const metaSet = (db: DatabaseSync, key: string, value: string): void =>
+  void db.prepare('INSERT INTO ask_rewake_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
+
+/**
+ * A bot marked stuck (card eggbot-bots-stuck-bot-rewake-cap, Eric, Dec 15 2026 4:21 PM ET: "Yes, build it"): a wake.stuck statement named it after its
+ * last turn of its own (silenceStart: a board write or ab call). It gets no reminders and no box-pause recovery re-wakes until it takes a turn.
+ */
+function markedStuck(db: DatabaseSync, bot: string): boolean {
+  const row = db.prepare("SELECT MAX(at) AS at FROM activity_log WHERE kind = ? AND lower(json_extract(data, '$.bot')) = ?").get(STUCK_KIND, bot.toLowerCase()) as { at: string | null };
+  return !!row.at && silenceStart(db, bot) <= row.at;
+}
+
 /**
  * After a box pause (card eggbot-bots-wake-stuck-box-pause): once per recovery, each bot with waiting items (not the work ledger's) gets ONE wake
- * listing them, through wakeBot (batching and dedup unchanged), even when it still counts as silent from wakes after the recovery. Those items get
- * a fresh reminder clock. Items whose last wake or reminder landed in a box pause also get their reminder count back, so they are re-woken, not
- * escalated. The latest recovery handled is kept in ask_rewake_meta 'box_pause_rewoken'.
+ * listing them, through wakeBot (batching and dedup unchanged), even when it still counts as silent from wakes after the recovery.
+ * Since card eggbot-bots-stuck-bot-rewake-cap: a recovery never resets the "1 of 1" reminder count; a bot gets at most one recovery re-wake until it
+ * takes a turn of its own (ask_rewake_meta 'box_pause_rewake:<bot>' is when it got one); and a bot marked stuck gets none.
+ * The latest recovery handled is kept in ask_rewake_meta 'box_pause_rewoken'.
  */
 async function afterBoxPause(db: DatabaseSync, b: Json, pauses: PauseWindow[], now: Date, send: RewakeSend): Promise<Set<string>> {
   const done = new Set<string>();
   if (!pauses.length) return done;
-  for (const t of db.prepare("SELECT key, woken_at, rewoken_at FROM wake_targets WHERE state = 'waiting' AND retries > 0").all() as Pick<Target, 'key' | 'woken_at' | 'rewoken_at'>[]) {
-    if (inBoxPause(pauses, t.rewoken_at ?? t.woken_at)) db.prepare('UPDATE wake_targets SET retries = 0 WHERE key = ?').run(t.key);
-  }
   const recovered = pauses.reduce((m, p) => Math.max(m, p.end), 0);
-  const seen = Number((db.prepare("SELECT value FROM ask_rewake_meta WHERE key = 'box_pause_rewoken'").get() as { value: string } | undefined)?.value ?? 0);
+  const seen = Number(metaGet(db, 'box_pause_rewoken') ?? 0);
   // The state file shows a pause ending at "now" until its recovery line is written; a later end within 5 minutes is the same recovery.
   if (recovered > now.getTime() || recovered <= seen + 5 * 60_000) return done;
   const byBot = new Map<string, Target[]>();
@@ -712,10 +723,14 @@ async function afterBoxPause(db: DatabaseSync, b: Json, pauses: PauseWindow[], n
     byBot.set(t.bot, [...(byBot.get(t.bot) ?? []), t]);
   }
   for (const [bot, ts] of byBot) {
+    const k = bot.toLowerCase();
+    const last = metaGet(db, 'box_pause_rewake:' + k);
+    if (markedStuck(db, bot) || (last && silenceStart(db, bot) <= last)) { done.add(k); continue; }
     await attemptMany(db, b, now, send, ts.map((t) => ({ t, n: 1 })));
-    done.add(bot.toLowerCase());
+    metaSet(db, 'box_pause_rewake:' + k, now.toISOString());
+    done.add(k);
   }
-  db.prepare("INSERT INTO ask_rewake_meta (key, value) VALUES ('box_pause_rewoken', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(String(recovered));
+  metaSet(db, 'box_pause_rewoken', String(recovered));
   return done;
 }
 
@@ -756,6 +771,8 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
   const stuck = new Map<BoardBot, Target[]>();
   for (const t of exhausted) {
     if (silent.has(t.bot.toLowerCase())) continue;
+    // Re-woken once for a box-pause recovery in this pass: stays waiting, not handed back in the same pass.
+    if (pauseRewoken.has(t.bot.toLowerCase())) continue;
     if (!legacyRewake()) db.prepare('UPDATE wake_targets SET cause = ? WHERE key = ?').run(UNCHANGED_CAUSE, t.key);
     stuck.set(t.bot, [...(stuck.get(t.bot) ?? []), t]);
     endTarget(db, t, 'gave-up', at);
@@ -764,7 +781,7 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
   for (const [bot, ts] of stuck) await stuckItems(db, send, bot, ts, now);
   const byBot = new Map<string, { t: Target; n: number }[]>();
   for (const g of due) {
-    if (silent.has(g.t.bot.toLowerCase()) || pauseRewoken.has(g.t.bot.toLowerCase())) continue;
+    if (silent.has(g.t.bot.toLowerCase()) || pauseRewoken.has(g.t.bot.toLowerCase()) || markedStuck(db, g.t.bot)) continue;
     const list = byBot.get(g.t.bot) ?? [];
     list.push(g);
     byBot.set(g.t.bot, list);
