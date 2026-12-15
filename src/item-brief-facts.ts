@@ -90,7 +90,7 @@ export function gatherBrief(db: DatabaseSync, item: BriefItem, bot: string, boar
     const woke = db.prepare("SELECT max(woken_at) AS at FROM wake_targets WHERE kind = 'pr' AND lower(pr) IN (?, ?) AND lower(bot) = lower(?)").get(refs[0], refs[1], bot) as { at: string | null } | undefined;
     // In flight's reason for an open PR the feed lists; a PR the board does not follow has none.
     if (pr) { const r = pickReason(readReasonFacts(db, refs, { bot, woken_at: woke?.at ?? feed.at ?? deps.now.toISOString(), blockers, unpushed: null })); wait = { text: r.text, since: r.since }; }
-    ledger = openWork(db, { pr: prRef.repo.toLowerCase() + '#' + prRef.number }).map((w) => ({ id: w.id, kind: w.kind, state: w.state, owner: w.owner ?? null, waiting_on: w.waiting_on ?? null, attempts: w.attempts }));
+    ledger = openWork(db, { pr: prRef.repo.toLowerCase() + '#' + prRef.number }).map((w) => ({ id: w.id, kind: w.kind, state: w.state, owner: w.owner ?? null, waiting_on: w.waiting_on ?? null, attempts: w.attempts, proof: w.wake_key ?? null }));
     const note = readPrNotes(db).get(prKey(repoFull, prRef.number));
     if (note) status_note = { bot: note.bot, note: note.note, set_at: note.set_at, head_sha: note.head_sha ?? null };
   }

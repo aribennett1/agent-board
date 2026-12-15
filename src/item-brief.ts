@@ -105,7 +105,7 @@ export type BriefFacts = {
   pr_missing: string | null;
   wait: { text: string; since: string | null } | null;
   cards: BriefCard[];
-  ledger: { id: string; kind: string; state: string; owner: string | null; waiting_on: string | null; attempts: number }[];
+  ledger: { id: string; kind: string; state: string; owner: string | null; waiting_on: string | null; attempts: number; proof?: string | null }[];
   status_note: { bot: string; note: string; set_at: string; head_sha: string | null } | null;
   files: string[] | null;
   notes: HandoffNote[];
@@ -179,7 +179,7 @@ export function renderBrief(f: BriefFacts): string {
   }
   if (f.ledger.length) {
     L.push('', 'WORK LEDGER');
-    for (const w of f.ledger.slice(0, 8)) L.push('  - ' + w.id + ': ' + w.kind + ', ' + w.state + (w.waiting_on ? ' (' + w.waiting_on + ')' : '') + ', owner ' + (w.owner ?? '-') + ', attempts ' + w.attempts);
+    for (const w of f.ledger.slice(0, 8)) L.push('  - ' + w.id + ': ' + w.kind + ', ' + w.state + (w.waiting_on ? ' (' + w.waiting_on + ')' : '') + ', owner ' + (w.owner ?? '-') + ', attempts ' + w.attempts + (w.proof ? ', proof key ' + w.proof : ''));
   }
   if (f.status_note) L.push('', 'STATUS NOTE (' + f.status_note.bot + ', ' + etStamp(f.status_note.set_at) + (f.status_note.head_sha ? ', at ' + short(f.status_note.head_sha) : '') + '): ' + clipText(f.status_note.note, 400));
   L.push('', 'HANDOFF NOTES (newest first)');

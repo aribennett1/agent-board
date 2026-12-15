@@ -11,6 +11,7 @@ import { activeAuthorizationFor, authorizeFromAnswer, grantAuthorization, revoke
 import { approvedFor, approveMessage, changedAfterApproval, dueRetries, markAttempt } from '../src/message-approval.ts';
 import { categoryOf, listActivity, recordActivity } from '../src/activity.ts';
 import { errorCategory } from '../src/card-errors.ts';
+import { ensureWorkLedger } from '../src/work-ledger.ts';
 
 process.env.AB_TELEMETRY_DISABLE = '1';
 const dir = () => mkdtempSync(join(tmpdir(), 'ab-track-a-'));
@@ -129,3 +130,20 @@ test('ab context: the same bot reading the same view again, in this run or a lat
   assert.doesNotMatch(ctx('req-a', '--fresh').stdout, /Same view as your last/);
   assert.match(ctx('req-b').stdout, /unchanged since rev /, 'a later run of the same bot: its view did not move');
 });
+
+test('ab done and ab say --ref accept a work-ledger id (conflict:<repo>/<n>) and store it under the row wake key', () => {
+  const path = join(dir(), 'b.db');
+  const db = open(path);
+  ensureWorkLedger(db);
+  db.prepare("INSERT INTO work_items (id, kind, pr, sha, owner, state, attempts, wake_key, detail, first_seen_at, updated_at) VALUES (?, 'conflict', 'rows-backend#9002', 'abc', 'Engineer', 'dispatched', 1, ?, NULL, 'T', 'T')").run('conflict:rows-backend/9002', 'blk:rows-backend/9002:conflict:abc:conflict');
+  db.prepare("INSERT INTO work_items (id, kind, pr, sha, owner, state, attempts, wake_key, detail, first_seen_at, updated_at) VALUES (?, 'draft', 'rows-backend#9003', 'abc', 'script', 'waiting', 0, NULL, NULL, 'T', 'T')").run('draft:rows-backend/9003');
+  db.close();
+  const r = ab(path, ['done', 'conflict:rows-backend/9002', '--bot', 'Engineer', '--outcome', 'fixed']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).item_key, 'blk:rows-backend/9002:conflict:abc:conflict');
+  const d = ab(path, ['done', 'draft:rows-backend/9003', '--bot', 'Engineer', '--outcome', 'fixed']);
+  assert.equal(d.status, 0, d.stderr);
+  assert.equal(JSON.parse(d.stdout).item_key, 'pr:rows-backend/9003');
+  assert.notEqual(ab(path, ['done', 'conflict:rows-backend/9999', '--bot', 'Engineer', '--outcome', 'fixed']).status, 0, 'an unknown ledger id is still refused');
+});
+

@@ -400,6 +400,20 @@ import { sectionBytes, cardBlockBytes } from "../src/telemetry-exec.ts";
 import { migratePrNotes, parsePrNote, savePrNote } from "../src/pr-note.ts";
 import { afterError, allRaiseProblems, botOfKey, wokenBotOf, callerBot, fillAuthor, groupLinkError, optionsShapeError, lintRaise, sqlBoardIO, writeLog, writeRaise, ALLOWED, BOARD_BOTS, BULK_RE, EMPTY_BOARD, ID_RE, PRIORITIES, SAY_MAX, SAY_MIN_WORDS, assistantFieldError, cardKnownIn, bulkProblems, contextParaError, detailsError, detailsText, findingNumberOf, isBlank, isPerFindingReviewCard, isPriority, isPushCard, nonBlank, PUSH_CARD_RETIRED, paragraphError, postApprovalError, priorityOf, raiseShapeError, rawTicketError, sameSha, storedQaReadyId, openQaReadyDuplicate, sanitizeSvg, splitLongParagraphs, storedChecks, visibleLen, storedProblems, svgError, titleError, words } from "../src/raise-core.ts";
 import { detailKeyOf, isItemKey, parseSayRef } from "../src/item-keys.ts";
+
+/**
+ * A work-ledger id (conflict:, behind:, draft:, review:<repo>/<n>, which ab brief lists) as the item key its proof is stored under:
+ * the row's wake_key, else pr:<repo>/<n>. Engineer's ab done conflict:rows-backend/2313 was refused bad_ref (Dec 15 2026 4:18 PM ET).
+ */
+function workItemProofKey(raw) {
+  if (typeof raw !== "string" || parseSayRef(raw).kind !== "bad") return raw;
+  let row;
+  try { row = sql().prepare("SELECT wake_key, pr FROM work_items WHERE id = ?").get(raw); } catch { return raw; }
+  if (!row) return raw;
+  if (row.wake_key && isItemKey(row.wake_key)) return row.wake_key;
+  const m = /^([^#\s]+)#(\d+)$/.exec(String(row.pr ?? ""));
+  return m ? "pr:" + m[1] + "/" + m[2] : raw;
+}
 import { rulesMarkdown } from "../src/bot-rules.ts";
 import { raiseError } from "../src/card-errors.ts";
 import { FIX_SHA_RE, fixReplyError } from "../src/fix-claim.ts";
@@ -1223,6 +1237,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (toEric && linkErr) dieRefuse(2, sayCmd + ": " + linkErr, "ticket_link");
   let storedRef = sayRef ?? null;
   if (sayRef !== undefined) {
+    sayRef = workItemProofKey(sayRef);
     const parsed = parseSayRef(sayRef);
     if (parsed.kind === "bad") dieRefuse(2, sayCmd + ": --ref must be an https link (PR or ticket), the id of a card on the board, or a wake item key (decision:<id>, ticket:<id>, pr:<repo>/<n>, mypr:<repo>/<n>, prc:<repo>/<n>:<comment>, chk:<repo>/<n>:<name>, …)", "bad_ref");
     if (parsed.kind === "card") storedRef = parsed.id;
@@ -1288,7 +1303,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (!BOARD_BOTS.has(doneBot)) die(2, "done: --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> is required", doneBot === undefined ? "no_bot" : "bad_bot");
   adoptBot(doneBot);
   if (!isOutcome(outcome)) die(2, "done: --outcome must be one of " + COMPLETION_OUTCOMES.join(", "), "bad_outcome");
-  const parsed = parseSayRef(key);
+  const parsed = parseSayRef(workItemProofKey(key));
   if (parsed.kind === "bad") die(2, "done: " + key + " is not a wake item key, card id or https link", "bad_ref");
   const itemKey = parsed.kind === "item" ? parsed.key : parsed.kind === "card" ? "decision:" + parsed.id : parsed.stored;
   const at = new Date().toISOString();
