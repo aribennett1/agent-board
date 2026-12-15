@@ -557,6 +557,9 @@ function prcAnswersHint(d: any) {
 }
 export function postApprovalError(d: any) {
   if (isSlackDraft(d)) return null;
+  // Planner's plan and intake cards (planner-... ids, by the id prefix raisedByFromId reads) never post to GitHub, so wording like
+  // "reply" or "comment" there is not a post ask (planner-rows-6233-ncs-rates refused for post_approval_fields, Dec 15 2026 8:53 AM ET).
+  if (raisedByFromId(d.id) === 'Planner') return null;
   if (d.answers_comment !== undefined) {
     const e = answersCommentError(d.answers_comment);
     if (e) return e;
@@ -917,6 +920,8 @@ export function lintRaise(d: Json, cmd: string, opts: { statement?: boolean } = 
   // Same for details: an over-long detail entry or list item becomes several at sentence ends
   // (Engineer raise refused for 295- and 314-char details items, Dec 1 2026 8:22 PM ET).
   if (Array.isArray(d.details)) d.details = splitLongDetails(d.details);
+  // An empty details list says nothing: drop it instead of refusing (Planner's planner-rows-6233-ncs-rates refused twice for details: [], Dec 15 2026 8:53 AM ET).
+  if (Array.isArray(d.details) && !d.details.length) delete d.details;
   if (d.options !== undefined && !Array.isArray(d.options)) return refuse('bad_options', 'options must be an array when set');
   d.options = Array.isArray(d.options) ? d.options : [];
   const freeText = d.allowCustom === true && d.options.length === 0;
