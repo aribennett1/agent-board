@@ -147,3 +147,20 @@ test('ab done and ab say --ref accept a work-ledger id (conflict:<repo>/<n>) and
   assert.notEqual(ab(path, ['done', 'conflict:rows-backend/9999', '--bot', 'Engineer', '--outcome', 'fixed']).status, 0, 'an unknown ledger id is still refused');
 });
 
+
+test('ab say --ref and ab done accept PR shorthand (repo#N, #N) as the PR wake key', () => {
+  const path = join(dir(), 'b.db');
+  const db = open(path);
+  ensureWorkLedger(db);
+  db.prepare("INSERT INTO work_items (id, kind, pr, sha, owner, state, attempts, wake_key, detail, first_seen_at, updated_at) VALUES (?, 'conflict', 'rows-backend#9004', 'abc', 'Engineer', 'dispatched', 1, ?, NULL, 'T', 'T')").run('conflict:rows-backend/9004', 'mypr:rows-backend/9004');
+  db.close();
+  const s = ab(path, ['say', '--bot', 'Engineer', '--ref', 'rows-backend#9998', '--text', 'Checked the PR shorthand ref path and it posts fine now.'], { AB_NO_SERVER: '1' });
+  assert.equal(s.status, 0, s.stderr);
+  const d = ab(path, ['done', '#9997', '--bot', 'Engineer', '--outcome', 'fixed']);
+  assert.equal(d.status, 0, d.stderr);
+  assert.equal(JSON.parse(d.stdout).item_key, 'pr:rows-backend/9997');
+  const w = ab(path, ['done', 'rows-backend#9004', '--bot', 'Engineer', '--outcome', 'fixed']);
+  assert.equal(w.status, 0, w.stderr);
+  assert.equal(JSON.parse(w.stdout).item_key, 'mypr:rows-backend/9004');
+  assert.notEqual(ab(path, ['say', '--bot', 'Engineer', '--ref', 'rows backend#1', '--text', 'This ref has a space in it so it should be refused.'], { AB_NO_SERVER: '1' }).status, 0, 'a ref with a space is still refused');
+});

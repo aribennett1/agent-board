@@ -407,6 +407,15 @@ import { detailKeyOf, isItemKey, parseSayRef } from "../src/item-keys.ts";
  */
 function workItemProofKey(raw) {
   if (typeof raw !== "string" || parseSayRef(raw).kind !== "bad") return raw;
+  // PR shorthand (rows-backend#2314 or #2314), as ab reply already takes: the PR's ledger wake key, else pr:<repo>/<n>.
+  // Engineer's ab say --ref rows-backend#2314 was refused bad_ref (Dec 15 2026 6:09 PM ET; also rows-backend#2027 at 11:54 AM ET).
+  const short = /^([a-z0-9][a-z0-9._-]*)?#(\d+)$/i.exec(raw);
+  if (short) {
+    const repo = short[1] ?? "rows-backend";
+    let key;
+    try { key = sql().prepare("SELECT wake_key FROM work_items WHERE pr = ? AND wake_key IS NOT NULL ORDER BY rowid DESC LIMIT 1").get(repo + "#" + short[2])?.wake_key; } catch {}
+    return key && isItemKey(key) ? key : "pr:" + repo + "/" + short[2];
+  }
   let row;
   try { row = sql().prepare("SELECT wake_key, pr FROM work_items WHERE id = ?").get(raw); } catch { return raw; }
   if (!row) return raw;
