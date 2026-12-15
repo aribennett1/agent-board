@@ -598,7 +598,10 @@ function deliveredWakes(db: DatabaseSync, bot: string, after: string, pauses: Pa
   const lc = bot.toLowerCase();
   const rows = db.prepare("SELECT at FROM bot_wake_log WHERE ok = 1 AND lower(bot) = ? AND at > ? UNION SELECT completed_at FROM wake_outbox WHERE state = 'completed' AND lower(bot) = ? AND completed_at > ? ORDER BY 1").all(lc, after, lc, after) as { at: string }[];
   // A wake delivered while the box was paused reached no bot that could run: it is not a missed turn (Dec 15 2026 1:54 PM ET, a false Engineer stuck alert).
-  return rows.map((r) => r.at).filter((at) => !inBoxPause(pauses, at));
+  // After a recovery the count starts fresh: only wakes delivered after the latest pause ended count, so a stuck pause from before it is cleared
+  // (live, Engineer's 2:14 PM wake after the 2:06 PM recovery plus its 12:47 PM wake would otherwise keep it silent).
+  const recovered = pauses.reduce((m, p) => Math.max(m, p.end), 0);
+  return rows.map((r) => r.at).filter((at) => !inBoxPause(pauses, at) && Date.parse(at) > recovered);
 }
 
 /** The delivery times when `bot` has had UNRESPONSIVE_AFTER or more delivered wakes since its last board write, else null. Grok Bot is never one (its own writes are script notices). */
