@@ -19,6 +19,7 @@ import { allPosts } from './bot-posts.ts';
 import { reportFailure } from './failure-hook.ts';
 import { lastAbCallAt, runStateOf, type RunState } from './bot-activity.ts';
 import { checkWakePickup } from './wake-pickup.ts';
+import { boxPauses, inBoxPause, type PauseWindow } from './box-pause.ts';
 
 export { noWakeLinkCardId };
 
@@ -593,10 +594,11 @@ function lastBotWrite(db: DatabaseSync, bot: string): string {
 }
 
 /** Times (ISO, oldest first) the webhook accepted a wake for `bot` after `after`: a bot_wake_log ok row or a completed outbox row (one wake is one time). */
-function deliveredWakes(db: DatabaseSync, bot: string, after: string): string[] {
+function deliveredWakes(db: DatabaseSync, bot: string, after: string, pauses: PauseWindow[] = []): string[] {
   const lc = bot.toLowerCase();
   const rows = db.prepare("SELECT at FROM bot_wake_log WHERE ok = 1 AND lower(bot) = ? AND at > ? UNION SELECT completed_at FROM wake_outbox WHERE state = 'completed' AND lower(bot) = ? AND completed_at > ? ORDER BY 1").all(lc, after, lc, after) as { at: string }[];
-  return rows.map((r) => r.at);
+  // A wake delivered while the box was paused reached no bot that could run: it is not a missed turn (Dec 15 2026 1:54 PM ET, a false Engineer stuck alert).
+  return rows.map((r) => r.at).filter((at) => !inBoxPause(pauses, at));
 }
 
 /** The delivery times when `bot` has had UNRESPONSIVE_AFTER or more delivered wakes since its last board write, else null. Grok Bot is never one (its own writes are script notices). */
@@ -614,9 +616,9 @@ function silenceStart(db: DatabaseSync, bot: string): string {
   return [lastBotWrite(db, bot), lastPrWrite(db, bot), lastAbCallAt(bot) ?? ''].reduce((a, x) => (x > a ? x : a), '');
 }
 
-function unrespondingBot(db: DatabaseSync, bot: string): string[] | null {
+function unrespondingBot(db: DatabaseSync, bot: string, pauses: PauseWindow[] = []): string[] | null {
   if (bot === 'Grok Bot') return null;
-  const d = deliveredWakes(db, bot, silenceStart(db, bot));
+  const d = deliveredWakes(db, bot, silenceStart(db, bot), pauses);
   return d.length >= UNRESPONSIVE_AFTER ? d : null;
 }
 
@@ -685,8 +687,22 @@ function undelivered(db: DatabaseSync, t: Target): boolean {
   return ids.every((id) => !got.get(id));
 }
 
+/**
+ * After a box pause (card eggbot-bots-wake-stuck-box-pause): a waiting item whose last wake or reminder landed in a box pause gets its reminder
+ * count back, so this pass re-wakes its bot on it (grouped per bot, through wakeBot) instead of escalating it. That re-wake moves the item's
+ * rewoken_at out of the pause, so it happens once. A stuck pause from deliveries in the box pause is cleared too: those no longer count (deliveredWakes).
+ */
+function afterBoxPause(db: DatabaseSync, pauses: PauseWindow[], at: string): void {
+  if (!pauses.length) return;
+  for (const t of db.prepare("SELECT key, woken_at, rewoken_at FROM wake_targets WHERE state = 'waiting' AND retries > 0").all() as Pick<Target, 'key' | 'woken_at' | 'rewoken_at'>[]) {
+    if (inBoxPause(pauses, t.rewoken_at ?? t.woken_at)) db.prepare('UPDATE wake_targets SET retries = 0, updated_at = ? WHERE key = ?').run(at, t.key);
+  }
+}
+
 async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json): Promise<void> {
   const at = now.toISOString();
+  const pauses = boxPauses(db, now);
+  afterBoxPause(db, pauses, at);
   const due: { t: Target; n: number }[] = [];
   const exhausted: Target[] = [];
   const calls = new Map<string, string | null | undefined>();
@@ -711,7 +727,7 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
   // A bot that took no turn through 2 delivered wakes gets no more wakes: one activity statement and one wake to it, instead of a reminder or a stuck notice per item.
   const silent = new Set<string>();
   for (const bot of new Set([...due.map((g) => g.t.bot), ...exhausted.map((t) => t.bot)])) {
-    const delivered = unrespondingBot(db, bot);
+    const delivered = unrespondingBot(db, bot, pauses);
     if (!delivered) continue;
     silent.add(bot.toLowerCase());
     await silentBot(db, send, bot, delivered, silenceStart(db, bot), now);
