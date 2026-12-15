@@ -13,7 +13,7 @@ import { blockerPlaceholderId, setBlockerPlaceholderQueued } from './pr-comment-
 import { cardsOnPr } from './ticket-pr-link.ts';
 import { prIdentity } from './ui-modules.ts';
 import { openCardIds, settleCards, writeCard } from './card-write.ts';
-import { ciState, CI_HOLD_CAP_MS, classifyFailure, contextsOf, failureFingerprint, isActivelyRunning, isPassed, isRunning, runIdOf } from './ci-checks.ts';
+import { ciState, CI_HOLD_CAP_MS, classifyFailure, contextsOf, failureFingerprint, isActivelyRunning, isCancelled, isPassed, isRunning, runIdOf, supersededCancel } from './ci-checks.ts';
 import { DEFAULT_BRANCHES } from './my-pr-status.ts';
 import { baseWithTip, isConflicting } from './pr-blockers.ts';
 import { ghRun } from './gh.ts';
@@ -420,6 +420,10 @@ export type PrWorkDeps = {
   /** Annotations of a cancelled check run's job (timeout or not), and its log. */
   cancelAnnotations?: (jobUrl: string) => Promise<string | null>;
   jobLog?: (jobUrl: string) => Promise<string | null>;
+  /** pr-watch only: this PR is Eric's own or one he took over (src/pr-watch.ts). */
+  ericPr?: boolean;
+  /** Rerun one whole run with `gh run rerun <id>` (a cancelled run a passing twin replaced). Resolves to whether GitHub accepted it. */
+  rerunRun?: (repo: string, runId: string) => Promise<boolean>;
   /** Rerun the failed jobs of one run under the standing infra OK. Resolves to whether GitHub accepted the rerun. */
   rerun?: (a: { pr: string; runId: string; branch: string; check: string; sha: string }) => Promise<boolean>;
   /** Mark a draft ready for review. */
@@ -489,6 +493,13 @@ export function hangExcerpt(log: string | null): string {
   if (started.length) return `likely hung test: ${started[0].l.trim()}`;
   return `last ${Math.min(30, lines.length)} log lines:\n${lines.slice(-30).join('\n')}`;
 }
+
+export const defaultRerunRun: NonNullable<PrWorkDeps['rerunRun']> = (repo, runId) => new Promise((resolve) => {
+  execFile('gh', ['run', 'rerun', runId, '-R', `ROWSHR/${repo}`], { timeout: 60_000 }, (err, _out, stderr) => {
+    if (err) console.error(`work-ledger: gh run rerun ${runId} refused: ${String(stderr ?? '').trim().split('\n').slice(-1)[0].slice(0, 300)}`);
+    resolve(!err);
+  });
+});
 
 export const defaultRerun: NonNullable<PrWorkDeps['rerun']> = (a) => new Promise((resolve) => {
   execFile(CI_RERUN_CMD(), ['--pr', a.pr.split('#')[1], '--run-id', a.runId, '--branch', a.branch, '--sha', a.sha, '--check', a.check], { timeout: 120_000 }, (err, _out, stderr) => {
@@ -763,6 +774,28 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
       const card = escalateWork(db, 'the board', [w], now, `no reviewers requested ${READY_TIER_WAIT_MS / 3_600_000} h after ready (${r.reason})`);
       if (card) out.escalated.push(w.id);
     } else setWork(db, w.id, { state: 'waiting', waiting_on: 'review_tier' }, r.reason, at);
+  }
+
+  // A cancelled run that a newer run of the same check replaced with a pass can still leave GitHub's red X on the head (rows-backend#2122,
+  // run 49568885293 at e295ef7). On Eric's own PRs and the ones he took over, the script reruns that run itself, once per run id, with no wake.
+  // pr-watch reconciles only those PRs; only pr-watch sets deps.ericPr, so nothing else reruns.
+  if (deps.ericPr === true && !quiet) {
+    const started = (x: Json) => Date.parse(x?.startedAt ?? '') || 0;
+    for (const c of contexts) {
+      if (!isCancelled(c) || !supersededCancel(c, contexts)) continue;
+      const twinPassed = contexts.some((o) => o !== c && o?.__typename === 'CheckRun' && o.name === c.name && started(o) > started(c) && isPassed(o));
+      const runId = runIdOf(String(c.detailsUrl ?? ''));
+      if (!twinPassed || !runId) continue;
+      // A rerun of this run already under way is the twin in progress: leave it.
+      if (contexts.some((o) => o.status !== 'COMPLETED' && runIdOf(String(o?.detailsUrl ?? '')) === runId)) continue;
+      db.exec('CREATE TABLE IF NOT EXISTS pr_watch_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+      const key = `cancelled_rerun:${runId}`;
+      if (db.prepare('SELECT 1 FROM pr_watch_meta WHERE key = ?').get(key)) continue;
+      db.prepare('INSERT INTO pr_watch_meta (key, value) VALUES (?, ?)').run(key, at);
+      const ok = await (deps.rerunRun ?? defaultRerunRun)(ref.repo, runId).catch(() => false);
+      db.prepare('UPDATE pr_watch_meta SET value = ? WHERE key = ?').run(JSON.stringify({ at, pr, check: c.name, ok }), key);
+      if (ok) out.reran.push(`cancelled:${runId}`);
+    }
   }
 
   // 2. Resolve only from GitHub state.

@@ -642,7 +642,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
       try {
         const inert: PrWorkDeps = { failureLog: async () => null, rerun: async () => false, markReady: async () => false, lastCall: () => undefined, claudeRunning: () => false, qaRecords: () => [],
           jobs: { start: () => null, result: () => 'running' }, afterReady: async () => ({ autoMerge: false, label: false }), requestReviewers: async () => ({ done: false, requested: false, tier: null, need: 0, have: [], add: [], reason: 'inert' }) };
-        const w = await reconcilePrWork(db, ref, data, now, { ...(deps.prData ? inert : { qaRecords: qaRecordsOf }), ...(deps.work ?? {}), send: send as unknown as (p: Json) => Promise<boolean>, own: !ref.takeover, seedPass: seed, heldDraft: draftHeld(db, data, ref.repo, ref.number), deferDispatch: deferred });
+        const w = await reconcilePrWork(db, ref, data, now, { ...(deps.prData ? inert : { qaRecords: qaRecordsOf }), ...(deps.work ?? {}), send: send as unknown as (p: Json) => Promise<boolean>, own: !ref.takeover, ericPr: true, seedPass: seed, heldDraft: draftHeld(db, data, ref.repo, ref.number), deferDispatch: deferred });
         // What a script owns (an infra rerun or card, a Pint fix, an ordinary merge for a conflict or a base the head is behind) is never an
         // Engineer wake: its pending row is handed to the ledger, which wakes Engineer itself only if the script fails.
         const scripted = db.prepare("SELECT kind, json_extract(detail, '$.check') AS check_name FROM work_items WHERE pr = ? AND state <> 'resolved' AND (kind = 'infra_check' OR owner = 'script')").all(key) as { kind: string; check_name: string | null }[];

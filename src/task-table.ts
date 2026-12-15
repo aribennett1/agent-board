@@ -266,6 +266,20 @@ export function taskTable(i: TaskTableInput): TaskRow[] {
 }
 
 /** Reads the rows taskTable needs: `board` is the live board (decisions already include the derived ones). */
+/** Plain words for what the board's script is waiting on for an item it owns. */
+export function scriptWaitText(w: { kind: string; waiting_on: string | null; detail: string | null }): string {
+  let d: Json = {};
+  try { d = w.detail ? JSON.parse(w.detail) : {}; } catch { d = {}; }
+  const check = d.check ? `"${d.check}"` : 'a check';
+  const on = String(w.waiting_on ?? '');
+  if (on === 'infra_escalation') return `the cancelled or infra-failed check ${check} is still red on GitHub; the board reran it once already`;
+  if (on === 'ci_running') return w.kind === 'infra_check' || w.kind === 'failed_check' ? `CI to finish before the board reruns ${check}` : 'CI to finish before the board merges the base branch';
+  if (on === 'merge_queued') return "the board's merge of the base branch, queued";
+  if (on === 'behind_throttle') return "the board's merge of the base branch, waiting its turn";
+  if (on.startsWith('prereq:')) return 'the board to mark it ready once its checks, reviews and QA pass';
+  return `the board's script${on ? ` (${on.replace(/_/g, ' ')})` : ''}`;
+}
+
 export function taskTableOf(db: DatabaseSync, board: Json, glance: Json, now: Date): TaskRow[] {
   const cols = 'key, bot, kind, item_key, pr, label, link, ask_ids, woken_at, retries, state, wake_kind, comment_id';
   const gaveUp = db.prepare(`SELECT ${cols} FROM wake_targets WHERE state = 'gave-up' AND woken_at > ?`).all(new Date(now.getTime() - STUCK_GAVE_UP_MS).toISOString()) as Json[];
@@ -281,7 +295,28 @@ export function taskTableOf(db: DatabaseSync, board: Json, glance: Json, now: Da
   const byRow = lastTaskNudges(db), byTicket = lastNudges(db);
   const down = watcherDown(db, now);
   const watcher: TaskRow[] = down ? [{ id: WATCHER_ROW_ID, state: 'stuck', bot: 'Engineer', ref: null, title: 'PR watcher down', link: null, progress: watcherText(down, now.getTime()), next: { who: 'You', label: 'Restart or fix pr-watch' }, at: down.since, unsent: down.unsent }] : [];
-  return [...watcher, ...rows].map((r) => {
+  // An open item the board's script owns (or one waiting on infra_escalation) keeps its PR in In flight, even when My PRs lists no blocker for it
+  // (rows-backend#2122 dropped out entirely while ci:rows-backend/2122:test sat with the script, Dec 15 2026).
+  const shown = new Set(rows.map((r) => r.ref).filter((x): x is string => !!x));
+  const script: TaskRow[] = [];
+  const asDone = new Map(rows.filter((r) => r.state === 'done' && r.ref).map((r) => [r.ref!, r]));
+  for (const r of asDone.values()) shown.delete(r.ref!); // a "Ready to merge" row hides that the script still holds the PR
+  const mineOf = (n: string) => (glance.mine ?? []).find((p: Json) => String(p?.number) === n);
+  let items: Json[] = [];
+  try { items = db.prepare("SELECT id, kind, pr, owner, waiting_on, detail, first_seen_at FROM work_items WHERE state <> 'resolved' AND (owner = 'script' OR waiting_on = 'infra_escalation') ORDER BY first_seen_at").all() as Json[]; } catch { items = []; }
+  for (const w of items) {
+    const m = /^([\w.-]+)#(\d+)$/.exec(String(w.pr ?? ''));
+    if (!m) continue;
+    const ref = `#${m[2]}`;
+    if (shown.has(ref)) continue;
+    shown.add(ref);
+    const p = mineOf(m[2]);
+    const link = typeof p?.link === 'string' ? p.link : `https://github.com/ROWSHR/${m[1]}/pull/${m[2]}`;
+    const done = asDone.get(ref);
+    if (done) { rows.splice(rows.indexOf(done), 1); asDone.delete(ref); }
+    script.push({ id: `script:${w.id}`, state: 'working', bot: 'Engineer', ref, title: String(p?.title ?? ref), link, progress: `The board is handling it: waiting on ${scriptWaitText(w as any)}`, next: { who: 'Board', label: 'no bot needed yet' }, at: w.first_seen_at ?? null });
+  }
+  return [...watcher, ...rows, ...script].map((r) => {
     const at = [byRow.get(`id:${r.id}`), r.ref ? byRow.get(`ref:${r.bot}|${r.ref}`) : undefined, r.id.startsWith('ticket:') ? byTicket.get(`${r.ref}|${r.bot}`) : undefined].filter((x): x is string => !!x).sort().pop();
     return at ? { ...r, nudged_at: at } : r;
   });

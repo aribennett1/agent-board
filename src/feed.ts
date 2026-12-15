@@ -56,7 +56,7 @@ const PR_FIELDS = `
   reviewThreads(first: 40) { nodes { id isResolved isOutdated comments(first: 1) { totalCount nodes { author { login } path body url createdAt } } last: comments(last: 1) { nodes { author { login } body url createdAt } } } }
   reviewRequests(first: 10) { nodes { requestedReviewer { __typename ... on User { login } ... on Team { name } } } }
   latestReviews(first: 20) { nodes { state submittedAt body url commit { oid } author { login } } }
-  commits(last: 1) { nodes { commit { oid committedDate statusCheckRollup { state contexts(first: 60) { nodes { __typename ... on CheckRun { name conclusion status startedAt } ... on StatusContext { context state } } } } } } }
+  commits(last: 1) { nodes { commit { oid committedDate statusCheckRollup { state contexts(first: 60) { nodes { __typename ... on CheckRun { name conclusion status startedAt detailsUrl } ... on StatusContext { context state } } } } } } }
 `;
 
 // One search per request: a combined query for both lists is heavy enough for GitHub to answer 504.
