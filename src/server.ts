@@ -32,6 +32,11 @@ import { alertMissingWakeLinks } from './wake-alert.ts';
 import { DIGEST_EVERY_MS, runMyPrDigest } from './my-pr-digest.ts';
 import { reportFailure, wireFailureHook } from './failure-hook.ts';
 import { githubWritesView, setGithubWrites } from './github-writes.ts';
+import { kickGithubHeld, startGithubHeldLoop, type BranchInfo } from './github-held.ts';
+import { openPrs } from './dev-merge.ts';
+import { prAuthors } from './pr-authors.ts';
+import { defaultEnv } from './live-work.ts';
+import { tellBotNoCard } from './rewake.ts';
 
 // shortcut: no auth here; run the board behind an auth proxy (e.g. Cloudflare Access) and never expose it directly. Linear signatures are not verified yet; add before exposing.
 
@@ -100,6 +105,7 @@ export function createApp(db: DatabaseSync, clock: Clock, opts: AppOptions = {})
     try { b = JSON.parse(await c.req.text()); } catch { /* bad json */ }
     if (typeof b?.on !== 'boolean') return c.json({ error: 'body must be {"on": true|false}' }, 400);
     setGithubWrites(db, b.on, { by: 'Eric (board chip)', at: clock.now().toISOString() });
+    if (b.on) kickGithubHeld(); // everything held goes out now (src/github-held.ts)
     return c.json(githubWritesView(db));
   });
   app.get('/api/telemetry/health', (c) => c.json(telemetryHealthJson(), 200, { 'Cache-Control': 'no-store' }));
@@ -258,6 +264,37 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   startSlackReplyTimer(db, { token: loadSlackToken(), send: makeSlackReplySend(db, { envFile }) });
   // Post answers the board could not finish (restart mid-post, a board write that failed): adopt or post, QA only on failure (src/review-auto-post.ts).
   startPoller('review-auto-post', async () => { reconcilePosts(db); await app.autoPost.sweep(); await app.githubSend.sweep(); await app.slackSend?.retryFailed(); }, 60_000);
+  // The held queue behind the GitHub writes switch (src/github-held.ts): while off it keeps the held pushes current; once Eric turns writes on,
+  // held board writes are replayed (each on its own, with backoff), held Posts go out through the post sweeps right away, and Engineer gets one
+  // wake per branch with unpushed commits, 3 branches at a time, to merge the base in with dev-merge-loop.sh and push.
+  {
+    let branchCache: { at: number; v: BranchInfo[] } | null = null;
+    const listBranches = async (): Promise<BranchInfo[]> => {
+      if (branchCache && Date.now() - branchCache.at < 60_000) return branchCache.v;
+      const prs = await openPrs('ROWSHR/rows-backend', prAuthors('rows-backend'));
+      const v = prs.filter((p) => p.number).map((p) => ({ branch: p.headRefName, pr: 'rows-backend#' + p.number, base: p.baseRefName, notReady: p.notReady }));
+      branchCache = { at: Date.now(), v };
+      return v;
+    };
+    const pushSend = makeRewakeSend(db, { envFile }) as unknown as (p: Record<string, any>) => Promise<boolean>;
+    startGithubHeldLoop(db, {
+      listBranches,
+      unpushed: (branch) => { const env = defaultEnv(); const wt = env.worktrees().get(branch); return wt ? env.unpushed(wt, branch) : null; },
+      wakePush: (b, n) => {
+        const key = 'pr:' + b.pr.replace('#', '/'), link = 'https://github.com/ROWSHR/' + b.pr.replace('#', '/pull/');
+        const what = 'GitHub writes are back on. Push your held branch ' + b.branch + ' (' + b.pr + ', ' + n + ' unpushed commit' + (n === 1 ? '' : 's') + '): merge origin/' + b.base +
+          ' in first, only with /workspace/eric-skills/ops/dev-merge-loop.sh --merge-one ' + b.branch + ' (or --resolve on a conflict), then push with hooks/bin/push.';
+        return tellBotNoCard(db, pushSend, {
+          kind: 'github_writes.push_released', key: b.branch + '@' + n, bot: 'Engineer', category: 'internal', itemKey: key, withinMs: 6 * 3_600_000,
+          text: 'Writes back on: told Engineer to push ' + b.branch + ' (' + b.pr + ', ' + n + ' unpushed).', data: { key: b.branch + '@' + n, branch: b.branch, pr: b.pr, commits: n },
+          items: [{ key, kind: 'pr', ref: b.pr + ' held push', pr: b.pr, link, state: 'github-writes-on' }], refs: [key],
+          payload: { event: 'github_writes.push_released', to_bot: 'Engineer', item_key: key, pr: b.pr, branch: b.branch, instruction: what },
+          task: 'github-held-push', okLine: 'github-held: told Engineer to push ' + b.branch, failLine: "github-held: Engineer's webhook did not accept the push wake for " + b.branch,
+        }, new Date());
+      },
+      afterOn: async () => { await app.autoPost.sweep(); await app.githubSend.sweep(); },
+    });
+  }
   // The same minute: log (only) answers that Post never reached GitHub for: review.post_unconfirmed / review.answer_swallowed (src/post-reconcile.ts).
   // One 9 AM ET weekday notice of the PRs waiting on Eric. Off unless AB_MY_PR_DIGEST=1; wakes no bot (src/my-pr-digest.ts).
   startPoller('my-pr-digest', async () => void runMyPrDigest(db, new Date(), { planner: loadPlannerGlanceConfig(process.env, cfg.dbPath) }), DIGEST_EVERY_MS);

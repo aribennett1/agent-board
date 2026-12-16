@@ -33,7 +33,9 @@ import { cardPr, hydrateRows } from './review-rows.ts';
 import { errText } from './gh.ts';
 import { holdMessage, onPrBranch, resolveFix } from './fix-claim.ts';
 import { threadIds } from './reply-target.ts';
-import { backoffMs, isDue, nextTryAt, postErrorKind, retryAfterHintMs } from './post-retry.ts';
+import { backoffMs, HELD_NEXT_AT, isDue, nextTryAt, postErrorKind, retryAfterHintMs } from './post-retry.ts';
+import { isHeldError } from './github-writes.ts';
+import { waitsOnDescription } from './github-held.ts';
 import { ghAuthBlocker } from './blocker-card.ts';
 import { recordActivity } from './activity.ts';
 import { NOTICE_TAIL } from './notices.ts';
@@ -306,6 +308,12 @@ export function makeGithubSend(deps: GithubSendDeps) {
   }
 
   /** A GitHub error after his Post: queue and back off (transient, auth), or hand it back to the card's bot once (permanent). Never refused to him. */
+  /** A reply saying it is "in the PR description" waits while that PR's description edit is still held (src/github-held.ts). */
+  function descriptionPending(card: Json): boolean {
+    const dest = destinationOf(card);
+    try { return waitsOnDescription(deps.db, dest ? dest.repo + '#' + dest.pr : null, String(card.post_hold?.text ?? '')); } catch { return false; }
+  }
+
   async function afterGithubError(card: Json, body: string, e: unknown): Promise<PostOutcome> {
     const kind = e instanceof Fail ? 'transient' : postErrorKind(e);
     try { const a = approvedFor(deps.db, card.id, body, (t) => [resolveFix(t, card.fix_sha).body]); if (a) markAttempt(deps.db, a.id, { ok: false, error: `${kind}: ${errText(e)}`, at: now().toISOString() }); } catch { /* observational */ }
@@ -322,6 +330,11 @@ export function makeGithubSend(deps: GithubSendDeps) {
     }
     const attempt = (prior?.reason === 'retry' && Number.isInteger(prior.attempt) ? prior.attempt : 0) + 1;
     const nowMs = now().getTime();
+    if (isHeldError(e)) {
+      // GitHub writes are off (Eric, Dec 16 2026 1:19 PM ET): held, not failed. It stays off his Home and posts once he turns writes back on.
+      await writeCard(['post-hold', card.id, '--reason', 'retry', '--message', 'Held: GitHub writes are paused. It posts by itself once they are back on.', '--text', body, '--attempt', String(prior?.attempt ?? 0), '--next', HELD_NEXT_AT]);
+      return { ok: true, held: 'retry', card_id: card.id };
+    }
     await writeCard(['post-hold', card.id, '--reason', 'retry', '--message', 'Queued; the board posts it by itself once GitHub answers.', '--text', body,
       '--attempt', String(attempt), '--next', nextTryAt(nowMs, attempt, e)]);
     const wait = backoffMs(attempt, retryAfterHintMs(e, nowMs));
@@ -354,7 +367,7 @@ export function makeGithubSend(deps: GithubSendDeps) {
     async sweep(): Promise<number> {
       const b = board();
       let held: Json[] = [];
-      try { held = b ? postables(b).filter((d: Json) => d?.post_hold?.text && !d.posted && githubDraftOf(d) !== null && d.post_hold.reason !== 'returned' && (d.post_hold.reason !== 'retry' || isDue(now().getTime(), d.post_hold))) : []; } catch { /* unreadable board: next minute */ }
+      try { held = b ? postables(b).filter((d: Json) => d?.post_hold?.text && !d.posted && githubDraftOf(d) !== null && d.post_hold.reason !== 'returned' && (d.post_hold.reason !== 'retry' || isDue(now().getTime(), d.post_hold)) && !descriptionPending(d)) : []; } catch { /* unreadable board: next minute */ }
       // Posts he tapped before the outbox (Dec 10 2026) that failed: send_error is only ever written by a failed Post, so it is his Post.
       // With no answer on the card his Post is recorded now (the card leaves his list) and the bot hears it once. A card someone already
       // answered by hand (engineer-prc-2374-4875894906: his answer delivered after the refused tap) is queued quietly, since its bot already has it.

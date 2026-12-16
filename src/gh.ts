@@ -8,6 +8,11 @@ import { GH_NONCE_ENV, mayWrite, mintGhPostNonce } from './gh-post-nonce.ts';
 
 export const errText = (e: unknown) => (e instanceof Error ? e.message : String(e)).split('\n')[0].slice(0, 200);
 
+/** Set by src/github-held.ts: told about every board gh call gh-guard held (GitHub writes off), so it can be let out later. */
+let heldRecorder: ((args: string[], input: string | undefined, caller: string) => void) | null = null;
+export const setHeldRecorder = (f: typeof heldRecorder) => { heldRecorder = f; };
+const HELD_STDERR = /GitHub writes are paused/;
+
 type Exec = { stdout: string; stderr: string; err: (Error & { code?: unknown; killed?: boolean }) | null };
 
 /** For `gh api -i` (conditional probes): HTTP status, whether an ETag was sent, cache hit (304) or miss, rate limit left. */
@@ -29,6 +34,7 @@ function execGh(args: string[], caller: string, subcommand: string, input?: stri
     const child = execFile('gh', args, { timeout: 60_000, maxBuffer, ...(nonce ? { env: { ...process.env, [GH_NONCE_ENV]: nonce.id } } : {}) }, (err, stdout, stderr) => {
       nonce?.release();
       subprocessEvent({ category: 'gh', startedAt, code: err ? (typeof err.code === 'number' ? err.code : null) : 0, outBytes: typeof stdout === 'string' ? Buffer.byteLength(stdout) : null, meta: { caller, subcommand, ...ghEventMeta(args, args.includes('-i') ? null : stdout), ...probeMeta(args, stdout) } });
+      if (err && HELD_STDERR.test(String(stderr ?? ''))) { try { heldRecorder?.(args, input, caller); } catch { /* never breaks the call */ } }
       resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), err });
     });
     if (input !== undefined) child.stdin?.end(input);

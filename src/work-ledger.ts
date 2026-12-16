@@ -17,7 +17,7 @@ import { openCardIds, settleCards, writeCard } from './card-write.ts';
 import { ciState, CI_HOLD_CAP_MS, classifyFailure, contextsOf, failureFingerprint, isActivelyRunning, isCancelled, isPassed, isRunning, runIdOf, supersededCancel } from './ci-checks.ts';
 import { DEFAULT_BRANCHES } from './my-pr-status.ts';
 import { baseWithTip, isConflicting } from './pr-blockers.ts';
-import { ghRun } from './gh.ts';
+import { errText, ghRun, ghWrite } from './gh.ts';
 import { defaultJobs, JOB_MAX_MS, type Job, type JobRunner } from './work-jobs.ts';
 import { afterReady, removeNotReadyLabel, requestTierReviewers } from './pr-ready-steps.ts';
 import { phpCheckActiveBranches } from './php-check-queue.ts';
@@ -513,12 +513,8 @@ export function hangExcerpt(log: string | null): string {
   return `last ${Math.min(30, lines.length)} log lines:\n${lines.slice(-30).join('\n')}`;
 }
 
-export const defaultRerunRun: NonNullable<PrWorkDeps['rerunRun']> = (repo, runId) => new Promise((resolve) => {
-  execFile('gh', ['run', 'rerun', runId, '-R', `ROWSHR/${repo}`], { timeout: 60_000 }, (err, _out, stderr) => {
-    if (err) console.error(`work-ledger: gh run rerun ${runId} refused: ${String(stderr ?? '').trim().split('\n').slice(-1)[0].slice(0, 300)}`);
-    resolve(!err);
-  });
-});
+export const defaultRerunRun: NonNullable<PrWorkDeps['rerunRun']> = (repo, runId) =>
+  ghWrite(['run', 'rerun', runId, '-R', 'ROWSHR/' + repo], 'work-ledger', 'run rerun').then(() => true, (e) => { console.error('work-ledger: gh run rerun ' + runId + ' refused: ' + errText(e)); return false; });
 
 export const defaultRerun: NonNullable<PrWorkDeps['rerun']> = (a) => new Promise((resolve) => {
   execFile(CI_RERUN_CMD(), ['--pr', a.pr.split('#')[1], '--run-id', a.runId, '--branch', a.branch, '--sha', a.sha, '--check', a.check], { timeout: 120_000 }, (err, _out, stderr) => {

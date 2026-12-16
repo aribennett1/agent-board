@@ -7,6 +7,8 @@
 //   permanent (any other 4xx, and the board's own refusals): handed back once to the bot that wrote the text. Never shown to Eric.
 // Every attempt re-reads GitHub first and adopts a comment that already landed, so nothing posts twice (the callers do this).
 
+import { isHeldError, readGithubWrites } from './github-writes.ts';
+
 export type PostErrorKind = 'transient' | 'auth' | 'permanent';
 export const BACKOFF_START_MS = 5_000;
 export const BACKOFF_CAP_MS = 15 * 60_000;
@@ -43,13 +45,17 @@ export function backoffMs(attempt: number, hintMs: number | null = null, rand: (
   return Math.max(jittered, hintMs ?? 0);
 }
 
+/** next_at of a post GitHub writes being off held (gh-guard exit 3): due the moment Eric turns writes back on, not after a backoff. */
+export const HELD_NEXT_AT = '9999-12-31T00:00:00.000Z';
+
 /** When the queued post is due again. */
-export const nextTryAt = (nowMs: number, attempt: number, e: unknown, rand?: () => number): string =>
+export const nextTryAt = (nowMs: number, attempt: number, e: unknown, rand?: () => number): string => isHeldError(e) ? HELD_NEXT_AT :
   new Date(nowMs + backoffMs(attempt, retryAfterHintMs(e, nowMs), rand)).toISOString();
 
 /** Whether a queued post is due: its next_at passed (an older row with no next_at is due after the plain backoff). */
 export const isDue = (nowMs: number, q: { at?: string; next_at?: string; attempt?: number } | null | undefined): boolean => {
   if (!q) return false;
+  if (q.next_at === HELD_NEXT_AT) return readGithubWrites().on;
   if (q.next_at) return nowMs >= Date.parse(q.next_at);
   return nowMs - Date.parse(q.at ?? '') >= backoffMs(Number.isInteger(q.attempt) ? q.attempt! : 1, null, () => 0.5);
 };

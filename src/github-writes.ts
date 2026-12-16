@@ -8,13 +8,17 @@ import { recordActivity } from './activity.ts';
 // nothing else needs to know: while off a rows-backend push or any gh write exits 3 (held). Only Eric flips it: the board chip, or a bot running
 // "ab writes on|off" with his own words. This file reads and writes the same format.
 
-export const GITHUB_WRITES_FILE = process.env.AB_GITHUB_WRITES_FILE ?? '/workspace/agent-board-data/github-writes.env';
+/** Read each time, so a test (or a restart-free move) can point it elsewhere with AB_GITHUB_WRITES_FILE. */
+export const githubWritesFile = (): string => process.env.AB_GITHUB_WRITES_FILE ?? '/workspace/agent-board-data/github-writes.env';
 export const HELD_EXIT = 3;
+/** gh-guard's and the push hook's words for a held write (eric-skills hooks/bin/_github_writes.py). */
+export const HELD_TEXT = /GitHub writes are paused/;
+export const isHeldError = (e: unknown): boolean => HELD_TEXT.test(String((e as any)?.message ?? e ?? '') + ' ' + String((e as any)?.stderr ?? ''));
 
 export type GithubWrites = { on: boolean; allow: string[]; file: string };
 
 /** Missing file: on. A GITHUB_WRITES value other than "on": off (a typo never opens writes). Same rules as _github_writes.py. */
-export function readGithubWrites(file = GITHUB_WRITES_FILE): GithubWrites {
+export function readGithubWrites(file = githubWritesFile()): GithubWrites {
   let text: string;
   try { text = readFileSync(file, 'utf8'); } catch (e) { return (e as NodeJS.ErrnoException).code === 'ENOENT' ? { on: true, allow: [], file } : { on: false, allow: [], file }; }
   const vals: Record<string, string> = {};
@@ -30,7 +34,7 @@ export function readGithubWrites(file = GITHUB_WRITES_FILE): GithubWrites {
 
 /** Set GITHUB_WRITES, keeping the exceptions and comments; atomic (temp file + rename). One activity line says who flipped it and why. */
 export function setGithubWrites(db: DatabaseSync | null, on: boolean, o: { by: string; said?: string | null; at?: string; file?: string }): GithubWrites {
-  const file = o.file ?? GITHUB_WRITES_FILE;
+  const file = o.file ?? githubWritesFile();
   let text = '';
   try { text = readFileSync(file, 'utf8'); } catch { /* new file */ }
   const line = 'GITHUB_WRITES=' + (on ? 'on' : 'off');
@@ -44,10 +48,10 @@ export function setGithubWrites(db: DatabaseSync | null, on: boolean, o: { by: s
 
 /** Items waiting for writes to come back on (the held queue). Zero until the queue table exists. */
 export function heldCount(db: DatabaseSync): number {
-  try { return Number((db.prepare("SELECT count(*) n FROM github_held WHERE state = 'held'").get() as { n: number }).n); } catch { return 0; }
+  try { return Number((db.prepare("SELECT count(*) n FROM github_held WHERE state IN ('held', 'retry', 'sending', 'woken')").get() as { n: number }).n); } catch { return 0; }
 }
 
 /** What the board chip and GET /api/github-writes show. */
-export function githubWritesView(db: DatabaseSync, file = GITHUB_WRITES_FILE): GithubWrites & { held: number } {
+export function githubWritesView(db: DatabaseSync, file = githubWritesFile()): GithubWrites & { held: number } {
   return { ...readGithubWrites(file), held: heldCount(db) };
 }
