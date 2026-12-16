@@ -139,3 +139,11 @@ describe("review comment entities", () => {
     }
   });
 });
+
+describe("a finding with no text yet", () => {
+  it("decodes and posts as empty text instead of crashing the page (#2161 owner-prefixed review, Dec 16 2026)", () => {
+    expect(decodeEntities(undefined)).toBe("");
+    expect(postText(undefined)).toBe("");
+    expect(postText(null)).toBe("");
+  });
+});

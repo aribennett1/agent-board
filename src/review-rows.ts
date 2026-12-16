@@ -31,11 +31,32 @@ const derivedFrom = new WeakSet<object>();
 const shared = (f: Json) => JSON.stringify(ROW_FIELDS.map((k) => f[onCard(k)] ?? null));
 
 /** repo and PR number a card is about: its PR link (glance.pr.link or card_ref), else a pr:<repo>/<n> group. */
+/**
+ * A drafted review's repo is the short name ("rows-backend"): every lookup (draftOf, cardPr, prLink) matches on it. QA's ab reviews with
+ * "ROWSHR/rows-backend" (#2161, Dec 16 2026 2:35 PM ET) made a second record no card could find, so every board write added a new
+ * qa-2161-drafts-N card whose finding never got its row's text, and the page crashed on the missing body.
+ */
+export const reviewRepo = (repo: unknown): string => String(repo ?? '').trim().replace(/^[\w.-]+\//, '');
+
+/** Short repo names on every review, and one record per repo + PR: a later record (the newer upsert) wins, keeping the earlier one's card. */
+function normalizeReviews(b: Json): void {
+  if (!Array.isArray(b.reviews)) return;
+  const out: Json[] = [];
+  for (const r of b.reviews) {
+    if (!r || typeof r !== 'object') { out.push(r); continue; }
+    r.repo = reviewRepo(r.repo);
+    const i = out.findIndex((x) => x && x.repo === r.repo && x.pr === r.pr);
+    if (i < 0) out.push(r);
+    else out[i] = { ...out[i], ...r, ...(r.card ?? out[i].card ? { card: r.card ?? out[i].card } : {}) };
+  }
+  b.reviews = out;
+}
+
 export function cardPr(d: Json): { repo: string; pr: number } | null {
   const link = d?.glance?.pr?.link ?? (typeof d?.card_ref === 'string' ? d.card_ref : '');
   const m = /github\.com\/[^/]+\/([\w.-]+)\/pull\/(\d+)/.exec(String(link));
   if (m) return { repo: m[1], pr: Number(m[2]) };
-  const g = /^pr:([\w.-]+)\/(\d+)$/.exec(String(d?.group ?? ''));
+  const g = /^pr:(?:[\w.-]+\/)?([\w.-]+)\/(\d+)$/.exec(String(d?.group ?? '')); // pr:rows-backend/N, or pr:ROWSHR/rows-backend/N
   return g ? { repo: g[1], pr: Number(g[2]) } : null;
 }
 
@@ -314,6 +335,7 @@ function uniqueNumbers(d: Json) {
 
 /** The Home card of every drafted review that has one, added to board.decisions; each row copied onto the findings that point at it. Idempotent; returns the board. */
 export function hydrateRows(b: Json): Json {
+  normalizeReviews(b);
   const thread = (k: string) => b.details?.[k]?.thread;
   // A bot reply after his note hands the finding back: one rule for row-backed and inline findings, applied on every read.
   for (const r of Array.isArray(b.reviews) ? b.reviews : [])

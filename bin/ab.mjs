@@ -380,7 +380,7 @@ import { clearNote, NOT_RELEVANT_REASON, githubDraftOf, threadAnswerOf, threadPo
 import { relatedForSupersede } from "../src/pr-comment-card.ts";
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
 import { markMergeOnly } from "../src/merge-only-cards.ts";
-import { backfillAnswers, closeReview, declinedHit, dismissCardRows, hiddenPendingRows, hydrateRows, isDeclinedRow, clearFailedPostOnReanchor, keepsApproved, migrateCards, rowVisibility, rowVisibilityLabel } from "../src/review-rows.ts";
+import { reviewRepo, backfillAnswers, closeReview, declinedHit, dismissCardRows, hiddenPendingRows, hydrateRows, isDeclinedRow, clearFailedPostOnReanchor, keepsApproved, migrateCards, rowVisibility, rowVisibilityLabel } from "../src/review-rows.ts";
 import { writeDecision } from "../src/review-decline.ts";
 import { adoptBot, boardOp, cliObserve, hashOf, instrumentCli, openTelemetryDb, setRefusalRule, telemetryDbPath, telemetryDisabled, withTelemetryDb } from "../src/telemetry.ts";
 import { logEvent } from "../src/ticket-events.ts";
@@ -1664,7 +1664,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const n = Number(flag(args, "--pr")); const repoF = flag(args, "--repo");
   if (!Number.isInteger(n) || n < 1) die(2, "reviews: --pr must be a positive integer (ab reviews --pr N [--repo R])");
   const rb = load().b;
-  const hits = (rb.reviews ?? []).filter((r) => r.pr === n && (repoF === undefined || r.repo === repoF));
+  const hits = (rb.reviews ?? []).filter((r) => r.pr === n && (repoF === undefined || r.repo === reviewRepo(repoF)));
   cliObserve({ meta: { mode: "pr", pr_filter: n, repo_filter: repoF ?? null }, metrics: { records: hits.length, rows: hits.reduce((k, r) => k + (r.comments ?? []).length, 0) } });
   if (!hits.length) die(5, "reviews: no drafted review for PR " + n);
   const clipText = (t, k) => { const x = String(t ?? "").replace(/\s+/g, " ").trim(); return x.length > k ? x.slice(0, k - 1) + "…" : x; };
@@ -1690,6 +1690,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     if (!d || typeof d !== "object" || Array.isArray(d)) die(2, at + " must be an object");
     for (const k of Object.keys(d)) if (!["repo", "pr", "verdict", "notes", "done", "comments"].includes(k)) die(2, at + " has unknown key " + k);
     if (!nonBlank(d.repo)) die(2, at + ".repo must be a non-blank string like app");
+    d.repo = reviewRepo(d.repo); // "ROWSHR/rows-backend" and "rows-backend" are one review (src/review-rows.ts reviewRepo)
     if (!Number.isInteger(d.pr) || d.pr < 1) die(2, at + ".pr must be a positive integer");
     if (!nonBlank(d.verdict)) die(2, at + ".verdict must be a non-blank string");
     if ("notes" in d && typeof d.notes !== "string") die(2, at + ".notes must be a string");
