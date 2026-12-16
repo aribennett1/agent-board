@@ -961,7 +961,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
 function clearGoneBlockers(db: DatabaseSync, pr: string, present: Set<string>, at: string, now: Date): void {
   const kinds = ['failed_check', ...BLOCKER_KINDS];
   const inKinds = kinds.map((k) => `'${k}'`).join(',');
-  const rows = db.prepare(`SELECT kind, ext_id, url, snippet, detail, sent_at FROM pr_watch_seen WHERE pr = ? AND kind IN (${inKinds})`).all(pr) as { kind: string; ext_id: string; url: string | null; snippet: string; detail: string | null; sent_at: string | null }[];
+  const rows = db.prepare(`SELECT kind, ext_id, url, snippet, detail, sent_at FROM pr_watch_seen WHERE pr = ? AND kind IN (${inKinds}) AND delivery IS NOT 'cancelled'`).all(pr) as { kind: string; ext_id: string; url: string | null; snippet: string; detail: string | null; sent_at: string | null }[];
   const gone = rows.filter((r) => !present.has(`${r.kind}\n${r.ext_id}`));
   if (!gone.length) return;
   const [repo, num] = [pr.split('#')[0], Number(pr.split('#')[1])];

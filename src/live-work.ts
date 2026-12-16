@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { asksEric, pickReason, readReasonFacts, type BlockerLike } from './handed-reason.ts';
@@ -54,7 +54,30 @@ function cached<T>(key: string, ttl: number, now: number, f: () => T): T {
 }
 export const clearLiveWorkCache = () => cache.clear();
 
-const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+/** git processes this module started (tests read it to prove a cache hit spawns nothing). */
+export let gitCalls = 0;
+const git = (cwd: string, ...args: string[]) => { gitCalls++; return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'] }).trim(); };
+
+/** How long a git answer is reused while nothing it depends on changed (the server's 15s held-pushes loop used to re-run git for every branch each pass). */
+export const GIT_STABLE_MS = 10 * 60_000;
+const stamp = (p: string): string => { try { const st = statSync(p); return st.mtimeMs + ':' + st.size; } catch { return '-'; } };
+/** A linked worktree's own git dir (its .git file says "gitdir: <dir>"), else <wt>/.git. */
+const gitDirOf = (wt: string): string => { try { const m = /^gitdir:\s*(.+)$/m.exec(readFileSync(join(wt, '.git'), 'utf8')); return m ? m[1].trim() : join(wt, '.git'); } catch { return join(wt, '.git'); } };
+/** Reused until a stat says the inputs moved (a commit, a checkout, a push or fetch of origin/<branch>, a worktree added or removed), at most GIT_STABLE_MS. */
+/** Changes when a worktree is added or removed, or any worktree checks out another branch (one stat per worktree HEAD). */
+function worktreesStamp(repoDir: string): string {
+  const dir = join(repoDir, '.git', 'worktrees');
+  let names: string[] = [];
+  try { names = readdirSync(dir).sort(); } catch { /* none */ }
+  return [stamp(join(repoDir, '.git', 'HEAD')), stamp(dir), ...names.map((n) => n + '=' + stamp(join(dir, n, 'HEAD')))].join('|');
+}
+function cachedStable<T>(key: string, fingerprint: string, now: number, f: () => T): T {
+  const hit = cache.get(key) as { at: number; v: unknown; fp?: string } | undefined;
+  if (hit && hit.fp === fingerprint && now - hit.at < GIT_STABLE_MS) return hit.v as T;
+  const v = f();
+  cache.set(key, { at: now, v, fp: fingerprint } as { at: number; v: unknown });
+  return v;
+}
 
 export function defaultEnv(now: Date = new Date()): LiveWorkEnv {
   const repoDir = process.env.ROWS_BACKEND_DIR || DEFAULT_REPO_DIR;
@@ -65,16 +88,21 @@ export function defaultEnv(now: Date = new Date()): LiveWorkEnv {
     runsCacheMs: 3_000,
     alive: (pid) => kill0(pid, false),
     groupAlive: (pid) => kill0(pid, true),
-    unpushed: (wt, branch) => cached(`unpushed:${wt}:${branch}`, 15_000, t, () => {
-      try {
-        if (git(wt, 'rev-parse', '--abbrev-ref', 'HEAD') !== branch) return null;
-        return Number(git(wt, 'rev-list', '--count', `origin/${branch}..HEAD`)) || 0;
-      } catch { return null; }
-    }),
+    unpushed: (wt, branch) => {
+      const common = join(repoDir, '.git'), wtGit = gitDirOf(wt);
+      const fp = [join(wtGit, 'HEAD'), join(wtGit, 'logs', 'HEAD'), join(common, 'refs', 'heads', branch), join(common, 'logs', 'refs', 'heads', branch),
+        join(common, 'refs', 'remotes', 'origin', branch), join(common, 'logs', 'refs', 'remotes', 'origin', branch), join(common, 'packed-refs')].map(stamp).join('|');
+      return cachedStable(`unpushed:${wt}:${branch}`, fp, t, () => {
+        try {
+          if (git(wt, 'rev-parse', '--abbrev-ref', 'HEAD') !== branch) return null;
+          return Number(git(wt, 'rev-list', '--count', `origin/${branch}..HEAD`)) || 0;
+        } catch { return null; }
+      });
+    },
     dirty: (wt) => cached(`dirty:${wt}`, 15_000, t, () => {
       try { return git(wt, 'status', '--porcelain').split('\n').filter(Boolean).length; } catch { return null; }
     }),
-    worktrees: () => cached('worktrees', 30_000, t, () => {
+    worktrees: () => cachedStable('worktrees:' + repoDir, worktreesStamp(repoDir), t, () => {
       const out = new Map<string, string>();
       try {
         let wt = '';

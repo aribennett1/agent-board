@@ -109,10 +109,18 @@ export function relatedForSupersede(target: Json, by: Json): boolean {
   return !!tg && tg === bg;
 }
 
+/** The board document is megabytes: parse it once per version (updated_at + size), not once per card lookup. Callers only read the list. */
+let decisionsCache: { key: string; list: Json[] } | null = null;
 const loadDecisions = (db: DatabaseSync): Json[] => {
+  const ver = db.prepare("SELECT updated_at AS at, length(CAST(json AS BLOB)) AS n FROM ui_doc WHERE key = 'board'").get() as { at: string | null; n: number } | undefined;
+  if (!ver) return [];
+  const key = db.location() + '|' + ver.at + '|' + ver.n;
+  if (decisionsCache?.key === key) return decisionsCache.list;
   const row = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
   try {
-    return row ? (JSON.parse(row.json).decisions ?? []) : [];
+    const list = row ? (JSON.parse(row.json).decisions ?? []) : [];
+    decisionsCache = { key, list };
+    return list;
   } catch { /* an unreadable board covers nothing; writeCard reports it */ return []; }
 };
 
