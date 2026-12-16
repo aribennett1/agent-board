@@ -45,3 +45,13 @@ test('raise --check passes a setup card spelled Bots or bots/setup', () => {
     assert.equal(r.out?.ok, true);
   }
 });
+// An empty details list means "nothing to add": the board drops it instead of refusing bad_details
+// (Engineer:build refused with "details must be a non-empty array", Dec 16 2026 1:06 PM ET).
+test('raise drops an empty details list instead of refusing it', () => {
+  for (const details of [[]]) {
+    const r = ab(fresh(), 'raise', '--check', '--bot', 'Grok Bot', JSON.stringify(card({ group: 'bots', details })));
+    assert.equal(r.code, 0, JSON.stringify(details) + ' ' + JSON.stringify(r.out));
+  }
+  const bad = ab(fresh(), 'raise', '--check', '--bot', 'Grok Bot', JSON.stringify(card({ group: 'bots', details: 'oops' })));
+  assert.equal(bad.out?.rule, 'bad_details');
+});

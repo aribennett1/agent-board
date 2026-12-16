@@ -886,6 +886,8 @@ export function lintRaise(d: Json, cmd: string, opts: { statement?: boolean } = 
   const ids = d.options.map((o: Json) => o.id);
   if (d.options.length && (d.options.some((o: Json) => !o.id || !o.label || ('post_text' in o && typeof o.post_text !== 'string')) || new Set(ids).size !== ids.length || ids.includes('custom'))) return refuse('bad_options', "options need unique id+label (and string post_text when set); 'custom' is reserved");
   for (const k of ['multiSelect', 'allowCustom', 'pinned']) if (k in d && typeof d[k] !== 'boolean') return refuse('bad_flag', k + ' must be true or false');
+  // An empty details list means "nothing to add": drop it instead of refusing (Engineer:build refused with bad_details, Dec 16 2026 1:06 PM ET).
+  if (Array.isArray(d.details) && d.details.length === 0) delete d.details;
   if ('details' in d) { const e = detailsError(d.details); if (e) return refuse('bad_details', e); }
   if ('priority' in d && !isPriority(d.priority)) return refuse('bad_priority', 'priority must be high, medium or low');
   // A card that says "No answer needed" with nothing to pick or post is a notice, not a question (Eric, eggbot-checkup-2026-12-08, Dec 8 2026 9:39 AM ET).
