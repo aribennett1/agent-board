@@ -3944,7 +3944,14 @@ a.wb-car:hover { background: color-mix(in srgb, var(--car) 24%, transparent); }
 
 /* GitHub writes switch chip (GithubWritesChip.tsx): amber while paused, quiet grey while on. */
 .gh-writes-chip { display: flex; align-items: center; gap: 6px; margin: 4px 10px 8px; padding: 4px 8px; border-radius: 10px; font-size: 12px; font-weight: 600; }
-.gh-writes-chip .ghw-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: currentColor; }
 .gh-writes-chip .ghw-label { flex: 1; min-width: 0; }
+.gh-writes-chip .ghw-state { font-weight: 500; white-space: nowrap; }
+/* The switch: a pill track with a knob in the chip's own colour; right and filled when on. */
+.gh-writes-chip .ghw-switch { position: relative; flex: none; width: 30px; height: 16px; padding: 0; border: 1.5px solid currentColor; border-radius: 999px; background: transparent; color: inherit; cursor: pointer; }
+.gh-writes-chip .ghw-switch[aria-checked="true"] { background: currentColor; }
+.gh-writes-chip .ghw-switch:disabled { opacity: .5; cursor: progress; }
+.gh-writes-chip .ghw-switch:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.gh-writes-chip .ghw-knob { position: absolute; top: 1.5px; left: 2px; width: 10px; height: 10px; border-radius: 50%; background: currentColor; transition: transform .15s; }
+.gh-writes-chip .ghw-switch[aria-checked="true"] .ghw-knob { transform: translateX(13px); background: var(--fill-none); }
 .gh-writes-chip.ghw-off { background: #b45309; color: var(--on-color); }
 .gh-writes-chip.ghw-on { background: var(--fill-none); color: var(--on-color); opacity: .8; }

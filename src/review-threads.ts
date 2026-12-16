@@ -5,13 +5,14 @@
 //   replies (#discussion_r<id>) get here; a top-level PR comment has no thread. Never throws: the reply is on GitHub already, so a failed resolve is
 //   an outcome to record, never a reason to post the reply again. Used by src/github-post.ts and src/review-auto-post.ts.
 // - listReviewThreads: every thread with its comments' ids and authors, paginated; src/rereview.ts reads it to see whether a reviewer's threads are all resolved.
-// The mutation goes through ghWrite with its body on stdin. gh-guard does not guard resolving (QA resolves threads Eric opened once fixed, Nov 26 2026).
+// The mutation goes through ghWrite with its body on stdin, naming o.pr to gh-guard (GH_GUARD_PR) so an exception PR's resolve goes out while writes are off. gh-guard does not guard resolving (QA resolves threads Eric opened once fixed, Nov 26 2026).
 // eric-skills hooks/bin/reply-inline does the same for its own replies.
 
 import { errText } from './gh.ts';
 import { OWN_LOGINS } from './telemetry.ts';
 
-export type ThreadGh = (args: string[], input?: string) => Promise<string>;
+/** pr: the PR a write is for, from board code only (never free text); src/gh.ts passes it to gh-guard as GH_GUARD_PR. */
+export type ThreadGh = (args: string[], input?: string, pr?: number) => Promise<string>;
 export type ReviewThread = { id: string; isResolved: boolean; comments: { databaseId: number; author: string }[] };
 export type ResolveOutcome =
   | { resolved: true; thread_id: string }
@@ -59,7 +60,7 @@ export async function resolveReplyThread(gh: ThreadGh, o: { repo: string; pr: nu
     const hit = threads.find((t) => t.comments.some((c) => c.databaseId === target));
     if (!hit) return { resolved: false, reason: 'thread_not_found', detail: 'no review thread holds comment ' + o.commentId };
     if (hit.isResolved) return { resolved: false, reason: 'already_resolved', detail: hit.id };
-    const res = JSON.parse(await gh(['api', 'graphql', '--input', '-'], JSON.stringify({ query: RESOLVE_MUTATION, variables: { threadId: hit.id } })));
+    const res = JSON.parse(await gh(['api', 'graphql', '--input', '-'], JSON.stringify({ query: RESOLVE_MUTATION, variables: { threadId: hit.id } }), o.pr));
     if (res?.data?.resolveReviewThread?.thread?.isResolved !== true) return { resolved: false, reason: 'error', detail: 'GitHub did not report the thread resolved' };
     return { resolved: true, thread_id: hit.id };
   } catch (e) {

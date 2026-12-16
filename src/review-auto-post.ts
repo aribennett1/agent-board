@@ -56,8 +56,8 @@ export type AutoPostFailure = { reason: Reason; detail: string; http: number | n
 export type Outcome = { ok: true; id: string; url: string; adopted: boolean } | { ok: false; failure: AutoPostFailure } | { ok: null; skipped: 'inflight' | 'settled' | 'retrying' | 'holding' };
 
 /** Runs gh with `args` (JSON request body on stdin when given); resolves stdout, rejects with a GhApiError. Injectable for tests. */
-export type GhRunner = (args: string[], input?: string) => Promise<string>;
-export const realGh: GhRunner = (args, input) => ghWrite(args, 'review-auto-post', `${args[0]} ${input === undefined ? 'read' : 'write'}`, input);
+export type GhRunner = (args: string[], input?: string, pr?: number) => Promise<string>;
+export const realGh: GhRunner = (args, input, pr) => ghWrite(args, 'review-auto-post', `${args[0]} ${input === undefined ? 'read' : 'write'}`, input, pr);
 
 export type AutoPostTelemetry = {
   repo: string; pr: number; row_id: string; card_id: string | null; outcome: 'attempted' | 'succeeded' | 'failed' | 'adopted_existing';

@@ -48,15 +48,15 @@ const upsert = (db: DatabaseSync, r: { kind: HeldRow['kind']; key: string; pr: s
 };
 
 /** A gh call gh-guard held (src/gh.ts calls this). The replay of a row (caller github-held) is not recorded again: its row is already there. */
-export function recordHeldGh(db: DatabaseSync, args: string[], input: string | undefined, caller: string, at = new Date().toISOString()): void {
+export function recordHeldGh(db: DatabaseSync, args: string[], input: string | undefined, caller: string, at = new Date().toISOString(), guardPr?: number): void {
   if (caller === 'github-held' || POST_CALLERS.has(caller)) return; // a held Post is counted from its card (refreshPosts)
   const key = 'gh:' + createHash('sha256').update(JSON.stringify([args, input ?? null])).digest('hex').slice(0, 24);
   const label = 'gh ' + args.filter((a) => !a.startsWith('If-')).slice(0, 4).join(' ');
-  try { upsert(db, { kind: 'gh', key, pr: prOfArgs(args), label, args, input: input ?? null }, at); } catch (e) { console.error('github-held: could not record a held write: ' + errText(e)); }
+  try { upsert(db, { kind: 'gh', key, pr: prOfArgs(args) ?? (guardPr ? 'rows-backend#' + guardPr : null), label, args, input: input ?? null }, at); } catch (e) { console.error('github-held: could not record a held write: ' + errText(e)); }
 }
 
 /** Point src/gh.ts at this db: every gh-guard hold the board's own gh calls get becomes a row. */
-export const wireHeldRecorder = (db: DatabaseSync) => setHeldRecorder((args, input, caller) => recordHeldGh(db, args, input, caller));
+export const wireHeldRecorder = (db: DatabaseSync) => setHeldRecorder((args, input, caller, guardPr) => recordHeldGh(db, args, input, caller, undefined, guardPr));
 
 export const openRows = (db: DatabaseSync, kind?: HeldRow['kind']): HeldRow[] => {
   migrateGithubHeld(db);
@@ -78,7 +78,7 @@ export type HeldDeps = {
   /** The cards and review rows whose Post is held right now (the board document): { id, pr } each. */
   heldPosts?: () => { id: string; pr: string | null }[];
   /** Replays one held gh write. */
-  gh?: (args: string[], input?: string) => Promise<string>;
+  gh?: (args: string[], input?: string, pr?: number) => Promise<string>;
   /** One wake to a branch's bot: writes are back on, push it. Returns whether it went out. */
   wakePush: (b: BranchInfo, commits: number) => Promise<boolean>;
   /** Runs right after the switch turns on (the post sweeps). */
@@ -144,12 +144,12 @@ export async function githubHeldTick(db: DatabaseSync, deps: HeldDeps, now = new
     if (out.on) db.prepare("UPDATE github_held SET state = 'done', updated_at = ? WHERE kind = 'post' AND state IN " + OPEN).run(at);
     // Posts: their own outbox posts them (isDue is open for an exception's PR); a pass now makes it right away, not at the next minute.
     if (turnedOn || (!out.on && openRows(db, 'post').some((r) => open(r.pr)))) await deps.afterOn?.().catch((e) => console.error('github-held: post sweep failed: ' + errText(e)));
-    const gh = deps.gh ?? ((args: string[], input?: string) => ghWrite(args, 'github-held', 'replay ' + args.slice(0, 2).join(' '), input));
+    const gh = deps.gh ?? ((args: string[], input?: string, pr?: number) => ghWrite(args, 'github-held', 'replay ' + args.slice(0, 2).join(' '), input, pr));
     const due = openRows(db, 'gh').filter((r) => open(r.pr) && (r.state === 'held' || (r.state === 'retry' && (!r.next_try_at || Date.parse(r.next_try_at) <= now.getTime()))));
     await Promise.allSettled(due.map(async (r) => {
       setRow(db, r.id, { state: 'sending' }, at);
       try {
-        await gh(JSON.parse(r.args ?? '[]'), r.input ?? undefined);
+        await gh(JSON.parse(r.args ?? '[]'), r.input ?? undefined, Number(/#(\d+)$/.exec(r.pr ?? '')?.[1]) || undefined);
         setRow(db, r.id, { state: 'done', last_error: null }, new Date().toISOString());
         out.sent++;
       } catch (e) {

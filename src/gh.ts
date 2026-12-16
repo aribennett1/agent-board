@@ -9,7 +9,7 @@ import { GH_NONCE_ENV, mayWrite, mintGhPostNonce } from './gh-post-nonce.ts';
 export const errText = (e: unknown) => (e instanceof Error ? e.message : String(e)).split('\n')[0].slice(0, 200);
 
 /** Set by src/github-held.ts: told about every board gh call gh-guard held (GitHub writes off), so it can be let out later. */
-let heldRecorder: ((args: string[], input: string | undefined, caller: string) => void) | null = null;
+let heldRecorder: ((args: string[], input: string | undefined, caller: string, guardPr?: number) => void) | null = null;
 export const setHeldRecorder = (f: typeof heldRecorder) => { heldRecorder = f; };
 const HELD_STDERR = /GitHub writes are paused/;
 
@@ -26,15 +26,21 @@ function probeMeta(args: string[], stdout: unknown): Record<string, unknown> {
 }
 
 /** The one execFile wrapper: runs gh (stdin from `input` when given) and records the subprocess event. Never rejects. */
-function execGh(args: string[], caller: string, subcommand: string, input?: string, maxBuffer = 8 << 20, post = false): Promise<Exec> {
+// GH_GUARD_PR: the PR number a board write is for, set only by board code that knows it (a GraphQL resolve has no PR in argv).
+// gh-guard lets it through while writes are off only when that PR is an exception and not labeled Not Ready For Tests.
+export const GH_GUARD_PR_ENV = 'GH_GUARD_PR';
+function execGh(args: string[], caller: string, subcommand: string, input?: string, maxBuffer = 8 << 20, post = false, guardPr?: number): Promise<Exec> {
   return new Promise((resolve) => {
     const startedAt = Date.now();
     // A post that may write gets the gh-guard shim's one-use nonce (src/gh-post-nonce.ts); every other call runs as a bot's would.
     const nonce = post ? mintGhPostNonce(args, caller) : null;
-    const child = execFile('gh', args, { timeout: 60_000, maxBuffer, ...(nonce ? { env: { ...process.env, [GH_NONCE_ENV]: nonce.id } } : {}) }, (err, stdout, stderr) => {
+    const pr = Number.isInteger(guardPr) && (guardPr as number) > 0 ? String(guardPr) : null;
+    const extra: Record<string, string> = { ...(nonce ? { [GH_NONCE_ENV]: nonce.id } : {}), ...(pr ? { [GH_GUARD_PR_ENV]: pr } : {}) };
+    const env = Object.keys(extra).length ? { ...process.env, [GH_GUARD_PR_ENV]: undefined, ...extra } : undefined;
+    const child = execFile('gh', args, { timeout: 60_000, maxBuffer, ...(env ? { env } : {}) }, (err, stdout, stderr) => {
       nonce?.release();
       subprocessEvent({ category: 'gh', startedAt, code: err ? (typeof err.code === 'number' ? err.code : null) : 0, outBytes: typeof stdout === 'string' ? Buffer.byteLength(stdout) : null, meta: { caller, subcommand, ...ghEventMeta(args, args.includes('-i') ? null : stdout), ...probeMeta(args, stdout) } });
-      if (err && HELD_STDERR.test(String(stderr ?? ''))) { try { heldRecorder?.(args, input, caller); } catch { /* never breaks the call */ } }
+      if (err && HELD_STDERR.test(String(stderr ?? ''))) { try { heldRecorder?.(args, input, caller, pr ? Number(pr) : undefined); } catch { /* never breaks the call */ } }
       resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), err });
     });
     if (input !== undefined) child.stdin?.end(input);
@@ -166,8 +172,8 @@ export class GhApiError extends Error {
  * goes in through stdin (`--input -`), so its text is never on argv. Resolves with stdout; rejects with a GhApiError.
  * Nothing here logs the arguments, the input or stdout.
  */
-export async function ghWrite(args: string[], caller: string, subcommand: string, input?: string): Promise<string> {
-  const r = await execGh(args, caller, subcommand, input, undefined, mayWrite(args, input));
+export async function ghWrite(args: string[], caller: string, subcommand: string, input?: string, guardPr?: number): Promise<string> {
+  const r = await execGh(args, caller, subcommand, input, undefined, mayWrite(args, input), guardPr);
   invalidateGhReads(); // a write changes what the next read must see
   if (!r.err) return r.stdout;
   const text = `${r.stderr}\n${r.stdout}`.trim().replace(/\s+/g, ' ').slice(0, 300) || r.err.message;

@@ -24,12 +24,12 @@ const nextAt = () => new Date((tick += 1000)).toISOString();
 
 /** A gh mock that knows a PR's author, its review threads (paged pageSize at a time), REST comments, replies and the resolve mutation. */
 function fakeGh(o: { author?: string; threads?: Thread[]; pageSize?: number; failResolve?: boolean; draft?: boolean; requested?: string[]; failRequest?: boolean } = {}) {
-  const calls: { args: string[]; input?: string }[] = [];
+  const calls: { args: string[]; input?: string; pr?: number }[] = [];
   const threads = o.threads ?? [];
   const comments: Json[] = [];
   const size = o.pageSize ?? 100;
-  const gh: ThreadGh = async (args, input) => {
-    calls.push({ args, input });
+  const gh: ThreadGh = async (args, input, pr) => {
+    calls.push({ args, input, pr });
     const joined = args.join(' ');
     if (args[0] === 'api' && args[1] === 'user') return ERIC + '\n';
     if (args[1] === 'graphql' && input === undefined) {
@@ -82,6 +82,8 @@ test('resolveReplyThread resolves the thread holding the comment on an own PR, a
   assert.equal(g.resolves().length, 1);
   assert.deepEqual(g.resolves()[0].args, ['api', 'graphql', '--input', '-'], 'the mutation body is on stdin, never on argv');
   assert.match(JSON.parse(g.resolves()[0].input!).query, /resolveReviewThread/);
+  assert.equal(g.resolves()[0].pr, 1917, 'the resolve names its PR to gh-guard (GH_GUARD_PR) from board code');
+  assert.equal(g.reads()[0].pr, undefined, 'reads name no PR');
 });
 
 test('resolveReplyThread: resolve false makes no gh call; a teammate PR, an already resolved thread and a failed mutation never resolve and never throw', async () => {
