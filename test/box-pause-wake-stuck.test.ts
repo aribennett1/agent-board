@@ -12,6 +12,7 @@ import { open } from '../src/db.ts';
 import { wakeBot } from '../src/bot-wake.ts';
 import { runRewakes, STUCK_KIND } from '../src/rewake.ts';
 import { boxPauses, inBoxPause } from '../src/box-pause.ts';
+import { wireFailureHook } from '../src/failure-hook.ts';
 
 delete process.env.AB_LEGACY_REWAKE;
 delete process.env.AB_TS_WATCH_STATE;
@@ -153,4 +154,27 @@ test('a bot marked wake.stuck gets no reminders and no recovery re-wakes until i
   await e.run(160);
   assert.equal(reminders(e).length, 1, 'after its own turn, re-wakes resume');
   assert.equal(e.home().length, 0);
+});
+
+// Card grok-bots-pause-wake-failure-quiet (Eric, Dec 15 2026 9:08 PM ET: "Yes, build it"): Engineer's 8:57 PM ET reminder failed in the 8:52-9:03 PM
+// pause ("webhook did not accept") and the failure hook woke Grok Bot to triage it. A wake that fails in a pause now writes only an activity line.
+test('a wake that fails in a box pause writes an activity line and wakes no one; outside a pause it still raises the failure alert', async () => {
+  const e = setup();
+  const grok: Json[] = [];
+  wireFailureHook(e.db, { send: async (p) => (grok.push(p), true) });
+  const fail = (min: number, items: Json[]) => quiet(() => wakeBot({ db: e.db, send: async () => false, kind: 'act', bot: 'engineer', task: 'rewake', at: at(min), refs: items.map((i) => i.key), items, payload: { to_bot: 'Engineer' }, okLine: 'ok', failLine: 'fail' } as any));
+  const tick = () => new Promise((r) => setTimeout(r, 20));
+  try {
+    e.recovery(18, 660); // paused from minute 7 to 18
+    await fail(12, [item(2313, '1')]);
+    await tick();
+    assert.equal(grok.length, 0, 'no failure alert, no Grok Bot wake');
+    const lines = e.db.prepare("SELECT text FROM activity_log WHERE kind = 'wake.failed_in_pause'").all() as Json[];
+    assert.equal(lines.length, 1);
+    assert.match(lines[0].text, /Engineer's wake \(rewake\) failed during a box pause: webhook did not accept\. Recovery will re-wake Engineer once/);
+    await fail(30, [item(2314, '2')]);
+    await tick();
+    assert.equal(grok.length, 1, 'outside a pause: same as before');
+    assert.equal(grok[0].event, 'board.failure');
+  } finally { wireFailureHook(null); }
 });

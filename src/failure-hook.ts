@@ -8,6 +8,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import { open } from './db.ts';
 import { makeBotSend, wakeBot } from './bot-wake.ts';
 import type { DeliverOpts } from './deliver.ts';
+import { boxPauses, inBoxPause } from './box-pause.ts';
+import { recordActivity } from './activity.ts';
 
 // The ONE failure hook. Anything on the board that fails (a request that threw, a poller pass, a failed wake, a failed Slack send or GitHub
 // post, a linter refusal) calls reportFailure(), which wakes Grok Bot through the normal wake path (wakeBot -> sendWake -> wake_outbox -> its
@@ -71,9 +73,20 @@ export async function reportFailure(db: DatabaseSync | null | undefined, f: Fail
   }
 }
 
-/** Failure of a wake to `bot`: reported, except a wake to Grok Bot itself (that is only logged, so a down webhook cannot loop). */
+/** Failure of a wake to `bot`: reported, except a wake to Grok Bot itself (that is only logged, so a down webhook cannot loop), and a wake that
+ *  failed in a box pause: only an activity line, since afterBoxPause (src/rewake.ts) re-wakes each bot once after the recovery (Eric, Dec 15 2026
+ *  9:08 PM ET, card grok-bots-pause-wake-failure-quiet: "Yes, build it"; Engineer's 8:57 PM reminder failed in the 8:52-9:03 PM pause and woke a triage run). */
 export const reportWakeFailure = (db: DatabaseSync | null, bot: string, task: string, error: unknown, now?: Date): void => {
-  if (bot.toLowerCase() !== FAILURE_BOT.toLowerCase()) void reportFailure(db, { kind: 'wake', ref: `${task}:${bot}`, error, now });
+  if (bot.toLowerCase() === FAILURE_BOT.toLowerCase()) return;
+  const d = db ?? wired?.db, t = now ?? new Date();
+  try {
+    if (wired && d && inBoxPause(boxPauses(d, t), t.toISOString())) {
+      recordActivity(d, { kind: 'wake.failed_in_pause', category: 'recovery', bot: FAILURE_BOT, source: 'script', at: t.toISOString(),
+        text: `${bot}'s wake (${scrub(task, 40)}) failed during a box pause: ${scrub(error)}. Recovery will re-wake ${bot} once, so no failure alert.` });
+      return;
+    }
+  } catch (e) { console.error(`FAILURE HOOK pause check failed: ${scrub(e)}`); }
+  void reportFailure(db, { kind: 'wake', ref: `${task}:${bot}`, error, now });
 };
 
 /** Off under a test runner (node --test / vitest, inherited by spawned CLIs) or with AB_FAILURE_HOOK_DISABLE=1. The detached child reads the
