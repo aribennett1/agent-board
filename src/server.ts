@@ -31,6 +31,7 @@ import { reconcilePosts } from './post-reconcile.ts';
 import { alertMissingWakeLinks } from './wake-alert.ts';
 import { DIGEST_EVERY_MS, runMyPrDigest } from './my-pr-digest.ts';
 import { reportFailure, wireFailureHook } from './failure-hook.ts';
+import { githubWritesView, setGithubWrites } from './github-writes.ts';
 
 // shortcut: no auth here; run the board behind an auth proxy (e.g. Cloudflare Access) and never expose it directly. Linear signatures are not verified yet; add before exposing.
 
@@ -92,6 +93,15 @@ export function createApp(db: DatabaseSync, clock: Clock, opts: AppOptions = {})
   app.get('/api/config', (c) => c.json({ assistantName: opts.assistantName ?? 'your assistant' }));
   app.get('/api/version', (c) => c.json({ version: boardVersion(db, Boolean(opts.ui?.webhook)), ui: uiBuild(opts.ui?.distDir) }, 200, { 'Cache-Control': 'no-store' }));
   // Telemetry collector + storage health (read-only JSON from telemetry.db; docs/telemetry.md). Not shown in the UI.
+  // The GitHub writes switch (src/github-writes.ts): the sidebar chip reads it and Eric's Turn on / Pause button flips it.
+  app.get('/api/github-writes', (c) => c.json(githubWritesView(db), 200, { 'Cache-Control': 'no-store' }));
+  app.post('/api/github-writes', async (c) => {
+    let b: Json | null = null;
+    try { b = JSON.parse(await c.req.text()); } catch { /* bad json */ }
+    if (typeof b?.on !== 'boolean') return c.json({ error: 'body must be {"on": true|false}' }, 400);
+    setGithubWrites(db, b.on, { by: 'Eric (board chip)', at: clock.now().toISOString() });
+    return c.json(githubWritesView(db));
+  });
   app.get('/api/telemetry/health', (c) => c.json(telemetryHealthJson(), 200, { 'Cache-Control': 'no-store' }));
 
 

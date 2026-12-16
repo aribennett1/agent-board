@@ -3941,3 +3941,10 @@ a.wb-car:hover { background: color-mix(in srgb, var(--car) 24%, transparent); }
 .wb-legend-row strong { color: var(--text); font-weight: 600; }
 @media (prefers-reduced-motion: reduce) { .wb-car-dot { animation: none !important; } }
 @media (prefers-reduced-motion: reduce) { .wb-dot { animation: none !important; } }
+
+/* GitHub writes switch chip (GithubWritesChip.tsx): amber while paused, quiet grey while on. */
+.gh-writes-chip { display: flex; align-items: center; gap: 6px; margin: 4px 10px 8px; padding: 4px 8px; border-radius: 10px; font-size: 12px; font-weight: 600; }
+.gh-writes-chip .ghw-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: currentColor; }
+.gh-writes-chip .ghw-label { flex: 1; min-width: 0; }
+.gh-writes-chip.ghw-off { background: #b45309; color: var(--on-color); }
+.gh-writes-chip.ghw-on { background: var(--fill-none); color: var(--on-color); opacity: .8; }

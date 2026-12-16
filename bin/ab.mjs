@@ -264,6 +264,8 @@
 //                                                      comment text, its open and answered cards with Eric's answers, the work ledger and wait reason,
 //                                                      the files changed, the last handoff notes and the commands you will likely need. About 4k tokens
 //                                                      at most; long text is cut with where to read it whole. Start a fresh subagent with it for each item.
+//   ab writes [on|off] --bot <name> --eric-said ".." the GitHub writes switch (github-writes.env). No argument: status {on, allow, held}. on/off
+//                                                      only when Eric asked in his own words (quote them); he can also use the board's sidebar chip.
 //   ab handoff <item> --bot <name> < note.txt       stores a short handoff note (1500 characters at most; longer is refused, exit 2) on the item with
 //                                                      the time and the PR's head sha; the next ab brief for the item shows it. Run it when the work ends.
 //   ab brief '<json>' | ab brief < brief.json       stores a ticket brief on board.briefs[group]: {group, title, summary,
@@ -1320,6 +1322,21 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   recordActivity(sql(), { kind: "completion." + outcome, category: "completion", bot: doneBot, itemKey, text: note ? String(note).slice(0, 2000) : null, data: { completion_id: id, ...(sha ? { sha } : {}), ...(url ? { url } : {}) }, at });
   log({ op: "done", key: itemKey, outcome, completion_id: id });
   console.log(JSON.stringify({ ok: true, id, item_key: itemKey, outcome, created_at: at }));
+} else if (cmd === "writes") {
+  // ab writes [on|off] --bot <name> --eric-said "...": the GitHub writes switch (src/github-writes.ts). No argument: status, read-only.
+  // on/off only with Eric's own words asking for it (Eric, Dec 16 2026 1:19 PM ET: he flips it himself, in chat or with the board chip).
+  const { githubWritesView, setGithubWrites } = await import("../src/github-writes.ts");
+  const wBot = flag(args, "--bot") ?? callerBot(), said = flag(args, "--eric-said");
+  const want = args[0];
+  if (want === undefined) console.log(JSON.stringify({ ok: true, ...githubWritesView(sql()) }));
+  else {
+    if ((want !== "on" && want !== "off") || args.length > 1) die(2, "usage: ab writes [on|off] --bot <name> --eric-said \"Eric's own words\"");
+    if (!BOARD_BOTS.has(wBot)) die(2, "writes: --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> is required", wBot === undefined ? "no_bot" : "bad_bot");
+    if (!said || !String(said).trim()) die(2, "writes: --eric-said \"...\" (Eric's own words asking for it) is required; only Eric flips the switch", "no_eric_words");
+    adoptBot(wBot);
+    setGithubWrites(sql(), want === "on", { by: wBot + " for Eric", said: String(said).slice(0, 500) });
+    console.log(JSON.stringify({ ok: true, ...githubWritesView(sql()) }));
+  }
 } else if (cmd === "activity") {
   // ab activity [--bot B] [--pr repo#N] [--since ISO] [--limit N] [--json] [--full]: the activity log, newest first (read-only).
   // Short by default (src/short-output.ts): ACTIVITY.limit rows, --limit up to ACTIVITY.maxLimit, each text clipped; --full lifts both.

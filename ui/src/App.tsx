@@ -68,6 +68,7 @@ import { latestFor, setSharedOutbox } from "./outbox";
 import { useOutboxItems } from "./useOutboxItems";
 import { TaskTable } from "./TaskTable";
 import { WatcherBanner } from "./WatcherBanner";
+import { GithubWritesChip } from "./GithubWritesChip";
 import { OutboxChip, OutboxStrip } from "./OutboxStrip";
 import { setTicketSummaries } from "./ticketRefs";
 import { draftSummary, reviewKey, ReviewDrafts, type OnReview, type ReviewLocal, type ReviewLocals } from "./ReviewDrafts";
@@ -1134,6 +1135,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
           <span className="dot" aria-hidden="true" />
           Action Board
         </div>
+        <GithubWritesChip />
         <ul>
           {nav.map((n) => (
             <li key={n.id}>
