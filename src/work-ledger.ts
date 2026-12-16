@@ -355,42 +355,50 @@ async function dispatch(db: DatabaseSync, due: Due[], send: WorkSend | undefined
   return ok ? due.map((d) => d.w.id) : [];
 }
 
+type GrokSend = (payload: Record<string, any>) => Promise<boolean>;
+const GROK_ENV = fileURLToPath(new URL('../.env', import.meta.url));
+/** Where a no-card alert wakes Grok Bot: the given sender (tests), else Grok Bot's own board webhook, as the re-wakes and the failure hook use. */
+const grokSender = (db: DatabaseSync, send?: GrokSend): GrokSend => send ?? (makeRewakeSend(db, { envFile: GROK_ENV }) as unknown as GrokSend);
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 const prLink = (pr: string) => `https://github.com/ROWSHR/${pr.replace('#', '/pull/')}`;
 
-/** Everything one owner could not finish after MAX_DISPATCHES, on one card (rewritten as items join; a new card once Eric answered the old one). */
-export function escalateWork(db: DatabaseSync, owner: string, all0: WorkItem[], now: Date, why: string): string | null {
-  // One question per set of items (Eric, Dec 11 2026: "You already asked me about this"): an item Eric took at its current head, or one already on an
-  // escalation card (open, or answered at this head), is never put to him again until its head sha changes.
+/** The activity-log kind of a work escalation: an owner could not clear items after MAX_DISPATCHES (one line and one Grok Bot wake per set of items). */
+export const ESCALATION_KIND = 'wake.work_escalation';
+const ESCALATION_PREFIX = 'grok-work-escalation-';
+
+/**
+ * Everything one owner could not finish after MAX_DISPATCHES: one activity-log line and one wake to Grok Bot, never a card on Eric's Home (Eric,
+ * Dec 16 2026 10:47 AM ET, card grok-work-escalation-engineer-5636c0c5d8: "I don't want to see this"). Same path as CI infrastructure failures and
+ * the stuck and silent bot alerts (rewake.ts tellBotNoCard), at most once per set of items per 2 hours (the failure hook's DEDUPE_MS). The items are
+ * marked escalated with the old card id as their marker, so they are not escalated again until their head sha changes. An item Eric took at its
+ * current head ("I'll handle it"), or one already escalated, is never escalated again (Eric, Dec 11 2026: "You already asked me about this").
+ */
+export async function escalateWork(db: DatabaseSync, owner: string, all0: WorkItem[], now: Date, why: string, grokSend?: GrokSend): Promise<string | null> {
   const items = all0.filter((w) => !handledAtHead(w) && !(w.state === 'escalated' && w.card_id));
   if (!items.length) return null;
-  const prefix = `grok-work-escalation-${slug(owner)}-`;
-  const open = openCardIds(db, prefix)[0];
-  const already = open ? openWork(db).filter((w) => w.card_id === open) : [];
-  if (open && items.every((w) => already.some((a) => a.id === w.id))) {
-    // Every item is on the open card already: the card stays as it is (no re-raise); the items go back to escalated.
-    for (const w of items) setWork(db, w.id, { state: 'escalated', waiting_on: null }, 'still_escalated', now.toISOString());
-    return null;
-  }
-  const all = [...new Map([...already, ...items].map((w) => [w.id, w])).values()];
-  const id = open ?? `${prefix}${createHash('sha256').update(all.map((w) => w.id).sort().join('\n') + now.toISOString()).digest('hex').slice(0, 10)}`;
-  const lines = all.map((w) => { const d = detailOf(w); return `- [${w.pr}](${prLink(w.pr)}) ${d.label ?? w.kind}${w.sha ? ` at ${w.sha.slice(0, 7)}` : ''}: ${w.state.replace(/_/g, ' ')} after ${w.attempts} dispatch${w.attempts === 1 ? '' : 'es'}`; });
-  const r = writeCard(db, {
-    id, raised_by: 'Grok Bot', priority: 'high', tier: 'quick', title: `${owner} could not clear ${all.length} PR blocker${all.length === 1 ? '' : 's'}`,
-    group: 'bots', card_ref: null,
-    context: `The board's PR watch found these blockers on GitHub and handed each to ${owner} ${MAX_DISPATCHES} times, with ${REDISPATCH_BACKOFF_MS.map((m) => `${m / 60_000} min`).join(' and ')} waits between tries. GitHub still shows every one of them (${why}).\n\n${lines.join('\n')}\n\nIt was last checked at ${etTime(now)}. Each item closes by itself once GitHub shows it fixed.\n\n${NOTICE_TAIL}`,
-    question: `How should these ${all.length === 1 ? 'blocker' : 'blockers'} be handled?`,
-    what_happens_after: `Try again: the board hands every item to ${owner} again with a fresh budget. I'll handle it: they stay with you and the board stops dispatching them.`,
-    options: [{ id: 'retry', label: `Hand them to ${owner} again` }, { id: 'handle', label: "I'll handle it" }],
-  }, now, { replace: !!open });
-  if (!r.ok && r.reason === 'invalid') { console.error(`work-ledger: escalation card ${id} refused: ${r.detail}`); return null; }
+  const id = ESCALATION_PREFIX + slug(owner) + '-' + createHash('sha256').update(items.map((w) => w.id + '@' + (w.sha ?? '')).sort().join('\n')).digest('hex').slice(0, 10);
+  const prs = [...new Set(items.map((w) => w.pr))];
+  const lines = items.map((w) => { const d = detailOf(w); return w.pr + ' ' + (d.label ?? w.kind) + (w.sha ? ' at ' + w.sha.slice(0, 7) : '') + ': ' + w.state.replace(/_/g, ' ') + ' after ' + w.attempts + ' dispatch' + (w.attempts === 1 ? '' : 'es'); });
+  const what = owner + ' could not clear ' + items.length + ' PR blocker' + (items.length === 1 ? '' : 's') + ' after ' + MAX_DISPATCHES + ' tries (' + why + '): ' + lines.join('; ') + '.';
+  await tellBotNoCard(db, grokSender(db, grokSend), {
+    kind: ESCALATION_KIND, key: id, bot: 'Grok Bot', category: 'recovery', itemKey: items.length === 1 ? items[0].wake_key : null, withinMs: DEDUPE_MS,
+    text: (what + ' Eric gets no card about this; the items stay escalated until a new commit. ' + NOTICE_TAIL).slice(0, 800),
+    data: { key: id, bot: 'Grok Bot', owner, prs, items: items.map((w) => w.id) },
+    items: items.map((w) => ({ key: w.wake_key ?? w.id, kind: 'pr', ref: w.pr + ' ' + (detailOf(w).label ?? w.kind), pr: w.pr, link: prLink(w.pr), state: id })),
+    refs: [id, ...items.map((w) => w.id)],
+    payload: { event: 'work.escalation', to_bot: 'Grok Bot', item_key: id, prs,
+      instruction: what + ' Eric gets no card about this. Find out why ' + owner + ' could not clear them; the board does not dispatch them again until the PR gets a new commit.',
+      read_more: 'ab context --bot Grok Bot' },
+    task: 'work-escalation', okLine: 'work-ledger: told Grok Bot about ' + id, failLine: "work-ledger: Grok Bot's webhook did not accept the work escalation wake " + id,
+  }, now);
   const at = now.toISOString();
-  for (const w of items) setWork(db, w.id, { state: 'escalated', card_id: id, waiting_on: null }, `escalated:${why}`, at);
+  for (const w of items) setWork(db, w.id, { state: 'escalated', card_id: id, waiting_on: null }, 'escalated:' + why, at);
   return id;
 }
 
 /** Eric's answer on an escalation card: retry gives the items a fresh budget; handle makes him the owner (no more dispatches). */
 export function applyEscalationAnswers(db: DatabaseSync, at: string): void {
+  settleCards(db, openCardIds(db, ESCALATION_PREFIX), { answer: 'Not needed: work escalations go to the activity log and Grok Bot.' }, new Date(at));
   const ds = boardDecisions(db);
   for (const w of openWork(db).filter((x) => x.state === 'escalated' && x.card_id)) {
     const d = ds.find((x) => x.id === w.card_id);
@@ -771,7 +779,7 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
       automationOp({ op: 'request_reviewers', item: w.id, pr, sha, startedAt: t0, outcome: 'ok', ai: false, verified: true, meta: { tier: r.tier, need: r.need, have: r.have, add: r.add, reason: r.reason } });
       out.resolved.push(w.id);
     } else if (now.getTime() - Date.parse(d.ready_at ?? w.first_seen_at) > READY_TIER_WAIT_MS) {
-      const card = escalateWork(db, 'the board', [w], now, `no reviewers requested ${READY_TIER_WAIT_MS / 3_600_000} h after ready (${r.reason})`);
+      const card = await escalateWork(db, 'the board', [w], now, `no reviewers requested ${READY_TIER_WAIT_MS / 3_600_000} h after ready (${r.reason})`, deps.grokSend);
       if (card) out.escalated.push(w.id);
     } else setWork(db, w.id, { state: 'waiting', waiting_on: 'review_tier' }, r.reason, at);
   }
@@ -883,7 +891,7 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
   for (const p of plans) if (p.placeholder) setBlockerPlaceholderQueued(db, p.placeholder, !getWork(db, p.w.id)?.dispatched_at, now);
   if (!quiet) {
     for (const [owner, list] of groupBy(exhausted, (w) => w.owner ?? 'Engineer')) {
-      const id = escalateWork(db, owner, list, now, 'dispatches exhausted');
+      const id = await escalateWork(db, owner, list, now, 'dispatches exhausted', deps.grokSend);
       if (id) out.escalated.push(...list.map((w) => w.id));
     }
     out.escalated.push(...await escalateInfra(db, now, deps.grokSend));
@@ -922,7 +930,6 @@ function groupBy<T>(xs: T[], k: (x: T) => string): Map<string, T[]> {
 
 /** The activity-log kind of a CI infrastructure escalation (one per cause per 2 hours). */
 export const INFRA_KIND = 'wake.ci_infra';
-const GROK_ENV = fileURLToPath(new URL('../.env', import.meta.url));
 
 /**
  * Infra failures that a rerun did not clear, and the same infra fingerprint on 2+ PRs: one activity-log line and one wake to Grok Bot per
@@ -930,7 +937,7 @@ const GROK_ENV = fileURLToPath(new URL('../.env', import.meta.url));
  * "I don't want to see this"). Same path as the stuck and silent bot alerts (rewake.ts tellBotNoCard); the 2 hours is the failure hook's DEDUPE_MS.
  * The items are marked with the old card id (grok-ci-infra-<fingerprint>) so they count as escalated and are not escalated again every pass.
  */
-export async function escalateInfra(db: DatabaseSync, now: Date, grokSend?: (payload: Record<string, any>) => Promise<boolean>): Promise<string[]> {
+export async function escalateInfra(db: DatabaseSync, now: Date, grokSend?: GrokSend): Promise<string[]> {
   const at = now.toISOString();
   // Cards this path wrote before are Eric's no longer: any still open is closed by the script.
   settleCards(db, openCardIds(db, 'grok-ci-infra-'), { answer: 'Not needed: CI infrastructure failures go to the activity log and Grok Bot.' }, now);
@@ -946,7 +953,7 @@ export async function escalateInfra(db: DatabaseSync, now: Date, grokSend?: (pay
     const lines = all.map((w) => w.pr + ' "' + detailOf(w).check + '" at ' + (w.sha ?? '').slice(0, 7) + (detailOf(w).run ? ' (' + detailOf(w).run + ')' : ''));
     const what = 'CI infrastructure failure on ' + prs.size + ' PR' + (prs.size === 1 ? '' : 's') + ': the same CI failure hit ' + (prs.size === 1 ? 'this PR' : prs.size + ' PRs') + " and it is the platform's, not the code's (matched " + String(d0.rule ?? 'infra').slice(0, 80) + '). ' + (failedAgain ? 'The board reran the failed jobs once and they failed the same way again.' : 'It reran each failed job once.') + ' Engineer was not woken: no code change fixes this.';
     const key = 'ci-infra:' + fp.slice(0, 12);
-    await tellBotNoCard(db, grokSend ?? (makeRewakeSend(db, { envFile: GROK_ENV }) as unknown as (p: Record<string, any>) => Promise<boolean>), {
+    await tellBotNoCard(db, grokSender(db, grokSend), {
       kind: INFRA_KIND, key, bot: 'Grok Bot', category: 'ci', itemKey: all.length === 1 ? all[0].wake_key : null, withinMs: DEDUPE_MS,
       text: (what + ' ' + lines.join('; ') + '. Each item closes by itself once its check passes. ' + NOTICE_TAIL).slice(0, 800),
       data: { key, bot: 'Grok Bot', fingerprint: fp, prs: [...prs], items: all.map((w) => w.id) },
@@ -980,6 +987,8 @@ export type ReviewWorkDeps = {
   qaRecords?: (repoFull: string, n: number) => { sha: string; verdict: string | null }[];
   /** PR numbers with QA's drafted comments still waiting for Eric's approval (src/feed.ts draftedPrKeys). */
   drafted?: () => Set<number>;
+  /** Where a work escalation wakes Grok Bot (default: Grok Bot's own board webhook). */
+  grokSend?: GrokSend;
 };
 
 export const REVIEW_INSTRUCTION = `Review requests to Eric that nothing on the board covers yet. For each PR: if you have no review at head_sha, review it now (your criteria, ab qa-record, drafted findings for his approval). No notice or ab say is needed: the board sees your record, drafts and card. ${NOTICE_TAIL}`;
@@ -1057,7 +1066,7 @@ export async function reconcileReviewWork(db: DatabaseSync, repo: string, reques
     const dec = decideWork({ now: now.getTime(), activeTarget: t.active, dispatchedAt, leaseUntil, lastCall: (deps.lastCall ?? ((b) => lastAbCallAt(b)))('QA'), claudeRunning: false, waitingOn: null, cardOpen: false, attempts,
       nextTryAt: w.next_try_at ? Date.parse(w.next_try_at) : leaseUntil !== null ? leaseUntil + REDISPATCH_BACKOFF_MS[0] : null });
     setWork(db, id, { state: dec.state, waiting_on: dec.waiting_on, attempts }, `${need}:${dec.reason}`, at);
-    if (dec.action === 'escalate') escalateWork(db, 'QA', [getWork(db, id)!], now, 'review requests QA did not pick up');
+    if (dec.action === 'escalate') await escalateWork(db, 'QA', [getWork(db, id)!], now, 'review requests QA did not pick up', deps.grokSend);
     else if (dec.action === 'dispatch') {
       // recovered: the normal watch never woke QA for this request
       due.push({ w: getWork(db, id)!, reason: `${need}:${dec.reason}`, recovered: dispatchedAt === null, need, entry: { key, kind: 'review_request', ref: `${pr} review request, no QA review at ${p.sha.slice(0, 7)}: review it ${p.url}`, label: `#${p.number} review`, pr, sha: p.sha, link: p.url } });

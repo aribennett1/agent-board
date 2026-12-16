@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { open } from '../src/db.ts';
 import { runPrWatch, type PrWatchPayload } from '../src/pr-watch.ts';
-import { decideWork, getWork, LEASE_MS, MAX_DISPATCHES, openWork, REDISPATCH_BACKOFF_MS, unownedWork, type ExecFacts, type PrWorkDeps } from '../src/work-ledger.ts';
+import { decideWork, ESCALATION_KIND, getWork, LEASE_MS, MAX_DISPATCHES, openWork, REDISPATCH_BACKOFF_MS, unownedWork, type ExecFacts, type PrWorkDeps } from '../src/work-ledger.ts';
 import { writeCard } from '../src/card-write.ts';
 import { checksRunning, classifyFailure, _resetCiPatterns } from '../src/ci-checks.ts';
 
@@ -35,9 +35,10 @@ function prData(n: number, o: Json = {}): Json {
 function setup(prs: { number: number; takeover?: boolean }[], data: Record<number, Json>, work: PrWorkDeps = {}) {
   const db = open(':memory:');
   const sent: PrWatchPayload[] = [];
+  const grok: Json[] = [];
   const send = async (p: PrWatchPayload) => (sent.push(p), true);
-  const deps = { listPrs: async () => prs.map((p) => ({ repo: 'rows-backend', ...p })), prData: (_r: string, n: number) => data[n] ?? null, work };
-  return { db, sent, data, prs, run: (ms: number) => runPrWatch(db, at(ms), send, deps) };
+  const deps = { listPrs: async () => prs.map((p) => ({ repo: 'rows-backend', ...p })), prData: (_r: string, n: number) => data[n] ?? null, work: { grokSend: async (p: Json) => (grok.push(p), true), ...work } };
+  return { db, sent, grok, data, prs, run: (ms: number) => runPrWatch(db, at(ms), send, deps) };
 }
 const board = (db: ReturnType<typeof open>): Json[] => { const r = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json | undefined; return r ? JSON.parse(r.json).decisions ?? [] : []; };
 const keysOf = (p: Json | undefined) => ((p?.items ?? p?.wake?.items ?? []) as Json[]).map((i) => i.key);
@@ -123,7 +124,7 @@ test('a busy owner is never woken about an unchanged item; a running check is wa
   assert.equal(decideWork({ ...base, lastCall: null, nextTryAt: T0 + MIN }).waiting_on, 'retry_backoff');
 });
 
-test('dispatches exhausted: ONE escalation card for the owner, no more wakes', async () => {
+test('dispatches exhausted: each item is told once, as an activity line and a Grok Bot wake, never a card on Eric\'s Home; no more wakes', async () => {
   const data = { 32: prData(32), 33: prData(33) };
   const e = setup([{ number: 32 }, { number: 33 }], data, { lastCall: () => null });
   await e.run(0);
@@ -132,13 +133,18 @@ test('dispatches exhausted: ONE escalation card for the owner, no more wakes', a
   let t = 5 * MIN;
   await e.run(t);
   for (let i = 0; i < 12; i++) { e.db.prepare("UPDATE wake_targets SET state = 'gave-up'").run(); t += 60 * MIN; await e.run(t); }
-  const cards = board(e.db).filter((d) => String(d.id).startsWith('grok-work-escalation-engineer-'));
-  assert.equal(cards.length, 1, cards.map((c) => c.id).join(','));
-  assert.match(cards[0].context, /rows-backend#32/);
-  assert.match(cards[0].context, /rows-backend#33/);
+  assert.deepEqual(board(e.db).filter((d) => String(d.id).startsWith('grok-work-escalation-')), [], 'no card on Eric\'s Home');
+  const lines = e.db.prepare("SELECT text, json_extract(data, '$.key') AS k FROM activity_log WHERE kind = ?").all(ESCALATION_KIND) as Json[];
+  assert.ok(lines.every((l) => /^grok-work-escalation-engineer-/.test(l.k) && /^Engineer could not clear \d PR blockers? after 3 tries/.test(l.text)), JSON.stringify(lines));
+  for (const n of [32, 33]) assert.equal(lines.filter((l) => l.text.includes('rows-backend#' + n + ' ')).length, 1, 'rows-backend#' + n + ' is told exactly once');
+  assert.equal(e.grok.length, lines.length, 'one wake to Grok Bot per line');
+  assert.ok(e.grok.every((p) => p.event === 'work.escalation'));
+  const told = e.grok.length;
   const n = e.sent.length;
   t += 120 * MIN; await e.run(t);
+  t += 180 * MIN; await e.run(t);
   assert.equal(e.sent.length, n, 'nothing more is dispatched once escalated');
+  assert.equal(e.grok.length, told, 'Grok Bot is not told again while the items stay escalated');
   assert.ok(openWork(e.db).every((w) => w.state === 'escalated'));
 });
 
@@ -264,7 +270,7 @@ test('review coverage: QA findings drafted for Eric and an author addressing the
   assert.equal(sent.length, 0);
 });
 
-test("the owner's own open card on the PR at its head puts the item to Eric: no dispatch, and an escalated item moves to that card and closes the escalation card", async () => {
+test("the owner's own open card on the PR at its head puts the item to Eric: no dispatch, and an escalated item moves to that card", async () => {
   const data = { 62: prData(62, { sha: 'bbbbbbb2', checks: [run('test', 'FAILURE')] }) };
   const e = setup([{ number: 62 }], data, { lastCall: () => null });
   data[62] = prData(62, { sha: 'bbbbbbb2' });
@@ -275,7 +281,6 @@ test("the owner's own open card on the PR at its head puts the item to Eric: no 
   for (let i = 0; i < 12; i++) { e.db.prepare("UPDATE wake_targets SET state = 'gave-up'").run(); t += 60 * MIN; await e.run(t); }
   const id = 'ci:rows-backend/62:test';
   assert.equal(getWork(e.db, id)!.state, 'escalated');
-  const esc = board(e.db).find((d) => String(d.id).startsWith('grok-work-escalation-engineer-'))!;
   const mk = (cid: string, sha: string) => writeCard(e.db, { id: cid, raised_by: 'Engineer', priority: 'high', tier: 'quick', title: 'Pay codes lose groups', group: '#62', card_ref: url(62), sha, context: 'Pay codes lose five earning groups after this change, and the failing test shows it clearly.', question: 'Should the pay code groups mapping keep the five earning groups?', what_happens_after: 'Engineer keeps the change as it is.', options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }] }, at(t));
   const r0 = mk('engineer-pr-62-old', 'ccccccc3');
   assert.ok(r0.ok, JSON.stringify(r0));
@@ -286,7 +291,6 @@ test("the owner's own open card on the PR at its head puts the item to Eric: no 
   t += 60 * MIN; await e.run(t);
   const w = getWork(e.db, id)!;
   assert.deepEqual([w.state, w.waiting_on, w.card_id], ['blocked', 'eric_card', 'engineer-pr-62-now']);
-  assert.equal(board(e.db).find((d) => d.id === esc.id)!.superseded_by, 'engineer-pr-62-now', 'the escalation card is closed');
   t += 120 * MIN; await e.run(t);
   assert.equal(e.sent.length, sent, 'no wake while the card is open');
   assert.equal(getWork(e.db, id)!.waiting_on, 'eric_card');
@@ -318,4 +322,27 @@ test('UNKNOWN is no change for a real conflict: the item neither resolves nor re
   await e.run(9 * MIN);
   const reasons = (e.db.prepare("SELECT reason FROM work_transitions WHERE item_id = 'conflict:rows-backend/51'").all() as { reason: string }[]).map((r) => r.reason);
   assert.ok(!reasons.includes('reopened') && !reasons.includes('verified'), reasons.join(','));
+});
+
+test('an escalation card still open on Eric\'s Home from before is closed by the script; its items stay escalated (no fresh budget)', async () => {
+  const data = { 70: prData(70) };
+  const e = setup([{ number: 70 }], data, { lastCall: () => null });
+  await e.run(0);
+  data[70] = prData(70, { checks: [run('test', 'FAILURE')] });
+  let t = 5 * MIN;
+  await e.run(t);
+  for (let i = 0; i < 12; i++) { e.db.prepare("UPDATE wake_targets SET state = 'gave-up'").run(); t += 60 * MIN; await e.run(t); }
+  const id = 'ci:rows-backend/70:test';
+  const marker = getWork(e.db, id)!.card_id!;
+  assert.match(marker, /^grok-work-escalation-engineer-/);
+  // An old-style card under that id, still open on Home.
+  const doc = JSON.parse((e.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json).json);
+  doc.decisions.push({ id: marker, raised_by: 'Grok Bot', title: 'Engineer could not clear 1 PR blocker', group: 'bots', question: 'How should this blocker be handled?', options: [{ id: 'retry', label: 'Hand them to Engineer again' }, { id: 'handle', label: "I'll handle it" }] });
+  e.db.prepare("UPDATE ui_doc SET json = ? WHERE key = 'board'").run(JSON.stringify(doc));
+  const n = e.sent.length;
+  t += 5 * MIN; await e.run(t);
+  const card = board(e.db).find((d) => d.id === marker)!;
+  assert.equal(card.answer?.answered_by, 'script', 'closed by the script');
+  assert.equal(getWork(e.db, id)!.state, 'escalated');
+  assert.equal(e.sent.length, n, 'not handed to Engineer again');
 });

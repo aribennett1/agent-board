@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { open } from '../src/db.ts';
-import { getWork, handledAtHead, MAX_DISPATCHES, openWork, reconcileReviewWork, escalateWork, observeWork, setWork } from '../src/work-ledger.ts';
+import { ESCALATION_KIND, getWork, handledAtHead, MAX_DISPATCHES, openWork, reconcileReviewWork, escalateWork, observeWork, setWork } from '../src/work-ledger.ts';
 
 // Eric, Dec 11 2026 (card grok-work-escalation-qa-18f3a09862, authorization auth-d6121f4ce693): three fixes to the QA escalation loop.
 // All data below is synthetic (made-up PR numbers, authors and shas).
@@ -17,24 +17,33 @@ function setup() {
   const db = open(':memory:');
   db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify({ decisions: [], asks: [] }));
   const sent: Json[] = [];
+  const grok: Json[] = [];
+  const grokSend = async (p: Json) => (grok.push(p), true);
   const records: Record<number, { sha: string; verdict: string | null }[]> = {};
-  const deps = { send: async (p: Json) => (sent.push(p), true), lastCall: () => null, qaRecords: (_r: string, n: number) => records[n] ?? [], drafted: () => new Set<number>() };
+  const deps = { send: async (p: Json) => (sent.push(p), true), lastCall: () => null, qaRecords: (_r: string, n: number) => records[n] ?? [], drafted: () => new Set<number>(), grokSend };
   const board = (): Json[] => JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json).json).decisions;
   const answer = (id: string, a: string, extra: Json = {}) => {
     const doc = JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json).json);
+    if (!doc.decisions.some((d: Json) => d.id === id)) doc.decisions.push({ id }); // an escalation card from before Dec 16 2026, answered on Home
     doc.decisions.find((d: Json) => d.id === id).answer = { answer: a, answered_by: 'app', answered_at: 'now', ...extra };
     db.prepare("UPDATE ui_doc SET json = ? WHERE key = 'board'").run(JSON.stringify(doc));
   };
-  const escalations = () => board().filter((d) => String(d.id).startsWith('grok-work-escalation-'));
+  // Escalations are activity-log lines plus one Grok Bot wake each, never a card on Eric's Home (Eric, Dec 16 2026, grok-work-escalation-engineer-5636c0c5d8).
+  const escalations = (): { id: string; text: string }[] => {
+    assert.deepEqual(board().filter((d) => String(d.id).startsWith('grok-work-escalation-') && !d.answer), [], 'no escalation card on Eric\'s Home');
+    return (db.prepare("SELECT text, json_extract(data, '$.key') AS id FROM activity_log WHERE kind = ? ORDER BY id").all(ESCALATION_KIND) as Json[]).map((r) => ({ id: r.id, text: r.text }));
+  };
   const pass = (req: { number: number; url: string; title: string; sha: string }[], ms: number) => reconcileReviewWork(db, 'rows-backend', req, at(ms), deps);
-  return { db, sent, records, board, answer, escalations, pass };
+  return { db, sent, grok, grokSend, records, board, answer, escalations, pass };
 }
 
 /** Run hourly passes until QA's dispatch budget is spent and the board escalates (no QA record, request still there). */
 async function exhaust(e: ReturnType<typeof setup>, req: Parameters<ReturnType<typeof setup>['pass']>[0], from = 0): Promise<number> {
   let t = from;
   for (let i = 0; i < 12 && !e.escalations().length; i++) { e.db.prepare("UPDATE wake_targets SET state = 'gave-up'").run(); await e.pass(req, t); t += 60 * MIN; }
-  assert.equal(e.escalations().length, 1, 'budget spent: one escalation card');
+  assert.ok(e.escalations().length >= 1, 'budget spent: an escalation line');
+  for (let i = 0; i < 12 && openWork(e.db).some((w) => w.state !== 'escalated'); i++) { e.db.prepare("UPDATE wake_targets SET state = 'gave-up'").run(); await e.pass(req, t); t += 60 * MIN; }
+  assert.equal(e.grok.length, e.escalations().length, 'one wake to Grok Bot per line');
   assert.ok(e.sent.length >= MAX_DISPATCHES);
   return t;
 }
@@ -69,8 +78,7 @@ test('fix 1: an item escalated to Eric earlier is handed over as soon as QA\'s a
   const req = [{ number: 2153, url: url(2153), title: 'Synthetic: add widget export', sha: sha('a') }];
   await exhaust(e, req);
   assert.equal(getWork(e.db, 'review:rows-backend/2153')!.state, 'escalated');
-  const esc = e.escalations()[0].id;
-  e.answer(esc, 'retry'); // Eric: hand it to QA again
+  e.answer(e.escalations()[0].id, 'retry'); // Eric: hand it to QA again (an old card's answer still counts)
   e.records[2153] = [{ sha: 'aaaaaaa', verdict: 'approve' }];
   const n = e.sent.length;
   await e.pass(req, 20 * 60 * MIN);
@@ -116,7 +124,7 @@ test('fix 2: "I\'ll handle it" is tied to the head sha: no card, no wake on the 
   assert.equal(w.owner, 'Eric');
   assert.equal(w.state, 'blocked');
   assert.ok(handledAtHead(w), 'dismissal recorded against the head sha');
-  assert.equal(e.escalations().length, 1, 'no second card');
+  assert.equal(e.escalations().length, 1, 'no second escalation');
   assert.equal(e.sent.length, wakes, 'QA is not woken for it');
   // a new commit: back to QA with a fresh budget
   const next = [{ ...req[0], sha: sha('d') }];
@@ -127,46 +135,42 @@ test('fix 2: "I\'ll handle it" is tied to the head sha: no card, no wake on the 
   assert.equal(e.sent.length, wakes + 1, 'woken once for the new head');
 });
 
-test('fix 2: a state that flips back (Eric still owns it at the same head) cannot re-escalate it; escalateWork refuses a handled item', () => {
+test('fix 2: a state that flips back (Eric still owns it at the same head) cannot re-escalate it; escalateWork refuses a handled item', async () => {
   const e = setup();
   const now = at(0);
   observeWork(e.db, { id: 'review:rows-backend/9', kind: 'review_request', pr: 'rows-backend#9', sha: sha('e'), owner: 'QA' }, now.toISOString());
   const w = getWork(e.db, 'review:rows-backend/9')!;
   setWork(e.db, w.id, { detail: JSON.stringify({ handled_sha: sha('e') }), state: 'finished_unhandled' }, 'test', now.toISOString());
-  assert.equal(escalateWork(e.db, 'QA', [getWork(e.db, w.id)!], now, 'x'), null);
+  assert.equal(await escalateWork(e.db, 'QA', [getWork(e.db, w.id)!], now, 'x', e.grokSend), null);
   assert.deepEqual(e.escalations(), []);
   setWork(e.db, w.id, { detail: JSON.stringify({ handled_sha: sha('f') }) }, 'test', now.toISOString()); // dismissal was for another head
-  assert.ok(escalateWork(e.db, 'QA', [getWork(e.db, w.id)!], now, 'x'));
+  assert.ok(await escalateWork(e.db, 'QA', [getWork(e.db, w.id)!], now, 'x', e.grokSend));
   assert.equal(e.escalations().length, 1);
 });
 
 // ── 3. One escalation card per set of items ─────────────────────────────────────────────────────────────────
-test('fix 3: the board does not re-raise an open escalation card every pass (the 4:00-6:10 AM loop)', async () => {
+test('fix 3: the board does not escalate the same items again every pass (the 4:00-6:10 AM loop)', async () => {
   const e = setup();
   const req = [
     { number: 2153, url: url(2153), title: 'Synthetic: add widget export', sha: sha('a') },
     { number: 1821, url: url(1821), title: 'Synthetic: trim sync batch', sha: sha('b') },
   ];
   let t = await exhaust(e, req);
-  const card = e.escalations()[0];
-  assert.match(card.context, /rows-backend#2153/);
-  assert.match(card.context, /rows-backend#1821/);
+  const esc = e.escalations();
+  assert.match(esc.map((x) => x.text).join(' '), /rows-backend#2153/);
+  assert.match(esc.map((x) => x.text).join(' '), /rows-backend#1821/);
   const wakes = e.sent.length;
   for (let i = 0; i < 70; i++) { t += 3 * MIN; e.db.prepare("UPDATE wake_targets SET state = 'gave-up'").run(); await e.pass(req, t); } // 3.5 hours of 3-minute passes
-  const after = e.escalations();
-  assert.equal(after.length, 1);
-  assert.equal(after[0].id, card.id);
-  assert.equal(after[0].reraised_at, card.reraised_at, 'the open card was never re-raised');
-  assert.equal(after[0].updated_at, card.updated_at, 'and never rewritten');
+  assert.deepEqual(e.escalations(), esc, 'never repeated');
+  assert.equal(e.grok.length, esc.length, 'Grok Bot is woken once per line');
   assert.equal(e.sent.length, wakes);
   assert.deepEqual(openWork(e.db).map((w) => w.state), ['escalated', 'escalated']);
 });
 
-test('fix 3: an escalation card Eric answered with his own words is not asked again at the same head; a new head can be', async () => {
+test('fix 3: an escalated item is not escalated again at the same head; a new head starts it over', async () => {
   const e = setup();
   const req = [{ number: 2153, url: url(2153), title: 'Synthetic: add widget export', sha: sha('a') }];
   let t = await exhaust(e, req);
-  e.answer(e.escalations()[0].id, 'custom', { custom_text: 'You already asked me about this' });
   const wakes = e.sent.length;
   for (let i = 0; i < 30; i++) { t += 3 * MIN; e.db.prepare("UPDATE wake_targets SET state = 'gave-up'").run(); await e.pass(req, t); }
   assert.equal(e.escalations().length, 1);
@@ -175,16 +179,18 @@ test('fix 3: an escalation card Eric answered with his own words is not asked ag
   assert.equal(e.sent.length, wakes + 1, 'a new commit starts the item over');
 });
 
-test('fix 3: a new item joins the open card (one re-raise for the changed set), items already on it do not', async () => {
+test('fix 3: a new item gets its own escalation line and wake; items already escalated are not repeated', async () => {
   const e = setup();
   const a = { number: 2153, url: url(2153), title: 'A', sha: sha('a') };
   let t = await exhaust(e, [a]);
-  const card = e.escalations()[0];
   const b = { number: 1821, url: url(1821), title: 'B', sha: sha('b') };
-  for (let i = 0; i < 12 && !/rows-backend#1821/.test(e.escalations()[0].context); i++) { t += 60 * MIN; e.db.prepare("UPDATE wake_targets SET state = 'gave-up'").run(); await e.pass([a, b], t); }
-  assert.equal(e.escalations().length, 1);
-  assert.equal(e.escalations()[0].id, card.id);
-  assert.match(e.escalations()[0].context, /rows-backend#1821/);
+  for (let i = 0; i < 12 && e.escalations().length < 2; i++) { t += 60 * MIN; e.db.prepare("UPDATE wake_targets SET state = 'gave-up'").run(); await e.pass([a, b], t); }
+  const [first, second] = e.escalations();
+  assert.equal(e.escalations().length, 2);
+  assert.notEqual(second.id, first.id);
+  assert.match(second.text, /rows-backend#1821/);
+  assert.doesNotMatch(second.text, /rows-backend#2153/);
+  assert.equal(e.grok.length, 2);
 });
 
 test('fix 1: a long real-world PR title still makes a valid ready card (title cap is 60 visible characters)', async () => {
