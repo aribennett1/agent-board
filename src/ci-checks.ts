@@ -109,9 +109,13 @@ export function classifyFailure(f: { conclusion?: string; log?: string | null },
   return { cls: 'code', category: 'unknown', rule: 'unmatched' };
 }
 
-/** Same failure, same fingerprint: the check name and the class and rule that matched (never the run id or sha), so one cause on many PRs is one escalation. */
+/**
+ * Same failure, same fingerprint: the class and rule that matched (never the run id or sha), so one cause on many PRs is one escalation. A code
+ * failure also keys on its check; an infra failure keys on its cause alone, so one platform outage across matrix jobs ("Flaky Test Check (Run 1)"
+ * ... "(Run 10)") and PRs is one cause (Docker Hub pull failures on #1838, #2095, #2446 and #2103, Dec 16 2026 3:27-3:53 PM ET).
+ */
 export const failureFingerprint = (check: string, c: { cls: string; rule: string }): string =>
-  createHash('sha256').update(`${check}\u0000${c.cls}\u0000${c.rule}`).digest('hex').slice(0, 12);
+  createHash('sha256').update(`${c.cls === 'infra' ? '' : check}\u0000${c.cls}\u0000${c.rule}`).digest('hex').slice(0, 12);
 
 /** The Actions run id in a check's details URL (…/actions/runs/<id>/job/<job>). */
 export const runIdOf = (url: string): string | null => /\/actions\/runs\/(\d+)/.exec(url)?.[1] ?? null;

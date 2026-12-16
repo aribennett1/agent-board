@@ -7,7 +7,7 @@ import { open } from '../src/db.ts';
 import { runPrWatch, type PrWatchPayload } from '../src/pr-watch.ts';
 import { decideWork, ESCALATION_KIND, getWork, LEASE_MS, MAX_DISPATCHES, openWork, REDISPATCH_BACKOFF_MS, unownedWork, type ExecFacts, type PrWorkDeps } from '../src/work-ledger.ts';
 import { writeCard } from '../src/card-write.ts';
-import { checksRunning, classifyFailure, _resetCiPatterns } from '../src/ci-checks.ts';
+import { checksRunning, classifyFailure, failureFingerprint, _resetCiPatterns } from '../src/ci-checks.ts';
 
 type Json = Record<string, any>;
 const T0 = Date.parse('2026-12-07T15:00:00.000Z'); // Monday 10 AM ET
@@ -19,7 +19,9 @@ const gate = { __typename: 'StatusContext', context: 'review-gate', state: 'PEND
 
 const dir = mkdtempSync(join(tmpdir(), 'work-ledger-'));
 const patterns = join(dir, 'ci-patterns.json');
-writeFileSync(patterns, JSON.stringify({ platform: ['The runner (was lost|has received|lost communication)', 'no space left on device'], real: ['Failed asserting'], categories: { pint: ['Pint\\s+failed'] } }));
+// The Docker Hub pull pattern is a copy of the one in eric-skills hooks/bin/ci-patterns.json (Eric, Dec 16 2026, card eggbot-bots-dockerhub-pull-infra).
+const DOCKER_PULL = 'Error response from daemon: (authentication required|toomanyrequests|error from registry: .*(failed to authorize|toomanyrequests|429 Too Many Requests))';
+writeFileSync(patterns, JSON.stringify({ platform: ['The runner (was lost|has received|lost communication)', 'no space left on device', DOCKER_PULL], real: ['Failed asserting'], categories: { pint: ['Pint\\s+failed'] } }));
 process.env.AB_CI_PATTERNS = patterns;
 _resetCiPatterns();
 
@@ -191,6 +193,53 @@ test('an infra failure on Eric\'s own PR is rerun by the script, never woken to 
   assert.equal(count(), 1, 'same cause within 2 hours: still one line');
   assert.equal(grok.length, 1, 'same cause within 2 hours: still one wake');
   assert.equal(board(e.db).filter((d) => String(d.id).startsWith('grok-ci-infra-')).length, 0);
+});
+
+// Dec 16 2026 3:27-3:53 PM ET: Flaky Test Check jobs on #1838, #2095, #2446 and #2103 failed in "Initialize containers" pulling postgres:15, before
+// any step ran (job 153771226113), and each failed job woke Engineer (about 13 "platform, nothing to fix" notes).
+const PULL_AUTH = 'Flaky Test Check (Run 1)\tInitialize containers\t2026-12-16T20:24:50.5069865Z Error response from daemon: authentication required - incorrect username or password\n'
+  + 'Flaky Test Check (Run 1)\tInitialize containers\t2026-12-16T20:24:58.9554877Z ##[error]Docker pull failed with exit code 1\n';
+const PULL_429 = 'Flaky Test Check (Run 2)\tInitialize containers\t2026-12-16T20:24:58.9460634Z Error response from daemon: error from registry: failed to resolve reference "docker.io/library/postgres:15": failed to authorize: failed to fetch oauth token: unexpected status from POST request to https://auth.docker.io/token: 429 Too Many Requests\n'
+  + 'Flaky Test Check (Run 2)\tInitialize containers\t2026-12-16T20:24:58.9554877Z ##[error]Docker pull failed with exit code 1\n';
+
+test('a Docker Hub registry auth error or 429 during container init is infra, one cause across matrix jobs; a real test failure next to it stays code', () => {
+  const auth = classifyFailure({ conclusion: 'FAILURE', log: PULL_AUTH });
+  const limited = classifyFailure({ conclusion: 'FAILURE', log: PULL_429 });
+  assert.equal(auth.cls, 'infra');
+  assert.equal(limited.cls, 'infra');
+  assert.equal(failureFingerprint('Flaky Test Check (Run 1)', auth), failureFingerprint('Flaky Test Check (Run 9)', limited), 'one cause, whatever the job');
+  assert.equal(classifyFailure({ conclusion: 'FAILURE', log: 'Failed asserting that 1 is 2.\n' + PULL_429 }).cls, 'code');
+  const real = classifyFailure({ conclusion: 'FAILURE', log: 'Failed asserting that 1 is 2.' });
+  assert.notEqual(failureFingerprint('test', real), failureFingerprint('lint', real), 'a code failure still keys on its check');
+});
+
+test('Docker Hub pull failures on 2 PRs in different matrix jobs: no Engineer wake, one activity line and one Grok Bot wake for the cause', async () => {
+  const grok: Json[] = [];
+  const logs: Record<string, string> = { '1': PULL_AUTH, '2': PULL_429, '3': PULL_429, '4': PULL_AUTH };
+  const data: Record<number, Json> = { 60: prData(60), 61: prData(61) };
+  const e = setup([{ number: 60 }, { number: 61 }], data, { failureLog: async (u) => logs[/runs\/(\d+)/.exec(u)?.[1] ?? ''] ?? null, rerun: async () => true, grokSend: async (p) => (grok.push(p), true) });
+  await e.run(0);
+  data[60] = prData(60, { checks: [run('Flaky Test Check (Run 1)', 'FAILURE', 1)] });
+  data[61] = prData(61, { checks: [run('Flaky Test Check (Run 2)', 'FAILURE', 2)] });
+  await e.run(5 * MIN);
+  data[60] = prData(60, { checks: [run('Flaky Test Check (Run 1)', 'FAILURE', 3)] });
+  data[61] = prData(61, { checks: [run('Flaky Test Check (Run 2)', 'FAILURE', 4)] });
+  await e.run(20 * MIN);
+  assert.equal(e.sent.length, 0, 'Engineer is not woken');
+  assert.equal(board(e.db).filter((d) => String(d.id).startsWith('grok-ci-infra-')).length, 0, "no card on Eric's Home");
+  assert.equal((e.db.prepare("SELECT count(*) AS n FROM activity_log WHERE kind = 'wake.ci_infra'").get() as Json).n, 1, 'one activity-log line');
+  assert.equal(grok.filter((p) => p.event === 'ci.infra').length, 1, 'one wake to Grok Bot');
+  assert.deepEqual([...grok.find((p) => p.event === 'ci.infra')!.prs].sort(), ['rows-backend#60', 'rows-backend#61']);
+});
+
+test('a real test failure in a Flaky Test Check job still wakes Engineer', async () => {
+  const data: Record<number, Json> = { 62: prData(62) };
+  const e = setup([{ number: 62 }], data, { failureLog: async () => 'Failed asserting that 1 is 2.', rerun: async () => { throw new Error('no rerun for a code failure'); } });
+  await e.run(0);
+  data[62] = prData(62, { checks: [run('Flaky Test Check (Run 3)', 'FAILURE', 7)] });
+  await e.run(5 * MIN);
+  assert.equal(e.sent.length, 1, 'Engineer woken');
+  assert.equal(getWork(e.db, 'ci:rows-backend/62:Flaky Test Check (Run 3)')?.owner, 'Engineer');
 });
 
 test('an old open grok-ci-infra card is closed by the script', async () => {
