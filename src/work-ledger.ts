@@ -562,7 +562,7 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
       noteNotReady(db, pr, false);
       recordActivity(db, { kind: 'work.label_removed', category: 'recovery', bot: 'Grok Bot', source: 'script', pr, text: 'Removed "' + label + '" from ' + pr + ': it is no longer a draft and its base is ' + data.baseRefName + ' again. It is handled like any PR now. ' + NOTICE_TAIL, data: { pr, label, base: data.baseRefName }, at });
     } else {
-      if (!deps.dryRun) { noteNotReady(db, pr, true); closeNotReadyTargets(db, pr, at); }
+      if (!deps.dryRun) { noteNotReady(db, pr, true, data?.headRefName); closeNotReadyTargets(db, pr, at); }
       return out;
     }
   }

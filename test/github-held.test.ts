@@ -4,8 +4,10 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { open } from '../src/db.ts';
-import { githubHeldTick, openRows, prOfArgs, recordHeldGh, resetGithubHeldState, waitsOnDescription, PUSH_AT_ONCE, type BranchInfo, type HeldDeps } from '../src/github-held.ts';
-import { githubWritesView } from '../src/github-writes.ts';
+import { githubHeldTick, heldPostsOf, openRows, prOfArgs, recordHeldGh, resetGithubHeldState, waitsOnDescription, PUSH_AT_ONCE, type BranchInfo, type HeldDeps } from '../src/github-held.ts';
+import { githubWritesView, readGithubWrites, syncNotReadyAccess, writesOpenFor } from '../src/github-writes.ts';
+import { noteNotReady } from '../src/not-ready.ts';
+import { readFileSync } from 'node:fs';
 import { HELD_NEXT_AT, isDue, nextTryAt } from '../src/post-retry.ts';
 
 const file = join(mkdtempSync(join(tmpdir(), 'ghh-')), 'github-writes.env');
@@ -23,11 +25,13 @@ function deps(o: Partial<HeldDeps> & { branches?: BranchInfo[]; counts?: Record<
     gh: o.gh ?? (async (args) => { calls.gh.push(args); return ''; }),
     wakePush: async (b) => { calls.woke.push(b.branch); return true; },
     afterOn: async () => { calls.afterOn++; },
+    heldPosts: o.heldPosts,
   };
   return { d, calls };
 }
 
-test('a held board write becomes one gh row (deduped), a held Post one post row, and the replay itself is not recorded again', () => {
+test('a held board write becomes one gh row (deduped); a Post is counted from its card; the replay itself is not recorded again', () => {
+  setSwitch(false);
   const db = open(':memory:');
   const args = ['pr', 'edit', '12', '--repo', 'ROWSHR/rows-backend', '--add-label', 'Ready'];
   recordHeldGh(db, args, undefined, 'pr-ready-steps');
@@ -35,9 +39,8 @@ test('a held board write becomes one gh row (deduped), a held Post one post row,
   recordHeldGh(db, ['api', '-X', 'POST', 'repos/ROWSHR/rows-backend/pulls/12/comments/9/replies', '--input', '-'], '{"body":"x"}', 'review-auto-post');
   recordHeldGh(db, args, undefined, 'github-held');
   const rows = openRows(db);
-  assert.deepEqual(rows.map((r) => [r.kind, r.pr, r.state]), [['gh', 'rows-backend#12', 'held'], ['post', 'rows-backend#12', 'held']]);
-  assert.equal(rows[1].args, null, 'a post keeps no argv: its own outbox posts it');
-  assert.equal(githubWritesView(db).held, 2);
+  assert.deepEqual(rows.map((r) => [r.kind, r.pr, r.state]), [['gh', 'rows-backend#12', 'held']]);
+  assert.equal(githubWritesView(db).held, 1);
   assert.equal(prOfArgs(['run', 'rerun', '5', '-R', 'ROWSHR/rows-backend']), null);
 });
 
@@ -58,7 +61,6 @@ test('on: every held write goes out on its own; a failure retries with backoff a
   const db = open(':memory:');
   recordHeldGh(db, ['pr', 'ready', '3', '--repo', 'ROWSHR/rows-backend'], undefined, 'work-ledger');
   recordHeldGh(db, ['pr', 'edit', '4', '--repo', 'ROWSHR/rows-backend', '--add-label', 'x'], undefined, 'pr-ready-steps');
-  recordHeldGh(db, ['api', '-X', 'POST', 'repos/ROWSHR/rows-backend/issues/4/comments'], '{}', 'review-auto-post');
   const sent: string[] = [];
   const { d, calls } = deps({ gh: async (args) => { if (args[1] === 'ready') throw new Error('HTTP 502'); sent.push(args[1]); return ''; } });
   await githubHeldTick(db, d);
@@ -117,4 +119,62 @@ test('a held Post waits for the switch, not a backoff', () => {
   setSwitch(true);
   assert.equal(isDue(Date.now(), { next_at: HELD_NEXT_AT }), true);
   assert.notEqual(nextTryAt(Date.now(), 1, new Error('HTTP 502')), HELD_NEXT_AT);
+});
+
+const setList = (allow: string, on = false) => writeFileSync(file, '# Eric\nGITHUB_WRITES=' + (on ? 'on' : 'off') + '\nGITHUB_WRITES_ALLOW=' + allow + '\n');
+
+test('off: held items for an allowlisted PR go out now (writes, post sweep, push wake), the others stay held and the chip drops the released ones', async () => {
+  setList('2551,ericb/ok,12');
+  const db = open(':memory:');
+  recordHeldGh(db, ['pr', 'edit', '12', '--repo', 'ROWSHR/rows-backend', '--add-label', 'x'], undefined, 'pr-ready-steps'); // allowed
+  recordHeldGh(db, ['pr', 'edit', '13', '--repo', 'ROWSHR/rows-backend', '--add-label', 'x'], undefined, 'pr-ready-steps'); // not
+  const branches: BranchInfo[] = [{ branch: 'ericb/ok', pr: 'rows-backend#20', base: 'dev', notReady: false }, { branch: 'ericb/other', pr: 'rows-backend#21', base: 'dev', notReady: false }];
+  const posts = [{ id: 'c1', pr: 'rows-backend#12' }, { id: 'c2', pr: 'rows-backend#13' }];
+  const { d, calls } = deps({ branches, counts: { 'ericb/ok': 1, 'ericb/other': 1 }, heldPosts: () => posts });
+  const r = await githubHeldTick(db, d);
+  assert.equal(r.on, false);
+  assert.deepEqual(calls.gh.map((a) => a[2]), ['12']);
+  assert.deepEqual(calls.woke, ['ericb/ok']);
+  assert.equal(calls.afterOn, 1, 'a held Post of an allowed PR runs the post sweeps now');
+  assert.equal(githubWritesView(db).held, 3, 'the gh write for 13, the push of ericb/other and the post on 13 are still held');
+  assert.equal(writesOpenFor(db, 'rows-backend#12'), true);
+  assert.equal(writesOpenFor(db, 'rows-backend#13'), false);
+});
+
+test('a labeled PR is never open, even when listed: the board leaves it out and removes the exception, keeping comments, with an activity line', async () => {
+  setList('2551,ericb/ok,12,ericb/lab');
+  const db = open(':memory:');
+  noteNotReady(db, 'rows-backend#12', true, 'ericb/lab');
+  assert.equal(writesOpenFor(db, 'rows-backend#12', 'ericb/lab'), false);
+  assert.deepEqual(syncNotReadyAccess(db).sort(), ['12', 'ericb/lab']);
+  const text = readFileSync(file, 'utf8');
+  assert.match(text, /^# Eric$/m);
+  assert.match(text, /^GITHUB_WRITES_ALLOW=2551,ericb\/ok$/m);
+  assert.deepEqual(readGithubWrites().allow, ['2551', 'ericb/ok']);
+  assert.match(readFileSync(join(file, '..', 'github-writes-deny'), 'utf8'), /^12$/m);
+  const a = db.prepare("SELECT kind, text FROM activity_log WHERE kind = 'github_writes.allow_removed'").all() as { text: string }[];
+  assert.equal(a.length, 1);
+  assert.deepEqual(syncNotReadyAccess(db), [], 'idempotent');
+  // Even if someone lists it again, the deny list keeps it closed until the label is gone.
+  setList('2551,12');
+  assert.deepEqual(readGithubWrites().allow, ['2551']);
+  noteNotReady(db, 'rows-backend#12', false);
+  syncNotReadyAccess(db);
+  assert.deepEqual(readGithubWrites().allow, ['2551', '12']);
+});
+
+test('a held Post for an allowed PR is due, one for another PR waits; a labeled one waits even when listed', () => {
+  setList('2551,12');
+  assert.equal(isDue(Date.now(), { next_at: HELD_NEXT_AT }, true), true);
+  assert.equal(isDue(Date.now(), { next_at: HELD_NEXT_AT }, false), false);
+  const db = open(':memory:');
+  assert.equal(writesOpenFor(db, 'rows-backend#12'), true);
+  noteNotReady(db, 'rows-backend#12', true, 'b');
+  assert.equal(writesOpenFor(db, 'rows-backend#12'), false);
+});
+
+test('heldPostsOf reads card holds and review-row holds from the board document', () => {
+  const b = { decisions: [{ id: 'card-1', group: 'pr:rows-backend/12', post_hold: { next_at: HELD_NEXT_AT } }, { id: 'card-2', group: 'pr:rows-backend/13', post_hold: { next_at: '2026-01-01T00:00:00Z' } }],
+    reviews: [{ repo: 'rows-backend', pr: 14, comments: [{ id: 'c9', auto_post: { state: 'posting', next_at: HELD_NEXT_AT } }, { id: 'c8', auto_post: { state: 'posted' } }] }] };
+  assert.deepEqual(heldPostsOf(b), [{ id: 'card-1', pr: 'rows-backend#12' }, { id: 'rows-backend#14:c9', pr: 'rows-backend#14' }]);
 });

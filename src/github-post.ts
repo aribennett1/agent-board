@@ -34,7 +34,7 @@ import { errText } from './gh.ts';
 import { holdMessage, onPrBranch, resolveFix } from './fix-claim.ts';
 import { threadIds } from './reply-target.ts';
 import { backoffMs, HELD_NEXT_AT, isDue, nextTryAt, postErrorKind, retryAfterHintMs } from './post-retry.ts';
-import { isHeldError } from './github-writes.ts';
+import { isHeldError, writesOpenFor } from './github-writes.ts';
 import { waitsOnDescription } from './github-held.ts';
 import { ghAuthBlocker } from './blocker-card.ts';
 import { recordActivity } from './activity.ts';
@@ -308,6 +308,8 @@ export function makeGithubSend(deps: GithubSendDeps) {
   }
 
   /** A GitHub error after his Post: queue and back off (transient, auth), or hand it back to the card's bot once (permanent). Never refused to him. */
+  const prKeyOf = (card: Json): string | null => { const dest = destinationOf(card); return dest ? dest.repo + '#' + dest.pr : null; };
+
   /** A reply saying it is "in the PR description" waits while that PR's description edit is still held (src/github-held.ts). */
   function descriptionPending(card: Json): boolean {
     const dest = destinationOf(card);
@@ -367,7 +369,7 @@ export function makeGithubSend(deps: GithubSendDeps) {
     async sweep(): Promise<number> {
       const b = board();
       let held: Json[] = [];
-      try { held = b ? postables(b).filter((d: Json) => d?.post_hold?.text && !d.posted && githubDraftOf(d) !== null && d.post_hold.reason !== 'returned' && (d.post_hold.reason !== 'retry' || isDue(now().getTime(), d.post_hold)) && !descriptionPending(d)) : []; } catch { /* unreadable board: next minute */ }
+      try { held = b ? postables(b).filter((d: Json) => d?.post_hold?.text && !d.posted && githubDraftOf(d) !== null && d.post_hold.reason !== 'returned' && (d.post_hold.reason !== 'retry' || isDue(now().getTime(), d.post_hold, writesOpenFor(deps.db, prKeyOf(d)))) && !descriptionPending(d)) : []; } catch { /* unreadable board: next minute */ }
       // Posts he tapped before the outbox (Dec 10 2026) that failed: send_error is only ever written by a failed Post, so it is his Post.
       // With no answer on the card his Post is recorded now (the card leaves his list) and the bot hears it once. A card someone already
       // answered by hand (engineer-prc-2374-4875894906: his answer delivered after the refused tap) is queued quietly, since its bot already has it.

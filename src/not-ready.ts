@@ -15,9 +15,20 @@ export const notReadyLabelOf = (data: Json): string | null =>
 const metaKey = (pr: string) => 'not_ready:' + pr.replace(/^.*\//, '');
 
 /** Remember (or forget) that a PR ("repo#n") carries the label. */
-export function noteNotReady(db: DatabaseSync, pr: string, labeled: boolean): void {
-  if (labeled) db.prepare('INSERT INTO pr_watch_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING').run(metaKey(pr), new Date().toISOString());
-  else db.prepare('DELETE FROM pr_watch_meta WHERE key = ?').run(metaKey(pr));
+export function noteNotReady(db: DatabaseSync, pr: string, labeled: boolean, branch?: string | null): void {
+  const bKey = 'not_ready_branch:' + pr.replace(/^.*#/, '');
+  if (labeled) {
+    db.prepare('INSERT INTO pr_watch_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING').run(metaKey(pr), new Date().toISOString());
+    if (branch) db.prepare('INSERT INTO pr_watch_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(bKey, branch);
+  } else db.prepare('DELETE FROM pr_watch_meta WHERE key IN (?, ?)').run(metaKey(pr), bKey);
+}
+
+/** Every labeled PR number and head branch the board knows (the deny list the GitHub writes switch subtracts from its exceptions). */
+export function notReadyEntries(db: DatabaseSync): string[] {
+  try {
+    return (db.prepare("SELECT key, value FROM pr_watch_meta WHERE key LIKE 'not_ready:%' OR key LIKE 'not_ready_branch:%'").all() as { key: string; value: string }[])
+      .map((r) => (r.key.startsWith('not_ready_branch:') ? r.value : r.key.slice('not_ready:'.length).replace(/^.*#/, '')));
+  } catch { return []; }
 }
 
 /** True while the PR ("repo#n", with or without the owner) carries the label. */

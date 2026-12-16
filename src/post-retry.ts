@@ -53,9 +53,9 @@ export const nextTryAt = (nowMs: number, attempt: number, e: unknown, rand?: () 
   new Date(nowMs + backoffMs(attempt, retryAfterHintMs(e, nowMs), rand)).toISOString();
 
 /** Whether a queued post is due: its next_at passed (an older row with no next_at is due after the plain backoff). */
-export const isDue = (nowMs: number, q: { at?: string; next_at?: string; attempt?: number } | null | undefined): boolean => {
+export const isDue = (nowMs: number, q: { at?: string; next_at?: string; attempt?: number } | null | undefined, open?: boolean): boolean => {
   if (!q) return false;
-  if (q.next_at === HELD_NEXT_AT) return readGithubWrites().on;
+  if (q.next_at === HELD_NEXT_AT) return open ?? readGithubWrites().on; // open: this PR is an exception to the switch
   if (q.next_at) return nowMs >= Date.parse(q.next_at);
   return nowMs - Date.parse(q.at ?? '') >= backoffMs(Number.isInteger(q.attempt) ? q.attempt! : 1, null, () => 0.5);
 };

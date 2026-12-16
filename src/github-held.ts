@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { errText, ghWrite, setHeldRecorder } from './gh.ts';
-import { isHeldError, readGithubWrites } from './github-writes.ts';
+import { isHeldError, readGithubWrites, syncNotReadyAccess, writesOpenFor } from './github-writes.ts';
+import { cardPr } from './review-rows.ts';
+import { HELD_NEXT_AT } from './post-retry.ts';
 import { backoffMs } from './post-retry.ts';
 import { recordActivity } from './activity.ts';
 
@@ -47,11 +49,10 @@ const upsert = (db: DatabaseSync, r: { kind: HeldRow['kind']; key: string; pr: s
 
 /** A gh call gh-guard held (src/gh.ts calls this). The replay of a row (caller github-held) is not recorded again: its row is already there. */
 export function recordHeldGh(db: DatabaseSync, args: string[], input: string | undefined, caller: string, at = new Date().toISOString()): void {
-  if (caller === 'github-held') return;
-  const kind = POST_CALLERS.has(caller) ? 'post' : 'gh';
-  const key = kind + ':' + createHash('sha256').update(JSON.stringify([args, input ?? null])).digest('hex').slice(0, 24);
-  const label = kind === 'post' ? 'Post: gh ' + args.slice(0, 2).join(' ') : 'gh ' + args.filter((a) => !a.startsWith('If-')).slice(0, 4).join(' ');
-  try { upsert(db, { kind, key, pr: prOfArgs(args), label, args: kind === 'gh' ? args : null, input: kind === 'gh' ? input ?? null : null }, at); } catch (e) { console.error('github-held: could not record a held write: ' + errText(e)); }
+  if (caller === 'github-held' || POST_CALLERS.has(caller)) return; // a held Post is counted from its card (refreshPosts)
+  const key = 'gh:' + createHash('sha256').update(JSON.stringify([args, input ?? null])).digest('hex').slice(0, 24);
+  const label = 'gh ' + args.filter((a) => !a.startsWith('If-')).slice(0, 4).join(' ');
+  try { upsert(db, { kind: 'gh', key, pr: prOfArgs(args), label, args, input: input ?? null }, at); } catch (e) { console.error('github-held: could not record a held write: ' + errText(e)); }
 }
 
 /** Point src/gh.ts at this db: every gh-guard hold the board's own gh calls get becomes a row. */
@@ -74,6 +75,8 @@ export type HeldDeps = {
   listBranches: () => Promise<BranchInfo[]>;
   /** Commits a branch's worktree has that origin lacks (src/live-work.ts defaultEnv), null when it has no worktree. */
   unpushed: (branch: string) => number | null;
+  /** The cards and review rows whose Post is held right now (the board document): { id, pr } each. */
+  heldPosts?: () => { id: string; pr: string | null }[];
   /** Replays one held gh write. */
   gh?: (args: string[], input?: string) => Promise<string>;
   /** One wake to a branch's bot: writes are back on, push it. Returns whether it went out. */
@@ -82,6 +85,27 @@ export type HeldDeps = {
   afterOn?: () => Promise<unknown>;
   file?: string;
 };
+
+/** The Posts held by the switch, read from the stored board document: a card's post_hold or a review row's auto_post waiting on HELD_NEXT_AT. */
+export function heldPostsOf(b: Record<string, any>): { id: string; pr: string | null }[] {
+  const out: { id: string; pr: string | null }[] = [];
+  for (const d of Array.isArray(b.decisions) ? b.decisions : []) {
+    if (d?.post_hold?.next_at !== HELD_NEXT_AT || d.posted) continue;
+    const p = cardPr(d);
+    out.push({ id: String(d.id), pr: p ? p.repo + '#' + p.pr : null });
+  }
+  for (const r of Array.isArray(b.reviews) ? b.reviews : [])
+    for (const c of r?.comments ?? []) if (c?.auto_post?.state === 'posting' && c.auto_post.next_at === HELD_NEXT_AT) out.push({ id: r.repo + '#' + r.pr + ':' + c.id, pr: String(r.repo).replace(/^.*\//, '') + '#' + r.pr });
+  return out;
+}
+
+/** One post row per held Post (so the chip counts the real thing); rows whose Post went out are done. */
+function refreshPosts(db: DatabaseSync, deps: HeldDeps, at: string): void {
+  const held = deps.heldPosts?.() ?? [];
+  const live = new Set(held.map((h) => 'post:' + h.id));
+  for (const h of held) upsert(db, { kind: 'post', key: 'post:' + h.id, pr: h.pr, label: 'Post held on ' + (h.pr ?? h.id) }, at);
+  for (const r of openRows(db, 'post')) if (!live.has(r.key)) db.prepare("UPDATE github_held SET state = 'done', updated_at = ? WHERE id = ?").run(at, r.id);
+}
 
 /** Branches with unpushed commits become push rows; pushed (or gone) ones are done. A "Not Ready For Tests" PR is never a held push (no pushes to it). */
 export async function refreshPushes(db: DatabaseSync, deps: HeldDeps, at: string): Promise<void> {
@@ -112,13 +136,16 @@ export async function githubHeldTick(db: DatabaseSync, deps: HeldDeps, now = new
     const at = now.toISOString();
     const turnedOn = out.on && lastOn === false;
     lastOn = out.on;
+    syncNotReadyAccess(db, deps.file); // the deny list and the exceptions follow the labels (Eric, Dec 16 2026 3:21 PM ET)
     await refreshPushes(db, deps, at).catch((e) => console.error('github-held: could not list branches: ' + errText(e)));
-    if (!out.on) return out;
-    // Posts: their own outbox posts them now (HELD_NEXT_AT is due once writes are on); the rows were only the count.
-    db.prepare("UPDATE github_held SET state = 'done', updated_at = ? WHERE kind = 'post' AND state IN " + OPEN).run(at);
-    if (turnedOn) await deps.afterOn?.().catch((e) => console.error('github-held: post sweep failed: ' + errText(e)));
+    if (!out.on) refreshPosts(db, deps, at);
+    // Writes off: only an exception's items (an allowed PR, never a labeled one) go out. Writes on: everything. Each item is its own.
+    const open = (pr: string | null, branch?: string | null) => out.on || writesOpenFor(db, pr, branch, deps.file);
+    if (out.on) db.prepare("UPDATE github_held SET state = 'done', updated_at = ? WHERE kind = 'post' AND state IN " + OPEN).run(at);
+    // Posts: their own outbox posts them (isDue is open for an exception's PR); a pass now makes it right away, not at the next minute.
+    if (turnedOn || (!out.on && openRows(db, 'post').some((r) => open(r.pr)))) await deps.afterOn?.().catch((e) => console.error('github-held: post sweep failed: ' + errText(e)));
     const gh = deps.gh ?? ((args: string[], input?: string) => ghWrite(args, 'github-held', 'replay ' + args.slice(0, 2).join(' '), input));
-    const due = openRows(db, 'gh').filter((r) => r.state === 'held' || (r.state === 'retry' && (!r.next_try_at || Date.parse(r.next_try_at) <= now.getTime())));
+    const due = openRows(db, 'gh').filter((r) => open(r.pr) && (r.state === 'held' || (r.state === 'retry' && (!r.next_try_at || Date.parse(r.next_try_at) <= now.getTime()))));
     await Promise.allSettled(due.map(async (r) => {
       setRow(db, r.id, { state: 'sending' }, at);
       try {
@@ -136,7 +163,7 @@ export async function githubHeldTick(db: DatabaseSync, deps: HeldDeps, now = new
       }
     }));
     // Pushes: a few branches at a time, one wake each; the next ones go once those are pushed (their rows turn done above).
-    const pushes = openRows(db, 'push');
+    const pushes = openRows(db, 'push').filter((r) => open(r.pr, r.key.slice('push:'.length)));
     const free = PUSH_AT_ONCE - pushes.filter((r) => r.state === 'woken').length;
     if (free > 0) {
       const branches = new Map((await deps.listBranches().catch(() => [] as BranchInfo[])).map((b) => [b.branch, b]));

@@ -546,7 +546,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
     }
     if (!data) { result.failed++; continue; }
     const draft = !!data.isDraft;
-    if (!deps.dryRun) noteNotReady(db, key, !!notReadyLabelOf(data)); // a labeled PR sends nothing (src/not-ready.ts); reconcilePrWork lifts the label from a retargeted one
+    if (!deps.dryRun) noteNotReady(db, key, !!notReadyLabelOf(data), data.headRefName); // a labeled PR sends nothing (src/not-ready.ts); reconcilePrWork lifts the label from a retargeted one
     (changed as Partial<PrGate> | undefined)?.note?.(key, data.headRefOid ? String(data.headRefOid) : null);
     info.set(key, { link: String(data.url ?? `https://github.com/ROWSHR/${ref.repo}/pull/${ref.number}`), title: data.title ? String(data.title) : undefined, draft, sha: data.headRefOid ? String(data.headRefOid) : null });
     // What GraphQL's page limits may have dropped; GraphQL's own copy of an event wins.

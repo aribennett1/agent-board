@@ -32,7 +32,7 @@ import { alertMissingWakeLinks } from './wake-alert.ts';
 import { DIGEST_EVERY_MS, runMyPrDigest } from './my-pr-digest.ts';
 import { reportFailure, wireFailureHook } from './failure-hook.ts';
 import { githubWritesView, setGithubWrites } from './github-writes.ts';
-import { kickGithubHeld, startGithubHeldLoop, type BranchInfo } from './github-held.ts';
+import { heldPostsOf, kickGithubHeld, startGithubHeldLoop, type BranchInfo } from './github-held.ts';
 import { openPrs } from './dev-merge.ts';
 import { prAuthors } from './pr-authors.ts';
 import { defaultEnv } from './live-work.ts';
@@ -282,15 +282,19 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       unpushed: (branch) => { const env = defaultEnv(); const wt = env.worktrees().get(branch); return wt ? env.unpushed(wt, branch) : null; },
       wakePush: (b, n) => {
         const key = 'pr:' + b.pr.replace('#', '/'), link = 'https://github.com/ROWSHR/' + b.pr.replace('#', '/pull/');
-        const what = 'GitHub writes are back on. Push your held branch ' + b.branch + ' (' + b.pr + ', ' + n + ' unpushed commit' + (n === 1 ? '' : 's') + '): merge origin/' + b.base +
+        const what = 'GitHub writes are open for this PR (the switch is on, or it is an exception). Push your held branch ' + b.branch + ' (' + b.pr + ', ' + n + ' unpushed commit' + (n === 1 ? '' : 's') + '): merge origin/' + b.base +
           ' in first, only with /workspace/eric-skills/ops/dev-merge-loop.sh --merge-one ' + b.branch + ' (or --resolve on a conflict), then push with hooks/bin/push.';
         return tellBotNoCard(db, pushSend, {
           kind: 'github_writes.push_released', key: b.branch + '@' + n, bot: 'Engineer', category: 'internal', itemKey: key, withinMs: 6 * 3_600_000,
-          text: 'Writes back on: told Engineer to push ' + b.branch + ' (' + b.pr + ', ' + n + ' unpushed).', data: { key: b.branch + '@' + n, branch: b.branch, pr: b.pr, commits: n },
+          text: 'Writes open for this PR: told Engineer to push ' + b.branch + ' (' + b.pr + ', ' + n + ' unpushed).', data: { key: b.branch + '@' + n, branch: b.branch, pr: b.pr, commits: n },
           items: [{ key, kind: 'pr', ref: b.pr + ' held push', pr: b.pr, link, state: 'github-writes-on' }], refs: [key],
           payload: { event: 'github_writes.push_released', to_bot: 'Engineer', item_key: key, pr: b.pr, branch: b.branch, instruction: what },
           task: 'github-held-push', okLine: 'github-held: told Engineer to push ' + b.branch, failLine: "github-held: Engineer's webhook did not accept the push wake for " + b.branch,
         }, new Date());
+      },
+      heldPosts: () => {
+        const row = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
+        try { return row ? heldPostsOf(JSON.parse(row.json)) : []; } catch { return []; }
       },
       afterOn: async () => { await app.autoPost.sweep(); await app.githubSend.sweep(); },
     });

@@ -35,6 +35,7 @@ import { contextInBodyError } from './comment-context.ts';
 import { relocateAnchor, type Relocation } from './anchor-relocate.ts';
 import { GhApiError, errText, ghWrite } from './gh.ts';
 import { isDue, nextTryAt, postErrorKind } from './post-retry.ts';
+import { writesOpenFor } from './github-writes.ts';
 import { NOTICE_TAIL } from './notices.ts';
 import { recordActivity } from './activity.ts';
 import { ghAuthBlocker } from './blocker-card.ts';
@@ -486,7 +487,7 @@ export function makeAutoPost(deps: AutoPostDeps) {
         if (migrates(t)) return true;
         if (handedToQa(t)) return false;
         // Only a post this board started is resumed: an answer with no state was sent to QA (before deploy or with the flag off).
-        if (a?.state === 'posting') return isDue(t0, a); // queued: its next try time (src/post-retry.ts)
+        if (a?.state === 'posting') return isDue(t0, a, writesOpenFor(deps.db, t.repo.replace(/^.*\//, '') + '#' + t.pr)); // queued: its next try time (src/post-retry.ts)
         if (a?.state === 'holding' && a.reason === 'awaiting_group') return !awaitingGroup(b, t);
         if (a?.state !== 'posted' && awaitingGroup(b, t)) return false;
         if (a?.state === 'holding') return !fixOf(t.c).unresolved && t0 - Date.parse(a.at) >= AGE_MIN_MS; // holding for a commit: nothing to check until the bot supplies one
