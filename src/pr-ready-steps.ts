@@ -1,4 +1,5 @@
 import { ghRun } from './gh.ts';
+import { assignedReviewers } from './review-gate.ts';
 
 // What happens the moment the board marks one of Eric's drafts ready (src/work-ledger.ts), in code instead of QA's profile
 // (Eric's spec t1254u, Track B gap 3, Dec 10 2026). QA's rule it replaces (Eric, Dec 2 2026): "turn on auto-merge in the same
@@ -27,9 +28,7 @@ export function planReviewers(pr: Json, config: Json | null, rand: () => number 
   if (!t) return { tier, need: 0, have: [], add: [], reason: 'tier_not_in_config' };
   const author = String(pr?.author?.login ?? '');
   const need = Number(t.human_approvals ?? 0);
-  const asked = (pr?.reviewRequests ?? []).map((r: Json) => String(r?.login ?? r?.requestedReviewer?.login ?? '')).filter(Boolean);
-  const approved = (pr?.latestReviews ?? []).filter((r: Json) => r?.state === 'APPROVED').map((r: Json) => String(r?.author?.login ?? '')).filter(Boolean);
-  const have = [...new Set([...asked, ...approved])].filter((l) => l !== author);
+  const have = assignedReviewers(pr);
   const fallback: Json = t.author_fallback_approvers ?? {};
   const required = (t.required_approvers ?? []).map((r: string) => (r === author ? fallback[r] : r)).filter((r: string | undefined): r is string => !!r && r !== author);
   const add: string[] = [];

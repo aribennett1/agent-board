@@ -78,7 +78,8 @@ export function recordWakeTarget(db: DatabaseSync, t: WakeTarget, at: string, re
   const old = db.prepare('SELECT notification_id, state, branch_sha_at_wake AS sha FROM wake_targets WHERE key = ?').get(key) as { notification_id: number | null; state: string; sha: string | null } | undefined;
   // A failed check keeps one target per PR and check name, not per commit: an old acted / closed / gave-up row must not swallow the same check failing on a newer commit
   // (Dec 12 2026: #2365's Dec 10 row blocked every re-wake of its new failure). A wake with a new head SHA re-arms it: waiting again, fresh clock and retries.
-  const rearm = !!old && old.state !== 'waiting' && t.item_key.startsWith('chk:') && !!t.sha && old.sha !== t.sha;
+  // A merge blocker that was closed as gone and is woken again came back (e.g. a PR's reviewers dropped below the gate's need): a new episode, waiting again.
+  const rearm = !!old && old.state !== 'waiting' && ((t.item_key.startsWith('chk:') && !!t.sha && old.sha !== t.sha) || (t.item_key.startsWith('blk:') && old.state === 'closed'));
   if (old && old.state !== 'waiting' && !rearm) return;
   clearNotices(db, old?.notification_id ?? null, at, { by: 'script' });
   db.prepare(`INSERT INTO wake_targets (key, kind, bot, item_key, pr, label, link, ask_ids, woken_at, retries, state, notification_id, updated_at, wake_kind, item_kind, item_ref, comment_id, branch_sha_at_wake)
@@ -320,11 +321,21 @@ const h16 = (x: unknown): string => createHash('sha256').update(JSON.stringify(x
 export const SHA_FREE_KINDS: ReadonlySet<string> = new Set(['comment', 'review', 'missing_approvals', 'resolved_unfixed']);
 const SHA_RE = /\b[0-9a-f]{40}\b/g;
 
+/** The subject of an item's dedup key: its PR and item key, with a head SHA taken out for the kinds that do not move with the head. */
+export const wakeSubject = (e: Pick<WakeEntry, 'kind' | 'pr' | 'key'>): string => {
+  const raw = e.pr ? e.pr + '|' + e.key : e.key;
+  return SHA_FREE_KINDS.has(e.kind) ? raw.replace(SHA_RE, '') : raw;
+};
+
+/** Forget what was delivered for one item subject, so the item coming back wakes the bot again instead of deduping against its old wake. */
+export const forgetWakeState = (db: DatabaseSync, bot: string, subject: string): void => {
+  db.prepare('DELETE FROM wake_state_keys WHERE bot = ? AND subject = ?').run(bot.toLowerCase(), subject);
+};
+
 export function wakeStateKey(bot: string, task: string, e: WakeEntry): WakeStateKey {
   const b = bot.toLowerCase();
   const shaFree = SHA_FREE_KINDS.has(e.kind);
-  const raw = e.pr ? e.pr + '|' + e.key : e.key;
-  const subject = shaFree ? raw.replace(SHA_RE, '') : raw;
+  const subject = wakeSubject(e);
   const sha = shaFree ? null : e.sha ?? null;
   const version = h16([e.kind ?? null, e.comment_id ?? null, uniq(e.ask_ids ?? []), e.state ?? null]).slice(0, 16);
   return { key: h16([b, subject, sha, task, version]), bot: b, subject, sha, trigger: task, version };

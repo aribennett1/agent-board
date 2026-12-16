@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { lifecycle } from './telemetry-flow.ts';
 import { fileURLToPath } from 'node:url';
 import type { DeliverOpts } from './deliver.ts';
-import { etTime, makeBotSend, NOTICE_TAIL, SHA_FREE_KINDS, wakeBot, withWake, type WakeEntry } from './bot-wake.ts';
+import { etTime, forgetWakeState, makeBotSend, NOTICE_TAIL, SHA_FREE_KINDS, wakeBot, wakeSubject, withWake, type WakeEntry } from './bot-wake.ts';
 import { blockerPlaceholderId, closeBlockerPlaceholder, supersedeOlderBlockerPlaceholders, commentCovered, commentIdOf, commentKey, ensureBlockerPlaceholder, ensurePlaceholder, namesComment, placeholderIdFor } from './pr-comment-card.ts';
 import { commentHasProof, commentProofAfter, endTarget, type WakeTargetRow } from './rewake.ts';
 import { recordCompletion } from './completion.ts';
@@ -615,6 +615,12 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
           continue;
         }
         const row = db.prepare('SELECT sent_at, delivery FROM pr_watch_seen WHERE pr = ? AND kind = ? AND ext_id = ?').get(key, f.kind, f.ext_id) as { sent_at: string | null; delivery: string | null };
+        if (row.delivery === 'cancelled' && isBlockerKind(f.kind)) {
+          // Back after clearGoneBlockers (e.g. a PR's assigned reviewers dropped below what the gate needs): a new episode, so it wakes again.
+          db.prepare('UPDATE pr_watch_seen SET sent_at = NULL, delivery = NULL WHERE pr = ? AND kind = ? AND ext_id = ?').run(key, f.kind, f.ext_id);
+          row.sent_at = null;
+          if (hasBlockerCard(f.kind) && !deps.dryRun) ensureBlockerPlaceholder(db, blockerRef(ref.repo, ref.number, info.get(key)!.link, f), now);
+        }
         if (!row.sent_at) {
           db.prepare('UPDATE pr_watch_seen SET detail = ? WHERE pr = ? AND kind = ? AND ext_id = ?').run(detail, key, f.kind, f.ext_id);
           item('retry');
@@ -960,6 +966,9 @@ function clearGoneBlockers(db: DatabaseSync, pr: string, present: Set<string>, a
   tx(db, () => {
     const upd = db.prepare("UPDATE pr_watch_seen SET sent_at = ?, delivery = 'cancelled' WHERE pr = ? AND kind = ? AND ext_id = ? AND sent_at IS NULL");
     for (const r of gone) upd.run(at, pr, r.kind, r.ext_id);
+    // A blocker that was already sent is labelled too, so pr-watch can tell it coming back from one that was handled.
+    const label = db.prepare("UPDATE pr_watch_seen SET delivery = 'cancelled' WHERE pr = ? AND kind = ? AND ext_id = ? AND sent_at IS NOT NULL");
+    for (const r of gone) if (isBlockerKind(r.kind)) label.run(pr, r.kind, r.ext_id);
   });
   const waiting = db.prepare("SELECT key, kind, bot, item_key, pr, label, link, ask_ids, woken_at, retries, notification_id, wake_kind, item_kind, item_ref, comment_id, branch_sha_at_wake FROM wake_targets WHERE state = 'waiting' AND kind = 'pr' AND pr = ? AND bot = 'Engineer'").all(pr) as WakeTargetRow[];
   for (const r of gone) {
@@ -970,6 +979,8 @@ function clearGoneBlockers(db: DatabaseSync, pr: string, present: Set<string>, a
     if (r.kind === 'failed_check' && [...present].some((k) => k.startsWith('failed_check\n') && k.endsWith(`:${d.check ?? r.snippet}`))) continue;
     const t = waiting.find((w) => w.item_key === itemKey || w.item_key === legacyKey);
     if (t) endTarget(db, t, 'closed', at);
+    // The last blocker of its kind is gone (not just an older head's): its return is a new episode, so forget the wake already delivered for it.
+    if (isBlockerKind(r.kind) && ![...present].some((k) => k.startsWith(r.kind + '\n'))) forgetWakeState(db, 'Engineer', wakeSubject({ kind: r.kind, pr, key: itemKey }));
     if (r.sent_at && hasBlockerCard(r.kind as Kind)) closeBlockerPlaceholder(db, blockerPlaceholderId(blockerRef(repo, num, '', { kind: r.kind as Kind, ext_id: r.ext_id, url: r.url ?? '', snippet: r.snippet, sha: d.sha, check: d.check })), now);
   }
 }

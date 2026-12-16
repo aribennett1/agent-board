@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { gateOf, parseReviewGate } from '../src/review-gate.ts';
+import { assignedReviewers, gateOf, needsMoreReviewers, parseReviewGate } from '../src/review-gate.ts';
 
 const sample = (n: number) => readFileSync(new URL(`./fixtures/review-gate/rows-backend-${n}.md`, import.meta.url), 'utf8');
 
@@ -49,4 +49,20 @@ test('gateOf takes the github-actions comment and ignores a human quoting it', (
   const g = gateOf([{ author: { login: 'someone' }, body: sample(2115) }, { author: { login: 'github-actions' }, body: sample(2122) }]);
   assert.equal(g?.sha, 'c3ac645');
   assert.equal(gateOf([{ author: { login: 'someone' }, body: sample(2115) }]), null);
+});
+
+test('assignedReviewers: asked plus approved, never the author, from the gh CLI shape and the GraphQL shape', () => {
+  const cli = { author: { login: 'eric' }, reviewRequests: [{ login: 'a' }, { login: 'eric' }], latestReviews: [{ state: 'APPROVED', author: { login: 'b' } }, { state: 'COMMENTED', author: { login: 'c' } }] };
+  const gql = { author: { login: 'eric' }, reviewRequests: { nodes: [{ requestedReviewer: { login: 'a' } }, { requestedReviewer: {} }] }, latestReviews: { nodes: [{ state: 'APPROVED', author: { login: 'a' } }, { state: 'APPROVED', author: { login: 'b' } }] } };
+  assert.deepEqual(assignedReviewers(cli), ['a', 'b']);
+  assert.deepEqual(assignedReviewers(gql), ['a', 'b']);
+});
+
+test('needsMoreReviewers: fewer assigned than the gate needs, or an unmet required approver unassigned; no reviewer data wakes as before', () => {
+  const g = parseReviewGate(sample(2104))!; // tier 3, needs 3 including zedatrix
+  const pr = (...l: string[]) => ({ reviewRequests: { nodes: l.map((x) => ({ requestedReviewer: { login: x } })) } });
+  assert.equal(needsMoreReviewers(g, pr('abucurows', 'vladutdb')), true);
+  assert.equal(needsMoreReviewers(g, pr('abucurows', 'vladutdb', 'alexmglover')), true, 'zedatrix is required and not assigned');
+  assert.equal(needsMoreReviewers(g, pr('abucurows', 'vladutdb', 'Zedatrix')), false);
+  assert.equal(needsMoreReviewers(g, {}), true);
 });

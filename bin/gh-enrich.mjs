@@ -29,10 +29,12 @@ function gh(args) {
 }
 
 const PR_QUERY = `query($o:String!,$r:String!,$n:Int!,$head:String!){repository(owner:$o,name:$r){pullRequest(number:$n){
-reviewDecision headRefOid additions deletions url isDraft title number mergeable updatedAt baseRefName baseRefOid headRefName
+reviewDecision author{login} headRefOid additions deletions url isDraft title number mergeable updatedAt baseRefName baseRefOid headRefName
 baseRef { compare(headRef: $head) { behindBy } }
 files(first:100){nodes{path additions deletions}}
 reviews(last:100){nodes{author{login __typename} state submittedAt url body}}
+reviewRequests(first:20){nodes{requestedReviewer{... on User{login}}}}
+latestReviews(first:20){nodes{state author{login}}}
 reviewThreads(first:100){nodes{isResolved isOutdated path line originalLine comments(first:100){nodes{author{login __typename} body url createdAt}}}}
 comments(first:100){nodes{author{login __typename} body url createdAt}}
 commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){nodes{__typename ... on CheckRun{name conclusion status startedAt detailsUrl} ... on StatusContext{context state targetUrl}}}}}}}

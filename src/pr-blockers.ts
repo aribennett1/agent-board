@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { gateOf, withStale } from './review-gate.ts';
+import { gateOf, needsMoreReviewers, withStale } from './review-gate.ts';
 import { DEFAULT_BRANCHES, PR_STALLED_AFTER_MS, readyChoice } from './my-pr-status.ts';
 import { tiedCardsOf } from './my-pr-inputs.ts';
 
@@ -11,7 +11,9 @@ import { tiedCardsOf } from './my-pr-inputs.ts';
 //                      "Merge conflicts with the base branch" (src/my-pr-status.ts) and the review-gate matrix (ui/src/gateItems.ts).
 //   base_behind        the head is behind its own base branch (baseRef.compare behindBy > 0). FYI only: the scheduled dev-merge loop
 //                      (ops/dev-merge-loop.sh, 7 AM ET Sunday to Friday) merges the base in, so it rides a wake and never wakes alone.
-//   missing_approvals  the rows-backend Review gate comment still lists human approvals as missing (src/review-gate.ts parse).
+//   missing_approvals  the rows-backend Review gate comment still lists human approvals as missing (src/review-gate.ts parse) AND the PR has fewer
+//                      people assigned (requested plus approved) than the gate needs. With enough assigned the PR waits on its reviewers: no blocker, so
+//                      no wake, no reminders (its wake target is closed as gone), and it returns, with a fresh wake, if the assigned drop below the need.
 //   resolved_unfixed   a resolved review thread opened by someone else, whose commented lines did not change (not outdated) and that has
 //                      no reply: resolved without a fix or a reason (lesson resolved-bugbot-needs-a-fix).
 //   stuck_draft        a draft with no GitHub activity for a day, not kept a draft by Eric's own choice on a card, and not stacked on
@@ -72,7 +74,7 @@ export function githubBlockers(data: Json, repo: string, n: number): Blocker[] {
     const g = g0 ? withStale(g0, sha) : null;
     if (g && !g.met) {
       const missing = g.items.filter((i) => !i.ok && (i.kind === 'approvals' || i.kind === 'required'));
-      if (missing.length) {
+      if (missing.length && needsMoreReviewers(g, data)) {
         const stale = g.stale ? GATE_STALE_NOTE : '';
         out.push({ kind: 'missing_approvals', ext_id: `${sha}:missing_approvals`, snippet: `review gate (Tier ${g.tier}): ${missing.map((i) => i.text.replace(/`/g, '')).join('; ')}${stale}`, url: link, path: null, line: null });
       }

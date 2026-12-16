@@ -88,6 +88,31 @@ export function gateOf(comments: { author?: { login?: string } | null; body?: st
   return null;
 }
 
+type Json = Record<string, any>;
+const listOf = (x: unknown): Json[] => (Array.isArray(x) ? x : (x as Json | null | undefined)?.nodes ?? []);
+
+/**
+ * Who is assigned to a PR: asked (reviewRequests) plus approved (latestReviews APPROVED), never its author. Takes both shapes: gh pr view
+ * gives arrays, the GraphQL read (bin/gh-enrich.mjs) gives { nodes } with the login under requestedReviewer / author.
+ */
+export function assignedReviewers(pr: Json): string[] {
+  const author = String(pr?.author?.login ?? '');
+  const asked = listOf(pr?.reviewRequests).map((r) => String(r?.login ?? r?.requestedReviewer?.login ?? '')).filter(Boolean);
+  const approved = listOf(pr?.latestReviews).filter((r) => r?.state === 'APPROVED').map((r) => String(r?.author?.login ?? '')).filter(Boolean);
+  return [...new Set([...asked, ...approved])].filter((l) => l !== author);
+}
+
+/**
+ * True when the PR has fewer people assigned than the gate needs, or an unmet required approver is not among them: only then can Engineer
+ * fix a missing_approvals blocker (assign more). Otherwise it waits on the reviewers. No reviewer data on the PR reads as true (wake, as before).
+ */
+export function needsMoreReviewers(g: ReviewGate, pr: Json): boolean {
+  if (pr?.reviewRequests === undefined && pr?.latestReviews === undefined) return true;
+  const assigned = assignedReviewers(pr).map((l) => l.toLowerCase());
+  const unmetRequired = g.items.filter((i) => !i.ok && i.kind === 'required').flatMap((i) => i.who ?? []);
+  return assigned.length < g.need || unmetRequired.some((l) => !assigned.includes(l.toLowerCase()));
+}
+
 /** The gate flagged stale when the PR head (full sha) is not the short commit it was evaluated at. No sha on the comment: not flagged. */
 export const withStale = (g: ReviewGate, head: string | null | undefined): ReviewGate =>
   g.sha && head && !head.toLowerCase().startsWith(g.sha.toLowerCase()) ? { ...g, stale: true } : g;
