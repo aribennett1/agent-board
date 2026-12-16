@@ -112,7 +112,11 @@ try {
       // No Engineer wake: the ledger reads the exit code (10 = conflict) and dispatches Engineer with --resolve itself.
       const only = flags.only;
       if (only && !all.some((p) => p.headRefName === only)) fail(`--only ${only}: no open PR by ${authors.join(', ')} has that branch`);
-      const prs = only ? all.filter((p) => p.headRefName === only) : all;
+      // A PR labeled Not Ready For Tests gets no merge and no push (Eric, Dec 16 2026 11:18 AM ET): it is left out and a skip line says so.
+      const held = (only ? all.filter((p) => p.headRefName === only) : all).filter((p) => p.notReady);
+      for (const p of held) console.log(`${p.headRefName}: skipped, Not Ready For Tests label, nothing merged or pushed`);
+      if (only && held.length) { process.exitCode = devMergeExit('skipped'); break; }
+      const prs = (only ? all.filter((p) => p.headRefName === only) : all).filter((p) => !p.notReady);
       const branches = prs.map((p) => p.headRefName);
       const bases = Object.fromEntries(prs.map((p) => [p.headRefName, p.baseRefName]));
       if (flags['dry-run']) {

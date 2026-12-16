@@ -1,0 +1,26 @@
+import type { DatabaseSync } from 'node:sqlite';
+
+// Eric's label for a PR that another PR blocks (a draft, or a stack not based on dev), Dec 16 2026 11:18 AM ET: "Do not work on any PR with that label.
+// Make no pushes to it ... I'm trying to not make churn for the CI for any PRs that are not actually ready to go." GitHub's name is "Not Ready For Tests" plus an
+// emoji, so it is matched by its words. pr-watch reads the label from each PR's data (bin/gh-enrich.mjs) and keeps the labeled PRs in pr_watch_meta, which the
+// work ledger, pr-watch's sends and wakeBot (src/bot-wake.ts) all read, so one place decides. Eric's own answers and nudges are never held.
+
+type Json = Record<string, any>;
+export const NOT_READY_LABEL = /^not ready for tests\b/i;
+
+/** The label's name on a PR (GraphQL { nodes } or a plain list), or null. */
+export const notReadyLabelOf = (data: Json): string | null =>
+  ((data?.labels?.nodes ?? data?.labels ?? []) as Json[]).map((l) => String(l?.name ?? '')).find((n) => NOT_READY_LABEL.test(n)) ?? null;
+
+const metaKey = (pr: string) => 'not_ready:' + pr.replace(/^.*\//, '');
+
+/** Remember (or forget) that a PR ("repo#n") carries the label. */
+export function noteNotReady(db: DatabaseSync, pr: string, labeled: boolean): void {
+  if (labeled) db.prepare('INSERT INTO pr_watch_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING').run(metaKey(pr), new Date().toISOString());
+  else db.prepare('DELETE FROM pr_watch_meta WHERE key = ?').run(metaKey(pr));
+}
+
+/** True while the PR ("repo#n", with or without the owner) carries the label. */
+export function isNotReady(db: DatabaseSync | null | undefined, pr: string | null | undefined): boolean {
+  try { return !!db && !!pr && !!db.prepare('SELECT 1 FROM pr_watch_meta WHERE key = ?').get(metaKey(pr)); } catch { return false; } // no pr-watch tables: nothing is labeled
+}

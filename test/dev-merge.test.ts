@@ -464,3 +464,13 @@ esac
   assert.doesNotMatch(one, /eric-root/);
   assert.match(one, /zach-b/);
 });
+
+test('openPrs marks a PR labeled Not Ready For Tests, in any case and with the emoji', async () => {
+  const gh: GhRead = async () => JSON.stringify([
+    { headRefName: 'a', baseRefName: 'dev', labels: [{ name: 'Ready For Review! 🥳' }] },
+    { headRefName: 'b', baseRefName: 'a', labels: [{ name: 'Not Ready For Tests 🚧' }] },
+    { headRefName: 'c', baseRefName: 'dev' },
+  ]);
+  const prs = await openPrs('ROWSHR/rows-backend', ['aribennett1'], gh);
+  assert.deepEqual(prs.map((p) => [p.headRefName, p.notReady]), [['a', false], ['b', true], ['c', false]]);
+});

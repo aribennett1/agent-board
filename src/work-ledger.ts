@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { emit } from './telemetry.ts';
+import { recordActivity } from './activity.ts';
 import { onWorkTransition, ciChecks } from './telemetry-flow.ts';
 import { lastAbCallAt, lastAbCallForPr, BUSY_WINDOW_MS } from './bot-activity.ts';
 import { wakeBot, NOTICE_TAIL, etTime, type WakeEntry } from './bot-wake.ts';
@@ -18,9 +19,10 @@ import { DEFAULT_BRANCHES } from './my-pr-status.ts';
 import { baseWithTip, isConflicting } from './pr-blockers.ts';
 import { ghRun } from './gh.ts';
 import { defaultJobs, JOB_MAX_MS, type Job, type JobRunner } from './work-jobs.ts';
-import { afterReady, requestTierReviewers } from './pr-ready-steps.ts';
+import { afterReady, removeNotReadyLabel, requestTierReviewers } from './pr-ready-steps.ts';
 import { phpCheckActiveBranches } from './php-check-queue.ts';
-import { makeRewakeSend, tellBotNoCard } from './rewake.ts';
+import { endTarget, makeRewakeSend, tellBotNoCard } from './rewake.ts';
+import { noteNotReady, notReadyLabelOf } from './not-ready.ts';
 import { DEDUPE_MS } from './failure-hook.ts';
 
 // Work ledger: the ONE record of who owns each actionable blocker on a monitored PR until GitHub proves it gone (Eric, Dec 10 2026, t1254u §8–§12).
@@ -362,6 +364,13 @@ const grokSender = (db: DatabaseSync, send?: GrokSend): GrokSend => send ?? (mak
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 const prLink = (pr: string) => `https://github.com/ROWSHR/${pr.replace('#', '/pull/')}`;
 
+/** Wake targets waiting on a labeled PR end as closed (Eric's answers and nudges stay): nothing re-wakes or reminds a bot about it, and they stay out of the stuck counts. */
+export function closeNotReadyTargets(db: DatabaseSync, pr: string, at: string): number {
+  const rows = db.prepare("SELECT key, kind, bot, item_key, label, link, ask_ids, notification_id FROM wake_targets WHERE state = 'waiting' AND kind = 'pr' AND pr = ? AND coalesce(item_kind, '') NOT IN ('answer', 'nudge')").all(pr) as Parameters<typeof endTarget>[1][];
+  for (const t of rows) endTarget(db, t, 'closed', at);
+  return rows.length;
+}
+
 /** The activity-log kind of a work escalation: an owner could not clear items after MAX_DISPATCHES (one line and one Grok Bot wake per set of items). */
 export const ESCALATION_KIND = 'wake.work_escalation';
 const ESCALATION_PREFIX = 'grok-work-escalation-';
@@ -428,6 +437,8 @@ export type PrWorkDeps = {
   /** Annotations of a cancelled check run's job (timeout or not), and its log. */
   cancelAnnotations?: (jobUrl: string) => Promise<string | null>;
   jobLog?: (jobUrl: string) => Promise<string | null>;
+  /** Removes the "Not Ready For Tests" label from a retargeted PR (default: gh pr edit --remove-label). */
+  unlabel?: (repo: string, n: number, label: string) => Promise<boolean>;
   /** pr-watch only: this PR is Eric's own or one he took over (src/pr-watch.ts). */
   ericPr?: boolean;
   /** Rerun one whole run with `gh run rerun <id>` (a cancelled run a passing twin replaced). Resolves to whether GitHub accepted it. */
@@ -546,6 +557,19 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
   const sha = String(data?.headRefOid ?? '') || null;
   const branch = String(data?.headRefName ?? '');
   const quiet = !!deps.dryRun || !!deps.seedPass;
+  // "Not Ready For Tests" (Eric, Dec 16 2026 11:18 AM ET): no push, merge, rerun, Pint fix, ready step or dispatch on a PR another PR blocks, so no CI churn.
+  // A labeled PR that is no longer a draft and is based on dev again (its parent merged) loses the label: it marks drafts and PRs not based on dev.
+  const label = notReadyLabelOf(data);
+  if (label) {
+    const retargeted = !data?.isDraft && DEFAULT_BRANCHES.has(String(data?.baseRefName ?? ''));
+    if (retargeted && !deps.dryRun && await (deps.unlabel ?? removeNotReadyLabel)(ref.repo, ref.number, label).catch(() => false)) {
+      noteNotReady(db, pr, false);
+      recordActivity(db, { kind: 'work.label_removed', category: 'recovery', bot: 'Grok Bot', source: 'script', pr, text: 'Removed "' + label + '" from ' + pr + ': it is no longer a draft and its base is ' + data.baseRefName + ' again. It is handled like any PR now. ' + NOTICE_TAIL, data: { pr, label, base: data.baseRefName }, at });
+    } else {
+      if (!deps.dryRun) { noteNotReady(db, pr, true); closeNotReadyTargets(db, pr, at); }
+      return out;
+    }
+  }
   const ci = ciState(data);
   const contexts = contextsOf(data);
   ciChecks(pr, sha, contexts); // flow telemetry: ci_begins / ci_completes once per check and sha; never throws

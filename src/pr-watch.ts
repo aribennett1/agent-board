@@ -22,6 +22,7 @@ import { checksRunning, CI_HOLD_CAP_MS, contextsOf, failedAtHead, isPassed } fro
 import { flushDeferredDispatches, reconcilePrWork, workDue, type Due, type PrWorkDeps } from './work-ledger.ts';
 import { qaRecordsOf } from './feed.ts';
 import { draftHeld } from './pr-blockers.ts';
+import { isNotReady, noteNotReady, notReadyLabelOf } from './not-ready.ts';
 import { rerequestChangesReviewers } from './rereview.ts';
 import type { ThreadGh } from './review-threads.ts';
 export { checksRunning };
@@ -545,6 +546,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
     }
     if (!data) { result.failed++; continue; }
     const draft = !!data.isDraft;
+    if (!deps.dryRun) noteNotReady(db, key, !!notReadyLabelOf(data)); // a labeled PR sends nothing (src/not-ready.ts); reconcilePrWork lifts the label from a retargeted one
     (changed as Partial<PrGate> | undefined)?.note?.(key, data.headRefOid ? String(data.headRefOid) : null);
     info.set(key, { link: String(data.url ?? `https://github.com/ROWSHR/${ref.repo}/pull/${ref.number}`), title: data.title ? String(data.title) : undefined, draft, sha: data.headRefOid ? String(data.headRefOid) : null });
     // What GraphQL's page limits may have dropped; GraphQL's own copy of an event wins.
@@ -687,8 +689,8 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
   // Revalidate before dispatch: an event on a PR that is no longer in the open list (closed or merged) is never sent.
   const openPrs = new Set(prs.map((r) => `${r.repo}#${r.number}`));
   const allPending = db.prepare('SELECT pr, kind, ext_id, author, url, snippet, detail FROM pr_watch_seen WHERE sent_at IS NULL ORDER BY first_seen, rowid').all() as Row[];
-  const pending = allPending.filter((r) => openPrs.has(r.pr));
-  result.cancelled = allPending.length - pending.length;
+  const pending = allPending.filter((r) => openPrs.has(r.pr) && !isNotReady(db, r.pr)); // a labeled PR's rows wait, unsent, until the label is gone
+  result.cancelled = allPending.filter((r) => !openPrs.has(r.pr)).length;
   // Only a trustworthy list (not empty, not truncated at MAX_PRS) is allowed to retire rows for good, so a gh glitch never loses events.
   // Only Engineer's PR targets: QA's follow PRs by other authors, which are never in this list.
   if (prs.length > 0 && prs.length < MAX_PRS && !partialLists.has(prs) && !deps.dryRun) {

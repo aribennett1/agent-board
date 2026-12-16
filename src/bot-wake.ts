@@ -10,6 +10,7 @@ import { wakeHeader, withWake, type WakeItem, type WakeKind } from './wake-kind.
 import { slimPayload } from './context.ts';
 import { hasWakeLink, pausedBot } from './routing.ts';
 import { isHttpRef, isItemKey, unprovableReason } from './item-keys.ts';
+import { isNotReady } from './not-ready.ts';
 import { wakeKeyEvent } from './telemetry-board.ts';
 import { wakeSent } from './telemetry-flow.ts';
 
@@ -255,6 +256,12 @@ export type WakeBotArgs<P> = Omit<WakeAttempt<P>, 'targets' | 'kind' | 'payload'
  * Throws only when the board DB cannot record the wake (see sendWake); returns whether the webhook accepted it.
  */
 export async function wakeBot<P extends Record<string, any>>(a: WakeBotArgs<P>): Promise<boolean> {
+  // A PR labeled "Not Ready For Tests" wakes no bot (Eric, Dec 16 2026 11:18 AM ET); only his own nudge goes through. Its items stay as they are and wake once the label is gone.
+  if (a.task !== 'board-nudge' && a.items.some((e) => isNotReady(a.db, e.pr))) {
+    a = { ...a, items: a.items.filter((e) => !isNotReady(a.db, e.pr)) };
+    console.log(a.task + ': items on "Not Ready For Tests" PRs are not woken for');
+    if (!a.items.length) return false;
+  }
   // Also untracked wakes (track: false): wake-pickup minted `pickup:` and `not-picked-up:` keys that ab say --ref refused (card eggbot-bots-pickup-item-keys).
   {
     const bad = new Set(a.items.map((e) => e.key).filter((k) => /^[a-z][a-z0-9_-]*:/.test(k) && !isItemKey(k) && !isHttpRef(k)));

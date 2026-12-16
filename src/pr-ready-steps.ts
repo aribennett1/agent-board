@@ -43,6 +43,10 @@ export function planReviewers(pr: Json, config: Json | null, rand: () => number 
 export type ReadyGh = (args: string[], what: string) => Promise<string>;
 const defaultGh: ReadyGh = (args, what) => ghRun(args, 'pr-ready-steps', what);
 
+/** A labeled PR whose parent merged (no longer a draft, based on dev again) loses the "Not Ready For Tests" label: the same ghRun path as the ready label. */
+export const removeNotReadyLabel = (repo: string, n: number, label: string, gh: ReadyGh = defaultGh): Promise<boolean> =>
+  gh(['pr', 'edit', String(n), '--repo', 'ROWSHR/' + repo, '--remove-label', label], 'unlabel').then(() => true, () => false);
+
 /** Step 1: auto-merge and the label. Each part reported; a failure of one does not skip the other. */
 export async function afterReady(repo: string, n: number, gh: ReadyGh = defaultGh): Promise<{ autoMerge: boolean; label: boolean }> {
   const full = `ROWSHR/${repo}`;

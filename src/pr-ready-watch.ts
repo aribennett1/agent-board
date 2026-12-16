@@ -8,6 +8,7 @@ import { reportFailure } from './failure-hook.ts';
 import { errText, ghRun, startPoller } from './gh.ts';
 import { DEFAULT_BRANCHES } from './my-pr-status.ts';
 import { prAuthors } from './pr-authors.ts';
+import { isNotReady } from './not-ready.ts';
 
 // Wakes QA (event pr.ready_check) when one of Eric's draft PRs may be ready for review now: his own and the ones he took over (src/pr-authors.json).
 // Eric's rule (Nov 28 and Dec 2 2026, QA's profile): QA marks his clean drafts ready; a draft that fails QA gives him a card. Nothing woke QA when a draft's
@@ -129,7 +130,7 @@ export async function runPrReadyWatch(db: DatabaseSync | null, deps: ReadyDeps):
   for (const p of drafts) {
     const n = Number(p.number), head = String(p.headRefOid), base = String(p.baseRefName ?? '');
     const woke = (reason: ReadyReason, detail: string | null) => {
-      if (done.has(`${n}:${head}:${reason}`)) return;
+      if (done.has(`${n}:${head}:${reason}`) || isNotReady(db, `${repoName}#${n}`)) return; // a PR labeled Not Ready For Tests wakes nobody
       result.woke.push({ number: n, url: String(p.url), title: String(p.title ?? ''), head_sha: head, base, author: String(p.author?.login ?? ''), mergeable: p.mergeable ?? null, reason, detail });
     };
     const stacked = !!base && !DEFAULT_BRANCHES.has(base);
