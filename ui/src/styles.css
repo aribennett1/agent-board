@@ -3953,5 +3953,6 @@ a.wb-car:hover { background: color-mix(in srgb, var(--car) 24%, transparent); }
 .gh-writes-chip .ghw-switch:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 .gh-writes-chip .ghw-knob { position: absolute; top: 1.5px; left: 2px; width: 10px; height: 10px; border-radius: 50%; background: currentColor; transition: transform .15s; }
 .gh-writes-chip .ghw-switch[aria-checked="true"] .ghw-knob { transform: translateX(13px); background: var(--fill-none); }
+/* Orange when paused (Eric, Dec 16 2026 3:39 PM ET: "Orange when paused"); writes flowing is the quiet neutral chip. */
 .gh-writes-chip.ghw-off { background: #b45309; color: var(--on-color); }
 .gh-writes-chip.ghw-on { background: var(--fill-none); color: var(--on-color); opacity: .8; }
