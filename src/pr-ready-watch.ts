@@ -8,7 +8,7 @@ import { reportFailure } from './failure-hook.ts';
 import { errText, ghRun, startPoller } from './gh.ts';
 import { DEFAULT_BRANCHES } from './my-pr-status.ts';
 import { prAuthors } from './pr-authors.ts';
-import { handsOffReason, isNotReady } from './not-ready.ts';
+import { handsOffNow } from './not-ready.ts';
 import { emit } from './telemetry.ts';
 import { TICKET_RE } from './ticket-links.ts';
 
@@ -149,7 +149,7 @@ export async function runPrReadyWatch(db: DatabaseSync | null, deps: ReadyDeps):
   for (const p of drafts) {
     const n = Number(p.number), head = String(p.headRefOid), base = String(p.baseRefName ?? '');
     const woke = (reason: ReadyReason, detail: string | null) => {
-      if (done.has(`${n}:${head}:${reason}`) || isNotReady(db, `${repoName}#${n}`) || handsOffReason(p)) return; // a PR labeled Not Ready For Tests, a draft, or one not based on dev wakes nobody (Eric, Dec 17 2026 2:57 PM ET)
+      if (done.has(`${n}:${head}:${reason}`) || handsOffNow(db, `${repoName}#${n}`, p)) return; // a PR not based on dev wakes nobody; a draft on dev does, label or not (Eric, Dec 17 2026 3:24 PM ET)
       result.woke.push({ number: n, url: String(p.url), title: String(p.title ?? ''), head_sha: head, base, author: String(p.author?.login ?? ''), mergeable: p.mergeable ?? null, reason, detail });
     };
     const stacked = !!base && !DEFAULT_BRANCHES.has(base);

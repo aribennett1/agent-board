@@ -564,19 +564,22 @@ export function draftPrerequisites(data: Json, qa: { sha: string; verdict: strin
 
 const LABEL_RETRY_MS = 30 * 60_000;
 /**
- * Puts "Not Ready For Tests 🚧" on a hands-off PR. While GitHub writes are paused the hooks hold it, so nothing is tried (the PR is already marked and denied
- * locally); the label goes on once writes are on. Tried at most every 30 minutes whatever the result, so a held or failing add never repeats each poll;
- * one activity line, only when it lands.
+ * Puts "Not Ready For Tests 🚧" on a PR not based on dev, or lifts it from one based on dev (src/not-ready.ts handsOffReason). While GitHub writes are paused
+ * the hooks would hold it, so nothing is tried (the board's own state already follows the base); it happens once writes are on. Tried at most every 30
+ * minutes whatever the result, so a held or failing call never repeats each poll; one activity line, only when it lands.
  */
-async function labelHandsOff(db: DatabaseSync, ref: { repo: string; number: number }, why: 'draft' | 'not_dev', data: Json, deps: PrWorkDeps, now: Date): Promise<boolean> {
+async function labelStep(db: DatabaseSync, ref: { repo: string; number: number }, step: 'add' | 'remove', label: string, data: Json, deps: PrWorkDeps, now: Date): Promise<boolean> {
   if (!readGithubWrites().on) return false;
-  const key = 'not_ready_label_try:' + ref.number;
+  const key = 'not_ready_label_' + step + ':' + ref.number;
   const last = (db.prepare('SELECT value FROM pr_watch_meta WHERE key = ?').get(key) as { value: string } | undefined)?.value;
   if (last && now.getTime() - Date.parse(last) < LABEL_RETRY_MS) return false;
   db.prepare('INSERT INTO pr_watch_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, now.toISOString());
-  if (!await (deps.addLabel ?? addNotReadyLabel)(ref.repo, ref.number).catch(() => false)) return false;
-  const pr = `${ref.repo}#${ref.number}`;
-  recordActivity(db, { kind: 'work.label_added', category: 'recovery', bot: 'Grok Bot', source: 'script', pr, text: 'Added "' + NOT_READY_LABEL_NAME + '" to ' + pr + ': ' + (why === 'draft' ? 'it is a draft' : 'its base is ' + data?.baseRefName + ', not dev') + '. Nothing is pushed, merged, rerun or woken on it until it is ready and based on dev.', data: { pr, why, base: data?.baseRefName ?? null }, at: now.toISOString() });
+  const ok = step === 'add' ? await (deps.addLabel ?? addNotReadyLabel)(ref.repo, ref.number).catch(() => false) : await (deps.unlabel ?? removeNotReadyLabel)(ref.repo, ref.number, label).catch(() => false);
+  if (!ok) return false;
+  const pr = `${ref.repo}#${ref.number}`, base = data?.baseRefName ?? null;
+  recordActivity(db, step === 'add'
+    ? { kind: 'work.label_added', category: 'recovery', bot: 'Grok Bot', source: 'script', pr, text: 'Added "' + label + '" to ' + pr + ': its base is ' + base + ', not dev. Nothing is pushed, merged, rerun or woken on it until it is based on dev.', data: { pr, label, base }, at: now.toISOString() }
+    : { kind: 'work.label_removed', category: 'recovery', bot: 'Grok Bot', source: 'script', pr, text: 'Removed "' + label + '" from ' + pr + ': its base is ' + base + (data?.isDraft ? ' (still a draft)' : '') + '. It is handled like any PR now. ' + NOTICE_TAIL, data: { pr, label, base }, at: now.toISOString() });
   return true;
 }
 
@@ -591,29 +594,22 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
   const sha = String(data?.headRefOid ?? '') || null;
   const branch = String(data?.headRefName ?? '');
   const quiet = !!deps.dryRun || !!deps.seedPass;
-  // "Not Ready For Tests" (Eric, Dec 16 2026 11:18 AM ET): no push, merge, rerun, Pint fix, ready step or dispatch on a PR another PR blocks, so no CI churn.
-  // Eric, Dec 17 2026 2:57 PM ET ("the board should add that label to draft or not targeting dev"): a draft, or a PR whose base is not dev, is hands-off with or
-  // without the label and with the writes switch on or off: the board marks it, closes what waits on it and puts the label on. A labeled PR that is no longer a
-  // draft and is based on dev again (its parent merged) loses the label and is handled like any PR.
+  // Hands-off (Eric, Dec 16 2026 11:18 AM ET; Dec 17 2:57 and 3:24 PM ET, src/not-ready.ts handsOffReason): a PR not based on dev, draft or not, gets no push,
+  // merge, rerun, Pint fix, ready step or dispatch, so no CI churn; the board marks it, closes what waits on it, denies it to the hooks and adds the label.
+  // A PR based on dev, draft or not, is worked whatever the label says (a draft goes through the draft review and mark-ready steps), and loses the label.
   const label = notReadyLabelOf(data);
   const handsOff = handsOffReason(data);
   if (handsOff) {
     if (!deps.dryRun) {
       noteNotReady(db, pr, true, data?.headRefName); closeNotReadyTargets(db, pr, at); syncNotReadyAccess(db);
-      if (!label) await labelHandsOff(db, ref, handsOff, data, deps, now);
+      if (!label && handsOff === 'not_dev') await labelStep(db, ref, 'add', NOT_READY_LABEL_NAME, data, deps, now);
     }
     return out;
   }
-  if (label) {
-    const retargeted = !data?.isDraft && DEFAULT_BRANCHES.has(String(data?.baseRefName ?? ''));
-    if (retargeted && !deps.dryRun && await (deps.unlabel ?? removeNotReadyLabel)(ref.repo, ref.number, label).catch(() => false)) {
-      noteNotReady(db, pr, false);
-      syncNotReadyAccess(db);
-      recordActivity(db, { kind: 'work.label_removed', category: 'recovery', bot: 'Grok Bot', source: 'script', pr, text: 'Removed "' + label + '" from ' + pr + ': it is no longer a draft and its base is ' + data.baseRefName + ' again. It is handled like any PR now. ' + NOTICE_TAIL, data: { pr, label, base: data.baseRefName }, at });
-    } else {
-      if (!deps.dryRun) { noteNotReady(db, pr, true, data?.headRefName); closeNotReadyTargets(db, pr, at); }
-      return out;
-    }
+  if (label && !deps.dryRun) {
+    noteNotReady(db, pr, false); // pr-watch already cleared it; a direct call clears it here
+    syncNotReadyAccess(db);
+    await labelStep(db, ref, 'remove', label, data, deps, now);
   }
   const ci = ciState(data);
   const contexts = contextsOf(data);

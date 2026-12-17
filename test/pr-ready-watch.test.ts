@@ -2,7 +2,6 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { open } from '../src/db.ts';
 import { loadReviewPushConfig } from '../src/config.ts';
-import { withoutHandsOff } from './hands-off-off.ts';
 import { checksGreen, runPrReadyWatch, type ReadyPayload } from '../src/pr-ready-watch.ts';
 
 type Json = Record<string, any>;
@@ -34,7 +33,7 @@ function setup() {
   return {
     db, sent, calls, open_, merged, byHead,
     deliverOk: (v: boolean | ((p: ReadyPayload) => boolean)) => void (ok = v),
-    run: (real = false) => (real ? runPrReadyWatch(db, { gh, send, now: () => NOW, config: cfg }) : withoutHandsOff(() => runPrReadyWatch(db, { gh, send, now: () => NOW, config: cfg }))), // real: the board's own rule (a draft wakes nobody); the rest test the watch's own logic
+    run: () => runPrReadyWatch(db, { gh, send, now: () => NOW, config: cfg }),
     seen: () => db.prepare('SELECT pr, head_sha, reason, detail FROM pr_ready_seen ORDER BY pr, reason').all().map((r) => ({ ...r })) as Json[],
   };
 }
@@ -174,7 +173,7 @@ test('a failed lookup or listing wakes no one and leaves the ledger alone; a fai
 test('a dry run reads and reports but writes nothing and sends nothing', async () => {
   const e = setup();
   e.open_.aribennett1 = [draft(7, 'abc1234')];
-  const r = await withoutHandsOff(() => runPrReadyWatch(e.db, { gh: async (a) => JSON.stringify(a.includes('merged') || a.includes('zachflower') ? [] : [draft(7, 'abc1234')]), send: async () => { throw new Error('sent'); }, now: () => NOW, config: cfg, dryRun: true }));
+  const r = await runPrReadyWatch(e.db, { gh: async (a) => JSON.stringify(a.includes('merged') || a.includes('zachflower') ? [] : [draft(7, 'abc1234')]), send: async () => { throw new Error('sent'); }, now: () => NOW, config: cfg, dryRun: true });
   assert.equal(r.woke.length, 1);
   assert.deepEqual(e.seen(), []);
   assert.equal((e.db.prepare('SELECT COUNT(*) AS n FROM pr_draft_base').get() as Json).n, 0);
@@ -187,11 +186,10 @@ test('AB_PR_READY_REQUIRED-style override: other required checks are honoured', 
   assert.equal(r.woke.length, 0);
 });
 
-test('a draft, or a PR not based on dev, wakes QA nobody (Eric, Dec 17 2026 2:57 PM ET: hands-off whether or not it is labeled)', async () => {
+test('Eric, Dec 17 2026 3:24 PM ET: a draft based on dev wakes QA on green, even one the board last knew as labeled; a PR not based on dev wakes nobody', async () => {
   const e = setup();
-  e.open_.aribennett1 = [draft(1, 'a1'), draft(2, 'b1', { baseRefName: 'ericb/parent' })];
-  const r = await e.run(true);
-  assert.equal(r.seen, 2);
-  assert.deepEqual(r.woke, []);
-  assert.equal(e.sent.length, 0);
+  e.open_.aribennett1 = [draft(1, 'a1'), draft(2, 'b1', { baseRefName: 'ericb/parent' }), draft(3, 'c1')];
+  e.db.prepare("INSERT INTO pr_watch_meta (key, value) VALUES ('not_ready:rows-backend#3', 'x')").run();
+  const r = await e.run();
+  assert.deepEqual(r.woke.map((p) => [p.number, p.reason]), [[1, 'checks_green'], [3, 'checks_green']]);
 });

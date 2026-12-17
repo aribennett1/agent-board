@@ -13,7 +13,7 @@ import { openPrs } from '../src/dev-merge.ts';
 import { readFileSync } from 'node:fs';
 import { _resetCiPatterns } from '../src/ci-checks.ts';
 
-// Eric, Dec 17 2026 2:57 PM ET: "the board should add that label to draft or not targeting dev" (even with the GitHub writes switch off). Before: a PR labeled "Not Ready For Tests" (a draft, or not based on dev) gets no push, merge, rerun, Pint fix or wake from the board.
+// Eric, Dec 17 2026 2:57 PM ET, then 3:24 PM ET ("ignore the label ... focus on only PRs ... that are not on a stack"): a PR not based on dev is hands-off and labeled; one based on dev, draft or not, is worked and unlabeled. Before: a PR labeled "Not Ready For Tests" (a draft, or not based on dev) gets no push, merge, rerun, Pint fix or wake from the board.
 type Json = Record<string, any>;
 const T0 = Date.parse('2026-12-16T16:30:00.000Z');
 const MIN = 60_000;
@@ -64,15 +64,18 @@ const active = (db: ReturnType<typeof open>, pr: string) => db.prepare("SELECT c
 const lines = (db: ReturnType<typeof open>, kind: string) => db.prepare('SELECT pr, text FROM activity_log WHERE kind = ?').all(kind) as Json[];
 const deny = () => readFileSync(join(dir, 'github-writes-deny'), 'utf8');
 
-test('handsOffReason: a draft, or a base that is not dev; no base is not judged', () => {
-  assert.equal(handsOffReason(prData(1, { draft: true })), 'draft');
+test('handsOffReason: the base decides when it is known (draft or not, label or not); only no base falls back to the label', () => {
+  assert.equal(handsOffReason(prData(1, { draft: true })), null);
+  assert.equal(handsOffReason(prData(1, { draft: true, labels: [LABEL] })), null);
   assert.equal(handsOffReason(prData(1, { base: 'ericb/parent' })), 'not_dev');
+  assert.equal(handsOffReason(prData(1, { base: 'ericb/parent', draft: true })), 'not_dev');
   assert.equal(handsOffReason(prData(1)), null);
   assert.equal(handsOffReason(prData(1, { base: 'main' })), null);
   assert.equal(handsOffReason({ isDraft: false }), null);
+  assert.equal(handsOffReason({ labels: [{ name: LABEL }] }), 'labeled');
 });
 
-for (const [name, opts] of [['a draft', { draft: true }], ['a PR not based on dev', { base: 'ericb/parent' }]] as [string, Json][]) {
+for (const [name, opts] of [['a PR not based on dev', { base: 'ericb/parent' }], ['a draft not based on dev', { base: 'ericb/parent', draft: true }]] as [string, Json][]) {
   test(name + ' with no label, writes ON: marked, label added once, nothing woken or worked, blocked for every write', async () => {
     setWrites(true);
     const data: Record<number, Json> = { 50: prData(50), 51: prData(51) };
@@ -85,7 +88,7 @@ for (const [name, opts] of [['a draft', { draft: true }], ['a PR not based on de
     assert.deepEqual(e.labeled, [50], 'the label is added once, not on every poll');
     const added = lines(e.db, 'work.label_added');
     assert.equal(added.length, 1);
-    assert.match(added[0].text, /Added "Not Ready For Tests 🚧" to rows-backend#50/);
+    assert.match(added[0].text, /Added "Not Ready For Tests 🚧" to rows-backend#50: its base is ericb\/parent, not dev/);
     assert.equal(e.sent.filter((p) => JSON.stringify(p).includes('rows-backend#50') || JSON.stringify(p).includes('/pull/50')).length, 0, 'no wake for the hands-off PR');
     assert.equal(e.sent.some((p) => JSON.stringify(p).includes('/pull/51')), true, 'the normal PR next to it is still woken');
     assert.deepEqual(e.reruns, []);
@@ -100,29 +103,39 @@ for (const [name, opts] of [['a draft', { draft: true }], ['a PR not based on de
     data[50] = prData(50, { ...opts, labels: [LABEL] });
     await e.run(90 * MIN);
     assert.deepEqual(e.labeled, [50]);
+    // Its parent merges and GitHub retargets it to dev: worked at once, the label comes off (a draft too).
+    data[50] = prData(50, { draft: !!opts.draft, labels: [LABEL] });
+    await e.run(95 * MIN);
+    assert.equal(isNotReady(e.db, 'rows-backend#50'), false);
+    assert.deepEqual(e.unlabeled, ['50 ' + LABEL]);
+    assert.doesNotMatch(deny(), /^50$/m);
+    assert.equal(writesOpenFor(e.db, 'rows-backend#50'), true);
   });
 }
 
-test('writes OFF: a draft is still marked and denied here at once, no label add is tried (held); it goes on once writes are on', async () => {
+test('writes OFF: a stacked PR is still marked and denied here at once, no label call is tried (held); it goes on once writes are on', async () => {
   setWrites(false, '52');
-  const data: Record<number, Json> = { 52: prData(52, { draft: true }) };
+  const data: Record<number, Json> = { 52: prData(52, { draft: true, base: 'ericb/parent' }), 57: prData(57, { draft: true, labels: [LABEL] }) };
   const e = setup(data);
   await e.run(0);
   await e.run(10 * MIN);
   assert.equal(isNotReady(e.db, 'rows-backend#52'), true);
+  assert.equal(isNotReady(e.db, 'rows-backend#57'), false, 'a labeled draft on dev is worked while writes are off too');
   assert.deepEqual(e.labeled, []);
+  assert.deepEqual(e.unlabeled, [], 'the unlabel waits for writes too');
   assert.equal(lines(e.db, 'work.label_added').length, 0);
   assert.equal(writesOpenFor(e.db, 'rows-backend#52'), false, 'a listed exception is not one while hands-off');
   assert.equal(readGithubWrites().allow.includes('52'), false, 'taken out of the exceptions');
   setWrites(true);
   await e.run(20 * MIN);
   assert.deepEqual(e.labeled, [52]);
+  assert.deepEqual(e.unlabeled, ['57 ' + LABEL]);
 });
 
 test('a failed label add is tried again no sooner than 30 minutes, with no activity line for it', async () => {
   setWrites(true);
   let n = 0;
-  const data: Record<number, Json> = { 53: prData(53, { draft: true }) };
+  const data: Record<number, Json> = { 53: prData(53, { base: 'ericb/parent' }) };
   const e = setup(data, { addLabel: async () => (n++, false) });
   for (let i = 0; i < 6; i++) await e.run(i * 5 * MIN);
   assert.equal(n, 1);
@@ -131,35 +144,46 @@ test('a failed label add is tried again no sooner than 30 minutes, with no activ
   assert.equal(lines(e.db, 'work.label_added').length, 0);
 });
 
-test('a labeled non-draft PR based on dev loses the label and is handled normally; an unlabeled one is handled normally and writes are open for it', async () => {
+test('a draft based on dev, with or without the label, goes through the draft steps: marked ready once checks are green and QA passed the head', async () => {
   setWrites(true);
-  const data: Record<number, Json> = { 54: prData(54, { labels: [LABEL] }), 55: prData(55) };
-  const e = setup(data);
+  const readied: number[] = [];
+  const green = [run('test', 'SUCCESS')];
+  const data: Record<number, Json> = { 56: prData(56, { draft: true, checks: green }), 58: prData(58, { draft: true, labels: [LABEL], checks: green }) };
+  const e = setup(data, {
+    qaRecords: () => [{ sha: 'aaaaaaa1', verdict: 'approve' }], markReady: async (_r: string, n: number) => (readied.push(n), true),
+    afterReady: async () => ({ autoMerge: true, label: true }),
+  });
   await e.run(0);
   await e.run(5 * MIN);
-  assert.deepEqual(e.unlabeled, ['54 ' + LABEL]);
-  assert.deepEqual(e.labeled, []);
-  assert.equal(isNotReady(e.db, 'rows-backend#54'), false);
-  assert.equal(isNotReady(e.db, 'rows-backend#55'), false);
-  assert.doesNotMatch(deny(), /^5[45]$/m);
-  data[54] = prData(54, { checks: [run('test', 'FAILURE', 7)] });
+  assert.equal(isNotReady(e.db, 'rows-backend#56'), false);
+  assert.equal(isNotReady(e.db, 'rows-backend#58'), false);
+  assert.deepEqual(e.labeled, [], 'no label on a draft based on dev');
+  assert.deepEqual(e.unlabeled, ['58 ' + LABEL]);
+  assert.deepEqual(readied.sort(), [56, 58]);
+});
+
+test('a non-draft PR based on dev with no label is handled normally and writes are open for it', async () => {
+  setWrites(true);
+  const data: Record<number, Json> = { 55: prData(55) };
+  const e = setup(data);
+  await e.run(0);
   data[55] = prData(55, { checks: [run('test', 'FAILURE', 8)] });
   await e.run(15 * MIN);
   await e.run(25 * MIN);
-  assert.equal(e.sent.some((p) => JSON.stringify(p).includes('/pull/54')) && e.sent.some((p) => JSON.stringify(p).includes('/pull/55')), true);
-  assert.equal(writesOpenFor(e.db, 'rows-backend#54'), true);
+  assert.equal(isNotReady(e.db, 'rows-backend#55'), false);
+  assert.equal(e.sent.some((p) => JSON.stringify(p).includes('/pull/55')), true);
+  assert.equal(writesOpenFor(e.db, 'rows-backend#55'), true);
   setWrites(false, '55');
   assert.equal(writesOpenFor(e.db, 'rows-backend#55'), true, 'off: an exception still goes out');
-  assert.equal(writesOpenFor(e.db, 'rows-backend#54'), false);
 });
 
-test('openPrs (dev-merge) flags a draft or a non-dev PR as notReady without the label', async () => {
+test('openPrs (dev-merge): a PR not based on dev is notReady; one based on dev is not, draft or labeled', async () => {
   const gh = async () => JSON.stringify([
     { number: 1, headRefName: 'a', baseRefName: 'dev', isDraft: true, labels: [] },
     { number: 2, headRefName: 'b', baseRefName: 'a', isDraft: false, labels: [] },
     { number: 3, headRefName: 'c', baseRefName: 'dev', isDraft: false, labels: [] },
-    { number: 4, headRefName: 'd', baseRefName: 'dev', isDraft: false, labels: [{ name: LABEL }] },
+    { number: 4, headRefName: 'd', baseRefName: 'dev', isDraft: true, labels: [{ name: LABEL }] },
   ]);
   const prs = await openPrs('ROWSHR/rows-backend', ['aribennett1'], gh as any);
-  assert.deepEqual(prs.map((p) => [p.headRefName, p.notReady]), [['a', true], ['b', true], ['c', false], ['d', true]]);
+  assert.deepEqual(prs.map((p) => [p.headRefName, p.notReady]), [['a', false], ['b', true], ['c', false], ['d', false]]);
 });

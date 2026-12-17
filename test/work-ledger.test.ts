@@ -1,4 +1,3 @@
-import { draftsAllowed } from './hands-off-off.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync } from 'node:fs';
@@ -260,7 +259,7 @@ test('a code failure keeps its category; Pint is code, not infra', () => {
   assert.equal(classifyFailure({ conclusion: 'FAILURE', log: 'Failed asserting that 1 is 2. The runner has received a shutdown signal' }).cls, 'code');
 });
 
-test('a draft of Eric\'s is marked ready once checks are green and QA passed the head; otherwise its prerequisites are the wait', draftsAllowed(async () => {
+test('a draft of Eric\'s is marked ready once checks are green and QA passed the head; otherwise its prerequisites are the wait', async () => {
   const ready: number[] = [];
   const qa: { sha: string; verdict: string | null }[] = [];
   const data = { 50: prData(50, { draft: true, checks: [run('test', 'SUCCESS')] }) };
@@ -274,7 +273,7 @@ test('a draft of Eric\'s is marked ready once checks are green and QA passed the
   data[50] = prData(50, { checks: [run('test', 'SUCCESS')] });
   await e.run(10 * MIN);
   assert.equal(getWork(e.db, 'draft:rows-backend/50')!.state, 'resolved');
-}));
+});
 
 import { reconcileReviewWork } from '../src/work-ledger.ts';
 

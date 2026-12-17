@@ -94,7 +94,7 @@ test('a labeled PR: no wake, no rerun, no merge or Pint job, no dispatch; its wa
   assert.ok(e.sent.length > sentBefore || e.reruns.length > 0 || e.jobs.length > 0, 'back to normal once the label is gone');
 });
 
-test('a labeled PR that is no longer a draft and is based on dev again loses the label, with an activity line; a draft or a stacked PR keeps it', async () => {
+test('Eric, Dec 17 2026 3:24 PM ET: a labeled PR based on dev, draft or not, is worked and loses the label, with an activity line; a stacked PR keeps it', async () => {
   const data: Record<number, Json> = {
     20: prData(20, { labels: [LABEL], draft: false, base: 'dev' }),
     21: prData(21, { labels: [LABEL], draft: true, base: 'dev' }),
@@ -104,14 +104,14 @@ test('a labeled PR that is no longer a draft and is based on dev again loses the
   const e = setup(data);
   await e.run(0);
   await e.run(5 * MIN);
-  assert.deepEqual(e.unlabeled, ['20 ' + LABEL], 'only #20: not a draft and based on dev');
+  assert.deepEqual(e.unlabeled.sort(), ['20 ' + LABEL, '21 ' + LABEL], 'both PRs based on dev, the draft too');
   assert.equal(isNotReady(e.db, 'rows-backend#20'), false);
-  assert.equal(isNotReady(e.db, 'rows-backend#21'), true, 'a draft keeps the label');
+  assert.equal(isNotReady(e.db, 'rows-backend#21'), false, 'a draft on dev is worked, label or not');
   assert.equal(isNotReady(e.db, 'rows-backend#22'), true, 'a PR stacked on another branch keeps it');
-  const lines = e.db.prepare("SELECT text, pr FROM activity_log WHERE kind = 'work.label_removed'").all() as Json[];
-  assert.equal(lines.length, 1);
-  assert.equal(lines[0].pr, 'rows-backend#20');
-  assert.match(lines[0].text, /no longer a draft and its base is dev/);
+  const lines = e.db.prepare("SELECT text, pr FROM activity_log WHERE kind = 'work.label_removed' ORDER BY pr").all() as Json[];
+  assert.deepEqual(lines.map((l) => l.pr), ['rows-backend#20', 'rows-backend#21']);
+  assert.match(lines[0].text, /its base is dev\. It is handled like any PR now/);
+  assert.match(lines[1].text, /its base is dev \(still a draft\)/);
   // #20 is a normal PR now: a real failure wakes Engineer.
   data[20] = prData(20, { draft: false, base: 'dev', checks: [run('test', 'FAILURE', 9)], failure: true });
   const before = e.sent.length;
@@ -120,16 +120,19 @@ test('a labeled PR that is no longer a draft and is based on dev again loses the
   assert.ok(e.sent.length > before || openWork(e.db, { pr: 'rows-backend#20' }).length > 0, 'handled like any PR');
 });
 
-test('a failed unlabel keeps the PR held and is tried again next pass', async () => {
+test('a labeled PR based on dev is worked at once even while the unlabel fails; the unlabel is tried again no sooner than 30 minutes', async () => {
   const data: Record<number, Json> = { 30: prData(30, { labels: [LABEL], draft: false, base: 'dev' }) };
-  let ok = false;
-  const e = setup(data, { unlabel: async () => (data[30].labels.nodes = ok ? [] : data[30].labels.nodes, ok) });
+  let ok = false, tries = 0;
+  const e = setup(data, { unlabel: async () => (tries++, data[30].labels.nodes = ok ? [] : data[30].labels.nodes, ok) });
   await e.run(0);
   await e.run(5 * MIN);
-  assert.equal(isNotReady(e.db, 'rows-backend#30'), true);
-  ok = true;
+  assert.equal(isNotReady(e.db, 'rows-backend#30'), false, 'the label is ignored on a PR based on dev');
   await e.run(10 * MIN);
-  assert.equal(isNotReady(e.db, 'rows-backend#30'), false);
+  assert.equal(tries, 1);
+  ok = true;
+  await e.run(40 * MIN);
+  assert.equal(tries, 2);
+  assert.equal(data[30].labels.nodes.length, 0);
 });
 
 test('wakeBot drops items on a labeled PR for every task except Eric\'s nudge', async () => {

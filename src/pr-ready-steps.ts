@@ -44,11 +44,11 @@ export function planReviewers(pr: Json, config: Json | null, rand: () => number 
 export type ReadyGh = (args: string[], what: string) => Promise<string>;
 const defaultGh: ReadyGh = (args, what) => ghRun(args, 'pr-ready-steps', what);
 
-/** A labeled PR whose parent merged (no longer a draft, based on dev again) loses the "Not Ready For Tests" label: the same ghRun path as the ready label. */
+/** A labeled PR based on dev (its parent merged; a draft too, Eric Dec 17 2026 3:24 PM ET) loses the "Not Ready For Tests" label: the same ghRun path as the ready label. */
 export const removeNotReadyLabel = (repo: string, n: number, label: string, gh: ReadyGh = defaultGh): Promise<boolean> =>
   gh(['pr', 'edit', String(n), '--repo', 'ROWSHR/' + repo, '--remove-label', label], 'unlabel').then(() => true, () => false);
 
-/** A draft, or a PR not based on dev, gets the label (Eric, Dec 17 2026 2:57 PM ET). The one gh write a hands-off PR still takes: gh-guard lets exactly this edit through. */
+/** A PR not based on dev, draft or not, gets the label (a PR based on dev loses it: removeNotReadyLabel) (Eric, Dec 17 2026 2:57 PM ET). The one gh write a hands-off PR still takes: gh-guard lets exactly this edit through. */
 export const addNotReadyLabel = (repo: string, n: number, gh: ReadyGh = defaultGh): Promise<boolean> =>
   gh(['pr', 'edit', String(n), '--repo', 'ROWSHR/' + repo, '--add-label', NOT_READY_LABEL_NAME], 'label not ready').then(() => true, () => false);
 

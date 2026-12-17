@@ -17,17 +17,18 @@ export const notReadyLabelOf = (data: Json): string | null =>
 export const NOT_READY_LABEL_NAME = 'Not Ready For Tests 🚧';
 
 /**
- * Eric, Dec 17 2026 2:57 PM ET ("the board should add that label to draft or not targeting dev"): one of his PRs that is a draft, or whose base is not dev
- * (not in DEFAULT_BRANCHES: a stack parent), is hands-off whether or not it carries the label, and whether the GitHub writes switch is on or off.
- * A PR whose data has no base is not judged by its base.
+ * Which of Eric's PRs are hands-off (no push, merge, rerun, Pint fix, ready step, dispatch or wake; denied to the hooks even with GitHub writes on). Eric,
+ * Dec 17 2026 3:24 PM ET: "I want to focus on only PRs that are important that can be merged today, in other words that are not on a stack ... in that case
+ * ignore the label." So the base decides whenever it is known: not in DEFAULT_BRANCHES (stacked, draft or not) = hands-off, and the board adds the label;
+ * based on dev (draft or not) = worked, whatever the label says, and the board lifts the label. Only data with no base falls back to the label.
  */
-export type HandsOff = 'draft' | 'not_dev';
-const handsOffRule = (data: Json | null | undefined): HandsOff | null =>
-  data?.isDraft ? 'draft' : data?.baseRefName && !DEFAULT_BRANCHES.has(String(data.baseRefName)) ? 'not_dev' : null;
-let override: typeof handsOffRule | null = null;
-export const handsOffReason = (data: Json | null | undefined): HandsOff | null => (override ?? handsOffRule)(data);
-/** Tests only (test/hands-off-off.ts): the draft-ready and draft-watch code stays covered while the real rule keeps drafts hands-off. */
-export const overrideHandsOff = (f: typeof handsOffRule | null): void => { override = f; };
+export type HandsOff = 'not_dev' | 'labeled';
+export const handsOffReason = (data: Json | null | undefined): HandsOff | null =>
+  data?.baseRefName ? (DEFAULT_BRANCHES.has(String(data.baseRefName)) ? null : 'not_dev') : notReadyLabelOf(data ?? {}) ? 'labeled' : null;
+
+/** For a PR list row (a watch): its base decides when the row has one, else what pr-watch last recorded for the PR. */
+export const handsOffNow = (db: DatabaseSync | null | undefined, pr: string, data: Json): boolean =>
+  data?.baseRefName ? !!handsOffReason(data) : isNotReady(db, pr);
 
 const metaKey = (pr: string) => 'not_ready:' + pr.replace(/^.*\//, '');
 

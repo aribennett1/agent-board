@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { spawnSync } from 'node:child_process';
 import { subprocessEvent } from './telemetry-board.ts';
 import { errText, ghRun } from './gh.ts';
-import { handsOffReason, notReadyLabelOf } from './not-ready.ts';
+import { handsOffReason } from './not-ready.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -78,7 +78,7 @@ export function stackOrder(branches: string[], baseOf: (branch: string) => strin
 }
 
 /** One open PR's head and base branch, as `gh pr list --json headRefName,baseRefName` reports them. */
-export type OpenPr = { headRefName: string; baseRefName: string; /** Carries the Not Ready For Tests label, or is a draft or not based on dev (src/not-ready.ts): no merge, no push (Eric, Dec 16 2026 11:18 AM ET; Dec 17 2:57 PM ET). */ notReady: boolean; number?: number };
+export type OpenPr = { headRefName: string; baseRefName: string; /** Not based on dev (src/not-ready.ts handsOffReason; the label only when the base is unknown): no merge, no push (Eric, Dec 16 2026 11:18 AM ET; Dec 17 2:57 PM ET). */ notReady: boolean; number?: number };
 /** Read-only gh: resolves with stdout (never stderr), rejects on failure. Default src/gh.ts ghRun (retries network blips). */
 export type GhRead = (args: string[]) => Promise<string>;
 const ghRead: GhRead = (args) => ghRun(args, 'dev-merge', args.slice(0, 2).join(' '));
@@ -105,7 +105,7 @@ export async function openPrs(slug: string, authors: string[], gh: GhRead = ghRe
     for (const p of JSON.parse(stdout) as (Omit<OpenPr, 'notReady'> & { labels?: { name: string }[]; isDraft?: boolean })[]) {
       if (!p.headRefName || !p.baseRefName || seen.has(p.headRefName)) continue;
       seen.add(p.headRefName);
-      out.push({ headRefName: p.headRefName, baseRefName: p.baseRefName, notReady: !!notReadyLabelOf(p) || !!handsOffReason(p), ...(Number.isInteger((p as any).number) ? { number: (p as any).number } : {}) });
+      out.push({ headRefName: p.headRefName, baseRefName: p.baseRefName, notReady: !!handsOffReason(p), ...(Number.isInteger((p as any).number) ? { number: (p as any).number } : {}) });
     }
   }
   return out;

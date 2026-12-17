@@ -1,4 +1,3 @@
-import { draftsAllowed } from './hands-off-off.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
@@ -296,7 +295,7 @@ test('a seeded Bugbot row whose thread is still unresolved and unanswered goes b
   assert.equal(e.sent.length, 1, 'once');
 });
 
-test('a new Bugbot comment wakes Engineer with agent id, file:line, link and readable text; outdated threads count and are flagged', draftsAllowed(async () => {
+test('a new Bugbot comment wakes Engineer with agent id, file:line, link and readable text; outdated threads count and are flagged', async () => {
   const e = setup(withThreads([], { isDraft: true }));
   await e.run(0);
   e.set(withThreads([thread({ comments: [comment(123, 'cursor[bot]', 'Unhandled   null\nhere')] }), thread({ comments: [comment(124)], outdated: true, line: null, originalLine: 90, path: 'app/Y.php' })], { isDraft: true }));
@@ -311,9 +310,9 @@ test('a new Bugbot comment wakes Engineer with agent id, file:line, link and rea
   assert.ok(p.instruction.includes('keep pushing each one toward ready for review'));
   assert.ok(p.instruction.endsWith(NOTICE_TAIL));
   assert.deepEqual(BUGBOT_LOGINS, ['cursor', 'cursor[bot]']);
-}));
+});
 
-test('draft PRs are watched: Bugbot and failed-check events wake Engineer and the group says draft', draftsAllowed(async () => {
+test('draft PRs are watched: Bugbot and failed-check events wake Engineer and the group says draft', async () => {
   const e = setup(withThreads([], { isDraft: true }));
   await e.run(0);
   e.set(withThreads([thread({ comments: [comment(7)] })], { isDraft: true, checks: undefined, commits: pr({ checks: [check('test', 'FAILURE')], sha: 'c49c172aaaa' }).commits, headRefOid: 'c49c172aaaa' }));
@@ -323,7 +322,7 @@ test('draft PRs are watched: Bugbot and failed-check events wake Engineer and th
   assert.deepEqual(g.events.map((x) => x.kind), ['review_comment', 'failed_check']);
   assert.match(e.sent[0].text, /#2014 \(draft\) failed check "test" at c49c172 https:\/\/github\.com\/ROWSHR\/rows-backend\/actions\/runs\/test$/m);
   assert.deepEqual([g.events[1].check, g.events[1].sha, g.events[1].run], ['test', 'c49c172aaaa', 'https://github.com/ROWSHR/rows-backend/actions/runs/test']);
-}));
+});
 
 test('a failed check is sent once per head SHA and check name', async () => {
   const e = setup();
