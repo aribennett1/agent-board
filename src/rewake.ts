@@ -20,6 +20,7 @@ import { reportFailure } from './failure-hook.ts';
 import { lastAbCallAt, runStateOf, type RunState } from './bot-activity.ts';
 import { checkWakePickup } from './wake-pickup.ts';
 import { boxPauses, inBoxPause, type PauseWindow } from './box-pause.ts';
+import { claudeItemDone } from './claude-item.ts';
 
 export { noWakeLinkCardId };
 
@@ -658,6 +659,7 @@ export function placeholderSuperseded(b: Json, t: Pick<Target, 'pr' | 'comment_i
 
 /** The one test for "has the woken bot already handled this wake?", shared by auto-nudge (runRetries) and the In flight table. */
 export function targetHandled(db: DatabaseSync, b: Json, t: Target): boolean {
+  if (claudeItemDone(db, t)) return true; // a finished Claude Code run whose work was pushed or handed off (card eggbot-bots-claude-item-autoclose)
   if (t.kind === 'pr' && placeholderSuperseded(b, t)) return true;
   if (t.kind === 'ask') {
     const ids = JSON.parse(t.ask_ids || '[]') as string[];
@@ -733,6 +735,10 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
   const pauseRewoken = await afterBoxPause(db, b, pauses, now, send);
   const due: { t: Target; n: number }[] = [];
   const exhausted: Target[] = [];
+  // A Claude Code item the board already gave up on closes too once its work is pushed or handed off: it leaves the stuck lists.
+  for (const t of db.prepare("SELECT " + TARGET_COLS + " FROM wake_targets WHERE state = 'gave-up' AND item_key LIKE 'claude:%'").all() as Target[]) {
+    if (claudeItemDone(db, t)) endTarget(db, t, 'acted', at);
+  }
   const calls = new Map<string, string | null | undefined>();
   const callOf = (bot: string) => { const k = bot.toLowerCase(); if (!calls.has(k)) calls.set(k, lastAbCallAt(bot)); return calls.get(k); };
   const stateOf = (t: Target) => runStateOf(callOf(t.bot), t.woken_at, now);
