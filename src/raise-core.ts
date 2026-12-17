@@ -855,6 +855,17 @@ export function optionsShapeError(d: any) {
   if (d.options.some((o: any) => o && (o.selected === true || o.preselected === true || o.default === true))) return "options must not be preselected";
   return null;
 }
+/** options[].hands_to (src/routing.ts handsToOf): another board bot, on a plain single-choice option that posts nothing to GitHub. */
+export function handsToError(d: any): string | null {
+  for (const o of Array.isArray(d.options) ? d.options : []) {
+    if (o?.hands_to === undefined) continue;
+    if (!BOARD_BOTS.has(o.hands_to)) return "options[" + JSON.stringify(String(o?.id ?? "")) + "].hands_to must be one of Planner, QA, Engineer, dr eggbot, Grok Bot";
+    if (o.hands_to === d.raised_by) return "options[" + JSON.stringify(String(o?.id ?? "")) + "].hands_to names the card's own author; leave it out (answers already go to the author)";
+    if (d.multiSelect === true) return "hands_to works on single-choice cards only (multiSelect picks go to the author)";
+    if (!isBlank(o.post_text) || !isBlank(o.path)) return "hands_to cannot be on an option that posts to GitHub";
+  }
+  return null;
+}
 export const fail = (rule: any, msg: any) => ({ rule, msg });
 /** New-write / re-raise checks. Does not infer the author from the id prefix. */
 export function raiseShapeError(d: any, cmd: any, scriptStatement = false) {
@@ -866,7 +877,7 @@ export function raiseShapeError(d: any, cmd: any, scriptStatement = false) {
   if (slack) return fail("bad_slack_draft", cmd + ": " + slack);
   const after = afterError(d.what_happens_after);
   if (after) return fail("no_after", cmd + ": " + after);
-  const opts = statement ? null : optionsShapeError(d);
+  const opts = statement ? null : optionsShapeError(d) ?? handsToError(d);
   if (opts) return fail("bad_options", cmd + ": " + opts);
   const gl = groupLinkError(d);
   if (gl) return fail(gl.rule, cmd + ": " + gl.msg);

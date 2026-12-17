@@ -76,12 +76,25 @@ export function authorOfPayload(db: DatabaseSync, p: Json, derived: Json[]): Boa
     doc = row ? hydrateRows(JSON.parse(row.json)) : {};
   } catch { /* an unreadable document just means no extra data */ }
   const card = (Array.isArray(doc.decisions) ? doc.decisions : []).find((d: Json) => d?.id === id) ?? derived.find((d) => d.id === id);
-  return raisedByOf(card ?? { id }, doc.details);
+  return handsToOf(card, p) ?? raisedByOf(card ?? { id }, doc.details);
 }
 
 export type Route = { webhook: WebhookConfig | null; bot: BoardBot | null; via: 'bot' | 'default' };
 
-/** Where to send this payload: the picked bot (to_bot), else the card's author, else Grok Bot's webhook. */
+/**
+ * Direct handoff (Eric, Dec 17 2026: "Eliminate Planner/Engineer/QA intermediary turns that require no reasoning"): an option may name the bot
+ * that does the work once Eric picks it ({"id":"build","label":"Yes, build it","hands_to":"Engineer"} on a Planner card). His pick then goes
+ * straight to that bot, instead of waking the card's author only to pass it on. Only a plain pick of that one option: a typed answer, a revise,
+ * a clarify or a multi-select pick still goes to the author, who has to read it.
+ */
+export function handsToOf(card: Json | undefined, p: Json): BoardBot | undefined {
+  if (!card || p.event !== 'decision.answered' || p.action === 'revise' || p.action === 'send' || typeof p.custom_text === 'string' && p.custom_text.trim()) return undefined;
+  if (typeof p.answer !== 'string') return undefined;
+  const opt = (Array.isArray(card.options) ? card.options : []).find((o: Json) => o?.id === p.answer);
+  return isBoardBot(opt?.hands_to) ? opt.hands_to : undefined;
+}
+
+/** Where to send this payload: the picked bot (to_bot), else the option's hands_to, else the card's author, else Grok Bot's webhook. */
 export function routeWebhook(db: DatabaseSync, p: Json, derived: () => Json[], defaultHook: WebhookConfig | null, envFile?: string): Route {
   const picked = isBoardBot(p.to_bot) ? p.to_bot : undefined;
   // A note or post on a drafted review (Reviews tab, no card) is QA's: QA writes the drafts. Without this it fell back to

@@ -25,6 +25,8 @@ import { endTarget, makeRewakeSend, tellBotNoCard } from './rewake.ts';
 import { noteNotReady, notReadyLabelOf } from './not-ready.ts';
 import { DEDUPE_MS } from './failure-hook.ts';
 import { handedOffAt } from './item-brief.ts';
+import { feedBaseOf, ownEditsSame } from './merge-only-cards.ts';
+import { diagnosisWakeNote, duplicateOf, failureSignature, hitDiagnosis, lookupDiagnosis } from './ci-diagnosis.ts';
 
 // Work ledger: the ONE record of who owns each actionable blocker on a monitored PR until GitHub proves it gone (Eric, Dec 10 2026, t1254u §8–§12).
 // Detectors stay where they are (src/pr-watch.ts reads Eric's PRs, src/review-push-watch.ts reads teammate PRs he is asked to review); after each PR
@@ -450,6 +452,8 @@ export type PrWorkDeps = {
   markReady?: (repo: string, n: number) => Promise<boolean>;
   /** QA's recorded verdicts at shas of this PR. */
   qaRecords?: (repoFull: string, n: number) => { sha: string; verdict: string | null }[];
+  /** The PR's own edits are the same at two shas against origin/<base> (default src/merge-only-cards.ts ownEditsSame; tests stub it). */
+  sameEdits?: (base: string, oldSha: string, newSha: string) => boolean;
   /** pr-watch's seeding pass: observe only, dispatch nothing (a brand-new board stays quiet). */
   seedPass?: boolean;
   /** Eric chose to keep this draft (src/my-pr-status.ts readyChoice 'hold'). */
@@ -528,7 +532,19 @@ export const defaultMarkReady: NonNullable<PrWorkDeps['markReady']> = async (rep
 };
 
 /** Why a draft of Eric's is not ready yet; empty = mark it ready. */
-export function draftPrerequisites(data: Json, qa: { sha: string; verdict: string | null }[], held: boolean): string[] {
+/**
+ * Verification reuse (Eric, Dec 17 2026: "Reuse verification results when relevant code ... remain unchanged"): QA's records that cover a head.
+ * A record at the head itself; else the newest record whose PR own edits are the same as the head's (only base merges since, src/merge-only-cards.ts
+ * ownEditsSame), carried to the head instead of a second QA review of the same change. CI still runs at the head; only QA's reading is reused.
+ */
+export function qaRecordsAtHead<T extends { sha: string }>(records: T[], head: string, sameEdits?: (oldSha: string) => boolean): { rec: T[]; carriedFrom: string | null } {
+  const at = records.filter((r) => r.sha && head.startsWith(r.sha));
+  if (at.length || !sameEdits || !head) return { rec: at, carriedFrom: null };
+  const last = records.filter((r) => r.sha).at(-1);
+  return last && sameEdits(last.sha) ? { rec: [last], carriedFrom: last.sha } : { rec: [], carriedFrom: null };
+}
+
+export function draftPrerequisites(data: Json, qa: { sha: string; verdict: string | null }[], held: boolean, sameEdits?: (oldSha: string) => boolean): string[] {
   const out: string[] = [];
   const head = String(data?.headRefOid ?? '');
   const ci = ciState(data);
@@ -539,7 +555,7 @@ export function draftPrerequisites(data: Json, qa: { sha: string; verdict: strin
   if (!ci.green && !ci.running.length && !ci.failed.length) out.push('checks_missing');
   if (isConflicting(data)) out.push('conflict');
   if ((data?.reviewThreads?.nodes ?? []).some((t: Json) => !t?.isResolved && !t?.isOutdated)) out.push('open_threads');
-  if (!qa.some((r) => r.sha && head.startsWith(r.sha) && r.verdict === 'approve')) out.push('qa_pass_at_head');
+  if (!qaRecordsAtHead(qa, head, sameEdits).rec.some((r) => r.verdict === 'approve')) out.push('qa_pass_at_head');
   return out;
 }
 
@@ -590,6 +606,7 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
   // One run of each script box-wide: pint-fix shares one clone, and merges share dev-merge's run lock (a second would exit busy).
   const otherRunning = (waiting: string, jobField: string, self: string[]) => !!db.prepare(`SELECT 1 FROM work_items WHERE state <> 'resolved' AND waiting_on = ? AND json_extract(detail, ?) > ? AND id NOT IN (${self.map(() => '?').join(',')}) LIMIT 1`)
     .get(waiting, `$.${jobField}.started_at`, new Date(now.getTime() - JOB_MAX_MS).toISOString(), ...self);
+  const failingNow = new Set(ci.failed.map((f) => `ci:${ref.repo}/${ref.number}:${f.name}`));
   for (const f of ci.failed) {
     const id = `ci:${ref.repo}/${ref.number}:${f.name}`;
     present.add(id);
@@ -600,7 +617,7 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
     if (fresh && deps.own && !quiet) {
       const log = await (deps.failureLog ?? defaultFailureLog)(f.url).catch(() => null);
       const c = classifyFailure({ conclusion: f.conclusion, log });
-      detail = { ...detail, cls: c.cls, category: c.category, rule: c.rule, fingerprint: failureFingerprint(f.name, c), reruns: 0 };
+      detail = { ...detail, cls: c.cls, category: c.category, rule: c.rule, fingerprint: failureFingerprint(f.name, c), signature: failureSignature(f.name, log), reruns: 0 };
     }
     w = observeWork(db, { id, kind: 'failed_check', pr, sha, owner: 'Engineer', wake_key: key, detail }, at);
     // A timeout cancel is a hang: route it to Engineer as a failing check, with the likely hung test.
@@ -613,7 +630,25 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
       w = getWork(db, id)!;
     }
     if (ericHas(id)) continue; // Eric took it ("I'll handle it"): no rerun, no wake, until a new head
-    const d = detailOf(w);
+    let d = detailOf(w);
+    // A diagnosis cached for this exact failure (src/ci-diagnosis.ts): not_ours waits without waking anyone, flaky takes the infra rerun path below,
+    // code rides along on the wake. Each reuse is counted once per item and head.
+    const diag = d.cls !== 'infra' && deps.own ? lookupDiagnosis(db, d.signature, at) : null;
+    if (diag && d.diag_hit !== sha) {
+      hitDiagnosis(db, diag.signature, at);
+      patchDetail(id, { diag_hit: sha, diag_verdict: diag.verdict }, {}, 'ci_diagnosis_reused');
+      automationOp({ op: 'ci_diagnosis', item: id, pr, sha, startedAt: Date.parse(at), outcome: diag.verdict, ai: false, meta: { check: f.name, signature: diag.signature, diagnosed_on: diag.pr } });
+      if (diag.verdict === 'not_ours' && !quiet) recordActivity(db, { kind: 'work.known_failure', category: 'ci', bot: 'Grok Bot', source: 'script', pr,
+        text: pr + ' failed check "' + f.name + '" at ' + (sha ?? '').slice(0, 7) + ' is a known failure this PR did not cause (' + diag.summary + ', diagnosed by ' + diag.bot + (diag.pr ? ' on ' + diag.pr : '') + '). Nobody is woken; a new head or a changed failure checks again. ' + NOTICE_TAIL,
+        data: { pr, check: f.name, signature: diag.signature, verdict: diag.verdict }, at });
+      w = getWork(db, id)!; d = detailOf(w);
+    }
+    if (diag?.verdict === 'not_ours') {
+      setWork(db, id, { owner: 'script', state: 'waiting', waiting_on: 'known_failure' }, 'known_failure', at);
+      out.waiting.push(id);
+      continue;
+    }
+    if (diag?.verdict === 'flaky' && d.cls !== 'infra') { patchDetail(id, { cls: 'infra', rule: 'known_flaky:' + diag.signature }, {}, 'known_flaky'); w = getWork(db, id)!; d = detailOf(w); }
     if (d.cls === 'infra' && deps.own) {
       const runId = runIdOf(f.url);
       if ((d.reruns ?? 0) >= MAX_INFRA_RERUNS) {
@@ -642,7 +677,16 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
         setWork(db, id, { detail: JSON.stringify({ ...d, cls: 'code', rule: `rerun_refused:${d.rule ?? ''}` }) }, 'infra_rerun_refused', at);
       }
     }
-    checkPlans.push({ w: getWork(db, id)!, entry: { key, kind: 'check', ref: `${pr} failed check "${f.name}" at ${(sha ?? '').slice(0, 7)} ${f.url}${detailOf(getWork(db, id)!).hang ? ` (cancelled by the job timeout, a hang; ${String(detailOf(getWork(db, id)!).hang).slice(0, 1500)})` : ''}`.trim(), label: `#${ref.number} failed check "${f.name}"`, pr, sha, link: f.url || null },
+    // The same failure on another check of this head (matrix runs): one item is worked, the rest wait on it and take over if it resolves first.
+    const dupOf = deps.own ? duplicateOf(db, w, d.signature, failingNow) : null;
+    if (dupOf) {
+      setWork(db, id, { owner: 'script', state: 'waiting', waiting_on: 'duplicate_failure', detail: JSON.stringify({ ...detailOf(getWork(db, id)!), duplicate_of: dupOf }) }, 'duplicate_failure', at);
+      out.waiting.push(id);
+      continue;
+    }
+    if (w.owner === 'script' && (w.waiting_on === 'duplicate_failure' || w.waiting_on === 'known_failure')) setWork(db, id, { owner: 'Engineer', state: 'unassigned', waiting_on: null }, 'failure_wait_over', at);
+    const diagNote = deps.own ? diagnosisWakeNote(d.signature, diag) : '';
+    checkPlans.push({ w: getWork(db, id)!, entry: { key, kind: 'check', ref: `${pr} failed check "${f.name}" at ${(sha ?? '').slice(0, 7)} ${f.url}${detailOf(getWork(db, id)!).hang ? ` (cancelled by the job timeout, a hang; ${String(detailOf(getWork(db, id)!).hang).slice(0, 1500)})` : ''}${diagNote}`.trim(), label: `#${ref.number} failed check "${f.name}"`, pr, sha, link: f.url || null },
       pending: { pr, kind: 'failed_check', ext_id: `${sha}:${f.name}` }, placeholder: sha ? blockerPlaceholderId({ number: ref.number, kind: 'failed_check', ext_id: `${sha}:failed_check:${f.name}`, sha }) : undefined });
   }
   // Pint-only failures on Eric's own PR: ops/pint-fix first (one run per head); Engineer only if it fails or Pint still fails at its push.
@@ -761,7 +805,8 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
   if (data?.isDraft) {
     const id = `draft:${ref.repo}/${ref.number}`;
     present.add(id);
-    const prereq = draftPrerequisites(data, (deps.qaRecords ?? (() => []))(`ROWSHR/${ref.repo}`, ref.number), !!deps.heldDraft);
+    const prereq = draftPrerequisites(data, (deps.qaRecords ?? (() => []))(`ROWSHR/${ref.repo}`, ref.number), !!deps.heldDraft,
+      (old) => (deps.sameEdits ?? ((b, o, n) => ownEditsSame(b, o, n)))(String(data?.baseRefName ?? ''), old, String(data?.headRefOid ?? '')));
     observeWork(db, { id, kind: 'draft', pr, sha, owner: 'script', detail: { label: 'draft', prerequisites: prereq } }, at);
     if (prereq.length) { setWork(db, id, { state: 'waiting', waiting_on: `prereq:${prereq.join(',')}` }, 'draft_prerequisites', at); out.waiting.push(id); }
     else if (!quiet && deps.own) {
@@ -1006,6 +1051,8 @@ export type ReviewWorkDeps = {
   lastCall?: (bot: string) => string | null | undefined;
   /** QA's recorded verdicts per sha (telemetry qa_reviews). */
   qaRecords?: (repoFull: string, n: number) => { sha: string; verdict: string | null }[];
+  /** The PR's own edits are the same at two shas against origin/<base> (default src/merge-only-cards.ts ownEditsSame; tests stub it). */
+  sameEdits?: (base: string, oldSha: string, newSha: string) => boolean;
   /** PR numbers with QA's drafted comments still waiting for Eric's approval (src/feed.ts draftedPrKeys). */
   drafted?: () => Set<number>;
   /** Where a work escalation wakes Grok Bot (default: Grok Bot's own board webhook). */
@@ -1050,11 +1097,17 @@ export async function reconcileReviewWork(db: DatabaseSync, repo: string, reques
     const pr = `${repo}#${p.number}`;
     const key = `pr:${repo}/${p.number}`;
     const before = getWork(db, id);
-    const w0 = observeWork(db, { id, kind: 'review_request', pr, sha: p.sha, owner: 'QA', wake_key: key, detail: { label: `review request: ${p.title}`.slice(0, 120), url: p.url } }, at);
+    let w0 = observeWork(db, { id, kind: 'review_request', pr, sha: p.sha, owner: 'QA', wake_key: key, detail: { label: `review request: ${p.title}`.slice(0, 120), url: p.url } }, at);
     if (!before || before.state === 'resolved') emit({ source: 'work', kind: 'review.discovered', occurred_at: at, bot: 'QA', repo, pr: String(p.number), sha: p.sha, correlation_id: id, meta: { requested_reviewer: 'aribennett1', origin: 'review-requested search' } });
     // Settled for this head: on an escalation card (open, or answered here) or taken by Eric ("I'll handle it"). Only a new head sha (observeWork) reopens it.
     if ((w0.state === 'escalated' && w0.card_id) || handledAtHead(w0)) continue;
-    const rec = records(`ROWSHR/${repo}`, p.number).filter((r) => r.sha && p.sha.startsWith(r.sha));
+    const base = feedBaseOf(db, p.number) ?? 'dev';
+    const { rec, carriedFrom } = qaRecordsAtHead(records(`ROWSHR/${repo}`, p.number), p.sha, (old) => (deps.sameEdits ?? ((b, o, n) => ownEditsSame(b, o, n)))(base, old, p.sha));
+    if (carriedFrom && detailOf(w0).qa_carried !== p.sha) {
+      setWork(db, id, { detail: JSON.stringify({ ...detailOf(w0), qa_carried: p.sha, qa_carried_from: carriedFrom }) }, 'qa_verification_reused', at);
+      w0 = getWork(db, id)!;
+      emit({ source: 'work', kind: 'review.verification_reused', occurred_at: at, bot: 'QA', repo, pr: String(p.number), sha: p.sha, correlation_id: id, meta: { from_sha: carriedFrom, reason: 'own_edits_unchanged' } });
+    }
     const verdict = rec.length ? rec[rec.length - 1].verdict : null;
     const readyCard = ds.find((d) => String(d.id).startsWith(`qa-${p.number}-ready`) && (!d.sha || p.sha.startsWith(String(d.sha))) && !d.superseded_by);
     let waiting: string | null = null;

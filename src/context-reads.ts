@@ -59,3 +59,71 @@ export function onceInSession(db: DatabaseSync, o: { what: string; text: string;
   rememberRead(db, key, argsSha, hash, o.at, { bot, session: o.session });
   return { out: unchanged ? `${o.what}: unchanged (${hash}). Same text you already read in this session; pass --fresh to print it again.` : o.text, unchanged, hash, bot };
 }
+
+
+// ── Versioned snapshots: only what changed (Eric, Dec 17 2026: "Version context snapshots and return only changed information when possible") ──
+// A read that a bot repeats (ab brief <item>) keeps its last few versions in context_snapshots, keyed by what was read and who read it. Each full
+// print ends with its version. The same text again in the same session is one "unchanged" line (as for help); --since <version> prints only the
+// lines added and removed since that version (or the full text when that version is gone or the change is most of the text); --fresh prints it all.
+// A fresh subagent has no earlier version, so it never passes --since and always gets the full text.
+const KEEP_VERSIONS = 5;
+const DELTA_MAX_SHARE = 0.6;
+
+export function ensureSnapshots(db: DatabaseSync): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS context_snapshots (memo_key TEXT NOT NULL, what TEXT NOT NULL, version TEXT NOT NULL, text TEXT NOT NULL, at TEXT NOT NULL,
+    PRIMARY KEY (memo_key, what, version))`);
+}
+
+function saveSnapshot(db: DatabaseSync, key: string, what: string, version: string, text: string, at: string): void {
+  try {
+    ensureSnapshots(db);
+    db.prepare('INSERT INTO context_snapshots (memo_key, what, version, text, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(memo_key, what, version) DO UPDATE SET at = excluded.at').run(key, what, version, text, at);
+    db.prepare(`DELETE FROM context_snapshots WHERE memo_key = ? AND what = ? AND version NOT IN (SELECT version FROM context_snapshots WHERE memo_key = ? AND what = ? ORDER BY at DESC LIMIT ${KEEP_VERSIONS})`).run(key, what, key, what);
+    db.prepare('DELETE FROM context_snapshots WHERE at < ?').run(new Date(Date.parse(at) - 2 * 86400_000).toISOString());
+  } catch { /* a missed snapshot only costs a full read later */ }
+}
+
+function snapshot(db: DatabaseSync, key: string, what: string, version: string): string | null {
+  try { ensureSnapshots(db); return (db.prepare('SELECT text FROM context_snapshots WHERE memo_key = ? AND what = ? AND version = ?').get(key, what, version) as { text: string } | undefined)?.text ?? null; } catch { return null; }
+}
+
+/** Lines removed from and added to old -> new, in new's order (a multiset diff: a moved line is neither). */
+export function lineDelta(oldText: string, newText: string): { added: string[]; removed: string[] } {
+  const count = (lines: string[]) => { const m = new Map<string, number>(); for (const l of lines) m.set(l, (m.get(l) ?? 0) + 1); return m; };
+  const o = oldText.split('\n'), n = newText.split('\n');
+  const left = count(o), right = count(n);
+  const added = n.filter((l) => { const k = left.get(l) ?? 0; if (k > 0) { left.set(l, k - 1); return false; } return true; });
+  const removed = o.filter((l) => { const k = right.get(l) ?? 0; if (k > 0) { right.set(l, k - 1); return false; } return true; });
+  return { added, removed };
+}
+
+export type DeltaRead = { out: string; mode: 'full' | 'unchanged' | 'delta'; version: string };
+
+/**
+ * A repeatable read with versions. key: who it is for (bot:<name> plus the item, so two bots never share versions); what: the read ("ab brief rows-backend#2446").
+ * since: the version the caller holds (--since). session: the caller's session, for the unchanged line.
+ */
+export function versionedRead(db: DatabaseSync, o: { key: string; what: string; text: string; fresh?: boolean; since?: string | null; session?: string | null; bot?: string | null; at?: string }): DeltaRead {
+  const at = o.at ?? new Date().toISOString();
+  const version = textHash(o.text);
+  const footer = `\n(${o.what} version ${version}; to check it again later and see only what changed: ${o.what} --since ${version})`;
+  const full = (): DeltaRead => ({ out: o.text + footer, mode: 'full', version });
+  saveSnapshot(db, o.key, o.what, version, o.text, at);
+  const sessionKey = o.session ? `session:${o.session}` : null;
+  const argsSha = readArgsHash([o.what, o.key]);
+  const seenInSession = priorRead(db, sessionKey, argsSha);
+  rememberRead(db, sessionKey, argsSha, version, at, { bot: o.bot ?? null, session: o.session ?? null });
+  if (o.fresh) return full();
+  const unchanged = { out: `${o.what}: unchanged since version ${version}. Same text you already have; pass --fresh to print it again.`, mode: 'unchanged' as const, version };
+  if (o.since) {
+    if (o.since === version) return unchanged;
+    const prev = snapshot(db, o.key, o.what, o.since);
+    if (prev === null) return full();
+    const d = lineDelta(prev, o.text);
+    const body = [...d.removed.map((l) => '- ' + l), ...d.added.map((l) => '+ ' + l)].join('\n');
+    if (body.length > o.text.length * DELTA_MAX_SHARE) return full();
+    return { out: `${o.what}: changed since version ${o.since} (now ${version}); only the changed lines (- removed, + added):\n${body}${footer}`, mode: 'delta', version };
+  }
+  return seenInSession === version ? unchanged : full();
+}
+

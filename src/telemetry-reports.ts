@@ -27,7 +27,7 @@ export function runReport(db: DatabaseSync, name: string, since: string): Record
 }
 
 /** The capture-only summaries (last 7 days) the health JSON carries next to the collector state; one report each, null when it cannot run. */
-const HEALTH_REPORTS: Record<string, string> = { repeat_cards_7d: 'repeat-cards', bot_turns_7d: 'bot-turns', qa_criteria_7d: 'qa-criteria', qa_escapes_7d: 'qa-escapes', attention_wakes_7d: 'attention-wakes', auto_post_7d: 'auto-posts', review_decisions_7d: 'review-decisions', qa_survival_7d: 'qa-survival', turn_costs_7d: 'turn-costs', work_ownership_7d: 'work-ownership', poller_reliability_7d: 'poller-reliability', review_coverage_7d: 'review-coverage', abandoned_work_7d: 'abandoned-work', automation_7d: 'automation-effectiveness', ai_usage_per_item_7d: 'ai-usage-per-item', attribution_coverage_7d: 'attribution-coverage' };
+const HEALTH_REPORTS: Record<string, string> = { repeat_cards_7d: 'repeat-cards', bot_turns_7d: 'bot-turns', qa_criteria_7d: 'qa-criteria', qa_escapes_7d: 'qa-escapes', attention_wakes_7d: 'attention-wakes', auto_post_7d: 'auto-posts', review_decisions_7d: 'review-decisions', qa_survival_7d: 'qa-survival', turn_costs_7d: 'turn-costs', work_ownership_7d: 'work-ownership', poller_reliability_7d: 'poller-reliability', review_coverage_7d: 'review-coverage', abandoned_work_7d: 'abandoned-work', automation_7d: 'automation-effectiveness', ai_usage_per_item_7d: 'ai-usage-per-item', attribution_coverage_7d: 'attribution-coverage', efficiency_7d: 'efficiency' };
 function summaries(db: DatabaseSync): Record<string, unknown> {
   const since = new Date(Date.now() - 7 * 86400_000).toISOString();
   const out: Record<string, unknown> = {};
@@ -66,4 +66,19 @@ export function telemetryHealthJson(path = telemetryDbPath()): Record<string, un
   } finally {
     try { db?.close(); } catch { /* ignore */ }
   }
+}
+
+const cell = (v: unknown): string => (v === null || v === undefined ? '' : typeof v === 'number' && !Number.isInteger(v) ? String(Math.round(v * 100) / 100) : String(v));
+/** Plain-text tables, one per report (bin/telemetry-report.mjs and the daily summary share it). */
+export function renderTables(out: Record<string, Record<string, unknown>[]>, since: string): string {
+  const lines: string[] = [];
+  for (const [n, rows] of Object.entries(out)) {
+    lines.push('', '== ' + n + ' (since ' + since + ') ==');
+    if (!rows.length) { lines.push('(no rows)'); continue; }
+    const cols = Object.keys(rows[0]);
+    const w = cols.map((c) => Math.min(40, Math.max(c.length, ...rows.map((r) => cell(r[c]).length))));
+    lines.push(cols.map((c, i) => c.padEnd(w[i])).join('  '));
+    for (const r of rows) lines.push(cols.map((c, i) => cell(r[c]).slice(0, 40).padEnd(w[i])).join('  '));
+  }
+  return lines.join('\n');
 }

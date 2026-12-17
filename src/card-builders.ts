@@ -220,7 +220,7 @@ export function cardSchema(kind?: BuildKind): Json {
     links: 'ticket and PR mentions in text are markdown links',
     fix_replies: 'a reply to a reviewer that says the fix is done (Done, Fixed, Addressed, pushed) needs fix_sha (the commit; on a post_comments finding, post_comments[i].fix_sha), or {commit} in the text when the fix is not built yet. The board never posts it until that commit is on the PR branch on GitHub, then posts it by itself with "Fixed in <sha>". After you push, run ab fix-sha <card id> <sha> [--finding N]',
     resolve_threads: 'a reply in a review thread on one of Eric\'s own PRs resolves the thread once it posts; set answers_comment.resolve (or post_comments[i].resolve) to false only when the reply asks the reviewer a question. A teammate\'s thread is never resolved',
-    options: 'at least two, unique ids, none preselected, no bulk accept (or free text: allowCustom true and no options); glance outcomes cover every option',
+    options: 'at least two, unique ids, none preselected, no bulk accept (or free text: allowCustom true and no options); glance outcomes cover every option; an option may set hands_to (another bot) so that a plain pick of it goes straight to the bot that does the work, not back to you',
   };
   const kinds = kind ? [kind] : [...BUILD_KINDS];
   return {

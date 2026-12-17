@@ -272,6 +272,8 @@ export function scriptWaitText(w: { kind: string; waiting_on: string | null; det
   try { d = w.detail ? JSON.parse(w.detail) : {}; } catch { d = {}; }
   const check = d.check ? `"${d.check}"` : 'a check';
   const on = String(w.waiting_on ?? '');
+  if (on === 'duplicate_failure') return `the same failure on another check of this head (${String(d.duplicate_of ?? 'its first copy')}), which is worked once for both`;
+  if (on === 'known_failure') return `nothing: ${check} fails the same way without this PR (a cached diagnosis, ab ci-diagnosis --list)`;
   if (on === 'infra_escalation') return `the cancelled or infra-failed check ${check} is still red on GitHub; the board reran it once already`;
   if (on === 'ci_running') return w.kind === 'infra_check' || w.kind === 'failed_check' ? `CI to finish before the board reruns ${check}` : 'CI to finish before the board merges the base branch';
   if (on === 'merge_queued') return "the board's merge of the base branch, queued";

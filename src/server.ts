@@ -1,3 +1,4 @@
+import { writeDailySummary } from './telemetry-daily.ts';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
@@ -301,6 +302,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   }
   // The same minute: log (only) answers that Post never reached GitHub for: review.post_unconfirmed / review.answer_swallowed (src/post-reconcile.ts).
   // One 9 AM ET weekday notice of the PRs waiting on Eric. Off unless AB_MY_PR_DIGEST=1; wakes no bot (src/my-pr-digest.ts).
+  // Compact daily telemetry summary from the existing SQL reports (src/telemetry-daily.ts); read-only on telemetry.db, rewrites today's file.
+  startPoller('telemetry-daily', async () => { writeDailySummary(); }, 60 * 60_000);
   startPoller('my-pr-digest', async () => void runMyPrDigest(db, new Date(), { planner: loadPlannerGlanceConfig(process.env, cfg.dbPath) }), DIGEST_EVERY_MS);
   // the save script: settle batches every 10s (shadow mode sender: logs only)
   setInterval(() => runWake(db, { ...clock, send: printSender }), 10_000);

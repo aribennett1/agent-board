@@ -25,6 +25,7 @@ import { draftHeld } from './pr-blockers.ts';
 import { isNotReady, noteNotReady, notReadyLabelOf } from './not-ready.ts';
 import { rerequestChangesReviewers } from './rereview.ts';
 import type { ThreadGh } from './review-threads.ts';
+import { checkDiagnosisNote } from './ci-diagnosis.ts';
 export { checksRunning };
 
 // The ONE detector-to-queue path for PR problems on Eric's open PRs (drafts included): changes requested, comments, failing checks. pr_watch_seen is the
@@ -768,7 +769,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
         // A check cancelled by its job timeout is a hang: the ledger stored the likely hung test (detail.hang), so the card carries it.
         const hang = r.kind === 'failed_check' ? (db.prepare("SELECT json_extract(detail, '$.hang') AS hang FROM work_items WHERE pr = ? AND kind = 'failed_check' AND json_extract(detail, '$.check') = ?").get(r.pr, d.check ?? r.snippet) as { hang: string | null } | undefined)?.hang : null;
         if (hang) bref.text = `${bref.text} (cancelled by the job timeout, a hang; ${String(hang).slice(0, 1500)})`;
-        const hangNote = hang ? ` (cancelled by the job timeout, a hang; ${String(hang).slice(0, 300).replace(/\s+/g, ' ')})` : '';
+        const hangNote = (hang ? ` (cancelled by the job timeout, a hang; ${String(hang).slice(0, 300).replace(/\s+/g, ' ')})` : '') + (r.kind === 'failed_check' ? checkDiagnosisNote(db, r.pr, d.check ?? r.snippet, now) : '');
         const cardId = deps.dryRun ? blockerPlaceholderId(bref) : ensureBlockerPlaceholder(db, bref, now);
         const key = r.kind === 'failed_check' ? checkItemKey(repo, num, d.check ?? r.snippet) : blockerItemKey(r.pr, r.kind, r.ext_id);
         // A review-gate blocker's state is its text (which approvals are missing), not the head: bot-wake's SHA_FREE_KINDS dedups it across pushes.

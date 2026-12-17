@@ -9,6 +9,24 @@ import { errText, ghRun, startPoller } from './gh.ts';
 import { DEFAULT_BRANCHES } from './my-pr-status.ts';
 import { prAuthors } from './pr-authors.ts';
 import { isNotReady } from './not-ready.ts';
+import { emit } from './telemetry.ts';
+import { TICKET_RE } from './ticket-links.ts';
+
+/**
+ * Merged PRs into telemetry (one github/pr.merged event per PR, stable event_uid, so a PR seen on every pass is one row): the "merged PR" and
+ * "completed ticket" denominators of the efficiency report (sql/reports/47-efficiency.sql). Reuses the merged list this watcher already fetches.
+ */
+export function recordMergedPrs(repoFull: string, merged: { number?: unknown; headRefName?: unknown; mergedAt?: unknown }[]): number {
+  const repo = String(repoFull).split('/').pop() || 'rows-backend';
+  let n = 0;
+  for (const m of merged) {
+    const num = Number(m.number);
+    if (!(num > 0) || typeof m.mergedAt !== 'string') continue;
+    const ticket = String(m.headRefName ?? '').match(TICKET_RE)?.[0]?.toUpperCase() ?? null;
+    if (emit({ source: 'github', kind: 'pr.merged', event_uid: `prmerged:${repo}#${num}`, occurred_at: m.mergedAt, outcome: 'merged', pr: `${repo}#${num}`, repo, ticket, attribution: 'exact', value_kind: 'provider_reported' })) n++;
+  }
+  return n;
+}
 
 // Wakes QA (event pr.ready_check) when one of Eric's draft PRs may be ready for review now: his own and the ones he took over (src/pr-authors.json).
 // Eric's rule (Nov 28 and Dec 2 2026, QA's profile): QA marks his clean drafts ready; a draft that fails QA gives him a card. Nothing woke QA when a draft's
@@ -99,6 +117,7 @@ export async function runPrReadyWatch(db: DatabaseSync | null, deps: ReadyDeps):
     return result;
   }
   result.seen = drafts.length;
+  recordMergedPrs(cfg.repo, merged);
 
   // Which branches have a merged PR (and no open one): what a base or parent branch merging means. Eric's own merged list covers most; others' parents (a teammate's PR he stacked on) are looked up once each.
   const mergedBranches = new Map<string, { pr: number; at: string | null }>(merged.map((m) => [String(m.headRefName), { pr: Number(m.number), at: m.mergedAt ?? null }]));

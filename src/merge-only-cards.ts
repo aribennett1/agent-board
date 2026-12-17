@@ -60,6 +60,21 @@ function ownLines(repo: string, baseTip: string, sha: string): string | null {
 
 export const clearMergeOnlyCache = () => cache.clear();
 
+/**
+ * The PR's own edits are the same at oldSha and newSha (only merges of its base came in between), measured against the current tip of
+ * origin/<base> like the cards above. False whenever git can't say (unknown commit, conflict, no repo): a result is only reused when sure.
+ */
+export function ownEditsSame(base: string, oldSha: string, newSha: string, repo: string = process.env.ROWS_BACKEND_DIR || DEFAULT_REPO_DIR): boolean {
+  if (!base || !oldSha || !newSha || /[\s^~:]/.test(base)) return false;
+  const tip = resolve(repo, 'refs/remotes/origin/' + base);
+  if (!tip) return false;
+  const a = ownLines(repo, tip, oldSha), b = ownLines(repo, tip, newSha);
+  return a !== null && a === b;
+}
+
+/** The base branch the feed shows for a rows-backend PR, or null. */
+export const feedBaseOf = (db: DatabaseSync, n: number): string | null => feedPrs(db).get(n)?.base ?? null;
+
 /** Resolves many revisions with one git call and caches the results (null for one git does not know). */
 function preResolve(repo: string, revs: string[]): void {
   const todo = [...new Set(revs)].filter((r) => r && !cache.has('rev|' + repo + '|' + r) && !/[\s^~:]/.test(r.replace(/^refs\/remotes\/origin\//, '')));

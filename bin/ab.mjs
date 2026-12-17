@@ -233,6 +233,11 @@
 //                                                      -> {"ok","repo","pr","sha","verdict","criteria","inserted","updated"}
 //   ab spike-verdict --bot "Grok Bot" '<json>' | ab spike-verdict --bot "Grok Bot" < verdict.json
 //                                                      Grok Bot's verdict on a box resource alert (temporary spike or real problem), stored in telemetry.db (table spike_verdicts).
+//   ab ci-diagnosis <signature | ci:<repo>/<n>:<check>> --verdict code|not_ours|flaky --summary "<one line>" --bot <name> [--ttl-days N]
+//                                                      caches a CI failure diagnosis by its normalized failure fingerprint (src/ci-diagnosis.ts; a failed-check
+//                                                      wake names the signature). code: the summary rides on the next wake for the same failure; not_ours: the
+//                                                      work ledger waits without waking anyone; flaky: the ledger reruns it once per head. Expires after 3 days.
+//   ab ci-diagnosis --list                             the live diagnoses, newest first (JSON lines).
 //   ab qa-escape --bot QA '<json>' | ab qa-escape --bot QA < escape.json
 //                                                      an escape: QA approved at approved_sha and someone else found a problem later (table qa_escapes).
 //                                                      {"repo":"acme/app","pr":123,"approved_sha":"<sha QA approved>","found_by":"bugbot|reviewer|ci|human",
@@ -264,6 +269,8 @@
 //                                                      comment text, its open and answered cards with Eric's answers, the work ledger and wait reason,
 //                                                      the files changed, the last handoff notes and the commands you will likely need. About 4k tokens
 //                                                      at most; long text is cut with where to read it whole. Start a fresh subagent with it for each item.
+//                                                      Versioned: it ends with its version; the same brief again in the same session prints one unchanged
+//                                                      line, --since <version> prints only the lines that changed (a subagent re-checking its item), --fresh all.
 //   ab writes [on|off] --bot <name> --eric-said ".." the GitHub writes switch (github-writes.env). No argument: status {on, allow, held}. on/off
 //                                                      only when Eric asked in his own words (quote them); he can also use the board's sidebar chip.
 //   ab handoff <item> --bot <name> < note.txt       stores a short handoff note (1500 characters at most; longer is refused, exit 2) on the item with
@@ -385,7 +392,7 @@ import { writeDecision } from "../src/review-decline.ts";
 import { adoptBot, boardOp, cliObserve, hashOf, instrumentCli, openTelemetryDb, setRefusalRule, telemetryDbPath, telemetryDisabled, withTelemetryDb } from "../src/telemetry.ts";
 import { logEvent } from "../src/ticket-events.ts";
 import { NOTICE_TAIL, eligibleAsk, postNotice, postNoticeOnce } from "../src/notices.ts";
-import { botMemoKey, onceInSession, priorRead, readArgsHash, rememberRead, sessionOf } from "../src/context-reads.ts";
+import { botMemoKey, onceInSession, priorRead, readArgsHash, rememberRead, sessionOf, versionedRead } from "../src/context-reads.ts";
 import { migrateWake } from "../src/db.ts";
 import { COMPLETION_OUTCOMES, isOutcome, recordCompletion } from "../src/completion.ts";
 import { listActivity, recordActivity } from "../src/activity.ts";
@@ -2359,7 +2366,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const { gatherBrief, clipCardText, feedPrs, findFeedPr } = await import("../src/item-brief-facts.ts");
   const bot = flag(args, "--bot") ?? process.env.AGENT_BOT;
   const usage = "usage: ab " + cmd + " <PR number | repo#N | card id> --bot <" + [...BOARD_BOTS].join("|") + ">" + (cmd === "handoff" ? " < note.txt" : "");
-  const raw = args.find((a) => !a.startsWith("--"));
+  const raw = args.find((a, i) => !a.startsWith("--") && !["--bot", "--since"].includes(args[i - 1]));
   if (!BOARD_BOTS.has(bot) || raw === undefined) die(2, cmd + ": " + usage);
   const feed = feedPrs(sql());
   const bare = /^#?(\d+)$/.exec(raw.trim());
@@ -2383,8 +2390,11 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   } else {
     const o = { bot, now: new Date(), timeZone: process.env.AGENT_BOARD_TIMEZONE || "America/New_York", full: true, isOpen: (d) => isOpen(d, b), isRead: () => true };
     const text = renderBrief(gatherBrief(sql(), item, bot, b, card, { now: o.now, defaultRepo: "rows-backend", cardText: (d) => clipCardText(cardDetail(b, d, o).split("\n").slice(2).join("\n"), d.id, bot) }));
-    cliObserve({ meta: { item: briefKey(item), kind: item.kind }, metrics: { returned_bytes: Buffer.byteLength(text) } });
-    console.log(text);
+    // Versioned (src/context-reads.ts versionedRead): the same brief again in this session is one line; --since <version> prints only what changed.
+    const r = versionedRead(sql(), { key: botMemoKey(bot) + "|" + briefKey(item), what: "ab brief " + itemArg(item) + " --bot " + (/\s/.test(bot) ? JSON.stringify(bot) : bot), text,
+      fresh: args.includes("--fresh"), since: flag(args, "--since") ?? null, session: sessionOf(), bot });
+    cliObserve({ meta: { item: briefKey(item), kind: item.kind, read_mode: r.mode, version: r.version }, metrics: { returned_bytes: Buffer.byteLength(r.out), full_bytes: Buffer.byteLength(text) } });
+    console.log(r.out);
   }
 } else if (cmd === "brief") {
   const brief = parseInput(args[0] && args[0].trim().startsWith("{") ? args[0] : fs.readFileSync(0, "utf8"));
@@ -2818,6 +2828,31 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     .filter((d) => isUndoPassCard(d) && sameSha(d.sha, sha) && d.answer?.answer === UNDO_PASS_YES && ["app", "chat"].includes(d.answer?.answered_by))
     .map((d) => ({ id: d.id, pr: d.undo_pass?.pr ?? null, group: d.group, sha: d.sha, answered_at: d.answer.answered_at, answered_by: d.answer.answered_by, answer_label: d.answer.answer_label, hunks: d.undo_pass?.hunks ?? [] }));
   console.log(JSON.stringify({ ok: true, sha, passes }));
+} else if (cmd === "ci-diagnosis") {
+  // CI failure diagnoses cached by normalized failure fingerprint (src/ci-diagnosis.ts). Deterministic: the bot says what it found once.
+  const { diagnosisError, listDiagnoses, recordDiagnosis, DEFAULT_TTL_DAYS } = await import("../src/ci-diagnosis.ts");
+  const usage = "usage: ab ci-diagnosis <signature | ci:<repo>/<n>:<check>> --verdict code|not_ours|flaky --summary \"<one line>\" --bot <name> [--ttl-days N] | ab ci-diagnosis --list";
+  if (args.includes("--list")) { for (const d of listDiagnoses(sql())) console.log(JSON.stringify(d)); process.exit(0); }
+  const bot = flag(args, "--bot") ?? process.env.AGENT_BOT;
+  if (!BOARD_BOTS.has(bot)) die(2, "ci-diagnosis: --bot <" + [...BOARD_BOTS].join("|") + "> is required. " + usage);
+  const raw = args.find((a, i) => !a.startsWith("--") && !["--verdict", "--summary", "--bot", "--ttl-days"].includes(args[i - 1]));
+  if (!raw) die(2, "ci-diagnosis: " + usage);
+  let signature = raw, item = null;
+  if (raw.startsWith("ci:")) {
+    item = sql().prepare("SELECT id, pr, sha, detail FROM work_items WHERE id = ?").get(raw) ?? null;
+    if (!item) die(5, "ci-diagnosis: no work item " + raw + " (ab work --all lists them)");
+    signature = JSON.parse(item.detail ?? "{}").signature ?? null;
+    if (!signature) die(5, "ci-diagnosis: " + raw + " has no failure signature (its log named no failure line); nothing to cache");
+  }
+  const d = { signature, verdict: flag(args, "--verdict"), summary: flag(args, "--summary") };
+  const bad = diagnosisError(d);
+  if (bad) die(2, "ci-diagnosis: " + bad + ". " + usage);
+  const ttl = flag(args, "--ttl-days");
+  if (ttl !== undefined && !(Number(ttl) > 0 && Number(ttl) <= 14)) die(2, "ci-diagnosis: --ttl-days must be a number from 0 to 14 (default " + DEFAULT_TTL_DAYS + ")");
+  const row = item ?? sql().prepare("SELECT id, pr, sha, detail FROM work_items WHERE json_extract(detail, '$.signature') = ? ORDER BY updated_at DESC LIMIT 1").get(signature) ?? null;
+  const saved = recordDiagnosis(sql(), { ...d, bot, check_name: row ? JSON.parse(row.detail ?? "{}").check ?? null : null, pr: row?.pr ?? null, sha: row?.sha ?? null, ttlDays: ttl === undefined ? undefined : Number(ttl) });
+  log({ op: "ci-diagnosis", signature, verdict: saved.verdict, bot });
+  console.log(JSON.stringify({ ok: true, signature: saved.signature, verdict: saved.verdict, expires_at: saved.expires_at, check: saved.check_name, pr: saved.pr }));
 } else if (cmd === "work") {
   // The work ledger (src/work-ledger.ts): who owns each PR blocker / review request and what it waits on. Read-only.
   const { workReport } = await import("../src/work-ledger.ts");
@@ -2830,5 +2865,5 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (args.includes(FULL_FLAG)) printOnce("ab rules --full", rulesMarkdown());
   else printOnce("ab rules", markdownSummary(rulesMarkdown(), "ab rules --full"));
 } else {
-  die(2, "usage: ab raise|build|schema|say|note|assistant|slack-draft|slack-posted|posted|send-error|post-hold|fix-sha|answer|heal-answers|read|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh|undo-pass|push-card|work|ready-push|done|activity|auth|brief|handoff (see header of " + process.argv[1] + ")");
+  die(2, "usage: ab raise|build|schema|say|note|assistant|slack-draft|slack-posted|posted|send-error|post-hold|fix-sha|answer|heal-answers|read|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh|undo-pass|push-card|ci-diagnosis|work|ready-push|done|activity|auth|brief|handoff (see header of " + process.argv[1] + ")");
 }

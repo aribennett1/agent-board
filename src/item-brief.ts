@@ -153,6 +153,27 @@ function commandsFor(f: BriefFacts): string[] {
   return out;
 }
 
+/**
+ * The skills this item needs, decided from the facts instead of "check the catalog and load every one that fits" (Eric, Dec 17 2026: load only
+ * the relevant instructions). Each bot's base set is the one its profile skill names; the situational ones are added only when the item shows
+ * the situation (a failing check, review threads to answer, a card that asks Eric). Bodies load on demand, so every skill left out is context saved.
+ */
+export const BASE_SKILLS: Record<string, string[]> = {
+  Engineer: ['engineer-plan-and-verify', 'rows-backend-standards', 'ponytail', 'learn-from-misses'],
+  QA: ['qa-clean-context-check', 'rows-backend-standards', 'ponytail-review', 'learn-from-misses'],
+  Planner: ['planner-learn-from-feedback', 'eric-context-story'],
+};
+export function skillsFor(f: BriefFacts): string[] {
+  const out = [...(BASE_SKILLS[f.bot] ?? [])];
+  const add = (s: string) => { if (!out.includes(s)) out.push(s); };
+  const c = f.pr?.checks ?? {};
+  const failing = (Array.isArray(c.failing) && c.failing.length > 0) || f.ledger.some((w) => w.kind === 'failed_check' && w.state !== 'resolved');
+  if (f.bot === 'Engineer' && failing) add('ci-flake-triage');
+  if ((f.bot === 'Engineer' || f.bot === 'Grok Bot') && (f.pr?.unresolved_count ?? 0) > 0) add('eric-writing');
+  if (f.bot !== 'QA' && (f.item.kind === 'card' || f.cards.some((x) => x.open))) { add('eric-context-story'); add('bro'); }
+  return out;
+}
+
 /** The brief as text: deterministic for the same facts, at most BRIEF_MAX_CHARS. */
 export function renderBrief(f: BriefFacts): string {
   const arg = itemArg(f.item), L: string[] = [];
@@ -192,6 +213,8 @@ export function renderBrief(f: BriefFacts): string {
   L.push('', 'HANDOFF NOTES (newest first)');
   if (!f.notes.length) L.push('  none yet');
   for (const n of f.notes) L.push('  - ' + etStamp(n.at) + ' ' + n.bot + (n.head_sha ? ' at ' + short(n.head_sha) : '') + (n.item !== briefKey(f.item) ? ' (on ' + n.item + ')' : '') + ':', ...n.note.split('\n').map((x) => '    ' + x));
+  const skills = skillsFor(f);
+  if (skills.length) L.push('', 'SKILLS (load these; any other only when the work turns out to need it): ' + skills.join(', '));
   L.push('', 'COMMANDS', ...commandsFor(f).map((c) => '  ' + c));
   if (pr) {
     const head = 'FILES CHANGED (' + (pr.files_count ?? f.files?.length ?? '?') + (pr.additions != null ? ', +' + pr.additions + '/-' + (pr.deletions ?? 0) : '') + ')';
