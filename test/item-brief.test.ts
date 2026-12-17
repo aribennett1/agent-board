@@ -73,13 +73,13 @@ test('ab brief: the PR, its open threads (long text cut with a pointer), its car
   assert.match(out, /\[open\] engineer-prc-9001-1: Cap the widget width\?/);
   assert.match(out, /\[answered\] engineer-prc-9001-0: Reply to the rename ask[^\n]*\n    Eric: "Post to GitHub" at Dec 13 4:00 PM ET/);
   assert.match(out, /WAITING ON: your answer: Cap the widget width\?/);
-  assert.match(out, /ab handoff widgets#9001 --bot Engineer < note\.txt/);
+  assert.match(out, /ab handoff widgets#9001 --bot Engineer --note "what was done, what is left"/);
   assert.match(out, /php-check dev\/ROWS-9001-widths --bot Engineer/);
   assert.ok(out.length <= BRIEF_MAX_CHARS + 1);
   assert.equal(run(db, ['brief', 'widgets#9001', '--bot', 'Engineer']).stdout, out, 'deterministic');
 });
 
-test('ab handoff: stores the note with the head sha and the next brief shows it; a note over the cap or an empty one is refused (exit 2)', () => {
+test('ab handoff: stores the note with the head sha and the next brief shows it; a note over the cap is refused (exit 2)', () => {
   const db = tmpBoard();
   const ok = run(db, ['handoff', '9001', '--bot', 'Engineer'], 'Capped the width in Widget.php; reply card engineer-prc-9001-1 waits on Eric.\n');
   assert.equal(ok.status, 0, ok.stderr);
@@ -93,8 +93,66 @@ test('ab handoff: stores the note with the head sha and the next brief shows it;
   const long = run(db, ['handoff', '9001', '--bot', 'Engineer'], 'x'.repeat(HANDOFF_MAX + 1));
   assert.equal(long.status, 2);
   assert.match(long.stderr, new RegExp('limit is ' + HANDOFF_MAX));
-  assert.equal(run(db, ['handoff', '9001', '--bot', 'Engineer'], '  \n').status, 2);
+  assert.equal(run(db, ['handoff', '9001', '--bot', 'Engineer', '--note', 'y'.repeat(HANDOFF_MAX + 1)]).status, 2, 'the cap holds for --note too');
   assert.equal(run(db, ['handoff', '9001'], 'note').status, 2, '--bot is required');
+});
+
+// A blank handoff is never refused (Eric, Dec 17 2026 12:25 AM ET, card grok-bots-handoff-empty-note: "Sure, make it easier to send").
+const notesOf = (db: string) => { const d = open(db); try { return d.prepare('SELECT item, bot, note FROM handoff_notes ORDER BY id').all() as Json[]; } finally { d.close(); } };
+const activityOf = (db: string, kind: string) => { const d = open(db); try { return d.prepare('SELECT bot, item_key, text, source FROM activity_log WHERE kind = ?').all(kind) as Json[]; } finally { d.close(); } };
+
+test('ab handoff --note: the note inline, before or after the item; --note wins over stdin', () => {
+  const db = tmpBoard();
+  const a = run(db, ['handoff', '9001', '--bot', 'Engineer', '--note', 'Inline: capped the width; card waits on Eric.']);
+  assert.equal(a.status, 0, a.stderr);
+  assert.equal(JSON.parse(a.stdout).auto, undefined, 'a real note is not marked auto');
+  const b = run(db, ['handoff', '--note', 'Note first, item after.', '--bot', 'Engineer', 'widgets#9001'], 'stdin loses\n');
+  assert.equal(b.status, 0, b.stderr);
+  const c = run(db, ['handoff', '9001', '--bot', 'Engineer'], 'From stdin.\n');
+  assert.equal(c.status, 0, c.stderr);
+  assert.deepEqual(notesOf(db).map((n) => n.note), ['Inline: capped the width; card waits on Eric.', 'Note first, item after.', 'From stdin.']);
+  assert.equal(activityOf(db, 'handoff.auto_note').length, 0);
+});
+
+test('ab handoff with a blank note: reuses the bot\'s last board message (on the item first), exit 0, one activity line, no refusal', () => {
+  const db = tmpBoard();
+  const d = open(db);
+  // An ab say about the PR, a newer reply on the PR's thread, and an even newer say about something else.
+  d.prepare("INSERT INTO activity_log (at, bot, kind, category, item_key, pr, text, template, source) VALUES (?, 'Engineer', 'bot.statement', 'engineer_work', 'ci:widgets#9001', 'widgets#9001', 'CI is green on widgets#9001.', 't', 'bot')").run('2026-12-14T20:10:00.000Z');
+  d.prepare("INSERT INTO activity_log (at, bot, kind, category, item_key, pr, text, template, source) VALUES (?, 'Engineer', 'bot.statement', 'engineer_work', 'ci:widgets#77', 'widgets#77', 'Unrelated PR is green.', 't', 'bot')").run('2026-12-14T20:30:00.000Z');
+  const doc = JSON.parse((d.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json).json);
+  doc.details = { 'mypr:widgets/9001': { thread: [{ at: '2026-12-14T20:20:00.000Z', from: 'bot', bot: 'Engineer', text: 'Pushed the width cap; waiting on CI.' }, { at: '2026-12-14T20:25:00.000Z', from: 'eric', text: 'ok' }] } };
+  d.prepare("UPDATE ui_doc SET json = ? WHERE key = 'board'").run(JSON.stringify(doc));
+  d.close();
+  for (const input of ['  \n', undefined]) {
+    const r = run(db, ['handoff', '9001', '--bot', 'Engineer'], input);
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.auto, 'reused_last_message_on_item');
+    assert.equal(j.note, '(auto: reused last message) Pushed the width cap; waiting on CI.');
+  }
+  assert.equal(run(db, ['handoff', '9001', '--bot', 'Engineer', '--note', '   ']).status, 0, 'a blank --note is not refused either');
+  const acts = activityOf(db, 'handoff.auto_note');
+  assert.equal(acts.length, 3);
+  assert.equal(acts[0].bot, 'Engineer');
+  assert.equal(acts[0].item_key, 'widgets#9001');
+  assert.equal(acts[0].source, 'script');
+  // On a card with nothing said on it, the bot's newest message anywhere stands in.
+  const card = run(db, ['handoff', 'engineer-prc-9001-1', '--bot', 'Engineer'], '');
+  assert.equal(card.status, 0, card.stderr);
+  assert.equal(JSON.parse(card.stdout).auto, 'reused_last_message');
+  assert.equal(JSON.parse(card.stdout).note, '(auto: reused last message) Unrelated PR is green.');
+  assert.match(run(db, ['brief', '9001', '--bot', 'QA']).stdout, /\(auto: reused last message\) Pushed the width cap/);
+});
+
+test('ab handoff with a blank note and no history: stores the placeholder, exit 0, no refusal', () => {
+  const db = tmpBoard();
+  const r = run(db, ['handoff', '9001', '--bot', 'QA'], '');
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, '', 'no refusal output');
+  assert.equal(JSON.parse(r.stdout).auto, 'placeholder');
+  assert.deepEqual(notesOf(db).map((n) => ({ ...n })), [{ item: 'widgets#9001', bot: 'QA', note: '(auto) no note given' }]);
+  assert.equal(activityOf(db, 'handoff.auto_note').length, 1);
 });
 
 test('renderBrief stays under the cap however much the item has', () => {

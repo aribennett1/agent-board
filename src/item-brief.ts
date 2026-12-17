@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { ID_RE } from './raise-core.ts';
 import { cardContract } from './card-builders.ts';
 import { prIdentity } from './ui-modules.ts';
+import { prOfRef } from './activity.ts';
 
 // One fresh session per work item (Eric, Dec 14 2026, 10:09 PM ET: "Build it", on "Build the per-item fresh sessions with a board brief?").
 // Telemetry that night: bot sessions longer than 60 steps cost $134.55 of $216.52, because every step re-read a long chat that covered many PRs.
@@ -52,10 +53,10 @@ export const itemArg = (i: BriefItem): string => (i.kind === 'pr' ? i.repo.toLow
 
 const botArg = (bot: string): string => (/^[\w-]+$/.test(bot) ? bot : JSON.stringify(bot));
 export const briefCommand = (item: string, bot: string): string => 'ab brief ' + item + ' --bot ' + botArg(bot);
-export const handoffCommand = (item: string, bot: string): string => 'ab handoff ' + item + ' --bot ' + botArg(bot) + ' < note.txt';
+export const handoffCommand = (item: string, bot: string): string => 'ab handoff ' + item + ' --bot ' + botArg(bot) + ' --note "what was done, what is left"';
 
 /** The one line an act wake adds after its items: start fresh from the brief, leave a note when done. */
-export const FRESH_SESSION_LINE = 'Fresh session per item: start a fresh subagent for each item with only the output of its brief command below as context (not this chat), and when it is done have it run ab handoff <item> --bot <you> with a short note (what was done, what is left) on stdin.';
+export const FRESH_SESSION_LINE = 'Fresh session per item: start a fresh subagent for each item with only the output of its brief command below as context (not this chat), and when it is done have it run ab handoff <item> --bot <you> --note "what was done, what is left" (or the note on stdin).';
 
 /** The brief lines for a wake: the fresh-session line and one exact command per distinct item. Empty when no item has a brief. */
 export function wakeBriefLines(keys: string[], bot: string | null | undefined): string[] {
@@ -71,9 +72,44 @@ export type HandoffNote = { id: number; item: string; bot: string; note: string;
 /** Why a note is refused, or null. */
 export function handoffNoteError(note: string): string | null {
   const t = note.trim();
-  if (!t) return 'the note is empty: write what was done and what is left on stdin';
+  if (!t) return 'the note is empty: pass --note "what was done, what is left"';
   if (t.length > HANDOFF_MAX) return 'the note is ' + t.length + ' characters; the limit is ' + HANDOFF_MAX + '. Keep it to what was done, what is left and where things are (paths, shas, card ids); the next session reads it with the brief';
   return null;
+}
+
+/** The note a blank handoff stores when the bot has never written anything to reuse. */
+export const HANDOFF_PLACEHOLDER = '(auto) no note given';
+export const HANDOFF_REUSED_MARK = '(auto: reused last message) ';
+
+/**
+ * A blank handoff is not refused (Eric, Dec 17 2026 12:25 AM ET, card grok-bots-handoff-empty-note: "Sure, make it easier to send"; Engineer sent
+ * it blank three times, Dec 15 to Dec 16 11:50 PM ET, and each refusal woke a triage run). The bot's newest board message stands in for the note:
+ * its newest reply on the item's thread or ab say line about the item, else its newest anywhere. Null when it has written nothing.
+ */
+export function lastBotMessage(db: DatabaseSync, details: Json | null | undefined, item: BriefItem, bot: string): { text: string; at: string; on_item: boolean } | null {
+  const who = bot.toLowerCase();
+  const prRef = item.kind === 'pr' ? item.repo.toLowerCase() + '#' + item.number : null;
+  const cardKeys = item.kind === 'card' ? [item.id, 'decision:' + item.id] : [];
+  const threadOnItem = (key: string) => (prRef ? prOfRef(key)?.toLowerCase() === prRef : cardKeys.includes(key));
+  const all: { text: string; at: string; on_item: boolean }[] = [];
+  for (const [key, d] of Object.entries(details && typeof details === 'object' ? details : {})) {
+    for (const t of (d as Json)?.thread ?? []) {
+      if (t?.from === 'bot' && String(t.bot ?? '').toLowerCase() === who && typeof t.text === 'string' && t.text.trim() && t.at) all.push({ text: t.text.trim(), at: t.at, on_item: threadOnItem(key) });
+    }
+  }
+  const says = db.prepare("SELECT at, text, item_key, pr FROM activity_log WHERE source = 'bot' AND kind = 'bot.statement' AND lower(bot) = ? AND text IS NOT NULL AND trim(text) != '' ORDER BY at DESC, id DESC LIMIT 200").all(who) as Json[];
+  for (const r of says) all.push({ text: String(r.text).trim(), at: r.at, on_item: prRef ? String(r.pr ?? '').toLowerCase() === prRef : cardKeys.includes(r.item_key) });
+  const notes = db.prepare("SELECT created_at AS at, text, link FROM ui_notifications WHERE lower(bot) = ? AND text IS NOT NULL AND trim(text) != '' ORDER BY created_at DESC, id DESC LIMIT 50").all(who) as Json[];
+  for (const r of notes) all.push({ text: String(r.text).trim(), at: r.at, on_item: prRef ? prOfRef(r.link)?.toLowerCase() === prRef : cardKeys.includes(r.link) });
+  const newest = (xs: typeof all) => xs.sort((x, y) => (x.at < y.at ? 1 : x.at > y.at ? -1 : 0))[0] ?? null;
+  return newest(all.filter((x) => x.on_item)) ?? newest(all);
+}
+
+/** The note to store for a blank handoff: the reused message (marked, cut to the cap) or the placeholder. */
+export function fallbackHandoffNote(m: { text: string } | null): string {
+  if (!m) return HANDOFF_PLACEHOLDER;
+  const t = HANDOFF_REUSED_MARK + m.text;
+  return t.length <= HANDOFF_MAX ? t : t.slice(0, HANDOFF_MAX - 1).trimEnd() + '…';
 }
 
 export function saveHandoff(db: DatabaseSync, n: Omit<HandoffNote, 'id'>): HandoffNote {
