@@ -81,3 +81,40 @@ test('re-raising the same ready card, another commit, or after the open one is a
   e.put(b);
   assert.equal(e.cli(ready('qa-pr-2439-ready-879ee09a')).status, 0, 'a replaced card does not block');
 });
+
+// Card eggbot-bots-qa-ready-dedupe (Eric, Dec 17 2026 4:41 PM ET: "Yes, enforce one ready card per commit"): qa-pr-2538-ready (commit only in its
+// sha field) and qa-pr-2538-ready-7b18331 were both open on Home for the same commit.
+test('a ready card with no commit in its id counts by its sha field: a second card for that commit is refused', () => {
+  const e = setup();
+  assert.equal(e.cli(ready('qa-pr-2439-ready', { sha: '879ee091b2c3' })).status, 0);
+  const r = e.cli(ready('qa-pr-2439-ready-879ee09'));
+  assert.equal(r.status, 4, r.stderr);
+  assert.match(r.stderr, /duplicate_qa_ready: .*qa-pr-2439-ready\b/);
+  assert.deepEqual(e.ids(), ['qa-pr-2439-ready']);
+});
+
+test('a ready card for a new commit replaces the open ready card for the same PR; other PRs and answered cards are left alone', () => {
+  const e = setup();
+  assert.equal(e.cli(ready('qa-pr-2439-ready-879ee09')).status, 0);
+  assert.equal(e.cli(ready('qa-pr-2440-ready-aaaaaaa', { group: '#2440', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2440' })).status, 0);
+  const r = e.cli(ready('qa-pr-2439-ready-1234567', { question: 'Is the new commit on [#2439](https://github.com/ROWSHR/rows-backend/pull/2439) ready for you to look over?' }));
+  assert.equal(r.status, 0, r.stderr);
+  const byId = Object.fromEntries(e.board().decisions.map((d: Json) => [d.id, d]));
+  assert.equal(byId['qa-pr-2439-ready-879ee09'].superseded_by, 'qa-pr-2439-ready-1234567');
+  assert.match(byId['qa-pr-2439-ready-879ee09'].stale_reason, /one QA ready card per PR/);
+  assert.equal(byId['qa-pr-2440-ready-aaaaaaa'].superseded_by, undefined);
+  assert.equal(byId['qa-pr-2439-ready-1234567'].superseded_by, undefined);
+  const open = e.board().decisions.filter((d: Json) => !d.answer && !d.superseded_by && /^qa-pr-2439-ready/.test(d.id));
+  assert.equal(open.length, 1);
+});
+
+test('re-raising one of two legacy open ready cards for the same commit replaces the other', () => {
+  const e = setup();
+  const b = e.board();
+  b.decisions = [ready('qa-pr-2439-ready', { sha: '879ee091b' }), ready('qa-pr-2439-ready-879ee09')];
+  e.put(b);
+  assert.equal(e.cli(ready('qa-pr-2439-ready-879ee09', { priority: 'high' })).status, 0);
+  const byId = Object.fromEntries(e.board().decisions.map((d: Json) => [d.id, d]));
+  assert.equal(byId['qa-pr-2439-ready'].superseded_by, 'qa-pr-2439-ready-879ee09');
+  assert.equal(byId['qa-pr-2439-ready-879ee09'].superseded_by, undefined);
+});

@@ -1026,16 +1026,29 @@ export function storedQaReadyId(b: Json, id: string): string {
 /** qa-<N>-ready-<sha> stored as qa-pr-<N>-ready-<sha>. */
 export const canonicalQaReadyId = (id: string): string => { const k = qaReadyKey(id); return k?.short ? 'qa-pr-' + k.pr + '-ready-' + k.sha : id; };
 
+// One QA ready card per PR (Eric, Dec 17 2026 4:41 PM ET, card eggbot-bots-qa-ready-dedupe: "Yes, enforce one ready card per commit"): QA raised
+// qa-pr-2538-ready (commit only in its sha field) and qa-pr-2538-ready-7b18331 for the same commit, and both sat on Home. A ready card is also
+// qa-pr-<N>-ready with no commit in the id (its sha field then names the commit); a second one for the same commit is refused, and a raise of a ready
+// card replaces every other open ready card for that PR (another commit, or none known).
+const QA_READY_ANY = /^qa-(pr-)?(\d+)-ready(?:-([0-9a-f]{7,40}))?$/i;
+/** The PR and commit of a QA ready card (the commit from its id, else its sha field; null when neither names one), or null for any other card. */
+export function qaReadyCard(d: Json): { pr: string; sha: string | null } | null {
+  const m = QA_READY_ANY.exec(String(d?.id ?? ''));
+  if (!m) return null;
+  const sha = m[3] ?? (typeof d?.sha === 'string' && /^[0-9a-f]{7,40}$/i.test(d.sha) ? d.sha : null);
+  return { pr: m[2], sha: sha ? sha.toLowerCase() : null };
+}
+
 /**
  * A new QA ready card whose PR and commit (from its id, either format) already have an open ready card under another id: the refusal message
  * naming that card, or null. An answered or replaced card does not block, and neither does another commit.
  */
-export function openQaReadyDuplicate(cards: Json[], id: string): string | null {
-  const ready = qaReadyKey(id);
-  if (!ready) return null;
+export function openQaReadyDuplicate(cards: Json[], id: string, sha?: unknown): string | null {
+  const ready = qaReadyCard({ id, sha });
+  if (!ready?.sha) return null;
   const open = (Array.isArray(cards) ? cards : []).find((x: Json) => {
-    const o = x?.id !== id && !x?.answer && !x?.superseded_by ? qaReadyKey(x?.id) : null;
-    return !!o && o.pr === ready.pr && sameSha(o.sha, ready.sha);
+    const o = x?.id !== id && !x?.answer && !x?.superseded_by ? qaReadyCard(x) : null;
+    return !!o?.sha && o.pr === ready.pr && sameSha(o.sha, ready.sha!);
   });
   return open ? 'refusing: ' + id + ' repeats the open QA ready card ' + open.id + ' for #' + ready.pr + ' at ' + ready.sha + '. Update that card by re-raising its id. ' + TERMINAL_TAIL : null;
 }
@@ -1060,7 +1073,7 @@ export function writeRaise(io: BoardIO, d: Json, o: RaiseOpts): RaiseOk | Fail {
     if (prGroup && Array.isArray(d.post_comments)) d.post_comments = carryDeclined(declinedForPr(b, prGroup[1], Number(prGroup[2])), d.post_comments).comments;
     const k = b.decisions.findIndex((x: Json) => x.id === d.id);
     if (k < 0 && io.archived(d.id)) return refuse('archived', 'refusing: ' + d.id + ' was answered and archived. ' + TERMINAL_TAIL, 4);
-    const dupReady = k < 0 ? openQaReadyDuplicate(b.decisions, d.id) : null;
+    const dupReady = k < 0 ? openQaReadyDuplicate(b.decisions, d.id, d.sha) : null;
     if (dupReady) return refuse('duplicate_qa_ready', dupReady, 4);
     // The shared card lifecycle decides: a final answer is never restored; a card his note cleared comes back fresh when
     // the ask changed (his old answer asks stay as history under a retired id); an unchanged re-raise keeps his note parked.
@@ -1122,6 +1135,16 @@ export function writeRaise(io: BoardIO, d: Json, o: RaiseOpts): RaiseOk | Fail {
         if (prev.id !== stored.id && !prev.answer && !prev.superseded_by && isPushCard(prev) && prev.group === stored.group && (!prev.sha || !sameSha(prev.sha, stored.sha))) {
           prev.superseded_by = stored.id;
           if (!prev.stale_reason) prev.stale_reason = 'SHA moved to ' + stored.sha.slice(0, 9);
+        }
+      }
+    }
+    const ready = qaReadyCard(stored);
+    if (ready) {
+      for (const prev of b.decisions) {
+        const o = prev.id !== stored.id && !prev.answer && !prev.superseded_by ? qaReadyCard(prev) : null;
+        if (o && o.pr === ready.pr) {
+          prev.superseded_by = stored.id;
+          if (!prev.stale_reason) prev.stale_reason = 'Replaced by ' + stored.id + ' (one QA ready card per PR)';
         }
       }
     }
