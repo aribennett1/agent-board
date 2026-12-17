@@ -41,6 +41,7 @@ import { makeAutoPost, type GhRunner } from './review-auto-post.ts';
 import { makeGithubSend } from './github-post.ts';
 import { makeSlackSend, type SlackCall } from './slack-send.ts';
 import { reportFailure } from './failure-hook.ts';
+import { wakeFetch } from './test-run.ts';
 
 // The action board UI's server side, ported from the original local board's dev-server routes (/__ab/*):
 // the live board feed, the webhook forwarder, the conversation record, delivery log, priority and "Not relevant".
@@ -276,7 +277,7 @@ export function uiBuild(distDir = join(ROOT, 'ui', 'dist')): string | null {
 }
 
 export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions = {}) {
-  const fetchImpl = o.fetchImpl ?? (fetch as unknown as NonNullable<UiOptions['fetchImpl']>);
+  const fetchImpl = o.fetchImpl ?? wakeFetch(fetch as unknown as NonNullable<UiOptions['fetchImpl']>);
   const distDir = o.distDir ?? join(ROOT, 'ui', 'dist');
   const repliesDir = o.repliesDir ?? (o.dbPath ? join(resolve(o.dbPath, '..'), 'replies') : null);
   const runAb = o.runAb ?? makeRunAb(o.dbPath);

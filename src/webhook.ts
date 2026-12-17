@@ -1,12 +1,13 @@
 import type { WebhookConfig } from './config.ts';
 import { webhookDelivery } from './telemetry-board.ts';
+import { wakeFetch } from './test-run.ts';
 
 export type Payload = { event: 'task.answered' | 'task.message'; task_id: string; text: string; sent_at: string };
 export type Fetch = (url: string, init: { method: string; headers: Record<string, string>; body: string; signal: AbortSignal }) => Promise<{ ok: boolean; status: number }>;
 export type Notify = (p: Payload) => Promise<'sent' | 'disabled' | 'failed'>;
 
 /** POST a payload to the configured wake webhook (a task answer or message from Eric: wake 'act', src/wake-kind.ts).  Never throws and never logs the URL or the auth value. */
-export function makeNotify(cfg: WebhookConfig | null, fetchImpl: Fetch = fetch as unknown as Fetch, timeoutMs = 10_000): Notify {
+export function makeNotify(cfg: WebhookConfig | null, fetchImpl: Fetch = wakeFetch(fetch as unknown as Fetch), timeoutMs = 10_000): Notify {
   return async (p) => {
     if (!cfg) return 'disabled';
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };

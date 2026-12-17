@@ -994,6 +994,20 @@ function groupBy<T>(xs: T[], k: (x: T) => string): Map<string, T[]> {
   return m;
 }
 
+/**
+ * The PRs in the live board feed (ui_feed: My PRs and Others' PRs, as repo#number), or null until GitHub has answered the feed once.
+ * A failed refresh keeps the last lists (src/feed.ts refreshFeed), so a GitHub hiccup never empties it.
+ */
+export function feedPrKeys(db: DatabaseSync): Set<string> | null {
+  const row = db.prepare("SELECT json FROM ui_feed WHERE key = 'feed'").get() as { json: string } | undefined;
+  if (!row) return null;
+  let f: Record<string, any>;
+  try { f = JSON.parse(row.json); } catch { return null; }
+  if (!f?.github?.last_ok) return null;
+  const prs = [...(Array.isArray(f.mine) ? f.mine : []), ...(Array.isArray(f.others) ? f.others : [])];
+  return new Set(prs.filter((p) => p?.repo && Number.isInteger(p.number)).map((p) => p.repo + '#' + p.number));
+}
+
 /** The activity-log kind of a CI infrastructure escalation (one per cause per 2 hours). */
 export const INFRA_KIND = 'wake.ci_infra';
 
@@ -1007,14 +1021,18 @@ export async function escalateInfra(db: DatabaseSync, now: Date, grokSend?: Grok
   const at = now.toISOString();
   // Cards this path wrote before are Eric's no longer: any still open is closed by the script.
   settleCards(db, openCardIds(db, 'grok-ci-infra-'), { answer: 'Not needed: CI infrastructure failures go to the activity log and Grok Bot.' }, now);
-  const infra = openWork(db, { kind: 'infra_check' }).filter((w) => !w.card_id);
+  // Only PRs in the live board feed (Eric, Dec 17 2026 2:18 PM ET, card eggbot-bots-test-wake-isolation): a merged, closed or fixture PR such as
+  // rows-backend#61 never wakes Grok Bot or writes an activity line. Until the feed has loaded once, nothing is dropped.
+  const feed = feedPrKeys(db);
+  const inFeed = (w: WorkItem) => !feed || feed.has(w.pr);
+  const infra = openWork(db, { kind: 'infra_check' }).filter((w) => !w.card_id && inFeed(w));
   const done: string[] = [];
   for (const [fp, list] of groupBy(infra, (w) => String(detailOf(w).fingerprint ?? w.id))) {
     const prs = new Set(list.map((w) => w.pr));
     const failedAgain = list.some((w) => w.waiting_on === 'infra_escalation');
     if (!failedAgain && prs.size < 2) continue;
     const id = 'grok-ci-infra-' + fp.slice(0, 12);
-    const all = [...new Map([...openWork(db, { kind: 'infra_check' }).filter((w) => w.card_id === id), ...list].map((w) => [w.id, w])).values()];
+    const all = [...new Map([...openWork(db, { kind: 'infra_check' }).filter((w) => w.card_id === id && inFeed(w)), ...list].map((w) => [w.id, w])).values()];
     const d0 = detailOf(list[0]);
     const lines = all.map((w) => w.pr + ' "' + detailOf(w).check + '" at ' + (w.sha ?? '').slice(0, 7) + (detailOf(w).run ? ' (' + detailOf(w).run + ')' : ''));
     const what = 'CI infrastructure failure on ' + prs.size + ' PR' + (prs.size === 1 ? '' : 's') + ': the same CI failure hit ' + (prs.size === 1 ? 'this PR' : prs.size + ' PRs') + " and it is the platform's, not the code's (matched " + String(d0.rule ?? 'infra').slice(0, 80) + '). ' + (failedAgain ? 'The board reran the failed jobs once and they failed the same way again.' : 'It reran each failed job once.') + ' Engineer was not woken: no code change fixes this.';

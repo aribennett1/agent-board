@@ -4,6 +4,7 @@ import { alertNoWakeLink } from './wake-alert.ts';
 import { slimPayload } from './context.ts';
 import type { Fetch } from './webhook.ts';
 import { webhookDelivery } from './telemetry-board.ts';
+import { wakeFetch } from './test-run.ts';
 
 type Json = Record<string, any>;
 
@@ -80,7 +81,7 @@ export async function deliverToBot(db: DatabaseSync, payload: Json, opts: Delive
   }
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (hook.auth) headers.Authorization = hook.auth;
-  const fetchImpl = opts.fetchImpl ?? (fetch as unknown as Fetch);
+  const fetchImpl = opts.fetchImpl ?? wakeFetch(fetch as unknown as Fetch);
   const body = JSON.stringify(slimPayload(payload, route.bot));
   try {
     const r = await fetchImpl(hook.url, { method: 'POST', headers, body, signal: AbortSignal.timeout(opts.timeoutMs ?? 15_000) });

@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
 import { backfillTicketEvents, repairEventBots, repairNotifyEvents } from './ticket-events.ts';
 import { migratePrNotes } from './pr-note.ts';
+import { assertNotLiveDb } from './test-run.ts';
 
 export const BOTS = ['planner', 'engineer', 'qa', 'ops', 'chief'] as const;
 export const AUTHORS = [...BOTS, 'human', 'script'] as const;
@@ -12,6 +13,7 @@ const schema = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8');
 
 export function open(path: string): DatabaseSync {
   // timeout: concurrent bot CLIs queue on the write lock instead of failing
+  assertNotLiveDb(path);
   const db = new DatabaseSync(path, { timeout: 5000 });
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
   db.exec(schema);

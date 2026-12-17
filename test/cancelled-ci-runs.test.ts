@@ -93,7 +93,8 @@ test('a cancel for another reason keeps today\'s infra behavior', async () => {
   const cancelled = check('test', 'CANCELLED', { run: 888, job: 556 });
   const data: Record<number, Json> = { 61: prData(61, [check('test', null)]) };
   const reruns: string[] = [];
-  const e = setup(61, data, { lastCall: () => null, failureLog: async () => null, cancelAnnotations: async () => 'The run was canceled by a user', rerun: async (a) => (reruns.push(a.runId), true) });
+  // grokSend stubbed: without it the infra escalation woke the real Grok Bot on every npm test (Dec 17 2026, rows-backend#61 run 888).
+  const e = setup(61, data, { lastCall: () => null, failureLog: async () => null, cancelAnnotations: async () => 'The run was canceled by a user', rerun: async (a) => (reruns.push(a.runId), true), grokSend: async () => true });
   await e.run(0);
   data[61] = prData(61, [cancelled]);
   await e.run(5 * MIN);

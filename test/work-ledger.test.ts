@@ -411,3 +411,46 @@ test('an escalation card still open on Eric\'s Home from before is closed by the
   assert.equal(getWork(e.db, id)!.state, 'escalated');
   assert.equal(e.sent.length, n, 'not handed to Engineer again');
 });
+
+// Eric, Dec 17 2026 2:18 PM ET, card eggbot-bots-test-wake-isolation: "Yes, isolate tests and drop non-feed infra events".
+const setFeed = (db: ReturnType<typeof open>, prs: number[], lastOk: string | null = new Date(T0).toISOString()) =>
+  db.prepare("INSERT INTO ui_feed (key, json, updated_at) VALUES ('feed', ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json").run(
+    JSON.stringify({ mine: prs.map((n) => ({ repo: 'rows-backend', number: n })), others: [], github: { ok: !!lastOk, last_ok: lastOk } }), new Date(T0).toISOString());
+async function infraOn(feed: number[] | null, lastOk?: string | null) {
+  const grok: Json[] = [];
+  const logs: Record<string, string> = { '1': PULL_AUTH, '2': PULL_429, '3': PULL_429, '4': PULL_AUTH };
+  const data: Record<number, Json> = { 60: prData(60), 61: prData(61) };
+  const e = setup([{ number: 60 }, { number: 61 }], data, { failureLog: async (u) => logs[/runs\/(\d+)/.exec(u)?.[1] ?? ''] ?? null, rerun: async () => true, grokSend: async (p) => (grok.push(p), true) });
+  if (feed) setFeed(e.db, feed, lastOk);
+  await e.run(0);
+  data[60] = prData(60, { checks: [run('Flaky Test Check (Run 1)', 'FAILURE', 1)] });
+  data[61] = prData(61, { checks: [run('Flaky Test Check (Run 2)', 'FAILURE', 2)] });
+  await e.run(5 * MIN);
+  data[60] = prData(60, { checks: [run('Flaky Test Check (Run 1)', 'FAILURE', 3)] });
+  data[61] = prData(61, { checks: [run('Flaky Test Check (Run 2)', 'FAILURE', 4)] });
+  await e.run(20 * MIN);
+  const wakes = grok.filter((p) => p.event === 'ci.infra');
+  const lines = (e.db.prepare("SELECT count(*) AS n FROM activity_log WHERE kind = 'wake.ci_infra'").get() as Json).n;
+  return { wakes, lines, text: (e.db.prepare("SELECT group_concat(text, ' | ') AS t FROM activity_log WHERE kind = 'wake.ci_infra'").get() as Json).t ?? '' };
+}
+
+test('ci.infra for a PR not in the board feed (merged or fixture, like rows-backend#61): no Grok Bot wake, no activity line', async () => {
+  const r = await infraOn([2446]);
+  assert.equal(r.wakes.length, 0);
+  assert.equal(r.lines, 0);
+});
+
+test('ci.infra keeps the PRs in the feed and drops the rest of the same cause', async () => {
+  const r = await infraOn([60]);
+  assert.equal(r.lines, 1);
+  assert.equal(r.wakes.length, 1);
+  assert.deepEqual(r.wakes[0].prs, ['rows-backend#60']);
+  assert.doesNotMatch(r.text, /rows-backend#61/);
+});
+
+test('ci.infra is not dropped before the feed has loaded (no feed row, or GitHub never answered)', async () => {
+  for (const r of [await infraOn(null), await infraOn([2446], null)]) {
+    assert.equal(r.wakes.length, 1);
+    assert.deepEqual([...r.wakes[0].prs].sort(), ['rows-backend#60', 'rows-backend#61']);
+  }
+});
