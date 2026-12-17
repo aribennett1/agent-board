@@ -1,3 +1,4 @@
+import { draftsAllowed } from './hands-off-off.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { open } from '../src/db.ts';
@@ -137,7 +138,7 @@ test('a taken-over PR (Zach) read for the first time seeds its old comments but 
   assert.equal(old.delivery, 'seeded');
 });
 
-test('stuck draft: a draft idle for a day wakes Engineer; a stacked draft or one Eric keeps a draft does not', async () => {
+test('stuck draft: a draft idle for a day wakes Engineer; a stacked draft or one Eric keeps a draft does not', draftsAllowed(async () => {
   const old = new Date(T0 - 2 * 24 * 3_600_000).toISOString();
   const data: Record<number, Json> = { 10: prData(10), 20: prData(20), 30: prData(30) };
   const e = setup([{ number: 10 }, { number: 20 }, { number: 30 }], data);
@@ -151,7 +152,7 @@ test('stuck draft: a draft idle for a day wakes Engineer; a stacked draft or one
   await e.run(5 * MIN);
   const kinds = e.sent.flatMap((p) => kindsOf(p));
   assert.deepEqual(kinds, ['rows-backend#10 stuck_draft']);
-});
+}));
 
 const GATE_2 = ['- ⏳ 0/2 human approvals on the current commit'];
 const targetStates = (e: ReturnType<typeof setup>) => (e.db.prepare("SELECT state FROM wake_targets WHERE item_kind = 'missing_approvals' ORDER BY rowid").all() as Json[]).map((r) => r.state);

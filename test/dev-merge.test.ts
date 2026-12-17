@@ -459,10 +459,12 @@ esac
   const board = (...extra: string[]) => execFileSync(process.execPath, [join(import.meta.dirname, '..', 'bin', 'board.ts'), 'dev-merge', '--repo', dir, '--dry-run', ...extra], {
     encoding: 'utf8', env: abEnv({ PATH: `${bin}:${process.env.PATH}`, AGENT_BOARD_DB: join(dir, 'b.db'), AGENT_BOARD_GH_AUTHOR: '' }),
   });
-  assert.match(board(), /1\teric-root\tdev\torigin\/dev\n2\tzach-a\tdev\torigin\/dev\n3\t  zach-b\tzach-a\torigin\/zach-a \(after zach-a/);
+  // zach-b is stacked on zach-a (its base is not dev): hands-off since Dec 17 2026 2:57 PM ET, so it is skipped, not merged.
+  assert.match(board(), /zach-b: skipped, hands-off[^\n]*\n[^]*1\teric-root\tdev\torigin\/dev\n2\tzach-a\tdev\torigin\/dev\n/);
+  assert.doesNotMatch(board(), /\tzach-b\t/);
   const one = board('--gh-author', 'zachflower');
   assert.doesNotMatch(one, /eric-root/);
-  assert.match(one, /zach-b/);
+  assert.match(one, /zach-b: skipped, hands-off/);
 });
 
 test('openPrs marks a PR labeled Not Ready For Tests, in any case and with the emoji', async () => {

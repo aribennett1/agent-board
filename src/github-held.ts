@@ -140,8 +140,8 @@ export async function githubHeldTick(db: DatabaseSync, deps: HeldDeps, now = new
     await refreshPushes(db, deps, at).catch((e) => console.error('github-held: could not list branches: ' + errText(e)));
     if (!out.on) refreshPosts(db, deps, at);
     // Writes off: only an exception's items (an allowed PR, never a labeled one) go out. Writes on: everything. Each item is its own.
-    const open = (pr: string | null, branch?: string | null) => out.on || writesOpenFor(db, pr, branch, deps.file);
-    if (out.on) db.prepare("UPDATE github_held SET state = 'done', updated_at = ? WHERE kind = 'post' AND state IN " + OPEN).run(at);
+    const open = (pr: string | null, branch?: string | null) => writesOpenFor(db, pr, branch, deps.file); // a hands-off PR waits even while writes are on
+    if (out.on) for (const r of openRows(db, 'post')) if (open(r.pr)) setRow(db, r.id, { state: 'done' }, at); // a hands-off PR's held post stays held: it goes out once the PR is ready and based on dev
     // Posts: their own outbox posts them (isDue is open for an exception's PR); a pass now makes it right away, not at the next minute.
     if (turnedOn || (!out.on && openRows(db, 'post').some((r) => open(r.pr)))) await deps.afterOn?.().catch((e) => console.error('github-held: post sweep failed: ' + errText(e)));
     const gh = deps.gh ?? ((args: string[], input?: string, pr?: number) => ghWrite(args, 'github-held', 'replay ' + args.slice(0, 2).join(' '), input, pr));

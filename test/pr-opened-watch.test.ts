@@ -38,10 +38,10 @@ function setup(initial: Record<string, Json[]> = {}) {
 /** A first run that records what is open without waking anyone, so the next PR is a real open. */
 const seeded = async (e: ReturnType<typeof setup>) => { await e.run(); e.sent.length = 0; };
 
-test('an opened draft PR wakes QA with its number, title, head SHA and base', async () => {
+test('an opened PR wakes QA with its number, title, head SHA and base', async () => {
   const e = setup();
   await seeded(e);
-  e.eric([pr(7, 'abc1234567', { isDraft: true, baseRefName: 'develop' })]);
+  e.eric([pr(7, 'abc1234567', { baseRefName: 'develop' })]);
   const r = await e.run();
   assert.equal(r.delivered, true);
   assert.equal(e.sent.length, 1);
@@ -50,13 +50,27 @@ test('an opened draft PR wakes QA with its number, title, head SHA and base', as
   assert.equal(p.to_bot, 'QA');
   assert.equal(p.agent_id, cfg.agentId);
   assert.equal(p.wake, 'act');
-  assert.deepEqual(p.prs, [{ number: 7, url: 'https://github.com/ROWSHR/rows-backend/pull/7', title: 'PR 7', head_sha: 'abc1234567', base: 'develop', draft: true, author: 'aribennett1', reason: 'opened' }]);
+  assert.deepEqual(p.prs, [{ number: 7, url: 'https://github.com/ROWSHR/rows-backend/pull/7', title: 'PR 7', head_sha: 'abc1234567', base: 'develop', draft: false, author: 'aribennett1', reason: 'opened' }]);
   assert.equal(p.items[0].key, 'mypr:rows-backend/7');
   assert.equal(p.items[0].proof, 'ab say --ref mypr:rows-backend/7');
   assert.match(p.text, /#7 PR 7/);
   assert.deepEqual(e.ledger(), [{ pr: 7, state: 'open', how: 'opened' }]);
   const target = e.db.prepare('SELECT state, wake_kind FROM wake_targets WHERE bot = ?').get('QA') as Json;
   assert.deepEqual({ ...target }, { state: 'waiting', wake_kind: 'act' });
+});
+
+test('a draft, or a PR not based on dev, wakes QA nobody and stays unseen; once it is ready and based on dev it wakes as opened (Eric, Dec 17 2026 2:57 PM ET)', async () => {
+  const e = setup();
+  await seeded(e);
+  e.eric([pr(8, 'd8', { isDraft: true, baseRefName: 'dev' }), pr(9, 'd9', { baseRefName: 'ericb/parent' }), pr(10, 'd10')]);
+  const r = await e.run();
+  assert.deepEqual(e.sent.map((s) => s.prs[0].number), [10]);
+  assert.deepEqual(e.ledger().map((l) => l.pr), [10]);
+  assert.equal(r.delivered, true);
+  e.sent.length = 0;
+  e.eric([pr(8, 'd8b', { isDraft: false, baseRefName: 'dev' }), pr(9, 'd9', { baseRefName: 'dev' }), pr(10, 'd10')]);
+  await e.run();
+  assert.deepEqual(e.sent.map((s) => [s.prs[0].number, s.prs[0].reason]), [[8, 'opened'], [9, 'opened']]);
 });
 
 test('a ready (non-draft) PR wakes QA too', async () => {
@@ -130,7 +144,7 @@ test('a gh error wakes nobody and changes nothing', async () => {
 });
 
 test('first run: every open PR, draft or ready, with no QA proof wakes QA once, one wake per PR', async () => {
-  const e = setup({ aribennett1: [pr(1, 'a1', { isDraft: true }), pr(2, 'b1', { isDraft: true }), pr(3, 'c1'), pr(4, 'd1', { isDraft: true })], zachflower: [zach(1980, 'z1', { isDraft: true })] });
+  const e = setup({ aribennett1: [pr(1, 'a1'), pr(2, 'b1'), pr(3, 'c1'), pr(4, 'd1')], zachflower: [zach(1980, 'z1')] });
   e.proof.add(2);
   const r = await e.run();
   assert.equal(r.seeding, true);
@@ -142,16 +156,16 @@ test('first run: every open PR, draft or ready, with no QA proof wakes QA once, 
 });
 
 test('a 24-PR catch-up sends 24 wakes, each with its own full title, draft flag, base and wake item', async () => {
-  const many = Array.from({ length: 24 }, (_, i) => pr(2300 + i, `sha${i}`.padEnd(10, '0'), { title: `A long PR title number ${i} `.repeat(4).trim(), isDraft: i % 2 === 0, baseRefName: `base-${i}` }));
+  const many = Array.from({ length: 24 }, (_, i) => pr(2300 + i, `sha${i}`.padEnd(10, '0'), { title: `A long PR title number ${i} `.repeat(4).trim(), isDraft: false, baseRefName: ['dev', 'main', 'master', 'develop'][i % 4] }));
   const e = setup({ aribennett1: many });
   await e.run();
   assert.equal(e.sent.length, 24);
   for (const [i, s] of e.sent.entries()) {
     const p = s as Json;
     assert.equal(p.prs.length, 1);
-    assert.deepEqual({ n: p.prs[0].number, t: p.prs[0].title, d: p.prs[0].draft, b: p.prs[0].base }, { n: 2300 + i, t: many[i].title, d: i % 2 === 0, b: `base-${i}` });
+    assert.deepEqual({ n: p.prs[0].number, t: p.prs[0].title, d: p.prs[0].draft, b: p.prs[0].base }, { n: 2300 + i, t: many[i].title, d: false, b: ['dev', 'main', 'master', 'develop'][i % 4] });
     assert.deepEqual(p.items.map((x: Json) => x.key), [`mypr:rows-backend/${2300 + i}`]);
-    assert.match(p.text, new RegExp(`#${2300 + i} ${many[i].title}.*base base-${i}\\)$`));
+    assert.match(p.text, new RegExp(`#${2300 + i} ${many[i].title}.*base ${['dev', 'main', 'master', 'develop'][i % 4]}\\)$`));
   }
   const targets = e.db.prepare("SELECT COUNT(*) c FROM wake_targets WHERE bot = 'QA' AND state = 'waiting'").get() as Json;
   assert.equal(targets.c, 24);
@@ -183,7 +197,7 @@ test('a failed wake mid-way keeps what was delivered: only the failed PR and the
 });
 
 test('first run with a failed delivery is still a first run: the catch-up retries', async () => {
-  const e = setup({ aribennett1: [pr(1, 'a1', { isDraft: true })] });
+  const e = setup({ aribennett1: [pr(1, 'a1')] });
   e.deliverOk(false);
   await e.run();
   assert.deepEqual(e.ledger(), []);

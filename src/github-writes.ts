@@ -57,13 +57,13 @@ export function setGithubWrites(db: DatabaseSync | null, on: boolean, o: { by: s
 }
 
 /**
- * Whether a write about this PR (and branch) may go out right now: writes are on, or the PR is an exception (number or branch in GITHUB_WRITES_ALLOW)
- * and does not carry the label. The one board-side test: posts, held writes, held pushes and the chip count all ask it.
+ * Whether a write about this PR (and branch) may go out right now: the PR is not hands-off (a draft, not based on dev, or labeled Not Ready For Tests, src/not-ready.ts)
+ * and writes are on, or it is an exception (number or branch in GITHUB_WRITES_ALLOW). The one board-side test: posts, held writes, held pushes and the chip count all ask it.
  */
 export function writesOpenFor(db: DatabaseSync | null, pr: string | null | undefined, branch?: string | null, file = githubWritesFile()): boolean {
   const s = readGithubWrites(file);
+  if (db && isNotReady(db, pr)) return false; // hands-off (a draft, not based on dev, or labeled) whether the switch is on or off (Eric, Dec 17 2026 2:57 PM ET)
   if (s.on) return true;
-  if (db && isNotReady(db, pr)) return false;
   const n = pr ? pr.replace(/^.*[#/]/, '') : '';
   return (!!n && s.allow.includes(n)) || (!!branch && s.allow.includes(branch));
 }

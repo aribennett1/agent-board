@@ -9,7 +9,7 @@ import { boardReviews, qaRecordsOf } from './feed.ts';
 import { reportFailure } from './failure-hook.ts';
 import { errText, ghRun, startPoller } from './gh.ts';
 import { prAuthors } from './pr-authors.ts';
-import { isNotReady } from './not-ready.ts';
+import { handsOffReason, isNotReady } from './not-ready.ts';
 import { shaCovers } from './pr-status.ts';
 import { DEFAULT_TELEMETRY_DB, prOf } from './telemetry.ts';
 
@@ -145,7 +145,7 @@ export async function runPrOpenedWatch(db: DatabaseSync | null, deps: OpenedDeps
       ? (prev === undefined && !(await hasProof(cfg.repo, n, String(p.headRefOid))) ? 'catch_up' : null)
       : prev === undefined ? 'opened' : prev === 'closed' ? 'reopened' : null;
     how.set(n, reason ?? (result.seeding ? 'seeded' : 'open'));
-    if (reason && !isNotReady(db, `${repoName}#${n}`)) result.woke.push({ number: n, url: String(p.url), title: String(p.title ?? ''), head_sha: String(p.headRefOid), base: String(p.baseRefName ?? ''), draft: !!p.isDraft, author: String(p.author?.login ?? ''), reason });
+    if (reason && !isNotReady(db, `${repoName}#${n}`) && !handsOffReason(p)) result.woke.push({ number: n, url: String(p.url), title: String(p.title ?? ''), head_sha: String(p.headRefOid), base: String(p.baseRefName ?? ''), draft: !!p.isDraft, author: String(p.author?.login ?? ''), reason });
   }
   const listed = new Set(open.map((p) => Number(p.number)));
   const gone = rows.filter((r) => r.state === 'open' && !listed.has(r.pr)).map((r) => r.pr);
@@ -165,7 +165,7 @@ export async function runPrOpenedWatch(db: DatabaseSync | null, deps: OpenedDeps
 
   // The rest of the ledger: PRs not woken (seeded or still open), closed ones, and the first-run marker once every catch-up wake was delivered.
   const woken = new Set(result.woke.map((p) => p.number));
-  const rest = open.filter((p) => !woken.has(Number(p.number)));
+  const rest = open.filter((p) => !woken.has(Number(p.number)) && !handsOffReason(p)); // a draft or non-dev PR stays unseen: it wakes QA as opened once it is ready and based on dev
   const mark = result.seeding && !result.failed;
   if (!mark && !gone.length && !rest.some((p) => state.get(Number(p.number)) !== 'open')) return result;
   try {

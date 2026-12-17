@@ -1,5 +1,6 @@
 // Track B gaps (Eric's spec t1254u, Dec 10 2026): Pint-only failures run ops/pint-fix, conflicts and an out-of-date base run one ordinary merge
 // through dev-merge-loop.sh --merge-one, and QA's after-ready steps (auto-merge, label, tier reviewers) run in code. Fake jobs, fake gh, no network.
+import { draftsAllowed } from './hands-off-off.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync } from 'node:fs';
@@ -184,7 +185,7 @@ test('gap 2: a head behind its base gets one ordinary merge per window, after CI
   assert.ok(PUSH_SETTLE_MS > 0);
 });
 
-test('gap 3: marking a draft ready turns on auto-merge and the label, then requests tier reviewers once the gate labels the tier', async () => {
+test('gap 3: marking a draft ready turns on auto-merge and the label, then requests tier reviewers once the gate labels the tier', draftsAllowed(async () => {
   const qa = [{ sha: 'aaaaaaa', verdict: 'approve' }];
   const calls: string[] = [];
   let tierReady = false;
@@ -210,7 +211,7 @@ test('gap 3: marking a draft ready turns on auto-merge and the label, then reque
   const n = calls.filter((c) => c === 'reviewers').length;
   await e.run(20 * MIN);
   assert.equal(calls.filter((c) => c === 'reviewers').length, n, 'no reviewer calls after it resolved');
-});
+}));
 
 test('planReviewers: tier N asks for exactly N, counts people already asked or approved, always includes a required approver, swaps the author', () => {
   const cfg = { tiers: { '1': { human_approvals: 1, required_approvers: [] }, '3': { human_approvals: 3, required_approvers: ['zedatrix'], author_fallback_approvers: { zedatrix: 'allenmabraham' } } } };

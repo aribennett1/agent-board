@@ -87,8 +87,8 @@ test('a labeled PR: no wake, no rerun, no merge or Pint job, no dispatch; its wa
   assert.equal(e.grok.length, 0);
   assert.deepEqual(openWork(e.db, { pr: 'rows-backend#11' }).filter((w) => w.dispatched_at), [], 'nothing dispatched');
   assert.equal((e.db.prepare("SELECT count(*) AS n FROM pr_watch_seen WHERE pr = 'rows-backend#11' AND sent_at IS NULL").get() as Json).n > 0, true, 'its events wait unsent');
-  // The label comes off (still a draft: it stays Eric's call): what waited is sent.
-  data[11] = prData(11, { draft: true, base: 'ericb/parent', behind: 4, checks: [run('test', 'FAILURE', 4)] });
+  // The label comes off because the PR is ready and based on dev (a draft or a stacked PR keeps it, and gets it back: test/hands-off-prs.test.ts): what waited is sent.
+  data[11] = prData(11, { behind: 4, checks: [run('test', 'FAILURE', 4)] });
   await e.run(400 * MIN);
   assert.equal(isNotReady(e.db, 'rows-backend#11'), false);
   assert.ok(e.sent.length > sentBefore || e.reruns.length > 0 || e.jobs.length > 0, 'back to normal once the label is gone');

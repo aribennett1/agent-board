@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { DEFAULT_BRANCHES } from './my-pr-status.ts';
 
 // Eric's label for a PR that another PR blocks (a draft, or a stack not based on dev), Dec 16 2026 11:18 AM ET: "Do not work on any PR with that label.
 // Make no pushes to it ... I'm trying to not make churn for the CI for any PRs that are not actually ready to go." GitHub's name is "Not Ready For Tests" plus an
@@ -11,6 +12,22 @@ export const NOT_READY_LABEL = /^not ready for tests\b/i;
 /** The label's name on a PR (GraphQL { nodes } or a plain list), or null. */
 export const notReadyLabelOf = (data: Json): string | null =>
   ((data?.labels?.nodes ?? data?.labels ?? []) as Json[]).map((l) => String(l?.name ?? '')).find((n) => NOT_READY_LABEL.test(n)) ?? null;
+
+/** GitHub's exact label name in rows-backend (the label's description there: "Adding this label will cause the CI to exit 1 early"). */
+export const NOT_READY_LABEL_NAME = 'Not Ready For Tests 🚧';
+
+/**
+ * Eric, Dec 17 2026 2:57 PM ET ("the board should add that label to draft or not targeting dev"): one of his PRs that is a draft, or whose base is not dev
+ * (not in DEFAULT_BRANCHES: a stack parent), is hands-off whether or not it carries the label, and whether the GitHub writes switch is on or off.
+ * A PR whose data has no base is not judged by its base.
+ */
+export type HandsOff = 'draft' | 'not_dev';
+const handsOffRule = (data: Json | null | undefined): HandsOff | null =>
+  data?.isDraft ? 'draft' : data?.baseRefName && !DEFAULT_BRANCHES.has(String(data.baseRefName)) ? 'not_dev' : null;
+let override: typeof handsOffRule | null = null;
+export const handsOffReason = (data: Json | null | undefined): HandsOff | null => (override ?? handsOffRule)(data);
+/** Tests only (test/hands-off-off.ts): the draft-ready and draft-watch code stays covered while the real rule keeps drafts hands-off. */
+export const overrideHandsOff = (f: typeof handsOffRule | null): void => { override = f; };
 
 const metaKey = (pr: string) => 'not_ready:' + pr.replace(/^.*\//, '');
 

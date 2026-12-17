@@ -22,7 +22,7 @@ import { checksRunning, CI_HOLD_CAP_MS, contextsOf, failedAtHead, isPassed } fro
 import { flushDeferredDispatches, reconcilePrWork, workDue, type Due, type PrWorkDeps } from './work-ledger.ts';
 import { qaRecordsOf } from './feed.ts';
 import { draftHeld } from './pr-blockers.ts';
-import { isNotReady, noteNotReady, notReadyLabelOf } from './not-ready.ts';
+import { handsOffReason, isNotReady, noteNotReady, notReadyLabelOf } from './not-ready.ts';
 import { rerequestChangesReviewers } from './rereview.ts';
 import type { ThreadGh } from './review-threads.ts';
 import { checkDiagnosisNote } from './ci-diagnosis.ts';
@@ -557,7 +557,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
     }
     if (!data) { result.failed++; continue; }
     const draft = !!data.isDraft;
-    if (!deps.dryRun) noteNotReady(db, key, !!notReadyLabelOf(data), data.headRefName); // a labeled PR sends nothing (src/not-ready.ts); reconcilePrWork lifts the label from a retargeted one
+    if (!deps.dryRun) noteNotReady(db, key, !!notReadyLabelOf(data) || !!handsOffReason(data), data.headRefName); // a labeled PR sends nothing (src/not-ready.ts); reconcilePrWork lifts the label from a retargeted one
     (changed as Partial<PrGate> | undefined)?.note?.(key, data.headRefOid ? String(data.headRefOid) : null);
     info.set(key, { link: String(data.url ?? `https://github.com/ROWSHR/${ref.repo}/pull/${ref.number}`), title: data.title ? String(data.title) : undefined, draft, sha: data.headRefOid ? String(data.headRefOid) : null });
     // What GraphQL's page limits may have dropped; GraphQL's own copy of an event wins.

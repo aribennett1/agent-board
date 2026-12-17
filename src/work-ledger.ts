@@ -19,10 +19,11 @@ import { DEFAULT_BRANCHES } from './my-pr-status.ts';
 import { baseWithTip, isConflicting } from './pr-blockers.ts';
 import { errText, ghRun, ghWrite } from './gh.ts';
 import { defaultJobs, JOB_MAX_MS, type Job, type JobRunner } from './work-jobs.ts';
-import { afterReady, removeNotReadyLabel, requestTierReviewers } from './pr-ready-steps.ts';
+import { addNotReadyLabel, afterReady, removeNotReadyLabel, requestTierReviewers } from './pr-ready-steps.ts';
 import { phpCheckActiveBranches } from './php-check-queue.ts';
 import { endTarget, makeRewakeSend, tellBotNoCard } from './rewake.ts';
-import { noteNotReady, notReadyLabelOf } from './not-ready.ts';
+import { handsOffReason, noteNotReady, notReadyLabelOf, NOT_READY_LABEL_NAME } from './not-ready.ts';
+import { readGithubWrites, syncNotReadyAccess } from './github-writes.ts';
 import { DEDUPE_MS } from './failure-hook.ts';
 import { handedOffAt } from './item-brief.ts';
 import { feedBaseOf, ownEditsSame } from './merge-only-cards.ts';
@@ -442,6 +443,8 @@ export type PrWorkDeps = {
   jobLog?: (jobUrl: string) => Promise<string | null>;
   /** Removes the "Not Ready For Tests" label from a retargeted PR (default: gh pr edit --remove-label). */
   unlabel?: (repo: string, n: number, label: string) => Promise<boolean>;
+  /** Adds the "Not Ready For Tests 🚧" label to a draft or a PR not based on dev (default: gh pr edit --add-label). */
+  addLabel?: (repo: string, n: number) => Promise<boolean>;
   /** pr-watch only: this PR is Eric's own or one he took over (src/pr-watch.ts). */
   ericPr?: boolean;
   /** Rerun one whole run with `gh run rerun <id>` (a cancelled run a passing twin replaced). Resolves to whether GitHub accepted it. */
@@ -559,6 +562,24 @@ export function draftPrerequisites(data: Json, qa: { sha: string; verdict: strin
   return out;
 }
 
+const LABEL_RETRY_MS = 30 * 60_000;
+/**
+ * Puts "Not Ready For Tests 🚧" on a hands-off PR. While GitHub writes are paused the hooks hold it, so nothing is tried (the PR is already marked and denied
+ * locally); the label goes on once writes are on. Tried at most every 30 minutes whatever the result, so a held or failing add never repeats each poll;
+ * one activity line, only when it lands.
+ */
+async function labelHandsOff(db: DatabaseSync, ref: { repo: string; number: number }, why: 'draft' | 'not_dev', data: Json, deps: PrWorkDeps, now: Date): Promise<boolean> {
+  if (!readGithubWrites().on) return false;
+  const key = 'not_ready_label_try:' + ref.number;
+  const last = (db.prepare('SELECT value FROM pr_watch_meta WHERE key = ?').get(key) as { value: string } | undefined)?.value;
+  if (last && now.getTime() - Date.parse(last) < LABEL_RETRY_MS) return false;
+  db.prepare('INSERT INTO pr_watch_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, now.toISOString());
+  if (!await (deps.addLabel ?? addNotReadyLabel)(ref.repo, ref.number).catch(() => false)) return false;
+  const pr = `${ref.repo}#${ref.number}`;
+  recordActivity(db, { kind: 'work.label_added', category: 'recovery', bot: 'Grok Bot', source: 'script', pr, text: 'Added "' + NOT_READY_LABEL_NAME + '" to ' + pr + ': ' + (why === 'draft' ? 'it is a draft' : 'its base is ' + data?.baseRefName + ', not dev') + '. Nothing is pushed, merged, rerun or woken on it until it is ready and based on dev.', data: { pr, why, base: data?.baseRefName ?? null }, at: now.toISOString() });
+  return true;
+}
+
 /**
  * Reconcile one of Eric's PRs after pr-watch read it. Never throws past its caller's try. Returns what it did, for tests and the pass log.
  */
@@ -571,12 +592,23 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
   const branch = String(data?.headRefName ?? '');
   const quiet = !!deps.dryRun || !!deps.seedPass;
   // "Not Ready For Tests" (Eric, Dec 16 2026 11:18 AM ET): no push, merge, rerun, Pint fix, ready step or dispatch on a PR another PR blocks, so no CI churn.
-  // A labeled PR that is no longer a draft and is based on dev again (its parent merged) loses the label: it marks drafts and PRs not based on dev.
+  // Eric, Dec 17 2026 2:57 PM ET ("the board should add that label to draft or not targeting dev"): a draft, or a PR whose base is not dev, is hands-off with or
+  // without the label and with the writes switch on or off: the board marks it, closes what waits on it and puts the label on. A labeled PR that is no longer a
+  // draft and is based on dev again (its parent merged) loses the label and is handled like any PR.
   const label = notReadyLabelOf(data);
+  const handsOff = handsOffReason(data);
+  if (handsOff) {
+    if (!deps.dryRun) {
+      noteNotReady(db, pr, true, data?.headRefName); closeNotReadyTargets(db, pr, at); syncNotReadyAccess(db);
+      if (!label) await labelHandsOff(db, ref, handsOff, data, deps, now);
+    }
+    return out;
+  }
   if (label) {
     const retargeted = !data?.isDraft && DEFAULT_BRANCHES.has(String(data?.baseRefName ?? ''));
     if (retargeted && !deps.dryRun && await (deps.unlabel ?? removeNotReadyLabel)(ref.repo, ref.number, label).catch(() => false)) {
       noteNotReady(db, pr, false);
+      syncNotReadyAccess(db);
       recordActivity(db, { kind: 'work.label_removed', category: 'recovery', bot: 'Grok Bot', source: 'script', pr, text: 'Removed "' + label + '" from ' + pr + ': it is no longer a draft and its base is ' + data.baseRefName + ' again. It is handled like any PR now. ' + NOTICE_TAIL, data: { pr, label, base: data.baseRefName }, at });
     } else {
       if (!deps.dryRun) { noteNotReady(db, pr, true, data?.headRefName); closeNotReadyTargets(db, pr, at); }
