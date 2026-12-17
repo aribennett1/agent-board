@@ -90,7 +90,7 @@ test('no loop: a failed wake to Grok Bot is only logged loudly, and the hook nev
 });
 
 // Card eggbot-bots-wake-failure-after-retries (Eric, Dec 17 2026 4:41 PM ET: "Yes, alert only after retries fail"): Engineer's 3:35 PM ET blip went
-// through on the 3:36 PM retry yet raised an alert. Now the first failure writes a quiet line, and the alert waits for every outbox retry to fail.
+// through on the 3:36 PM retry yet raised an alert. Now the first failure alerts no one, and the alert waits for every outbox retry to fail.
 test('a failed wake to another bot alerts only after the outbox retries (1, 5, 15, 60 min) all fail; one to Grok Bot never does', async () => {
   const { db, calls } = setup();
   const t0 = at(0).getTime();
@@ -98,9 +98,7 @@ test('a failed wake to another bot alerts only after the outbox retries (1, 5, 1
   const settle = () => new Promise((r) => setTimeout(r, 20));
   await loud(async () => { await wake('Grok Bot'); await wake('QA'); await settle(); });
   assert.equal(calls.length, 0, 'no alert on the first failure');
-  const quietLines = db.prepare("SELECT text FROM activity_log WHERE kind = 'wake.retrying'").all() as { text: string }[];
-  assert.equal(quietLines.length, 1, 'one quiet line, for QA only');
-  assert.match(quietLines[0].text, /QA's wake \(pr-watch\) failed: webhook did not accept\. The outbox retries it/);
+  assert.equal((db.prepare("SELECT attempts, last_error FROM wake_outbox WHERE bot = 'QA'").get() as any).last_error, 'webhook did not accept', 'the outbox keeps it for retry');
   const retry = (min: number) => loud(() => retryFailedWakes(db, new Date(t0 + min * MIN).toISOString(), { send: async () => false, hasLink: () => true }));
   for (const m of [1, 6, 21, 81]) { await retry(m); await settle(); assert.equal(calls.length, 0, 'retry at minute ' + m + ' failed quietly'); }
   await retry(200);
