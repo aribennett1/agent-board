@@ -6,6 +6,8 @@ import { cardPr } from './review-rows.ts';
 import { HELD_NEXT_AT } from './post-retry.ts';
 import { backoffMs } from './post-retry.ts';
 import { recordActivity } from './activity.ts';
+import { boxPauses, type PauseWindow } from './box-pause.ts';
+import { reportFailure } from './failure-hook.ts';
 
 // The held queue behind the GitHub writes switch (Eric, Dec 16 2026 1:19 PM ET, Engineer's queue plan: "I'm authorizing you to build it and push it").
 // While GITHUB_WRITES=off, gh-guard and the push hook exit 3 ("held"). Nothing here decides that; this file only keeps what was held and lets it out:
@@ -19,6 +21,9 @@ import { recordActivity } from './activity.ts';
 
 export const PUSH_AT_ONCE = 3;
 export const MAX_ATTEMPTS = 8;
+/** A released push (row 'woken') still unpushed this long, box pauses left out, raises one alert (Eric, Dec 17 2026 4:40 PM ET, card eggbot-bots-push-release-alert: "Yes, alert after 30 minutes"). */
+export const PUSH_UNACTED_MS = 30 * 60_000;
+export const PUSH_UNACTED_KIND = 'github_writes.push_unacted';
 /** gh callers that are Eric's approved posts: their own outbox retries them (src/github-post.ts, src/review-auto-post.ts). */
 const POST_CALLERS = new Set(['review-auto-post', 'github-post']);
 const OPEN = "('held', 'retry', 'sending', 'woken')";
@@ -83,6 +88,8 @@ export type HeldDeps = {
   wakePush: (b: BranchInfo, commits: number) => Promise<boolean>;
   /** Runs right after the switch turns on (the post sweeps). */
   afterOn?: () => Promise<unknown>;
+  /** A released push sat unacted past PUSH_UNACTED_MS: the alert (default: the failure hook wakes Grok Bot, deduped 2 h). */
+  alertPush?: (r: HeldRow, minutes: number) => void;
   file?: string;
 };
 
@@ -124,6 +131,50 @@ const setRow = (db: DatabaseSync, id: number, p: Partial<Pick<HeldRow, 'state' |
   db.prepare('UPDATE github_held SET ' + keys.map((k) => k + ' = ?').join(', ') + ', updated_at = ? WHERE id = ?').run(...keys.map((k) => p[k] ?? null), at, id);
 };
 
+/** Milliseconds between from and to that were not inside a box pause (nothing runs in a pause, Engineer included). */
+export function awakeMs(pauses: PauseWindow[], from: number, to: number): number {
+  let paused = 0;
+  const merged = [...pauses].sort((a, b) => a.start - b.start).reduce<PauseWindow[]>((acc, p) => {
+    const last = acc[acc.length - 1];
+    if (last && p.start <= last.end) last.end = Math.max(last.end, p.end); else acc.push({ ...p });
+    return acc;
+  }, []);
+  for (const p of merged) paused += Math.max(0, Math.min(p.end, to) - Math.max(p.start, from));
+  return Math.max(0, to - from - paused);
+}
+
+/**
+ * Released pushes nobody acted on: a 'woken' push row whose PR is still open to writes (not hands-off, switch or exception open) and whose branch
+ * still has unpushed commits (else refreshPushes made it done) past PUSH_UNACTED_MS of awake time since the release. One activity line and one
+ * alert per release (keyed by row id + release time, so a later release of the same branch alerts again); none while the box is paused.
+ * Returns the rows alerted.
+ */
+export function alertUnactedPushes(db: DatabaseSync, rows: HeldRow[], deps: Pick<HeldDeps, 'alertPush'>, now: Date): HeldRow[] {
+  const woken = rows.filter((r) => r.state === 'woken');
+  if (!woken.length) return [];
+  let pauses: PauseWindow[] = [];
+  try { pauses = boxPauses(db, now); } catch { /* no activity log yet */ }
+  if (pauses.some((p) => now.getTime() >= p.start && now.getTime() <= p.end)) return [];
+  const out: HeldRow[] = [];
+  for (const r of woken) {
+    const released = Date.parse(r.updated_at);
+    if (Number.isNaN(released)) continue;
+    const ms = awakeMs(pauses, released, now.getTime());
+    if (ms < PUSH_UNACTED_MS) continue;
+    const mark = r.id + '@' + r.updated_at;
+    if (db.prepare("SELECT 1 FROM activity_log WHERE kind = ? AND json_extract(data, '$.release') = ?").get(PUSH_UNACTED_KIND, mark)) continue;
+    const minutes = Math.floor(ms / 60_000);
+    const branch = r.key.slice('push:'.length);
+    recordActivity(db, { kind: PUSH_UNACTED_KIND, category: 'internal', bot: 'Grok Bot', source: 'script', pr: r.pr, at: now.toISOString(),
+      text: 'Released push sat unacted for ' + minutes + ' min: ' + branch + (r.pr ? ' (' + r.pr + ')' : '') + ' still has unpushed commits.', data: { row: r.id, release: mark } });
+    (deps.alertPush ?? ((x: HeldRow) => void reportFailure(db, { kind: 'push.unacted', ref: x.key.slice('push:'.length), now,
+      error: 'released push sat unacted over 30 minutes: ' + (x.pr ?? x.key) + ' still has unpushed commits; Engineer was woken to merge the base with dev-merge-loop.sh and push',
+      detail: x.label })))(r, minutes);
+    out.push(r);
+  }
+  return out;
+}
+
 let lastOn: boolean | null = null;
 let running = false;
 
@@ -164,6 +215,7 @@ export async function githubHeldTick(db: DatabaseSync, deps: HeldDeps, now = new
     }));
     // Pushes: a few branches at a time, one wake each; the next ones go once those are pushed (their rows turn done above).
     const pushes = openRows(db, 'push').filter((r) => open(r.pr, r.key.slice('push:'.length)));
+    try { alertUnactedPushes(db, pushes, deps, now); } catch (e) { console.error('github-held: unacted push check failed: ' + errText(e)); }
     const free = PUSH_AT_ONCE - pushes.filter((r) => r.state === 'woken').length;
     if (free > 0) {
       const branches = new Map((await deps.listBranches().catch(() => [] as BranchInfo[])).map((b) => [b.branch, b]));
