@@ -73,10 +73,13 @@ export async function reportFailure(db: DatabaseSync | null | undefined, f: Fail
   }
 }
 
-/** Failure of a wake to `bot`: reported, except a wake to Grok Bot itself (that is only logged, so a down webhook cannot loop), and a wake that
- *  failed in a box pause: only an activity line, since afterBoxPause (src/rewake.ts) re-wakes each bot once after the recovery (Eric, Dec 15 2026
- *  9:08 PM ET, card grok-bots-pause-wake-failure-quiet: "Yes, build it"; Engineer's 8:57 PM reminder failed in the 8:52-9:03 PM pause and woke a triage run). */
-export const reportWakeFailure = (db: DatabaseSync | null, bot: string, task: string, error: unknown, now?: Date): void => {
+/** Failure of a wake to `bot`. A failed wake stays in wake_outbox and retryFailedWakes (src/bot-wake.ts) retries it at 1, 5, 15 and 60 minutes,
+ *  so the first failure (`final` false) writes only a quiet wake.retrying activity line, and the alert (the failure hook waking Grok Bot) fires only
+ *  once those retries ran out (`final` true) (Eric, Dec 17 2026 4:41 PM ET, card eggbot-bots-wake-failure-after-retries: "Yes, alert only after
+ *  retries fail"; Engineer's 3:35 PM ET blip went through at 3:36 PM yet raised an alert). Never reported: a wake to Grok Bot itself (only logged, so a
+ *  down webhook cannot loop), and a wake that failed in a box pause: only an activity line, since afterBoxPause (src/rewake.ts) re-wakes each bot once
+ *  after the recovery (Eric, Dec 15 2026 9:08 PM ET, card grok-bots-pause-wake-failure-quiet: "Yes, build it"). */
+export const reportWakeFailure = (db: DatabaseSync | null, bot: string, task: string, error: unknown, now?: Date, final = false): void => {
   if (bot.toLowerCase() === FAILURE_BOT.toLowerCase()) return;
   const d = db ?? wired?.db, t = now ?? new Date();
   try {
@@ -85,7 +88,12 @@ export const reportWakeFailure = (db: DatabaseSync | null, bot: string, task: st
         text: `${bot}'s wake (${scrub(task, 40)}) failed during a box pause: ${scrub(error)}. Recovery will re-wake ${bot} once, so no failure alert.` });
       return;
     }
-  } catch (e) { console.error(`FAILURE HOOK pause check failed: ${scrub(e)}`); }
+    if (!final) {
+      if (d) recordActivity(d, { kind: 'wake.retrying', category: 'recovery', bot: FAILURE_BOT, source: 'script', at: t.toISOString(),
+        text: `${bot}'s wake (${scrub(task, 40)}) failed: ${scrub(error)}. The outbox retries it at 1, 5, 15 and 60 minutes; an alert goes out only if every retry fails.` });
+      return;
+    }
+  } catch (e) { console.error(`FAILURE HOOK pause check failed: ${scrub(e)}`); if (!final) return; }
   void reportFailure(db, { kind: 'wake', ref: `${task}:${bot}`, error, now });
 };
 

@@ -238,7 +238,7 @@ export async function sendWake<P>(a: WakeAttempt<P>): Promise<boolean> {
       db.prepare('INSERT INTO bot_wake_log (task, bot, at, ok, refs, kind) VALUES (?, ?, ?, 0, ?, ?)').run(a.task, a.bot, a.at, refs, a.kind ?? null);
       event(false);
       console.error(a.failLine);
-      reportWakeFailure(db, String(p.to_bot ?? a.bot), a.task, err, new Date(a.at));
+      if (!open) reportWakeFailure(db, String(p.to_bot ?? a.bot), a.task, err, new Date(a.at)); // first failure: a quiet line only; the alert waits for the outbox retries (retryFailedWakes)
       return false;
     }
     db.prepare("UPDATE wake_outbox SET state = 'acked', acked_at = ?, updated_at = ?, last_error = NULL WHERE id = ?").run(a.at, a.at, row);
@@ -573,7 +573,8 @@ function expireReason(db: DatabaseSync, r: FailedRow, nowMs: number): string | n
  * has changed). Backoff is 1/5/15/60 minutes; a row is retried
  * immediately when its bot's wake keys go from missing to present (keys are re-read from .env on each forward).
  * Rows older than 24 hours, with no stored payload, or whose purpose is already resolved are marked expired.
- * After the fourth retry still fails, the row is expired and a notice is posted (no new wake, so a down hook cannot loop).
+ * After the fourth retry still fails, the row is expired, a notice is posted and only then the wake failure is reported (failure hook; a failed wake to
+ * Grok Bot itself is never reported, so a down hook cannot loop). The first failure and the retries in between alert no one.
  * The caller's onDelivered cannot be replayed here (same as completeAckedWakes).
  */
 export async function retryFailedWakes(db: DatabaseSync, at: string, opts: RetryFailedWakesOpts = {}): Promise<RetryFailedWakesResult> {
@@ -600,6 +601,9 @@ export async function retryFailedWakes(db: DatabaseSync, at: string, opts: Retry
       result.givenUp++;
       result.expired++;
       const err = (r.last_error || 'webhook did not accept').slice(0, 200);
+      let toBot = r.bot;
+      try { toBot = String(JSON.parse(r.payload ?? '{}')?.to_bot ?? r.bot); } catch { /* keep the row's bot */ }
+      reportWakeFailure(db, toBot, r.task, err, new Date(at), true); // every retry failed: now the alert
       postNotice(db, { bot: 'Grok Bot', kind: 'wake.dropped', category: 'recovery', text: `A wake to ${r.bot} (${r.task}) was retried 4 times and still failed, so it was dropped. Last error: ${err}.`, at });
       continue;
     }

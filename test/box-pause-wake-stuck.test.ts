@@ -160,7 +160,7 @@ test('a bot marked wake.stuck gets no reminders and no recovery re-wakes until i
 
 // Card grok-bots-pause-wake-failure-quiet (Eric, Dec 15 2026 9:08 PM ET: "Yes, build it"): Engineer's 8:57 PM ET reminder failed in the 8:52-9:03 PM
 // pause ("webhook did not accept") and the failure hook woke Grok Bot to triage it. A wake that fails in a pause now writes only an activity line.
-test('a wake that fails in a box pause writes an activity line and wakes no one; outside a pause it still raises the failure alert', async () => {
+test('a wake that fails in a box pause writes an activity line and wakes no one; outside a pause its first failure is a quiet retry line', async () => {
   const e = setup();
   const grok: Json[] = [];
   wireFailureHook(e.db, { send: async (p) => (grok.push(p), true) });
@@ -176,7 +176,8 @@ test('a wake that fails in a box pause writes an activity line and wakes no one;
     assert.match(lines[0].text, /Engineer's wake \(rewake\) failed during a box pause: webhook did not accept\. Recovery will re-wake Engineer once/);
     await fail(30, [item(2314, '2')]);
     await tick();
-    assert.equal(grok.length, 1, 'outside a pause: same as before');
-    assert.equal(grok[0].event, 'board.failure');
+    // Outside a pause the first failure is a quiet line too; the alert waits for the outbox retries (card eggbot-bots-wake-failure-after-retries, Dec 17 2026).
+    assert.equal(grok.length, 0, 'outside a pause: no alert until the outbox retries run out');
+    assert.equal((e.db.prepare("SELECT count(*) AS n FROM activity_log WHERE kind = 'wake.retrying'").get() as Json).n, 1);
   } finally { wireFailureHook(null); }
 });
