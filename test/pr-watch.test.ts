@@ -685,3 +685,26 @@ test('an unanswered human comment with only a handling placeholder is re-woken h
   const cards = JSON.parse((re.e.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json).json).decisions;
   assert.ok(cards.some((d: Json) => d.id === `${ID}-2`));
 });
+
+test('a Bugbot finding repeated on the same file and unchanged line links to the first card instead of opening a new one; a changed (outdated) line gets its own card (card eggbot-bots-bugbot-repeat)', async () => {
+  const P = 'app/Http/Resources/PositionsAndPay/PayOptionsResource.php';
+  const bug = (n: number, createdAt: string) => ({ ...comment(n, 'cursor', 'Security Review Finding: hourly payer shown in pay options'), createdAt });
+  const e = setup(withThreads([]));
+  await e.run(0);
+  const cards = () => (JSON.parse((e.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json)?.json ?? '{"decisions":[]}').decisions ?? []).map((d: Json) => d.id).sort();
+  const first = thread({ comments: [bug(101, '2026-11-26T10:04:00Z')], path: P, line: 109 });
+  e.set(withThreads([first]));
+  await e.run(5 * MIN);
+  assert.deepEqual(cards(), ['engineer-prc-2014-101'], 'the first report gets its card');
+  e.set(withThreads([first, thread({ comments: [bug(102, '2026-11-26T10:30:00Z')], path: P, line: 109 })]));
+  await e.run(40 * MIN);
+  assert.deepEqual(cards(), ['engineer-prc-2014-101'], 'the repeat opens no new card');
+  const items = e.sent.flatMap((p) => ((p as Json).items ?? []) as Json[]);
+  const ref = String(items.find((i) => i.key === 'prc:rows-backend/2014:102')?.ref);
+  assert.match(ref, /repeats the finding on card engineer-prc-2014-101 \(same file and line, unchanged\): do not open a new card/, JSON.stringify(items));
+  assert.equal(JSON.parse((e.db.prepare("SELECT detail FROM pr_watch_seen WHERE ext_id LIKE '%r102'").get() as Json).detail).repeat_of, 'engineer-prc-2014-101');
+  // Its lines changed since: GitHub marks the first thread outdated, so a new report there is a new finding.
+  e.set(withThreads([{ ...first, isOutdated: true }, thread({ comments: [bug(103, '2026-11-26T11:30:00Z')], path: P, line: 109 })]));
+  await e.run(120 * MIN);
+  assert.ok(cards().includes('engineer-prc-2014-103'), 'unchanged lines only: ' + JSON.stringify(cards()));
+});

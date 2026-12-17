@@ -4,7 +4,7 @@ import { lifecycle } from './telemetry-flow.ts';
 import { fileURLToPath } from 'node:url';
 import type { DeliverOpts } from './deliver.ts';
 import { etTime, forgetWakeState, makeBotSend, NOTICE_TAIL, SHA_FREE_KINDS, wakeBot, wakeSubject, withWake, type WakeEntry } from './bot-wake.ts';
-import { blockerPlaceholderId, closeBlockerPlaceholder, supersedeOlderBlockerPlaceholders, commentCovered, commentIdOf, commentKey, ensureBlockerPlaceholder, ensurePlaceholder, namesComment, placeholderIdFor } from './pr-comment-card.ts';
+import { blockerPlaceholderId, closeBlockerPlaceholder, supersedeOlderBlockerPlaceholders, commentCovered, commentIdOf, commentKey, ensureBlockerPlaceholder, ensurePlaceholder, firstFindingCard, repeatFindingRef, namesComment, placeholderIdFor } from './pr-comment-card.ts';
 import { commentHasProof, commentProofAfter, endTarget, type WakeTargetRow } from './rewake.ts';
 import { recordCompletion } from './completion.ts';
 import { tx } from './board.ts';
@@ -217,6 +217,8 @@ export type Found = {
   open: boolean;
   /** GitHub createdAt / submittedAt, when known. */
   created_at?: string;
+  /** A Bugbot finding repeated on unchanged lines: the card of its first report (repeatOfFinding); no new card. */
+  repeat_of?: string;
 };
 
 /** Everything on one PR that could be an event, before the ignore list and the seen check. */
@@ -328,7 +330,15 @@ const partialLists = new WeakSet<PrRef[]>();
 const metaGet = (db: DatabaseSync, key: string) => (db.prepare('SELECT value FROM pr_watch_meta WHERE key = ?').get(key) as { value: string } | undefined)?.value;
 
 /** What the wake shows besides author, link and snippet, kept with the row so a retry carries it too. */
-const detailOf = (f: Found) => JSON.stringify({ path: f.path, line: f.line, outdated: f.outdated, check: f.check, sha: f.sha, run: f.run, body: f.body, state: f.state, created_at: f.created_at ?? null });
+const detailOf = (f: Found) => JSON.stringify({ path: f.path, line: f.line, outdated: f.outdated, check: f.check, sha: f.sha, run: f.run, body: f.body, state: f.state, created_at: f.created_at ?? null, ...(f.repeat_of ? { repeat_of: f.repeat_of } : {}) });
+
+/** The card a Bugbot line comment repeats (card eggbot-bots-bugbot-repeat): an earlier Bugbot comment in `found` on the same file and line, both still current on GitHub. */
+function repeatOfFinding(db: DatabaseSync, number: number, f: Found, found: Found[]): string | null {
+  if (f.kind !== 'review_comment' || !isBugbot(f.author) || !f.path || f.line == null || f.outdated || !f.created_at) return null;
+  const earlier = found.filter((e) => e.kind === 'review_comment' && isBugbot(e.author) && e.url !== f.url && !e.outdated && e.path === f.path && e.line === f.line && !!e.created_at && e.created_at < f.created_at!)
+    .sort((a, b) => a.created_at!.localeCompare(b.created_at!));
+  return earlier.length ? firstFindingCard(db, number, earlier.map((e) => e.url)) : null;
+}
 
 const MAX_NOTICE_CHECKS = 5;
 
@@ -595,6 +605,8 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
         if (ignore.has(f.author.toLowerCase())) continue;
         // A taken-over PR (Zach's) read for the first time: its old comments and reviews are backlog, but its current merge blockers and failed checks are not.
         const quiet = (seed || (backlogOnly && !isBlockerKind(f.kind) && f.kind !== 'failed_check')) && !f.open; // an open Bugbot thread is never seeded quietly
+        const unsent = !(db.prepare('SELECT sent_at FROM pr_watch_seen WHERE pr = ? AND kind = ? AND ext_id = ?').get(key, f.kind, f.ext_id) as { sent_at: string | null } | undefined)?.sent_at;
+        if (unsent) f.repeat_of = repeatOfFinding(db, ref.number, f, found) ?? undefined;
         const detail = detailOf(f);
         const item = (state: PlanItem['state']) => {
           if (state === 'new' || state === 'resent' || state === 'retry' || f.kind === 'failed_check' || f.bugbot) result.items.push({ pr: key, draft, kind: f.kind, state, where: where(f), url: f.url });
@@ -611,7 +623,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
             ensureBlockerPlaceholder(db, bref, now);
             supersedeOlderHeads(db, key, f.kind, bref.sha, now);
           }
-          else if (f.kind !== 'failed_check' && !isBlockerKind(f.kind) && f.body && isActEvent(f) && !deps.dryRun) ensurePlaceholder(db, { repo: ref.repo, number: ref.number, prLink: info.get(key)!.link, author: f.author, url: f.url, snippet: f.snippet, path: f.path, line: f.line, review: f.kind === 'review' }, now);
+          else if (f.kind !== 'failed_check' && !isBlockerKind(f.kind) && f.body && isActEvent(f) && !f.repeat_of && !deps.dryRun) ensurePlaceholder(db, { repo: ref.repo, number: ref.number, prLink: info.get(key)!.link, author: f.author, url: f.url, snippet: f.snippet, path: f.path, line: f.line, review: f.kind === 'review' }, now);
           if (f.kind === 'failed_check') { failedNow.push({ name: f.check ?? f.snippet, run: f.run }); failedExt.push(f.ext_id); }
           prWatchFound({ pr: key, kind: f.kind, author: f.author, extId: f.ext_id, at, snippetState: f.kind === 'review' ? (/^(APPROVED|CHANGES_REQUESTED|COMMENTED|DISMISSED)\b/.exec(f.snippet)?.[1] ?? null) : null });
           continue;
@@ -765,10 +777,11 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
       const id = commentIdOf(r.url) ?? `x${createHash('sha256').update(r.ext_id).digest('hex').slice(0, 10)}`;
       const noun = r.kind === 'review' ? 'review' : 'comment';
       const act = isActEvent({ kind: r.kind, snippet: r.snippet, state: d.state });
-      if (act && !deps.dryRun && d.body !== false && commentIdOf(r.url)) ensurePlaceholder(db, { repo, number: num, prLink: info.get(r.pr)?.link ?? '', author: r.author, url: r.url ?? '', snippet: r.snippet, path: d.path ?? null, line: d.line ?? null, review: r.kind === 'review' }, now);
-      const cardId = placeholderIdFor(db, num, id);
+      const repeat = typeof d.repeat_of === 'string' ? d.repeat_of : null;
+      if (act && !repeat && !deps.dryRun && d.body !== false && commentIdOf(r.url)) ensurePlaceholder(db, { repo, number: num, prLink: info.get(r.pr)?.link ?? '', author: r.author, url: r.url ?? '', snippet: r.snippet, path: d.path ?? null, line: d.line ?? null, review: r.kind === 'review' }, now);
+      const cardId = repeat ?? placeholderIdFor(db, num, id);
       return act
-        ? { ...base, key: commentKey(repo, num, id), kind: noun, ref: `${r.pr} ${noun} ${id.replace(/^r/, '')} by ${r.author} -> card ${cardId} (re-raise this id)`, label: `#${num} ${noun} ${id.replace(/^r/, '')}`, comment_id: id }
+        ? { ...base, key: commentKey(repo, num, id), kind: noun, ref: `${r.pr} ${noun} ${id.replace(/^r/, '')} by ${r.author} ${repeat ? repeatFindingRef(db, repeat) : `-> card ${cardId} (re-raise this id)`}`, label: `#${num} ${noun} ${id.replace(/^r/, '')}`, comment_id: id }
         : { ...base, key: commentKey(repo, num, id), kind: noun, ref: `${r.pr} ${noun} ${id.replace(/^r/, '')} by ${r.author}`, label: `#${num} ${noun} ${id.replace(/^r/, '')}`, comment_id: id };
     });
     return { groups, refs, list, entries };

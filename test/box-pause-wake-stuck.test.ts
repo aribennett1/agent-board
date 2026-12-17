@@ -113,7 +113,7 @@ test('before the recovery line is written, the watchdog state file shows the pau
 // (2:29, 2:53, 3:35, 3:47 and 4:11 PM ET), because every pause recovery re-woke it again, even after it was marked stuck at 3:24 PM ET.
 const reminders = (e: ReturnType<typeof setup>) => e.sent.filter((p) => p.event === 'bot.rewake');
 
-test('a pause recovery never resets the 1 of 1 count, and a bot gets one recovery re-wake across recoveries until it acts', async () => {
+test('a pause recovery never resets the 1 of 1 count: an item that had its last try gets no recovery re-wake (card eggbot-bots-reminder-cap), and a bot gets one recovery re-wake across recoveries until it acts', async () => {
   const e = setup();
   e.wrote(0);
   await e.wake(2, [item(2446, '1')]);
@@ -122,19 +122,21 @@ test('a pause recovery never resets the 1 of 1 count, and a bot gets one recover
   assert.deepEqual(e.targets().map((t) => t.retries), [1]);
   e.recovery(100, 600); // a pause from minute 90 to 100
   await e.run(130);
-  assert.equal(reminders(e).length, 2, 'one recovery re-wake');
-  assert.deepEqual(e.targets().map((t) => [t.state, t.retries]), [['waiting', 1]], 'count not reset');
-  e.recovery(160, 600); // another pause
-  await e.run(190);
+  assert.equal(reminders(e).length, 1, 'the item already had its last try: no recovery re-wake, it is handed back');
+  assert.deepEqual(e.targets().map((t) => [t.state, t.retries]), [['gave-up', 1]], 'count not reset');
+  // A new item: the first recovery re-wakes it (its last try); later recoveries do not, before or after Engineer acts.
+  e.wrote(135); // Engineer takes a turn after the hand-back
+  await e.wake(140, [item(2378, '2')]);
+  e.recovery(160, 600);
+  await e.run(165);
+  assert.equal(reminders(e).length, 2, 'one recovery re-wake for the new item');
   e.recovery(220, 600);
-  await e.run(250);
-  assert.equal(reminders(e).length, 2, 'no second recovery re-wake until Engineer acts');
-  assert.ok(e.targets().every((t) => t.retries === 1), 'count never reset');
-  // Engineer acts on its own: a later recovery may re-wake it once more.
-  e.wrote(260);
-  e.recovery(290, 600);
-  await e.run(320);
-  assert.equal(reminders(e).length, 3, 'after a turn, one more recovery re-wake');
+  await e.run(222);
+  assert.equal(reminders(e).length, 2, 'no second recovery re-wake');
+  e.wrote(225);
+  e.recovery(228, 600);
+  await e.run(229);
+  assert.equal(reminders(e).length, 2, 'even after a turn, the item had its one last try');
   assert.equal(e.home().length, 0);
 });
 

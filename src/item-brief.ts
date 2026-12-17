@@ -87,6 +87,13 @@ export function handoffNotes(db: DatabaseSync, keys: string[], limit = 3): Hando
     .all(...keys, limit) as HandoffNote[];
 }
 
+/** True when `bot` wrote a handoff note on one of these items at this head (either sha may be short, 7+ characters). */
+export function handedOffAt(db: DatabaseSync, bot: string, keys: string[], sha: string): boolean {
+  if (!keys.length || sha.length < 7) return false;
+  const rows = db.prepare('SELECT head_sha FROM handoff_notes WHERE bot = ? AND head_sha IS NOT NULL AND item IN (' + keys.map(() => '?').join(', ') + ')').all(bot, ...keys) as { head_sha: string }[];
+  return rows.some((r) => r.head_sha.length >= 7 && (sha.startsWith(r.head_sha) || r.head_sha.startsWith(sha)));
+}
+
 // ---- The brief ----
 
 export type BriefPr = {

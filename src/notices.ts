@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { notifyEvent } from './ticket-events.ts';
-import { recordActivity, type ActivityCategory } from './activity.ts';
+import { prOfRef, recordActivity, type ActivityCategory } from './activity.ts';
+import { feedHeadOf } from './pr-note.ts';
 import { attentionEvent } from './attention-telemetry.ts';
 import { cardIdsIn } from './notice-card-ids.ts';
 import { splitBoard } from './board-view.ts';
@@ -19,11 +20,13 @@ export type NoticeIn = {
   /** Activity-log kind and category when it is not a notification. */
   kind?: string;
   category?: ActivityCategory;
+  /** A bot's own status line (ab say): a repeat of its line on the same item and head within SAY_DEDUPE_MS is dropped (repeatedStatement). */
+  dedupe?: boolean;
 };
 
 export type NoticeOut =
   | { channel: 'notification'; id: number; created_at: string; ask_id: string }
-  | { channel: 'activity'; id: null; activity_id: number | null; created_at: string; reason: string };
+  | { channel: 'activity'; id: null; activity_id: number | null; created_at: string; reason: string; duplicate_of?: number };
 
 /** Ask kinds that are Eric's own words (a free-text question or note), so a notification may answer them. */
 export const QUESTION_ASK_KINDS = new Set(['custom', 'note']);
@@ -114,7 +117,12 @@ export function postNotice(db: DatabaseSync, n: NoticeIn): NoticeOut {
   const link = n.link ?? null;
   const e = eligibleAsk(db, { ...n, at: created_at });
   if ('reason' in e) {
-    const activity_id = recordActivity(db, { kind: n.kind ?? 'bot.statement', category: n.category, bot: n.bot, itemKey: n.itemKey ?? (link && !/^https?:/.test(link) ? link : null), text: n.text, data: { ...(link ? { link } : {}), ...(n.title ? { title: n.title } : {}), ...(n.next_update ? { next_update: n.next_update } : {}) }, at: created_at, suppressed: e.reason });
+    const itemKey = n.itemKey ?? (link && !/^https?:/.test(link) ? link : null);
+    const pr = prOfRef(itemKey, link, n.text);
+    const head = n.dedupe && pr ? feedHeadOf(db, `ROWSHR/${pr.split('#')[0]}`, Number(pr.split('#')[1])) : null;
+    const first = n.dedupe && !n.answers ? repeatedStatement(db, { bot: n.bot, itemKey, pr, head, at: created_at }) : null;
+    if (first !== null) return { channel: 'activity', id: null, activity_id: first, created_at, reason: 'duplicate', duplicate_of: first };
+    const activity_id = recordActivity(db, { kind: n.kind ?? 'bot.statement', category: n.category, bot: n.bot, itemKey, text: n.text, data: { ...(link ? { link } : {}), ...(n.title ? { title: n.title } : {}), ...(n.next_update ? { next_update: n.next_update } : {}), ...(head ? { head } : {}) }, at: created_at, suppressed: e.reason });
     return { channel: 'activity', id: null, activity_id, created_at, reason: e.reason };
   }
   const id = Number(db.prepare('INSERT INTO ui_notifications (bot, text, next_update, link, title, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(n.bot, n.text, n.next_update ?? null, link, n.title ?? null, created_at).lastInsertRowid);
@@ -122,6 +130,25 @@ export function postNotice(db: DatabaseSync, n: NoticeIn): NoticeOut {
   notifyEvent(db, { id, bot: n.bot, text: n.text, link, created_at });
   attentionEvent('notice.delivered', { bot: n.bot, refs: [e.ask.item_key, link], at: created_at, uid: `notice:${id}:delivered`, meta: { notification_id: id, ask_id: e.ask.id, item_key: e.ask.item_key, category: 'answer', ask_age_ms: Date.parse(created_at) - Date.parse(e.ask.at) }, metrics: { text_chars: n.text.length } });
   return { channel: 'notification', id, created_at, ask_id: e.ask.id };
+}
+
+/** How long a bot's status line on one item and head counts as already said (card eggbot-bots-say-dedupe). */
+export const SAY_DEDUPE_MS = 5 * 60_000;
+
+/**
+ * Keep only the first line (Eric, Dec 17 2026 10:19 AM ET, card eggbot-bots-say-dedupe: "Yes, keep only the first line"): Engineer wrote the same status
+ * line 2-3 times for one push. The id of this bot's own activity line on the same item (its key, else its PR) and head (the feed's head SHA, when known)
+ * from the last SAY_DEDUPE_MS, or null. A wake on that item since the first line makes the new line its proof, so it is kept.
+ */
+function repeatedStatement(db: DatabaseSync, s: { bot: string; itemKey: string | null; pr: string | null; head: string | null; at: string }): number | null {
+  if (!s.itemKey && !s.pr) return null;
+  const since = new Date(Date.parse(s.at) - SAY_DEDUPE_MS).toISOString();
+  const row = db.prepare(`SELECT id, at FROM activity_log WHERE kind = 'bot.statement' AND source = 'bot' AND bot = ? AND at >= ? AND at <= ?
+    AND ${s.itemKey ? 'item_key = ?' : 'item_key IS NULL AND pr = ?'} AND json_extract(data, '$.head') IS ? ORDER BY id LIMIT 1`)
+    .get(s.bot, since, s.at, s.itemKey ?? s.pr, s.head) as { id: number; at: string } | undefined;
+  if (!row) return null;
+  const woken = db.prepare('SELECT 1 FROM wake_targets WHERE lower(bot) = lower(?) AND (item_key = ? OR pr = ?) AND woken_at > ? LIMIT 1').get(s.bot, s.itemKey ?? '', s.pr ?? '', row.at);
+  return woken ? null : row.id;
 }
 
 /** Sets cleared_at = at on uncleared ui_notifications rows: every one for "all", else the given id(s); null is a no-op. Records the dismissal (individual or bulk). */

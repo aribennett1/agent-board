@@ -1287,7 +1287,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const title = noticeTitle(text, sayTitle) || null;
   let out;
   try {
-    out = postNotice(sql(), { bot: sayBot, text, link: storedRef, title, next_update: sayNext === undefined ? null : sayNext.trim(), at, answers: sayAnswers ?? null, itemKey: storedRef && isItemKey(storedRef) ? storedRef : storedRef && !/^https?:/.test(storedRef) ? "decision:" + storedRef : null, kind: "bot.statement", ...(ciOnly ? { category: "ci" } : {}) });
+    out = postNotice(sql(), { bot: sayBot, text, link: storedRef, title, next_update: sayNext === undefined ? null : sayNext.trim(), at, answers: sayAnswers ?? null, itemKey: storedRef && isItemKey(storedRef) ? storedRef : storedRef && !/^https?:/.test(storedRef) ? "decision:" + storedRef : null, kind: "bot.statement", dedupe: true, ...(ciOnly ? { category: "ci" } : {}) });
   } catch (e) { die(6, "NOT POSTED: the notice could not be written (" + String(e?.message ?? e).slice(0, 200) + ")", "not_posted"); }
   if (sayAnswers && out.channel === "activity") dieRefuse(2, sayCmd + ": --answers " + sayAnswers + " is not an open question of Eric's (" + out.reason + "); the statement was kept in the activity log only", "bad_answers");
   if (out.channel === "activity") {
@@ -1296,7 +1296,9 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     // existing proof readers (pr-watch commentSaid, rewake) see it exactly as before.
     const itemKey = storedRef && (isItemKey(storedRef) ? storedRef : !/^https?:/.test(storedRef) ? "decision:" + storedRef : null);
     const completion_id = itemKey || storedRef ? recordCompletion(sql(), { itemKey: itemKey ?? storedRef, bot: sayBot, outcome: "done", source: "say", evidence: { activity_id: out.activity_id, ...(storedRef && /^https?:/.test(storedRef) ? { url: storedRef } : {}) }, at }) : null;
-    log({ op: "say", as: sayCmd, id: null, activity_id: out.activity_id, kind: "activity", ref: storedRef, text: text.slice(0, 2000) });
+    log({ op: "say", as: sayCmd, id: null, activity_id: out.activity_id, kind: "activity", ref: storedRef, text: text.slice(0, 2000), ...(out.duplicate_of ? { deduped: true } : {}) });
+    // A repeat of this bot's line on the same item and head within a few minutes (card eggbot-bots-say-dedupe): the first line stands, the command still succeeds.
+    if (out.duplicate_of) { console.log(JSON.stringify({ ok: true, posted: null, channel: "activity", deduped: true, activity_id: out.activity_id, completion_id, bot: sayBot, ref: storedRef, created_at: at, note: "Already said: you wrote a line on this item at this head in the last few minutes (activity " + out.activity_id + "), so this one was not added. Nothing to retry." })); process.exit(0); }
     console.error("LOGGED activity " + out.activity_id + " " + at + " (not a notification: " + out.reason + ")");
     console.log(JSON.stringify({ ok: true, posted: null, channel: "activity", activity_id: out.activity_id, completion_id, reason: out.reason, bot: sayBot, ref: storedRef, created_at: at, note: "Logged to the activity log, not shown to Eric: only an answer to a question he asked (--answers <ask id>, or his open question on the --ref item) becomes a notification. Cards are for decisions." }));
     process.exit(0);

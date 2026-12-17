@@ -70,6 +70,18 @@ export type WakeTarget = {
 export const targetKey = (t: Pick<WakeTarget, 'kind' | 'bot' | 'item_key'>): string => `${t.kind}:${t.bot}:${t.item_key}`;
 
 /**
+ * One last try per item (card eggbot-bots-reminder-cap, Eric, Dec 17 2026 10:18 AM ET: "Yes, share one count per item"). Every reminder path ("ran but did
+ * not act", "did not act / no run in 60 minutes" and box-pause recovery) records the item's last try under ONE key per bot and item key (ask_rewake_meta
+ * 'last_try:<bot>:<item key>'), so an ask: and a pr: target for the same item, a change on the item or a recovery never earn it another last try.
+ * A re-armed target (a failed check on a new head, a blocker that came back) is a new episode and starts clean.
+ */
+const lastTryKey = (t: { bot: string; item_key: string }): string => `last_try:${t.bot.toLowerCase()}:${t.item_key}`;
+export const hadLastTry = (db: DatabaseSync, t: { bot: string; item_key: string }): boolean =>
+  !!db.prepare('SELECT 1 FROM ask_rewake_meta WHERE key = ?').get(lastTryKey(t));
+export const markLastTry = (db: DatabaseSync, t: { bot: string; item_key: string }, at: string): void =>
+  void db.prepare('INSERT INTO ask_rewake_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING').run(lastTryKey(t), at);
+
+/**
  * Starts the clock for a wake target (`retries` only seeds a new row). A target already acted, gave-up or closed is left alone: a later wake must not wipe
  * its proof, revive a target the board gave up on, or reopen a closed one. A still-waiting target takes the new label / link and its clock may restart,
  * but it keeps the retries it already used: a later pr-watch wake never resets the count.
@@ -89,7 +101,10 @@ export function recordWakeTarget(db: DatabaseSync, t: WakeTarget, at: string, re
       state = 'waiting', notification_id = NULL, updated_at = excluded.updated_at, wake_kind = excluded.wake_kind,
       item_kind = excluded.item_kind, item_ref = excluded.item_ref, comment_id = excluded.comment_id, branch_sha_at_wake = excluded.branch_sha_at_wake`)
     .run(key, t.kind, t.bot, t.item_key, t.pr ?? null, t.label, t.link ?? null, JSON.stringify(t.ask_ids ?? []), at, retries, at, t.wake_kind ?? 'fyi', t.item_kind ?? null, t.item_ref ?? null, t.comment_id ?? null, t.sha ?? null);
-  if (rearm) db.prepare('UPDATE wake_targets SET retries = ? WHERE key = ?').run(retries, key);
+  if (rearm) {
+    db.prepare('UPDATE wake_targets SET retries = ? WHERE key = ?').run(retries, key);
+    db.prepare('DELETE FROM ask_rewake_meta WHERE key = ?').run(lastTryKey(t));
+  }
 }
 
 /**

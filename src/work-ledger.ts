@@ -24,6 +24,7 @@ import { phpCheckActiveBranches } from './php-check-queue.ts';
 import { endTarget, makeRewakeSend, tellBotNoCard } from './rewake.ts';
 import { noteNotReady, notReadyLabelOf } from './not-ready.ts';
 import { DEDUPE_MS } from './failure-hook.ts';
+import { handedOffAt } from './item-brief.ts';
 
 // Work ledger: the ONE record of who owns each actionable blocker on a monitored PR until GitHub proves it gone (Eric, Dec 10 2026, t1254u §8–§12).
 // Detectors stay where they are (src/pr-watch.ts reads Eric's PRs, src/review-push-watch.ts reads teammate PRs he is asked to review); after each PR
@@ -1067,6 +1068,9 @@ export async function reconcileReviewWork(db: DatabaseSync, repo: string, reques
       const r = raiseReadyCard(db, p, now); card = 'id' in r ? r.id : null; waiting = 'waiting' in r ? r.waiting : null;
     }
     else if (verdict) waiting = 'author_addressing';
+    // QA already handed off a review at this head without a qa-record (a re-review, Dec 16 2026 5:51 PM ET: #2161 at c30680d, #1764 at 87c5fa1 escalated
+    // as "failed to start after 3 dispatches"): nothing to send and nothing to escalate until a new push (Eric, Dec 17 2026, card eggbot-bots-qa-dispatch).
+    else if (handedOffAt(db, 'QA', [pr, key], p.sha)) waiting = 'qa_reviewed_at_head';
     else need = 'review';
     if (verdict && !detailOf(w0).qa_at) {
       setWork(db, id, { detail: JSON.stringify({ ...detailOf(w0), qa_at: at, qa_verdict: verdict }) }, 'qa_recorded', at);

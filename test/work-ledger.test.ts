@@ -319,6 +319,22 @@ test('review coverage: QA findings drafted for Eric and an author addressing the
   assert.equal(sent.length, 0);
 });
 
+test('review coverage: a QA handoff at the head (a re-review with no qa-record) means no dispatch and no "failed to start" escalation; a new push dispatches again (card eggbot-bots-qa-dispatch)', async () => {
+  const db = open(':memory:');
+  db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify({ decisions: [], asks: [] }));
+  const sent: Json[] = [];
+  const deps = { send: async (p: Json) => (sent.push(p), true), lastCall: () => null, qaRecords: () => [], drafted: () => new Set<number>(), grokSend: async (p: Json) => (sent.push(p), true) };
+  db.prepare('INSERT INTO handoff_notes (item, bot, note, head_sha, at) VALUES (?, ?, ?, ?, ?)').run('rows-backend#72', 'QA', 'Re-reviewed c30680d: nothing new.', 'c'.repeat(40), at(0).toISOString());
+  const req = [{ number: 72, url: url(72), title: 'T', sha: 'c'.repeat(40) }];
+  for (let i = 0; i < 8; i++) await reconcileReviewWork(db, 'rows-backend', req, at(i * 60 * MIN), deps);
+  assert.equal(sent.length, 0, 'QA already reviewed this head: nothing sent, nobody escalated');
+  const w = getWork(db, 'review:rows-backend/72')!;
+  assert.deepEqual([w.state, w.waiting_on], ['waiting', 'qa_reviewed_at_head']);
+  assert.equal((db.prepare("SELECT COUNT(*) AS n FROM activity_log WHERE kind = 'wake.work_escalation'").get() as Json).n, 0);
+  const r = await reconcileReviewWork(db, 'rows-backend', [{ ...req[0], sha: 'd'.repeat(40) }], at(9 * 60 * MIN), deps);
+  assert.deepEqual(r.dispatched, ['review:rows-backend/72'], 'a new push gets a new review request');
+});
+
 test("the owner's own open card on the PR at its head puts the item to Eric: no dispatch, and an escalated item moves to that card", async () => {
   const data = { 62: prData(62, { sha: 'bbbbbbb2', checks: [run('test', 'FAILURE')] }) };
   const e = setup([{ number: 62 }], data, { lastCall: () => null });

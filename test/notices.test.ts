@@ -124,3 +124,33 @@ test('a card announcement or another open card id on a --ref with his open quest
     assert.equal(count(answer), 1);
   } finally { answer.close(); }
 });
+
+test('ab say dedupe (card eggbot-bots-say-dedupe): a bot\'s repeat line on the same item and head within 5 minutes keeps only the first; another item, head, bot, a later time or a wake in between keep it', () => {
+  const db = fresh();
+  try {
+    withAsks(db, []);
+    const KEY = 'chk:rows-backend/2513:test';
+    const feed = (sha: string) => db.prepare("INSERT OR REPLACE INTO ui_feed (key, json, updated_at) VALUES ('feed', ?, 'T')").run(JSON.stringify({ mine: [{ repo_full: 'ROWSHR/rows-backend', number: 2513, head_sha: sha }] }));
+    const say = (min: number, o: Record<string, unknown> = {}) => postNotice(db, { bot: 'Engineer', text: 'Fixed the failing tests on #2513 (c975d77).', link: KEY, itemKey: KEY, kind: 'bot.statement', dedupe: true, at: new Date(Date.parse('2026-12-16T14:18:00.000Z') + min * 60_000).toISOString(), ...o });
+    const lines = () => (db.prepare("SELECT COUNT(*) AS n FROM activity_log WHERE kind = 'bot.statement'").get() as any).n;
+    feed('c975d77' + '0'.repeat(33));
+    const first = say(0);
+    const again = say(0.5);
+    assert.equal(again.channel === 'activity' && again.duplicate_of, first.channel === 'activity' ? first.activity_id : -1, 'the repeat points at the first line');
+    assert.equal(again.channel === 'activity' && again.reason, 'duplicate');
+    assert.equal(lines(), 1, 'only the first line is kept');
+    say(1, { bot: 'QA' });
+    say(1.5, { link: 'chk:rows-backend/2513:lint', itemKey: 'chk:rows-backend/2513:lint' });
+    assert.equal(lines(), 3, 'another bot or another item is its own line');
+    say(6);
+    assert.equal(lines(), 4, 'after the window a line is kept');
+    feed('d'.repeat(40));
+    say(7);
+    assert.equal(lines(), 5, 'a new head is its own line');
+    db.prepare("INSERT INTO wake_targets (key, kind, bot, item_key, pr, label, ask_ids, woken_at, retries, state, updated_at) VALUES ('pr:Engineer:' || ?, 'pr', 'Engineer', ?, 'rows-backend#2513', 'x', '[]', ?, 0, 'waiting', ?)").run(KEY, KEY, '2026-12-16T14:25:30.000Z', '2026-12-16T14:25:30.000Z');
+    say(8);
+    assert.equal(lines(), 6, 'a wake on the item since the first line: the new line is its proof and is kept');
+    const plain = postNotice(db, { bot: 'Engineer', text: 'Fixed the failing tests on #2513 (c975d77).', link: KEY, itemKey: KEY, kind: 'bot.statement', at: '2026-12-16T14:26:10.000Z' });
+    assert.equal(plain.channel === 'activity' && plain.duplicate_of, undefined, 'only ab say opts in');
+  } finally { db.close(); }
+});

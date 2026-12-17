@@ -169,6 +169,30 @@ export function ensurePlaceholder(db: DatabaseSync, c: CommentRef, now: Date): b
   return r.ok && r.created;
 }
 
+/**
+ * Link repeat Bugbot findings to the card you already have (Eric, Dec 17 2026 10:19 AM ET, card eggbot-bots-bugbot-repeat: "Yes, attach repeats to the
+ * first card"). Bugbot re-posted one finding on PayOptionsResource.php:109 of #2446 fourteen times, and each repeat opened a new card.
+ * `earlierUrls` are the same finding's earlier comments (oldest first) on the same file and line that GitHub still shows current, so those lines are unchanged.
+ * Returns the card of the first one that has a card: a live card naming the comment, else its placeholder id if that card ever existed (answered or archived:
+ * his earlier answer). Null when none has one, so the repeat gets its own card as before.
+ */
+export function firstFindingCard(db: DatabaseSync, number: number, earlierUrls: string[]): string | null {
+  for (const url of earlierUrls) {
+    const id = commentIdOf(url);
+    if (!id) continue;
+    const live = loadDecisions(db).find((d) => !d.superseded_by && cardNamesComment(d, url, id, number));
+    if (live) return String(live.id);
+    if (cardEverExisted(db, placeholderId(number, id))) return placeholderId(number, id);
+  }
+  return null;
+}
+
+/** The wake line for a repeat finding: no new card; his answer on the first card, when he gave one, applies to this thread too. */
+export function repeatFindingRef(db: DatabaseSync, cardId: string): string {
+  const answer = loadDecisions(db).find((d) => d.id === cardId)?.answer?.answer_label;
+  return `repeats the finding on card ${cardId} (same file and line, unchanged): do not open a new card. ${answer ? `Eric already answered it ("${clip(answer, 60)}"): apply that answer to this thread and report on ${cardId}` : `Add this thread to ${cardId} (re-raise that id)`}`;
+}
+
 /** A merge blocker or failed check as a placeholder card: keyed by PR, blocker and head SHA, so each head gets its own card. */
 export type BlockerRef = { repo: string; number: number; prLink: string; kind: string; ext_id: string; sha: string; text: string; url: string };
 

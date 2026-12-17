@@ -1,7 +1,7 @@
 // Cut empty re-wakes (Eric, Dec 14 2026 10:11 AM ET, card eggbot-bots-spend-cap: "Cut empty re-wakes"), default (non-legacy) mode:
 // 1) an unhandled item is re-woken once; nothing changed since -> escalated with the cause "no change after re-wake", no more wakes; the escalation
 //    goes to the activity log and back to the bot, never a card on Eric's Home (Dec 14 2026);
-// 2) a real change after the re-wake (his answer, CI result, new commit, new comment) resets that: one more wake for the new state;
+// 2) since card eggbot-bots-reminder-cap (Dec 17 2026) a change after the re-wake no longer earns another reminder: one last try per item;
 // 3) ab context in a bot run prints one "unchanged since rev N" line when the bot's view has not moved since its last call;
 // 4) ab help / --help / rules / schema print in full once per session, then "unchanged (<hash>)"; each call records its bot. Synthetic fixtures only.
 import { test } from 'node:test';
@@ -13,7 +13,7 @@ import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { open } from '../src/db.ts';
 import { wakeBot } from '../src/bot-wake.ts';
-import { itemChangedAfter, runRewakes, STUCK_KIND, UNCHANGED_CAUSE } from '../src/rewake.ts';
+import { runRewakes, STUCK_KIND, UNCHANGED_CAUSE } from '../src/rewake.ts';
 import { abEnv } from './helpers.ts';
 
 delete process.env.AB_LEGACY_REWAKE;
@@ -63,37 +63,15 @@ test('an unchanged item gets ONE re-wake, then the board escalates it with the c
   assert.deepEqual([e.told.length, e.said().length], [1, 1], 'handed back once, never again');
 });
 
-test('a real change after the re-wake (a new review comment) resets the count: one more wake for the new state, then escalation', async () => {
+test('a change after the re-wake (a new review comment) no longer resets the count: the item had its last try, so it is handed back (card eggbot-bots-reminder-cap)', async () => {
   const e = setup();
   await e.wake();
   await e.tick(31);
   e.comment(50);
+  e.event(55, 'pr.commit');
   await e.tick(92);
-  assert.equal(e.rewakes.length, 2, 'the item changed since the re-wake: woken again');
-  assert.equal(e.target().state, 'waiting');
-  await e.tick(153);
-  assert.equal(e.rewakes.length, 2, 'unchanged since that wake: not woken a third time');
-  assert.equal(e.target().cause, UNCHANGED_CAUSE);
-});
-
-test('itemChangedAfter: his answer, a CI result, a new commit or a new comment after the time count; the board\'s own rows and older ones do not', () => {
-  const e = setup();
-  const t = { item_key: 'prc:rows-backend/2365:11', pr: PR, link: null };
-  const b: Json = { asks: [] };
-  const after = later(10);
-  e.comment(5); e.event(5, 'checks.failed');
-  e.db.prepare("INSERT INTO pr_watch_seen (pr, kind, ext_id, author, first_seen) VALUES (?, 'missing_approvals', 'x', 'board', ?)").run(PR, later(20));
-  e.event(20, 'bot.acted');
-  assert.equal(itemChangedAfter(e.db, b, t, after), false, 'older rows and board bookkeeping are no change');
-  for (const kind of ['checks.passed', 'checks.failed', 'pr.commit']) {
-    const s = setup(); s.event(20, kind);
-    assert.equal(itemChangedAfter(s.db, b, t, after), true, kind);
-  }
-  const s = setup(); s.comment(20, 'issue_comment');
-  assert.equal(itemChangedAfter(s.db, b, t, after), true, 'a new PR comment');
-  const ask = { id: 'k1', at: later(20), item_key: t.item_key, kind: 'note', text: 'Look again' };
-  assert.equal(itemChangedAfter(e.db, { asks: [ask] }, t, after), true, 'his note on the item');
-  assert.equal(itemChangedAfter(e.db, { asks: [{ ...ask, item_key: 'decision:other' }] }, t, after), false, 'a note on another item');
+  assert.equal(e.rewakes.length, 1, 'no second last try for the same item');
+  assert.deepEqual([e.target().state, e.target().cause], ['gave-up', UNCHANGED_CAUSE]);
 });
 
 // ---------- ab context / help / rules / schema ----------

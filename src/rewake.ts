@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { askTarget } from './context.ts';
 import { hydrateRows } from './review-rows.ts';
 import { deliverToBot, type DeliverOpts } from './deliver.ts';
-import { etTime, NOTICE_TAIL, recordWakeTarget, wakeBot, type WakeEntry, type WakeItem, type WakeKind, type WakeTarget } from './bot-wake.ts';
+import { etTime, hadLastTry, markLastTry, NOTICE_TAIL, recordWakeTarget, wakeBot, type WakeEntry, type WakeItem, type WakeKind, type WakeTarget } from './bot-wake.ts';
 import { blockerPlaceholderId, cardNamesComment, namesComment, placeholderId } from './pr-comment-card.ts';
 import { openCard, openCardIds, settleCards } from './card-write.ts';
 import { alertNoWakeLink, noWakeLinkCardId } from './wake-alert.ts';
@@ -61,10 +61,10 @@ export const ACT_RETRY_MS = 30 * 60_000;
 export const retryMsOf = (kind: WakeKind | null | undefined): number => (kind === 'act' ? ACT_RETRY_MS : REWAKE_AFTER_MS);
 export const REWAKE_TICK_MS = 60_000;
 /**
- * Re-wakes per unchanged item: 1 (Eric, Dec 14 2026 10:11 AM ET, card eggbot-bots-spend-cap: "Cut empty re-wakes"). An item nobody handled is
- * re-woken once; if nothing on it changed since that re-wake (itemChangedAfter: his answer, a CI result, a new commit or comment), the board
- * escalates it with UNCHANGED_CAUSE and stops waking: a must-act item to one grok-stuck card for Eric, an fyi item to the last notice. A real
- * change after the re-wake resets the count, so the bot gets one wake for the new state. AB_LEGACY_REWAKE=1 brings back the old 3 reminders (rollback only).
+ * Re-wakes per item: 1 (Eric, Dec 14 2026 10:11 AM ET, card eggbot-bots-spend-cap: "Cut empty re-wakes"). An item nobody handled is re-woken once, then
+ * the board escalates it with UNCHANGED_CAUSE and stops waking: a must-act item to one grok-stuck card for Eric, an fyi item to the last notice.
+ * Since card eggbot-bots-reminder-cap (Dec 17 2026) that one last try is shared by every reminder path and box-pause recovery (hadLastTry, src/bot-wake.ts);
+ * a change on the item no longer resets it, because the change's own watcher wake already reaches the bot. AB_LEGACY_REWAKE=1 brings back the old 3 reminders (rollback only).
  */
 export const legacyRewake = (): boolean => process.env.AB_LEGACY_REWAKE === '1';
 export const maxRetries = (): number => (legacyRewake() ? 3 : 1);
@@ -292,18 +292,6 @@ function prEventAfter(db: DatabaseSync, pr: string, after: string, kinds: readon
 }
 const prCommittedAfter = (db: DatabaseSync, pr: string, after: string): boolean => prEventAfter(db, pr, after);
 
-/**
- * A real change on a wake target's item after `after` (ISO): an answer or note of his on it, or on its PR a new commit, a CI result (checks
- * failed / passed) or a new review, review comment or PR comment the PR watcher saw. Nothing else counts (the board's own bookkeeping, time passing).
- */
-export function itemChangedAfter(db: DatabaseSync, b: Json, t: Pick<Target, 'item_key' | 'pr' | 'link'>, after: string): boolean {
-  if (((b.asks ?? []) as Json[]).some((a) => counts(a) && a.item_key === t.item_key && a.at > after)) return true;
-  const pr = t.pr ?? itemOf(b, { item_key: t.item_key, link: t.link }).commitPr ?? null;
-  if (!pr) return false;
-  return prEventAfter(db, pr, after, ['pr.commit', 'checks.failed', 'checks.passed'])
-    || !!db.prepare("SELECT 1 FROM pr_watch_seen WHERE pr = ? AND kind IN ('review_comment', 'review', 'issue_comment') AND first_seen > ? LIMIT 1").get(pr, after);
-}
-
 /** Answers that wait for a bot: everything he sends except "Not relevant anymore", which closes the card. */
 const counts = (a: Json) => typeof a?.id === 'string' && typeof a.at === 'string' && typeof a.item_key === 'string' && !a.id.endsWith(':not-relevant') && !a.item_key.startsWith('decision:task:') && !a.id.startsWith('local-');
 
@@ -453,6 +441,7 @@ async function attemptMany(db: DatabaseSync, b: Json, now: Date, send: RewakeSen
   const noteId = notify(db, text, noticeLink, at);
   for (const g of group) {
     db.prepare('UPDATE wake_targets SET retries = ?, woken_at = ?, rewoken_at = ?, notification_id = ?, updated_at = ? WHERE key = ?').run(g.n, at, at, noteId, at, g.t.key);
+    if (ok && g.n >= maxRetries()) markLastTry(db, g.t, at);
     rewakeEvent(ok ? 'woken' : 'wake-refused', { askId: g.t.key, bot, itemKey: g.t.item_key, link: g.t.link, attempts: g.n, at });
   }
   for (const id of new Set(group.map((g) => g.t.notification_id))) releaseNotice(db, id, at);
@@ -481,6 +470,7 @@ async function attempt(db: DatabaseSync, b: Json, now: Date, send: RewakeSend, t
     : `${t.bot}'s webhook did not accept reminder ${n} of ${maxRetries()} on ${what}. ${next} Nothing needed from you. ${NOTICE_TAIL}`;
   const noteId = notify(db, text, t.link, at);
   db.prepare('UPDATE wake_targets SET retries = ?, woken_at = ?, rewoken_at = ?, notification_id = ?, updated_at = ? WHERE key = ?').run(n, at, at, noteId, at, t.key);
+  if (ok && n >= maxRetries()) markLastTry(db, t, at);
   releaseNotice(db, t.notification_id, at);
   rewakeEvent(ok ? 'woken' : 'wake-refused', { askId: t.key, bot: t.bot, itemKey: t.item_key, link: t.link, attempts: n, at });
   return ok;
@@ -690,6 +680,8 @@ function undelivered(db: DatabaseSync, t: Target): boolean {
   return ids.every((id) => !got.get(id));
 }
 
+const sameItem = (a: Target, b: Target): boolean => a.item_key === b.item_key && a.bot.toLowerCase() === b.bot.toLowerCase();
+
 const metaGet = (db: DatabaseSync, key: string): string | undefined => (db.prepare('SELECT value FROM ask_rewake_meta WHERE key = ?').get(key) as { value: string } | undefined)?.value;
 const metaSet = (db: DatabaseSync, key: string, value: string): void =>
   void db.prepare('INSERT INTO ask_rewake_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
@@ -719,14 +711,15 @@ async function afterBoxPause(db: DatabaseSync, b: Json, pauses: PauseWindow[], n
   if (recovered > now.getTime() || recovered <= seen + 5 * 60_000) return done;
   const byBot = new Map<string, Target[]>();
   for (const t of db.prepare(`SELECT ${TARGET_COLS} FROM wake_targets WHERE state = 'waiting' ORDER BY rowid`).all() as Target[]) {
-    if (pausedBot(db, t.bot) || (!legacyRewake() && ledgerOwned(t.item_key)) || targetHandled(db, b, t)) continue;
-    byBot.set(t.bot, [...(byBot.get(t.bot) ?? []), t]);
+    if (pausedBot(db, t.bot) || (!legacyRewake() && ledgerOwned(t.item_key)) || hadLastTry(db, t) || targetHandled(db, b, t)) continue;
+    if (!(byBot.get(t.bot) ?? []).some((x) => sameItem(x, t))) byBot.set(t.bot, [...(byBot.get(t.bot) ?? []), t]);
   }
   for (const [bot, ts] of byBot) {
     const k = bot.toLowerCase();
     const last = metaGet(db, 'box_pause_rewake:' + k);
     if (markedStuck(db, bot) || (last && silenceStart(db, bot) <= last)) { done.add(k); continue; }
-    await attemptMany(db, b, now, send, ts.map((t) => ({ t, n: 1 })));
+    // A recovery re-wake is a reminder like any other: it uses the item's next try (with one try per item, its last), never a fresh "1 of 1".
+    await attemptMany(db, b, now, send, ts.map((t) => ({ t, n: Math.min(t.retries + 1, maxRetries()) })));
     metaSet(db, 'box_pause_rewake:' + k, now.toISOString());
     done.add(k);
   }
@@ -754,10 +747,10 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
     // Busy right now (an ab call in the last 10 minutes): hold and check again next tick, but never past MAX_BUSY_HOLD_MS after it came due. Then the item
     // is re-woken or, with no retries left, handed back as stuck, the same path as any other miss (Eric t1314u, Dec 13 2026: rows froze at 4h44m).
     if (stateOf(t) === 'busy' && now.getTime() - dueAt < MAX_BUSY_HOLD_MS) continue;
-    // Cut empty re-wakes (card eggbot-bots-spend-cap): a real change on the item since its last re-wake resets the count; otherwise one re-wake, then escalate.
-    const used = !legacyRewake() && t.retries > 0 && t.rewoken_at && itemChangedAfter(db, b, t, t.rewoken_at) ? 0 : t.retries;
+    // One last try per item (card eggbot-bots-reminder-cap): once any path sent the item its last reminder, none sends another; it is handed back instead.
+    const used = hadLastTry(db, t) ? maxRetries() : t.retries;
     if (used >= maxRetries() && !undelivered(db, t)) exhausted.push(t);
-    else due.push({ t, n: used + 1 });
+    else if (!due.some((g) => sameItem(g.t, t))) due.push({ t, n: used + 1 }); // two targets for one item (ask: and pr:) send one reminder
   }
   // A bot that took no turn through 2 delivered wakes gets no more wakes: one activity statement and one wake to it, instead of a reminder or a stuck notice per item.
   const silent = new Set<string>();
