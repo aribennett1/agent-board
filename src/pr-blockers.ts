@@ -9,8 +9,8 @@ import { tiedCardsOf } from './my-pr-inputs.ts';
 // when the blocker is gone (src/pr-watch.ts).
 //   conflict           GitHub says the PR conflicts with its base (mergeable CONFLICTING): the same test as the My PRs chip
 //                      "Merge conflicts with the base branch" (src/my-pr-status.ts) and the review-gate matrix (ui/src/gateItems.ts).
-//   base_behind        the head is behind its own base branch (baseRef.compare behindBy > 0). FYI only: the scheduled dev-merge loop
-//                      (ops/dev-merge-loop.sh, 7 AM ET Sunday to Friday) merges the base in, so it rides a wake and never wakes alone.
+//   base_behind        the head is behind its own base branch (baseRef.compare behindBy > 0). FYI only: nobody merges the base in just because a PR is behind (Eric, Dec 18 2026 9:20 AM ET);
+//                      dev goes in only with a commit pushed for another reason, so it rides a wake and never wakes alone.
 //   missing_approvals  the rows-backend Review gate comment still lists human approvals as missing (src/review-gate.ts parse) AND the PR has fewer
 //                      people assigned (requested plus approved) than the gate needs. With enough assigned the PR waits on its reviewers: no blocker, so
 //                      no wake, no reminders (its wake target is closed as gone), and it returns, with a fresh wake, if the assigned drop below the need.
@@ -66,7 +66,7 @@ export function githubBlockers(data: Json, repo: string, n: number): Blocker[] {
 
   const behind = Number(data?.baseRef?.compare?.behindBy ?? 0);
   if (behind > 0) {
-    out.push({ kind: 'base_behind', ext_id: `${sha}:base_behind`, snippet: `${behind} commit${behind === 1 ? '' : 's'} behind ${base}; the board merges it into Eric's own PRs (${DEV_MERGE_SCRIPT} --merge-one). Never merge the base by hand`, url: link, path: null, line: null });
+    out.push({ kind: 'base_behind', ext_id: `${sha}:base_behind`, snippet: `${behind} commit${behind === 1 ? '' : 's'} behind ${base}; FYI only, nobody merges the base in just because a PR is behind (it goes in with the next commit pushed for another reason). Never merge the base by hand`, url: link, path: null, line: null });
   }
 
   if (!data?.isDraft) {

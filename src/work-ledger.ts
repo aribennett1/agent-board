@@ -48,7 +48,7 @@ import { diagnosisWakeNote, duplicateOf, failureSignature, hitDiagnosis, lookupD
 //      his choice) is marked ready (gh pr ready) by the script; otherwise its outstanding prerequisites are its waiting condition. Right after, the
 //      script turns on auto-merge, adds the ready label and, once the review gate labels the tier, requests that many reviewers (src/pr-ready-steps.ts).
 //   7. Deterministic repairs on Eric's own PRs before any AI (Eric's spec t1254u, Track B gaps 1-2): a head whose only failures are Pint runs
-//      eric-skills ops/pint-fix (Pint on the changed files, mini-CI, standing pint OK, normal push); a conflict, or a base the head is behind, runs
+//      eric-skills ops/pint-fix (Pint on the changed files, mini-CI, standing pint OK, normal push); a conflict runs
 //      one ordinary merge through dev-merge-loop.sh --merge-one. Both run in the background (src/work-jobs.ts) and are verified on GitHub; Engineer
 //      is woken only when the script fails, Pint still fails at the pushed head, or the merge has a real conflict (then with --resolve <branch>).
 // Every transition is a work_transitions row and a telemetry event (source 'work'); script operations are 'automation' events (telemetry J).
@@ -756,7 +756,7 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
   }
   plans.push(...checkPlans.filter((p) => !scripted.has(p.w.id)).map((p) => ({ ...p, w: getWork(db, p.w.id)! })));
 
-  // One ordinary merge through dev-merge-loop.sh --merge-one (a conflict, or a base the head is behind). 'script' = the script owns it now,
+  // One ordinary merge through dev-merge-loop.sh --merge-one (a conflict only; a head merely behind its base is never merged, Eric Dec 18 2026 9:20 AM ET). 'script' = the script owns it now,
   // 'engineer' = a real conflict or a failed run (Engineer resolves with --resolve), 'wait' = nothing to do yet.
   const mergeStep = (id: string, o: { throttle: boolean }): { to: 'script' | 'engineer' | 'wait'; why?: string } => {
     const d = detailOf(getWork(db, id)!);
@@ -817,7 +817,10 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
         pending: { pr, kind: 'conflict', ext_id: extId }, placeholder: sha ? blockerPlaceholderId({ number: ref.number, kind: 'conflict', ext_id: extId, sha }) : undefined });
     }
   }
-  // A head behind its base (no conflict) on Eric's own PR: the same ordinary merge, at most once per BEHIND_MERGE_MIN_MS; never Engineer's unless it conflicts.
+  // A head behind its base (no conflict) is FYI only (Eric, Dec 18 2026 9:20 AM ET: "We should only merge in dev when we need push in a
+  // commit for something else, like merge conflict or requested changes"): the board never merges dev in just because a PR is behind, on no
+  // schedule and no throttle. The item is recorded as script-owned and waiting, wakes nobody, and resolves from GitHub once the head is no
+  // longer behind (or becomes a conflict, which is its own item). dev goes in only with the next commit someone pushes for another reason.
   const behind = Number(data?.baseRef?.compare?.behindBy ?? 0);
   if (deps.own && behind > 0 && !isConflicting(data)) {
     const id = `behind:${ref.repo}/${ref.number}`;
@@ -825,10 +828,8 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
     const extId = `${sha}:base_behind`;
     const key = blkKey(pr, 'base_behind', extId);
     observeWork(db, { id, kind: 'base_behind', pr, sha, owner: 'script', wake_key: key, detail: { label: `${behind} commit${behind === 1 ? '' : 's'} behind ${data?.baseRefName ?? 'its base'}`, base: data?.baseRefName ?? null, behind } }, at);
-    const step = mergeStep(id, { throttle: true });
-    if (step.to === 'engineer') {
-      plans.push({ w: getWork(db, id)!, entry: { key, kind: 'conflict', ref: `${pr} is behind ${data?.baseRefName ?? 'its base'} and the board's ordinary merge hit a real conflict at ${(sha ?? '').slice(0, 7)}: resolve through /workspace/eric-skills/ops/dev-merge-loop.sh --resolve ${branch || '<branch>'}, never a hand merge`, label: `#${ref.number} merge conflict`, pr, sha, link: String(data?.url ?? prLink(pr)) } });
-    }
+    const w = getWork(db, id)!;
+    if (w.state !== 'waiting' || w.waiting_on !== 'behind_fyi' || w.owner !== 'script') setWork(db, id, { owner: 'script', state: 'waiting', waiting_on: 'behind_fyi' }, 'behind_fyi', at);
   }
   if (data?.isDraft) {
     const id = `draft:${ref.repo}/${ref.number}`;

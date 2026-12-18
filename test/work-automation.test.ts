@@ -1,4 +1,4 @@
-// Track B gaps (Eric's spec t1254u, Dec 10 2026): Pint-only failures run ops/pint-fix, conflicts and an out-of-date base run one ordinary merge
+// Track B gaps (Eric's spec t1254u, Dec 10 2026): Pint-only failures run ops/pint-fix, conflicts run one ordinary merge (a base the head is merely behind is FYI only since Dec 18 2026)
 // through dev-merge-loop.sh --merge-one, and QA's after-ready steps (auto-merge, label, tier reviewers) run in code. Fake jobs, fake gh, no network.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -159,29 +159,37 @@ test('gap 2: a conflict runs dev-merge-loop.sh --merge-one; a clean push resolve
   assert.equal(f.started.length, 2, 'no second attempt at the same head');
 });
 
-test('gap 2: a head behind its base gets one ordinary merge per window, after CI; failures stay quiet; GitHub at 0 behind resolves it', async () => {
+test('behind base is FYI only (Eric, Dec 18 2026 9:20 AM ET): the board never merges dev in just because a PR is behind, and wakes nobody', async () => {
   const f = fakeJobs();
   const data = { 72: prData(72, { behind: 3, checks: [run('test', null)] }) };
   const e = setup([{ number: 72 }], data, { jobs: f.jobs });
   await e.run(0);
-  await e.run(5 * MIN);
-  assert.equal(f.started.length, 0, 'waits for running checks');
-  assert.equal(getWork(e.db, 'behind:rows-backend/72')!.waiting_on, 'ci_running');
   data[72] = prData(72, { behind: 3, checks: [run('test', 'SUCCESS')] });
   await e.run(10 * MIN);
-  assert.deepEqual(f.started.map((s) => s.args), [['--merge-one', 'ericb/pr-72']]);
-  f.results.merge = { rc: 1, out: 'push refused' };
-  await e.run(15 * MIN);
-  assert.equal(getWork(e.db, 'behind:rows-backend/72')!.waiting_on, 'merge_failed');
-  assert.equal(e.sent.length, 0, 'behind is never an Engineer wake unless it conflicts');
+  await e.run(2 * 24 * 60 * MIN);
+  assert.equal(f.started.filter((s) => s.op === 'merge').length, 0, 'no merge-one for a head merely behind its base');
+  const w = getWork(e.db, 'behind:rows-backend/72')!;
+  assert.equal(w.owner, 'script');
+  assert.equal(w.waiting_on, 'behind_fyi');
+  assert.equal(e.sent.length, 0, 'behind never wakes Engineer');
   data[72] = prData(72, { sha: SHA2, behind: 4, checks: [run('test', 'SUCCESS')] });
-  await e.run(20 * MIN);
-  assert.equal(f.started.length, 1, 'throttled: one merge per window');
-  assert.equal(getWork(e.db, 'behind:rows-backend/72')!.waiting_on, 'behind_throttle');
+  await e.run(3 * 24 * 60 * MIN);
+  assert.equal(f.started.filter((s) => s.op === 'merge').length, 0, 'a new head that is behind is not merged either');
+  assert.equal(e.sent.length, 0);
   data[72] = prData(72, { sha: SHA2, behind: 0, checks: [run('test', 'SUCCESS')] });
-  await e.run(25 * MIN);
+  await e.run(3 * 24 * 60 * MIN + 5 * MIN);
   assert.equal(getWork(e.db, 'behind:rows-backend/72')!.state, 'resolved');
-  assert.ok(PUSH_SETTLE_MS > 0);
+});
+
+test('behind base that turns into a conflict is still handled as a conflict: merge-one runs, a real conflict goes to Engineer with --resolve', async () => {
+  const f = fakeJobs();
+  const data = { 73: prData(73, { behind: 3, checks: [run('test', 'SUCCESS')] }) };
+  const e = setup([{ number: 73 }], data, { jobs: f.jobs });
+  await e.run(0);
+  assert.equal(f.started.filter((s) => s.op === 'merge').length, 0);
+  data[73] = prData(73, { behind: 3, mergeable: 'CONFLICTING', checks: [run('test', 'SUCCESS')] });
+  await e.run(5 * MIN);
+  assert.deepEqual(f.started.filter((s) => s.op === 'merge').map((s) => s.args), [['--merge-one', 'ericb/pr-73']]);
 });
 
 test('gap 3: marking a draft ready turns on auto-merge and the label, then requests tier reviewers once the gate labels the tier', async () => {

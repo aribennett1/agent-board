@@ -108,7 +108,7 @@ try {
       const authors = listed?.length ? listed : prAuthors(slug.split('/')[1]);
       // Each PR merges its own base (dev for a root PR, the parent branch for a stacked one).
       const all = await openPrs(slug, authors);
-      // --only: one branch's ordinary merge attempt (dev-merge-loop.sh --merge-one, the work ledger's conflict / behind-base step).
+      // --only: one branch's ordinary merge attempt (dev-merge-loop.sh --merge-one, the work ledger's conflict step).
       // No Engineer wake: the ledger reads the exit code (10 = conflict) and dispatches Engineer with --resolve itself.
       const only = flags.only;
       if (only && !all.some((p) => p.headRefName === only)) fail(`--only ${only}: no open PR by ${authors.join(', ')} has that branch`);
