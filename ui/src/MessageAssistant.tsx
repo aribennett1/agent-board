@@ -3,6 +3,7 @@ import { latestFor, OUTBOX_LABEL, type OutboxItem } from "./outbox";
 import { useOutboxItems } from "./useOutboxItems";
 import { useId, useRef } from "react";
 import { GrowingTextarea } from "./GrowingTextarea";
+import { PopOutBox } from "./popout";
 import { ASSISTANT_NAME } from "./config";
 import type { MessageRecord } from "./delivery";
 import type { BoardItem } from "./messages";
@@ -93,6 +94,7 @@ export function MessageAssistant({
         </p>
       )}
       {draft && (
+        <PopOutBox>
         <form
           className="composer"
           onSubmit={(e) => {
@@ -131,6 +133,7 @@ export function MessageAssistant({
             </span>
           </div>
         </form>
+        </PopOutBox>
       )}
     </>
   );

@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { GrowingTextarea } from "./GrowingTextarea";
+import { PopOutBox } from "./popout";
 
 // The board's one editable draft: the bot's text in a growing field (with the mic), one primary send button that always sends
 // what is in the field, and a decline button. Slack drafts, GitHub comment cards and review comments all render through it.
@@ -56,6 +57,7 @@ export function DraftEditor({
     if (canSend) onSend(text);
   };
   return (
+    <PopOutBox>
     <div className="draft-editor">
       <div className="draft-box">
         {head}
@@ -95,5 +97,6 @@ export function DraftEditor({
         </>
       )}
     </div>
+    </PopOutBox>
   );
 }

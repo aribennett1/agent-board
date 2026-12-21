@@ -6,6 +6,7 @@ import {
   type TextareaHTMLAttributes,
 } from "react";
 import { MicButton } from "./MicButton";
+import { PopOutButton } from "./popout";
 
 // The board's one text field: every text box on the board renders through this (ui/test/one-text-field.test.ts fails on
 // a raw <textarea> or text <input> anywhere else). A wrapping textarea that grows with its text up to 12 lines, then
@@ -117,6 +118,7 @@ export const GrowingTextarea = forwardRef<HTMLTextAreaElement, Props>(function G
     <span className={["mic-wrap", wrapClassName].filter(Boolean).join(" ")}>
       {field}
       <MicButton field={inner} value={value} onChange={onChange} disabled={micDisabled} />
+      <PopOutButton />
     </span>
   );
 });

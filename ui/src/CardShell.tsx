@@ -1,4 +1,5 @@
-import { createContext, useContext, type HTMLAttributes, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type HTMLAttributes, type ReactNode } from "react";
+import { onPopOutChange, poppedSlot } from "./popout";
 import { CollapseChevron, useCollapsed } from "./collapse";
 
 // The one card shell every board card renders through: an <article> with a header row (the chevron first, then the
@@ -68,20 +69,31 @@ export function CardShell({
   const outer = useContext(OuterCard);
   const nested = outer !== null;
   const [stored, toggle] = useCollapsed(collapseKey ?? `card:${id}`, defaultCollapsed);
-  const collapsed = nested ? false : stored;
-  const shownTitle = collapsed && collapsedTitle !== undefined ? collapsedTitle : title;
+  // A collapsed card normally drops its body. If one of its reply boxes is popped out, keep the body mounted but
+  // hidden, so collapsing the card does not close the floating box or lose what he typed.
+  const articleRef = useRef<HTMLElement>(null);
+  const [holdsPopOut, setHoldsPopOut] = useState(false);
+  useEffect(() => onPopOutChange(() => {
+    const slot = poppedSlot();
+    setHoldsPopOut(Boolean(slot && articleRef.current?.contains(slot)));
+  }), []);
+  const folded = nested ? false : stored;
+  const collapsed = folded && !holdsPopOut;
+  const hiddenBody = !nested && stored && holdsPopOut;
+  const shownTitle = folded && collapsedTitle !== undefined ? collapsedTitle : title;
   const titleShown = Boolean(shownTitle) && !(nested && repeats(titleText, outer.titleText));
   const head = titleShown || header || !nested;
   if (bare) return <OuterCard.Provider value={{ titleText: titleText ?? label }}>{children}</OuterCard.Provider>;
   return (
     <article
+      ref={articleRef}
       {...rest}
       {...articleProps?.({ collapsed, titleShown })}
-      className={[className, "card-shell", collapsed && "is-collapsed", nested && "is-nested"].filter(Boolean).join(" ")}
+      className={[className, "card-shell", folded && "is-collapsed", nested && "is-nested"].filter(Boolean).join(" ")}
     >
       {head && (
         <header className={["card-shell-head", headerClassName].filter(Boolean).join(" ")}>
-          {!nested && <CollapseChevron collapsed={collapsed} onToggle={toggle} label={label} />}
+          {!nested && <CollapseChevron collapsed={folded} onToggle={toggle} label={label} />}
           {titleShown && shownTitle}
           {header}
         </header>
@@ -89,7 +101,7 @@ export function CardShell({
       {banner}
       {!collapsed && (
         <OuterCard.Provider value={{ titleText: [outer?.titleText, titleText ?? label].filter(Boolean).join(" ") }}>
-          {children}
+          {hiddenBody ? <div hidden>{children}</div> : children}
         </OuterCard.Provider>
       )}
     </article>

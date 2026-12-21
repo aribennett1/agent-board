@@ -7,6 +7,7 @@ import { AlreadyDecidedBanner, PostApprovalBlock } from "./PostApprovalBlock";
 import { GithubDraftBlock, isThreadPostOption, threadPostAnswer, threadQuestionDraft, threadQuestionHasDraft } from "./GithubDraft";
 import { Checks, type CheckStatus } from "./Checks";
 import { isCardVideo } from "./DecisionCard";
+import { useCachedVideoSrc } from "./videoCache";
 import { threadPostWords } from "./cardLifecycle";
 
 const threadOptions = (q: ReplyQuestion) => q.options.filter((o) => !threadQuestionHasDraft(q) || !isThreadPostOption(o));
@@ -133,7 +134,7 @@ export function Thread({
                   <img className="thread-image" src={x.t.image} alt={x.t.image_alt ?? "Attached image"} />
                 </a>
               )}
-              {isCardVideo(x.t.video) && <video className="thread-video" src={x.t.video} controls preload="metadata" playsInline />}
+              {isCardVideo(x.t.video) && <ThreadVideo src={x.t.video} />}
               {x.t.question && (
                 <div className="thread-question">
                   <p>
@@ -174,4 +175,11 @@ export function Thread({
       </ol>
     </section>
   );
+}
+
+// A thread video plays from the IndexedDB disk cache when it is there, like card videos (CardVideo).
+function ThreadVideo({ src }: { src: string }) {
+  const ref = useRef<HTMLVideoElement>(null);
+  const playSrc = useCachedVideoSrc(src, () => ref.current);
+  return <video ref={ref} className="thread-video" src={playSrc} controls preload="metadata" playsInline />;
 }

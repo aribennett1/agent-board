@@ -1,6 +1,7 @@
 import { Fragment, useId, useRef, useState, type ReactNode } from "react";
 import { elapsed } from "./elapsed";
 import { GrowingTextarea } from "./GrowingTextarea";
+import { PopOutBox } from "./popout";
 import type { BoardBot } from "./raisedBy";
 import { botPillClass } from "./raisedBy";
 import { weekdayTimeET } from "./stamp";
@@ -77,6 +78,7 @@ function NudgeBox({ r, now, onClose, onSent }: { r: TaskRow; now: number; onClos
   return (
     <tr className="nudge-row">
       <td colSpan={COLS.length}>
+        <PopOutBox>
         <div className="nudge-box">
           <label htmlFor={`nudge-${r.id}`}>Prompt to {r.bot}</label>
           <GrowingTextarea id={`nudge-${r.id}`} className="composer-input" value={text} onChange={setText} onSubmit={send} rows={3} autoFocus disabled={busy} />
@@ -86,6 +88,7 @@ function NudgeBox({ r, now, onClose, onSent }: { r: TaskRow; now: number; onClos
             {error && <span className="nudge-note warn" role="alert">{error}</span>}
           </div>
         </div>
+        </PopOutBox>
       </td>
     </tr>
   );

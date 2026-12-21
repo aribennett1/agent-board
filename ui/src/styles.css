@@ -3956,3 +3956,139 @@ a.wb-car:hover { background: color-mix(in srgb, var(--car) 24%, transparent); }
 /* Orange when paused (Eric, Dec 16 2026 3:39 PM ET: "Orange when paused"); writes flowing is the quiet neutral chip. */
 .gh-writes-chip.ghw-off { background: #b45309; color: var(--on-color); }
 .gh-writes-chip.ghw-on { background: var(--fill-none); color: var(--on-color); opacity: .8; }
+
+/* Pop-out reply box (Eric, Dec 21 2026). The slot and its holder are layout-transparent, so a docked box lays out
+   exactly as before; popped out, the holder moves into the floating panel below. */
+.popout-slot,
+.popout-holder {
+  display: contents;
+}
+.popout-btn {
+  position: absolute;
+  bottom: 6px;
+  right: 36px;
+  padding: 1px 6px;
+  font: inherit;
+  font-size: 11px;
+  line-height: 16px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--quiet);
+  cursor: pointer;
+  opacity: 0.75;
+}
+.popout-btn:hover,
+.popout-btn:focus-visible {
+  opacity: 1;
+  color: var(--text);
+  background: var(--accent-soft);
+}
+.mic-wrap > textarea,
+.mic-wrap > input {
+  padding-right: 96px;
+}
+.popout-placeholder {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  margin: 4px 0;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  color: var(--quiet);
+  font-size: 13px;
+}
+.popout-panel {
+  display: none;
+  position: fixed;
+  z-index: 10000;
+  left: 24px;
+  top: 80px;
+  width: min(440px, calc(100vw - 16px));
+  min-width: 280px;
+  min-height: 150px;
+  max-width: calc(100vw - 8px);
+  max-height: calc(100vh - 8px);
+  resize: both;
+  overflow: auto;
+  flex-direction: column;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35), 0 2px 6px rgba(0, 0, 0, 0.2);
+}
+.popout-panel.is-open {
+  display: flex;
+}
+.popout-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+  border-radius: 12px 12px 0 0;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  flex: none;
+}
+.popout-panel.is-dragging .popout-head {
+  cursor: grabbing;
+}
+.popout-grip {
+  color: var(--faint);
+  letter-spacing: -2px;
+}
+.popout-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 600;
+}
+.popout-dock {
+  flex: none;
+  cursor: pointer;
+}
+.popout-body {
+  flex: 1;
+  min-height: 0;
+  padding: 10px 12px 12px;
+  display: flex;
+  flex-direction: column;
+}
+.popout-holder.is-popped {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+.popout-holder.is-popped > * {
+  margin: 0;
+  max-width: none;
+  width: 100%;
+}
+.popout-holder.is-popped .mic-wrap,
+.popout-holder.is-popped .mic-wrap.inline {
+  display: flex;
+  flex: 1;
+  max-width: none;
+  min-width: 0;
+}
+.popout-holder.is-popped textarea {
+  flex: 1;
+  width: 100%;
+  max-width: none;
+  min-height: 72px;
+  max-height: none !important;
+  height: 100% !important;
+  resize: none;
+}
+.popout-holder.is-popped .popout-btn {
+  display: none;
+}

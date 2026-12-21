@@ -81,6 +81,7 @@ import { SoundControl } from "./SoundControl";
 import { ThemeToggle } from "./ThemeToggle";
 import { useNow } from "./useNow";
 import { needsYou } from "./visibility";
+import { openCardVideos, videoCache } from "./videoCache";
 import { useNeedsYouBadge } from "./needsYouBadge";
 import { staleContext } from "./triage";
 import { isHomeQuestion } from "./cardLifecycle";
@@ -194,6 +195,15 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
   // same id (a newer card revision) brings it back fresh.
   const [reviseNotes, setReviseNotes] = useState<Record<string, { at: string }>>({});
   const localRecords = useMemo(() => ({ ...answers, ...reviseNotes }), [answers, reviseNotes]);
+  // Video disk pre-cache: save the videos of cards still on his turn to IndexedDB in the background, and drop the
+  // videos of cards that are no longer open (see videoCache.ts).
+  useEffect(() => {
+    const open = needsYou(board.decisions, localRecords, staleContext(board));
+    const threads = Object.entries(board.details ?? {}).flatMap(([key, d]) =>
+      (key.startsWith("decision:") && !open.some((o) => `decision:${o.id}` === key) ? [] : d.thread ?? []).map((e) => ({ url: e.video, cardId: key })),
+    );
+    void videoCache().sync(openCardVideos(open, threads));
+  }, [board, localRecords]);
   const [messages, setMessages] = useState<AppMessages>(() => loadMessages(window.localStorage));
   // Open composers by itemKey, so typed text survives live board updates and reorders.
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});

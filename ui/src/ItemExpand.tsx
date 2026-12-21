@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { track } from "./attention";
 import { GrowingTextarea } from "./GrowingTextarea";
+import { PopOutBox } from "./popout";
 import { rememberMyNote, Thread } from "./Thread";
 import type { Ask, ItemDetail, PlanQuestion } from "./data/types";
 import { Markdown } from "./markdown";
@@ -119,6 +120,7 @@ export function NoteBox({
     };
   });
   return (
+    <PopOutBox>
     <div className="note-box">
       <GrowingTextarea
         ref={field}
@@ -156,6 +158,7 @@ export function NoteBox({
         )}
       </div>
     </div>
+    </PopOutBox>
   );
 }
 

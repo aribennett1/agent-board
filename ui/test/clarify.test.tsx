@@ -110,7 +110,8 @@ describe("Explain this better", () => {
       expect(order.slice(1, 5)).toEqual(["High", "Medium", "Low", "Explain this better"]);
       expect(order.slice(1)).toContain("No");
       // The answer controls, then "Not relevant anymore" alone in the card footer.
-      expect(order.slice(-3)).toEqual(["Your own answer", "Send to assistant", "Not relevant anymore"]);
+      // The answer box carries its "Pop out" button (Eric, Dec 21 2026).
+      expect(order.slice(-4)).toEqual(["Your own answer", "Pop out", "Send to assistant", "Not relevant anymore"]);
     }
   });
 

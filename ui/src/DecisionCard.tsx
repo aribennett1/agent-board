@@ -1,6 +1,8 @@
 import { useMemo, useRef, useState, type ReactNode, useEffect } from "react";
 import { track } from "./attention";
 import { GrowingTextarea } from "./GrowingTextarea";
+import { PopOutBox } from "./popout";
+import { useCachedVideoSrc } from "./videoCache";
 import type { AlreadyDecided, Decision, DetailSection, Priority } from "./data/types";
 import { AlreadyDecidedBanner, PostApprovalBlock } from "./PostApprovalBlock";
 import { isCommentEdit } from "./commentDiff";
@@ -164,9 +166,15 @@ export function isCardVideo(src?: string): src is string {
 
 export function CardVideo({ src }: { src?: string }) {
   if (!isCardVideo(src)) return null;
+  return <CardVideoPlayer src={src} />;
+}
+
+function CardVideoPlayer({ src }: { src: string }) {
+  const ref = useRef<HTMLVideoElement>(null);
+  const playSrc = useCachedVideoSrc(src, () => ref.current);
   return (
     <figure className="card-video-wrap">
-      <video className="card-video" src={src} controls preload="metadata" playsInline />
+      <video ref={ref} className="card-video" src={playSrc} controls preload="metadata" playsInline />
     </figure>
   );
 }
@@ -498,6 +506,7 @@ export function DecisionCard({
 
       {/* Every card takes a free-form answer (typed or dictated), even when it lists options. */}
       {(
+        <PopOutBox>
         <form
           className="custom"
           onSubmit={(e) => {
@@ -520,6 +529,7 @@ export function DecisionCard({
           </button>
           {enableSendTo && <RecipientPicker value={to} onChange={setRecipient} />}
         </form>
+        </PopOutBox>
       )}
         </>
       )}

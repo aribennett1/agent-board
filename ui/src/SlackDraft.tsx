@@ -3,6 +3,7 @@ import type { Decision } from "./data/types";
 import type { AppChoice } from "./delivery";
 import { DraftEditor } from "./DraftEditor";
 import { GrowingTextarea } from "./GrowingTextarea";
+import { PopOutBox } from "./popout";
 import { Link } from "./linkify";
 
 export function isSlackDraft(d: Pick<Decision, "kind" | "slack">): boolean {
@@ -68,6 +69,7 @@ export function SlackDraftBlock({
         }
       />
       {/* Tell the bot what to change: delivered as a revise request, never posted to Slack. */}
+      <PopOutBox>
       <form
         className="custom slack-revise"
         onSubmit={(e) => {
@@ -89,6 +91,7 @@ export function SlackDraftBlock({
           {`Send to ${bot}`}
         </button>
       </form>
+      </PopOutBox>
     </div>
   );
 }
