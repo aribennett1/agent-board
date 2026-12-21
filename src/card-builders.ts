@@ -236,11 +236,25 @@ const EXAMPLES: Record<BuildKind, { prose: Prose; records: Records }> = {
 };
 export const exampleOf = (kind: BuildKind) => buildCard(kind, EXAMPLES[kind].prose, EXAMPLES[kind].records);
 
+/**
+ * The card contract ("docblock") printed by `ab brief <item> --bot <name>` and `ab schema`, so a bot sees the exact limits right before it
+ * raises a card without running `ab rules --full` (Eric, Dec 21 2026: bots should follow the rules deterministically, and it should not be hard).
+ */
+export const cardContract = (): string[] => [
+  'CARD CONTRACT (the raise rules, checked the same way by ab build and ab raise)',
+  '  title: ' + TITLE_MAX + ' characters or fewer',
+  '  context: ' + CONTEXT_MAX + ' prose characters or fewer; paragraphs: ' + PARA_MAX + ' characters or fewer each (long prose is split at sentence ends)',
+  '  quoted lines (starting with >) and fenced code blocks do not count toward the context or paragraph limits',
+  '  engineer-prc-* cards: quote the reviewer comment as a blockquote (>) and show a code block or a Today: / Proposed: pair',
+  "  free pre-flight, no strike and no wake: ab build <kind> --bot <name> ... --check < prose.json   or   ab raise --bot <name> --check '<json>'",
+  '  a card id is never blocked: fix the listed errors and raise it again; only the exact same refused payload is refused again (identical_resubmit)',
+];
+
 /** `ab schema [kind]` as data: the limits from the validator's constants, the prose the bot writes, and a built example that passes lint. */
 export function cardSchema(kind?: BuildKind): Json {
   const limits = {
     title: 'one line, ' + TITLE_MAX + ' characters or fewer, at least two plain words besides ids',
-    context: CONTEXT_MAX + ' visible characters or fewer, at least ' + CONTEXT_MIN_WORDS + ' plain words besides ids; paragraphs over ' + PARA_MAX + ' are split at sentence ends, then at clause breaks',
+    context: CONTEXT_MAX + ' visible prose characters or fewer (quoted lines starting with > and fenced code blocks are not counted), at least ' + CONTEXT_MIN_WORDS + ' plain words besides ids; paragraphs over ' + PARA_MAX + ' are split at sentence ends, then at clause breaks',
     paragraphs: 'question, what_happens_after, recommendation.reason, glance.asking and glance outcomes are split at sentence ends too; a sentence over ' + PARA_MAX + ' is split at its clause breaks (; : — –), and only one with no such break is refused. Option labels are never split',
     question: 'names the thing in plain words (no "it", no bare "this PR" / "the ticket")',
     what_happens_after: 'at least ' + AFTER_MIN_WORDS + ' plain words (built from the options when left out)',
@@ -257,7 +271,7 @@ export function cardSchema(kind?: BuildKind): Json {
   return {
     limits,
     required: ['id', 'raised_by', 'title', 'context', 'question', 'what_happens_after', 'priority', 'options (or allowCustom)'],
-    exit_codes: { 0: 'posted', 2: 'fix every listed error in ONE retry; the second refusal of the same card (or the same say, reply, note or build) wakes Grok Bot, logs it in the activity log and blocks it', 4: 'terminal: do not retry or re-ask under another id (blocked after its one correction, or answered / cleared / archived / duplicate)' },
+    exit_codes: { 0: 'posted', 2: 'fix every listed error in ONE retry; the second refusal of the same card (or the same say, reply, note or build) wakes Grok Bot, logs it in the activity log; later failing tries still print their own errors, and the card id is never blocked', 4: 'terminal: do not retry or re-ask under another id (answered / cleared / archived / duplicate)' },
     refusals: refusalCatalog(),
     kinds: Object.fromEntries(kinds.map((k) => [k, { prose: proseFields(k), filled: filledFields(k), triage: TRIAGE[k], example: { prose: EXAMPLES[k].prose, records: EXAMPLES[k].records, card: exampleOf(k).card } }])),
   };

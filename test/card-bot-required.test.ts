@@ -101,22 +101,24 @@ test('a reply on a prc: key with no --bot takes the one bot the board woke for i
   assert.equal(doc(p).details[PRC].thread[0].bot, 'Engineer');
 });
 
-test('every refusal is bounded: say, reply and build get one quiet correction, then exit 4 card_blocked', () => {
+test('every refusal gets one quiet correction; a later failing try is never card_blocked, and a repeated raise or build payload is identical_resubmit', () => {
   const db = fresh();
   const say = () => ab(db, 'Engineer', ['say', '--text', 'These builds still have no draft pull request: engineer-pr-9999-nothing-here.']);
   assert.equal(say().code, 2);
   assert.equal(say().code, 2);
   const third = say();
-  assert.equal(third.code, 4);
-  assert.equal(third.json.error.code, 'card_blocked');
+  assert.equal(third.code, 2, third.stderr);
+  assert.notEqual(third.json?.error?.code, 'card_blocked');
   const reply = () => ab(db, undefined, ['reply', PRC, 'A question for Eric about the vendor sync.']);
-  assert.equal(reply().code, 2); assert.equal(reply().code, 2); assert.equal(reply().code, 4);
+  assert.equal(reply().code, 2); assert.equal(reply().code, 2); const reply3 = reply(); assert.equal(reply3.code, 2, reply3.stderr); assert.notEqual(reply3.json?.error?.code, 'card_blocked');
   const build = () => ab(db, 'Engineer', ['build', 'decision', '--pr', '9001'], JSON.stringify({ title: 'Vendor sync retry choice', context: 'Too short.' }));
   const b1 = build();
   assert.equal(b1.code, 2);
   assert.ok(b1.json.errors.length >= 2, 'every problem listed in one pass');
-  assert.equal(build().code, 2);
-  assert.equal(build().json.error.code, 'card_blocked');
+  build();
+  const b3 = build();
+  assert.equal(b3.code, 4, b3.stderr);
+  assert.equal(b3.json.error.code, 'identical_resubmit');
 });
 
 test('ab schema lists raised_by as required and documents every refusal, including card_not_open and unstamped_commit', () => {

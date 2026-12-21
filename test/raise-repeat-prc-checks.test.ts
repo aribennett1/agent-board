@@ -98,7 +98,8 @@ test('ab build --raise and ab raise refuse a repeat of an OK with exit 4 (repeat
   }
   assert.equal(e.board().decisions.some((d: Json) => d.id === 'engineer-pr-9001-widget-reply-again'), false, 'nothing written');
   const built = e.cli(JSON.stringify(base({ question: 'Should the board put the test reply into the reviewer thread now?' })), 'build', 'decision', '--bot', 'Engineer', '--pr', '9001', '--topic', 'other-words', '--check');
-  assert.equal(built.status, 4, 'a build that is not raised reports it too');
+  assert.equal(built.status, 1, 'a build --check that is not raised reports it too (a failed --check exits 1)');
+  assert.match(built.stderr, /repeat_ok/);
   // the escape hatch: a raise that names the card it follows up (a built card has the same fields; repeat_of is raise JSON, not build prose)
   const other = { ...base({ question: 'Should the board put the test reply into the reviewer thread now?' }) };
   const card = JSON.parse(e.cli(JSON.stringify({ ...other, answers_comment: { ...other.answers_comment, url: other.answers_comment.url + '9' } }), 'build', 'decision', '--bot', 'Engineer', '--pr', '9001', '--topic', 'hatch').stdout).card;

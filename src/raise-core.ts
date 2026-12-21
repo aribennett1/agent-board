@@ -285,6 +285,11 @@ export function splitProseFields(d: any): void {
     if (Array.isArray(d.glance.outcomes)) for (const o of d.glance.outcomes) fix(o, 'happens');
   }
 }
+// Only prose counts toward the length limits: a code fence, a markdown table and a markdown blockquote (a quoted reviewer or Bugbot
+// comment) render as their own blocks. A blockquote line (up to 3 leading spaces, then ">") is measured out like a table row, so a long
+// quoted review comment no longer makes the bot's own prose fail bad_context or long_paragraph (Engineer's engineer-prc cards, Dec 21 2026).
+// prc_no_context still reads the whole text, quotes and fences included.
+const QUOTE_LINE = /^\s{0,3}>/;
 // Only prose counts toward the paragraph limit: a ```code fence``` and a markdown table render as their own blocks, and no period
 // or ; : — break can shorten them, so the hint below could never fix them. They are measured out, and the prose on either side
 // of a fence counts as its own paragraph even when only a single newline separates them. Engineer's engineer-prc-2323-4880308715
@@ -292,7 +297,7 @@ export function splitProseFields(d: any): void {
 const FENCE_BLOCK = /```[\s\S]*?(?:```|$)/g;
 const TABLE_LINE = /^\s*\|.*\|\s*$/;
 export function proseOnly(text: string): string {
-  return text.replace(FENCE_BLOCK, '\n\n').split('\n').map((l) => (TABLE_LINE.test(l) ? '' : l)).join('\n');
+  return text.replace(FENCE_BLOCK, '\n\n').split('\n').map((l) => (TABLE_LINE.test(l) || QUOTE_LINE.test(l) ? '' : l)).join('\n');
 }
 export function paragraphError(text: any, field: any) {
   if (text === undefined || text === null || text === "") return null;
@@ -343,7 +348,9 @@ export function diagramError(d: any) {
 export function contextError(c: any) {
   if (typeof c !== "string" || !c.trim()) return "context is required: short plain words saying what the item is (the feature or screen, not just an id) and what happened that needs the user's call; break it into short paragraphs or bullets";
   const t = c.trim();
-  if (visibleLen(t) > CONTEXT_MAX) return "context is " + visibleLen(t) + " visible chars; keep it to " + CONTEXT_MAX + " or fewer (cut at least " + (visibleLen(t) - CONTEXT_MAX) + "), in short paragraphs or bullets";
+  const n = visibleLen(proseOnly(t).trim());
+  // Blockquotes and code fences are not counted (proseOnly): only the bot's own prose is held to CONTEXT_MAX.
+  if (n > CONTEXT_MAX) return "context is " + n + " visible chars of prose (quoted lines and code blocks not counted); keep it to " + CONTEXT_MAX + " or fewer (cut at least " + (n - CONTEXT_MAX) + "), in short paragraphs or bullets";
   const e = paragraphError(t, "context");
   if (e) return e;
   if (words(t).length < CONTEXT_MIN_WORDS) return "context needs at least " + CONTEXT_MIN_WORDS + " plain words besides ids: say what the item is (feature or screen) and what happened";

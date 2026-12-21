@@ -104,11 +104,11 @@ test('Dec 9 pattern: four already-answered raises in four seconds. The first is 
   assert.match(tries[0].stderr, /Nobody was woken or pinged/);
   assert.equal(tries[1].json.error.code, 'identical_resubmit');
   assert.doesNotMatch(tries[1].stderr, /already answered; never restore/, 'an identical resubmit is refused before the board is read');
-  assert.equal(tries[2].json.error.code, 'card_blocked');
+  assert.equal(tries[2].json.error.code, 'identical_resubmit', 'the same answered payload again is an identical resubmit; no card id is blocked');
   assert.equal(notices(db), 1);
 });
 
-test('Dec 9 pattern: a correctable refusal gets one correction; the second refusal wakes Grok Bot and notifies Eric; the third is blocked; a passing try still posts', () => {
+test('Dec 9 pattern: a correctable refusal gets one correction; the second refusal wakes Grok Bot and notifies Eric; a third failing try still prints its own errors; a passing try still posts', () => {
   const db = fresh();
   const d = base({ id: 'engineer-pr-9001-retry' });
   const r1 = ab(db, 'Engineer', ['raise', '--bot', 'Engineer', JSON.stringify({ ...d, what_happens_after: sentence(70, 'retry') })]);
@@ -119,8 +119,8 @@ test('Dec 9 pattern: a correctable refusal gets one correction; the second refus
   assert.equal(r2.code, 2);
   assert.equal(notices(db), 1);
   const r3 = ab(db, 'Engineer', ['raise', '--bot', 'Engineer', JSON.stringify({ ...d, what_happens_after: sentence(55, 'retry') })]);
-  assert.equal(r3.code, 4);
-  assert.equal(r3.json.error.code, 'card_blocked');
+  assert.equal(r3.code, 2, r3.stderr);
+  assert.notEqual(r3.json.error.code, 'card_blocked', 'a card id is never blocked (Eric, Dec 21 2026)');
   assert.equal(notices(db), 1);
   const ok = ab(db, 'Engineer', ['raise', '--bot', 'Engineer', JSON.stringify(d)]);
   assert.equal(ok.code, 0, ok.stderr);

@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { ID_RE } from './raise-core.ts';
+import { cardContract } from './card-builders.ts';
 import { prIdentity } from './ui-modules.ts';
 
 // One fresh session per work item (Eric, Dec 14 2026, 10:09 PM ET: "Build it", on "Build the per-item fresh sessions with a board brief?").
@@ -216,6 +217,7 @@ export function renderBrief(f: BriefFacts): string {
   const skills = skillsFor(f);
   if (skills.length) L.push('', 'SKILLS (load these; any other only when the work turns out to need it): ' + skills.join(', '));
   L.push('', 'COMMANDS', ...commandsFor(f).map((c) => '  ' + c));
+  L.push('', ...cardContract());
   if (pr) {
     const head = 'FILES CHANGED (' + (pr.files_count ?? f.files?.length ?? '?') + (pr.additions != null ? ', +' + pr.additions + '/-' + (pr.deletions ?? 0) : '') + ')';
     L.push('', head);

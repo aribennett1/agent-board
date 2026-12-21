@@ -177,7 +177,7 @@ test('re-raising an answered id is a quiet first strike that names ab reply; a s
   assert.doesNotMatch(again.stderr, /Nobody was woken or pinged/);
 });
 
-test('one correction only: a retry refused for a different rule wakes Grok Bot and posts one notice; a third failing try is card_blocked (Eric, Dec 10 2026)', () => {
+test('one correction only: a retry refused for a different rule wakes Grok Bot and posts one notice; a third failing try still prints its own errors, never card_blocked (Eric, Dec 21 2026)', () => {
   const db = fresh();
   const r1 = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', bad('engineer-progress-1'));
   assert.match(r1.stderr, /First refusal of this card/);
@@ -188,8 +188,8 @@ test('one correction only: a retry refused for a different rule wakes Grok Bot a
   assert.equal(notices(db).length, 1);
   const bad3 = JSON.stringify({ ...JSON.parse(bad2), what_happens_after: 'Engineer pushes the change.' });
   const r3 = ab(db, 'Engineer', 'raise', '--bot', 'Engineer', bad3);
-  assert.equal(r3.code, 4);
-  assert.match(r3.stderr, /card_blocked: engineer-progress-1 was refused twice/);
+  assert.equal(r3.code, 2, r3.stderr);
+  assert.doesNotMatch(r3.stderr, /card_blocked/);
   assert.equal(notices(db).length, 1, 'a blocked card adds no second notice');
 });
 

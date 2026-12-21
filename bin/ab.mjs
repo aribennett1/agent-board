@@ -10,7 +10,7 @@
 //     you write only the prose; it fills id, group, card_ref, sha, priority, tier, estimate, option ids and glance, and preflights with this lint.
 //     A refusal prints {"ok":false,"exit","error":{code,class,field,message,hint,retry},"errors":[...]} on stdout and every problem on stderr.
 //     Exit 2: fix every listed error in ONE retry; the next refusal of the same card wakes Grok Bot and logs it in the activity log (no notice to Eric).
-//     Exit 4 is terminal (answered, cleared, archived, identical resubmit, blocked card): do not retry and do not re-ask under another id;
+//     Exit 4 is terminal (answered, cleared, archived, identical resubmit): do not retry and do not re-ask under another id;
 //     report with ab reply <id> "text" --status <working|done|waiting:eric>. --check lints only (exit 1), writes nothing, wakes nobody.
 //     optional --video <path to .mp4> (200 MB or smaller): copied into replies; a re-raise without --video keeps the stored video.
 //     A card that posts a comment on GitHub (post_text, or one option with post_text, plus answers_comment for a reply) shows that text in an
@@ -441,7 +441,7 @@ import { hiddenCardIds } from "../src/notice-card-ids.ts";
 import { ciStatusOnly, CI_STATUS_MESSAGE } from "../src/ci-status-notice.ts";
 import { PUSH_CARD_USAGE, runPushCard } from "../src/push-card.ts";
 import { cardStillOpen, ericsTurn, onEricsTurn } from "../src/board-view.ts";
-import { BUILD_KINDS, buildCard, cardSchema, slackDraftCard, undoHunksOf } from "../src/card-builders.ts";
+import { BUILD_KINDS, cardContract, buildCard, cardSchema, slackDraftCard, undoHunksOf } from "../src/card-builders.ts";
 import { ACTIVITY, FULL_FLAG, helpIndex, markdownSection, markdownSummary } from "../src/short-output.ts";
 import { TERMINAL_TAIL, isUndoPassCard, UNDO_PASS_YES } from "../src/card-lifecycle.ts";
 
@@ -514,7 +514,7 @@ const refusalWake = (msg, rule) => {
 // ab raise --check: lint only, no write, no failure wake, no refusal notice. A bot runs it before the real raise so a
 // card shape mistake never reaches Eric's feed or wakes triage (Engineer raise refused 3 times on Dec 2 2026, 10:15 AM ET).
 // say/notify/reply take --check too (Grok Bot say refused for "unexpected argument --check", Dec 2 2026 11:50 AM ET).
-const CHECK_ONLY = ["raise", "assistant", "slack-draft", "say", "notify", "reply", "note"].includes(process.argv[2]) && process.argv.slice(3).includes("--check");
+const CHECK_ONLY = ["raise", "assistant", "slack-draft", "say", "notify", "reply", "note", "build"].includes(process.argv[2]) && process.argv.slice(3).includes("--check");
 // A bot's FIRST lint refusal (exit 2 with a rule, on a write a bot lints) is quiet: the bot gets the error and fixes it in the same run,
 // with no Grok Bot wake and no notice to Eric. A second lint refusal in a row from the same bot (no successful lint write in between,
 // within STRIKE_MS) wakes and notifies as before. Lets bots skip the separate --check step without a bad card costing a triage run
@@ -542,8 +542,9 @@ const strikeFile = () => {
 };
 // Bounded retries (Eric, Dec 10 2026 10:20 AM ET; q2 "Both of us"): a card gets ONE quiet refusal. The refusal lists every problem on the card
 // (allRaiseProblems), so one correction fixes the lot. The next refusal of the same card by the same bot wakes Grok Bot to fix it and writes
-// an activity-log row, and then the card is blocked: later failing tries of it are refused at once (card_blocked, exit 4) with no new wake or notice,
-// until a try passes or STRIKE_MS goes by. A terminal refusal (answered, cleared, archived) is quiet the first time and never invites a new id.
+// an activity-log row. A card id is never blocked: a later failing try still gets its own lint errors (exit 2) so the bot can fix and raise it
+// (Eric, Dec 21 2026: bots must not be blocked from raising cards). Only the exact payload a refusal already answered is refused again
+// (identical_resubmit), so a stuck bot cannot loop on unchanged input. A terminal refusal (answered, cleared, archived) is quiet the first time and never invites a new id.
 // AB_LEGACY_STRIKES=1 restores the Dec 7-8 rules (up to 3 quiet strikes while each names a new rule or a shorter length); rollback only.
 const LEGACY_STRIKES = process.env.AB_LEGACY_STRIKES === "1";
 const MAX_QUIET_STRIKES = LEGACY_STRIKES ? 3 : 1;
@@ -555,10 +556,8 @@ const lengthOf = (msg) => {
   const ns = [...String(msg ?? "").matchAll(/\b(?:is|paragraph of) (\d+) visible char(?:s|acters)\b/g)].map((m) => Number(m[1]));
   return ns.length ? ns.reduce((a, b) => a + b, 0) : null;
 };
-const blockedFile = () => { const f = strikeFile(); return f ? f + ".blocked" : null; };
 const hashesFile = () => { const f = strikeFile(); return f ? f + ".hashes" : null; };
 const freshFile = (f) => { try { return Date.now() - fs.statSync(f).mtimeMs < STRIKE_MS; } catch { return false; } };
-const cardBlocked = () => { const f = blockedFile(); return !!f && freshFile(f); };
 // One more quiet try for a retry that fixed every problem the last refusal listed but trips a NEW rule that only its new words caused
 // (Engineer's #2374 follow-up ticket card: refused vague_question, the fixed question said "lookups" and was refused missing_diagram,
 // which woke triage though Engineer fixed it 10 s later; Eric "Both fixes", Dec 10 2026 4:15 PM ET). The first refusal lists every problem
@@ -577,7 +576,6 @@ function firstLintStrike(rule, msg, rules = [rule]) {
     const repeat = LEGACY_STRIKES ? seen.some((x) => x.rule === String(rule) && !(len !== null && x.len !== null && len < x.len)) : seen.length > 0 && !newWordsOnly;
     if (fresh && (repeat || seen.length >= MAX_QUIET_STRIKES + (newWordsOnly ? 1 : 0))) {
       fs.rmSync(f, { force: true });
-      if (!LEGACY_STRIKES) { const b = blockedFile(); if (b) fs.writeFileSync(b, new Date().toISOString() + " " + cmd + " " + rule + "\n"); }
       return false;
     }
     fs.mkdirSync(path.dirname(f), { recursive: true });
@@ -614,7 +612,6 @@ if (!CHECK_ONLY) process.on("exit", (c) => { if (c === 0 && RAISE_CMDS.includes(
 const QUIET_TAIL = "First refusal of this card: fix every error listed above in ONE retry now. Nobody was woken or pinged; the next refusal of this card wakes Grok Bot to fix it and logs it in the activity log.";
 const NEVER_WAKE_QUIET = "Nobody was woken or pinged. Nothing to tell Eric: keep waiting.";
 const TERMINAL_QUIET = "Nobody was woken or pinged; raising this id again wakes Grok Bot.";
-const BLOCKED_MSG = (id) => "card_blocked: " + (id ?? "this " + cmd) + " was refused twice, so Grok Bot was woken to fix it (logged in the activity log). " + TERMINAL_TAIL;
 // The refusal text names every other problem on the same card, so ONE retry fixes the lot (allRaiseProblems in src/raise-core.ts).
 let raiseDraft = null;
 function otherRaiseProblems(rule, msg) {
@@ -636,20 +633,9 @@ const die = (code, msg, rule) => {
   if (others.length) msg += "\nab: ALSO fix on this same card before you retry (" + others.length + " more):" + others.map(([r, m]) => "\nab: - [" + r + "] " + m).join("");
   const raiseFamily = RAISE_CMDS.includes(cmd) && tag;
   const errors = refusalErrors ?? (raiseFamily ? structuredErrors(code, msg, tag, others) : null);
-  // Every lint command (not only raise) is bounded: after its one quiet correction a further failing try is terminal (exit 4), never a loop.
+  // Every lint command (not only raise) gets one quiet correction; later failing tries still report their own errors (exit 2), never a card_blocked dead end.
   const bounded = !!tag && LINT_CMDS.includes(cmd) && !NEVER_WAKE_RULES.has(tag);
   if (CHECK_ONLY) { console.error("ab: " + msg); console.log(JSON.stringify({ ok: false, check: true, rule: rule ?? null, error: msg, ...(errors ? { errors } : {}) })); process.exit(code === 0 ? 0 : 1); }
-  // A blocked card (refused twice; Grok Bot already woken) fails again: refuse at once, terminal, no second wake or notice.
-  if (bounded && !LEGACY_STRIKES && cardBlocked()) {
-    setRefusalRule(tag);
-    const errs = errors ?? [raiseError(tag, String(msg).replace(/^NOT POSTED: /, ""))];
-    cliObserve({ meta: { error_class: errs[0].class, error_field: errs[0].field, card_blocked: true, payload_hash: payloadHash ?? undefined } });
-    rememberRefusedPayload();
-    cardAttempt("blocked", tag, errs);
-    console.error("ab: " + msg + "\nab: " + BLOCKED_MSG(strikeItem));
-    console.log(JSON.stringify({ ok: false, exit: 4, error: raiseError("card_blocked", BLOCKED_MSG(strikeItem)), errors: errs }));
-    process.exit(4);
-  }
   // First refusal of a card (lint, or a terminal one: a cleared or answered id the bot re-raised, Dec 7-8 2026) is quiet: no wake, no notice.
   const quiet = !!tag && (NEVER_WAKE_RULES.has(tag) || ((code === 2 || TERMINAL_RULES.has(tag)) && firstLintStrike(tag, msg, [tag, ...others.map(([r]) => r)])));
   if (tag) setRefusalRule(tag);
@@ -2757,7 +2743,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const sc = cardSchema(kind);
   if (args.includes("--json")) console.log(JSON.stringify(sc, null, 2)); // machine output: always whole
   else {
-    const out = ["Card schema (generated from the raise validator). Build cards with: ab build <kind> --bot <name> [--pr N] [--ticket ROWS-N] [--topic words] [--worktree path | --sha S] [--raise] < prose.json", "", "Limits:"];
+    const out = [...cardContract(), "", "Card schema (generated from the raise validator). Build cards with: ab build <kind> --bot <name> [--pr N] [--ticket ROWS-N] [--topic words] [--worktree path | --sha S] [--raise] < prose.json", "", "Limits:"];
     for (const [k, v] of Object.entries(sc.limits)) out.push("- " + k + ": " + v);
     out.push("", "Required: " + sc.required.join(", "));
     out.push("", "Exit codes:"); for (const [k, v] of Object.entries(sc.exit_codes)) out.push("- " + k + ": " + v);
@@ -2776,7 +2762,10 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const take = (n) => flag(args, n);
   const bot = take("--bot") ?? callerBot(), prS = take("--pr"), repo = take("--repo"), ticket = take("--ticket"), topic = take("--topic"), shaFlag = take("--sha"), worktree = take("--worktree"), priority = take("--priority"), idFlag = take("--id"), flagged = take("--flagged");
   const doRaise = args.includes("--raise");
-  // A refused build goes through die like a raise: one quiet correction per card, then terminal (exit 4), so it is never an open loop.
+  // ab build --check: the same build and lint, nothing written, and a refusal records no strike or refused payload and wakes nobody (die's CHECK_ONLY path).
+  // With --raise too it only checks: the nested raise runs with --check.
+  if (CHECK_ONLY) args.splice(args.indexOf("--check"), 1);
+  // A refused build goes through die like a raise: one quiet correction per card, then its own lint errors again; only an identical refused payload is terminal.
   strikeItem = idFlag ?? ["build", kind, prS ?? ticket ?? topic ?? ""].join("-");
   const bail = (errors) => { refusalErrors = errors; die(2, errors.map((e) => "[" + e.code + "] " + e.field + ": " + e.message).join("\nab: "), errors[0].code); };
   if (kind === "push") bail([raiseError("push_card_retired", "build push: " + PUSH_CARD_RETIRED)]);
@@ -2805,12 +2794,15 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   let prose;
   try { prose = JSON.parse(fs.readFileSync(0, "utf8")); } catch (e) { bail([raiseError("not_json", "build: prose on stdin is not valid JSON (" + e.message + ")")]); }
   if (!prose || typeof prose !== "object" || Array.isArray(prose)) bail([raiseError("not_object", "build: prose must be a JSON object")]);
+  // The same prose a refused build already answered is refused before the builder runs (identical_resubmit), so a stuck bot cannot loop on it.
+  refuseIdenticalResubmit("build", bot, { kind, prose, pr: prS ?? null, ticket: ticket ?? null, topic: topic ?? null, id: idFlag ?? null, raise: doRaise });
   const built = buildCard(kind, prose, { bot, pr: prS ? Number(prS.replace("#", "")) : undefined, repo, ticket, topic, sha, priority, id: idFlag, hunks });
   if (typeof built.card?.id === "string" && built.card.id) builtCardId = built.card.id;   // refusal wakes debounce per card id (src/refusal-debounce.ts)
   if (!built.ok) bail(built.errors);
   refuseRepeatOk("build", built.card);
+  if (CHECK_ONLY && !doRaise) { console.log(JSON.stringify({ ok: true, check: true, id: built.card?.id ?? null, card: built.card, note: "passes the build and raise rules; nothing written. Run the same command without --check to build." }, null, 2)); process.exit(0); }
   if (!doRaise) { console.log(JSON.stringify({ ok: true, card: built.card }, null, 2)); process.exit(0); }
-  const r = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "raise", "--bot", bot], { input: JSON.stringify(built.card), stdio: ["pipe", "inherit", "inherit"], env: process.env });
+  const r = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "raise", "--bot", bot, ...(CHECK_ONLY ? ["--check"] : [])], { input: JSON.stringify(built.card), stdio: ["pipe", "inherit", "inherit"], env: process.env });
   process.exit(r.status ?? 1);
 } else if (cmd === "push-card" || cmd === "ready-push") {
   // ab push-card|ready-push --bot <name> --pr N [--repo R] [--worktree <path>] [--base <ref>]: hooks/bin/ci (every skip variable removed) on HEAD of
