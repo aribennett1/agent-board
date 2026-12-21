@@ -66,7 +66,7 @@ test('a different comment, commit or blocker is its own question; repeat_of, a r
   assert.deepEqual(targetKeys({ id: 'x', group: '#7', post_comments: [{ url: 'https://github.com/o/r/pull/7#discussion_r55' }, { in_reply_to: 56 }, { in_reply_to: 57, status: 'posted' }] }), ['pr7#discussion_r55', 'pr7#discussion_r56']);
 });
 
-const base = (p: Json) => ({ title: 'Reply to the widget reviewer', context: 'The reviewer asked for a test of the narrow screen case. The test is added and passes.', what_happens_after: 'The board posts the reply in their thread once the commit is on the PR branch.',
+const base = (p: Json) => ({ title: 'Reply to the widget reviewer', feature_summary: 'The nightly vendor sync retries a failed page before it gives up.', context: 'The reviewer asked for a test of the narrow screen case. The test is added and passes.', what_happens_after: 'The board posts the reply in their thread once the commit is on the PR branch.',
   options: [{ label: 'Post', happens: 'The board posts the reply' }, { label: "Don't post", happens: 'Nothing is posted' }],
   answers_comment: { author: 'zed', pr: 9001, url: 'https://github.com/ROWSHR/rows-backend/pull/9001#discussion_r5551', body: 'Please add a test.' }, post_text: 'The guard already covers that case, so no change.', ...p });
 

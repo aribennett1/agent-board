@@ -151,7 +151,7 @@ test('every schema example is built by its builder and passes the raise lint and
 
 test('the builder fills id, group, link, priority, tier, estimate, option ids, glance and what_happens_after from records; the bot writes prose only', () => {
   const b = buildCard('decision', {
-    title: 'Vendor sync retry choice', context: 'The nightly vendor sync stops after one failed page, so the morning report is missing rows.',
+    title: 'Vendor sync retry choice', feature_summary: 'The nightly vendor sync retries a failed page before it gives up.', context: 'The nightly vendor sync stops after one failed page, so the morning report is missing rows.',
     question: 'How many times should the nightly vendor sync retry a failed page?',
     options: [{ label: 'Twice', happens: 'Two retries, then skip' }, { label: 'Five times', happens: 'Five retries, then skip' }],
   }, { bot: 'Engineer', pr: 9001, topic: 'Retry Count' });
@@ -202,6 +202,7 @@ test('error classes and field paths', () => {
 test('Dec 10 Engineer:build refusal: a decision card that replies in a review thread carries answers_comment and option post_text through the builder and passes lint', () => {
   const b = buildCard('decision', {
     title: 'Reply to the reviewer about the retry count',
+    feature_summary: 'The nightly vendor sync retries a failed page before it gives up.',
     context: 'A teammate asked on the vendor sync PR why the sync retries twice. Two retries cover the short outages seen so far, and the reply says so.',
     question: 'Post this reply to the retry question on [#1234](https://github.com/ROWSHR/rows-backend/pull/1234)?',
     answers_comment: { author: 'teammate', pr: 1234, path: 'app/Sync.php', line: 12, url: 'https://github.com/ROWSHR/rows-backend/pull/1234#discussion_r99', body: 'Why two retries?' },
@@ -217,7 +218,7 @@ test('Dec 10 Engineer:build refusal: a decision card that replies in a review th
 
 test('a title with a bare PR number passes the builder AND the raise of the built (already linked) card: the title limit counts visible text', () => {
   const b = buildCard('decision', {
-    title: 'Replay the vendor sync retry commits (#9001)', context: 'The nightly vendor sync stops after one failed page, so the morning report is missing rows.',
+    title: 'Replay the vendor sync retry commits (#9001)', feature_summary: 'The nightly vendor sync retries a failed page before it gives up.', context: 'The nightly vendor sync stops after one failed page, so the morning report is missing rows.',
     question: 'Should the vendor sync retry commits go on top of the open branch?',
     options: [{ label: 'Replay them', happens: 'The commits go on top' }, { label: 'Hold', happens: 'Nothing is pushed yet' }],
   }, { bot: 'Engineer', pr: 9001, topic: 'Replay Commits' });

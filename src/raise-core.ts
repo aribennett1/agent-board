@@ -186,7 +186,18 @@ function clauseChunks(s: string): string[] {
   parts.push(s.slice(start).trim());
   return parts.filter(Boolean);
 }
+/** Joins pieces of one paragraph: blank line between prose pieces, a bare ">" line between blockquote pieces (a blank line would end the quote). */
+const joinChunks = (chunks: string[]): string => chunks.join(chunks.length > 1 && chunks.every((c) => c.startsWith('> ')) ? '\n>\n' : '\n\n');
+
 function sentenceChunks(b: string): string[] {
+  // A quoted paragraph keeps its "> " on every piece: joining its lines and splitting at sentence ends used to drop the markers from the
+  // later pieces, and a review-comment card then failed the blockquote check (Engineer's #2328 card, Dec 18 2026). Pieces are separated by a
+  // bare ">" line by joinChunks, so the quote stays one blockquote.
+  const lines = b.split('\n');
+  if (/^\s{0,3}>/.test(lines[0])) {
+    const inner = lines.map((l) => l.replace(/^\s{0,3}>[ \t]?/, '')).join('\n').trim();
+    return sentenceChunks(inner).map((c) => '> ' + c);
+  }
   // A sentence may also start lowercase, like "c1 and c2 were fixed" (QA say refused for 295 chars, Dec 2 2026 11:11 AM ET);
   // e.g./i.e./etc./vs. and single-letter initials are not sentence ends.
   const sentences = b.replace(/\s*\n\s*/g, ' ').split(/(?<!\b(?:e\.g|i\.e|etc|vs|[A-Za-z])\.)(?<=[.!?]["'”’)\]]*)\s+(?=[A-Za-z0-9*_(\[`"“])/);
@@ -223,7 +234,7 @@ export function splitLongParagraphs(text: string): string {
       }
       return runs.map((r) => (TABLE_LINE.test(r[0]) ? r.join('\n') : splitLongParagraphs(r.join('\n')))).join('\n');
     }
-    if (!lines.some((l) => LIST_ITEM.test(l))) return sentenceChunks(b).join('\n\n');
+    if (!lines.some((l) => LIST_ITEM.test(l))) return joinChunks(sentenceChunks(b));
     // Group into prose runs and list runs; an indented non-item line right after an item continues that item.
     const groups: { kind: 'prose' | 'list'; lines: string[] }[] = [];
     for (const line of lines) {
@@ -236,7 +247,7 @@ export function splitLongParagraphs(text: string): string {
       else groups.push({ kind: 'prose', lines: [line] });
     }
     return groups.map((g) => {
-      if (g.kind === 'prose') return sentenceChunks(g.lines.join('\n').trim()).join('\n\n');
+      if (g.kind === 'prose') return joinChunks(sentenceChunks(g.lines.join('\n').trim()));
       return g.lines.flatMap((line) => {
         const m = line.match(LIST_ITEM)!;
         if (visibleLen(m[3].trim()) <= PARA_MAX) return [line];

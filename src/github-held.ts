@@ -8,6 +8,7 @@ import { backoffMs } from './post-retry.ts';
 import { recordActivity } from './activity.ts';
 import { boxPauses, type PauseWindow } from './box-pause.ts';
 import { reportFailure } from './failure-hook.ts';
+import { wakeBot } from './bot-wake.ts';
 
 // The held queue behind the GitHub writes switch (Eric, Dec 16 2026 1:19 PM ET, Engineer's queue plan: "I'm authorizing you to build it and push it").
 // While GITHUB_WRITES=off, gh-guard and the push hook exit 3 ("held"). Nothing here decides that; this file only keeps what was held and lets it out:
@@ -85,7 +86,8 @@ export type HeldDeps = {
   /** Replays one held gh write. */
   gh?: (args: string[], input?: string, pr?: number) => Promise<string>;
   /** One wake to a branch's bot: writes are back on, push it. Returns whether it went out. */
-  wakePush: (b: BranchInfo, commits: number) => Promise<boolean>;
+  /** RELEASE names this release of the held push (github_held row id + the time the row became held), so each release wakes once on its own. */
+  wakePush: (b: BranchInfo, commits: number, release?: string) => Promise<boolean>;
   /** Runs right after the switch turns on (the post sweeps). */
   afterOn?: () => Promise<unknown>;
   /** A released push sat unacted past PUSH_UNACTED_MS: the alert (default: the failure hook wakes Grok Bot, deduped 2 h). */
@@ -222,7 +224,8 @@ export async function githubHeldTick(db: DatabaseSync, deps: HeldDeps, now = new
       for (const r of pushes.filter((p) => p.state === 'held').slice(0, free)) {
         const b = branches.get(r.key.slice('push:'.length));
         if (!b) continue;
-        if (await deps.wakePush(b, deps.unpushed(b.branch) ?? 0).catch(() => false)) { setRow(db, r.id, { state: 'woken' }, at); out.woke++; }
+        // Keyed by the release event, not the branch: a second release of the same branch later the same day is a new wake (Dec 18 2026, #2519 and #2095).
+        if (await deps.wakePush(b, deps.unpushed(b.branch) ?? 0, r.id + '@' + r.updated_at).catch(() => false)) { setRow(db, r.id, { state: 'woken' }, at); out.woke++; }
       }
     }
     return out;
@@ -246,3 +249,27 @@ export function startGithubHeldLoop(db: DatabaseSync, deps: HeldDeps, everyMs = 
 
 /** For tests: forget the last seen switch state. */
 export const resetGithubHeldState = () => { lastOn = null; running = false; };
+
+/**
+ * The push-release wake to Engineer for one release of a held push. Deduped per release event (RELEASE = github_held row id + held time),
+ * not per branch: a second release of the same branch within 24 h, even with the same unpushed count, wakes Engineer again. Returns whether
+ * THIS release's wake went out (or was already delivered), so a wake that did not go out never marks the row woken
+ * (Eric, Dec 21 2026 1:28 PM ET, card eggbot-bots-board-bugs-2026-12-21-plain: "Yes, fix both").
+ */
+export async function wakePushRelease(db: DatabaseSync, send: (p: Record<string, any>) => Promise<boolean>, b: BranchInfo, n: number, release?: string, now = new Date()): Promise<boolean> {
+  const key = 'pr:' + b.pr.replace('#', '/'), link = 'https://github.com/ROWSHR/' + b.pr.replace('#', '/pull/');
+  const mark = release ?? b.branch + '@' + n;
+  const what = 'GitHub writes are open for this PR (the switch is on, or it is an exception). Push your held branch ' + b.branch + ' (' + b.pr + ', ' + n + ' unpushed commit' + (n === 1 ? '' : 's') + '): merge origin/' + b.base +
+    ' in first, only with /workspace/eric-skills/ops/dev-merge-loop.sh --merge-one ' + b.branch + ' (or --resolve on a conflict), then push with hooks/bin/push.';
+  const at = now.toISOString();
+  const sent = await wakeBot<Record<string, any>>({
+    db, send, kind: 'act', track: false, task: 'github-held-push', bot: 'engineer', at,
+    items: [{ key, kind: 'pr', ref: b.pr + ' held push', pr: b.pr, link, state: 'github-writes-on release:' + mark }], refs: [key],
+    payload: { event: 'github_writes.push_released', to_bot: 'Engineer', item_key: key, pr: b.pr, branch: b.branch, instruction: what },
+    okLine: 'github-held: told Engineer to push ' + b.branch, failLine: "github-held: Engineer's webhook did not accept the push wake for " + b.branch,
+  });
+  if (sent && !db.prepare("SELECT 1 FROM activity_log WHERE kind = 'github_writes.push_released' AND json_extract(data, '$.key') = ? LIMIT 1").get(mark))
+    recordActivity(db, { kind: 'github_writes.push_released', category: 'internal', bot: 'Grok Bot', source: 'script', itemKey: key, at,
+      text: 'Writes open for this PR: told Engineer to push ' + b.branch + ' (' + b.pr + ', ' + n + ' unpushed).', data: { key: mark, release: mark, branch: b.branch, pr: b.pr, commits: n } });
+  return sent;
+}

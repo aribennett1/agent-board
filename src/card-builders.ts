@@ -27,6 +27,9 @@ export type Prose = {
   // (post_approval_fields) requires both on any card that asks to post, reply, approve or 👍 on GitHub, so the builder must carry
   // them (Engineer:build refused unknown prose field answers_comment, Dec 10 2026 12:08 PM ET).
   answers_comment?: Json; post_text?: string | null; fix_sha?: string; current_text?: string;
+  // One plain-English sentence saying what the feature does. Required on Engineer's decision cards; the builder puts it first in context
+  // (Eric, Dec 21 2026 1:28 PM ET, card eggbot-bots-engineer-card-context-lint-how: "Add a one-line feature summary field").
+  feature_summary?: string;
 };
 /** Authoritative records: given by flags or read by the CLI (sha from git in --worktree), never typed into the prose. */
 export type Records = { bot: string; topic?: string; pr?: number; repo?: string; ticket?: string; sha?: string; priority?: string; id?: string; hunks?: UndoHunk[] };
@@ -34,7 +37,7 @@ export type Records = { bot: string; topic?: string; pr?: number; repo?: string;
 export type UndoHunk = { path: string; lines: string; sample_lines: string[] };
 export type Built = { ok: true; card: Json } | { ok: false; card: Json; errors: RaiseError[] };
 
-const PROSE_KEYS = new Set(['title', 'context', 'question', 'options', 'what_happens_after', 'recommendation', 'details', 'svg', 'ticket_summary', 'asking', 'joke', 'severity', 'post_comments', 'post_happens', 'dont_happens', 'slack', 'answers_comment', 'post_text', 'fix_sha', 'current_text']);
+const PROSE_KEYS = new Set(['title', 'context', 'question', 'options', 'what_happens_after', 'recommendation', 'details', 'svg', 'ticket_summary', 'asking', 'joke', 'severity', 'post_comments', 'post_happens', 'dont_happens', 'slack', 'answers_comment', 'post_text', 'fix_sha', 'current_text', 'feature_summary']);
 // Triage the builder fills per kind: how Eric sorts the card and how long it takes him to answer.
 const TRIAGE: Record<BuildKind, { tier: string; estimate: string }> = {
   'undo-pass': { tier: 'quick', estimate: '1 min' }, decision: { tier: 'decision', estimate: '2 min' }, review: { tier: 'quick', estimate: '2 min' }, slack: { tier: 'quick', estimate: '1 min' },
@@ -99,6 +102,22 @@ export function slackDraftCard(o: { id: string; bot: string; why: string; group:
 }
 
 /** Builds the full card from prose + records, then preflights it with the raise lint. Never drops prose: unknown prose keys are errors. */
+/** Engineer's decision cards need feature_summary: one line, one sentence, not a quote or "Bottom line". Returns the sentence or an error. */
+function featureSummaryOf(prose: Prose): { summary?: string; error?: string } {
+  const v = prose.feature_summary;
+  if (v === undefined || v === null || (typeof v === 'string' && !v.trim())) return { error: 'feature_summary is required on Engineer decision cards: one plain-English sentence saying what the feature does (the builder puts it first in context)' };
+  if (typeof v !== 'string') return { error: 'feature_summary must be a string: one plain-English sentence saying what the feature does' };
+  const t = v.trim();
+  if (/\n/.test(t)) return { error: 'feature_summary must be one line: one plain-English sentence saying what the feature does' };
+  if (/^>/.test(t) || /^\**bottom line/i.test(t)) return { error: 'feature_summary must be your own plain-English sentence saying what the feature does, not a quote or "Bottom line"' };
+  return { summary: t };
+}
+const withSummary = (summary: string, context: unknown) => {
+  const c = typeof context === 'string' ? context : '';
+  const lead = /[.!?]$/.test(summary) ? summary : summary + '.';
+  return c.trimStart().startsWith(summary) ? c : lead + (c.trim() ? '\n\n' + c : '');
+};
+
 export function buildCard(kind: BuildKind, prose: Prose, r: Records): Built {
   const errors: RaiseError[] = [];
   for (const k of Object.keys(prose ?? {})) if (!PROSE_KEYS.has(k)) errors.push(raiseError('unknown_field', 'unknown prose field ' + k + ' (the builder fills it, or ab schema ' + kind + ' lists the prose fields)'));
@@ -113,17 +132,28 @@ export function buildCard(kind: BuildKind, prose: Prose, r: Records): Built {
     if (!card_ref) delete card.card_ref;
   } else {
     const undo = kind === 'undo-pass';
+    let featureSummary: string | undefined;
+    if (kind === 'decision' && r.bot === 'Engineer') {
+      const fs = featureSummaryOf(prose);
+      if (fs.error) errors.push(raiseError('missing_feature_summary', fs.error)); else featureSummary = fs.summary;
+    } else if (prose.feature_summary !== undefined && kind !== 'decision') errors.push(raiseError('unknown_field', 'feature_summary is only for decision cards'));
+    else if (typeof prose.feature_summary === 'string' && prose.feature_summary.trim()) featureSummary = prose.feature_summary.trim();
     if (undo && !r.sha) errors.push(raiseError('bad_triage', kind + ' cards need the commit: pass --worktree <path> (the builder reads HEAD) or --sha'));
     if ((kind === 'review' || undo) && !r.pr) errors.push(raiseError('missing_group', kind + ' cards need --pr N'));
     if (undo && !r.hunks?.length) errors.push(raiseError('bad_triage', 'undo-pass cards need the flagged hunks: pass --worktree <path> (the builder runs revert-check --json there) or --flagged <revert-check --json file>'));
     if (undo && (prose.options || prose.question || prose.recommendation)) errors.push(raiseError('unknown_field', 'undo-pass cards have a fixed question and options (Pass once and push / Hold); write only title, context and details'));
     const options: BuildOption[] = kind === 'review' ? [] : undo ? (r.sha ? UNDO_PASS_OPTIONS(r.sha, r.hunks?.length ?? 0) : []) : (prose.options ?? []);
     const opts = options.map((o) => ({ id: o.id ? slug(o.id) : slug(o.label).slice(0, 40), label: o.label, happens: o.happens, ...(typeof o.post_text === 'string' ? { post_text: o.post_text } : {}) }));
+    // A reply card (answers_comment + post_text, no options) is a Post / Don't post card like a review: it needs no options, so the builder
+    // fills its outcomes and what_happens_after the same way (Engineer's #2519 reply card refused twice for glance.outcomes, Dec 18 2026).
+    const reply = kind === 'decision' && !opts.length && prose.answers_comment !== undefined && prose.post_text !== undefined;
     const outcomes = kind === 'review'
       ? [{ id: 'post', happens: prose.post_happens ?? 'Each comment goes to the PR as written' }, { id: 'dont', happens: prose.dont_happens ?? 'Nothing is posted' }]
+      : reply ? [{ id: 'post', happens: prose.post_happens ?? 'The reply above is posted on the review thread' }, { id: 'dont', happens: prose.dont_happens ?? 'Nothing is posted' }]
       : opts.map((o) => ({ id: o.id, happens: o.happens }));
     const after = prose.what_happens_after ?? (kind === 'review'
       ? 'Post sends the comments to the PR as written. Don\'t post drops them.'
+      : reply ? 'Post sends the reply above to the review thread as written. Don\'t post drops it.'
       : opts.map((o) => 'If you pick "' + o.label + '": ' + String(o.happens ?? '').replace(/[.\s]+$/, '') + '.').join(' '));
     const n = r.hunks?.length ?? 0;
     const question = undo
@@ -134,7 +164,7 @@ export function buildCard(kind: BuildKind, prose: Prose, r: Records): Built {
     card = {
       id, title: prose.title, raised_by: r.bot, ...(undo ? { kind: 'undo_pass' } : {}), group, ...(card_ref ? { card_ref } : {}), priority: r.priority ?? 'medium',
       tier: TRIAGE[kind].tier, estimate: TRIAGE[kind].estimate, ...(r.sha ? { sha: r.sha } : {}),
-      context: prose.context, question, ...(details ? { details } : {}), what_happens_after: after,
+      context: featureSummary ? withSummary(featureSummary, prose.context) : prose.context, question, ...(details ? { details } : {}), what_happens_after: after,
       options: opts.map(({ id: oid, label, post_text }) => ({ id: oid, label, ...(post_text !== undefined ? { post_text } : {}) })),
       ...(prose.answers_comment !== undefined ? { answers_comment: prose.answers_comment } : {}),
       ...(prose.post_text !== undefined ? { post_text: prose.post_text } : {}), ...(prose.fix_sha !== undefined ? { fix_sha: prose.fix_sha } : {}), ...(prose.current_text !== undefined ? { current_text: prose.current_text } : {}),
@@ -178,6 +208,7 @@ const EXAMPLES: Record<BuildKind, { prose: Prose; records: Records }> = {
     records: { bot: 'Engineer', ticket: 'ROWS-1000', topic: 'retry-count' },
     prose: {
       title: 'How many times the vendor sync retries',
+      feature_summary: 'The nightly vendor sync retries a failed page before it gives up.',
       context: 'The nightly vendor sync can retry a failed page. More retries finish more syncs but make a bad night run longer.',
       question: 'How many times should the nightly vendor sync retry a failed page?',
       options: [{ label: 'Twice', happens: 'The sync retries twice and then skips the page' }, { label: 'Five times', happens: 'The sync retries five times and then skips the page' }],
@@ -234,7 +265,7 @@ export function cardSchema(kind?: BuildKind): Json {
 const proseFields = (k: BuildKind) => k === 'slack' ? ['title', 'context (why)', 'slack {channel_id, channel, text, thread_ts?, permalink?}']
   : k === 'review' ? ['title', 'context', 'question', 'post_comments', 'post_happens?', 'dont_happens?', 'ticket_summary (ticket cards)']
   : k === 'undo-pass' ? ['title', 'context (why the flagged hunks are on purpose)', 'ticket_summary (ticket cards)', 'details? (the flagged hunks are listed for you)']
-  : ['title', 'context', 'question', 'options [{label, happens, id?}] (2 or more)', 'recommendation? {id, reason}', 'details?', 'svg? (flows and timelines)', 'ticket_summary (ticket cards)', 'answers_comment? {author, pr, repo?, path?, line?, severity?, url, body, resolve? (false keeps the thread open for a question)} + post_text? + fix_sha? (reply in a review thread; a reply that says "fixed" needs fix_sha, a pushed commit; options may carry post_text for a new top-level PR comment)', 'current_text? (editing a posted comment)'];
+  : ['title', 'context', 'question', 'options [{label, happens, id?}] (2 or more)', 'recommendation? {id, reason}', 'details?', 'svg? (flows and timelines)', 'ticket_summary (ticket cards)', 'feature_summary (required on Engineer decision cards: one plain-English sentence saying what the feature does; the builder puts it first in context, before any quote or Bottom line)', 'answers_comment? {author, pr, repo?, path?, line?, severity?, url, body, resolve? (false keeps the thread open for a question)} + post_text? + fix_sha? (reply in a review thread; a reply that says "fixed" needs fix_sha, a pushed commit; options may carry post_text for a new top-level PR comment)', 'current_text? (editing a posted comment)'];
 const filledFields = (k: BuildKind) => k === 'slack' ? ['id', 'raised_by', 'kind', 'question', 'what_happens_after', 'priority', 'group', 'card_ref']
   : k === 'undo-pass' ? ['id', 'raised_by', 'kind', 'group', 'card_ref', 'priority', 'tier', 'estimate', 'sha', 'question', 'options (Pass once and push / Hold)', 'details (flagged hunks)', 'undo_pass', 'glance', 'what_happens_after']
   : ['id', 'raised_by', 'group', 'card_ref', 'priority', 'tier', 'estimate', ...(k === 'decision' ? [] : ['sha']), 'option ids', 'glance', 'what_happens_after'];

@@ -399,6 +399,8 @@ import { listActivity, recordActivity } from "../src/activity.ts";
 import { activeAuthorizationFor, authorizationsFor, authorizeFromAnswer, grantAuthorization, recordAuthorizationUse, revokeAuthorization } from "../src/authorization.ts";
 import { attentionEvent } from "../src/attention-telemetry.ts";
 import { reportFailureDetached } from "../src/failure-hook.ts";
+import { scratchBoard } from "../src/failure-hook.ts";
+import { deferRefusalWake, clearRefusalWake } from "../src/refusal-debounce.ts";
 import { confirmPost, postedLine } from "../src/bot-posts.ts";
 import { noticeTitle, noticeTitleError } from "../src/first-sentence.ts";
 import { dismissNote, noteError, NOTE_USAGE, postNote, restoreNote } from "../src/page-notes.ts";
@@ -498,7 +500,17 @@ function refusalNotice(msg, rule) {
   } catch (e) { console.error("ab: could not post the refusal notice: " + String(e?.message ?? e).slice(0, 120)); }
 }
 // A refusal or rejected write also wakes Grok Bot (src/failure-hook.ts), from a detached child so the exit does not cut it off. Off under tests (failureHookOff, not tied to telemetry).
-const refusalWake = (msg, rule) => { reportFailureDetached({ kind: "refusal", ref: (process.env.AGENT_BOT?.trim() || "unknown") + ":" + cmd, error: "rule " + rule + ": " + msg }, DB_PATH); };
+// Refusal wakes on a card (raise, build, assistant, slack-draft) are parked for 2 minutes and dropped if the same card id succeeds meanwhile
+// (src/refusal-debounce.ts; the board server sends the ones still parked). Other refusals (say, reply, note) wake as before.
+let builtCardId = null;
+const refusalCardId = () => (["raise", "build", "assistant", "slack-draft"].includes(cmd) ? (builtCardId ?? strikeItem) : null);
+const refusalWake = (msg, rule) => {
+  const f = { kind: "refusal", ref: (process.env.AGENT_BOT?.trim() || "unknown") + ":" + cmd, error: "rule " + rule + ": " + msg };
+  const card = refusalCardId();
+  if (!card) { reportFailureDetached(f, DB_PATH); return; }
+  if (scratchBoard(DB_PATH)) return;   // tests park in their own temp DB; nothing is sent until the server flushes it
+  try { deferRefusalWake(sql(), card, f); } catch (e) { reportFailureDetached(f, DB_PATH); }
+};
 // ab raise --check: lint only, no write, no failure wake, no refusal notice. A bot runs it before the real raise so a
 // card shape mistake never reaches Eric's feed or wakes triage (Engineer raise refused 3 times on Dec 2 2026, 10:15 AM ET).
 // say/notify/reply take --check too (Grok Bot say refused for "unexpected argument --check", Dec 2 2026 11:50 AM ET).
@@ -583,6 +595,7 @@ const rememberRefusedPayload = () => {
 const refusedBefore = (h) => {
   try { const f = hashesFile(); if (!f || !freshFile(f)) return false; return fs.readFileSync(f, "utf8").split("\n").some((l) => l.split(" ")[1] === h && Date.now() - Date.parse(l.split(" ")[0]) < STRIKE_MS); } catch { return false; }
 };
+if (!CHECK_ONLY) process.on("exit", (c) => { if (c === 0 && ["raise", "build", "assistant", "slack-draft"].includes(cmd)) { try { clearRefusalWake(sql(), [strikeItem, builtCardId]); } catch { /* ignore */ } } });
 if (!CHECK_ONLY) process.on("exit", (c) => { if (c === 0) { try { for (const f of [strikeFile(), strikeFileFor(ANON_CALLER)]) if (f) for (const x of [f, f + ".blocked", f + ".hashes"]) fs.rmSync(x, { force: true }); } catch { /* ignore */ } } });
 // Card construction attempts (spec sec. 15 F): one card.attempt event per raise-family try, keyed by a lineage (bot + card id) so retries
 // chain: attempt number, whether the input changed since the last try, identical repeats, rule and category, and the final outcome.
@@ -2793,6 +2806,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   try { prose = JSON.parse(fs.readFileSync(0, "utf8")); } catch (e) { bail([raiseError("not_json", "build: prose on stdin is not valid JSON (" + e.message + ")")]); }
   if (!prose || typeof prose !== "object" || Array.isArray(prose)) bail([raiseError("not_object", "build: prose must be a JSON object")]);
   const built = buildCard(kind, prose, { bot, pr: prS ? Number(prS.replace("#", "")) : undefined, repo, ticket, topic, sha, priority, id: idFlag, hunks });
+  if (typeof built.card?.id === "string" && built.card.id) builtCardId = built.card.id;   // refusal wakes debounce per card id (src/refusal-debounce.ts)
   if (!built.ok) bail(built.errors);
   refuseRepeatOk("build", built.card);
   if (!doRaise) { console.log(JSON.stringify({ ok: true, card: built.card }, null, 2)); process.exit(0); }

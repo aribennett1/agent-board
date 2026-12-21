@@ -54,7 +54,7 @@ test('ab reply --post-text that claims a fix with no commit is refused (fix_repl
 
 test('ab build decision with post_text that claims a fix: refused without fix_sha, built with fix_sha (the prose key), and the card keeps it for the board to hold', () => {
   const prose = (extra: Record<string, unknown> = {}) => JSON.stringify({
-    title: 'Reply to the widget reviewer', context: 'The reviewer asked for a test of the narrow screen case. The test is added and passes.',
+    title: 'Reply to the widget reviewer', feature_summary: 'The nightly vendor sync retries a failed page before it gives up.', context: 'The reviewer asked for a test of the narrow screen case. The test is added and passes.',
     question: 'Post this reply to the reviewer on the widget pull request?', what_happens_after: 'The board posts the reply in their thread once the commit is on the PR branch.',
     options: [{ label: 'Post', happens: 'The board posts the reply', post_text: undefined }, { label: "Don't post", happens: 'Nothing is posted' }],
     answers_comment: { author: 'zed', pr: 9001, url: 'https://github.com/ROWSHR/rows-backend/pull/9001#discussion_r5551', body: 'Please add a test.' },
