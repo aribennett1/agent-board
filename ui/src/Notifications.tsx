@@ -10,6 +10,15 @@ import { isBoardBot, botPillClass } from "./raisedBy";
 import { dismissedIds, getSharedOutbox, NOTIFICATIONS_CLEAR_PATH } from "./outbox";
 import { useOutboxItems } from "./useOutboxItems";
 import { CollapseChevron } from "./collapse";
+import type { Decision } from "./data/types";
+import type { OutboxItem } from "./outbox";
+import { latestFor } from "./outbox";
+import { isSlackDraft } from "./SlackDraft";
+import { needsYou } from "./visibility";
+import { isHomeQuestion } from "./cardLifecycle";
+import type { StaleContext } from "./triage";
+import { raisedByOf } from "./raisedBy";
+import { jumpToCard } from "./jumpToCard";
 
 // The notifications feed in the bottom of the sidebar: status notes the bots posted with `ab notify`, as chat bubbles,
 // oldest at the top and newest at the bottom, so a new note lands below what he is reading and nothing shifts. The list
@@ -82,13 +91,107 @@ function NoticeText({ n }: { n: BoardNotification }) {
   );
 }
 
-export function Notifications({ items, now = new Date() }: { items: BoardNotification[]; now?: Date }) {
+/** One open Slack draft card, as its pinned notice shows it. */
+export type SlackNotice = { id: string; bot: string; channel: string; preview: string };
+
+const previewOf = (text: string) => text.replace(/\s+/g, " ").trim();
+
+export function slackNoticeOf(d: Decision): SlackNotice {
+  const text = d.slack?.text ?? "";
+  return {
+    id: d.id,
+    bot: raisedByOf(d) ?? "Bot",
+    channel: d.slack?.channel ?? "Slack",
+    preview: previewOf(text) || previewOf(d.title ?? d.question ?? ""),
+  };
+}
+
+/**
+ * The Slack draft cards still waiting for Send to Slack / Don't send, as pinned notices: the same open cards Home lists
+ * (needsYou + isHomeQuestion), minus any whose Send, Don't send or revise note is queued or sent in the shared outbox
+ * (answered here, or in another tab, before the board catches up). A failed outbox item leaves the card open, so its notice stays.
+ */
+export function openSlackNotices(
+  decisions: readonly Decision[],
+  localRecords: Record<string, unknown>,
+  outbox: readonly OutboxItem[],
+  ctx: StaleContext = {},
+): SlackNotice[] {
+  return needsYou([...decisions], localRecords, ctx)
+    .filter((d) => isHomeQuestion(d) && isSlackDraft(d))
+    .filter((d) => {
+      const last = latestFor(outbox, d.id, ["answer", "revise"]);
+      return !last || (last.state !== "queued" && last.state !== "sent");
+    })
+    .sort((a, b) => (Date.parse(a.created_at) || 0) - (Date.parse(b.created_at) || 0))
+    .map(slackNoticeOf);
+}
+
+function SlackNoticeRow({ s }: { s: SlackNotice }) {
+  const jump = () => void jumpToCard(s.id);
+  return (
+    <li data-slack-notice-id={s.id} className="notice notice-slack">
+      <ErrorBoundary name={"slack-notice:" + s.id}>
+        <span className={"notice-avatar " + avatarClass(s.bot)} aria-hidden="true">
+          {initial(s.bot)}
+        </span>
+        <div
+          className="notice-bubble slack-notice-bubble"
+          role="link"
+          tabIndex={0}
+          aria-label={"Slack draft for " + s.channel + ": jump to card"}
+          onClick={jump}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              jump();
+            }
+          }}
+        >
+          <p className="notice-meta">
+            <strong className={"notice-bot " + avatarClass(s.bot)}>{s.bot}</strong>
+            <span className="slack-notice-kicker">Slack draft</span>
+            <span className="slack-notice-channel">{s.channel}</span>
+          </p>
+          {s.preview && <p className="slack-notice-preview">{s.preview}</p>}
+          <button
+            type="button"
+            className="slack-notice-jump"
+            onClick={(e) => {
+              e.stopPropagation();
+              jump();
+            }}
+          >
+            Jump to card →
+          </button>
+        </div>
+      </ErrorBoundary>
+    </li>
+  );
+}
+
+export function Notifications({
+  items,
+  decisions = [],
+  localRecords = {},
+  staleCtx,
+  now = new Date(),
+}: {
+  items: BoardNotification[];
+  decisions?: readonly Decision[];
+  localRecords?: Record<string, unknown>;
+  staleCtx?: StaleContext;
+  now?: Date;
+}) {
   const [hidden, setHidden] = useState<Set<number>>(() => new Set());
   const pending = useRef(new Set<number>());
-  const queuedDismissals = dismissedIds(useOutboxItems());
+  const outbox = useOutboxItems();
+  const queuedDismissals = dismissedIds(outbox);
+  const slackDrafts = openSlackNotices(decisions, localRecords, outbox, staleCtx);
 
   // Oldest first, so a new note is added at the bottom.
   const visible = oldestFirst(items.filter((n) => !n.cleared_at && !hidden.has(n.id) && !queuedDismissals.has(n.id)));
+  const count = visible.length + slackDrafts.length;
   const shownKey = visible.map((n) => n.id).join(",");
   useEffect(() => { if (shownKey) track({ kind: "notice.displayed", ids: shownKey.split(",").map(Number) }); }, [shownKey]);
 
@@ -137,7 +240,7 @@ export function Notifications({ items, now = new Date() }: { items: BoardNotific
       <header className="feed-head">
         <span className="feed-title">
           <h2>Notifications</h2>
-          <Badge count={visible.length} className="feed-count" label={`${visible.length} notifications`} />
+          <Badge count={count} className="feed-count" label={`${count} notifications`} />
         </span>
         {visible.length > 0 && (
           <button type="button" className="feed-dismiss" onClick={dismissAll}>
@@ -145,10 +248,14 @@ export function Notifications({ items, now = new Date() }: { items: BoardNotific
           </button>
         )}
       </header>
-      {visible.length === 0 ? (
+      {count === 0 ? (
         <p className="feed-empty">No notifications yet.</p>
       ) : (
         <ol className="feed-list">
+          {/* Open Slack drafts, derived live from the board: pinned on top, gone as soon as the card is sent or declined. */}
+          {slackDrafts.map((s) => (
+            <SlackNoticeRow key={"slack:" + s.id} s={s} />
+          ))}
           {visible.map((n) => (
             <li key={n.id} data-notice-id={n.id} className="notice">
               <ErrorBoundary name={`notice:${n.id}`}>

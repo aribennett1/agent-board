@@ -1162,7 +1162,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
             </li>
           ))}
         </ul>
-        <Notifications items={board.notifications ?? []} />
+        <Notifications items={board.notifications ?? []} decisions={board.decisions} localRecords={localRecords} staleCtx={staleContext(board)} />
         <div className="sidenav-sound"><SoundControl /></div>
         <div className="sidenav-foot">{headerDate(now)} · local</div>
       </nav>

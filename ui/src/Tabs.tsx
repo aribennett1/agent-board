@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { GO_HOME_EVENT } from "./jumpToCard";
 import App, { type View } from "./App";
 import { hasProject } from "./project";
 import { ProjectTab, ProjectTabLabel } from "./ProjectTab";
@@ -43,6 +44,14 @@ export default function Tabs() {
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, [project]);
+
+  // A sidebar notice asking to jump to a card on Home.
+  useEffect(() => {
+    const onGoHome = () => select("home");
+    window.addEventListener(GO_HOME_EVENT, onGoHome);
+    return () => window.removeEventListener(GO_HOME_EVENT, onGoHome);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Old hashes (see REDIRECTS) land on their view and the URL follows.
   useEffect(() => {
