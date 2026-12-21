@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useRef, useState } from "react";
 import type { BotStatus } from "./data/types";
 import type { PhpCheckQueue } from "./phpCheck";
+import { boxqStage, type BoxqQueue } from "./boxq";
 import { CAR_TONES, TRAIN_ORDER, failsText, workStages, type CarTone, type StageItem } from "./workStages";
 
 // The one Engineer box at the top of In flight: what is being fixed, what is in php-check, and what was handed off but not started, each PR
@@ -56,8 +57,11 @@ function Legend() {
   );
 }
 
-export function WorkBox({ bots = [], queue, now }: { bots?: readonly BotStatus[]; queue?: PhpCheckQueue | null; now: number }) {
+export function WorkBox({ bots = [], queue, boxq, now }: { bots?: readonly BotStatus[]; queue?: PhpCheckQueue | null; boxq?: BoxqQueue | null; now: number }) {
   const stages = workStages(bots, queue?.jobs ?? [], now, queue?.history ?? [], queue?.slots);
+  // boxq (heavy host-side jobs) rides right under php-check, before Blocked and Handed off; absent when its queue is idle.
+  const bq = boxqStage(boxq, now);
+  if (bq) stages.splice(stages.findIndex((s) => s.stage === "blocked" || s.stage === "handed") === -1 ? stages.length : stages.findIndex((s) => s.stage === "blocked" || s.stage === "handed"), 0, bq);
   if (!stages.length) return null;
   return (
     <div className="work-box" role="status" aria-label="Engineer right now">

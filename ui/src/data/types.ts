@@ -2,6 +2,7 @@ import type { BoardBot } from "../raisedBy";
 import type { PageNote } from "../pageNote";
 import type { HandedItem, LiveRunInfo, LiveWork } from "../liveWork";
 import type { PhpCheckChip, PhpCheckQueue } from "../phpCheck";
+import type { BoxqQueue } from "../boxq";
 import type { WatcherDown } from "../WatcherBanner";
 export type { PageNote };
 export type Option = {
@@ -445,6 +446,8 @@ export type Board = {
   watcher_down?: WatcherDown;
   // The php-check jobs running or queued right now (src/php-check-queue.ts); absent when there are none. Drives the strip under the In flight pills.
   php_check_queue?: PhpCheckQueue;
+  /** The boxq queue (src/boxq-queue.ts): running and queued heavy host-side jobs; absent when idle. */
+  boxq_queue?: BoxqQueue;
   // Fetch status of the server's own GitHub / Linear pulls behind My tickets, My PRs and Others' PRs.
   feed?: { fetched_at?: string; github?: { ok: boolean; login?: string | null; error?: string | null }; linear?: { ok: boolean; configured: boolean; error?: string | null } } | null;
   // ab wipe: when the board was emptied. Local history from before it is not shown or re-sent.

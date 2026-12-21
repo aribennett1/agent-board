@@ -12,7 +12,7 @@ import type { PhpCheckHistory, PhpCheckJob, PhpCheckSlots } from "./phpCheck";
 // (longest running first). A car with failed php-checks says so ("6 fails") and carries the last failure in its tooltip (t1287u).
 // Every time ticks with the page's clock. Empty stages are left out.
 
-export type StageKind = "fixing" | "php_check" | "blocked" | "handed";
+export type StageKind = "fixing" | "php_check" | "boxq" | "blocked" | "handed";
 /** running: the php-check job running now; queued: waiting in php-check; coding: a live run not in php-check; handed / stalled: woken, no run yet. */
 export type CarTone = "running" | "queued" | "coding" | "blocked" | "handed" | "stalled";
 /** Each tone's colour and meaning, in the order the legend lists them: the one place the box's colours are named (CSS .wb-car-<tone> paints them). */

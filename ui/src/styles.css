@@ -3907,7 +3907,7 @@ table.tasks td.up .php-check-chip { margin-bottom: 2px; }
 .wb-n { color: var(--quiet); font-weight: 500; font-variant-numeric: tabular-nums; }
 .wb-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--fill-none); align-self: center; }
 .wb-fixing .wb-dot { background: var(--fill-ok); animation: lw-pulse 1.2s ease-in-out infinite; }
-.wb-php-check.wb-running .wb-dot { background: var(--fill-warn); animation: lw-pulse 1.2s ease-in-out infinite; }
+.wb-php-check.wb-running .wb-dot, .wb-boxq.wb-running .wb-dot { background: var(--fill-warn); animation: lw-pulse 1.2s ease-in-out infinite; }
 .wb-handed .wb-dot { background: #64748b; }
 .wb-handed.wb-stalled .wb-dot { background: var(--fill-warn); }
 .work-box { --car-amber: #b45309; --car-sky: #1d4ed8; --car-green: #15803d; --car-slate: #475569; --car-red: #b91c1c; --car-violet: #7e22ce; }

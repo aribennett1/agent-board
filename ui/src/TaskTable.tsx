@@ -13,6 +13,7 @@ import { LiveWorkChip } from "./LiveWorkChip";
 import { PhpCheckChip } from "./PhpCheckChip";
 import { WorkBox } from "./WorkBox";
 import type { PhpCheckQueue } from "./phpCheck";
+import type { BoxqQueue } from "./boxq";
 import type { BotStatus } from "./data/types";
 
 // The pinned bot task table at the top of Home: one row per task, worked out by the server (src/task-table.ts). Times are
@@ -94,7 +95,7 @@ function NudgeBox({ r, now, onClose, onSent }: { r: TaskRow; now: number; onClos
   );
 }
 
-export function TaskTable({ rows = [], idle = [], bots = [], phpCheck, now = Date.now() }: { rows?: readonly TaskRow[]; idle?: readonly BoardBot[]; bots?: readonly BotStatus[]; phpCheck?: PhpCheckQueue | null; now?: number }) {
+export function TaskTable({ rows = [], idle = [], bots = [], phpCheck, boxq, now = Date.now() }: { rows?: readonly TaskRow[]; idle?: readonly BoardBot[]; bots?: readonly BotStatus[]; phpCheck?: PhpCheckQueue | null; boxq?: BoxqQueue | null; now?: number }) {
   const h = useId();
   const section = useRef<HTMLElement>(null);
   const rz = useInflightHeight(section);
@@ -148,7 +149,7 @@ export function TaskTable({ rows = [], idle = [], bots = [], phpCheck, now = Dat
               })}
             </tbody>
           </table>}
-          <WorkBox bots={bots} queue={phpCheck} now={now} />
+          <WorkBox bots={bots} queue={phpCheck} boxq={boxq} now={now} />
           {idle.length > 0 && (
             <div className="idle-line">
               <span className="label">Idle</span>
