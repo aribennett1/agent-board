@@ -3967,12 +3967,14 @@ a.wb-car:hover { background: color-mix(in srgb, var(--car) 24%, transparent); }
   position: absolute;
   bottom: 6px;
   right: 36px;
-  padding: 1px 6px;
-  font: inherit;
-  font-size: 11px;
-  line-height: 16px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 50%;
   background: var(--surface);
   color: var(--quiet);
   cursor: pointer;
@@ -4002,7 +4004,9 @@ a.wb-car:hover { background: color-mix(in srgb, var(--car) 24%, transparent); }
 .popout-panel {
   display: none;
   position: fixed;
-  z-index: 10000;
+  z-index: 2147483000;
+  isolation: isolate;
+  transform: translateZ(0);
   left: 24px;
   top: 80px;
   width: min(440px, calc(100vw - 16px));
@@ -4081,13 +4085,14 @@ a.wb-car:hover { background: color-mix(in srgb, var(--car) 24%, transparent); }
   min-width: 0;
 }
 .popout-holder.is-popped textarea {
-  flex: 1;
   width: 100%;
   max-width: none;
   min-height: 72px;
   max-height: none !important;
-  height: 100% !important;
   resize: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  box-sizing: border-box;
 }
 .popout-holder.is-popped .popout-btn {
   display: none;

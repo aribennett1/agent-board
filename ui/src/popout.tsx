@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { refitPopOutFields } from "./GrowingTextarea";
 
 // Pop-out reply box (Eric, Dec 21 2026): any card input box (own-answer field, thread reply, note box, draft editor,
 // composer) can be popped out into one floating panel that he can drag anywhere on the screen, over the sidebar too,
@@ -72,6 +73,16 @@ export function poppedSlot(): HTMLElement | null {
 }
 
 const viewSize = (): Size => ({ w: window.innerWidth, h: window.innerHeight });
+
+// After the panel grows (text grew, window resized), shift it up or left so it stays fully on screen when it fits.
+function keepOnScreen() {
+  if (!panel || !current) return;
+  const r = panel.getBoundingClientRect();
+  const view = viewSize();
+  const x = r.left + r.width > view.w - 4 ? Math.max(4, view.w - r.width - 4) : r.left;
+  const y = r.top + r.height > view.h - 4 ? Math.max(0, view.h - r.height - 4) : r.top;
+  if (Math.round(x) !== Math.round(r.left) || Math.round(y) !== Math.round(r.top)) place({ x, y });
+}
 
 function place(p: Point) {
   if (!panel) return;
@@ -163,6 +174,18 @@ function ensurePanel(): HTMLDivElement {
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) checkSent();
   });
 
+  if (typeof ResizeObserver !== "undefined") {
+    let last = "";
+    new ResizeObserver(() => {
+      const size = `${el.style.width}|${el.style.height}|${el.offsetWidth}|${el.offsetHeight}`;
+      if (size === last) return;
+      last = size;
+      if (current) {
+        refitPopOutFields(current.holder);
+        keepOnScreen();
+      }
+    }).observe(el);
+  }
   document.body.appendChild(el);
   panel = el;
   body = b;
@@ -211,6 +234,7 @@ export function dockPopOut(): void {
   entry.slot.classList.remove("is-popped-slot");
   panel?.classList.remove("is-open");
   if (focused) focusField(entry.holder, s, e);
+  refitPopOutFields(entry.holder);
   notify();
 }
 
@@ -247,6 +271,8 @@ export function popOut(holder: HTMLDivElement, slot: HTMLElement): void {
   const size = { w: r.width || Math.min(420, window.innerWidth - 2 * MARGIN), h: r.height || 220 };
   place(savedPos ?? initialPosition({ left: anchorRect.left, top: anchorRect.top }, size, viewSize()));
   focusField(holder, focused ? s : null, focused ? e : null);
+  refitPopOutFields(holder);
+  keepOnScreen();
   notify();
 }
 
@@ -288,7 +314,8 @@ export function PopOutButton() {
       ref={ref}
       type="button"
       className="popout-btn"
-      title="Pop this reply box out into a floating window you can drag anywhere"
+      aria-label="Pop out"
+      title="Pop out"
       onMouseDown={(e) => e.preventDefault() /* keep focus and caret in the field */}
       onClick={() => {
         const btn = ref.current;
@@ -299,7 +326,11 @@ export function PopOutButton() {
         else popOut(holder, slot);
       }}
     >
-      Pop out
+      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+        <path d="M7 3.5H4A1.5 1.5 0 0 0 2.5 5v7A1.5 1.5 0 0 0 4 13.5h7a1.5 1.5 0 0 0 1.5-1.5V9" />
+        <path d="M9.5 2.5h4v4" />
+        <path d="M13.5 2.5 7.5 8.5" />
+      </svg>
     </button>
   );
 }
