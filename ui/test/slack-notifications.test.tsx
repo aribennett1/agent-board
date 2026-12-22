@@ -77,6 +77,35 @@ describe("Pinned Slack draft notifications", () => {
     expect(openSlackNotices([slack("s1")], {}, [item("queued", "other")]).map((s) => s.id)).toEqual(["s1"]);
   });
 
+  it("a revise note that was sent hides the notice only until the bot re-raises the same card id", () => {
+    const revise = (state: OutboxItem["state"]): OutboxItem => ({
+      id: "o-rev", seq: 1, kind: "revise", key: "planner-rows-7070-product-slack", label: "", payload: {},
+      clicked_at: "2026-12-21T18:00:00.000Z", state, attempts: 1, last_http: 200, last_at: "2026-12-21T18:00:01.000Z",
+    });
+    const id = "planner-rows-7070-product-slack";
+    const ids = (d: Decision, item: OutboxItem, local: Record<string, unknown> = {}) => openSlackNotices([d], local, [item]).map((s) => s.id);
+    const before = slack(id, { updated_at: "2026-12-21T16:00:00.000Z" });
+    const reraised = slack(id, { updated_at: "2026-12-21T18:10:00.000Z", reraised_at: "2026-12-21T18:10:00.000Z" } as Partial<Decision>);
+    const olderRaise = slack(id, { updated_at: "2026-12-21T17:00:00.000Z", reraised_at: "2026-12-21T17:00:00.000Z" } as Partial<Decision>);
+    // Sent, card not re-raised since: hidden.
+    expect(ids(before, revise("sent"))).toEqual([]);
+    // Sent, then the bot re-raised the same id: the pinned notice is back (also with this browser's older local revise note).
+    expect(ids(reraised, revise("sent"))).toEqual([id]);
+    expect(ids(reraised, revise("sent"), { [id]: { at: "2026-12-21T18:00:00.000Z" } })).toEqual([id]);
+    // An earlier re-raise (before his note) does not bring it back.
+    expect(ids(olderRaise, revise("sent"))).toEqual([]);
+    // Still queued: hidden even if the card already carries a newer re-raise.
+    expect(ids(reraised, revise("queued"))).toEqual([]);
+    expect(ids(before, revise("queued"))).toEqual([]);
+    // Older cards without reraised_at: updated_at decides.
+    expect(ids(slack(id, { updated_at: "2026-12-21T18:10:00.000Z" }), revise("sent"))).toEqual([id]);
+    // Unknown outbox time: stays hidden.
+    expect(ids(reraised, { ...revise("sent"), clicked_at: "", last_at: null })).toEqual([]);
+    // The re-raised card rendered in the Notifications list.
+    render(<Notifications items={[]} decisions={[reraised]} />);
+    expect(order()).toEqual([id]);
+  });
+
   it("clicking the notice or its Jump to card button jumps to the card, with 0 regular notices too", () => {
     render(<Notifications items={[]} decisions={[slack("s1")]} />);
     fireEvent.click(screen.getByRole("link", { name: "Slack draft for #rowsone-product: jump to card" }));

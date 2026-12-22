@@ -106,10 +106,27 @@ export function slackNoticeOf(d: Decision): SlackNotice {
   };
 }
 
+/** The outbox item's own time: when he clicked, else its last send attempt. */
+function outboxAt(item: OutboxItem): number {
+  const clicked = Date.parse(item.clicked_at);
+  return Number.isNaN(clicked) ? Date.parse(item.last_at ?? "") : clicked;
+}
+
+/**
+ * Was the card re-raised after this outbox item? `reraised_at` moves only on a re-raise (`updated_at` also moves on an
+ * answer or a note), so it decides when present; older cards without it fall back to `updated_at`. Unknown times: no.
+ */
+function raisedAfter(d: Decision, item: OutboxItem): boolean {
+  const stamp = d as Decision & { reraised_at?: string };
+  const raised = Date.parse(stamp.reraised_at ?? stamp.updated_at ?? "");
+  const acted = outboxAt(item);
+  return Number.isFinite(raised) && Number.isFinite(acted) && raised > acted;
+}
+
 /**
  * The Slack draft cards still waiting for Send to Slack / Don't send, as pinned notices: the same open cards Home lists
- * (needsYou + isHomeQuestion), minus any whose Send, Don't send or revise note is queued or sent in the shared outbox
- * (answered here, or in another tab, before the board catches up). A failed outbox item leaves the card open, so its notice stays.
+ * (needsYou + isHomeQuestion), minus any whose Send, Don't send or revise note is queued in the shared outbox, or sent and not followed by a re-raise of the card
+ * (answered here, or in another tab, before the board catches up; a re-raise of the same id after his action shows it again). A failed outbox item leaves the card open, so its notice stays.
  */
 export function openSlackNotices(
   decisions: readonly Decision[],
@@ -121,7 +138,12 @@ export function openSlackNotices(
     .filter((d) => isHomeQuestion(d) && isSlackDraft(d))
     .filter((d) => {
       const last = latestFor(outbox, d.id, ["answer", "revise"]);
-      return !last || (last.state !== "queued" && last.state !== "sent");
+      if (!last || (last.state !== "queued" && last.state !== "sent")) return true;
+      // Still on its way to the board: hide it now.
+      if (last.state === "queued") return false;
+      // Sent: hide it only while the card is the copy he acted on. A re-raise after his Send / Don't send / revise note
+      // (the bot updated the same card id, e.g. after his change note) brings the pinned notice back, like Home does.
+      return raisedAfter(d, last);
     })
     .sort((a, b) => (Date.parse(a.created_at) || 0) - (Date.parse(b.created_at) || 0))
     .map(slackNoticeOf);
