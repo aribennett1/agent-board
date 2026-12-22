@@ -3,7 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { clipKeepLines } from './context.ts';
 import { feedPrs, findFeedPr } from './feed-prs.ts';
 import { pickReason, readReasonFacts, type BlockerLike } from './handed-reason.ts';
-import { briefKey, handoffNotes, type BriefCard, type BriefFacts, type BriefItem, type BriefPr } from './item-brief.ts';
+import { briefKey, handoffNotes, sinceHandoff, type BriefCard, type BriefFacts, type BriefItem, type BriefPr } from './item-brief.ts';
 import { DEFAULT_REPO_DIR } from './live-work.ts';
 import { tiedCardsOf } from './my-pr-inputs.ts';
 import { prKey, readPrNotes } from './pr-note.ts';
@@ -49,6 +49,11 @@ export function changedFiles(pr: BriefPr, repoDir: string = process.env.ROWS_BAC
 
 export type BriefDeps = { now: Date; cardText?: (card: Json) => string; files?: (pr: BriefPr) => string[] | null; defaultRepo: string };
 
+/** A failed check's name and run link, from the work item's detail. */
+function checkDetail(detail: string | null): { check?: string; run?: string } {
+  try { const d = JSON.parse(detail ?? '{}') as Json; return { ...(d.check ? { check: String(d.check) } : {}), ...(d.run ? { run: String(d.run) } : {}) }; } catch { return {}; }
+}
+
 /** Everything renderBrief prints for one item. board: the board document; card: the item's card when it is a card (from the board or the archive). */
 export function gatherBrief(db: DatabaseSync, item: BriefItem, bot: string, board: Json, card: Json | null, deps: BriefDeps): BriefFacts {
   const feed = feedPrs(db);
@@ -82,7 +87,7 @@ export function gatherBrief(db: DatabaseSync, item: BriefItem, bot: string, boar
     const woke = db.prepare("SELECT max(woken_at) AS at FROM wake_targets WHERE kind = 'pr' AND lower(pr) IN (?, ?) AND lower(bot) = lower(?)").get(refs[0], refs[1], bot) as { at: string | null } | undefined;
     // In flight's reason for an open PR the feed lists; a PR the board does not follow has none.
     if (pr) { const r = pickReason(readReasonFacts(db, refs, { bot, woken_at: woke?.at ?? feed.at ?? deps.now.toISOString(), blockers, unpushed: null })); wait = { text: r.text, since: r.since }; }
-    ledger = openWork(db, { pr: prRef.repo.toLowerCase() + '#' + prRef.number }).map((w) => ({ id: w.id, kind: w.kind, state: w.state, owner: w.owner ?? null, waiting_on: w.waiting_on ?? null, attempts: w.attempts, proof: w.wake_key ?? null }));
+    ledger = openWork(db, { pr: prRef.repo.toLowerCase() + '#' + prRef.number }).map((w) => ({ id: w.id, kind: w.kind, state: w.state, owner: w.owner ?? null, waiting_on: w.waiting_on ?? null, attempts: w.attempts, proof: w.wake_key ?? null, evidence: w.evidence ?? null, ...checkDetail(w.detail) }));
     const note = readPrNotes(db).get(prKey(repoFull, prRef.number));
     if (note) status_note = { bot: note.bot, note: note.note, set_at: note.set_at, head_sha: note.head_sha ?? null };
   }
@@ -93,6 +98,7 @@ export function gatherBrief(db: DatabaseSync, item: BriefItem, bot: string, boar
     wait, cards, ledger, status_note,
     files: pr ? (deps.files ?? changedFiles)(pr) : null,
     notes: handoffNotes(db, keys, 3),
+    since: sinceHandoff(db, bot, keys),
   };
 }
 

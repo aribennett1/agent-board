@@ -87,6 +87,9 @@ export function migratePrWatch(db: DatabaseSync) {
 
 /** Existing DBs may have wake_targets without the per-item columns and bot_wake_log without kind (src/wake-kind.ts). Safe to run again; old rows stay fyi. */
 export function migrateWake(db: DatabaseSync) {
+  // Handoff notes written before the brief's since-your-handoff delta keep seen NULL (everything prints in full).
+  const handoff = (db.prepare('PRAGMA table_info(handoff_notes)').all() as { name: string }[]).map((c) => c.name);
+  if (handoff.length && !handoff.includes('seen')) db.exec('ALTER TABLE handoff_notes ADD COLUMN seen TEXT');
   const add = (table: string, col: string, ddl: string) => {
     const cols = (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name);
     if (cols.length && !cols.includes(col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);

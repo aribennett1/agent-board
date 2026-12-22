@@ -218,3 +218,31 @@ test('ab help, rules, schema and activity are short by default; --full prints ev
   assert.ok(j.rows.every((r: Json) => r.text.length <= 300));
   assert.equal(JSON.parse(run(db, ['activity', '--limit', '1000', '--json', '--full']).stdout).rows.length, 70);
 });
+
+// Decision-ready context (Eric, Dec 22 2026): the next operation, what moved since the handoff, and nothing repeated in full.
+test('ab brief: leads with NEXT; after a handoff unchanged threads print as one line and --full brings them back; a new head is named', () => {
+  const db = tmpBoard();
+  const first = run(db, ['brief', '9001', '--bot', 'Engineer']).stdout;
+  assert.match(first, /\nNEXT: diagnose and fix the failing check\(s\): test\n/);
+  assert.doesNotMatch(first, /SINCE YOUR LAST HANDOFF/);
+  assert.equal(run(db, ['handoff', '9001', '--bot', 'Engineer', '--note', 'read the threads']).status, 0);
+  const after = run(db, ['brief', '9001', '--bot', 'Engineer']).stdout;
+  assert.match(after, /SINCE YOUR LAST HANDOFF \([^)]*\): nothing the board records has changed/);
+  assert.match(after, /app\/Widget\.php by reviewer-a \(unchanged since your handoff/);
+  assert.doesNotMatch(after, /Please cap the width/);
+  assert.ok(after.length < first.length + 400);
+  assert.match(run(db, ['brief', '9001', '--bot', 'Engineer', '--full']).stdout, /Please cap the width/);
+  assert.match(run(db, ['brief', '9001', '--bot', 'QA']).stdout, /NEXT: review head aaaaaaaaa/, 'another bot has its own handoff history');
+  const d = open(db);
+  const feed = JSON.parse(String(d.prepare("SELECT json FROM ui_feed WHERE key = 'feed'").get()!.json));
+  feed.mine[0].head_sha = 'b'.repeat(40);
+  feed.mine[0].checks = { passed: 4, failed: 0, pending: 0, queued: 0, failing: [] };
+  feed.mine[0].unresolved.push({ id: 't3', author: 'reviewer-b', path: 'app/New.php', body: 'One more thing.', url: 'https://github.com/example-org/widgets/pull/9001#discussion_r3' });
+  feed.mine[0].unresolved_count = 3;
+  d.prepare("UPDATE ui_feed SET json = ? WHERE key = 'feed'").run(JSON.stringify(feed));
+  d.close();
+  const moved = run(db, ['brief', '9001', '--bot', 'Engineer']).stdout;
+  assert.match(moved, /head moved aaaaaaaaa -> bbbbbbbbb; 1 new or changed review thread/);
+  assert.match(moved, /NEXT: answer 1 review thread\(s\) that are new since your handoff/);
+  assert.match(moved, /One more thing\./);
+});

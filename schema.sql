@@ -615,6 +615,7 @@ CREATE TABLE IF NOT EXISTS handoff_notes (
   bot TEXT NOT NULL,
   note TEXT NOT NULL,
   head_sha TEXT,
-  at TEXT NOT NULL
+  at TEXT NOT NULL,
+  seen TEXT                -- JSON: what the brief held when the note was written (src/item-brief.ts seenOf), so the next brief shows only what changed
 );
 CREATE INDEX IF NOT EXISTS handoff_notes_item ON handoff_notes (item, at);

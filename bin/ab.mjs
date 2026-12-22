@@ -277,6 +277,8 @@
 //                                                      at most; long text is cut with where to read it whole. Start a fresh subagent with it for each item.
 //                                                      Versioned: it ends with its version; the same brief again in the same session prints one unchanged
 //                                                      line, --since <version> prints only the lines that changed (a subagent re-checking its item), --fresh all.
+//                                                      It leads with NEXT (the next required operation) and what changed since the bot's last handoff;
+//                                                      threads and cards unchanged since then print as one line, --full prints them in full.
 //   ab writes [on|off] --bot <name> --eric-said ".." the GitHub writes switch (github-writes.env). No argument: status {on, allow, held}. on/off
 //                                                      only when Eric asked in his own words (quote them); he can also use the board's sidebar chip.
 //   ab handoff <item> --bot <name> --note "what was done, what is left"   (or the note on stdin: < note.txt; --note wins when both are given)
@@ -2397,7 +2399,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   }
 } else if ((cmd === "brief" && (args.includes("--bot") || (args[0] !== undefined && !args[0].trim().startsWith("{")))) || cmd === "handoff") {
   // ab brief <item> --bot B / ab handoff <item> --bot B < note (src/item-brief.ts): one fresh session per work item.
-  const { parseBriefItem, briefKey, itemArg, renderBrief, handoffNoteError, saveHandoff, lastBotMessage, fallbackHandoffNote } = await import("../src/item-brief.ts");
+  const { parseBriefItem, briefKey, itemArg, renderBrief, seenOf, handoffNoteError, saveHandoff, lastBotMessage, fallbackHandoffNote } = await import("../src/item-brief.ts");
   const { gatherBrief, clipCardText, feedPrs, findFeedPr } = await import("../src/item-brief-facts.ts");
   const bot = flag(args, "--bot") ?? process.env.AGENT_BOT;
   const usage = "usage: ab " + cmd + " <PR number | repo#N | card id> --bot <" + [...BOARD_BOTS].join("|") + ">" + (cmd === "handoff" ? ' --note "what was done, what is left"' : "");
@@ -2430,13 +2432,13 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     const bad = handoffNoteError(note);
     if (bad) die(2, "handoff: " + bad, "handoff_note");
     const facts = gatherBrief(sql(), item, bot, b, card, { now: new Date(), defaultRepo: "rows-backend", files: () => null });
-    const saved = saveHandoff(sql(), { item: briefKey(item), bot, note, head_sha: facts.pr?.head_sha ?? card?.sha ?? null, at: new Date().toISOString() });
+    const saved = saveHandoff(sql(), { item: briefKey(item), bot, note, head_sha: facts.pr?.head_sha ?? card?.sha ?? null, at: new Date().toISOString() }, seenOf(facts));
     log({ op: "handoff", item: saved.item, bot, ...(auto ? { auto } : {}) });
     if (auto) recordActivity(sql(), { kind: "handoff.auto_note", category: "internal", bot, itemKey: saved.item, source: "script", at: saved.at, text: bot + "'s handoff on " + saved.item + " came in blank; " + (auto === "placeholder" ? "stored \"no note given\" (nothing to reuse)" : "reused its last board message as the note") + ".", data: { handoff_id: saved.id, auto } });
     console.log(JSON.stringify({ ok: true, id: saved.id, item: saved.item, head_sha: saved.head_sha, at: saved.at, chars: saved.note.length, ...(auto ? { auto, note: saved.note } : {}), next: "ab brief " + itemArg(item) + " shows it" }));
   } else {
     const o = { bot, now: new Date(), timeZone: process.env.AGENT_BOARD_TIMEZONE || "America/New_York", full: true, isOpen: (d) => isOpen(d, b), isRead: () => true };
-    const text = renderBrief(gatherBrief(sql(), item, bot, b, card, { now: o.now, defaultRepo: "rows-backend", cardText: (d) => clipCardText(cardDetail(b, d, o).split("\n").slice(2).join("\n"), d.id, bot) }));
+    const text = renderBrief(gatherBrief(sql(), item, bot, b, card, { now: o.now, defaultRepo: "rows-backend", cardText: (d) => clipCardText(cardDetail(b, d, o).split("\n").slice(2).join("\n"), d.id, bot) }), { full: args.includes("--full") });
     // Versioned (src/context-reads.ts versionedRead): the same brief again in this session is one line; --since <version> prints only what changed.
     const r = versionedRead(sql(), { key: botMemoKey(bot) + "|" + briefKey(item), what: "ab brief " + itemArg(item) + " --bot " + (/\s/.test(bot) ? JSON.stringify(bot) : bot), text,
       fresh: args.includes("--fresh"), since: flag(args, "--since") ?? null, session: sessionOf(), bot });

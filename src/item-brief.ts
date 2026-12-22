@@ -3,6 +3,7 @@ import { ID_RE } from './raise-core.ts';
 import { cardContract } from './card-builders.ts';
 import { prIdentity } from './ui-modules.ts';
 import { prOfRef } from './activity.ts';
+import { createHash } from 'node:crypto';
 
 // One fresh session per work item (Eric, Dec 14 2026, 10:09 PM ET: "Build it", on "Build the per-item fresh sessions with a board brief?").
 // Telemetry that night: bot sessions longer than 60 steps cost $134.55 of $216.52, because every step re-read a long chat that covered many PRs.
@@ -112,8 +113,8 @@ export function fallbackHandoffNote(m: { text: string } | null): string {
   return t.length <= HANDOFF_MAX ? t : t.slice(0, HANDOFF_MAX - 1).trimEnd() + '…';
 }
 
-export function saveHandoff(db: DatabaseSync, n: Omit<HandoffNote, 'id'>): HandoffNote {
-  const r = db.prepare('INSERT INTO handoff_notes (item, bot, note, head_sha, at) VALUES (?, ?, ?, ?, ?)').run(n.item, n.bot, n.note.trim(), n.head_sha, n.at);
+export function saveHandoff(db: DatabaseSync, n: Omit<HandoffNote, 'id'>, seen: Seen | null = null): HandoffNote {
+  const r = db.prepare('INSERT INTO handoff_notes (item, bot, note, head_sha, at, seen) VALUES (?, ?, ?, ?, ?, ?)').run(n.item, n.bot, n.note.trim(), n.head_sha, n.at, seen ? JSON.stringify(seen) : null);
   return { id: Number(r.lastInsertRowid), ...n, note: n.note.trim() };
 }
 
@@ -129,6 +130,76 @@ export function handedOffAt(db: DatabaseSync, bot: string, keys: string[], sha: 
   if (!keys.length || sha.length < 7) return false;
   const rows = db.prepare('SELECT head_sha FROM handoff_notes WHERE bot = ? AND head_sha IS NOT NULL AND item IN (' + keys.map(() => '?').join(', ') + ')').all(bot, ...keys) as { head_sha: string }[];
   return rows.some((r) => r.head_sha.length >= 7 && (sha.startsWith(r.head_sha) || r.head_sha.startsWith(sha)));
+}
+
+// ---- What changed since the bot's last handoff, and what to do now (Eric, Dec 22 2026: decision-ready context, nothing repeated) ----
+
+/** What one brief held, in fingerprints: stored with a handoff note, compared by the next brief. */
+export type Seen = { head: string | null; threads: string[]; cards: string[]; failing: string[]; approved: string[]; changes: string[] };
+export type SinceHandoff = { at: string; seen: Seen };
+
+const fp = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 16);
+const threadFp = (t: { url: string; body: string }) => fp(t.url + '\n' + t.body);
+const cardFp = (c: BriefCard) => fp([c.id, c.open, c.answer?.at ?? '', c.answer?.label ?? '', c.question ?? ''].join('|'));
+const failingOf = (f: Pick<BriefFacts, 'pr'>): string[] => (Array.isArray(f.pr?.checks?.failing) ? f.pr.checks.failing.map(String) : []);
+export const seenOf = (f: BriefFacts): Seen => ({ head: f.pr?.head_sha ?? null, threads: (f.pr?.unresolved ?? []).map(threadFp), cards: f.cards.map(cardFp),
+  failing: failingOf(f), approved: f.pr?.approved_by ?? [], changes: f.pr?.changes_requested_by ?? [] });
+
+/** The newest handoff by this bot on these keys that recorded what it saw. */
+export function sinceHandoff(db: DatabaseSync, bot: string, keys: string[]): SinceHandoff | null {
+  if (!keys.length) return null;
+  try {
+    const r = db.prepare('SELECT at, seen FROM handoff_notes WHERE lower(bot) = lower(?) AND seen IS NOT NULL AND item IN (' + keys.map(() => '?').join(', ') + ') ORDER BY at DESC, id DESC LIMIT 1').get(bot, ...keys) as { at: string; seen: string } | undefined;
+    return r ? { at: r.at, seen: JSON.parse(r.seen) as Seen } : null;
+  } catch { return null; }
+}
+
+const fresh = (now: string[], before: string[] | undefined) => now.filter((x) => !(before ?? []).includes(x));
+
+/** The lines saying what moved since that handoff. */
+function changesSince(f: BriefFacts): string[] {
+  const s = f.since?.seen;
+  if (!s || !f.since) return [];
+  const out: string[] = [], head = f.pr?.head_sha ?? null;
+  if (head && s.head && head !== s.head) out.push('head moved ' + s.head.slice(0, 9) + ' -> ' + head.slice(0, 9));
+  const threads = fresh((f.pr?.unresolved ?? []).map(threadFp), s.threads).length;
+  if (threads) out.push(threads + ' new or changed review thread(s)');
+  const cards = f.cards.filter((c) => !s.cards.includes(cardFp(c))).map((c) => c.id);
+  if (cards.length) out.push('new or changed card(s): ' + cards.slice(0, 5).join(', '));
+  if (f.pr) {
+    const failing = fresh(failingOf(f), s.failing), approved = fresh(f.pr.approved_by, s.approved), changes = fresh(f.pr.changes_requested_by, s.changes);
+    if (failing.length) out.push('newly failing: ' + failing.join(', '));
+    if (approved.length) out.push('approved by ' + approved.join(', '));
+    if (changes.length) out.push('changes requested by ' + changes.join(', '));
+  }
+  return out.length ? out : ['nothing the board records has changed'];
+}
+
+/** The next required operation, first match. It reads only recorded facts, so it never tells a bot to drop local work it has not finished. */
+export function nextOperation(f: BriefFacts): string {
+  const pr = f.pr, s = f.since?.seen, open = f.cards.filter((c) => c.open);
+  const parked = open.find((c) => c.parked);
+  if (parked) return "act on Eric's note on card " + parked.id;
+  const answered = f.since ? f.cards.find((c) => c.answer && c.answer.at > f.since!.at) : undefined;
+  if (answered) return "act on Eric's answer on card " + answered.id + ' ("' + clipText(answered.answer!.label, 80) + '")';
+  const waitingCard = open.find((c) => !c.parked);
+  if (!pr) return f.pr_missing ? 'check the PR state (gh pr view), then hand off' : waitingCard ? 'nothing to do until Eric answers card ' + waitingCard.id : 'no open blocker recorded: finish any local work the handoff note names, then hand off';
+  if (f.bot === 'QA') return !s || s.head !== pr.head_sha ? 'review head ' + (pr.head_sha ?? '?').slice(0, 9) : 'nothing new at this head since your handoff: hand off';
+  const unresolvedWork = f.ledger.filter((w) => w.state !== 'resolved');
+  if (unresolvedWork.some((w) => w.kind === 'conflict')) return 'resolve the merge conflict: /workspace/eric-skills/ops/dev-merge-loop.sh --resolve ' + (pr.branch ?? '<branch>');
+  const failing = failingOf(f);
+  const scripted = unresolvedWork.filter((w) => w.kind === 'failed_check' || w.kind === 'infra_check');
+  const boardHasIt = scripted.length > 0 && scripted.every((w) => w.owner === 'script' && w.state === 'waiting');
+  if (failing.length && !boardHasIt) return 'diagnose and fix the failing check(s): ' + failing.join(', ');
+  const threads = fresh(pr.unresolved.map(threadFp), s?.threads).length;
+  if (threads) return 'answer ' + threads + ' review thread(s)' + (s ? ' that are new since your handoff' : '');
+  if (s && fresh(pr.changes_requested_by, s.changes).length) return 'address the changes requested by ' + pr.changes_requested_by.join(', ');
+  const tail = ' (finish any local work the handoff note names first)';
+  if (waitingCard) return 'nothing to do until Eric answers card ' + waitingCard.id + tail;
+  if (failing.length) return 'wait: the board is handling ' + failing.join(', ') + tail;
+  if (Number(pr.checks?.pending ?? 0) + Number(pr.checks?.queued ?? 0) > 0) return 'wait for CI; the board watches it' + tail;
+  if (pr.requested.length && !pr.approved_by.length) return 'waiting on reviewers: ' + pr.requested.join(', ') + tail;
+  return 'no open blocker recorded: finish any local work the handoff note names, then hand off';
 }
 
 // ---- The brief ----
@@ -149,11 +220,13 @@ export type BriefFacts = {
   pr_missing: string | null;
   wait: { text: string; since: string | null } | null;
   cards: BriefCard[];
-  ledger: { id: string; kind: string; state: string; owner: string | null; waiting_on: string | null; attempts: number; proof?: string | null }[];
+  ledger: { id: string; kind: string; state: string; owner: string | null; waiting_on: string | null; attempts: number; proof?: string | null; evidence?: string | null; check?: string; run?: string }[];
   status_note: { bot: string; note: string; set_at: string; head_sha: string | null } | null;
   files: string[] | null;
   notes: HandoffNote[];
   feed_at: string | null;
+  /** This bot's last handoff that recorded what it saw (null: everything prints in full). */
+  since?: SinceHandoff | null;
 };
 
 const ZONE = 'America/New_York';
@@ -212,9 +285,15 @@ export function skillsFor(f: BriefFacts): string[] {
 }
 
 /** The brief as text: deterministic for the same facts, at most BRIEF_MAX_CHARS. */
-export function renderBrief(f: BriefFacts): string {
+export function renderBrief(f: BriefFacts, o: { full?: boolean } = {}): string {
   const arg = itemArg(f.item), L: string[] = [];
+  // Text the bot had at its last handoff prints as one line; ab brief --full prints it all again.
+  const had = o.full ? null : f.since?.seen ?? null;
   L.push('BRIEF ' + arg + ' for ' + f.bot + (f.feed_at ? ' (PR facts as of ' + etStamp(f.feed_at) + ')' : ''));
+  L.push('NEXT: ' + nextOperation(f));
+  if (f.since) L.push('SINCE YOUR LAST HANDOFF (' + etStamp(f.since.at) + '): ' + changesSince(f).join('; '));
+  const evidence = f.ledger.filter((w) => w.evidence || w.run);
+  if (evidence.length) L.push('EVIDENCE:', ...evidence.slice(0, 5).map((w) => '  - ' + w.kind + (w.check ? ' "' + w.check + '"' : '') + (w.run ? ': ' + w.run : '') + (w.evidence ? ' (' + clipText(w.evidence, 200) + ')' : '')));
   if (f.card_text) L.push('', 'CARD ' + (f.item.kind === 'card' ? f.item.id : ''), f.card_text);
   const pr = f.pr;
   if (pr) {
@@ -229,13 +308,16 @@ export function renderBrief(f: BriefFacts): string {
   if (pr) {
     L.push('', 'UNRESOLVED REVIEW THREADS (' + pr.unresolved_count + ')');
     if (!pr.unresolved.length) L.push('  none');
-    for (const t of pr.unresolved) L.push('  - ' + (t.path || '(PR)') + ' by ' + t.author + ': "' + clipText(t.body, COMMENT_CLIP, t.url) + '"', '    ' + t.url);
+    for (const t of pr.unresolved) {
+      if (had?.threads.includes(threadFp(t))) L.push('  - ' + (t.path || '(PR)') + ' by ' + t.author + ' (unchanged since your handoff; --full prints it) ' + t.url);
+      else L.push('  - ' + (t.path || '(PR)') + ' by ' + t.author + ': "' + clipText(t.body, COMMENT_CLIP, t.url) + '"', '    ' + t.url);
+    }
     if (pr.unresolved_count > pr.unresolved.length) L.push('  (' + (pr.unresolved_count - pr.unresolved.length) + ' more: gh pr view ' + pr.number + ' --comments)');
   }
   const open = f.cards.filter((c) => c.open), done = f.cards.filter((c) => !c.open);
   if (f.cards.length) {
     L.push('', 'CARDS (' + open.length + ' open, ' + done.length + ' answered or closed)');
-    const line = (c: BriefCard) => '  - [' + (c.open ? (c.parked ? 'open, note parked with bot' : 'open') : c.answer ? 'answered' : 'closed') + '] ' + c.id + ': ' + clipText(c.title, 110) + (c.raised_by ? ' (' + c.raised_by + ')' : '') +
+    const line = (c: BriefCard) => had?.cards.includes(cardFp(c)) ? '  - [' + (c.open ? 'open' : c.answer ? 'answered' : 'closed') + '] ' + c.id + ': ' + clipText(c.title, 110) + (c.answer ? ' - Eric: "' + clipText(c.answer.label, 80) + '"' : '') + ' (unchanged since your handoff)' : '  - [' + (c.open ? (c.parked ? 'open, note parked with bot' : 'open') : c.answer ? 'answered' : 'closed') + '] ' + c.id + ': ' + clipText(c.title, 110) + (c.raised_by ? ' (' + c.raised_by + ')' : '') +
       (c.answer ? '\n    Eric: "' + clipText(c.answer.label, 160) + '" at ' + etStamp(c.answer.at) + (c.answer.words ? '\n    his words: "' + clipText(c.answer.words, 300, 'ab context --bot ' + botArg(f.bot) + ' --card ' + c.id) + '"' : '') : c.open && c.question ? '\n    asks: ' + clipText(c.question, 200) : '');
     for (const c of open.slice(0, 8)) L.push(line(c));
     if (open.length > 8) L.push('  (' + (open.length - 8) + ' more open)');
