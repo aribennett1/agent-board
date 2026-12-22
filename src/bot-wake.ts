@@ -13,6 +13,7 @@ import { isHttpRef, isItemKey, unprovableReason } from './item-keys.ts';
 import { isNotReady } from './not-ready.ts';
 import { wakeKeyEvent } from './telemetry-board.ts';
 import { wakeSent } from './telemetry-flow.ts';
+import { handledReason, noteSuppressed } from './wake-actionable.ts';
 
 export { ACT_HEADER, ACT_PROOF, FYI_HEADER, WAKE_OF, wakeOf, withWake, type WakeItem, type WakeKind } from './wake-kind.ts';
 
@@ -277,6 +278,18 @@ export async function wakeBot<P extends Record<string, any>>(a: WakeBotArgs<P>):
     console.log(a.task + ': items on "Not Ready For Tests" PRs are not woken for');
     if (!a.items.length) return false;
   }
+  // Verify the originating condition is still open before a bot is woken about it (Eric, Dec 22 2026: no redundant inference).
+  if (a.db && a.task !== 'board-nudge') {
+    const db = a.db;
+    const open = a.items.filter((e) => {
+      const why = handledReason(db, a.bot, e, a.at);
+      if (why) { noteSuppressed(a.bot, e.key, why, a.at, a.at, e.pr); console.log(a.task + ': no wake for ' + e.key + ', already handled (' + why + ')'); }
+      return !why;
+    });
+    // Nothing left to say counts as dealt with, like a deduped wake: the watcher marks its rows and does not ask again.
+    if (!open.length && a.items.length) { if (a.onDelivered) tx(db, () => a.onDelivered!(db)); return true; }
+    if (open.length < a.items.length) a = { ...a, items: open };
+  }
   // Also untracked wakes (track: false): wake-pickup minted `pickup:` and `not-picked-up:` keys that ab say --ref refused (card eggbot-bots-pickup-item-keys).
   {
     const bad = new Set(a.items.map((e) => e.key).filter((k) => /^[a-z][a-z0-9_-]*:/.test(k) && !isItemKey(k) && !isHttpRef(k)));
@@ -445,7 +458,7 @@ function holdWake<P>(db: DatabaseSync, a: WakeAttempt<P>, bot: string, keys: Wak
   return true;
 }
 
-type HeldRow = { id: number; idem_key: string; task: string; bot: string; kind: WakeKind | null; refs: string; targets: string | null; payload: string | null; state_keys: string | null };
+type HeldRow = { id: number; idem_key: string; task: string; bot: string; kind: WakeKind | null; refs: string; targets: string | null; payload: string | null; state_keys: string | null; created_at: string };
 
 /**
  * A held reminder (task rewake) whose items the bot has since acted on: every wake target of its items is no longer waiting. Reminders carry no
@@ -469,7 +482,7 @@ function settledReminder(db: DatabaseSync, r: HeldRow): boolean {
  * re-sends its whole pending list). A failed send stays in the outbox as 'failed' for retryFailedWakes. Returns how many webhook calls it made.
  */
 export async function flushHeldWakes(db: DatabaseSync, at: string, opts: { send?: (payload: Record<string, unknown>) => Promise<boolean>; envFile?: string } = {}): Promise<number> {
-  const rows = db.prepare("SELECT id, idem_key, task, bot, kind, refs, targets, payload, state_keys FROM wake_outbox WHERE state = 'held' AND completed_at IS NULL ORDER BY id").all() as HeldRow[];
+  const rows = db.prepare("SELECT id, idem_key, task, bot, kind, refs, targets, payload, state_keys, created_at FROM wake_outbox WHERE state = 'held' AND completed_at IS NULL ORDER BY id").all() as HeldRow[];
   if (!rows.length) return 0;
   const win = coalesceMs(), now = Date.parse(at);
   const send = opts.send ?? makeBotSend(db, { envFile: opts.envFile, allowDefaultFor: 'Grok Bot' });
@@ -479,6 +492,8 @@ export async function flushHeldWakes(db: DatabaseSync, at: string, opts: { send?
       db.prepare("UPDATE wake_outbox SET state = 'coalesced', completed_at = ?, updated_at = ?, payload = NULL, last_error = 'dropped: the bot acted on the reminder before it went out' WHERE id = ? AND state = 'held'").run(at, at, r.id);
       continue;
     }
+    const handled = dropHandledItems(db, r, at);
+    if (handled) { expireRow(db, r.id, at, handled); continue; }
     byBot.set(r.bot.toLowerCase(), [...(byBot.get(r.bot.toLowerCase()) ?? []), r]);
   }
   let calls = 0;
@@ -558,6 +573,53 @@ const expireRow = (db: DatabaseSync, id: number, at: string, reason: string): vo
   db.prepare("UPDATE wake_outbox SET state = 'expired', completed_at = ?, updated_at = ?, payload = NULL, last_error = ? WHERE id = ?").run(at, at, reason, id);
 };
 
+type OutboxItem = { key?: unknown; pr?: string | null; state?: string | null };
+const parseJson = (s: string | null): any => { try { return s ? JSON.parse(s) : null; } catch { return null; } };
+const workItemsOf = (r: { payload: string | null; targets: string | null }): string[] => uniq([
+  ...((parseJson(r.payload)?.items ?? []) as OutboxItem[]).map((i) => i?.pr), ...((parseJson(r.targets) ?? []) as WakeTarget[]).map((t) => t.pr)].filter((x): x is string => !!x));
+
+/**
+ * A queued (held, failed or paused) wake is checked again just before it goes out: items whose condition is gone are cut from it, and a wake
+ * with none left is dropped (the returned reason). Rewrites the row in place. A wake carrying one of Eric's asks is left exactly as it is.
+ */
+function dropHandledItems(db: DatabaseSync, r: { id: number; bot: string; payload: string | null; targets: string | null; created_at: string }, at: string): string | null {
+  const p = parseJson(r.payload), targets = (parseJson(r.targets) ?? []) as WakeTarget[];
+  const items = (Array.isArray(p?.items) ? p.items : []) as OutboxItem[];
+  if (!items.length || targets.some((t) => t.kind === 'ask')) return null;
+  const why = new Map<string, string>();
+  for (const i of items) {
+    if (typeof i?.key !== 'string') continue;
+    // A claude-launch result carries its outcome on the payload, not the item.
+    const reason = handledReason(db, r.bot, { key: i.key, pr: i.pr, state: p.event === 'claude_code.result' ? p.status : i.state }, r.created_at);
+    if (reason) { why.set(i.key, reason); noteSuppressed(r.bot, i.key, reason, r.created_at, at, i.pr); }
+  }
+  if (!why.size) return null;
+  const left = items.filter((i) => !why.has(String(i.key)));
+  if (!left.length) return 'expired: already handled (' + uniq([...why.values()]).join(', ') + ')';
+  r.payload = JSON.stringify({ ...p, items: left });
+  r.targets = r.targets ? JSON.stringify(targets.filter((t) => !why.has(t.item_key))) : null;
+  db.prepare('UPDATE wake_outbox SET payload = ?, targets = ?, updated_at = updated_at WHERE id = ?').run(r.payload, r.targets, r.id);
+  return null;
+}
+
+/**
+ * Two or more failed wakes to one bot about the same PR go back to the burst hold, so they leave as ONE wake (flushHeldWakes) instead of
+ * one turn each when the webhook comes back. Off when holding is off.
+ */
+function holdRelatedRetries(db: DatabaseSync, open: FailedRow[], at: string): void {
+  if (!coalesceMs()) return;
+  const byItem = new Map<string, Set<FailedRow>>();
+  for (const r of open) {
+    if (r.state !== 'failed' || COALESCE_EXEMPT_TASKS.has(r.task)) continue;
+    for (const pr of workItemsOf(r)) { const k = r.bot.toLowerCase() + '|' + pr; byItem.set(k, (byItem.get(k) ?? new Set()).add(r)); }
+  }
+  const related = new Set([...byItem.values()].filter((s) => s.size > 1).flatMap((s) => [...s]));
+  for (const r of related) {
+    db.prepare("UPDATE wake_outbox SET state = 'held', updated_at = ?, last_error = 'held: coalescing wakes about one PR' WHERE id = ?").run(at, r.id);
+    open.splice(open.indexOf(r), 1);
+  }
+}
+
 /** Why this failed or held row should be dropped rather than resent, or null if it may still be retried. */
 function expireReason(db: DatabaseSync, r: FailedRow, nowMs: number): string | null {
   if (nowMs - Date.parse(r.created_at) > OUTBOX_EXPIRE_AFTER_MS) return 'expired: older than 24h';
@@ -612,7 +674,7 @@ export async function retryFailedWakes(db: DatabaseSync, at: string, opts: Retry
   const open: FailedRow[] = [];
   for (const r of rows) {
     if (pausedBot(db, r.bot)) continue; // held while paused: no retry, no expiry, no give-up notice
-    const reason = expireReason(db, r, nowMs);
+    const reason = expireReason(db, r, nowMs) ?? dropHandledItems(db, r, at);
     if (reason) {
       expireRow(db, r.id, at, reason);
       result.expired++;
@@ -631,6 +693,7 @@ export async function retryFailedWakes(db: DatabaseSync, at: string, opts: Retry
     }
     open.push(r);
   }
+  holdRelatedRetries(db, open, at);
   const appeared = new Set<string>();
   for (const r of open) {
     if (!hasLink(r.bot)) missing.add(r.bot);

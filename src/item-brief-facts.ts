@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import type { DatabaseSync } from 'node:sqlite';
 import { clipKeepLines } from './context.ts';
+import { feedPrs, findFeedPr } from './feed-prs.ts';
 import { pickReason, readReasonFacts, type BlockerLike } from './handed-reason.ts';
 import { briefKey, handoffNotes, type BriefCard, type BriefFacts, type BriefItem, type BriefPr } from './item-brief.ts';
 import { DEFAULT_REPO_DIR } from './live-work.ts';
@@ -17,17 +18,8 @@ import { openWork } from './work-ledger.ts';
 type Json = Record<string, any>;
 
 /** Eric's PRs and the others' PRs the feed lists. */
-export function feedPrs(db: DatabaseSync): { prs: Json[]; at: string | null } {
-  try {
-    const row = db.prepare("SELECT json, updated_at FROM ui_feed WHERE key = 'feed'").get() as { json: string; updated_at: string } | undefined;
-    const f = row ? JSON.parse(row.json) : {};
-    return { prs: [...(Array.isArray(f.mine) ? f.mine : []), ...(Array.isArray(f.others) ? f.others : [])], at: row?.updated_at ?? null };
-  } catch { return { prs: [], at: null }; }
-}
-
+export { feedPrs, findFeedPr };
 const repoOf = (p: Json): string => String(p.repo ?? String(p.repo_full ?? '').split('/').pop() ?? '').toLowerCase();
-export const findFeedPr = (prs: Json[], repo: string | null, n: number): Json | undefined => prs.find((p) => p?.number === n && (!repo || repoOf(p) === repo.toLowerCase()));
-
 const strs = (v: unknown): string[] => (Array.isArray(v) ? v.map((x) => (typeof x === 'string' ? x : x?.login ?? x?.author ?? '')).filter(Boolean) : []);
 const numOrNull = (v: unknown): number | null => (typeof v === 'number' ? v : null);
 

@@ -21,6 +21,7 @@ import { lastAbCallAt, runStateOf, type RunState } from './bot-activity.ts';
 import { checkWakePickup } from './wake-pickup.ts';
 import { boxPauses, inBoxPause, type PauseWindow } from './box-pause.ts';
 import { claudeItemDone } from './claude-item.ts';
+import { externalWait, noteSuppressed } from './wake-actionable.ts';
 
 export { noWakeLinkCardId };
 
@@ -682,6 +683,14 @@ function undelivered(db: DatabaseSync, t: Target): boolean {
   return ids.every((id) => !got.get(id));
 }
 
+/** A reminder about something that waits on someone else (src/wake-actionable.ts externalWait), counted once per wake episode. Eric's asks never. */
+function waitsElsewhere(db: DatabaseSync, t: Target, at: string): boolean {
+  if (t.kind === 'ask') return false;
+  const reason = externalWait(db, t);
+  if (reason) noteSuppressed(t.bot, t.item_key, reason, t.woken_at, at, t.pr);
+  return !!reason;
+}
+
 const sameItem = (a: Target, b: Target): boolean => a.item_key === b.item_key && a.bot.toLowerCase() === b.bot.toLowerCase();
 
 const metaGet = (db: DatabaseSync, key: string): string | undefined => (db.prepare('SELECT value FROM ask_rewake_meta WHERE key = ?').get(key) as { value: string } | undefined)?.value;
@@ -726,7 +735,7 @@ async function afterBoxPause(db: DatabaseSync, b: Json, pauses: PauseWindow[], n
   };
   for (const t of db.prepare(`SELECT ${TARGET_COLS} FROM wake_targets WHERE state = 'waiting' ORDER BY rowid`).all() as Target[]) {
     if (freshAfterPause(t)) continue;
-    if (pausedBot(db, t.bot) || (!legacyRewake() && ledgerOwned(t.item_key)) || hadLastTry(db, t) || targetHandled(db, b, t)) continue;
+    if (pausedBot(db, t.bot) || (!legacyRewake() && ledgerOwned(t.item_key)) || hadLastTry(db, t) || targetHandled(db, b, t) || waitsElsewhere(db, t, now.toISOString())) continue;
     if (!(byBot.get(t.bot) ?? []).some((x) => sameItem(x, t))) byBot.set(t.bot, [...(byBot.get(t.bot) ?? []), t]);
   }
   for (const [bot, ts] of byBot) {
@@ -763,6 +772,8 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
     const dueAt = Date.parse(t.woken_at) + backoffMs(t.wake_kind, t.retries);
     if (now.getTime() < dueAt) continue;
     if (!legacyRewake() && ledgerOwned(t.item_key)) { endTarget(db, t, 'gave-up', at); releaseNotice(db, t.notification_id, at); continue; }
+    // Waiting on someone else with nothing new: no reminder, no try used, not handed back. It is judged again on every pass.
+    if (waitsElsewhere(db, t, at)) continue;
     // Busy right now (an ab call in the last 10 minutes): hold and check again next tick, but never past MAX_BUSY_HOLD_MS after it came due. Then the item
     // is re-woken or, with no retries left, handed back as stuck, the same path as any other miss (Eric t1314u, Dec 13 2026: rows froze at 4h44m).
     if (stateOf(t) === 'busy' && now.getTime() - dueAt < MAX_BUSY_HOLD_MS) continue;
