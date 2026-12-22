@@ -45,7 +45,8 @@ function setup(list: Json[] = []) {
     db, sent, calls, compares, reviews, prCommits, listing,
     list: (l: Json[] | Error) => void (listing['review-requested'] = listing['reviewed-by'] = l),
     deliverOk: (v: boolean) => void (ok = v),
-    run: () => runReviewPushWatch(db, { gh, send, now: () => NOW, config: cfg }),
+    // Fake shas are not in any clone: the own-edits check is stubbed as unchanged here; the tests below pass their own.
+    run: (unchangedEdits: (b: string, o: string, n: string) => boolean = () => true) => runReviewPushWatch(db, { gh, send, now: () => NOW, config: cfg, unchangedEdits }),
     ledger: () => db.prepare('SELECT pr, last_sha, skipped FROM review_push_seen ORDER BY pr').all().map((r) => ({ ...r })) as Json[],
   };
 }
@@ -261,4 +262,37 @@ test('a drafted PR that merged or closed is retired once; an open drafted PR and
   const dry = await runReviewPushWatch(db, { gh, retire, dryRun: true, send: async () => true, now: () => NOW, config: cfg });
   assert.equal(dry.retired.length, 2);
   assert.equal(retired.length, 2, 'a dry run retires nothing');
+});
+
+test('a base-merge-only push wakes QA when the PR\'s own edits changed (a merge that dropped a dev test, #1942 7a6e280d6a) or cannot be checked', async () => {
+  for (const unchanged of [() => false]) {
+    const e = setup([pr(1, 'a1')]);
+    await e.run();
+    e.list([pr(1, 'a2')]);
+    e.compares.set(cmp('a1', 'a2'), { total_commits: 1, commits: [{ ...merge(), sha: 'm1' }] });
+    const r = await e.run(unchanged);
+    assert.equal(r.merged.length, 0);
+    assert.equal(e.sent.length, 2, 'the merge changed the PR\'s own diff: QA reviews it');
+    assert.equal(e.sent[1].prs[0].prev_sha, 'a1');
+  }
+  // Default check on shas no clone knows: not sure, so not skipped.
+  const e = setup([pr(1, 'a1')]);
+  await e.run();
+  e.list([pr(1, 'a2')]);
+  e.compares.set(cmp('a1', 'a2'), { total_commits: 1, commits: [{ ...merge(), sha: 'm1' }] });
+  const r = await runReviewPushWatch(e.db, { gh: async (args: string[]) => {
+    if (args[0] === 'pr') return JSON.stringify([pr(1, 'a2')]);
+    if (/commits$/.test(args[1])) return 'p1\nm1';
+    if (/reviews$/.test(args[1])) return '';
+    return JSON.stringify({ total_commits: 1, commits: [{ ...merge(), sha: 'm1' }] });
+  }, send: async (p: PushPayload) => (e.sent.push(p), true), now: () => NOW, config: cfg });
+  assert.equal(r.merged.length, 0);
+  assert.equal(e.sent.length, 2);
+});
+
+test('the push wake tells QA to review only the delta since prev_sha', async () => {
+  const e = setup([pr(1, 'a1')]);
+  await e.run();
+  assert.match(e.sent[0].instruction, /review only the changes since prev_sha/);
+  assert.match(e.sent[0].instruction, /do not re-review the whole PR/);
 });

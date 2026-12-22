@@ -454,3 +454,63 @@ test('ci.infra is not dropped before the feed has loaded (no feed row, or GitHub
     assert.deepEqual([...r.wakes[0].prs].sort(), ['rows-backend#60', 'rows-backend#61']);
   }
 });
+
+// Eric, Dec 21 2026: no duplicate QA dispatch after a push-watch wake, and no QA dispatch for a merge-only head whose own diff is unchanged.
+const reviewDb = () => { const db = open(':memory:'); db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify({ decisions: [], asks: [] })); return db; };
+const logWake = (db: ReturnType<typeof open>, at: string, refs: string[], ok = 1) =>
+  db.prepare('INSERT INTO bot_wake_log (task, bot, at, ok, refs, kind) VALUES (?, ?, ?, ?, ?, ?)').run('review-push-watch', 'qa', at, ok, JSON.stringify(refs), 'act');
+const cardsOf = (db: ReturnType<typeof open>) => JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json).json).decisions as Json[];
+
+test('review coverage: a review-push-watch wake for the new head counts as a dispatch, even when QA already acted on the PR wake target before', async () => {
+  const db = reviewDb();
+  const sent: Json[] = [];
+  const deps = { send: async (p: Json) => (sent.push(p), true), lastCall: () => at(6 * MIN).toISOString(), qaRecords: () => [], drafted: () => new Set<number>() };
+  const url73 = 'https://github.com/ROWSHR/rows-backend/pull/73';
+  await reconcileReviewWork(db, 'rows-backend', [{ number: 73, url: url73, title: 'T', sha: 'a'.repeat(40) }], at(0), { ...deps, lastCall: () => null });
+  assert.equal(sent.length, 1, 'first head: nothing woke QA');
+  // QA acted on that wake: the target is acted, and a later push-watch wake leaves its old woken_at alone.
+  db.prepare("UPDATE wake_targets SET state = 'acted' WHERE item_key = 'pr:rows-backend/73'").run();
+  const head = 'b'.repeat(40);
+  logWake(db, at(5 * MIN).toISOString(), ['#2511@4ca20f8', '#73@bbbbbbb']);
+  await reconcileReviewWork(db, 'rows-backend', [{ number: 73, url: url73, title: 'T', sha: head }], at(5 * MIN + 5000), deps);
+  assert.equal(sent.length, 1, 'push-watch woke QA for this head seconds ago: no second dispatch');
+  // QA ran on the push-watch wake but recorded nothing: after the lease the ledger may hand it over again, as for any unhandled dispatch.
+  await reconcileReviewWork(db, 'rows-backend', [{ number: 73, url: url73, title: 'T', sha: head }], at(5 * MIN + LEASE_MS + REDISPATCH_BACKOFF_MS[0] + MIN), deps);
+  assert.equal(sent.length, 2, 'still unhandled after the lease: re-dispatched once');
+});
+
+test('review coverage: a push-watch wake for another head, or a failed one, is not a dispatch of this head', async () => {
+  const db = reviewDb();
+  const sent: Json[] = [];
+  const deps = { send: async (p: Json) => (sent.push(p), true), lastCall: () => null, qaRecords: () => [], drafted: () => new Set<number>() };
+  logWake(db, at(0).toISOString(), ['#74@ccccccc']);
+  logWake(db, at(0).toISOString(), ['#74@ddddddd'], 0);
+  const r = await reconcileReviewWork(db, 'rows-backend', [{ number: 74, url: 'https://github.com/ROWSHR/rows-backend/pull/74', title: 'T', sha: 'd'.repeat(40) }], at(MIN), deps);
+  assert.deepEqual(r.dispatched, ['review:rows-backend/74']);
+});
+
+test("review coverage: a merge-only head whose own diff is unchanged carries QA's newest record (checked against each sha's own base) and is not dispatched", async () => {
+  const db = reviewDb();
+  const sent: Json[] = [];
+  const old = 'e37097c' + '0'.repeat(33), head = '9455166' + '0'.repeat(33);
+  // Rows grouped by sha come back in sha order: the newest record (e37097c) is not the last row.
+  const records = [{ sha: old, verdict: 'approve', at: '2026-12-21T14:06:19Z' }, { sha: 'e379bab' + '0'.repeat(33), verdict: 'approve', at: '2026-12-18T00:55:15Z' }];
+  const deps = { send: async (p: Json) => (sent.push(p), true), lastCall: () => null, qaRecords: () => records, drafted: () => new Set<number>(),
+    sameEdits: () => false, sameEditsOnBase: (_b: string, o: string) => o === old };
+  const req = (sha: string) => [{ number: 75, url: 'https://github.com/ROWSHR/rows-backend/pull/75', title: 'T', sha }];
+  await reconcileReviewWork(db, 'rows-backend', req(old), at(0), { ...deps, sameEditsOnBase: () => false });
+  const r = await reconcileReviewWork(db, 'rows-backend', req(head), at(10 * MIN), deps);
+  assert.deepEqual(r.dispatched, []);
+  assert.equal(sent.length, 0, 'QA already passed the same own edits: the board puts the ready card to Eric');
+  assert.equal(getWork(db, 'review:rows-backend/75')!.state, 'blocked');
+  assert.equal(cardsOf(db).filter((d) => String(d.id).startsWith('qa-') && String(d.id).includes('75-ready-9455166')).length, 1);
+});
+
+test("review coverage: a merge that changed the PR's own diff (a dropped dev test) is still dispatched", async () => {
+  const db = reviewDb();
+  const sent: Json[] = [];
+  const records = [{ sha: 'e'.repeat(40), verdict: 'request_changes', at: '2026-12-18T15:10:31Z' }];
+  const deps = { send: async (p: Json) => (sent.push(p), true), lastCall: () => null, qaRecords: () => records, drafted: () => new Set<number>(), sameEdits: () => false, sameEditsOnBase: () => false };
+  const r = await reconcileReviewWork(db, 'rows-backend', [{ number: 76, url: 'https://github.com/ROWSHR/rows-backend/pull/76', title: 'T', sha: 'f'.repeat(40) }], at(0), deps);
+  assert.deepEqual(r.dispatched, ['review:rows-backend/76']);
+});

@@ -26,7 +26,7 @@ import { handsOffReason, noteNotReady, notReadyLabelOf, NOT_READY_LABEL_NAME } f
 import { readGithubWrites, syncNotReadyAccess } from './github-writes.ts';
 import { DEDUPE_MS } from './failure-hook.ts';
 import { handedOffAt } from './item-brief.ts';
-import { feedBaseOf, ownEditsSame } from './merge-only-cards.ts';
+import { feedBaseOf, ownEditsSame, ownEditsSameOnBase } from './merge-only-cards.ts';
 import { diagnosisWakeNote, duplicateOf, failureSignature, hitDiagnosis, lookupDiagnosis } from './ci-diagnosis.ts';
 
 // Work ledger: the ONE record of who owns each actionable blocker on a monitored PR until GitHub proves it gone (Eric, Dec 10 2026, t1254u §8–§12).
@@ -1102,11 +1102,13 @@ export type ReviewWorkDeps = {
   sameEdits?: (base: string, oldSha: string, newSha: string) => boolean;
   /** PR numbers with QA's drafted comments still waiting for Eric's approval (src/feed.ts draftedPrKeys). */
   drafted?: () => Set<number>;
+  /** The PR's own edits are the same at two shas, each against the base commit it was built on (default src/merge-only-cards.ts ownEditsSameOnBase; tests stub it). */
+  sameEditsOnBase?: (base: string, oldSha: string, newSha: string) => boolean;
   /** Where a work escalation wakes Grok Bot (default: Grok Bot's own board webhook). */
   grokSend?: GrokSend;
 };
 
-export const REVIEW_INSTRUCTION = `Review requests to Eric that nothing on the board covers yet. For each PR: if you have no review at head_sha, review it now (your criteria, ab qa-record, drafted findings for his approval). No notice or ab say is needed: the board sees your record, drafts and card. ${NOTICE_TAIL}`;
+export const REVIEW_INSTRUCTION = `Review requests to Eric that nothing on the board covers yet. For each PR: if you have no review at head_sha, review it now (your criteria, ab qa-record, drafted findings for his approval). If you already reviewed an earlier commit of the PR, review only the changes since that commit (git diff <your last reviewed sha>..head_sha, plus whether your earlier findings are fixed), not the whole PR again. No notice or ab say is needed: the board sees your record, drafts and card. ${NOTICE_TAIL}`;
 
 /** The board's own review-ready card for a PR QA already passed at its head: written once per head (id qa-<pr>-ready-<sha7>: an answered card is never restored, so a new head is a new card). */
 function raiseReadyCard(db: DatabaseSync, p: { number: number; url: string; title: string; sha: string }, now: Date): { id: string } | { waiting: string } {
@@ -1126,6 +1128,25 @@ function raiseReadyCard(db: DatabaseSync, p: { number: number; url: string; titl
   if (r.ok) return { id };
   if (r.reason === 'invalid') { console.error(`work-ledger: review-ready card ${id} refused: ${r.detail}`); return { waiting: 'ready_card_refused' }; }
   return { waiting: 'eric_final_review' }; // cleared or archived: Eric already dealt with this card
+}
+
+/**
+ * When review-push-watch last woke QA for exactly this head (bot_wake_log refs "#<pr>@<sha7>"), ms, or null. Its wake target cannot tell: a target QA
+ * already acted on keeps its old woken_at (recordWakeTarget leaves acted rows alone), so a push-watch wake for a new head went unseen and the ledger
+ * dispatched QA again as redispatch_unhandled seconds later (#1942 four times on Dec 18 2026, #1963 on Dec 21 2026). Eric, Dec 21 2026.
+ */
+function pushWatchWokeAt(db: DatabaseSync, n: number, sha: string): number | null {
+  if (!sha) return null;
+  const ref = `#${n}@${sha.slice(0, 7)}`;
+  try {
+    const rows = db.prepare("SELECT at, refs FROM bot_wake_log WHERE task = 'review-push-watch' AND ok = 1 AND lower(bot) = 'qa' AND refs LIKE ? ORDER BY at DESC").all(`%"${ref}"%`) as { at: string; refs: string }[];
+    for (const r of rows) {
+      let refs: unknown = [];
+      try { refs = JSON.parse(r.refs); } catch { continue; }
+      if (Array.isArray(refs) && refs.includes(ref) && !Number.isNaN(Date.parse(r.at))) return Date.parse(r.at);
+    }
+  } catch { /* no wake log: nothing to count */ }
+  return null;
 }
 
 export async function reconcileReviewWork(db: DatabaseSync, repo: string, requested: { number: number; url: string; title: string; sha: string }[], now: Date, deps: ReviewWorkDeps = {}): Promise<{ dispatched: string[]; resolved: string[] }> {
@@ -1149,7 +1170,13 @@ export async function reconcileReviewWork(db: DatabaseSync, repo: string, reques
     // Settled for this head: on an escalation card (open, or answered here) or taken by Eric ("I'll handle it"). Only a new head sha (observeWork) reopens it.
     if ((w0.state === 'escalated' && w0.card_id) || handledAtHead(w0)) continue;
     const base = feedBaseOf(db, p.number) ?? 'dev';
-    const { rec, carriedFrom } = qaRecordsAtHead(records(`ROWSHR/${repo}`, p.number), p.sha, (old) => (deps.sameEdits ?? ((b, o, n) => ownEditsSame(b, o, n)))(base, old, p.sha));
+    // The newest record first (qa_reviews rows grouped by sha come back in sha order, not time order), and "same own edits" holds when either check says
+    // so: ownEditsSame merges both shas onto the current base tip, which gives nothing when the old head now conflicts with that tip (#2540 e37097c
+    // vs the merge-only head 9455166, Dec 21 2026: QA was dispatched to find no PR line changed).
+    const mine = [...records(`ROWSHR/${repo}`, p.number)].sort((a, b) => String((a as Json).at ?? '').localeCompare(String((b as Json).at ?? '')));
+    const same = (old: string) => (deps.sameEdits ?? ((b, o, n) => ownEditsSame(b, o, n)))(base, old, p.sha)
+      || (deps.sameEditsOnBase ?? ((b, o, n) => ownEditsSameOnBase(b, o, n)))(base, old, p.sha);
+    const { rec, carriedFrom } = qaRecordsAtHead(mine, p.sha, same);
     if (carriedFrom && detailOf(w0).qa_carried !== p.sha) {
       setWork(db, id, { detail: JSON.stringify({ ...detailOf(w0), qa_carried: p.sha, qa_carried_from: carriedFrom }) }, 'qa_verification_reused', at);
       w0 = getWork(db, id)!;
@@ -1184,9 +1211,11 @@ export async function reconcileReviewWork(db: DatabaseSync, repo: string, reques
     if (waiting) { setWork(db, id, { state: 'waiting', waiting_on: waiting }, waiting, at); continue; }
     const w = getWork(db, id)!;
     const t = targetFacts(db, key, null, now.getTime());
-    const dispatchedAt = [w.dispatched_at ? Date.parse(w.dispatched_at) : null, t.lastWoken].filter((x): x is number => x !== null).reduce<number | null>((m, x) => (m === null || x > m ? x : m), null);
+    // A push-watch wake for this same head counts as a dispatch of this review (see pushWatchWokeAt).
+    const pushWoke = pushWatchWokeAt(db, p.number, p.sha);
+    const dispatchedAt = [w.dispatched_at ? Date.parse(w.dispatched_at) : null, t.lastWoken, pushWoke].filter((x): x is number => x !== null).reduce<number | null>((m, x) => (m === null || x > m ? x : m), null);
     const leaseUntil = Math.max(w.lease_until ? Date.parse(w.lease_until) : 0, dispatchedAt !== null ? dispatchedAt + LEASE_MS : 0) || null;
-    const attempts = Math.max(w.attempts, t.lastWoken !== null ? 1 : 0);
+    const attempts = Math.max(w.attempts, t.lastWoken !== null || pushWoke !== null ? 1 : 0);
     const dec = decideWork({ now: now.getTime(), activeTarget: t.active, dispatchedAt, leaseUntil, lastCall: (deps.lastCall ?? ((b) => lastAbCallAt(b)))('QA'), claudeRunning: false, waitingOn: null, cardOpen: false, attempts,
       nextTryAt: w.next_try_at ? Date.parse(w.next_try_at) : leaseUntil !== null ? leaseUntil + REDISPATCH_BACKOFF_MS[0] : null });
     setWork(db, id, { state: dec.state, waiting_on: dec.waiting_on, attempts }, `${need}:${dec.reason}`, at);

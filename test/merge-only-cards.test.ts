@@ -86,3 +86,36 @@ test('the stale wording says newer when the card was raised on a commit newer th
   assert.deepEqual(cardStale({ ...c, id: 'x' } as any, { stamps: { '#2': pr2Card } }), { stale: true, reason: `Stamped SHA moved to ${pr2Card.slice(0, 9)}` });
   assert.equal(cardStale({ ...c, title: 'Push #2' } as any, { stamps: b.stamps, merge_only: [c.id] }).stale, true);
 });
+
+// Eric, Dec 21 2026: skip QA only when the PR's own diff against its base is truly unchanged, even when the old head now conflicts with the base tip.
+import { ownEditsSame, ownEditsSameOnBase } from '../src/merge-only-cards.ts';
+test("ownEditsSameOnBase: a clean dev merge and a conflict merge that keeps both sides are unchanged; a merge that dropped a dev test, or a later own commit, is changed", () => {
+  const d2 = mkdtempSync(join(tmpdir(), 'merge-only-base-'));
+  const h = (...a: string[]) => execFileSync('git', ['-C', d2, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const c = (file: string, text: string, msg: string) => { writeFileSync(join(d2, file), text); h('add', '-A'); h('commit', '-q', '-m', msg); return h('rev-parse', 'HEAD'); };
+  h('init', '-q', '-b', 'dev'); h('config', 'user.email', 't@example.com'); h('config', 'user.name', 'T');
+  c('model.txt', 'a\nb\nc\n', 'base'); c('home_test.txt', 'budget test\n', 'dev test');
+  h('update-ref', 'refs/remotes/origin/dev', 'HEAD');
+  // PR: own edit.
+  h('checkout', '-q', '-b', 'pr'); const own = c('feature.txt', 'feature\n', 'own edit');
+  // dev adds a line far from the PR edit, then the PR merges dev cleanly.
+  h('checkout', '-q', 'dev'); c('model.txt', 'a\nb\nc\nd\n', 'dev adds');
+  h('checkout', '-q', 'pr'); h('merge', '-q', '--no-edit', 'dev'); const merged = h('rev-parse', 'HEAD');
+  // dev and the PR each add a different line at the same spot (the #2540 EmployeeCompany shape): conflict, resolved keeping both sides.
+  h('checkout', '-q', 'dev'); c('model.txt', 'a\nb\nc\nd\ndev-added\n', 'dev adds a line'); h('update-ref', 'refs/remotes/origin/dev', 'HEAD');
+  h('checkout', '-q', 'pr'); c('model.txt', 'a\nb\nc\nd\npr-added\n', 'pr adds a line'); const beforeConflict = h('rev-parse', 'HEAD');
+  try { h('merge', '-q', '--no-edit', 'dev'); } catch { /* conflict */ }
+  writeFileSync(join(d2, 'model.txt'), 'a\nb\nc\nd\npr-added\ndev-added\n'); h('add', '-A'); h('commit', '-q', '--no-edit'); const keptBoth = h('rev-parse', 'HEAD');
+  clearMergeOnlyCache();
+  assert.equal(ownEditsSameOnBase('dev', own, merged, d2), true, 'clean dev merge: same own edits');
+  assert.equal(ownEditsSameOnBase('dev', beforeConflict, keptBoth, d2), true, 'conflict resolved keeping both sides: same own edits');
+  assert.equal(ownEditsSame('dev', beforeConflict, keptBoth, d2), false, 'ownEditsSame cannot tell: the old head conflicts with the dev tip');
+  // A later merge of dev that drops dev's test.
+  h('checkout', '-q', 'dev'); c('other.txt', 'x\n', 'dev moves on'); h('update-ref', 'refs/remotes/origin/dev', 'HEAD');
+  h('checkout', '-q', 'pr'); h('merge', '-q', '--no-edit', 'dev'); h('rm', '-q', 'home_test.txt'); h('commit', '-q', '--amend', '--no-edit'); const dropped = h('rev-parse', 'HEAD');
+  clearMergeOnlyCache();
+  assert.equal(ownEditsSameOnBase('dev', keptBoth, dropped, d2), false, 'merge dropped a dev test: own diff changed');
+  const later = c('feature.txt', 'feature\nmore\n', 'own change');
+  assert.equal(ownEditsSameOnBase('dev', dropped, later, d2), false);
+  assert.equal(ownEditsSameOnBase('dev', own, 'deadbeef', d2), false, 'unknown commit: not sure');
+});

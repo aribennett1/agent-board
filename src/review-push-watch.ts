@@ -10,6 +10,7 @@ import { reportFailure } from './failure-hook.ts';
 import { liveReviewPrs, openDraftPrs } from './review-stale-drafts.ts';
 import { reconcileReviewWork, type ReviewWorkDeps } from './work-ledger.ts';
 import { draftedPrKeys, qaRecordsOf } from './feed.ts';
+import { ownEditsSame, ownEditsSameOnBase } from './merge-only-cards.ts';
 
 // Wakes QA once per new head SHA on teammate PRs where Eric is asked to review or has reviewed.
 // - Reads only: two gh searches (review-requested, reviewed-by) list the PRs; per changed PR, gh api compare plus the PR's commit list check for a base-merge-only push.
@@ -24,7 +25,7 @@ type Json = Record<string, any>;
 
 export const TASK = 'review-push-watch';
 export { NOTICE_TAIL };
-export const INSTRUCTION = `New commits landed on PRs you are reviewing for Eric. For each PR, re-review the changes since prev_sha (the whole PR if prev_sha is null) and refresh your draft review. A comment listed in hidden_comments is hidden from Eric because its code changed: re-raise it at the new lines and head, or mark it addressed (ab review-status <repo>#<pr> <id> addressed --note "fixed at <sha>"). Never write to GitHub without his OK. ${NOTICE_TAIL}`;
+export const INSTRUCTION = `New commits landed on PRs you are reviewing for Eric. For each PR, review only the changes since prev_sha: read git diff prev_sha..new_sha and check whether your earlier findings on that PR are fixed; do not re-review the whole PR. Only when prev_sha is null (your first look) review the whole PR. Then refresh your draft review. A comment listed in hidden_comments is hidden from Eric because its code changed: re-raise it at the new lines and head, or mark it addressed (ab review-status <repo>#<pr> <id> addressed --note "fixed at <sha>"). Never write to GitHub without his OK. ${NOTICE_TAIL}`;
 
 export type Gh = (args: string[]) => Promise<string>;
 export type PushPr = { number: number; url: string; title: string; prev_sha: string | null; new_sha: string; hidden_comments?: string[] };
@@ -43,7 +44,9 @@ export type PushSend = (payload: PushPayload) => Promise<boolean>;
 export type Hide = (repoName: string, pr: number, sha: string) => Promise<string[]>;
 /** Retires the drafted review of repoName#pr, whose PR is no longer open (src/review-stale-drafts.ts). */
 export type Retire = (repoName: string, pr: number, state: 'merged' | 'closed') => Promise<unknown>;
-export type PushDeps = { gh?: Gh; hide?: Hide; retire?: Retire; send: PushSend; now?: () => Date; config?: ReviewPushConfig; dryRun?: boolean; work?: ReviewWorkDeps | false };
+export type PushDeps = { gh?: Gh; hide?: Hide; retire?: Retire; send: PushSend; now?: () => Date; config?: ReviewPushConfig; dryRun?: boolean; work?: ReviewWorkDeps | false;
+  /** True only when the PR's own edits are known to be the same at prev and new (default: ownEditsSame or ownEditsSameOnBase on the local rows-backend clone). */
+  unchangedEdits?: (base: string, prev: string, next: string) => boolean };
 export type PushResult = { seen: number; requested?: { number: number; url: string; title: string; sha: string }[]; review_work?: { dispatched: string[]; resolved: string[] }; woke: PushPr[]; merged: PushPr[]; reviewed: PushPr[]; retired: { number: number; state: 'merged' | 'closed' }[]; failed: number; delivered: boolean };
 
 const defaultGh: Gh = (args) => ghRun(args, 'review-push-watch', args[0] === 'api' ? 'api compare' : 'pr list');
@@ -180,7 +183,10 @@ async function runPushPass(db: DatabaseSync | null, deps: PushDeps): Promise<Pus
     if (prev) {
       try {
         const cmp = JSON.parse(await gh(['api', `repos/${cfg.repo}/compare/${prev}...${c.sha}`]));
-        if (isBaseMergeOnly(cmp, c.base, await prCommitShas(gh, cfg, c.number)) && !hidden.length) { result.merged.push(entry); continue; }
+        // Commit messages alone are not enough: a "Merge dev" can drop a dev change (#1942 7a6e280d6a deleted dev's HomeControllerTest query-budget
+        // test). Skip only when the PR's own diff against its base is also known to be unchanged (Eric, Dec 21 2026).
+        const unchanged = deps.unchangedEdits ?? ((b, o, n) => ownEditsSame(b, o, n) || ownEditsSameOnBase(b, o, n));
+        if (isBaseMergeOnly(cmp, c.base, await prCommitShas(gh, cfg, c.number)) && !hidden.length && unchanged(c.base, prev, c.sha)) { result.merged.push(entry); continue; }
       } catch (e) {
         result.failed++;
         console.error(`review-push-watch: compare failed for #${c.number}, treating as a real push: ${errText(e)}`);

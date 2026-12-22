@@ -72,6 +72,48 @@ export function ownEditsSame(base: string, oldSha: string, newSha: string, repo:
   return a !== null && a === b;
 }
 
+/**
+ * The PR's own edits at `sha` against the base it was built on: the added and removed lines of diff(merge-base(origin/<base>, sha), sha), each with its
+ * file, trimmed and sorted. Unlike ownLines this never merges the current base tip in, so an old head that now conflicts with the tip still has a
+ * signature. Null when git can't say.
+ */
+function baseLines(repo: string, base: string, sha: string): string | null {
+  const commit = resolve(repo, sha);
+  const tip = resolve(repo, 'refs/remotes/origin/' + base) ?? resolve(repo, base);
+  if (!commit || !tip) return null;
+  const key = 'baselines|' + repo + '|' + tip + '|' + commit;
+  const hit = cache.get(key);
+  if (hit !== undefined) return hit;
+  let sig: string | null = null;
+  const mb = git(repo, ['merge-base', tip, commit])?.trim();
+  const diff = mb ? git(repo, ['diff', '--no-color', '--no-ext-diff', mb, commit]) : null;
+  if (diff !== null) {
+    let file = '';
+    const own: string[] = [];
+    for (const l of diff.split('\n')) {
+      if (l.startsWith('diff --git ')) { file = l; continue; }
+      if (/^(\+\+\+|---) /.test(l) || !/^[+-]/.test(l)) continue;
+      own.push(file + '\t' + l.replace(/\s+$/, ''));
+    }
+    sig = createHash('sha1').update(own.sort().join('\n')).digest('hex');
+  }
+  cache.set(key, sig);
+  return sig;
+}
+
+/**
+ * The PR's own edits are the same at oldSha and newSha, each measured against the base commit it was built on (Eric, Dec 21 2026: no QA review of a
+ * merge-only head, but only when the PR's own diff is truly unchanged). Catches a merge that dropped a base change: #1942's "Merge dev" 7a6e280d6a
+ * deleted dev's HomeControllerTest query-budget test, so its own diff differs from edc33e6's. Holds where ownEditsSame can't tell: #2540 e37097c now
+ * conflicts with the dev tip, so merging it onto the tip gave no signature, while its own diff equals 9455166's (a dev merge that kept both sides).
+ * False whenever git can't say (unknown commit, no repo): unchanged only when sure.
+ */
+export function ownEditsSameOnBase(base: string, oldSha: string, newSha: string, repo: string = process.env.ROWS_BACKEND_DIR || DEFAULT_REPO_DIR): boolean {
+  if (!base || !oldSha || !newSha || /[\s^~:]/.test(base)) return false;
+  const a = baseLines(repo, base, oldSha), b = baseLines(repo, base, newSha);
+  return a !== null && a === b;
+}
+
 /** The base branch the feed shows for a rows-backend PR, or null. */
 export const feedBaseOf = (db: DatabaseSync, n: number): string | null => feedPrs(db).get(n)?.base ?? null;
 
