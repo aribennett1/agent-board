@@ -174,3 +174,16 @@ test('pr-watch: missing_approvals while the ready steps just finished does not w
   const kinds = sent.flatMap((p) => (p.prs ?? []).flatMap((g) => g.events.map((x) => x.kind)));
   assert.deepEqual(kinds, ['missing_approvals'], 'still missing after the grace: wakes');
 });
+
+test('pr-watch: a gate comment left over from an older head never wakes Engineer for missing approvals', async () => {
+  const db = open(':memory:');
+  const sent: PrWatchPayload[] = [];
+  let data = prData(2648, 'aaaaaaa1', 'aaaaaaa');
+  const deps = { listPrs: async () => [{ repo: 'rows-backend', number: 2648 }], prData: () => data };
+  const pass = (ms: number) => quiet(() => runPrWatch(db, new Date(T0 + ms), async (p) => (sent.push(p), true), deps));
+  await pass(0); // seeding
+  data = prData(2648, 'd69141db63cf', 'aaaaaaa'); // pushed; the gate has not re-run yet
+  await pass(5 * MIN);
+  await pass(20 * MIN);
+  assert.equal(sent.length, 0);
+});
