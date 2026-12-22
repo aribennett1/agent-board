@@ -1128,6 +1128,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (CHECK_ONLY) args.splice(args.indexOf("--check"), 1);
   const raisedByFlag = flag(args, "--bot");
   const videoFlag = flag(args, "--video");
+  // --changed / --force-card: Planner says the plan changed or needs Eric's call, so a generic plan card is raised normally (src/plan-autoroute.ts).
+  const planChanged = ["--changed", "--force-card"].map((f) => args.includes(f) && (args.splice(args.indexOf(f), 1), true)).some(Boolean);
   if (raisedByFlag !== undefined && !BOARD_BOTS.has(raisedByFlag)) dieRefuse(2, cmdName + ": --bot must be Planner, QA, Engineer, dr eggbot or Grok Bot", "bad_bot");
   if (videoFlag !== undefined && !nonBlank(videoFlag)) dieRefuse(2, cmdName + ": --video needs a path to an .mp4 file", "bad_video");
   const jsonInput = args[0] && String(args[0]).trim().startsWith("{");
@@ -1169,6 +1171,24 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   }
   if (CHECK_ONLY) { console.log(JSON.stringify({ ok: true, check: true, id: d.id, note: "passes the raise rules; nothing written. Run the same command without --check to post." })); process.exit(0); }
   await requireSameLiveDb(load(true).b);
+  // Generic Planner plan card on a ticket whose intake Eric approved: no card, straight to QA (src/plan-autoroute.ts).
+  if (cmdName === "raise") {
+    const { planAutoRouteCheck, autoRoutePlanToQa } = await import("../src/plan-autoroute.ts");
+    const rc = planAutoRouteCheck(sql(), d, { changed: planChanged });
+    if (rc.route) {
+      lock();
+      // An earlier copy of this plan card still open on his board comes down too (no tombstone, so the id can be raised later with --changed).
+      { const f = load(); const k = (f.b.decisions ?? []).findIndex((x) => x.id === d.id);
+        if (k >= 0 && !f.b.decisions[k].answer) { f.b.decisions.splice(k, 1); save(f, f.b); log({ op: "plan_autoroute_removed", id: d.id }); } }
+      if (videoFlag !== undefined) d.video = videoFlag;
+      const res = await autoRoutePlanToQa(sql(), d, rc);
+      unlock?.();
+      log({ op: "plan_autoroute", id: d.id, ticket: res.ticket, intake: res.intake, qa_wake: res.qa_wake });
+      console.error("raise: " + d.id + " was not raised: Eric already approved the approach on " + res.intake + ", so the plan went straight to QA (QA wake: " + res.qa_wake + "). Nothing is on Eric's board for it. If the plan changed or needs his call, raise it again with --changed.");
+      console.log(JSON.stringify({ ok: true, routed_to_qa: true, card_raised: false, id: d.id, ...res }));
+      process.exit(0);
+    }
+  }
   lock();
   const wrote = writeRaise(boardIO(), d, { cmd: cmdName, video: videoFlag !== undefined ? (id) => copyReplyVideo(videoFlag, id, cmdName) : undefined });
   if (!wrote.ok) dieRefuse(wrote.code, wrote.msg, wrote.rule);
@@ -2802,7 +2822,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   refuseRepeatOk("build", built.card);
   if (CHECK_ONLY && !doRaise) { console.log(JSON.stringify({ ok: true, check: true, id: built.card?.id ?? null, card: built.card, note: "passes the build and raise rules; nothing written. Run the same command without --check to build." }, null, 2)); process.exit(0); }
   if (!doRaise) { console.log(JSON.stringify({ ok: true, card: built.card }, null, 2)); process.exit(0); }
-  const r = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "raise", "--bot", bot, ...(CHECK_ONLY ? ["--check"] : [])], { input: JSON.stringify(built.card), stdio: ["pipe", "inherit", "inherit"], env: process.env });
+  const r = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "raise", "--bot", bot, ...(CHECK_ONLY ? ["--check"] : []), ...args.filter((a) => a === "--changed" || a === "--force-card")], { input: JSON.stringify(built.card), stdio: ["pipe", "inherit", "inherit"], env: process.env });
   process.exit(r.status ?? 1);
 } else if (cmd === "push-card" || cmd === "ready-push") {
   // ab push-card|ready-push --bot <name> --pr N [--repo R] [--worktree <path>] [--base <ref>]: hooks/bin/ci (every skip variable removed) on HEAD of

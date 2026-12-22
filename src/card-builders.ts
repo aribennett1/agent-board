@@ -247,6 +247,7 @@ export const cardContract = (): string[] => [
   '  quoted lines (starting with >) and fenced code blocks do not count toward the context or paragraph limits',
   '  engineer-prc-* cards: quote the reviewer comment as a blockquote (>) and show a code block or a Today: / Proposed: pair',
   "  free pre-flight, no strike and no wake: ab build <kind> --bot <name> ... --check < prose.json   or   ab raise --bot <name> --check '<json>'",
+  '  Planner: a generic plan card (planner-<ticket>-plan, "OK, send to QA then Engineer" + changes) on a ticket whose intake Eric approved is not raised; the board sends the plan straight to QA and exits 0. Add --changed (or --force-card) when the plan changed or needs his call.',
   '  a card id is never blocked: fix the listed errors and raise it again; only the exact same refused payload is refused again (identical_resubmit)',
 ];
 
