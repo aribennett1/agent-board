@@ -18,6 +18,8 @@ export const DAILY_REPORTS: Pick[] = [
   { key: 'context_reads', report: 'context-reads', cols: ['bot', 'reads', 'full_prints', 'unchanged_auto', 'kb_returned'], rows: 8 },
   { key: 'turn_attribution', report: 'turn-attribution', cols: ['dimension', 'key', 'turns', 'usd', 'unchanged_usd', 'legacy_unprompted_usd', 'turns_with_artifacts'], rows: 40 },
   { key: 'avoidable_spend', report: 'avoidable-spend', cols: ['spend_class', 'trigger_source', 'work_category', 'turns', 'usd', 'unchanged_usd', 'duplicates'], rows: 20 },
+  { key: 'billing_deltas', report: 'billing-deltas', cols: ['state', 'day', 'counter_usd', 'records_usd', 'attributed_usd', 'gap_usd', 'late_records'], rows: 14 },
+  { key: 'activity_attribution', report: 'activity-attribution', cols: ['activity_class', 'consumption_pool', 'bot', 'turns', 'usd', 'steps', 'context_mtok'], rows: 24 },
   { key: 'cost_per_deliverable', report: 'cost-per-deliverable', cols: ['deliverable', 'kinds', 'turns', 'usd', 'claude_usd', 'videos', 'avoidable_usd'], rows: 12 },
 ];
 const MAX_COLS = 8;

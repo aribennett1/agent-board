@@ -103,6 +103,27 @@ CREATE TABLE IF NOT EXISTS provider_period_usage (
   UNIQUE (provider, account, captured_at)
 );
 
+-- Billing-counter reconciliation (src/billing-reconcile.ts, schema v11): one row per billing cycle and UTC day. counter_delta_cents is
+-- what the on-demand billing counter moved between two snapshots; records_cents what the usage records of that window add up to
+-- (attributed_cents: the part in a known bot session). Separate measures of the same spend, never added together. gap_cents =
+-- counter - records. state: reconciled | pending (records may still arrive) | discrepancy (still apart 48 h after the window).
+CREATE TABLE IF NOT EXISTS provider_billing_deltas (
+  account TEXT NOT NULL DEFAULT '',
+  billing_cycle_start TEXT NOT NULL,
+  day TEXT NOT NULL,
+  from_at TEXT NOT NULL,
+  to_at TEXT NOT NULL,
+  counter_delta_cents REAL NOT NULL,
+  records_cents REAL NOT NULL,
+  attributed_cents REAL NOT NULL,
+  gap_cents REAL NOT NULL,
+  record_count INTEGER NOT NULL,
+  late_records INTEGER NOT NULL,               -- records first seen after the window had closed
+  state TEXT NOT NULL,
+  computed_at TEXT NOT NULL,
+  PRIMARY KEY (account, billing_cycle_start, day)
+);
+
 -- GetGrokBotUsageBreakdown: per day x (source | bot) for the current week only (no history in the API).
 CREATE TABLE IF NOT EXISTS provider_usage_breakdown (
   id INTEGER PRIMARY KEY,

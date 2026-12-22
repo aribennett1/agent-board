@@ -113,6 +113,15 @@ tokens summed over steps) and `context_tokens_peak`. NULL means not known, never
 Usage rows arrive late, so the hourly recompute over the last 3 days fills them in. Invocations that never ran `ab` have no row: report
 `activity-attribution` (51) shows their provider usage as `(no bot turn)`.
 
+## Billing-counter reconciliation (provider_billing_deltas, schema v11)
+
+Three things are stored apart: billing-counter snapshots (`provider_period_usage`), individual usage records
+(`provider_usage_events`, deduplicated per event) and the part of those attributed to bot sessions. `src/billing-reconcile.ts` runs
+after each collector pass and keeps one row per billing cycle and UTC day: counter change, the on-demand records of the same window,
+the attributed part and the gap. Records that arrive late are picked up on the next pass, which moves a row to `reconciled`; a gap over
+50 cents (or 2%) that is still there 48 h after the window is `discrepancy`. Spend before the first snapshot of a cycle is not
+reconciled here (report 20 keeps the cumulative view). Report `billing-deltas` (52), also in the daily summary.
+
 ## Turn attribution (turn_attribution, schema v10; Eric, Dec 21 2026 11:31 PM ET)
 
 What each bot turn was for, what started it and what it produced, so spend splits into productive work, overhead, redundant work and

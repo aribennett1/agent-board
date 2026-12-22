@@ -15,6 +15,7 @@ import { AuthExpired, credPath, loadCredentials } from './cursor-auth.ts';
 import { CursorApiError, dashboardRequest, type RetryOpts } from './cursor-api.ts';
 import { lessonCommitEvents, repeatedMissEvents } from './learning-telemetry.ts';
 import { computeTurnCosts, type TurnCostSummary } from './turn-costs.ts';
+import { reconcileBilling } from './billing-reconcile.ts';
 import { computeTurnAttribution, type AttributionSummary } from './turn-attribution.ts';
 import { recordProvenance } from './provenance.ts';
 import { collectClaudeCode } from './claude-code-usage.ts';
@@ -846,6 +847,10 @@ export async function runPass(what: { quota?: boolean; detail?: boolean; due?: b
       if (sum) out.turnCosts = sum;
       const attr = turnAttribution(c, w);
       if (attr) out.turnAttribution = attr;
+    }
+    // Local only: after new snapshots or (possibly late) records, recompare the billing counter with the records.
+    if (doQuota || doDetail || what.backfillDays) {
+      try { reconcileBilling(c.db, now); } catch (e) { emit({ source: 'collector', kind: 'billing_reconcile', outcome: 'error', work_category: 'ops_maintenance', meta: { error: (e as Error)?.message?.split('\n')[0].slice(0, 200) } }); }
     }
     // Local-only jobs (no API call): config provenance and Claude Code usage metadata, hourly.
     for (const [job, run] of [['provenance', () => recordProvenance(c.db)], ['claude_code', () => collectClaudeCode(c.db)]] as const) {
