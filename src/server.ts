@@ -26,7 +26,7 @@ import { assertUiBuildFresh } from './ui-build-stamp.ts';
 import { join } from 'node:path';
 import { httpTelemetry } from './telemetry-board.ts';
 import { telemetryHealthJson } from './telemetry-reports.ts';
-import { startPoller } from './gh.ts';
+import { invalidateGhReads, startPoller } from './gh.ts';
 import { deriveWakeSummaries, startFlowHeartbeat } from './telemetry-flow.ts';
 import { reconcilePosts } from './post-reconcile.ts';
 import { alertMissingWakeLinks } from './wake-alert.ts';
@@ -130,6 +130,8 @@ export function createApp(db: DatabaseSync, clock: Clock, opts: AppOptions = {})
     if (!b || !event) return c.json({ error: 'bad request' }, 400);
     const delivery = deliveryOf(c.req.header('X-GitHub-Delivery'), b);
     if (!delivery) return c.json({ error: 'no delivery id' }, 400);
+    // Something changed on GitHub: the pollers' next read must not be a cached one, whether or not a task tracks this PR.
+    invalidateGhReads();
     const n = normalizeGithub(event, b);
     const task = typeof n.pr === 'number' ? (db.prepare('SELECT id FROM tasks WHERE pr = ?').get(n.pr) as { id: string } | undefined) : undefined;
     if (!task) return c.json({ ignored: 'no task for this PR' }, 202);

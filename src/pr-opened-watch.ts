@@ -7,7 +7,7 @@ import { loadDbPath, loadReviewPushConfig, type ReviewPushConfig } from './confi
 import { allPosts } from './bot-posts.ts';
 import { boardReviews, qaRecordsOf } from './feed.ts';
 import { reportFailure } from './failure-hook.ts';
-import { errText, ghRun, startPoller } from './gh.ts';
+import { errText, ghRun, openPrListArgs, startPoller } from './gh.ts';
 import { prAuthors } from './pr-authors.ts';
 import { handsOffNow } from './not-ready.ts';
 import { shaCovers } from './pr-status.ts';
@@ -120,7 +120,7 @@ export async function runPrOpenedWatch(db: DatabaseSync | null, deps: OpenedDeps
 
   let open: Json[];
   try {
-    const lists = await Promise.all(prAuthors(repoName).map((a) => gh(['pr', 'list', '--repo', cfg.repo, '--author', a, '--state', 'open', '--limit', String(LIMIT), '--json', 'number,url,title,headRefOid,baseRefName,isDraft,author'])));
+    const lists = await Promise.all(prAuthors(repoName).map((a) => gh(openPrListArgs(cfg.repo, a, LIMIT))));
     open = lists.flatMap((o) => JSON.parse(o) as Json[]).filter((p) => p.headRefOid && Number(p.number) > 0);
     if (lists.some((o) => (JSON.parse(o) as Json[]).length >= LIMIT)) throw new Error(`more than ${LIMIT} open PRs for one author`);
   } catch (e) {

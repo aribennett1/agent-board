@@ -13,7 +13,7 @@ writeFileSync(join(dir, 'gh'), '#!/bin/sh\necho x >> ' + count + '\nsleep 0.2\nc
 chmodSync(join(dir, 'gh'), 0o755);
 process.env.PATH = dir + ':' + process.env.PATH;
 process.env.AB_GH_READ_TTL_MS = '60000';
-const { ghRun, invalidateGhReads, ghReadCacheStats } = await import('../src/gh.ts');
+const { ghRun, invalidateGhReads, ghReadCacheStats, isGhMutation, openPrListArgs } = await import('../src/gh.ts');
 const runs = () => readFileSync(count, 'utf8').split('\n').filter(Boolean).length;
 
 test('gh read cache: concurrent identical reads run gh once, a repeat is a hit, invalidation reads again', async () => {
@@ -30,6 +30,18 @@ test('gh read cache: concurrent identical reads run gh once, a repeat is a hit, 
   assert.equal(runs(), 3);
   const s = ghReadCacheStats();
   assert.ok(s.hits >= 1 && s.deduped >= 1 && s.misses >= 3);
+  // A change arriving while a read is in flight: that reply is returned to its caller but never served to the next one.
+  const slow = ['api', 'repos/o/r/pulls/3'];
+  const first = ghRun(slow, 'pr-watch', 'api');
+  invalidateGhReads();
+  await first;
+  await ghRun(slow, 'pr-watch', 'api');
+  assert.equal(runs(), 5);
+  // A mutation is never served from the cache and clears it.
+  await ghRun(['pr', 'ready', '3'], 'work-ledger', 'pr ready');
+  await ghRun(['pr', 'ready', '3'], 'work-ledger', 'pr ready');
+  await ghRun(slow, 'pr-watch', 'api');
+  assert.equal(runs(), 8);
 });
 
 test('gh read cache: the same failure twice backs off without calling gh; never cached as a success', async () => {
@@ -44,4 +56,12 @@ test('gh read cache: the same failure twice backs off without calling gh; never 
   await assert.rejects(ghRun(args, 'pr-watch', 'api'), /HTTP 404/);
   assert.equal(runs(), before + 3, 'invalidation lifts the backoff');
   rmSync(dir, { recursive: true, force: true });
+});
+
+// Dec 22 2026: one argv for the open-PR list across watchers, mutations never cached, and an invalidation beats a read already in flight.
+test('mutations are recognised and reads are not; the watchers share one open-PR list argv', () => {
+  for (const a of [['pr', 'ready', '1'], ['run', 'rerun', '2'], ['api', '-X', 'DELETE', 'repos/o/r/x'], ['api', '--method=POST', 'x']]) assert.equal(isGhMutation(a), true, a.join(' '));
+  for (const a of [['pr', 'view', '1'], ['pr', 'list'], ['run', 'view', '2'], ['api', 'repos/o/r/pulls'], ['search', 'prs']]) assert.equal(isGhMutation(a), false, a.join(' '));
+  assert.deepEqual(openPrListArgs('o/r', 'a'), openPrListArgs('o/r', 'a', 100));
+  assert.match(openPrListArgs('o/r', 'a').at(-1)!, /isDraft.*statusCheckRollup/);
 });

@@ -72,6 +72,8 @@ export const GH_BACKOFF_MAX_MS = 5 * 60_000;
 const readCache = new Map<string, { at: number; out: string }>();
 const inflight = new Map<string, Promise<string>>();
 const failing = new Map<string, { n: number; err: string; until: number }>();
+// Bumped on every invalidation: a read that was already in flight when something changed must not be cached as fresh.
+let generation = 0;
 const counters = { hits: 0, misses: 0, deduped: 0, backoff_skips: 0, failures: 0, repeat_failures: 0, invalidations: 0 };
 let countersSince = Date.now();
 function flushCounters(force = false): void {
@@ -85,8 +87,19 @@ function flushCounters(force = false): void {
 export function invalidateGhReads(match?: string): void {
   for (const k of [...readCache.keys()]) if (!match || k.includes(match)) readCache.delete(k);
   if (!match) failing.clear();
+  for (const k of [...inflight.keys()]) if (!match || k.includes(match)) inflight.delete(k);
+  generation++;
   counters.invalidations++;
 }
+
+/** A gh call that changes GitHub: it never comes from the cache and it clears it. */
+export const isGhMutation = (args: string[]): boolean =>
+  (args[0] === 'pr' && /^(ready|merge|close|reopen|comment|edit|review|create)$/.test(args[1] ?? '')) || (args[0] === 'run' && /^(rerun|cancel)$/.test(args[1] ?? '')) ||
+  mayWrite(args) || args.some((a, i) => /^(-XDELETE|--method=DELETE)$/i.test(a) || (/^(-X|--method)$/.test(a) && /^DELETE$/i.test(args[i + 1] ?? '')));
+
+/** The open-PR list every watcher asks for: one argv with every field any of them reads, so their reads are the same read. */
+export const openPrListArgs = (repo: string, author: string, limit = 100): string[] =>
+  ['pr', 'list', '--repo', repo, '--author', author, '--state', 'open', '--limit', String(limit), '--json', 'number,url,title,headRefOid,headRefName,baseRefName,isDraft,author,mergeable,statusCheckRollup'];
 /** Test hook: counters and sizes right now. */
 export const ghReadCacheStats = () => ({ ...counters, entries: readCache.size, inflight: inflight.size });
 /** One read through the shared cache: hit, join an identical call in flight, back off a repeated identical failure, else run. */
@@ -102,10 +115,11 @@ async function cachedRead(args: string[], run: () => Promise<string>): Promise<s
   const joined = inflight.get(key);
   if (joined) { counters.deduped++; flushCounters(); return joined; }
   counters.misses++;
-  const p = (async () => {
+  const born = generation;
+  const p: Promise<string> = (async () => {
     try {
       const out = await run();
-      readCache.set(key, { at: Date.now(), out });
+      if (born === generation) readCache.set(key, { at: Date.now(), out });
       failing.delete(key);
       if (readCache.size > 2000) for (const [k, v] of readCache) if (Date.now() - v.at >= ttl) readCache.delete(k);
       return out;
@@ -118,7 +132,7 @@ async function cachedRead(args: string[], run: () => Promise<string>): Promise<s
       // Only a repeat of the same failure backs off; a first failure (or a different one) is retried on the next pass as before.
       failing.set(key, { n, err, until: n >= 2 ? Date.now() + Math.min(GH_BACKOFF_MAX_MS, GH_BACKOFF_BASE_MS * 2 ** (n - 2)) : 0 });
       throw e;
-    } finally { inflight.delete(key); flushCounters(); }
+    } finally { if (born === generation) inflight.delete(key); flushCounters(); }
   })();
   inflight.set(key, p);
   return p;
@@ -126,7 +140,8 @@ async function cachedRead(args: string[], run: () => Promise<string>): Promise<s
 
 /** Runs `gh <args>` and returns stdout. Read-only callers only; shared read cache (cachedRead); retries transient network errors; rejects with the first line of stderr. */
 export async function ghRun(args: string[], caller: string, subcommand: string, maxBuffer?: number): Promise<string> {
-  return cachedRead(args, () => retryTransientRead(async () => {
+  const mutation = isGhMutation(args);
+  const run = () => retryTransientRead(async () => {
     const r = await execGh(args, caller, subcommand, undefined, maxBuffer);
     if (r.err) {
       // A gh run killed by the 60 s timeout, or one that exits with nothing on stderr, says only "Command failed: gh ...":
@@ -142,7 +157,9 @@ export async function ghRun(args: string[], caller: string, subcommand: string, 
     // connection (pr-watch "gh search returned unreadable output" + feed rows-backend#2085, Dec 3 2026 12:36 PM ET).
     if (expectsJson(args) && !parsesAsJson(r.stdout)) throw new Error(`gh ${args.slice(0, 2).join(' ')} returned cut-off output (${Buffer.byteLength(r.stdout)} bytes, unexpected EOF)`);
     return r.stdout;
-  }));
+  });
+  if (!mutation) return cachedRead(args, run);
+  try { return await run(); } finally { invalidateGhReads(); }
 }
 
 /** True when gh prints exactly one JSON document: `--json` lists and `gh api` without --jq/--template/--paginate (unslurped pages are several documents). */

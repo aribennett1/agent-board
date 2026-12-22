@@ -5,7 +5,7 @@ import { makeBotSend, NOTICE_TAIL, wakeBot, type WakeEntry } from './bot-wake.ts
 import { tx } from './board.ts';
 import { loadDbPath, loadReviewPushConfig, type ReviewPushConfig } from './config.ts';
 import { reportFailure } from './failure-hook.ts';
-import { errText, ghRun, startPoller } from './gh.ts';
+import { errText, ghRun, openPrListArgs, startPoller } from './gh.ts';
 import { DEFAULT_BRANCHES } from './my-pr-status.ts';
 import { prAuthors } from './pr-authors.ts';
 import { qaRecordsOf } from './feed.ts';
@@ -106,7 +106,7 @@ export async function runPrReadyWatch(db: DatabaseSync | null, deps: ReadyDeps):
   let openBranches: Set<string>;
   try {
     const base = ['pr', 'list', '--repo', cfg.repo, '--limit'];
-    const lists = await Promise.all(authors.map((a) => gh([...base, String(LIMIT), '--author', a, '--state', 'open', '--json', 'number,url,title,headRefOid,headRefName,baseRefName,isDraft,author,mergeable,statusCheckRollup'])));
+    const lists = await Promise.all(authors.map((a) => gh(openPrListArgs(cfg.repo, a, LIMIT))));
     const all = lists.flatMap((o) => JSON.parse(o) as Json[]).filter((p) => p.headRefOid && Number(p.number) > 0);
     if (lists.some((o) => (JSON.parse(o) as Json[]).length >= LIMIT)) throw new Error(`more than ${LIMIT} open PRs for one author`);
     drafts = all.filter((p) => p.isDraft);

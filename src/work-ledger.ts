@@ -18,7 +18,7 @@ import { qaReadyCard } from './raise-core.ts';
 import { ciState, CI_HOLD_CAP_MS, classifyFailure, contextsOf, failureFingerprint, isActivelyRunning, isCancelled, isPassed, isRunning, runIdOf, supersededCancel } from './ci-checks.ts';
 import { DEFAULT_BRANCHES } from './my-pr-status.ts';
 import { baseWithTip, isConflicting } from './pr-blockers.ts';
-import { errText, ghRun, ghWrite } from './gh.ts';
+import { errText, ghRun, ghWrite, invalidateGhReads } from './gh.ts';
 import { defaultJobs, JOB_MAX_MS, type Job, type JobRunner } from './work-jobs.ts';
 import { addNotReadyLabel, afterReady, removeNotReadyLabel, requestTierReviewers } from './pr-ready-steps.ts';
 import { phpCheckActiveBranches } from './php-check-queue.ts';
@@ -528,6 +528,7 @@ export const defaultRerunRun: NonNullable<PrWorkDeps['rerunRun']> = (repo, runId
 export const defaultRerun: NonNullable<PrWorkDeps['rerun']> = (a) => new Promise((resolve) => {
   execFile(CI_RERUN_CMD(), ['--pr', a.pr.split('#')[1], '--run-id', a.runId, '--branch', a.branch, '--sha', a.sha, '--check', a.check], { timeout: 120_000 }, (err, _out, stderr) => {
     if (err) console.error(`work-ledger: ci-rerun refused ${a.pr} run ${a.runId}: ${String(stderr ?? '').trim().split('\n').slice(-2).join(' ').slice(0, 300)}`);
+    invalidateGhReads();
     resolve(!err);
   });
 });
@@ -631,7 +632,12 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
     const cur = getWork(db, id);
     if (cur) setWork(db, id, { ...patch, detail: JSON.stringify({ ...detailOf(cur), ...extra }) }, reason, at);
   };
-  const jobResult = (job: Job | undefined) => (job && job.sha === sha ? jobs.result(job, now) : null);
+  // A finished job may have pushed (dev-merge, pint-fix): the next GitHub read must be a new one.
+  const jobResult = (job: Job | undefined) => {
+    const r = job && job.sha === sha ? jobs.result(job, now) : null;
+    if (r && r !== 'running') invalidateGhReads();
+    return r;
+  };
   // One run of each script box-wide: pint-fix shares one clone, and merges share dev-merge's run lock (a second would exit busy).
   const otherRunning = (waiting: string, jobField: string, self: string[]) => !!db.prepare(`SELECT 1 FROM work_items WHERE state <> 'resolved' AND waiting_on = ? AND json_extract(detail, ?) > ? AND id NOT IN (${self.map(() => '?').join(',')}) LIMIT 1`)
     .get(waiting, `$.${jobField}.started_at`, new Date(now.getTime() - JOB_MAX_MS).toISOString(), ...self);
