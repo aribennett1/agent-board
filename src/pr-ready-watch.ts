@@ -8,6 +8,8 @@ import { reportFailure } from './failure-hook.ts';
 import { errText, ghRun, startPoller } from './gh.ts';
 import { DEFAULT_BRANCHES } from './my-pr-status.ts';
 import { prAuthors } from './pr-authors.ts';
+import { qaRecordsOf } from './feed.ts';
+import { shaCovers } from './pr-status.ts';
 import { handsOffNow } from './not-ready.ts';
 import { emit } from './telemetry.ts';
 import { TICKET_RE } from './ticket-links.ts';
@@ -66,7 +68,7 @@ export type ReadyPayload = {
   read_more: 'ab context --bot QA';
 };
 export type ReadySend = (payload: ReadyPayload) => Promise<boolean>;
-export type ReadyDeps = { gh?: Gh; send: ReadySend; now?: () => Date; config?: ReviewPushConfig; required?: string[]; dryRun?: boolean };
+export type ReadyDeps = { gh?: Gh; send: ReadySend; now?: () => Date; config?: ReviewPushConfig; required?: string[]; dryRun?: boolean; /** QA's recorded reviews of one PR (default: telemetry.db qa_reviews). */ qaRecords?: (repoFull: string, pr: number) => { sha: string }[] };
 export type ReadyResult = { seen: number; woke: ReadyPr[]; failed: number; delivered: boolean };
 
 const LIMIT = 100;
@@ -148,8 +150,13 @@ export async function runPrReadyWatch(db: DatabaseSync | null, deps: ReadyDeps):
 
   for (const p of drafts) {
     const n = Number(p.number), head = String(p.headRefOid), base = String(p.baseRefName ?? '');
+    // QA already reviewed this head (pass or fail): checks going green adds nothing for QA to do (#2682 at 322deb8, Dec 22 2026: QA failed it at
+    // 18:38Z and was woken again at 19:14Z). A new head is not covered, so it still wakes QA.
+    let reviewed: boolean | undefined;
+    const qaReviewedHead = () => (reviewed ??= (deps.qaRecords ?? qaRecordsOf)(cfg.repo, n).some((r) => shaCovers(r.sha, head)));
     const woke = (reason: ReadyReason, detail: string | null) => {
       if (done.has(`${n}:${head}:${reason}`) || handsOffNow(db, `${repoName}#${n}`, p)) return; // a PR not based on dev wakes nobody; a draft on dev does, label or not (Eric, Dec 17 2026 3:24 PM ET)
+      if (reason === 'checks_green' && qaReviewedHead()) return;
       result.woke.push({ number: n, url: String(p.url), title: String(p.title ?? ''), head_sha: head, base, author: String(p.author?.login ?? ''), mergeable: p.mergeable ?? null, reason, detail });
     };
     const stacked = !!base && !DEFAULT_BRANCHES.has(base);

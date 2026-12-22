@@ -72,11 +72,12 @@ export function githubBlockers(data: Json, repo: string, n: number): Blocker[] {
   if (!data?.isDraft) {
     const g0 = gateOf(data?.comments?.nodes ?? []);
     const g = g0 ? withStale(g0, sha) : null;
-    if (g && !g.met) {
+    // A stale gate comment describes the previous head: it says nothing about this one (#2648 at d69141d, Dec 22 2026, right after a dev merge).
+    // Once the gate re-runs at this head it is judged as usual.
+    if (g && !g.met && !g.stale) {
       const missing = g.items.filter((i) => !i.ok && (i.kind === 'approvals' || i.kind === 'required'));
       if (missing.length && needsMoreReviewers(g, data)) {
-        const stale = g.stale ? GATE_STALE_NOTE : '';
-        out.push({ kind: 'missing_approvals', ext_id: `${sha}:missing_approvals`, snippet: `review gate (Tier ${g.tier}): ${missing.map((i) => i.text.replace(/`/g, '')).join('; ')}${stale}`, url: link, path: null, line: null });
+        out.push({ kind: 'missing_approvals', ext_id: `${sha}:missing_approvals`, snippet: `review gate (Tier ${g.tier}): ${missing.map((i) => i.text.replace(/`/g, '')).join('; ')}`, url: link, path: null, line: null });
       }
     }
   }
@@ -119,4 +120,22 @@ export function stuckDraftOf(db: DatabaseSync, data: Json, repo: string, n: numb
   const sha = String(data?.headRefOid ?? '');
   const days = Math.floor((now.getTime() - updated) / 86_400_000);
   return { kind: 'stuck_draft', ext_id: `${sha}:stuck_draft`, snippet: `draft with no GitHub activity for ${days} day${days === 1 ? '' : 's'}: push it toward ready for review, or raise a card if it needs Eric's call`, url: prUrl(data, repo, n), path: null, line: null };
+}
+
+/**
+ * The board's ready steps (work item `ready:<repo>/<n>`, kind ready_setup) are marking the PR ready and requesting its reviewers, or finished
+ * within READY_SETUP_GRACE_MS: the reviewers it assigns are not on GitHub yet, so a missing_approvals read now is transient (#2678 at 9d48f9c,
+ * Dec 22 2026: fired in the same second ready:rows-backend/2678 resolved, and cleared on the next pass).
+ */
+export const READY_SETUP_GRACE_MS = 10 * 60_000;
+export function readySetupRecent(db: DatabaseSync, repo: string, n: number, now: Date): boolean {
+  let row: { state: string; resolved_at: string | null; updated_at: string } | undefined;
+  try {
+    row = db.prepare("SELECT state, resolved_at, updated_at FROM work_items WHERE id = ? AND kind = 'ready_setup'").get(`ready:${repo}/${n}`) as typeof row;
+  } catch { return false; } // no work_items table yet
+  if (!row) return false;
+  if (['unassigned', 'assigned', 'working', 'waiting'].includes(row.state)) return true; // still setting up; a blocked or escalated one is not
+  if (row.state !== 'resolved' || !row.resolved_at) return false;
+  const done = Date.parse(row.resolved_at);
+  return Number.isFinite(done) && now.getTime() - done < READY_SETUP_GRACE_MS;
 }

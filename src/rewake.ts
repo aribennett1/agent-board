@@ -712,7 +712,20 @@ async function afterBoxPause(db: DatabaseSync, b: Json, pauses: PauseWindow[], n
   // The state file shows a pause ending at "now" until its recovery line is written; a later end within 5 minutes is the same recovery.
   if (recovered > now.getTime() || recovered <= seen + 5 * 60_000) return done;
   const byBot = new Map<string, Target[]>();
+  // A recovery re-wake is for wakes the pause cut off. A wake delivered since the pause began can only have gone out after the box came back
+  // (nothing runs during a pause), so the bot has it fresh: #2682's ci-wait wake at 19:13:42Z, 4s before this sweep on Dec 22 2026, was re-woken
+  // as overdue. A reminder that failed during the pause was not delivered, so its target still gets the recovery re-wake.
+  const pause = pauses.reduce((m, p) => (p.end >= m.end ? p : m), pauses[0]);
+  const deliveredSince = db.prepare(`SELECT 1 FROM bot_wake_log WHERE ok = 1 AND lower(bot) = ? AND at >= ? AND at <= ?
+    UNION ALL SELECT 1 FROM wake_outbox WHERE state IN ('completed', 'coalesced') AND lower(bot) = ? AND completed_at >= ? AND completed_at <= ? LIMIT 1`);
+  const freshAfterPause = (t: Target) => {
+    const w = Date.parse(t.woken_at);
+    if (!(w >= pause.start)) return false;
+    const b = t.bot.toLowerCase(), lo = new Date(w - 5_000).toISOString(), hi = new Date(w + 5_000).toISOString();
+    return !!deliveredSince.get(b, lo, hi, b, lo, hi);
+  };
   for (const t of db.prepare(`SELECT ${TARGET_COLS} FROM wake_targets WHERE state = 'waiting' ORDER BY rowid`).all() as Target[]) {
+    if (freshAfterPause(t)) continue;
     if (pausedBot(db, t.bot) || (!legacyRewake() && ledgerOwned(t.item_key)) || hadLastTry(db, t) || targetHandled(db, b, t)) continue;
     if (!(byBot.get(t.bot) ?? []).some((x) => sameItem(x, t))) byBot.set(t.bot, [...(byBot.get(t.bot) ?? []), t]);
   }

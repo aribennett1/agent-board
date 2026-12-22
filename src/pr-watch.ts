@@ -16,7 +16,7 @@ import { prWatchFound, wakeEvent, wakesAboutToClose } from './telemetry-board.ts
 import { errText, getLastRateRemaining, ghProbe, ghRun, ghWrite, retryTransientRead, startAdaptivePoller, startPoller, TRANSIENT_NET } from './gh.ts';
 import { reportFailure } from './failure-hook.ts';
 import { AUTHOR, TAKEN_OVER_AUTHORS, TAKEN_OVER_REPO } from './pr-authors.ts';
-import { BLOCKER_KINDS, FYI_BLOCKERS, GATE_STALE_NOTE, githubBlockers, isBlockerKind, stuckDraftOf, type BlockerKind } from './pr-blockers.ts';
+import { BLOCKER_KINDS, FYI_BLOCKERS, GATE_STALE_NOTE, githubBlockers, readySetupRecent, isBlockerKind, stuckDraftOf, type BlockerKind } from './pr-blockers.ts';
 import { checkItemKey, checkNameFromKey, itemKey as makeItemKey, unprovableKeys } from './item-keys.ts';
 import { checksRunning, CI_HOLD_CAP_MS, contextsOf, failedAtHead, isPassed } from './ci-checks.ts';
 import { flushDeferredDispatches, reconcilePrWork, workDue, type Due, type PrWorkDeps } from './work-ledger.ts';
@@ -578,7 +578,8 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
     }
     // Merge blockers (conflict, base behind, missing gate approvals, resolved threads with no fix, stuck draft): one event each, keyed per head SHA.
     const sha = String(data.headRefOid ?? '');
-    const blockers = [...githubBlockers(data, ref.repo, ref.number), stuckDraftOf(db, data, ref.repo, ref.number, now)].filter((b): b is NonNullable<typeof b> => !!b);
+    const blockers = [...githubBlockers(data, ref.repo, ref.number), stuckDraftOf(db, data, ref.repo, ref.number, now)].filter((b): b is NonNullable<typeof b> => !!b)
+      .filter((b) => b.kind !== 'missing_approvals' || !readySetupRecent(db, ref.repo, ref.number, now));
     for (const b of blockers) found.push({ kind: b.kind, ext_id: b.ext_id, author: 'board', url: b.url, snippet: b.snippet, path: b.path, line: b.line, outdated: false, sha, bugbot: false, open: false, body: true });
     // A NEW failed check waits while other checks at this head still run (Eric, Dec 10 2026, card grok-ecost-q7: wake Engineer on the final result for the
     // current SHA), so one wake carries every failure of the run instead of one per check. A failure already recorded stays as it was.

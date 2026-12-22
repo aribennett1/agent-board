@@ -448,6 +448,22 @@ function holdWake<P>(db: DatabaseSync, a: WakeAttempt<P>, bot: string, keys: Wak
 type HeldRow = { id: number; idem_key: string; task: string; bot: string; kind: WakeKind | null; refs: string; targets: string | null; payload: string | null; state_keys: string | null };
 
 /**
+ * A held reminder (task rewake) whose items the bot has since acted on: every wake target of its items is no longer waiting. Reminders carry no
+ * targets (track: false), so the items in the payload name them. #2682's reminder 1 of 1 (Dec 22 2026) went out at 19:16:45Z, after Engineer acted.
+ */
+function settledReminder(db: DatabaseSync, r: HeldRow): boolean {
+  if (r.task !== 'rewake' || !r.payload) return false;
+  try {
+    const p = JSON.parse(r.payload) as { items?: { key?: unknown }[]; item_key?: unknown };
+    const keys = [...new Set((Array.isArray(p.items) && p.items.length ? p.items.map((i) => i?.key) : [p.item_key]).filter((k): k is string => typeof k === 'string' && !!k))];
+    if (!keys.length) return false;
+    const waiting = db.prepare("SELECT 1 FROM wake_targets WHERE lower(bot) = ? AND item_key = ? AND state = 'waiting' LIMIT 1");
+    const known = db.prepare('SELECT 1 FROM wake_targets WHERE lower(bot) = ? AND item_key = ? LIMIT 1');
+    return keys.every((k) => !!known.get(r.bot.toLowerCase(), k) && !waiting.get(r.bot.toLowerCase(), k));
+  } catch { return false; }
+}
+
+/**
  * Sends each bot's held wakes once its burst window has ended: one wake as it was, or several as one 'wake.batch' (the union of their items
  * under one header, each original in 'wakes'). A held wake whose refs a later held wake of the same task carries is folded into it (a watcher
  * re-sends its whole pending list). A failed send stays in the outbox as 'failed' for retryFailedWakes. Returns how many webhook calls it made.
@@ -458,7 +474,13 @@ export async function flushHeldWakes(db: DatabaseSync, at: string, opts: { send?
   const win = coalesceMs(), now = Date.parse(at);
   const send = opts.send ?? makeBotSend(db, { envFile: opts.envFile, allowDefaultFor: 'Grok Bot' });
   const byBot = new Map<string, HeldRow[]>();
-  for (const r of rows) byBot.set(r.bot.toLowerCase(), [...(byBot.get(r.bot.toLowerCase()) ?? []), r]);
+  for (const r of rows) {
+    if (settledReminder(db, r)) {
+      db.prepare("UPDATE wake_outbox SET state = 'coalesced', completed_at = ?, updated_at = ?, payload = NULL, last_error = 'dropped: the bot acted on the reminder before it went out' WHERE id = ? AND state = 'held'").run(at, at, r.id);
+      continue;
+    }
+    byBot.set(r.bot.toLowerCase(), [...(byBot.get(r.bot.toLowerCase()) ?? []), r]);
+  }
   let calls = 0;
   for (const [b, list] of byBot) {
     if (pausedBot(db, b) || (win && now - lastDeliveredMs(db, b) < win)) continue;
