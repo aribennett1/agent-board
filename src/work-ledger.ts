@@ -322,7 +322,7 @@ export function automationOp(f: { op: string; item?: string | null; pr?: string 
 
 // ── dispatch and escalation ─────────────────────────────────────────────
 export type WorkSend = (payload: Record<string, any>) => Promise<boolean>;
-export const DISPATCH_INSTRUCTION = `Work the board's scripts could not finish on their own. Each item is a blocker GitHub still shows on one of Eric's PRs. Fix it under the standing OK (hooks/bin/write-approval --standing <kind>) or, if it needs Eric's judgment, re-raise its placeholder card as a question. No notice or ab say is needed: the board checks GitHub and closes the item itself when the blocker is gone. ${NOTICE_TAIL}`;
+export const DISPATCH_INSTRUCTION = `Work the board's scripts could not finish on their own. Each item is a blocker GitHub still shows on one of Eric's PRs. Fix it under the standing OK (hooks/bin/write-approval --standing <kind>; when Claude Code does the fix, launch it with --then standing-push:<kind> so a clean run pushes itself and wakes nobody) or, if it needs Eric's judgment, re-raise its placeholder card as a question. No notice or ab say is needed: the board checks GitHub and closes the item itself when the blocker is gone. ${NOTICE_TAIL}`;
 
 export type Due = { w: WorkItem; entry: WakeEntry; reason: string; /** The pr-watch row this wake covers: marked sent once the wake is accepted, so pr-watch never wakes it a second time. */ pending?: { pr: string; kind: string; ext_id: string } };
 
