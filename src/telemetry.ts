@@ -12,7 +12,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { TICKET_RE } from './ticket-links.ts';
 import { argsShape, flagSet, outputHasher, previousSame } from './telemetry-exec.ts';
 
-export const SCHEMA_VERSION = 10; // v3 to v10 only add tables (v3: bot_turns, qa_reviews, qa_escapes; v4: review_auto_posts; v5: spike_verdicts; v6: review_decisions; v7: qa_findings; v8: bot_turn_costs; v9: config_provenance, claude_code_*; v10: turn_attribution + views turn_spend, turn_trees): the idempotent schema file is the migration
+export const SCHEMA_VERSION = 11; // v11 adds attribution columns (addColumns below) and provider_billing_deltas; v3 to v10 only add tables (v3: bot_turns, qa_reviews, qa_escapes; v4: review_auto_posts; v5: spike_verdicts; v6: review_decisions; v7: qa_findings; v8: bot_turn_costs; v9: config_provenance, claude_code_*; v10: turn_attribution + views turn_spend, turn_trees): the idempotent schema file is the migration
 export const DEFAULT_TELEMETRY_DB = '/workspace/agent-board-data/telemetry.db';
 export const ENV_CORRELATION = 'AB_TELEMETRY_CORRELATION_ID';
 export const ENV_PARENT = 'AB_TELEMETRY_PARENT';
@@ -127,6 +127,10 @@ function openTelemetryDbOnce(path: string): DatabaseSync {
         const v = version(); // re-read under the write lock: another process may have migrated already
         if (v < SCHEMA_VERSION) {
           if (v === 1) migrateV1toV2(db);
+          // v11: existing tables gain columns in place; a table that does not exist yet is created complete by the schema file.
+          addColumns(db, 'bot_turn_costs', ['model TEXT', 'context_peak_tokens INTEGER']);
+          addColumns(db, 'turn_attribution', ['wake_id INTEGER', 'work_item TEXT', 'session_id TEXT', 'activity_class TEXT', 'consumption_pool TEXT',
+            'effective_model_id TEXT', 'inference_steps INTEGER', 'context_tokens INTEGER', 'context_tokens_peak INTEGER', 'missing_attribution TEXT']);
           db.exec(readFileSync(schemaFile(), 'utf8'));
           db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
         }
@@ -157,13 +161,14 @@ function migrateV1toV2(db: DatabaseSync): void {
     else db.exec(`ALTER TABLE ${t} RENAME TO ${t}_v1`);
   }
   db.exec('DROP INDEX IF EXISTS provider_usage_events_at');
-  const addCols = (t: string, cols: string[]) => {
-    const have = new Set((db.prepare(`PRAGMA table_info(${t})`).all() as { name: string }[]).map((c) => c.name));
-    if (!have.size) return;
-    for (const c of cols) if (!have.has(c.split(' ')[0])) db.exec(`ALTER TABLE ${t} ADD COLUMN ${c}`);
-  };
-  addCols('collector_runs', ['duration_ms INTEGER', 'http_calls INTEGER', 'bytes INTEGER', 'rows_revised INTEGER']);
-  addCols('collector_state', ['extra TEXT']);
+  addColumns(db, 'collector_runs', ['duration_ms INTEGER', 'http_calls INTEGER', 'bytes INTEGER', 'rows_revised INTEGER']);
+  addColumns(db, 'collector_state', ['extra TEXT']);
+}
+
+function addColumns(db: DatabaseSync, table: string, cols: string[]): void {
+  const have = new Set((db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name));
+  if (!have.size) return;
+  for (const c of cols) if (!have.has(c.split(' ')[0])) db.exec(`ALTER TABLE ${table} ADD COLUMN ${c}`);
 }
 
 function getConn(): Conn | null {

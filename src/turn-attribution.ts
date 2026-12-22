@@ -17,7 +17,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 
-export const RULES_VERSION = 1;
+export const RULES_VERSION = 2;
 export const TRIGGER_WINDOW_MS = 60 * 60_000;  // a delivery can start a main-session turn up to 60 min later
 export const TRIGGER_RACE_MS = 60_000;         // or be logged up to 60 s after that turn's first ab call (webhook round trip)
 export const CONTINUATION_MS = 5 * 60_000;     // a main-session turn this soon after the same session's previous turn continues it
@@ -28,7 +28,19 @@ const CONTEXT_MS = 24 * 3_600_000;             // turns and deliveries read befo
 export type TriggerSource = 'human' | 'scheduler' | 'webhook' | 'agent' | 'native_grokbot' | 'unknown';
 export type WorkCategory = 'board_dev' | 'product_dev' | 'administrative' | 'other';
 export type Outcome = 'implementation' | 'investigation' | 'verification' | 'waiting' | 'administrative' | 'duplicate' | 'no_op';
-export type Delivery = { at: number; source: TriggerSource; mechanism: string; rank: number; ref: string };
+export type Delivery = { at: number; source: TriggerSource; mechanism: string; rank: number; ref: string; wakeId?: number | null; workItem?: string | null };
+export type ActivityClass = 'productive_local' | 'investigation' | 'external_waiting' | 'redundant' | 'routine_coordination' | 'unattributed';
+export type Pool = 'engineering' | 'video_production' | 'unattributed';
+
+/** What the turn's time went to, from its outcome: only work that made or checked something counts as productive. */
+export function activityClass(o: { outcome: Outcome; basis: string }): ActivityClass {
+  if (o.outcome === 'implementation' || o.outcome === 'verification') return 'productive_local';
+  if (o.outcome === 'investigation') return 'investigation';
+  if (o.outcome === 'duplicate' || o.basis === 'reminder_no_change') return 'redundant';
+  if (o.outcome === 'waiting') return 'external_waiting';
+  if (o.outcome === 'administrative' || o.basis === 'help_or_rules_only') return 'routine_coordination';
+  return 'unattributed';
+}
 type Json = Record<string, any>;
 
 const hash = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 16);
@@ -102,12 +114,12 @@ export type Artifacts = {
 };
 export type TurnFacts = {
   tickets: Map<string, number>; prs: Map<string, number>; cards: Map<string, number>;
-  reads: number; metaReads: number; bookkeeping: number; failedCalls: number; identicalRepeats: number; writes: number;
+  reads: number; metaReads: number; bookkeeping: number; failedCalls: number; identicalRepeats: number; writes: number; videoJobs: number;
   artifacts: Artifacts; claudeCostUsd: number; videoMs: number; productRepo: number; boardRepo: number;
 };
 export function emptyFacts(): TurnFacts {
   return {
-    tickets: new Map(), prs: new Map(), cards: new Map(), reads: 0, metaReads: 0, bookkeeping: 0, failedCalls: 0, identicalRepeats: 0, writes: 0,
+    tickets: new Map(), prs: new Map(), cards: new Map(), reads: 0, metaReads: 0, bookkeeping: 0, failedCalls: 0, identicalRepeats: 0, writes: 0, videoJobs: 0,
     artifacts: { commits: 0, pushes: 0, plans: 0, reviews: 0, review_drafts: 0, videos: 0, claude_runs: 0, claude_files_changed: 0, cards_raised: 0, replies: 0, slack_drafts: 0, php_checks: 0, ci_waits: 0, builds: 0, completions: 0 },
     claudeCostUsd: 0, videoMs: 0, productRepo: 0, boardRepo: 0,
   };
@@ -150,6 +162,7 @@ export function addEvent(f: TurnFacts, e: { source: string; kind: string; outcom
     return;
   }
   const A = f.artifacts;
+  if (kind.startsWith('video.production')) f.videoJobs++;
   if (kind === 'card.attempt' && meta.identical_repeat === true) f.identicalRepeats++;
   else if (kind === 'card.raise' && e.outcome === 'ok') { A.cards_raised++; if (bot === 'Planner' && /-(?:plan|intake)(?:-|$)/.test(String(meta.card_id ?? ''))) A.plans++; }
   else if (kind === 'card.reply') A.replies++;
@@ -214,6 +227,7 @@ type TurnRow = {
   changed_in_turn: number; changed_since_prev_turn: number | null;
   steps: number | null; input_tokens: number | null; output_tokens: number | null; cache_read_tokens: number | null; cache_write_tokens: number | null;
   cost_cents: number | null; first_step_at: string | null; last_step_at: string | null; shared_request: number | null; legacy: string | null;
+  model: string | null; context_peak_tokens: number | null;
 };
 export type AttributionSummary = { since: string; until: string; turns: number; written: number; by_trigger: Record<string, number> };
 
@@ -223,7 +237,7 @@ export function computeTurnAttribution(db: DatabaseSync, opts: { since: string; 
   const now = iso((opts.now ?? Date.now)());
   const lo = iso(ms(opts.since) - CONTEXT_MS), hi = iso(ms(opts.until) + SUBAGENT_PARENT_MS);
   const turns = db.prepare(`SELECT b.id, b.bot, b.session_id, b.invocation_id, b.started_at, b.last_seen_at, b.calls, b.changed_in_turn, b.changed_since_prev_turn,
-      c.steps, c.input_tokens, c.output_tokens, c.cache_read_tokens, c.cache_write_tokens, c.cost_cents, c.first_step_at, c.last_step_at, c.shared_request,
+      c.steps, c.input_tokens, c.output_tokens, c.cache_read_tokens, c.cache_write_tokens, c.cost_cents, c.first_step_at, c.last_step_at, c.shared_request, c.model, c.context_peak_tokens,
       (SELECT outcome FROM events e WHERE e.event_uid = 'turn:' || b.bot || ':' || b.invocation_id) AS legacy
     FROM bot_turns b LEFT JOIN bot_turn_costs c ON c.turn_id = b.id WHERE b.started_at >= ? AND b.started_at < ? ORDER BY b.started_at, b.id`).all(lo, hi) as TurnRow[];
 
@@ -273,13 +287,15 @@ export function computeTurnAttribution(db: DatabaseSync, opts: { since: string; 
     if (!c) continue;
     const b = String(e.bot).toLowerCase();
     const list = deliveries.get(b) ?? [];
-    list.push({ ...c, at: ms(e.occurred_at), ref: e.event_uid });
+    const meta = parse(e.meta); // only the board's wake.delivered event names the outbox row and its work items
+    list.push({ ...c, at: ms(e.occurred_at), ref: e.event_uid, wakeId: Number.isInteger(meta.wake_id) ? meta.wake_id : null, workItem: meta.work_item_ids?.[0] ?? null });
     deliveries.set(b, list);
   }
 
   type Out = {
     t: TurnRow; f: TurnFacts; sk: SessionKind; owner: string | null; start: number; end: number;
-    trig: { source: TriggerSource; mechanism: string; ref: string | null; at: number | null; attribution: string; coalesced: number };
+    trig: { source: TriggerSource; mechanism: string; ref: string | null; at: number | null; attribution: string; coalesced: number; wakeId?: number | null; workItem?: string | null };
+    pool?: Pool;
     parent: number | null; root: number; depth: number; cat: { category: WorkCategory; basis: string }; del: { key: string | null; kind: string | null };
     inherited: number; repeatOf: number | null; repeatKind: string | null; outcome?: { outcome: Outcome; basis: string }; ov: { any: number; sameBot: number; sameTarget: number };
   };
@@ -308,7 +324,8 @@ export function computeTurnAttribution(db: DatabaseSync, opts: { since: string; 
       if (cand.length) {
         for (const d of cand) used.add(d.ref);
         const best = [...cand].sort((a, b) => a.rank - b.rank || b.at - a.at)[0];
-        trig = { source: best.source, mechanism: best.mechanism, ref: best.ref, at: best.at, attribution: 'correlated', coalesced: cand.length };
+        const wake = [best, ...cand.filter((d) => d.rank === best.rank)].find((d) => d.wakeId != null);
+        trig = { source: best.source, mechanism: best.mechanism, ref: best.ref, at: best.at, attribution: 'correlated', coalesced: cand.length, wakeId: wake?.wakeId, workItem: wake?.workItem };
       } else {
         const prevEnd = t.session_id ? lastMainEnd.get(t.session_id) : undefined;
         if (prevEnd !== undefined && start - prevEnd <= CONTINUATION_MS) trig = { source: 'native_grokbot', mechanism: 'session_continuation', ref: null, at: prevEnd, attribution: 'correlated', coalesced: 0 };
@@ -364,14 +381,16 @@ export function computeTurnAttribution(db: DatabaseSync, opts: { since: string; 
   // Root trigger: what started the tree.
   const rootOf = (o: Out) => byId.get(o.root) ?? o;
 
+  // Planner's video jobs are their own pool; a subagent with no video signal of its own stays in its parent's pool (parents come first).
+  for (const o of out) {
+    const video = o.t.bot === 'Planner' && (o.f.videoJobs > 0 || o.f.artifacts.videos > 0 || o.f.videoMs > 0 || o.trig.mechanism === 'worker_result:video');
+    const p = o.parent != null ? byId.get(o.parent) : undefined;
+    o.pool = video ? 'video_production' : p?.pool === 'video_production' ? p.pool : o.cat.category === 'other' ? 'unattributed' : 'engineering';
+  }
+
   const since = ms(opts.since), until = ms(opts.until);
   const rows = out.filter((o) => o.start >= since && o.start < until);
-  const ins = db.prepare(`INSERT INTO turn_attribution (turn_id, bot, session_kind, session_owner, parent_turn_id, root_turn_id, depth,
-      trigger_source, trigger_mechanism, trigger_ref, trigger_at, trigger_lag_ms, trigger_attribution, triggers_coalesced, root_trigger_source, root_trigger_mechanism,
-      legacy_trigger, work_category, category_basis, tickets, prs, cards, deliverable_key, deliverable_kind, refs_inherited,
-      outcome, outcome_basis, artifacts, artifact_total, commits, pushes, plans, reviews, videos, cards_raised, replies, claude_runs, claude_cost_usd, video_ms,
-      overlap_turns, overlap_same_bot, overlap_same_target, duplicate_of_turn_id,
-      started_at, ended_at, duration_ms, steps, tokens, cost_cents, shared_request, changed_in_turn, rules_version, row_sha, computed_at)
+  const ins = db.prepare(`INSERT INTO turn_attribution (${COLS.join(', ')})
     VALUES (${COLS.map(() => '?').join(', ')})
     ON CONFLICT(turn_id) DO UPDATE SET ${COLS.filter((c) => c !== 'turn_id').map((c) => c + ' = excluded.' + c).join(', ')}
     WHERE turn_attribution.row_sha IS NOT excluded.row_sha`);
@@ -382,6 +401,16 @@ export function computeTurnAttribution(db: DatabaseSync, opts: { since: string; 
     for (const o of rows) {
       const t = o.t, r = rootOf(o), A = o.f.artifacts;
       const arr = (m: Map<string, number>) => (m.size ? JSON.stringify([...m.keys()].sort()) : null);
+      const workItem = r.trig.workItem ?? o.del.key;
+      const usage = t.steps ? null : t.shared_request ? 'usage_on_shared_request' : 'usage_not_recorded';
+      const prompt = usage ? null : (t.input_tokens ?? 0) + (t.cache_read_tokens ?? 0) + (t.cache_write_tokens ?? 0);
+      const missing: Record<string, string> = {};
+      if (r.trig.source === 'unknown') missing.trigger = r.trig.mechanism;
+      if (r.trig.wakeId == null) missing.wake_id = r.trig.source === 'unknown' ? 'trigger_unknown' : 'not_a_board_wake';
+      if (!workItem) missing.work_item = 'no_wake_item_ticket_pr_or_card';
+      if (!t.session_id) missing.session_id = 'not_reported';
+      if (usage) missing.usage = usage;
+      else if (!t.model) missing.effective_model_id = 'provider_sent_no_model';
       const vals: (string | number | null)[] = [t.id, t.bot, o.sk, o.owner, o.parent, o.root, o.depth,
         o.trig.source, o.trig.mechanism, o.trig.ref, o.trig.at != null ? iso(o.trig.at) : null, o.trig.at != null ? o.start - o.trig.at : null, o.trig.attribution, o.trig.coalesced,
         r.trig.source, r.trig.mechanism, t.legacy, o.cat.category, o.cat.basis, arr(o.f.tickets), arr(o.f.prs), arr(o.f.cards), o.del.key, o.del.kind, o.inherited,
@@ -389,7 +418,9 @@ export function computeTurnAttribution(db: DatabaseSync, opts: { since: string; 
         A.claude_runs, Math.round(o.f.claudeCostUsd * 10000) / 10000, o.f.videoMs,
         o.ov.any, o.ov.sameBot, o.ov.sameTarget, o.repeatOf,
         t.started_at, iso(o.end), o.end - o.start, t.steps ?? 0,
-        (t.input_tokens ?? 0) + (t.output_tokens ?? 0) + (t.cache_read_tokens ?? 0) + (t.cache_write_tokens ?? 0), t.cost_cents ?? 0, t.shared_request ?? 0, t.changed_in_turn, RULES_VERSION];
+        (t.input_tokens ?? 0) + (t.output_tokens ?? 0) + (t.cache_read_tokens ?? 0) + (t.cache_write_tokens ?? 0), t.cost_cents ?? 0, t.shared_request ?? 0, t.changed_in_turn, RULES_VERSION,
+        r.trig.wakeId ?? null, workItem, t.session_id, activityClass(o.outcome!), o.pool!, usage ? null : t.model, usage ? null : t.steps, prompt, usage ? null : t.context_peak_tokens,
+        Object.keys(missing).length ? JSON.stringify(missing) : null];
       const sha = hash(JSON.stringify(vals));
       const res = ins.run(...vals, sha, now);
       written += Number(res.changes);
@@ -408,4 +439,6 @@ export const COLS = ['turn_id', 'bot', 'session_kind', 'session_owner', 'parent_
   'legacy_trigger', 'work_category', 'category_basis', 'tickets', 'prs', 'cards', 'deliverable_key', 'deliverable_kind', 'refs_inherited',
   'outcome', 'outcome_basis', 'artifacts', 'artifact_total', 'commits', 'pushes', 'plans', 'reviews', 'videos', 'cards_raised', 'replies', 'claude_runs', 'claude_cost_usd', 'video_ms',
   'overlap_turns', 'overlap_same_bot', 'overlap_same_target', 'duplicate_of_turn_id',
-  'started_at', 'ended_at', 'duration_ms', 'steps', 'tokens', 'cost_cents', 'shared_request', 'changed_in_turn', 'rules_version', 'row_sha', 'computed_at'];
+  'started_at', 'ended_at', 'duration_ms', 'steps', 'tokens', 'cost_cents', 'shared_request', 'changed_in_turn', 'rules_version',
+  'wake_id', 'work_item', 'session_id', 'activity_class', 'consumption_pool', 'effective_model_id', 'inference_steps', 'context_tokens', 'context_tokens_peak', 'missing_attribution',
+  'row_sha', 'computed_at'];

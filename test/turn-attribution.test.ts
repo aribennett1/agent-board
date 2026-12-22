@@ -169,6 +169,43 @@ test('artifacts, Claude Code runs by launch id, concurrent duplicates, overlap c
   assert.equal(run().written, 0, 'unchanged rows are not rewritten (the export re-emits only changed rows)');
 });
 
+test('each invocation names its wake, work item, session, activity, model and context, or says what is missing', () => {
+  const t = turn('Engineer', '<eng-main>', '<inv-w>', 100, 102);
+  ev({ source: 'flow', kind: 'wake.delivered', outcome: 'delivered', bot: 'Engineer', min: 99.5, meta: { task: 'pr-watch', wake_id: 7, work_item_ids: ['ci:rows-backend#12'] } });
+  ev({ source: 'ab_cli', kind: 'ab.context', outcome: 'ok', bot: 'Engineer', inv: '<inv-w>', min: 101, pr: 'rows-backend#12' });
+  db.prepare("UPDATE bot_turn_costs SET model = '<model-a>', context_peak_tokens = 90 WHERE turn_id = ?").run(t);
+  const v = turn('Planner', '<plan-main>', '<inv-v>', 200, 204);
+  ev({ source: 'subprocess', kind: 'video.production.start', bot: 'Planner', inv: '<inv-v>', min: 201 });
+  const sub = turn('Planner', 'sand-subagent-v', '<inv-vs>', 202, 203);
+  const bare = turn('QA', '<qa-x>', '<inv-bare>', 400, 401);
+  db.prepare('UPDATE bot_turn_costs SET steps = 0 WHERE turn_id = ?').run(bare);
+  run();
+  const r = row(t);
+  assert.deepEqual([r.wake_id, r.work_item, r.session_id, r.activity_class, r.consumption_pool, r.effective_model_id, r.inference_steps, r.context_tokens, r.context_tokens_peak, r.missing_attribution],
+    [7, 'ci:rows-backend#12', '<eng-main>', 'investigation', 'engineering', '<model-a>', 3, 110, 90, null]);
+  assert.equal(row(v).consumption_pool, 'video_production');
+  assert.equal(row(sub).consumption_pool, 'video_production');
+  const b = row(bare);
+  assert.deepEqual([b.wake_id, b.work_item, b.activity_class, b.consumption_pool, b.effective_model_id, b.inference_steps, b.context_tokens],
+    [null, null, 'unattributed', 'unattributed', null, null, null]);
+  assert.deepEqual(Object.keys(JSON.parse(b.missing_attribution)).sort(), ['trigger', 'usage', 'wake_id', 'work_item']);
+  assert.ok(runReport(db, 'activity-attribution', SINCE).some((x) => x.consumption_pool === 'video_production' && x.turns === 2));
+});
+
+test('a v10 store gains the v11 columns without losing rows', () => {
+  const t = turn('Engineer', '<eng-main>', '<inv-m>', 100);
+  const path = process.env.TELEMETRY_DB!;
+  run();
+  for (const [table, cols] of [['bot_turn_costs', ['model', 'context_peak_tokens']], ['turn_attribution', ['wake_id', 'work_item', 'session_id', 'activity_class', 'consumption_pool', 'effective_model_id', 'inference_steps', 'context_tokens', 'context_tokens_peak', 'missing_attribution']]] as const)
+    for (const c of cols) db.exec(`ALTER TABLE ${table} DROP COLUMN ${c}`);
+  db.exec("UPDATE turn_attribution SET row_sha = 'v10'; PRAGMA user_version = 10"); // a real upgrade also bumps RULES_VERSION, so old rows are recomputed
+  db.close(); closeTelemetry(); _resetTelemetryForTests();
+  db = openCollectorDb(path);
+  assert.equal(row(t).activity_class, null);
+  run();
+  assert.equal(row(t).session_id, '<eng-main>');
+});
+
 test('reports and the collector pass', async () => {
   const t = turn('Engineer', '<eng-main>', '<inv-r>', 300, 301, { cents: 40, legacy: 'unprompted' });
   ev({ source: 'webhook', kind: 'deliver.pr.watch', outcome: 'delivered', bot: 'Engineer', min: 299.5, meta: {} });

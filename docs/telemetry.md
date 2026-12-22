@@ -101,6 +101,18 @@ with `bin/usage-collect.mjs --turn-costs <sinceISO> [untilISO]`. Read it with `b
   session_cents, assigned_cents, all_cents).
 
 
+## Invocation attribution (schema v11; Dec 22 2026 audit)
+
+Each `turn_attribution` row (one per bot invocation that ran an `ab` command) also names `wake_id` (the board.db wake_outbox row from
+the `wake.delivered` event that started the tree), `work_item` (that wake's work item, else `deliverable_key`), `session_id`,
+`activity_class` (from the outcome: implementation and verification -> `productive_local`; `investigation`; a CI wait ->
+`external_waiting`; a repeat or a reminder that found nothing -> `redundant`; bookkeeping -> `routine_coordination`; nothing observed ->
+`unattributed`), `consumption_pool` (Planner turns with a video job, and their subagents, are `video_production`, apart from
+`engineering`), `effective_model_id` (the model of most of the turn's provider steps), `inference_steps`, `context_tokens` (prompt
+tokens summed over steps) and `context_tokens_peak`. NULL means not known, never a guess; `missing_attribution` says why per field.
+Usage rows arrive late, so the hourly recompute over the last 3 days fills them in. Invocations that never ran `ab` have no row: report
+`activity-attribution` (51) shows their provider usage as `(no bot turn)`.
+
 ## Turn attribution (turn_attribution, schema v10; Eric, Dec 21 2026 11:31 PM ET)
 
 What each bot turn was for, what started it and what it produced, so spend splits into productive work, overhead, redundant work and

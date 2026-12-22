@@ -394,7 +394,9 @@ CREATE TABLE IF NOT EXISTS bot_turn_costs (
   first_step_at TEXT,
   last_step_at TEXT,
   shared_request INTEGER NOT NULL DEFAULT 0 CHECK (shared_request IN (0, 1)),
-  computed_at TEXT NOT NULL
+  computed_at TEXT NOT NULL,
+  model TEXT,                                  -- v11: the model that ran most of the turn's steps
+  context_peak_tokens INTEGER                  -- v11: the largest prompt (input + cache read + cache write) of one step
 );
 CREATE INDEX IF NOT EXISTS bot_turn_costs_bot ON bot_turn_costs(bot);
 
@@ -512,7 +514,18 @@ CREATE TABLE IF NOT EXISTS turn_attribution (
   changed_in_turn INTEGER NOT NULL DEFAULT 0,
   rules_version INTEGER NOT NULL,
   row_sha TEXT NOT NULL,
-  computed_at TEXT NOT NULL
+  computed_at TEXT NOT NULL,
+  -- v11. NULL always means "not known", never a guess; missing_attribution says why, as {field: reason}.
+  wake_id INTEGER,                             -- board.db wake_outbox row of the wake that started the tree
+  work_item TEXT,                              -- that wake's work item, else deliverable_key
+  session_id TEXT,
+  activity_class TEXT,                         -- productive_local | investigation | external_waiting | redundant | routine_coordination | unattributed
+  consumption_pool TEXT,                       -- engineering | video_production | unattributed
+  effective_model_id TEXT,
+  inference_steps INTEGER,
+  context_tokens INTEGER,                      -- prompt tokens summed over steps (input + cache read + cache write)
+  context_tokens_peak INTEGER,
+  missing_attribution TEXT
 );
 CREATE INDEX IF NOT EXISTS turn_attribution_started ON turn_attribution(started_at);
 CREATE INDEX IF NOT EXISTS turn_attribution_root ON turn_attribution(root_turn_id);
@@ -550,4 +563,5 @@ INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (6, 'review decis
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (7, 'QA finding survival ledger (qa_findings)');
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (8, 'per-turn token cost (bot_turn_costs)');
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (9, 'execution records: config_provenance, claude_code_files/messages/sessions');
+INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (11, 'invocation attribution (wake, work item, session, activity, pool, model, steps, context), provider billing-counter deltas');
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (10, 'turn attribution: trigger, work category, deliverable, outcome, artifacts, concurrency (turn_attribution, views turn_spend, turn_trees)');

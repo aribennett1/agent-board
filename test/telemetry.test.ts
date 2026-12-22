@@ -316,8 +316,8 @@ test('schema is idempotent and versioned', () => {
   const m = db.prepare('SELECT version FROM schema_migrations').all();
   const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((t) => t.name);
   db.close();
-  assert.equal(v, 10);
-  assert.equal(m.length, 10);
+  assert.equal(v, 11);
+  assert.equal(m.length, 11);
   for (const t of ['events', 'provider_revisions', 'provider_quota_snapshots', 'provider_usage_breakdown', 'provider_usage_events', 'provider_aggregated_usage', 'provider_period_usage', 'collector_runs', 'collector_state', 'telemetry_health', 'bot_turns', 'qa_reviews', 'qa_escapes', 'review_auto_posts', 'qa_findings']) assert.ok(tables.includes(t), t);
 });
 
@@ -389,7 +389,7 @@ test('a v2 telemetry DB migrates to the current version in place and keeps its e
   const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((t) => t.name);
   const v = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
   db.close();
-  assert.equal(v, 10);
+  assert.equal(v, 11);
   for (const t of ['bot_turns', 'qa_reviews', 'qa_escapes', 'review_auto_posts', 'review_decisions', 'qa_findings', 'bot_turn_costs', 'config_provenance', 'claude_code_sessions', 'turn_attribution']) assert.ok(tables.includes(t), t);
   assert.equal(rows("event_uid = 'keep-1'").length, 1);
 });

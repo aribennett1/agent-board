@@ -19,7 +19,7 @@ export const TAIL_MS = 2 * 60_000;
 export const GAP_MS = 30 * 60_000;
 
 type Call = { t: number; inv: string; bot: string };
-type Step = { id: number; t: number; at: string; conv: string; input: number; output: number; cacheRead: number; cacheWrite: number; cents: number };
+type Step = { id: number; t: number; at: string; conv: string; model: string | null; input: number; output: number; cacheRead: number; cacheWrite: number; cents: number };
 export type TurnCostSummary = { since: string; until: string; turns: number; costed_turns: number; steps: number; steps_assigned: number; session_cents: number; assigned_cents: number; all_cents: number };
 
 const ms = (s: string) => Date.parse(s);
@@ -78,10 +78,10 @@ export function computeTurnCosts(db: DatabaseSync, opts: { since: string; until:
     carrier.set(k, pick.id);
   }
 
-  const steps = (db.prepare('SELECT id, occurred_at, conversation_id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, charged_cents FROM provider_usage_events WHERE occurred_at >= ? AND occurred_at < ?')
-    .all(lo, hi) as any[]).map((r): Step => ({ id: r.id, t: ms(r.occurred_at), at: r.occurred_at, conv: r.conversation_id ?? '', input: r.input_tokens ?? 0, output: r.output_tokens ?? 0, cacheRead: r.cache_read_tokens ?? 0, cacheWrite: r.cache_write_tokens ?? 0, cents: r.charged_cents ?? 0 }));
+  const steps = (db.prepare('SELECT id, occurred_at, conversation_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, charged_cents FROM provider_usage_events WHERE occurred_at >= ? AND occurred_at < ?')
+    .all(lo, hi) as any[]).map((r): Step => ({ id: r.id, t: ms(r.occurred_at), at: r.occurred_at, conv: r.conversation_id ?? '', model: r.model ?? null, input: r.input_tokens ?? 0, output: r.output_tokens ?? 0, cacheRead: r.cache_read_tokens ?? 0, cacheWrite: r.cache_write_tokens ?? 0, cents: r.charged_cents ?? 0 }));
 
-  type Acc = { steps: number; input: number; output: number; cacheRead: number; cacheWrite: number; cents: number; first: string | null; last: string | null };
+  type Acc = { steps: number; input: number; output: number; cacheRead: number; cacheWrite: number; cents: number; first: string | null; last: string | null; peak: number; models: Map<string, number> };
   const acc = new Map<number, Acc>();
   const inWin = (t: number) => t >= ms(since) && t < ms(until);
   let nSteps = 0, nAssigned = 0, sessionCents = 0, assignedCents = 0, allCents = 0;
@@ -95,7 +95,9 @@ export function computeTurnCosts(db: DatabaseSync, opts: { since: string; until:
     const id = inv === null ? undefined : carrier.get(`${s.conv}\0${inv}`);
     if (id === undefined) continue;
     if (counts) { nAssigned++; assignedCents += s.cents; }
-    const a = acc.get(id) ?? { steps: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cents: 0, first: null, last: null };
+    const a = acc.get(id) ?? { steps: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cents: 0, first: null, last: null, peak: 0, models: new Map<string, number>() };
+    a.peak = Math.max(a.peak, s.input + s.cacheRead + s.cacheWrite);
+    if (s.model) a.models.set(s.model, (a.models.get(s.model) ?? 0) + 1);
     a.steps++; a.input += s.input; a.output += s.output; a.cacheRead += s.cacheRead; a.cacheWrite += s.cacheWrite; a.cents += s.cents;
     if (!a.first || s.at < a.first) a.first = s.at;
     if (!a.last || s.at > a.last) a.last = s.at;
@@ -111,18 +113,19 @@ export function computeTurnCosts(db: DatabaseSync, opts: { since: string; until:
     db.prepare(`DELETE FROM bot_turn_costs WHERE turn_id IN (SELECT id FROM bot_turns WHERE started_at >= ? AND started_at < ?)
       AND turn_id NOT IN (SELECT value FROM json_each(?))`).run(since, until, JSON.stringify(keep));
     const ins = db.prepare(`INSERT INTO bot_turn_costs (turn_id, bot, session_id, invocation_id, steps, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-      cost_cents, first_step_at, last_step_at, shared_request, computed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      cost_cents, first_step_at, last_step_at, shared_request, computed_at, model, context_peak_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(turn_id) DO UPDATE SET bot = excluded.bot, session_id = excluded.session_id, invocation_id = excluded.invocation_id, steps = excluded.steps,
         input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens, cache_read_tokens = excluded.cache_read_tokens,
         cache_write_tokens = excluded.cache_write_tokens, cost_cents = excluded.cost_cents, first_step_at = excluded.first_step_at,
-        last_step_at = excluded.last_step_at, shared_request = excluded.shared_request, computed_at = excluded.computed_at
-      WHERE (bot, session_id, invocation_id, steps, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_cents, first_step_at, last_step_at, shared_request)
+        last_step_at = excluded.last_step_at, shared_request = excluded.shared_request, computed_at = excluded.computed_at, model = excluded.model, context_peak_tokens = excluded.context_peak_tokens
+      WHERE (bot, session_id, invocation_id, steps, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_cents, first_step_at, last_step_at, shared_request, model, context_peak_tokens)
         IS NOT (excluded.bot, excluded.session_id, excluded.invocation_id, excluded.steps, excluded.input_tokens, excluded.output_tokens, excluded.cache_read_tokens,
-        excluded.cache_write_tokens, excluded.cost_cents, excluded.first_step_at, excluded.last_step_at, excluded.shared_request)`);
+        excluded.cache_write_tokens, excluded.cost_cents, excluded.first_step_at, excluded.last_step_at, excluded.shared_request, excluded.model, excluded.context_peak_tokens)`);
     for (const t of turns) {
       const a = acc.get(t.id);
       ins.run(t.id, t.bot, t.session_id, t.invocation_id, a?.steps ?? 0, a?.input ?? 0, a?.output ?? 0, a?.cacheRead ?? 0, a?.cacheWrite ?? 0,
-        Math.round((a?.cents ?? 0) * 1000) / 1000, a?.first ?? null, a?.last ?? null, carriers.has(t.id) ? 0 : 1, now);
+        Math.round((a?.cents ?? 0) * 1000) / 1000, a?.first ?? null, a?.last ?? null, carriers.has(t.id) ? 0 : 1, now,
+        [...(a?.models ?? [])].sort((x, y) => y[1] - x[1] || x[0].localeCompare(y[0]))[0]?.[0] ?? null, a ? a.peak : null);
     }
     db.exec('COMMIT');
   } catch (e) {
