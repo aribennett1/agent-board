@@ -36,7 +36,9 @@ export function staleContext(board: Pick<Board, "stamps" | "heads"> & { merge_on
   return { stamps: board.stamps, heads: board.heads, merge_only: board.merge_only, card_newer: board.card_newer };
 }
 
-export function isPushCard(d: Pick<Decision, "title" | "question" | "sha">): boolean {
+export function isPushCard(d: Pick<Decision, "title" | "question" | "sha"> & { id?: string }): boolean {
+  // A QA "ready" card asks Eric to look over a PR, never to push; its title carries the PR's title (#2520 "device push token endpoints").
+  if (/^qa-(pr-)?\d+-ready(?:-[0-9a-f]{7,40})?$/i.test(String(d.id ?? ""))) return false;
   return /\bpush\b/i.test(`${d.title ?? ""} ${d.question ?? ""}`);
 }
 

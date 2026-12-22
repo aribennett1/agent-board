@@ -116,14 +116,25 @@ function refreshPosts(db: DatabaseSync, deps: HeldDeps, at: string): void {
   for (const r of openRows(db, 'post')) if (!live.has(r.key)) db.prepare("UPDATE github_held SET state = 'done', updated_at = ? WHERE id = ?").run(at, r.id);
 }
 
-/** Branches with unpushed commits become push rows; pushed (or gone) ones are done. A "Not Ready For Tests" PR is never a held push (no pushes to it). */
+/**
+ * Branches with unpushed commits become push rows; pushed (or gone) ones are done. A "Not Ready For Tests" PR is never a held push (no pushes to it).
+ * While the switch is on nothing holds a push, so a local commit Claude just made on an open PR is not a held push: it used to become a 'held' row and
+ * wake Engineer with push_released seconds later, again after every push (12 wakes Dec 21-22 2026, #2649 x3, #2663 x3, #2652 x2). A row from while
+ * writes were closed stays live while its branch is unpushed, so it is still released.
+ */
 export async function refreshPushes(db: DatabaseSync, deps: HeldDeps, at: string): Promise<void> {
   migrateGithubHeld(db);
   const branches = await deps.listBranches();
+  const switchOn = readGithubWrites(deps.file).on;
+  const openPush = new Set(openRows(db, 'push').map((r) => r.key));
   const live = new Set<string>();
   for (const b of branches) {
     const n = b.notReady ? 0 : deps.unpushed(b.branch) ?? 0;
-    if (n > 0) { live.add('push:' + b.branch); upsert(db, { kind: 'push', key: 'push:' + b.branch, pr: b.pr, label: b.branch + ' (' + n + ' unpushed)' }, at); }
+    if (n <= 0) continue;
+    const key = 'push:' + b.branch;
+    if (switchOn && !openPush.has(key)) continue;
+    live.add(key);
+    upsert(db, { kind: 'push', key, pr: b.pr, label: b.branch + ' (' + n + ' unpushed)' }, at);
   }
   for (const r of openRows(db, 'push')) if (!live.has(r.key)) db.prepare("UPDATE github_held SET state = 'done', updated_at = ? WHERE id = ?").run(at, r.id);
 }

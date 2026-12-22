@@ -43,7 +43,12 @@ test('a push wake that did not go out returns false, so the github_held row is n
   resetGithubHeldState();
   const seen: (string | undefined)[] = [];
   const t = new Date('2026-12-18T15:00:00Z');
-  await githubHeldTick(db, { listBranches: async () => [b], unpushed: () => 1, wakePush: async (_b, _n, rel) => { seen.push(rel); return false; }, file }, t);
+  // Held while writes are closed, then released when they open (while on, a local commit is not a held push).
+  const d = { listBranches: async () => [b], unpushed: () => 1, wakePush: async (_b: BranchInfo, _n: number, rel?: string) => { seen.push(rel); return false; }, file };
+  writeFileSync(file, 'GITHUB_WRITES=off');
+  await githubHeldTick(db, d, new Date('2026-12-18T14:59:00Z'));
+  writeFileSync(file, 'GITHUB_WRITES=on');
+  await githubHeldTick(db, d, t);
   const row = db.prepare("SELECT id, state, updated_at FROM github_held WHERE key = 'push:ericb/ROWS-2-y'").get() as any;
   assert.equal(row.state, 'held');
   assert.deepEqual(seen, [row.id + '@' + row.updated_at]);

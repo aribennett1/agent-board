@@ -769,6 +769,10 @@ export const isPushCard = (d: any) => {
   // Bot-setup cards (no group, or group "bots"/"setup") are about the board itself, never a git push on a PR:
   // "grok-pr-..." ids plus "push them to the board" tripped the sha rule (Grok Bot raise refused, Dec 1 7:50 PM).
   if (isSetupGroup(d.group)) return false;
+  // A QA "ready" card (the board's review-ready card, or QA's own) asks Eric to look over a PR; it never asks for a push. Its title carries the
+  // PR's title, so #2520 "Add employee app device push token endpoints" read as a push card and the stamp gate refused it on every pass
+  // (qa-2520-ready-9c8ce2a, review:rows-backend/2520 stuck in ready_card_refused, Dec 21-22 2026).
+  if (QA_READY_ANY.test(String(d.id ?? ""))) return false;
   const text = [d.id, d.title, d.question].filter(Boolean).join(" ");
   if (/\bpush[\s-]+hold\b/i.test(text)) return false;
   return /\bpush(?:ed)?\b/i.test(text) && (/^(?:pr|mypr):/i.test(d.group ?? "") || /#\d+|\bpr\b|\bbranch\b|\bcommit\b|\bpush\s+(?:it|now|this|the|fixes|to)\b/i.test(text));

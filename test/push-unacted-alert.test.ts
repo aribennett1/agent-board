@@ -33,8 +33,11 @@ function setup() {
 const lines = (db: ReturnType<typeof open>) => (db.prepare('SELECT text FROM activity_log WHERE kind = ?').all(PUSH_UNACTED_KIND) as { text: string }[]).map((r) => r.text);
 
 async function release() {
-  setSwitch(true);
+  // A push is held only while writes are closed; the release is the switch turning on (while on, a local commit is not a held push).
+  setSwitch(false);
   const s = setup();
+  await githubHeldTick(s.db, s.d, at(-1));
+  setSwitch(true);
   await githubHeldTick(s.db, s.d, at(0));
   assert.deepEqual(openRows(s.db, 'push').map((r) => r.state), ['woken']);
   return s;
