@@ -100,6 +100,61 @@ with `bin/usage-collect.mjs --turn-costs <sinceISO> [untilISO]`. Read it with `b
   their steps count as unassigned. Coverage of the last run is in `collector_state` endpoint `turn_costs` (`extra.last`:
   session_cents, assigned_cents, all_cents).
 
+
+## Turn attribution (turn_attribution, schema v10; Eric, Dec 21 2026 11:31 PM ET)
+
+What each bot turn was for, what started it and what it produced, so spend splits into productive work, overhead, redundant work and
+avoidable spend, and rolls up per deliverable. Built by `src/turn-attribution.ts` from rows already stored (bot_turns,
+bot_turn_costs, events): no API call, no AI, no new collection. It runs in the collector right after turn costs, over the same
+window (last 3 days, hourly); backfill with `bin/usage-collect.mjs --turn-costs <sinceISO> [untilISO]` (costs, then attribution).
+A recompute rewrites only rows whose values changed (`row_sha`), so the hourly export re-emits a row only when it changed. Reports:
+`turn-attribution` (48), `avoidable-spend` (49), `cost-per-deliverable` (50), also in the daily summary. Views: `turn_spend`
+(adds `spend_class`) and `turn_trees` (a main-session turn plus its subagents as one unit).
+
+- **Session kind.** `main` = the bot's own conversation (agent UUID, profile.json); `subagent` = `sand-subagent-*`;
+  `other_bot_session` = a bot acting under another bot's conversation (ab --bot X from Y's session).
+- **Trigger** (`trigger_source` / `trigger_mechanism`). Main-session turns take the board deliveries logged for that bot (events
+  `webhook` deliver.* / forward.*, `flow` wake.delivered, `wake` rewake / work.dispatch / wake.sent, `script` review_push.wake) from up
+  to 60 min before the turn's first ab call to 60 s after it (a delivery is logged when its webhook call returns, often after the
+  bot started). Each delivery starts at most one turn; several are coalesced and the most specific wins: `human` (forward of a card
+  answer, item message, review answer or sent Slack message, `board_human:*`) > worker results (`webhook`, `worker_result:claude_code |
+  video | php_check`) > outside events (`webhook`, `github:*`, `slack:reply`, `board_wake:<task>`, `board_event:*`) > board timers
+  (`scheduler`, `board_reminder:*`). No delivery: within 5 min of the same session's previous turn -> `native_grokbot`
+  `session_continuation`; within 5 min of the bot's own subagent finishing -> `native_grokbot` `subagent_completion`; else `unknown`
+  `no_board_delivery:chat_or_peer_message` (direct chat and SendToAgent leave no record on the box). Subagent turns are `agent`
+  `subagent_spawn`, linked to the same bot's latest main-session turn that started before them (within 6 h; correlated):
+  `parent_turn_id`, `root_turn_id`, and `root_trigger_*` = what started the tree. `legacy_trigger` keeps the old turn.started outcome.
+- **Why the old outcome said "unprompted".** turn.started counted only board `wake_outbox` rows completed since the bot's previous
+  turn in any session. Subagents never have one; card answers, item messages, worker results, Slack replies and reminders are
+  delivered without an outbox row; and the outbox row can complete after the bot's first ab call. In practice almost every turn was
+  "unprompted"; after attribution only turns with no record on the box (direct chat, peer messages) stay `unknown`.
+- **Work.** `tickets`, `prs`, `cards` (JSON arrays) from the turn's events (ticket / pr columns, card ids in meta and args, card-id
+  conventions such as `planner-rows-7237-*` -> ROWS-7237 and `qa-pr-2450-*` -> rows-backend#2450). `work_category`: dr eggbot or
+  eggbot- / grok-bots- cards -> `board_dev`; any ROWS ticket, rows-backend PR or rows-backend repo -> `product_dev`; only board
+  bookkeeping or reads -> `administrative`; else `other`. (The events column `work_category` follows the caller's cwd, which is
+  agent-board for most bots, so it is not used.) `deliverable_key` = top ticket, else PR, else `card:<id>`; a subagent with none
+  inherits its parent's (`refs_inherited`). `deliverable_kind`: plan, pr, review, video, ticket, card, board_change.
+- **Outcome**, first match wins: `implementation` (commits, pushes, Claude Code file changes, built videos, Planner plan/intake
+  cards, Slack drafts, a build that wrote) > `verification` (QA records or findings, review drafts, php-check jobs) > `duplicate`
+  (artifact-free, and an earlier turn of the same bot from another tree on the same deliverable was running at the same time
+  `concurrent_same_deliverable`, or had the same root trigger mechanism within 60 min with nothing changed `repeat_same_trigger`;
+  also cards that were identical repeats) > `waiting` (CI waits; a reminder turn that changed nothing) > `investigation` (reads on a
+  target, Claude Code runs without changes) > `administrative` (cards, replies, completions, handoffs and other bookkeeping, board
+  reads with no target) > `no_op` (help, rules or schema only, or nothing observed). `spend_class` (view turn_spend, reports):
+  no_op + duplicate = avoidable, waiting = likely_avoidable, administrative = overhead, the rest = productive. "Unchanged state"
+  (`changed_in_turn = 0`) is kept as a column, not an outcome: a turn that changed no board / PR-head / CI state can still commit,
+  review or make a video.
+- **Artifacts** (`artifacts` JSON plus columns): commits (lifecycle.changes_committed), pushes (lifecycle.changes_pushed), plans,
+  reviews (QA records, findings, review drafts), videos (video.production built, `video_ms` = render + TTS + assembly + validate),
+  cards raised, replies, Slack drafts, php-check jobs, CI waits, Claude Code runs (claude_code.run joined by `launch_id` to the turn
+  whose lifecycle.claude_dispatch_requested named it; `claude_cost_usd` is Claude Code's own estimate, never added to cost_cents).
+  Not seen per turn: commits made outside claude-launch / the push hook (board and skills repos; `config_provenance` has them hourly).
+- **Concurrency**: `overlap_turns` (other trees running at the same time), `overlap_same_bot`, `overlap_same_target` (sharing a
+  ticket, PR or card), `duplicate_of_turn_id`. Turns in one tree (parent and its subagents) never count against each other.
+- **Cost**: `cost_cents`, `steps`, `tokens` (input + output + cache) from bot_turn_costs; `duration_ms` = first ab call to the later of
+  the last ab call and the last model step. Provider spend no turn carries (sessions with no ab call nearby) is the `unattributed`
+  row of `avoidable-spend`.
+
 ## Execution records (schema v9)
 
 Every boundary records what ran, on what, and whether it returned anything new, without storing content. Code:

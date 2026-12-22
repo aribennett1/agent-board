@@ -16,6 +16,9 @@ export const DAILY_REPORTS: Pick[] = [
   { key: 'automation', report: 'automation-effectiveness', cols: ['op', 'outcome', 'runs', 'ai_involved', 'escalated', 'recovered'], rows: 12 },
   { key: 'verification', report: 'verification', cols: ['level', 'who', 'step', 'n', 'passed', 'failed', 'reruns_same_files'], rows: 8 },
   { key: 'context_reads', report: 'context-reads', cols: ['bot', 'reads', 'full_prints', 'unchanged_auto', 'kb_returned'], rows: 8 },
+  { key: 'turn_attribution', report: 'turn-attribution', cols: ['dimension', 'key', 'turns', 'usd', 'unchanged_usd', 'legacy_unprompted_usd', 'turns_with_artifacts'], rows: 40 },
+  { key: 'avoidable_spend', report: 'avoidable-spend', cols: ['spend_class', 'trigger_source', 'work_category', 'turns', 'usd', 'unchanged_usd', 'duplicates'], rows: 20 },
+  { key: 'cost_per_deliverable', report: 'cost-per-deliverable', cols: ['deliverable', 'kinds', 'turns', 'usd', 'claude_usd', 'videos', 'avoidable_usd'], rows: 12 },
 ];
 const MAX_COLS = 8;
 

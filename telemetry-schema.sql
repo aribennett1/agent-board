@@ -460,6 +460,87 @@ CREATE TABLE IF NOT EXISTS claude_code_sessions (
   updated_at TEXT NOT NULL
 );
 
+-- Turn attribution (src/turn-attribution.ts, schema v10): one row per bot_turns row, derived deterministically (no AI) from
+-- bot_turns, bot_turn_costs and events. trigger_source: human | scheduler | webhook | agent | native_grokbot | unknown.
+-- work_category: board_dev | product_dev | administrative | other. outcome: implementation | investigation | verification |
+-- waiting | administrative | duplicate | no_op. Subagent turns point at the parent turn that spawned them (root_turn_id is the
+-- tree's top turn), so detached work rolls up. cost_cents copies bot_turn_costs (provider-reported chargedCents, not the bill);
+-- claude_cost_usd is Claude Code's own estimate (never added to cost_cents). Lists (tickets, prs, cards) are JSON arrays of ids.
+-- row_sha: the row's values; a recompute rewrites only changed rows, so the hourly export re-emits a row only when it changed.
+CREATE TABLE IF NOT EXISTS turn_attribution (
+  turn_id INTEGER PRIMARY KEY,                 -- bot_turns.id
+  bot TEXT NOT NULL,
+  session_kind TEXT NOT NULL,                  -- main | subagent | other_bot_session | unknown
+  session_owner TEXT,                          -- bot whose own conversation this is (NULL for subagents)
+  parent_turn_id INTEGER,                      -- subagent: the same bot's main-session turn that spawned it (correlated)
+  root_turn_id INTEGER NOT NULL,
+  depth INTEGER NOT NULL DEFAULT 0,
+  trigger_source TEXT NOT NULL CHECK (trigger_source IN ('human','scheduler','webhook','agent','native_grokbot','unknown')),
+  trigger_mechanism TEXT NOT NULL,             -- board_human:decision.answered, worker_result:claude_code, board_wake:pr-watch, subagent_spawn, ...
+  trigger_ref TEXT,                            -- event_uid of the delivery, or turn:<id>
+  trigger_at TEXT,
+  trigger_lag_ms INTEGER,                      -- turn start - delivery logged (negative: logged after the first ab call)
+  trigger_attribution TEXT NOT NULL,           -- exact | correlated | unknown
+  triggers_coalesced INTEGER NOT NULL DEFAULT 0,
+  root_trigger_source TEXT NOT NULL,
+  root_trigger_mechanism TEXT NOT NULL,
+  legacy_trigger TEXT,                         -- turn.started outcome (woken | unprompted), kept for comparison
+  work_category TEXT NOT NULL CHECK (work_category IN ('board_dev','product_dev','administrative','other')),
+  category_basis TEXT,
+  tickets TEXT, prs TEXT, cards TEXT,
+  deliverable_key TEXT,                        -- ROWS-n | repo#n | card:<id> | board:dr-eggbot
+  deliverable_kind TEXT,                       -- plan | pr | review | video | ticket | card | board_change
+  refs_inherited INTEGER NOT NULL DEFAULT 0,   -- 1: deliverable taken from the parent turn
+  outcome TEXT NOT NULL CHECK (outcome IN ('implementation','investigation','verification','waiting','administrative','duplicate','no_op')),
+  outcome_basis TEXT,
+  artifacts TEXT,                              -- JSON counts: commits, pushes, plans, reviews, review_drafts, videos, claude_runs, ...
+  artifact_total INTEGER NOT NULL DEFAULT 0,
+  commits INTEGER NOT NULL DEFAULT 0, pushes INTEGER NOT NULL DEFAULT 0, plans INTEGER NOT NULL DEFAULT 0, reviews INTEGER NOT NULL DEFAULT 0,
+  videos INTEGER NOT NULL DEFAULT 0, cards_raised INTEGER NOT NULL DEFAULT 0, replies INTEGER NOT NULL DEFAULT 0,
+  claude_runs INTEGER NOT NULL DEFAULT 0, claude_cost_usd REAL NOT NULL DEFAULT 0, video_ms INTEGER NOT NULL DEFAULT 0,
+  overlap_turns INTEGER NOT NULL DEFAULT 0,    -- other turns (outside this turn's tree) running at the same time
+  overlap_same_bot INTEGER NOT NULL DEFAULT 0,
+  overlap_same_target INTEGER NOT NULL DEFAULT 0, -- of those, sharing a ticket, PR or card
+  duplicate_of_turn_id INTEGER,                -- an earlier same-bot turn on the same deliverable this artifact-free turn repeats
+  started_at TEXT NOT NULL,
+  ended_at TEXT,
+  duration_ms INTEGER,
+  steps INTEGER NOT NULL DEFAULT 0,
+  tokens INTEGER NOT NULL DEFAULT 0,
+  cost_cents REAL NOT NULL DEFAULT 0,
+  shared_request INTEGER NOT NULL DEFAULT 0,
+  changed_in_turn INTEGER NOT NULL DEFAULT 0,
+  rules_version INTEGER NOT NULL,
+  row_sha TEXT NOT NULL,
+  computed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS turn_attribution_started ON turn_attribution(started_at);
+CREATE INDEX IF NOT EXISTS turn_attribution_root ON turn_attribution(root_turn_id);
+CREATE INDEX IF NOT EXISTS turn_attribution_deliverable ON turn_attribution(deliverable_key);
+
+-- Spend class per turn: avoidable (no_op, duplicate), likely_avoidable (waiting), overhead (administrative), productive (the rest).
+DROP VIEW IF EXISTS turn_spend;
+CREATE VIEW turn_spend AS
+SELECT a.*,
+  CASE a.outcome WHEN 'no_op' THEN 'avoidable' WHEN 'duplicate' THEN 'avoidable' WHEN 'waiting' THEN 'likely_avoidable'
+    WHEN 'administrative' THEN 'overhead' ELSE 'productive' END AS spend_class,
+  date(datetime(a.started_at, '-5 hours')) AS et_day_approx
+FROM turn_attribution a;
+
+-- A tree (a main-session turn plus every subagent it spawned) as one unit of work: the root's trigger, the first deliverable found
+-- in the tree, and summed cost. Detached Claude Code cost is its own estimate, kept apart from provider cents.
+DROP VIEW IF EXISTS turn_trees;
+CREATE VIEW turn_trees AS
+SELECT r.turn_id AS root_turn_id, r.bot, r.started_at, r.trigger_source, r.trigger_mechanism,
+  coalesce(r.deliverable_key, (SELECT s.deliverable_key FROM turn_attribution s WHERE s.root_turn_id = r.turn_id AND s.deliverable_key IS NOT NULL ORDER BY s.started_at LIMIT 1)) AS deliverable_key,
+  count(a.turn_id) AS turns, sum(a.session_kind = 'subagent') AS subagent_turns,
+  round(sum(a.cost_cents), 3) AS cost_cents, round(sum(CASE WHEN a.session_kind = 'subagent' THEN a.cost_cents ELSE 0 END), 3) AS subagent_cents,
+  sum(a.steps) AS steps, sum(a.tokens) AS tokens, max(a.ended_at) AS ended_at,
+  sum(a.artifact_total) AS artifacts, sum(a.commits) AS commits, sum(a.videos) AS videos, sum(a.claude_runs) AS claude_runs,
+  round(sum(a.claude_cost_usd), 4) AS claude_cost_usd, sum(a.video_ms) AS video_ms
+FROM turn_attribution r JOIN turn_attribution a ON a.root_turn_id = r.turn_id
+WHERE r.turn_id = r.root_turn_id GROUP BY r.turn_id;
+
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (1, 'events, provider datasets, collector state, health');
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (2, 'provider tables from verified schemas: natural keys + revisions; collector run metrics');
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (3, 'bot turns (state changed per turn), QA review criteria and escapes');
@@ -469,3 +550,4 @@ INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (6, 'review decis
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (7, 'QA finding survival ledger (qa_findings)');
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (8, 'per-turn token cost (bot_turn_costs)');
 INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (9, 'execution records: config_provenance, claude_code_files/messages/sessions');
+INSERT OR IGNORE INTO schema_migrations (version, note) VALUES (10, 'turn attribution: trigger, work category, deliverable, outcome, artifacts, concurrency (turn_attribution, views turn_spend, turn_trees)');
