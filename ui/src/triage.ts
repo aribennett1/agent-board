@@ -49,6 +49,9 @@ export function cardStale(d: Decision, ctx: StaleContext = {}): { stale: boolean
   if (d.sha && key && ctx.stamps?.[key] && !sameSha(d.sha, ctx.stamps[key])) {
     // Only merges moved the PR since the card was raised, and the card still has something open for Eric: it stays visible.
     if (ctx.merge_only?.includes(d.id) && !isPushCard(d)) return { stale: false };
+    // Carried by `ab carry-cards` after a push that moved the stamp without settling the card (src/carry-cards.ts): visible while
+    // carried_sha is the current stamp. A later stamp that moves past it hides the card again.
+    if (d.carried_sha && sameSha(d.carried_sha, ctx.stamps[key]) && !isPushCard(d)) return { stale: false };
     const stamp = ctx.stamps[key].slice(0, 9);
     // "Moved to" is wrong when the card was raised on a newer commit than the stamp (#2035 at c91195d06, stamped 0e7a3fcb7).
     if (ctx.card_newer?.includes(d.id)) return { stale: true, reason: `Card is on ${d.sha.slice(0, 9)}, newer than the stamped ${stamp}` };

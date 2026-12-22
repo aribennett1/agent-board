@@ -213,6 +213,10 @@ export type Decision = {
   unblocks?: number;
   // Stamped SHA this card is about (push OKs). Stale when it no longer matches board.stamps / board.heads.
   sha?: string;
+  // Set by `ab carry-cards`: the stamped SHA an open engineer-prc review card was carried to after the stamp moved. Not stale while it matches the stamp.
+  carried_sha?: string;
+  carried_from?: string;
+  carried_at?: string;
   // Ticket or PR grouping key, e.g. "pr:app/206" or "ticket:PROJ-5267".
   group?: string;
   glance?: Glance;

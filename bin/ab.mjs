@@ -2454,6 +2454,29 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const u = save(f, f.b); const live = await waitServed((b) => b.updated_at === u);
   log({ op: "brief", group: brief.group });
   console.log(JSON.stringify({ ok: true, live, group: brief.group }));
+  } else if (cmd === "carry-cards") {
+  // ab carry-cards --pr N --sha <stamped sha> [--dry-run]: open engineer-prc-N-<comment> cards hidden only because the stamp moved
+  // get carried_sha = the stamp, so they stay on Eric's Home (src/carry-cards.ts, cardStale in ui/src/triage.ts).
+  const { carryCards } = await import("../src/carry-cards.ts");
+  const pr = String(flag(args, "--pr") ?? "").replace(/^#/, "");
+  const sha = String(flag(args, "--sha") ?? "");
+  const dry = args.includes("--dry-run");
+  const rest = args.filter((a) => a !== "--dry-run");
+  if (!/^\d+$/.test(pr) || !/^[0-9a-f]{7,40}$/i.test(sha) || rest.length) die(2, "usage: ab carry-cards --pr N --sha <stamped sha> [--dry-run]");
+  if (dry) {
+    const b = load(true).b;
+    const r = carryCards(b, Number(pr), sha.toLowerCase(), (d) => { const t = ericsTurn(d, b); return t.open || (!t.open && (t.held || String(t.why ?? "").startsWith("stale:"))); }, true);
+    console.log(JSON.stringify({ ok: true, dry_run: true, pr: Number(pr), sha, ...r }));
+  } else {
+    lock(); const f = load();
+    const r = carryCards(f.b, Number(pr), sha.toLowerCase(), (d) => { const t = ericsTurn(d, f.b); return t.open || (!t.open && (t.held || String(t.why ?? "").startsWith("stale:"))); });
+    if (!r.carried.length) { console.log(JSON.stringify({ ok: true, pr: Number(pr), sha, ...r, written: false })); }
+    else {
+      const u = save(f, f.b); const live = await waitServed((b) => b.updated_at === u);
+      log({ op: "carry-cards", pr: Number(pr), sha, carried: r.carried.map((c) => c.id) });
+      console.log(JSON.stringify({ ok: true, live, pr: Number(pr), sha, ...r, written: true }));
+    }
+  }
 } else if (cmd === "stamp" || cmd === "heads") {
   const [group, sha] = args;
   if (isBlank(group) || isBlank(sha)) die(2, "usage: ab " + cmd + " <group> <sha>");
@@ -2609,6 +2632,23 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   { const sec = sectionBytes(shownText); cliObserve({ meta: { mode, page, pages: pages.length, reason: full ? reason : null, unchanged: false, requested_rev: since ?? null, returned_rev: rev, identical_in_invocation: prior === rev, section_names: sec.names, section_bytes: sec.bytes, last: last ?? null, clip: clipN ?? null, asks: asksN ?? null, mark: !noMark }, metrics: { returned_bytes: Buffer.byteLength(shownText), full_bytes: Buffer.byteLength(r.text), records_read_keys: r.read_keys.length, records_open_cards: (b.decisions ?? []).filter((d) => isOpen(d, b)).length, ...cardBlockBytes(shownText) } }); }
   // Only what this page showed counts as read: a message on a later page stays NEW.
   if (!noMark) for (const k of r.read_keys) if (pages.length === 1 || shownText.includes(k.startsWith("decision:") ? "• " + k.slice(9) + " " : " " + k)) markRead(k);
+  } else if (cmd === "plans") {
+  // ab plans: plan files -> status/base -> PRs -> open cards (src/plans-report.ts). Read-only.
+  const { buildPlansReport, plansTable, fetchPrs } = await import("../src/plans-report.ts");
+  const plansDir = flag(args, "--plans-dir") ?? process.env.AB_PLANS_DIR ?? "/workspace/plans";
+  const repo = flag(args, "--repo") ?? "ROWSHR/rows-backend";
+  const author = flag(args, "--author") ?? "aribennett1";
+  const prsJson = flag(args, "--prs-json") ?? process.env.AB_PLANS_PRS_JSON;
+  const table = args.includes("--table");
+  const left = args.filter((a) => a !== "--table");
+  if (left.length) die(2, "plans: unknown argument " + JSON.stringify(left[0]) + ". usage: ab plans [--plans-dir <dir>] [--repo R] [--author A] [--prs-json <file>] [--table]");
+  let prs;
+  try { prs = prsJson ? JSON.parse(fs.readFileSync(prsJson, "utf8")) : await fetchPrs(repo, author); } catch (e) { die(5, "plans: cannot read PRs: " + (e && e.message ? e.message : e)); }
+  if (!Array.isArray(prs)) die(2, "plans: PR list must be a JSON array");
+  const b = load(true).b ?? {};
+  const openCards = (b.decisions ?? []).filter((d) => { const t = ericsTurn(d, b); return t.open || (!t.open && (t.held || String(t.why ?? "").startsWith("stale:"))); }).map((d) => ({ id: d.id, group: d.group, card_ref: d.card_ref }));
+  const report = buildPlansReport({ plansDir, prs, openCards });
+  console.log(table ? plansTable(report) : JSON.stringify(report));
 } else if (cmd === "decisions") {
   const many = (name) => args.flatMap((a, i) => (a === name && args[i + 1] !== undefined ? [args[i + 1]] : []));
   const intFlag = (name, min) => { const v = flag(args, name); if (v === undefined) return undefined; const n = Number(v); if (!Number.isInteger(n) || n < min) die(2, "decisions: " + name + " must be a whole number, " + min + " or more"); return n; };
@@ -2906,5 +2946,5 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (args.includes(FULL_FLAG)) printOnce("ab rules --full", rulesMarkdown());
   else printOnce("ab rules", markdownSummary(rulesMarkdown(), "ab rules --full"));
 } else {
-  die(2, "usage: ab raise|build|schema|say|note|assistant|slack-draft|slack-posted|posted|send-error|post-hold|fix-sha|answer|heal-answers|read|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh|undo-pass|push-card|ci-diagnosis|work|ready-push|done|activity|auth|brief|handoff (see header of " + process.argv[1] + ")");
+  die(2, "usage: ab raise|build|schema|say|note|assistant|slack-draft|slack-posted|posted|send-error|post-hold|fix-sha|answer|heal-answers|read|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|plans|carry-cards|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh|undo-pass|push-card|ci-diagnosis|work|ready-push|done|activity|auth|brief|handoff (see header of " + process.argv[1] + ")");
 }
