@@ -12,7 +12,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { TICKET_RE } from './ticket-links.ts';
 import { argsShape, flagSet, outputHasher, previousSame } from './telemetry-exec.ts';
 
-export const SCHEMA_VERSION = 9; // v3 to v9 only add tables (v3: bot_turns, qa_reviews, qa_escapes; v4: review_auto_posts; v5: spike_verdicts; v6: review_decisions; v7: qa_findings; v8: bot_turn_costs; v9: config_provenance, claude_code_*): the idempotent schema file is the migration
+export const SCHEMA_VERSION = 10; // v3 to v10 only add tables (v3: bot_turns, qa_reviews, qa_escapes; v4: review_auto_posts; v5: spike_verdicts; v6: review_decisions; v7: qa_findings; v8: bot_turn_costs; v9: config_provenance, claude_code_*; v10: turn_attribution + views turn_spend, turn_trees): the idempotent schema file is the migration
 export const DEFAULT_TELEMETRY_DB = '/workspace/agent-board-data/telemetry.db';
 export const ENV_CORRELATION = 'AB_TELEMETRY_CORRELATION_ID';
 export const ENV_PARENT = 'AB_TELEMETRY_PARENT';

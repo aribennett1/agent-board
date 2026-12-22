@@ -15,6 +15,7 @@ import { AuthExpired, credPath, loadCredentials } from './cursor-auth.ts';
 import { CursorApiError, dashboardRequest, type RetryOpts } from './cursor-api.ts';
 import { lessonCommitEvents, repeatedMissEvents } from './learning-telemetry.ts';
 import { computeTurnCosts, type TurnCostSummary } from './turn-costs.ts';
+import { computeTurnAttribution, type AttributionSummary } from './turn-attribution.ts';
 import { recordProvenance } from './provenance.ts';
 import { collectClaudeCode } from './claude-code-usage.ts';
 
@@ -741,7 +742,7 @@ export function withLock<T>(fn: () => Promise<T>): Promise<T | null> {
   return fn().finally(() => { try { unlinkSync(p); } catch { /* ignore */ } });
 }
 
-export type PassResult = { ran: string[]; results: RunResult[]; skipped?: string; turnCosts?: TurnCostSummary };
+export type PassResult = { ran: string[]; results: RunResult[]; skipped?: string; turnCosts?: TurnCostSummary; turnAttribution?: AttributionSummary };
 
 /** How far back each hourly pass recomputes per-turn costs: provider rows can arrive hours late (lookback and sweeps). */
 export const TURN_COST_DAYS = 3;
@@ -759,6 +760,23 @@ function turnCosts(c: Ctx, w: { since: string; until: string }): TurnCostSummary
     const msg = (e as Error)?.message?.split('\n')[0].slice(0, 200) ?? 'error';
     putState(c.db, 'turn_costs', { last_attempt_at: now, last_error: msg });
     emit({ source: 'collector', kind: 'turn_costs', outcome: 'error', work_category: 'ops_maintenance', meta: { error: msg } });
+    return null;
+  }
+}
+
+/** Trigger, work, outcome, artifacts and concurrency per turn (turn_attribution), from rows already stored: runs after turn costs over
+ * the same window, so each row carries that pass's cost. The summary goes to collector_state endpoint 'turn_attribution'. */
+function turnAttribution(c: Ctx, w: { since: string; until: string }): AttributionSummary | null {
+  const now = iso(c.now());
+  try {
+    const sum = computeTurnAttribution(c.db, { ...w, owners: (c.deps.agentNames ?? defaultAgentNames)(), now: c.now });
+    putState(c.db, 'turn_attribution', { last_attempt_at: now, last_success_at: now, coverage_start: w.since, coverage_end: w.until, extra: { last: sum } });
+    emit({ source: 'collector', kind: 'turn_attribution', outcome: 'ok', work_category: 'ops_maintenance', value_kind: 'inferred', metrics: { turns: sum.turns, written: sum.written } });
+    return sum;
+  } catch (e) {
+    const msg = (e as Error)?.message?.split('\n')[0].slice(0, 200) ?? 'error';
+    putState(c.db, 'turn_attribution', { last_attempt_at: now, last_error: msg });
+    emit({ source: 'collector', kind: 'turn_attribution', outcome: 'error', work_category: 'ops_maintenance', meta: { error: msg } });
     return null;
   }
 }
@@ -826,6 +844,8 @@ export async function runPass(what: { quota?: boolean; detail?: boolean; due?: b
       const w = what.turnCosts ?? { since: iso(now - TURN_COST_DAYS * DAY), until: iso(now) };
       const sum = turnCosts(c, w);
       if (sum) out.turnCosts = sum;
+      const attr = turnAttribution(c, w);
+      if (attr) out.turnAttribution = attr;
     }
     // Local-only jobs (no API call): config provenance and Claude Code usage metadata, hourly.
     for (const [job, run] of [['provenance', () => recordProvenance(c.db)], ['claude_code', () => collectClaudeCode(c.db)]] as const) {

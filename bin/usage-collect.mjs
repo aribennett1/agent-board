@@ -7,7 +7,7 @@
 //   --backfill <days>            usage events + daily aggregates for the last <days> days
 //   --import-csv <file>          dashboard usage CSV export (fallback when the API is unavailable)
 //   --health                     print collector health JSON (read-only)
-//   --turn-costs <since> [until] recompute per-turn costs (bot_turn_costs) for turns started in [since, until), ISO
+//   --turn-costs <since> [until] recompute per-turn costs (bot_turn_costs), then turn attribution (turn_attribution), for turns started in [since, until), ISO
 //                                times, until defaults to now; local SQL only, no API call (the hourly pass does 3 days)
 // Prints one summary line per endpoint (counts and outcomes only; never tokens or response bodies). Exit 0 unless
 // the arguments are wrong, so the supervising loop never dies on a collector failure.
@@ -60,4 +60,5 @@ for (const x of r.results) {
   console.log(`${stamp} ${x.endpoint} ${x.outcome} seen=${x.counts.seen} inserted=${x.counts.inserted} revised=${x.counts.revised} calls=${x.httpCalls} bytes=${x.bytes}${x.error ? ` error=${x.error}` : ''}`);
 }
 if (r.turnCosts) console.log(`${stamp} turn_costs ${JSON.stringify(r.turnCosts)}`);
+if (r.turnAttribution) console.log(`${stamp} turn_attribution ${JSON.stringify(r.turnAttribution)}`);
 if (!r.results.length && !r.skipped && r.ran.length) console.log(`${stamp} ran: ${r.ran.join(',')}`);
