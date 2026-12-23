@@ -9,6 +9,7 @@ import { errText, ghRun, openPrListArgs, startPoller } from './gh.ts';
 import { DEFAULT_BRANCHES } from './my-pr-status.ts';
 import { prAuthors } from './pr-authors.ts';
 import { qaRecordsOf } from './feed.ts';
+import { autoPassMergeOnly, type MergePassFn } from './merge-pass.ts';
 import { shaCovers } from './pr-status.ts';
 import { handsOffNow } from './not-ready.ts';
 import { emit } from './telemetry.ts';
@@ -56,7 +57,9 @@ const PASSED_RUN = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
 
 export type Gh = (args: string[]) => Promise<string>;
 export type ReadyReason = 'checks_green' | 'base_merged';
-export type ReadyPr = { number: number; url: string; title: string; head_sha: string; base: string; author: string; mergeable: string | null; reason: ReadyReason; /** The base branch that merged, for base_merged. */ detail: string | null };
+export type ReadyPr = { number: number; url: string; title: string; head_sha: string; base: string; author: string; mergeable: string | null; reason: ReadyReason; /** The base branch that merged, for base_merged. */ detail: string | null;
+  /** A hand-resolved merge since QA's pass (src/merge-pass.ts): review only these. */
+  merge_delta?: { from: string; files: string[]; hunks: string } };
 export type ReadyPayload = {
   event: 'pr.ready_check';
   to_bot: 'QA';
@@ -68,7 +71,7 @@ export type ReadyPayload = {
   read_more: 'ab context --bot QA';
 };
 export type ReadySend = (payload: ReadyPayload) => Promise<boolean>;
-export type ReadyDeps = { gh?: Gh; send: ReadySend; now?: () => Date; config?: ReviewPushConfig; required?: string[]; dryRun?: boolean; /** QA's recorded reviews of one PR (default: telemetry.db qa_reviews). */ qaRecords?: (repoFull: string, pr: number) => { sha: string }[] };
+export type ReadyDeps = { gh?: Gh; send: ReadySend; now?: () => Date; config?: ReviewPushConfig; required?: string[]; dryRun?: boolean; /** QA's recorded reviews of one PR (default: telemetry.db qa_reviews). */ qaRecords?: (repoFull: string, pr: number) => { sha: string }[]; mergePass?: MergePassFn };
 export type ReadyResult = { seen: number; woke: ReadyPr[]; failed: number; delivered: boolean };
 
 const LIMIT = 100;
@@ -153,12 +156,14 @@ export async function runPrReadyWatch(db: DatabaseSync | null, deps: ReadyDeps):
     // QA already reviewed this head (pass or fail): checks going green adds nothing for QA to do (#2682 at 322deb8, Dec 22 2026: QA failed it at
     // 18:38Z and was woken again at 19:14Z), and neither does its base merging (#2664 at 9b56982: QA failed it on Dec 21 and was woken base_merged
     // on Dec 22 21:04Z). A new head is not covered, so it still wakes QA.
+    // Only clean base merges since QA's pass: the pass is recorded at this head first, so nothing below wakes QA (src/merge-pass.ts).
+    const pass = deps.dryRun || (deps.qaRecords && !deps.mergePass) ? null : (deps.mergePass ?? autoPassMergeOnly)(db, { repo: cfg.repo, pr: n, base, head });
     let reviewed: boolean | undefined;
     const qaReviewedHead = () => (reviewed ??= (deps.qaRecords ?? qaRecordsOf)(cfg.repo, n).some((r) => shaCovers(r.sha, head)));
     const woke = (reason: ReadyReason, detail: string | null) => {
       if (done.has(`${n}:${head}:${reason}`) || handsOffNow(db, `${repoName}#${n}`, p)) return; // a PR not based on dev wakes nobody; a draft on dev does, label or not (Eric, Dec 17 2026 3:24 PM ET)
       if ((reason === 'checks_green' || reason === 'base_merged') && qaReviewedHead()) return;
-      result.woke.push({ number: n, url: String(p.url), title: String(p.title ?? ''), head_sha: head, base, author: String(p.author?.login ?? ''), mergeable: p.mergeable ?? null, reason, detail });
+      result.woke.push({ number: n, url: String(p.url), title: String(p.title ?? ''), head_sha: head, base, author: String(p.author?.login ?? ''), mergeable: p.mergeable ?? null, reason, detail, ...(pass?.status === 'hand_resolved' ? { merge_delta: { from: pass.from, files: pass.files, hunks: pass.hunks } } : {}) });
     };
     const stacked = !!base && !DEFAULT_BRANCHES.has(base);
     const parentMerged = stacked && await baseMerged(base);
@@ -186,7 +191,7 @@ export async function runPrReadyWatch(db: DatabaseSync | null, deps: ReadyDeps):
   }
   for (const [i, p] of result.woke.entries()) {
     const payload: ReadyPayload = { event: EVENT, to_bot: 'QA', agent_id: cfg.agentId, repo: cfg.repo, text: messageText(p), prs: [p], instruction: INSTRUCTION, read_more: 'ab context --bot QA' };
-    const items: WakeEntry[] = [{ key: `mypr:${repoName}/${p.number}`, kind: 'pr_ready', ref: `${repoName}#${p.number} may be ready (${p.reason === 'checks_green' ? 'checks green' : `base ${p.detail} merged`}, head ${p.head_sha.slice(0, 7)}): review it at this head; the board marks it ready once your pass is recorded`, pr: `${repoName}#${p.number}`, link: p.url, label: `#${p.number} ${p.reason}`, sha: p.head_sha }];
+    const items: WakeEntry[] = [{ key: `mypr:${repoName}/${p.number}`, kind: 'pr_ready', ref: `${repoName}#${p.number} may be ready (${p.reason === 'checks_green' ? 'checks green' : `base ${p.detail} merged`}, head ${p.head_sha.slice(0, 7)}): ${p.merge_delta ? `a merge since your pass at ${p.merge_delta.from.slice(0, 7)} was hand-resolved, review only ${p.merge_delta.files.join(', ')} and record at this head` : 'review it at this head'}; the board marks it ready once your pass is recorded`, pr: `${repoName}#${p.number}`, link: p.url, label: `#${p.number} ${p.reason}`, sha: p.head_sha }];
     const ok = await wakeBot({ db, kind: 'act', items, send: deps.send, payload, task: TASK, bot: 'qa', at, refs: [`#${p.number}@${p.head_sha.slice(0, 7)}:${p.reason}`], onDelivered: () => { db.prepare('INSERT OR IGNORE INTO pr_ready_seen (repo, pr, head_sha, reason, detail, woken_at) VALUES (?, ?, ?, ?, ?, ?)').run(cfg.repo, p.number, p.head_sha, p.reason, p.detail, at); }, okLine: `pr-ready-watch: woke QA for #${p.number} (${p.reason})`, failLine: `pr-ready-watch: QA's webhook did not accept the wake for #${p.number}; it and ${result.woke.length - i - 1} more PR(s) retry next tick` });
     if (!ok) { result.failed++; break; }
   }

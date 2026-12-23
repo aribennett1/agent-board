@@ -11,6 +11,7 @@ import { liveReviewPrs, openDraftPrs } from './review-stale-drafts.ts';
 import { reconcileReviewWork, type ReviewWorkDeps } from './work-ledger.ts';
 import { draftedPrKeys, qaRecordsOf } from './feed.ts';
 import { ownEditsSame, ownEditsSameOnBase } from './merge-only-cards.ts';
+import { autoPassMergeOnly, type MergePassFn } from './merge-pass.ts';
 
 // Wakes QA once per new head SHA on teammate PRs where Eric is asked to review or has reviewed.
 // - Reads only: two gh searches (review-requested, reviewed-by) list the PRs; per changed PR, gh api compare plus the PR's commit list check for a base-merge-only push.
@@ -25,10 +26,12 @@ type Json = Record<string, any>;
 
 export const TASK = 'review-push-watch';
 export { NOTICE_TAIL };
-export const INSTRUCTION = `New commits landed on PRs you are reviewing for Eric. For each PR, review only the changes since prev_sha: read git diff prev_sha..new_sha and check whether your earlier findings on that PR are fixed; do not re-review the whole PR. Only when prev_sha is null (your first look) review the whole PR. Then refresh your draft review. A comment listed in hidden_comments is hidden from Eric because its code changed: re-raise it at the new lines and head, or mark it addressed (ab review-status <repo>#<pr> <id> addressed --note "fixed at <sha>"). Never write to GitHub without his OK. ${NOTICE_TAIL}`;
+export const INSTRUCTION = `New commits landed on PRs you are reviewing for Eric. For each PR, review only the changes since prev_sha: read git diff prev_sha..new_sha and check whether your earlier findings on that PR are fixed; do not re-review the whole PR. Only when prev_sha is null (your first look) review the whole PR. When a PR has merge_delta, you passed merge_delta.from and only merges came since, but a merge was hand-resolved: review just those files and hunks. Then refresh your draft review. A comment listed in hidden_comments is hidden from Eric because its code changed: re-raise it at the new lines and head, or mark it addressed (ab review-status <repo>#<pr> <id> addressed --note "fixed at <sha>"). Never write to GitHub without his OK. ${NOTICE_TAIL}`;
 
 export type Gh = (args: string[]) => Promise<string>;
-export type PushPr = { number: number; url: string; title: string; prev_sha: string | null; new_sha: string; hidden_comments?: string[] };
+export type PushPr = { number: number; url: string; title: string; prev_sha: string | null; new_sha: string; hidden_comments?: string[];
+  /** A hand-resolved merge since QA's pass: only these files and hunks differ from the clean merge. */
+  merge_delta?: { from: string; files: string[]; hunks: string } };
 export type PushPayload = {
   event: 'pr.review_push';
   to_bot: 'QA';
@@ -46,7 +49,8 @@ export type Hide = (repoName: string, pr: number, sha: string) => Promise<string
 export type Retire = (repoName: string, pr: number, state: 'merged' | 'closed') => Promise<unknown>;
 export type PushDeps = { gh?: Gh; hide?: Hide; retire?: Retire; send: PushSend; now?: () => Date; config?: ReviewPushConfig; dryRun?: boolean; work?: ReviewWorkDeps | false;
   /** True only when the PR's own edits are known to be the same at prev and new (default: ownEditsSame or ownEditsSameOnBase on the local rows-backend clone). */
-  unchangedEdits?: (base: string, prev: string, next: string) => boolean };
+  unchangedEdits?: (base: string, prev: string, next: string) => boolean;
+  mergePass?: MergePassFn };
 export type PushResult = { seen: number; requested?: { number: number; url: string; title: string; sha: string }[]; review_work?: { dispatched: string[]; resolved: string[] }; woke: PushPr[]; merged: PushPr[]; reviewed: PushPr[]; retired: { number: number; state: 'merged' | 'closed' }[]; failed: number; delivered: boolean };
 
 const defaultGh: Gh = (args) => ghRun(args, 'review-push-watch', args[0] === 'api' ? 'api compare' : 'pr list');
@@ -180,7 +184,10 @@ async function runPushPass(db: DatabaseSync | null, deps: PushDeps): Promise<Pus
       if (prev === c.sha) { if (!hidden.length) { result.reviewed.push({ number: c.number, url: c.url, title: c.title, prev_sha: prev, new_sha: c.sha }); continue; } prev = null; }
     }
     const entry: PushPr = { number: c.number, url: c.url, title: c.title, prev_sha: prev, new_sha: c.sha, ...(hidden.length ? { hidden_comments: hidden } : {}) };
-    if (prev) {
+    const pass = deps.dryRun ? null : (deps.mergePass ?? autoPassMergeOnly)(db, { repo: cfg.repo, pr: c.number, base: c.base, head: c.sha });
+    if (pass?.status === 'passed' && !hidden.length) { result.merged.push(entry); continue; }
+    if (pass?.status === 'hand_resolved') entry.merge_delta = { from: pass.from, files: pass.files, hunks: pass.hunks };
+    if (prev && !entry.merge_delta) {
       try {
         const cmp = JSON.parse(await gh(['api', `repos/${cfg.repo}/compare/${prev}...${c.sha}`]));
         // Commit messages alone are not enough: a "Merge dev" can drop a dev change (#1942 7a6e280d6a deleted dev's HomeControllerTest query-budget

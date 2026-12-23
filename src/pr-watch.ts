@@ -21,6 +21,7 @@ import { checkItemKey, checkNameFromKey, itemKey as makeItemKey, unprovableKeys 
 import { checksRunning, CI_HOLD_CAP_MS, contextsOf, failedAtHead, isPassed } from './ci-checks.ts';
 import { flushDeferredDispatches, reconcilePrWork, workDue, type Due, type PrWorkDeps } from './work-ledger.ts';
 import { qaRecordsOf } from './feed.ts';
+import { autoPassMergeOnly } from './merge-pass.ts';
 import { draftHeld } from './pr-blockers.ts';
 import { handsOffReason, isNotReady, noteNotReady } from './not-ready.ts';
 import { rerequestChangesReviewers } from './rereview.ts';
@@ -687,6 +688,8 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
       try {
         const inert: PrWorkDeps = { failureLog: async () => null, rerun: async () => false, markReady: async () => false, lastCall: () => undefined, claudeRunning: () => false, qaRecords: () => [],
           jobs: { start: () => null, result: () => 'running' }, afterReady: async () => ({ autoMerge: false, label: false }), requestReviewers: async () => ({ done: false, requested: false, tier: null, need: 0, have: [], add: [], reason: 'inert' }) };
+        // A head that only adds clean base merges to a QA-passed one gets its pass recorded before the ledger asks for QA (src/merge-pass.ts).
+        if (!deps.prData) autoPassMergeOnly(db, { repo: ref.repo, pr: ref.number, base: String(data.baseRefName ?? ''), head: String(data.headRefOid ?? '') });
         const w = await reconcilePrWork(db, ref, data, now, { ...(deps.prData ? inert : { qaRecords: qaRecordsOf }), ...(deps.work ?? {}), send: send as unknown as (p: Json) => Promise<boolean>, own: !ref.takeover, ericPr: true, seedPass: seed, heldDraft: draftHeld(db, data, ref.repo, ref.number), deferDispatch: deferred });
         // What a script owns (an infra rerun or card, a Pint fix, an ordinary merge for a conflict or a base the head is behind) is never an
         // Engineer wake: its pending row is handed to the ledger, which wakes Engineer itself only if the script fails.
