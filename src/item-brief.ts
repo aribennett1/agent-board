@@ -225,6 +225,8 @@ export type BriefFacts = {
   files: string[] | null;
   notes: HandoffNote[];
   feed_at: string | null;
+  /** QA's review-prep bundle (src/qa-review-prep.ts), printed right under NEXT. */
+  prep?: string[];
   /** This bot's last handoff that recorded what it saw (null: everything prints in full). */
   since?: SinceHandoff | null;
 };
@@ -291,6 +293,7 @@ export function renderBrief(f: BriefFacts, o: { full?: boolean } = {}): string {
   const had = o.full ? null : f.since?.seen ?? null;
   L.push('BRIEF ' + arg + ' for ' + f.bot + (f.feed_at ? ' (PR facts as of ' + etStamp(f.feed_at) + ')' : ''));
   L.push('NEXT: ' + nextOperation(f));
+  if (f.prep?.length) L.push('', ...f.prep, '');
   if (f.since) L.push('SINCE YOUR LAST HANDOFF (' + etStamp(f.since.at) + '): ' + changesSince(f).join('; '));
   const evidence = f.ledger.filter((w) => w.evidence || w.run);
   if (evidence.length) L.push('EVIDENCE:', ...evidence.slice(0, 5).map((w) => '  - ' + w.kind + (w.check ? ' "' + w.check + '"' : '') + (w.run ? ': ' + w.run : '') + (w.evidence ? ' (' + clipText(w.evidence, 200) + ')' : '')));

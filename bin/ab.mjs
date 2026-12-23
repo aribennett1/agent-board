@@ -2438,7 +2438,14 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     console.log(JSON.stringify({ ok: true, id: saved.id, item: saved.item, head_sha: saved.head_sha, at: saved.at, chars: saved.note.length, ...(auto ? { auto, note: saved.note } : {}), next: "ab brief " + itemArg(item) + " shows it" }));
   } else {
     const o = { bot, now: new Date(), timeZone: process.env.AGENT_BOARD_TIMEZONE || "America/New_York", full: true, isOpen: (d) => isOpen(d, b), isRead: () => true };
-    const text = renderBrief(gatherBrief(sql(), item, bot, b, card, { now: o.now, defaultRepo: "rows-backend", cardText: (d) => clipCardText(cardDetail(b, d, o).split("\n").slice(2).join("\n"), d.id, bot) }), { full: args.includes("--full") });
+    const facts = gatherBrief(sql(), item, bot, b, card, { now: o.now, defaultRepo: "rows-backend", cardText: (d) => clipCardText(cardDetail(b, d, o).split("\n").slice(2).join("\n"), d.id, bot) });
+    // QA starts from one read (src/qa-review-prep.ts). A test run never reads GitHub.
+    const { isTestRun } = await import("../src/test-run.ts");
+    if (bot === "QA" && facts.pr && !isTestRun()) {
+      const { qaReviewPrep } = await import("../src/qa-review-prep.ts");
+      facts.prep = await qaReviewPrep({ repo_full: facts.pr.repo_full ?? facts.pr.repo, number: facts.pr.number, title: facts.pr.title, branch: facts.pr.branch, base: facts.pr.base, head_sha: facts.pr.head_sha }, { lastHead: facts.since?.seen.head ?? null }).catch((e) => ["REVIEW PREP unavailable: " + String(e?.message ?? e).split("\n")[0]]);
+    }
+    const text = renderBrief(facts, { full: args.includes("--full") });
     // Versioned (src/context-reads.ts versionedRead): the same brief again in this session is one line; --since <version> prints only what changed.
     const r = versionedRead(sql(), { key: botMemoKey(bot) + "|" + briefKey(item), what: "ab brief " + itemArg(item) + " --bot " + (/\s/.test(bot) ? JSON.stringify(bot) : bot), text,
       fresh: args.includes("--fresh"), since: flag(args, "--since") ?? null, session: sessionOf(), bot });
