@@ -224,7 +224,7 @@ export type Found = {
 
 /** Everything on one PR that could be an event, before the ignore list and the seen check. */
 export function eventsOf(pr: Json): Found[] {
-  const out: Found[] = [];
+  let out: Found[] = [];
   const base = { path: null, line: null, outdated: false, bugbot: false, open: false, body: true };
   for (const t of pr?.reviewThreads?.nodes ?? []) {
     const cs: Json[] = t?.comments?.nodes ?? [];
@@ -236,8 +236,10 @@ export function eventsOf(pr: Json): Found[] {
       out.push({ ...base, kind: 'review_comment', ext_id: String(c.url), author, url: String(c.url), snippet: clip(c.body), path: t.path ?? null, line: t.line ?? t.originalLine ?? null, outdated: !!t.isOutdated, bugbot, open: bugbot && open, created_at: c.createdAt ? String(c.createdAt) : undefined });
     });
   }
+  const reviewBodies = new Map<string, string>();
   for (const r of pr?.reviews?.nodes ?? []) {
     if (!r?.url) continue;
+    reviewBodies.set(String(r.url), String(r.body ?? ''));
     const body = clip(r.body);
     // A plain COMMENTED review with no text only wraps its line comments, which count on their own.
     if (!body && !['APPROVED', 'CHANGES_REQUESTED'].includes(r.state)) continue;
@@ -247,6 +249,7 @@ export function eventsOf(pr: Json): Found[] {
     if (!c?.url || isIssueBot(c.author?.login, c.author?.__typename)) continue;
     out.push({ ...base, kind: 'issue_comment', ext_id: String(c.url), author: c.author?.login ?? 'unknown', url: String(c.url), snippet: clip(c.body), created_at: c.createdAt ? String(c.createdAt) : undefined });
   }
+  out = dropBugbotWrappers(out, reviewBodies);
   const sha = String(pr?.headRefOid ?? '');
   for (const c of failedAtHead(pr?.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? [])) {
     if (c?.__typename === 'CheckRun') {
@@ -258,6 +261,24 @@ export function eventsOf(pr: Json): Found[] {
     }
   }
   return out;
+}
+
+/**
+ * A Bugbot review summary ("<!-- BUGBOT_REVIEW --> Cursor Bugbot has reviewed your changes ... found N potential issues" plus fix buttons) only
+ * wraps the inline comments of that review, which are tracked on their own. Waking Engineer for both made it clear the wrapper separately
+ * (#2682, Dec 23 2026 12:20 PM ET: prc ...:5036023245 and the wrapper r6483726050). Drop the summary when a Bugbot inline comment was posted
+ * with it (within seconds); a Bugbot review with no inline comment of its own stays an event.
+ */
+const BUGBOT_REVIEW_MARK = '<!-- BUGBOT_REVIEW -->';
+const WRAPPER_WINDOW_MS = 5_000;
+function dropBugbotWrappers(out: Found[], bodies: Map<string, string>): Found[] {
+  const inline = out.filter((f) => f.kind === 'review_comment' && isBugbot(f.author) && f.created_at).map((f) => Date.parse(f.created_at!));
+  if (!inline.length) return out;
+  return out.filter((f) => {
+    if (f.kind !== 'review' || !isBugbot(f.author) || !(bodies.get(f.ext_id) ?? '').includes(BUGBOT_REVIEW_MARK) || !f.created_at) return true;
+    const t = Date.parse(f.created_at);
+    return !inline.some((c) => Math.abs(c - t) <= WRAPPER_WINDOW_MS);
+  });
 }
 
 const BOT_LOGINS = new Set(['cursor', 'cursor[bot]', 'linear-code', 'linear-code[bot]', 'github-actions', 'github-actions[bot]', 'dependabot', 'renovate', 'dev-server-coolify-notfications', 'dev-server-coolify-notfications[bot]']);
@@ -293,8 +314,10 @@ async function ghAllComments(repo: string, n: number): Promise<Found[]> {
     const line = c.line ?? c.original_line ?? null;
     out.push({ ...base, kind: 'review_comment', ext_id: String(c.html_url), author: c.user?.login ?? 'unknown', url: String(c.html_url), snippet: clip(c.body), path: c.path ?? null, line, outdated: c.line == null && c.original_line != null, created_at: c.created_at ? String(c.created_at) : undefined });
   }
+  const reviewBodies = new Map<string, string>();
   for (const r of await list(`pulls/${n}/reviews`)) {
     if (!r?.html_url) continue;
+    reviewBodies.set(String(r.html_url), String(r.body ?? ''));
     const body = clip(r.body);
     if (!body && !['APPROVED', 'CHANGES_REQUESTED'].includes(r.state)) continue;
     out.push({ ...base, kind: 'review', ext_id: String(r.html_url), author: r.user?.login ?? 'unknown', url: String(r.html_url), snippet: body ? `${r.state}: ${body}`.slice(0, SNIPPET) : String(r.state), body: !!body, state: r.state ? String(r.state) : undefined, created_at: (r.submitted_at ?? r.created_at) ? String(r.submitted_at ?? r.created_at) : undefined });
@@ -303,7 +326,7 @@ async function ghAllComments(repo: string, n: number): Promise<Found[]> {
     if (!c?.html_url || isIssueBot(c.user?.login, c.user?.type)) continue;
     out.push({ ...base, kind: 'issue_comment', ext_id: String(c.html_url), author: c.user?.login ?? 'unknown', url: String(c.html_url), snippet: clip(c.body), created_at: c.created_at ? String(c.created_at) : undefined });
   }
-  return out;
+  return dropBugbotWrappers(out, reviewBodies);
 }
 
 const searchOpen = async (author: string): Promise<PrRef[]> => {

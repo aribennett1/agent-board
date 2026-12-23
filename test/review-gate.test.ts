@@ -58,7 +58,7 @@ test('assignedReviewers: asked plus approved, never the author, from the gh CLI 
   assert.deepEqual(assignedReviewers(gql), ['a', 'b']);
 });
 
-test('needsMoreReviewers: fewer assigned than the gate needs, or an unmet required approver unassigned; no reviewer data wakes as before', () => {
+test('needsMoreReviewers: no human reviewer on the PR, or an unmet required approver not on it; no reviewer data wakes as before', () => {
   const g = parseReviewGate(sample(2104))!; // tier 3, needs 3 including zedatrix
   const pr = (...l: string[]) => ({ reviewRequests: { nodes: l.map((x) => ({ requestedReviewer: { login: x } })) } });
   assert.equal(needsMoreReviewers(g, pr('abucurows', 'vladutdb')), true);

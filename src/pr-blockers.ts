@@ -11,8 +11,8 @@ import { tiedCardsOf } from './my-pr-inputs.ts';
 //                      "Merge conflicts with the base branch" (src/my-pr-status.ts) and the review-gate matrix (ui/src/gateItems.ts).
 //   base_behind        the head is behind its own base branch (baseRef.compare behindBy > 0). FYI only: nobody merges the base in just because a PR is behind (Eric, Dec 18 2026 9:20 AM ET);
 //                      dev goes in only with a commit pushed for another reason, so it rides a wake and never wakes alone.
-//   missing_approvals  the rows-backend Review gate comment still lists human approvals as missing (src/review-gate.ts parse) AND the PR has fewer
-//                      people assigned (requested plus approved) than the gate needs. With enough assigned the PR waits on its reviewers: no blocker, so
+//   missing_approvals  the rows-backend Review gate comment still lists human approvals as missing (src/review-gate.ts parse) AND no human reviewer
+//                      is on the PR (none requested, none with a standing review), or an unmet required approver is not on it. With enough assigned the PR waits on its reviewers: no blocker, so
 //                      no wake, no reminders (its wake target is closed as gone), and it returns, with a fresh wake, if the assigned drop below the need.
 //   resolved_unfixed   a resolved review thread opened by someone else, whose commented lines did not change (not outdated) and that has
 //                      no reply: resolved without a fix or a reason (lesson resolved-bugbot-needs-a-fix).
@@ -33,7 +33,7 @@ export const DEV_MERGE_SCRIPT = '/workspace/eric-skills/ops/dev-merge-loop.sh';
 
 export type Blocker = {
   kind: BlockerKind;
-  /** `${head sha}:<kind>` or, for a thread, `${head sha}:resolved_unfixed:<first comment id>`. */
+  /** `${head sha}:<kind>`; resolved_unfixed is `resolved_unfixed:<sorted thread comment ids>`, the same across pushes. */
   ext_id: string;
   snippet: string;
   url: string;
@@ -83,7 +83,7 @@ export function githubBlockers(data: Json, repo: string, n: number): Blocker[] {
   }
 
   // One item per PR, not per thread: a PR can have dozens of old resolved threads (20 on #1838), and one item keeps the wake readable.
-  const unfixed: { author: string; url: string; path: string | null; line: number | null }[] = [];
+  const unfixed: { author: string; url: string; path: string | null; line: number | null; id: string }[] = [];
   for (const t of data?.reviewThreads?.nodes ?? []) {
     if (!t?.isResolved || t?.isOutdated) continue;
     const cs: Json[] = t?.comments?.nodes ?? [];
@@ -91,12 +91,16 @@ export function githubBlockers(data: Json, repo: string, n: number): Blocker[] {
     if (!first?.url || cs.length > 1) continue;
     const author = String(first.author?.login ?? 'unknown');
     if (author.toLowerCase() === 'aribennett1') continue; // Eric's own thread is not a review to answer
-    unfixed.push({ author, url: String(first.url), path: t.path ?? null, line: t.line ?? t.originalLine ?? null });
+    const cid = /(?:discussion_r|[?&]comment=)(\d+)/.exec(String(first.url))?.[1] ?? String(first.url);
+    unfixed.push({ author, url: String(first.url), path: t.path ?? null, line: t.line ?? t.originalLine ?? null, id: cid });
   }
   if (unfixed.length) {
     const shown = unfixed.slice(0, 3).map((u) => `${u.author}${u.path ? ` ${u.path}${u.line ? `:${u.line}` : ''}` : ''}`).join(', ');
     const more = unfixed.length > 3 ? ` and ${unfixed.length - 3} more` : '';
-    out.push({ kind: 'resolved_unfixed', ext_id: `${sha}:resolved_unfixed`, snippet: `${unfixed.length} resolved review thread${unfixed.length === 1 ? '' : 's'} with no change to the commented lines and no reply (${shown}${more}): check for a fix or reply with the reason`, url: unfixed[0].url, path: null, line: null });
+    // Keyed by the threads, not the head: the same vetted threads on a new push are the same blocker (#2519, Dec 23 2026: Bugbot comment
+    // 4969936665 woke Engineer again at 594f327 and 92d8931 after it was verified fixed). A different set of threads is a new blocker.
+    const threads = [...new Set(unfixed.map((u) => u.id))].sort().join(',');
+    out.push({ kind: 'resolved_unfixed', ext_id: `resolved_unfixed:${threads}`, snippet: `${unfixed.length} resolved review thread${unfixed.length === 1 ? '' : 's'} with no change to the commented lines and no reply (${shown}${more}): check for a fix or reply with the reason`, url: unfixed[0].url, path: null, line: null });
   }
   return out;
 }

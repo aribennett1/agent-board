@@ -156,16 +156,18 @@ test('stuck draft: a draft idle for a day wakes Engineer; a stacked draft or one
 const GATE_2 = ['- ⏳ 0/2 human approvals on the current commit'];
 const targetStates = (e: ReturnType<typeof setup>) => (e.db.prepare("SELECT state FROM wake_targets WHERE item_kind = 'missing_approvals' ORDER BY rowid").all() as Json[]).map((r) => r.state);
 
-test('missing approvals with enough reviewers assigned (asked plus approved) waits on reviewers: no wake, no card; fewer wakes Engineer', async () => {
-  const data = { 10: prData(10), 11: prData(11), 12: prData(12) };
-  const e = setup([{ number: 10 }, { number: 11 }, { number: 12 }], data);
+test('missing approvals with any human reviewer on the PR (asked or approved) waits on reviewers: no wake, no card; none at all wakes Engineer', async () => {
+  const data: Record<number, Json> = { 10: prData(10), 11: prData(11), 12: prData(12), 13: prData(13) };
+  const e = setup([{ number: 10 }, { number: 11 }, { number: 12 }, { number: 13 }], data);
   await e.run(0);
   data[10] = prData(10, { gate: GATE_2, requested: ['vladutdb', 'abucurows'] });
   data[11] = prData(11, { gate: GATE_2, requested: ['vladutdb'], approved: ['alexmglover'] });
+  // Dec 23 2026: one reviewer on a PR that needs two is still waiting on reviewers (#2441, #2104, #2024); only a PR with nobody on it wakes Engineer.
   data[12] = prData(12, { gate: GATE_2, requested: ['vladutdb'] });
+  data[13] = prData(13, { gate: GATE_2, requested: [], approved: [] });
   await e.run(5 * MIN);
-  assert.deepEqual(kindsOf(e.sent[0]), ['rows-backend#12 missing_approvals']);
-  assert.deepEqual(board(e.db).map((d) => d.id), ['engineer-prc-12-blk-missing-approvals-aaaaaaa']);
+  assert.deepEqual(e.sent.flatMap(kindsOf), ['rows-backend#13 missing_approvals']);
+  assert.deepEqual(board(e.db).map((d) => d.id), ['engineer-prc-13-blk-missing-approvals-aaaaaaa']);
 });
 
 test('a required approver nobody assigned still wakes Engineer even when the head count is met', async () => {
@@ -177,11 +179,11 @@ test('a required approver nobody assigned still wakes Engineer even when the hea
   assert.deepEqual(kindsOf(e.sent[0]), ['rows-backend#10 missing_approvals']);
 });
 
-test('a parked PR whose reviewers drop below the need wakes Engineer again; an item already open is closed once the reviewers are enough', async () => {
+test('a parked PR whose reviewers all drop off wakes Engineer again; an item already open is closed once a reviewer is on it', async () => {
   const data = { 10: prData(10) };
   const e = setup([{ number: 10 }], data);
   await e.run(0);
-  data[10] = prData(10, { gate: GATE_2, requested: ['vladutdb'] });
+  data[10] = prData(10, { gate: GATE_2, requested: [], approved: [] });
   await e.run(5 * MIN);
   assert.equal(e.sent.length, 1);
   assert.deepEqual(targetStates(e), ['waiting']);
@@ -190,9 +192,9 @@ test('a parked PR whose reviewers drop below the need wakes Engineer again; an i
   assert.deepEqual(targetStates(e), ['closed'], 'parked: its wake target is closed, so no reminder or recovery re-wake can pick it up');
   await e.run(70 * MIN);
   assert.equal(e.sent.length, 1, 'parked: no more wakes');
-  data[10] = prData(10, { gate: GATE_2, requested: ['vladutdb'] });
+  data[10] = prData(10, { gate: GATE_2, requested: [], approved: [] });
   await e.run(80 * MIN);
-  assert.equal(e.sent.length, 2, 'a reviewer dropped: Engineer is woken again for the same head');
+  assert.equal(e.sent.length, 2, 'every reviewer dropped: Engineer is woken again for the same head');
   assert.deepEqual(kindsOf(e.sent[1]), ['rows-backend#10 missing_approvals']);
   assert.deepEqual(targetStates(e), ['waiting'], 'the same target is open again');
 });

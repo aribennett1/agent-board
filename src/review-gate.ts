@@ -102,15 +102,31 @@ export function assignedReviewers(pr: Json): string[] {
   return [...new Set([...asked, ...approved])].filter((l) => l !== author);
 }
 
+const REVIEW_BOTS = new Set(['cursor', 'cursor[bot]', 'github-actions', 'github-actions[bot]']);
+const isReviewBot = (login: string) => REVIEW_BOTS.has(login.toLowerCase()) || login.toLowerCase().endsWith('[bot]');
+
 /**
- * True when the PR has fewer people assigned than the gate needs, or an unmet required approver is not among them: only then can Engineer
- * fix a missing_approvals blocker (assign more). Otherwise it waits on the reviewers. No reviewer data on the PR reads as true (wake, as before).
+ * Human reviewers on the PR who are requested now or whose latest review still stands (approved, changes requested or commented; a later
+ * COMMENTED review does not undo an approval, which latestReviews alone hides: #2661, zedatrix approved then commented 16 s later).
+ */
+export function engagedReviewers(pr: Json): string[] {
+  const author = String(pr?.author?.login ?? '');
+  const asked = listOf(pr?.reviewRequests).map((r) => String(r?.login ?? r?.requestedReviewer?.login ?? '')).filter(Boolean);
+  const reviewed = listOf(pr?.latestReviews).filter((r) => r?.state !== 'DISMISSED').map((r) => String(r?.author?.login ?? '')).filter(Boolean);
+  return [...new Set([...asked, ...reviewed].map((l) => l.toLowerCase()))].filter((l) => l !== author.toLowerCase() && !isReviewBot(l));
+}
+
+/**
+ * True only when no human reviewer is on the PR at all: only then can Engineer fix a missing_approvals blocker (request reviewers).
+ * Once a reviewer is requested or has reviewed, the PR waits on its reviewers and Engineer has nothing to do, even when fewer people are on
+ * it than the gate needs (#3004, Dec 23 2026 12:29 PM ET: #2661, #2441, #2104 and #2024 woke Engineer, who logged "waiting on reviewers" on
+ * each). An unmet required approver who is not on the PR still wakes Engineer. No reviewer data on the PR reads as true (wake, as before).
  */
 export function needsMoreReviewers(g: ReviewGate, pr: Json): boolean {
   if (pr?.reviewRequests === undefined && pr?.latestReviews === undefined) return true;
-  const assigned = assignedReviewers(pr).map((l) => l.toLowerCase());
+  const engaged = engagedReviewers(pr);
   const unmetRequired = g.items.filter((i) => !i.ok && i.kind === 'required').flatMap((i) => i.who ?? []);
-  return assigned.length < g.need || unmetRequired.some((l) => !assigned.includes(l.toLowerCase()));
+  return engaged.length === 0 || unmetRequired.some((l) => !engaged.includes(l.toLowerCase()));
 }
 
 /** The gate flagged stale when the PR head (full sha) is not the short commit it was evaluated at. No sha on the comment: not flagged. */
