@@ -131,9 +131,10 @@ export async function runPrOpenedWatch(db: DatabaseSync | null, deps: OpenedDeps
   }
   result.seen = open.length;
 
-  let rows: { pr: number; state: string }[] = [];
-  try { rows = (db?.prepare('SELECT pr, state FROM pr_opened_seen WHERE repo = ?').all(cfg.repo) ?? []) as typeof rows; } catch { /* a dry run on a board DB that has not got the table yet: first run */ }
+  let rows: { pr: number; state: string; how: string }[] = [];
+  try { rows = (db?.prepare('SELECT pr, state, how FROM pr_opened_seen WHERE repo = ?').all(cfg.repo) ?? []) as typeof rows; } catch { /* a dry run on a board DB that has not got the table yet: first run */ }
   const state = new Map(rows.map((r) => [r.pr, r.state]));
+  const seenHow = new Map(rows.map((r) => [r.pr, r.how]));
   const marker = `pr_opened_seeded:${cfg.repo}`;
   try { result.seeding = !db?.prepare('SELECT 1 FROM pr_watch_meta WHERE key = ?').get(marker); } catch { result.seeding = true; }
   const hasProof = deps.hasProof ?? qaProofOf(db, headAtOf(gh));
@@ -141,9 +142,14 @@ export async function runPrOpenedWatch(db: DatabaseSync | null, deps: OpenedDeps
   for (const p of open) {
     const n = Number(p.number);
     const prev = state.get(n);
-    const reason: OpenedReason | null = result.seeding
+    // A stacked PR (not based on dev) is hands-off and recorded as 'stacked'. Once it is based on dev it counts as an open. A draft whose base
+    // merged is also woken by pr-ready-watch (base_merged); whichever wake reaches QA first for that (PR, head) is the only one (see below).
+    const unstacked = prev === 'open' && seenHow.get(n) === 'stacked';
+    // QA proof (a review at this head, a drafted review, a result say) means QA has nothing to do: opens and reopens check it too, not only the first-run catch-up.
+    let reason: OpenedReason | null = result.seeding
       ? (prev === undefined && !(await hasProof(cfg.repo, n, String(p.headRefOid))) ? 'catch_up' : null)
-      : prev === undefined ? 'opened' : prev === 'closed' ? 'reopened' : null;
+      : prev === undefined ? 'opened' : prev === 'closed' ? 'reopened' : unstacked ? 'opened' : null;
+    if (reason && !result.seeding && (await hasProof(cfg.repo, n, String(p.headRefOid)))) reason = null;
     how.set(n, reason ?? (result.seeding ? 'seeded' : 'open'));
     if (reason && !handsOffNow(db, `${repoName}#${n}`, p)) result.woke.push({ number: n, url: String(p.url), title: String(p.title ?? ''), head_sha: String(p.headRefOid), base: String(p.baseRefName ?? ''), draft: !!p.isDraft, author: String(p.author?.login ?? ''), reason });
   }
@@ -152,9 +158,18 @@ export async function runPrOpenedWatch(db: DatabaseSync | null, deps: OpenedDeps
   result.closed = gone.length;
   if (deps.dryRun || !db) return result;
 
-  const up = (p: Json) => db.prepare("INSERT INTO pr_opened_seen (repo, pr, state, how, head_sha, updated_at) VALUES (?, ?, 'open', ?, ?, ?) ON CONFLICT (repo, pr) DO UPDATE SET state = 'open', how = CASE WHEN pr_opened_seen.state = 'open' THEN pr_opened_seen.how ELSE excluded.how END, head_sha = excluded.head_sha, updated_at = excluded.updated_at")
+  const up = (p: Json) => db.prepare("INSERT INTO pr_opened_seen (repo, pr, state, how, head_sha, updated_at) VALUES (?, ?, 'open', ?, ?, ?) ON CONFLICT (repo, pr) DO UPDATE SET state = 'open', how = CASE WHEN pr_opened_seen.state <> 'open' OR excluded.how = 'stacked' OR pr_opened_seen.how = 'stacked' THEN excluded.how ELSE pr_opened_seen.how END, head_sha = excluded.head_sha, updated_at = excluded.updated_at")
     .run(cfg.repo, Number(p.number), how.get(Number(p.number)) ?? 'open', String(p.headRefOid), at);
   const byNumber = new Map(open.map((p) => [Number(p.number), p]));
+  // A draft that left its stack for dev is woken by pr-ready-watch too (base_merged). When that wake for the same (PR, head) already reached QA
+  // (delivered, or held for coalescing and on its way), this watcher records the PR without waking QA again (#2664 at 9b56982, Dec 22 2026;
+  // #2659 at e66c482, Dec 23 2026: both watchers woke QA within a second).
+  const baseMergedTold = (p: OpenedPr) => {
+    try { return !!db.prepare("SELECT 1 FROM wake_outbox WHERE task = 'pr-ready-watch' AND lower(bot) = 'qa' AND refs LIKE ? AND (state IN ('held', 'sending', 'acked') OR completed_at IS NOT NULL AND state IN ('completed', 'coalesced')) LIMIT 1").get('%' + JSON.stringify(`#${p.number}@${p.head_sha.slice(0, 7)}:base_merged`) + '%'); } catch { return false; }
+  };
+  const skipped: OpenedPr[] = [];
+  for (const p of result.woke) if (p.draft && baseMergedTold(p)) { skipped.push(p); up(byNumber.get(p.number)!); }
+  if (skipped.length) { console.log(`pr-opened-watch: QA already got the base_merged wake for ${skipped.map((p) => `#${p.number}`).join(', ')}; not woken again`); result.woke = result.woke.filter((p) => !skipped.includes(p)); }
   for (const [i, p] of result.woke.entries()) {
     const payload: OpenedPayload = { event: 'pr.opened', to_bot: 'QA', agent_id: cfg.agentId, repo: cfg.repo, text: messageText([p]), prs: [p], instruction: INSTRUCTION, read_more: 'ab context --bot QA' };
     const items: WakeEntry[] = [{ key: `mypr:${repoName}/${p.number}`, kind: 'pr_opened', ref: `${repoName}#${p.number} ${p.reason === 'catch_up' ? 'is open with no QA review' : p.reason} (head ${p.head_sha.slice(0, 7)}): review it`, pr: `${repoName}#${p.number}`, link: p.url, label: `#${p.number} ${p.reason}`, sha: p.head_sha }];
@@ -165,7 +180,9 @@ export async function runPrOpenedWatch(db: DatabaseSync | null, deps: OpenedDeps
 
   // The rest of the ledger: PRs not woken (seeded or still open), closed ones, and the first-run marker once every catch-up wake was delivered.
   const woken = new Set(result.woke.map((p) => p.number));
-  const rest = open.filter((p) => !woken.has(Number(p.number)) && !handsOffNow(db, `${repoName}#${p.number}`, p)); // a PR not based on dev stays unseen: it wakes QA as opened once it is based on dev
+  // A PR not based on dev is recorded as 'stacked' (not woken), so its move to dev is seen as leaving the stack rather than as a new open.
+  const rest = open.filter((p) => !woken.has(Number(p.number)));
+  for (const p of rest) if (handsOffNow(db, `${repoName}#${p.number}`, p)) how.set(Number(p.number), 'stacked');
   const mark = result.seeding && !result.failed;
   if (!mark && !gone.length && !rest.some((p) => state.get(Number(p.number)) !== 'open')) return result;
   try {

@@ -14,6 +14,7 @@ import { blockerPlaceholderId, setBlockerPlaceholderQueued } from './pr-comment-
 import { cardsOnPr } from './ticket-pr-link.ts';
 import { prIdentity } from './ui-modules.ts';
 import { openCardIds, settleCards, writeCard } from './card-write.ts';
+import { qaReadyCard } from './raise-core.ts';
 import { ciState, CI_HOLD_CAP_MS, classifyFailure, contextsOf, failureFingerprint, isActivelyRunning, isCancelled, isPassed, isRunning, runIdOf, supersededCancel } from './ci-checks.ts';
 import { DEFAULT_BRANCHES } from './my-pr-status.ts';
 import { baseWithTip, isConflicting } from './pr-blockers.ts';
@@ -1183,7 +1184,10 @@ export async function reconcileReviewWork(db: DatabaseSync, repo: string, reques
       emit({ source: 'work', kind: 'review.verification_reused', occurred_at: at, bot: 'QA', repo, pr: String(p.number), sha: p.sha, correlation_id: id, meta: { from_sha: carriedFrom, reason: 'own_edits_unchanged' } });
     }
     const verdict = rec.length ? rec[rec.length - 1].verdict : null;
-    const readyCard = ds.find((d) => String(d.id).startsWith(`qa-${p.number}-ready`) && (!d.sha || p.sha.startsWith(String(d.sha))) && !d.superseded_by);
+    // Any QA ready card for this PR at this head, in every id format QA uses (qa-<N>-ready[-<sha>], qa-pr-<N>-ready[-<sha>]; the commit from the id,
+    // else the sha field). Matching only qa-<N>-ready missed QA's own qa-pr-2684-ready (commit only in its sha field): the board then tried to raise
+    // qa-2684-ready-6dc45ce, which the one-ready-card rule refused on every pass (review:rows-backend/2684 stuck in ready_card_refused, Dec 22-23 2026).
+    const readyCard = ds.find((d) => { const q = qaReadyCard(d); return !!q && q.pr === String(p.number) && (!q.sha || p.sha.startsWith(q.sha) || q.sha.startsWith(p.sha)) && !d.superseded_by; });
     let waiting: string | null = null;
     let card: string | null = null;
     let need: 'review' | null = null;

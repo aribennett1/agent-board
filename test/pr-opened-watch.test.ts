@@ -65,7 +65,7 @@ test('a PR not based on dev wakes QA nobody and stays unseen; once it is based o
   e.eric([pr(8, 'd8', { isDraft: true, baseRefName: 'dev' }), pr(9, 'd9', { baseRefName: 'ericb/parent' }), pr(11, 'd11', { isDraft: true, baseRefName: 'ericb/parent' })]);
   await e.run();
   assert.deepEqual(e.sent.map((s) => s.prs[0].number), [8]);
-  assert.deepEqual(e.ledger().map((l) => l.pr), [8]);
+  assert.deepEqual(e.ledger().map((l) => [l.pr, l.how]), [[8, 'opened'], [9, 'stacked'], [11, 'stacked']], 'stacked PRs wake nobody and are recorded as stacked');
   e.sent.length = 0;
   e.eric([pr(8, 'd8', { isDraft: true, baseRefName: 'dev' }), pr(9, 'd9', { baseRefName: 'dev' }), pr(11, 'd11', { isDraft: true, baseRefName: 'ericb/parent' })]);
   await e.run();

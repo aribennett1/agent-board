@@ -151,12 +151,13 @@ export async function runPrReadyWatch(db: DatabaseSync | null, deps: ReadyDeps):
   for (const p of drafts) {
     const n = Number(p.number), head = String(p.headRefOid), base = String(p.baseRefName ?? '');
     // QA already reviewed this head (pass or fail): checks going green adds nothing for QA to do (#2682 at 322deb8, Dec 22 2026: QA failed it at
-    // 18:38Z and was woken again at 19:14Z). A new head is not covered, so it still wakes QA.
+    // 18:38Z and was woken again at 19:14Z), and neither does its base merging (#2664 at 9b56982: QA failed it on Dec 21 and was woken base_merged
+    // on Dec 22 21:04Z). A new head is not covered, so it still wakes QA.
     let reviewed: boolean | undefined;
     const qaReviewedHead = () => (reviewed ??= (deps.qaRecords ?? qaRecordsOf)(cfg.repo, n).some((r) => shaCovers(r.sha, head)));
     const woke = (reason: ReadyReason, detail: string | null) => {
       if (done.has(`${n}:${head}:${reason}`) || handsOffNow(db, `${repoName}#${n}`, p)) return; // a PR not based on dev wakes nobody; a draft on dev does, label or not (Eric, Dec 17 2026 3:24 PM ET)
-      if (reason === 'checks_green' && qaReviewedHead()) return;
+      if ((reason === 'checks_green' || reason === 'base_merged') && qaReviewedHead()) return;
       result.woke.push({ number: n, url: String(p.url), title: String(p.title ?? ''), head_sha: head, base, author: String(p.author?.login ?? ''), mergeable: p.mergeable ?? null, reason, detail });
     };
     const stacked = !!base && !DEFAULT_BRANCHES.has(base);
@@ -172,6 +173,17 @@ export async function runPrReadyWatch(db: DatabaseSync | null, deps: ReadyDeps):
     for (const p of drafts) db.prepare('INSERT INTO pr_draft_base (repo, pr, base, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (repo, pr) DO UPDATE SET base = excluded.base, updated_at = excluded.updated_at').run(cfg.repo, Number(p.number), String(p.baseRefName ?? ''), at);
     for (const [branch, m] of mergedBranches) db.prepare('INSERT INTO pr_merged_seen (repo, pr, branch, merged_at) VALUES (?, ?, ?, ?) ON CONFLICT (repo, pr) DO UPDATE SET branch = excluded.branch, merged_at = excluded.merged_at').run(cfg.repo, m.pr, branch, m.at);
   });
+  // A stacked draft retargeted to dev is also woken by pr-opened-watch as opened. When that wake for the same (PR, head) already reached QA
+  // (delivered, or held for coalescing and on its way), base_merged is recorded without waking QA again (#2664 at 9b56982, Dec 22 2026;
+  // #2659 at e66c482, Dec 23 2026: both watchers woke QA within a second).
+  const openedTold = (p: ReadyPr) => ['opened', 'reopened', 'catch_up'].some((why) => {
+    try { return !!db.prepare("SELECT 1 FROM wake_outbox WHERE task = 'pr-opened-watch' AND lower(bot) = 'qa' AND refs LIKE ? AND (state IN ('held', 'sending', 'acked') OR completed_at IS NOT NULL AND state IN ('completed', 'coalesced')) LIMIT 1").get('%' + JSON.stringify(`#${p.number}@${p.head_sha.slice(0, 7)}:${why}`) + '%'); } catch { return false; }
+  });
+  for (const p of result.woke.filter((p) => p.reason === 'base_merged' && openedTold(p))) {
+    db.prepare('INSERT OR IGNORE INTO pr_ready_seen (repo, pr, head_sha, reason, detail, woken_at) VALUES (?, ?, ?, ?, ?, ?)').run(cfg.repo, p.number, p.head_sha, p.reason, p.detail, at);
+    console.log(`pr-ready-watch: QA already got the opened wake for #${p.number}; not woken again (base_merged)`);
+    result.woke = result.woke.filter((q) => q !== p);
+  }
   for (const [i, p] of result.woke.entries()) {
     const payload: ReadyPayload = { event: EVENT, to_bot: 'QA', agent_id: cfg.agentId, repo: cfg.repo, text: messageText(p), prs: [p], instruction: INSTRUCTION, read_more: 'ab context --bot QA' };
     const items: WakeEntry[] = [{ key: `mypr:${repoName}/${p.number}`, kind: 'pr_ready', ref: `${repoName}#${p.number} may be ready (${p.reason === 'checks_green' ? 'checks green' : `base ${p.detail} merged`}, head ${p.head_sha.slice(0, 7)}): review it at this head; the board marks it ready once your pass is recorded`, pr: `${repoName}#${p.number}`, link: p.url, label: `#${p.number} ${p.reason}`, sha: p.head_sha }];

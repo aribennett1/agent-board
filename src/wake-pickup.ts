@@ -11,6 +11,9 @@ import { BOARD_BOTS, type BoardBot } from '../ui/src/raisedBy.ts';
 // A delivered wake is not picked up when, about 10 minutes later, the bot started no turn, or its turns since then only read the board.
 // Then: one wake to the bot's main session (its own webhook). If that is still not picked up about 10 minutes later: one activity-log line
 // and one wake to Grok Bot, through the stuck-bot path (tellBotNoCard). Never a card on Eric's Home.
+// Untracked wakes (track: false: planner-video results, rewake reminders, and a coalesced wake made only of those) register no wake target,
+// so the bot owes no proof and nothing says whether it picked them up; they are left out (pickup-main re-woke Planner at 5:59 PM ET
+// Dec 22 2026 for video wakes 2918/2919 whose videos were already attached).
 
 export const PICKUP_WAIT_MS = 10 * 60_000;
 /** Wakes older than this are history, not followed (a deploy does not chase yesterday's wakes). */
@@ -42,7 +45,8 @@ export async function checkWakePickup(db: DatabaseSync, now: Date, send: Send): 
   const since = new Date(now.getTime() - LOOKBACK_MS).toISOString();
   const due = new Date(now.getTime() - PICKUP_WAIT_MS).toISOString();
   const rows = db.prepare(`SELECT id, task, bot, completed_at FROM wake_outbox WHERE state = 'completed' AND completed_at > ? AND completed_at <= ?
-    AND task NOT IN ('stuck', ?) AND lower(bot) <> 'grok bot' ORDER BY id`).all(since, due, MAIN_TASK) as Row[];
+    AND task NOT IN ('stuck', ?) AND lower(bot) <> 'grok bot'
+    AND targets IS NOT NULL AND targets <> '[]' ORDER BY id`).all(since, due, MAIN_TASK) as Row[];
   const byBot = new Map<string, Row[]>();
   for (const r of rows) byBot.set(r.bot.toLowerCase(), [...(byBot.get(r.bot.toLowerCase()) ?? []), r]);
   for (const [b, list] of byBot) {

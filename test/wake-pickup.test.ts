@@ -26,6 +26,8 @@ beforeEach(() => {
 function outbox(db: ReturnType<typeof open>, id: number, task: string, at: string, bot = 'engineer') {
   db.prepare("INSERT INTO wake_outbox (id, idem_key, task, bot, kind, refs, state, created_at, updated_at, completed_at) VALUES (?, ?, ?, ?, 'act', '[]', 'completed', ?, ?, ?)")
     .run(id, `k${id}`, task, bot, at, at, at);
+  // A tracked wake registers its targets; tests that model untracked wakes (track: false) pass null.
+  db.prepare('UPDATE wake_outbox SET targets = ? WHERE id = ?').run(JSON.stringify([{ kind: 'pr', item_key: 'pr:rows-backend/' + id }]), id);
 }
 function turn(bot: string, startedAt: string, inv: string, cmds: string[]) {
   const t = openTelemetryDb(tel);
