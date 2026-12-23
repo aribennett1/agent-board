@@ -13,6 +13,7 @@ import { draftedPrKeys, qaRecordsOf } from './feed.ts';
 import { ownEditsSame, ownEditsSameOnBase } from './merge-only-cards.ts';
 import { autoPassMergeOnly, type MergePassFn } from './merge-pass.ts';
 import { closeStaleReadyCards } from './ready-upkeep.ts';
+import { labelConflicts, type AddLabel } from './conflict-label.ts';
 import { prDataAsync } from '../bin/gh-enrich.mjs';
 
 // Wakes QA once per new head SHA on teammate PRs where Eric is asked to review or has reviewed.
@@ -52,7 +53,8 @@ export type Retire = (repoName: string, pr: number, state: 'merged' | 'closed') 
 export type PushDeps = { gh?: Gh; hide?: Hide; retire?: Retire; send: PushSend; now?: () => Date; config?: ReviewPushConfig; dryRun?: boolean; work?: ReviewWorkDeps | false;
   /** True only when the PR's own edits are known to be the same at prev and new (default: ownEditsSame or ownEditsSameOnBase on the local rows-backend clone). */
   unchangedEdits?: (base: string, prev: string, next: string) => boolean;
-  mergePass?: MergePassFn };
+  mergePass?: MergePassFn;
+  addLabel?: AddLabel };
 export type PushResult = { seen: number; requested?: { number: number; url: string; title: string; sha: string }[]; review_work?: { dispatched: string[]; resolved: string[] }; woke: PushPr[]; merged: PushPr[]; reviewed: PushPr[]; retired: { number: number; state: 'merged' | 'closed' }[]; failed: number; delivered: boolean };
 
 const defaultGh: Gh = (args) => ghRun(args, 'review-push-watch', args[0] === 'api' ? 'api compare' : 'pr list');
@@ -76,10 +78,10 @@ export function isBaseMergeOnly(compare: Json, base: string, prShas?: Set<string
   return commits.every((c: Json) => Array.isArray(c?.parents) && c.parents.length > 1 && re.test(String(c?.commit?.message ?? '')));
 }
 
-type Candidate = { number: number; url: string; title: string; base: string; sha: string; requested?: boolean };
+type Candidate = { number: number; url: string; title: string; base: string; sha: string; requested?: boolean; author: string; mergeable: string | null; labels: string[] };
 
 async function listCandidates(gh: Gh, cfg: ReviewPushConfig, drafted: number[] = []): Promise<{ cands: Candidate[]; ended: PushResult['retired'] }> {
-  const search = (q: string) => gh(['pr', 'list', '--repo', cfg.repo, '--state', 'open', '--search', `${q}:${cfg.login}`, '--limit', '100', '--json', 'number,url,headRefOid,baseRefName,author,title']);
+  const search = (q: string) => gh(['pr', 'list', '--repo', cfg.repo, '--state', 'open', '--search', `${q}:${cfg.login}`, '--limit', '100', '--json', 'number,url,headRefOid,baseRefName,author,title,mergeable,labels']);
   const outs = await Promise.all([search('review-requested'), search('reviewed-by')]);
   const me = cfg.login.toLowerCase();
   const byNumber = new Map<number, Json>();
@@ -96,7 +98,8 @@ async function listCandidates(gh: Gh, cfg: ReviewPushConfig, drafted: number[] =
   }
   const cands = [...byNumber.values()]
     .filter((p) => String(p.author?.login ?? '').toLowerCase() !== me && p.headRefOid && Number(p.number) > 0)
-    .map((p) => ({ number: Number(p.number), url: String(p.url), title: String(p.title ?? ''), base: String(p.baseRefName ?? ''), sha: String(p.headRefOid), requested: requested.has(Number(p.number)) }));
+    .map((p) => ({ number: Number(p.number), url: String(p.url), title: String(p.title ?? ''), base: String(p.baseRefName ?? ''), sha: String(p.headRefOid), requested: requested.has(Number(p.number)),
+      author: String(p.author?.login ?? ''), mergeable: p.mergeable ?? null, labels: ((p.labels ?? []) as Json[]).map((l) => String(l.name)) }));
   return { cands, ended };
 }
 
@@ -159,6 +162,8 @@ async function runPushPass(db: DatabaseSync | null, deps: PushDeps): Promise<Pus
     return result;
   }
   result.seen = cands.length;
+  // Conflicted teammate PRs get their label from the board (src/conflict-label.ts). An injected gh (tests) writes nothing unless it brings addLabel.
+  if (!deps.dryRun && (deps.addLabel || !deps.gh)) await labelConflicts(cfg.repo, cands, deps.addLabel).catch((e) => console.error(`review-push-watch: conflict labels failed: ${errText(e)}`));
   result.requested = cands.filter((c) => c.requested).map((c) => ({ number: c.number, url: c.url, title: c.title, sha: c.sha }));
   // A drafted PR that merged or closed no longer asks Eric anything: its open comments and cards go (ab review-close). The next tick finds nothing left to retire.
   if (deps.retire && !deps.dryRun) for (const p of result.retired) await deps.retire(repoName, p.number, p.state).catch((e) => console.error(`review-push-watch: could not retire #${p.number}: ${errText(e)}`));
