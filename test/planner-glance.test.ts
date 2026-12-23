@@ -1,6 +1,6 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -14,15 +14,29 @@ import { abEnv } from './helpers.ts';
 
 type Json = Record<string, any>;
 const NOW = new Date('2026-11-26T23:00:00.000Z'); // 6:00 PM ET
+
+// Every temp dir a test makes is removed when the file finishes (they used to pile up as /tmp/ab-planner-*).
+const tmpDirs: string[] = [];
+const tmpDbs: { close(): void }[] = [];
+function makeTmp(prefix: string) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tmpDirs.push(dir);
+  return dir;
+}
+after(() => {
+  for (const db of tmpDbs) { try { db.close(); } catch {} }
+  for (const dir of tmpDirs) rmSync(dir, { recursive: true, force: true });
+});
 const MIN = 60_000;
 const iso = (offsetMin: number) => new Date(NOW.getTime() + offsetMin * MIN).toISOString();
 
 function setup(board: Json = { decisions: [], asks: [] }) {
-  const dir = mkdtempSync(join(tmpdir(), 'ab-planner-'));
+  const dir = makeTmp('ab-planner-');
   const plansDir = join(dir, 'plans');
   mkdirSync(plansDir);
   const cfg = { routedFile: join(dir, 'planner-routed.txt'), plansDir, openTicketsFile: join(dir, 'open-tickets.json') };
   const db = open(join(dir, 'board.db'));
+  tmpDbs.push(db);
   writeFileSync(cfg.routedFile, 'ROWS-9001\n');
   const plan = (id: string, text: string, ageMin = 24 * 60) => {
     mkdirSync(join(plansDir, id), { recursive: true });
@@ -161,7 +175,7 @@ test('boardFeed puts the rows first in glance.tickets, and nothing when no plann
 });
 
 test('ab slack-posted records channel, ts and permalink on the card and in the log; bad input is refused', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'ab-posted-'));
+  const dir = makeTmp('ab-posted-');
   const dbPath = join(dir, 'board.db');
   open(dbPath).close();
   const ab = (...args: string[]) => {
