@@ -32,9 +32,12 @@
 //                                                      revert-check runs this and lets exactly those hunks through on exactly that commit.
 //   ab schema [undo-pass|decision|review|slack] [--json]          The one card schema: limits from the validator's constants, the prose you write, the
 //                                                      fields the builder fills, and a built example that passes lint.
-//   ab say --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." (or --text - to read stdin) [--title "short complete line"] [--ref <card id, PR/ticket link, or wake item key>] [--answers <ask id>] [--next "1:15 PM ET"]
-//                                                      A STATEMENT. It becomes a sidebar NOTIFICATION only when it answers a question Eric asked: --answers <ask id>,
-//                                                      or his open free-text question on the --ref item (src/notices.ts eligibleAsk); then the text lint applies
+//   ab say --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." (or --text - to read stdin) [--title "short complete line"] [--ref <card id, PR/ticket link, or wake item key>] [--answers <ask id>] [--eric-said "<what Eric said, where/when>"] [--next "1:15 PM ET"]
+//                                                      A STATEMENT. It becomes a sidebar NOTIFICATION when it answers a question Eric asked: --answers <ask id>,
+//                                                      or his open free-text question on the --ref item (src/notices.ts eligibleAsk); OR when Eric authorized it
+//                                                      outside the board (chat, voice call, group chat): --eric-said "<what Eric said, where/when>" with --ref <card id>
+//                                                      to point at a card, e.g. ab notify --bot QA --text "..." --ref <card id> --eric-said "Eric asked on the call".
+//                                                      Then the text lint applies
 //                                                      (800 chars, 280 per paragraph, ticket/PR mentions as markdown links) and it prints the notice id. Anything else
 //                                                      (progress, "pushed", "reviewed", CI status, "raising a card") goes to the ACTIVITY LOG instead, exit 0, with
 //                                                      a completion record for the --ref item: {"ok":true,"posted":null,"channel":"activity","activity_id","completion_id"}.
@@ -93,8 +96,10 @@
 //                                                      slack.text must start with "This is Eric's bot posting on his behalf."
 //                                                      A bot must never post a Slack draft; only the board posts it, after his Send.
 //                                                      Same group/card_ref/id-prefix rules as raise. -> {"ok","board":"live","card":{...}}
-//   ab notify --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." [--next "1:15 PM ET"] [--link url]
-//                                                      [--eric-said "<what Eric authorized>"]: Eric authorized this notification outside the board, so it is a notification even without a question of his.
+//   ab notify --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." [--next "1:15 PM ET"] [--link url] [--eric-said "<what Eric said, where/when>"]
+//                                                      [--eric-said "<what Eric said, where/when>"] + [--ref <card id>]: Eric authorized this notification outside the
+//                                                      board (chat, voice call, group chat), so it is a notification even without a question of his, e.g.
+//                                                      Example: ab notify --bot "dr eggbot" --text "A new card is up." --ref <card id> --eric-said "Eric asked on the call"
 //                                                      (alias of ab say: same code path; --link is --ref, --next "<when>" is stored as next_update; prints posted/id/next_update/link)
 //                                                      posts a short Markdown status note to the Notifications tab (starting work, a next-update time, a QA approval).
 //                                                      Ticket and PR mentions in --text must be markdown links, same rule as raise.
@@ -1228,8 +1233,12 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const sayCmd = cmd; // notify is an alias of say: one code path
   if (CHECK_ONLY) args.splice(args.indexOf("--check"), 1);
   // ab say|notify --bot <name> --text "..." [--ref <card id, PR/ticket link, or wake item key>] [--answers <ask id>] [--next "1:15 PM ET"]: a bot's
-  // statement that needs no answer. A NOTIFICATION only when it answers a question Eric asked (src/notices.ts); otherwise an activity-log row
-  // (plus a completion record for its --ref). Never a card, never waits on Eric.
+  // statement that needs no answer. Never a card, never waits on Eric. Three paths (notification gate, src/notices.ts postNotice):
+  //   (a) it answers one of Eric's board questions (--answers <ask id>, or his open question on the --ref item) -> NOTIFICATION;
+  //   (b) --eric-said "<what Eric said, where/when>" (+ --ref <card id> to point at a card): Eric authorized this notification outside the
+  //       board (chat, voice call, group chat) -> NOTIFICATION even without a question (Eric, Dec 23 2026);
+  //   (c) neither -> activity-log row only (plus a completion record for its --ref); a no_question result tells the bot about (b).
+  // Example (b): ab notify --bot "dr eggbot" --text "A new card is up for your decision." --ref <card id> --eric-said "Eric asked on the voice call to notify him when a new card is up"
   const NO_QUESTION = ["--options", "--option", "--question", "--multi", "--multiSelect", "--allow-custom", "--priority", "--what-happens-after", "--context"];
   for (const a of args) if (NO_QUESTION.includes(a.split("=")[0])) dieRefuse(2, sayCmd + ": " + a.split("=")[0] + " is not allowed: a statement has no options and no question (use ab raise to ask Eric something)", "say_has_question");
   // A flag given twice left the second copy behind as "unexpected argument --text", which hid the cause (Grok Bot notify refused, Dec 2 2026 11:08 AM ET). Name it.
@@ -1332,7 +1341,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     // A repeat of this bot's line on the same item and head within a few minutes (card eggbot-bots-say-dedupe): the first line stands, the command still succeeds.
     if (out.duplicate_of) { console.log(JSON.stringify({ ok: true, posted: null, channel: "activity", deduped: true, activity_id: out.activity_id, completion_id, bot: sayBot, ref: storedRef, created_at: at, note: "Already said: you wrote a line on this item at this head in the last few minutes (activity " + out.activity_id + "), so this one was not added. Nothing to retry." })); process.exit(0); }
     console.error("LOGGED activity " + out.activity_id + " " + at + " (not a notification: " + out.reason + ")");
-    console.log(JSON.stringify({ ok: true, posted: null, channel: "activity", activity_id: out.activity_id, completion_id, reason: out.reason, bot: sayBot, ref: storedRef, created_at: at, note: "Logged to the activity log, not shown to Eric: only an answer to a question he asked (--answers <ask id>, or his open question on the --ref item) becomes a notification. Cards are for decisions." }));
+    if (out.reason === "no_question") console.error('HINT: if Eric asked you to send this as a notification, add --eric-said "<what Eric said, where/when>" and --ref <card id>.');
+    console.log(JSON.stringify({ ok: true, posted: null, channel: "activity", activity_id: out.activity_id, completion_id, reason: out.reason, bot: sayBot, ref: storedRef, created_at: at, note: "Logged to the activity log, not shown to Eric: only an answer to a question he asked (--answers <ask id>, or his open question on the --ref item) becomes a notification. Cards are for decisions." + (out.reason === "no_question" ? ' If Eric asked you (in chat, on a voice call, in a group chat, anywhere outside the board) to send this as a notification, send it again with --eric-said "<what Eric said, where/when>" and --ref <card id>, e.g. ab notify --bot <name> --text "..." --ref <card id> --eric-said "Eric asked on the voice call to notify him when a new card is up".' : "") }));
     process.exit(0);
   }
   const id = out.id;

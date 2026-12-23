@@ -6,6 +6,16 @@ import { attentionEvent } from './attention-telemetry.ts';
 import { cardIdsIn } from './notice-card-ids.ts';
 import { splitBoard } from './board-view.ts';
 
+/**
+ * Notification gate (src/notices.ts postNotice). A bot statement (ab say / ab notify) reaches Eric as a NOTIFICATION by one of two paths;
+ * otherwise it is written to the activity log only:
+ *   (a) it answers one of Eric's own board questions: --answers <ask id>, or his open free-text question on the --ref item
+ *       (spec sec. 4, Dec 10 2026; eligibleAsk below);
+ *   (b) the bot states Eric authorized the notification outside the board (chat, voice call, group chat): --eric-said "<what Eric said, where/when>"
+ *       (NoticeIn.ericSaid; Eric, Dec 23 2026). Add --ref <card id> so the notification points at that card. No tokens or authorization log.
+ *   (c) neither: activity log only (reason no_question and the like), never shown to Eric.
+ * Example (b): ab notify --bot "dr eggbot" --text "A new card is up for your decision: the retry copy on #2400." --ref engineer-pr-2400-retry-copy --eric-said "Eric asked on the Dec 23 voice call to notify him when a new card is up"
+ */
 // Notifications are only answers to an informational question Eric asked (spec sec. 4, Dec 10 2026). postNotice is the one runtime
 // writer of ui_notifications and enforces that mechanically: a notice is created only when it is linked to one of his own asks on the
 // board (free-text kinds below) that no other notification answered yet. Anything else (script notices, CI progress, "QA reviewed",
@@ -86,7 +96,8 @@ export function itemKeysOf(link: string | null | undefined, itemKey?: string | n
   return [...out];
 }
 
-/** The ask this notice may answer, or the reason none qualifies. Pure over the db; the ask must be Eric's own question and not answered by a notification yet. */
+/** Path (a) of the notification gate: the ask this notice may answer, or the reason none qualifies (e.g. no_question). A no_question result still
+ * becomes a notification when the caller passes ericSaid (path b). Pure over the db; the ask must be Eric's own question and not answered by a notification yet. */
 export function eligibleAsk(db: DatabaseSync, n: Pick<NoticeIn, 'bot' | 'answers' | 'link' | 'itemKey' | 'at'> & { text?: string | null }): { ask: Ask } | { reason: string } {
   const e = askFor(db, n);
   if ('ask' in e && n.text != null && announcesCard(db, n.text, [...itemKeysOf(n.link, n.itemKey), e.ask.item_key])) return { reason: 'card_announcement' };
@@ -111,8 +122,8 @@ function askFor(db: DatabaseSync, n: Pick<NoticeIn, 'bot' | 'answers' | 'link' |
 }
 
 /**
- * The one runtime writer of ui_notifications. A notice linked to an eligible ask becomes a notification (with its origin row and the
- * bot.notify ticket event); anything else goes to the activity log. Callers validate and own any transaction.
+ * The one runtime writer of ui_notifications. Paths (see the gate docblock at the top of this file): (a) an eligible ask -> notification with its
+ * origin row; (b) no eligible ask but ericSaid -> notification without an origin row; (c) otherwise -> activity log. Callers validate and own any transaction.
  */
 export function postNotice(db: DatabaseSync, n: NoticeIn): NoticeOut {
   const created_at = n.at ?? new Date().toISOString();

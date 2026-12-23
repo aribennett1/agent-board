@@ -84,3 +84,17 @@ test('a blank --eric-said is refused', () => {
   assert.equal(r.code, 2);
   assert.equal(rows(dbPath).n.length, 0);
 });
+
+// Eric, Dec 23 2026 3:23 PM ET: a no_question log tells the bot how to make it a notification when Eric authorized it outside the board.
+test('a no_question log hints at --eric-said and --ref; the short rules and say/notify help show --eric-said with an example', () => {
+  const dbPath = seed();
+  const r = ab(dbPath, 'say', '--bot', 'QA', '--text', 'A new card is up for your review now.');
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.out.reason, 'no_question');
+  assert.match(r.out.note, /send it again with --eric-said "<what Eric said, where\/when>" and --ref <card id>/);
+  const run = (...args: string[]) => execFileSync(process.execPath, ['bin/ab.mjs', ...args, '--fresh'], { env: { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_FILE: '' }, encoding: 'utf8' });
+  for (const out of [run('rules'), run('say', '--help'), run('notify', '--help')]) {
+    assert.match(out, /--eric-said/);
+    assert.match(out, /--eric-said "Eric asked on the call"/);
+  }
+});

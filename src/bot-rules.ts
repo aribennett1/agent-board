@@ -79,7 +79,7 @@ A Slack message for the owner to send belongs on \`ab slack-draft\`, not a regul
 
 ## \`ab say\`
 
-\`ab say --bot <name> --text "..." [--title "short complete line"] [--ref <ref>] [--answers <ask id>] [--next "when"]\` posts a statement. \`ab notify\` is an alias (\`--link\` means \`--ref\`).
+\`ab say\` / \`ab notify\`: a notification if it answers one of Eric's board questions (\`--answers <ask id>\`), or if Eric authorized it outside the board: \`--eric-said "<what Eric said>" --ref <card id>\`. Else activity log. E.g. \`ab notify --bot QA --text "..." --ref <card id> --eric-said "Eric asked on the call"\`
 
 Three channels, enforced by the board: a card is for a decision or action Eric must take; a notification answers a question he asked, or states that Eric authorized it from outside the board (\`--eric-said "<what Eric authorized>"\`, with \`--ref <card id>\` to point at a card); everything else is the activity log.
 
