@@ -1,4 +1,4 @@
-import { useRef, useState, useEffect } from "react";
+import { Children, cloneElement, isValidElement, useMemo, useRef, useState, useEffect, type ReactElement, type ReactNode } from "react";
 import { track } from "./attention";
 import type { BoardNotification } from "./data/types";
 import { TIME_ZONE } from "./config";
@@ -69,11 +69,70 @@ async function postClear(body: { id: number } | { all: true } | { ids: number[] 
 export const initial = (bot: string) => (bot.trim()[0] ?? "?").toUpperCase();
 export const avatarClass = (bot: string) => (isBoardBot(bot) ? botPillClass(bot).replace("bot-pill ", "") : "bot-pill-grok");
 
+
+// Card ids named in a notice become links that jump to that card and expand it, the same jumpToCard the pinned Slack draft
+// notices use. Only ids of cards the board has loaded count, so ordinary words are never linked.
+const ID_CHAR = /[\w-]/;
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+export function cardIdsIn(text: string, ids: ReadonlySet<string>): string[] {
+  return [...ids].filter((id) => id && text.includes(id));
+}
+
+function splitCardIds(text: string, ids: readonly string[], key: string): ReactNode {
+  if (!ids.length) return text;
+  const re = new RegExp(ids.map(escapeRe).join("|") || "(?!)", "g");
+  const out: ReactNode[] = [];
+  let last = 0;
+  for (const m of text.matchAll(re)) {
+    const at = m.index ?? 0;
+    const before = text[at - 1];
+    const after = text[at + m[0].length];
+    if ((before && ID_CHAR.test(before)) || (after && ID_CHAR.test(after))) continue;
+    if (at > last) out.push(text.slice(last, at));
+    out.push(<CardLink key={`${key}-${at}`} id={m[0]} />);
+    last = at + m[0].length;
+  }
+  if (!out.length) return text;
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+
+// Walk the rendered markdown and link card ids in its plain text only; text inside an existing link or button is left alone.
+function linkCardIds(node: ReactNode, ids: readonly string[], key = "c"): ReactNode {
+  if (!ids.length) return node;
+  if (typeof node === "string") return splitCardIds(node, ids, key);
+  if (Array.isArray(node)) return node.map((n, i) => linkCardIds(n, ids, `${key}-${i}`));
+  if (isValidElement(node)) {
+    const el = node as ReactElement<{ children?: ReactNode }>;
+    if (el.type === "a" || el.type === "button" || el.type === "code" || el.type === "pre" || el.props.children === undefined) return el;
+    return cloneElement(el, undefined, Children.map(el.props.children, (c, i) => linkCardIds(c, ids, `${key}-${i}`)));
+  }
+  return node;
+}
+
+function CardLink({ id, label }: { id: string; label?: string }) {
+  return (
+    <button
+      type="button"
+      className="card-link notice-card-link"
+      title={"Jump to card " + id}
+      onClick={(e) => {
+        e.stopPropagation();
+        void jumpToCard(id);
+      }}
+    >
+      {label ?? id}
+    </button>
+  );
+}
+
 // The title and body of one notice: open by default; collapsed (via the chevron or a click), each is clipped to a line. Missing or empty text renders nothing (the helpers are null-safe).
-function NoticeText({ n }: { n: BoardNotification }) {
+function NoticeText({ n, cardIds }: { n: BoardNotification; cardIds: ReadonlySet<string> }) {
   const [open, setOpen] = useState(true);
   const title = isCompleteTitle(n.title) ? n.title : "";
   const body = bodyAfterTitle(n.text, n.title);
+  const ids = useMemo(() => cardIdsIn(`${title} ${body} ${n.link ?? ""}`, cardIds).sort((a, b) => b.length - a.length), [title, body, n.link, cardIds]);
   if (!title && !body) return null;
   const toggle = (e: { target: EventTarget }) => {
     if (!(e.target as HTMLElement).closest?.("a,button")) setOpen((o) => !o);
@@ -83,10 +142,10 @@ function NoticeText({ n }: { n: BoardNotification }) {
       <CollapseChevron collapsed={!open} onToggle={() => setOpen((o) => !o)} label="notification" />
       {title && (
         <p className="notice-title">
-          <RichText text={title} k={`nt-${n.id}`} className="md md-frag" />
+          {linkCardIds(RichText({ text: title, k: `nt-${n.id}`, className: "md md-frag" }), ids)}
         </p>
       )}
-      {body && <Markdown text={body} className="md notice-text" />}
+      {body && linkCardIds(Markdown({ text: body, className: "md notice-text" }), ids)}
     </div>
   );
 }
@@ -210,6 +269,7 @@ export function Notifications({
   const outbox = useOutboxItems();
   const queuedDismissals = dismissedIds(outbox);
   const slackDrafts = openSlackNotices(decisions, localRecords, outbox, staleCtx);
+  const cardIds = useMemo(() => new Set(decisions.map((d) => String(d.id))), [decisions]);
 
   // Oldest first, so a new note is added at the bottom.
   const visible = oldestFirst(items.filter((n) => !n.cleared_at && !hidden.has(n.id) && !queuedDismissals.has(n.id)));
@@ -292,7 +352,7 @@ export function Notifications({
                   <strong className={`notice-bot ${avatarClass(n.bot)}`}>{n.bot}</strong>
                   <time dateTime={n.created_at}>{noticeTime(n.created_at, now)}</time>
                 </p>
-                <NoticeText n={n} />
+                <NoticeText n={n} cardIds={cardIds} />
                 {n.next_update && <p className="notice-next">Next update by {n.next_update}</p>}
                 {n.link && (
                   <p className="notice-link">
@@ -300,6 +360,10 @@ export function Notifications({
                       <a href={n.link} target="_blank" rel="noopener noreferrer">
                         {n.link}
                       </a>
+                    ) : cardIds.has(n.link) ? (
+                      <span>
+                        About card <CardLink id={n.link} />
+                      </span>
                     ) : (
                       <span>About card {n.link}</span>
                     )}
