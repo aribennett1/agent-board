@@ -241,6 +241,8 @@
 //                                                      file an optimization idea (src/ideas.ts). Use it when a command, check or board rule could
 //                                                      prevent a miss or save a turn (prompt rules last). The board sends Eric at most one card per
 //                                                      bot per day; nothing is built until he says so.
+//   ab video-built --ticket ROWS-N --video <mp4> --spec-sha <sha>   planner-video's result when nothing was published: Planner is woken only if no
+//                                                      card carries the video within 30 minutes
 //   ab spike-verdict --bot "Grok Bot" '<json>' | ab spike-verdict --bot "Grok Bot" < verdict.json
 //                                                      Grok Bot's verdict on a box resource alert (temporary spike or real problem), stored in telemetry.db (table spike_verdicts).
 //   ab ci-diagnosis <signature | ci:<repo>/<n>:<check>> --verdict code|not_ours|flaky --summary "<one line>" --bot <name> [--ttl-days N]
@@ -2326,6 +2328,12 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     if (!BOARD_BOTS.has(bot) || isBlank(text) || (fix !== undefined && !FIX_KINDS.includes(fix))) die(2, "idea: usage: ab idea --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text \"...\" [--ref <repo>#<pr>|<card>] [--fix " + FIX_KINDS.join("|") + "]");
     console.log(JSON.stringify({ ok: true, ...addIdea(sql(), { bot, text, ref, fix }, new Date().toISOString()) }));
   }
+} else if (cmd === "video-built") {
+  // planner-video's mode-none result: the board wakes Planner only if no card carries this video in 30 minutes (src/video-built.ts).
+  const ticket = flag(args, "--ticket"), video = flag(args, "--video"), specSha = flag(args, "--spec-sha");
+  if (!ticket || !video || !specSha || !fs.existsSync(video)) die(2, "video-built: usage: ab video-built --ticket ROWS-N --video <mp4> --spec-sha <sha>");
+  const { recordVideoBuilt } = await import("../src/video-built.ts");
+  console.log(JSON.stringify({ ok: true, ...recordVideoBuilt(sql(), { ticket, video, spec_sha: specSha }, new Date().toISOString()) }));
 } else if (cmd === "spike-verdict") {
   // Grok Bot's verdict on a box resource alert, kept in telemetry.db. Strict input, idempotent upsert on (resource, alert_at).
   const bot = flag(args, "--bot") ?? process.env.AGENT_BOT;
