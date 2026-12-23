@@ -1,4 +1,5 @@
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { setCardLocator } from "./jumpToCard";
 import { CardShell } from "./CardShell";
 import { CollapseChevron } from "./collapse";
 import { isPerFindingReview } from "./reviewFindings";
@@ -658,7 +659,7 @@ function BotSection({ name, open, collapsed, onToggle, topics, card, reviewKey }
   const groups = (
     <>
       {progress.length > 0 && (
-        <div className="topic-group">
+        <div className="topic-group" data-group="progress">
           <button type="button" className="group-toggle" aria-expanded={showProgress} onClick={() => setShowProgress((x) => !x)}>
             In progress ({progress.length})
           </button>
@@ -666,7 +667,7 @@ function BotSection({ name, open, collapsed, onToggle, topics, card, reviewKey }
         </div>
       )}
       {doneCount > 0 && (
-        <div className="topic-group">
+        <div className="topic-group" data-group="done">
           <button type="button" className="group-toggle" aria-expanded={showDone} onClick={toggleDone}>
             {showDone ? "Hide done" : `Show done (${doneCount})`}
           </button>
@@ -740,6 +741,18 @@ export function Conversation({ topics, onOpen, briefs, details, chrome, reviewKe
   };
   const nameOf = (t: Topic) => t.raisedBy ?? UNKNOWN;
   const doneInfo = useDoneInfo();
+  // Tell jumpToCard which section, group and topic hold each card, so a jump opens only that path.
+  const listedRef = useRef(listed);
+  listedRef.current = listed;
+  useEffect(
+    () =>
+      setCardLocator((id) => {
+        const key = `decision:${id}`;
+        const t = listedRef.current.find((x) => x.keys.includes(key) || x.open.some((q) => q.decision?.id === id));
+        return t ? { section: t.raisedBy ?? UNKNOWN, topic: t.key, group: t.group } : undefined;
+      }),
+    [],
+  );
   const names = SECTION_ORDER.filter((n) => topics.some((t) => nameOf(t) === n) || (doneInfo.summary?.by_bot?.[n] ?? 0) > 0);
   return (
     <div className="view convo">
