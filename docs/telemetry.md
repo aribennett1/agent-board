@@ -178,7 +178,7 @@ Every boundary records what ran, on what, and whether it returned anything new, 
   `cache` (`hit` = 304, `miss`, `none`) and `rate_remaining`. Every run inside a poller pass (`startPoller`,
   `startAdaptivePoller`) or a feed refresh has `correlation_id` = `meta.cycle_id` = the pass id; the `feed.refresh`
   event uses the same id as its `event_uid`.
-- **Provenance** (`config_provenance`): hourly, local files only. Repo HEADs (agent-board-live, agent-board,
+- **Provenance** (`config_provenance`): hourly, local files only. Repo HEADs (agent-board,
   eric-skills), one hash per skill, hook, lesson and ops file plus a tree hash, bot instruction text hash and length,
   harness, node version and telemetry schema version. A new row only when a value changes; join a past event to the
   config active then with `first_seen_at <= occurred_at <= last_seen_at` (the hourly cadence bounds precision to 1 h).

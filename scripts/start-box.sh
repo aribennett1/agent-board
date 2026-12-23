@@ -11,8 +11,8 @@ if [ -z "${BOX_RESTORE_CHILD:-}" ] && [ -x "${RESTORE}" ]; then
 fi
 
 OPS_DIR=/workspace/agent-board-ops
-# The running board is this live checkout of origin/main, not /workspace/agent-board.
-BOARD_DIR=/workspace/agent-board-live
+# The one board checkout, kept on origin/main.
+BOARD_DIR=/workspace/agent-board
 DATA_DIR=/workspace/agent-board-data
 START_LOG=${OPS_DIR}/start.log
 LOCK=${OPS_DIR}/start.lock

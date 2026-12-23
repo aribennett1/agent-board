@@ -18,7 +18,7 @@ export type ProvenanceRoots = {
 };
 
 export const DEFAULT_ROOTS = (): ProvenanceRoots => ({
-  repos: { 'agent-board-live': '/workspace/agent-board-live', 'agent-board': '/workspace/agent-board', 'eric-skills': '/workspace/eric-skills' },
+  repos: { 'agent-board': '/workspace/agent-board', 'eric-skills': '/workspace/eric-skills' },
   trees: {
     skill: '/home/box/agent-data/workflows',
     hook: '/workspace/eric-skills/hooks',
