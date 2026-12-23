@@ -12,6 +12,8 @@ import { reconcileReviewWork, type ReviewWorkDeps } from './work-ledger.ts';
 import { draftedPrKeys, qaRecordsOf } from './feed.ts';
 import { ownEditsSame, ownEditsSameOnBase } from './merge-only-cards.ts';
 import { autoPassMergeOnly, type MergePassFn } from './merge-pass.ts';
+import { closeStaleReadyCards } from './ready-upkeep.ts';
+import { prDataAsync } from '../bin/gh-enrich.mjs';
 
 // Wakes QA once per new head SHA on teammate PRs where Eric is asked to review or has reviewed.
 // - Reads only: two gh searches (review-requested, reviewed-by) list the PRs; per changed PR, gh api compare plus the PR's commit list check for a base-merge-only push.
@@ -127,7 +129,7 @@ export async function runReviewPushWatch(db: DatabaseSync | null, deps: PushDeps
   try {
     const cfg = deps.config ?? loadReviewPushConfig();
     const repoName = cfg.repo.split('/').pop()!;
-    const live: ReviewWorkDeps = { qaRecords: qaRecordsOf, drafted: () => new Set(draftedPrKeys(db).filter((k) => k.repo === repoName).map((k) => k.number)) };
+    const live: ReviewWorkDeps = { qaRecords: qaRecordsOf, prFacts: deps.gh ? undefined : (n) => prDataAsync(repoName, n, cfg.repo.split('/')[0]) as Promise<Json | null>, drafted: () => new Set(draftedPrKeys(db).filter((k) => k.repo === repoName).map((k) => k.number)) };
     result.review_work = await reconcileReviewWork(db, repoName, result.requested, (deps.now ?? (() => new Date()))(), { ...live, ...(deps.work ?? {}), send: deps.send as unknown as (p: Json) => Promise<boolean> });
   } catch (e) {
     console.error(`review-push-watch: review coverage failed: ${errText(e)}`);
@@ -169,6 +171,8 @@ async function runPushPass(db: DatabaseSync | null, deps: PushDeps): Promise<Pus
     }
   };
   for (const c of cands) {
+    // A ready card for an older head closes itself (src/ready-upkeep.ts).
+    if (db && !deps.dryRun) closeStaleReadyCards(db, repoName, c.number, c.sha, now);
     let prev = ledger(c.number);
     if (prev === c.sha) continue;
     // The head moved: open drafted comments whose code changed are hidden before QA is woken for them.

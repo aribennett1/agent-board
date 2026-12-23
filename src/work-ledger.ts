@@ -15,6 +15,8 @@ import { cardsOnPr } from './ticket-pr-link.ts';
 import { prIdentity } from './ui-modules.ts';
 import { openCardIds, settleCards, writeCard } from './card-write.ts';
 import { qaReadyCard } from './raise-core.ts';
+import { readyBlockers } from './ready-upkeep.ts';
+import { workflowRun } from './workflow-log.ts';
 import { ciState, CI_HOLD_CAP_MS, classifyFailure, contextsOf, failureFingerprint, isActivelyRunning, isCancelled, isPassed, isRunning, runIdOf, supersededCancel } from './ci-checks.ts';
 import { DEFAULT_BRANCHES } from './my-pr-status.ts';
 import { baseWithTip, isConflicting } from './pr-blockers.ts';
@@ -1107,6 +1109,9 @@ export type ReviewWorkDeps = {
   qaRecords?: (repoFull: string, n: number) => { sha: string; verdict: string | null }[];
   /** The PR's own edits are the same at two shas against origin/<base> (default src/merge-only-cards.ts ownEditsSame; tests stub it). */
   sameEdits?: (base: string, oldSha: string, newSha: string) => boolean;
+  /** GitHub's facts for one PR (bin/gh-enrich.mjs prDataAsync). When given, the board raises a ready card only once every ready condition
+   *  is true at the head (src/ready-upkeep.ts). */
+  prFacts?: (n: number) => Promise<Json | null>;
   /** PR numbers with QA's drafted comments still waiting for Eric's approval (src/feed.ts draftedPrKeys). */
   drafted?: () => Set<number>;
   /** The PR's own edits are the same at two shas, each against the base commit it was built on (default src/merge-only-cards.ts ownEditsSameOnBase; tests stub it). */
@@ -1117,17 +1122,17 @@ export type ReviewWorkDeps = {
 
 export const REVIEW_INSTRUCTION = `Review requests to Eric that nothing on the board covers yet. For each PR: if you have no review at head_sha, review it now (your criteria, ab qa-record, drafted findings for his approval). If you already reviewed an earlier commit of the PR, review only the changes since that commit (git diff <your last reviewed sha>..head_sha, plus whether your earlier findings are fixed), not the whole PR again. No notice or ab say is needed: the board sees your record, drafts and card. ${NOTICE_TAIL}`;
 
-/** The board's own review-ready card for a PR QA already passed at its head: written once per head (id qa-<pr>-ready-<sha7>: an answered card is never restored, so a new head is a new card). */
+/** The board's own review-ready card for a PR QA already passed at its head: written once per head (id qa-pr-<pr>-ready-<sha7>, the stored ready-card format: an answered card is never restored, so a new head is a new card). */
 function raiseReadyCard(db: DatabaseSync, p: { number: number; url: string; title: string; sha: string }, now: Date): { id: string } | { waiting: string } {
   const short = p.sha.slice(0, 9);
-  const id = `qa-${p.number}-ready-${short.slice(0, 7)}`;
+  const id = `qa-pr-${p.number}-ready-${short.slice(0, 7)}`;
   // A card title is 60 visible characters at most ("#N looks ready: " plus the PR's title, cut at a word).
   const room = 60 - `#${p.number} looks ready: `.length;
   const topic = p.title.length <= room ? p.title : `${p.title.slice(0, room - 1).replace(/\s+\S*$/, '').trimEnd()}…`;
   const r = writeCard(db, {
     id, raised_by: 'QA', priority: 'medium', tier: 'quick', group: `#${p.number}`, card_ref: p.url, sha: short,
     title: `[#${p.number}](${p.url}) looks ready${topic ? `: ${topic}` : ''}`,
-    context: `QA passed [#${p.number}](${p.url}) at ${short.slice(0, 7)} and has nothing left to fix. You are the requested reviewer, so only you can clear the request on GitHub.\n\nThe board checks the PR again when it gets a new commit and raises a fresh card then.\n\n${NOTICE_TAIL}`,
+    context: `I would approve, you're just waiting for your manual lookover\n\nQA passed [#${p.number}](${p.url}) at ${short.slice(0, 7)} and has nothing left to fix. You are the requested reviewer, so only you can clear the request on GitHub.\n\nThe board checks the PR again when it gets a new commit and raises a fresh card then.\n\n${NOTICE_TAIL}`,
     question: `Look over [#${p.number}](${p.url}) yourself?`,
     what_happens_after: "I'll look it over: you check the PR yourself and decide. Not yet: the card stays open and the board checks again on the next push. Nothing goes out from the board either way.",
     options: [{ id: 'look', label: "I'll look it over" }, { id: 'not-yet', label: 'Not yet' }],
@@ -1202,7 +1207,14 @@ export async function reconcileReviewWork(db: DatabaseSync, repo: string, reques
     else if (verdict === 'approve') {
       // QA already passed this head. The request is addressed to Eric, so QA can never clear it on GitHub: the board puts the review-ready card to him
       // itself (never back to QA, never an escalation) and hands the item over.
-      const r = raiseReadyCard(db, p, now); card = 'id' in r ? r.id : null; waiting = 'waiting' in r ? r.waiting : null;
+      // Every other ready condition must hold at this head too (Eric, Dec 23 2026); the next tick looks again, no QA wake.
+      const facts = deps.prFacts ? await deps.prFacts(p.number).catch(() => null) : undefined;
+      const blockers = facts === undefined ? [] : facts === null ? ['facts_unavailable'] : readyBlockers(facts, p.sha);
+      if (blockers.length) waiting = `ready_conditions: ${blockers.join(', ')}`;
+      else {
+        const r = raiseReadyCard(db, p, now); card = 'id' in r ? r.id : null; waiting = 'waiting' in r ? r.waiting : null;
+        if (card) workflowRun({ name: 'ready_card_raise', outcome: 'raised', key: card, repo, pr: p.number, sha: p.sha, avoidedWakes: 1 });
+      }
     }
     else if (verdict) waiting = 'author_addressing';
     // QA already handed off a review at this head without a qa-record (a re-review, Dec 16 2026 5:51 PM ET: #2161 at c30680d, #1764 at 87c5fa1 escalated

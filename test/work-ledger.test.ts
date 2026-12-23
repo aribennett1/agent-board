@@ -276,6 +276,7 @@ test('a draft of Eric\'s is marked ready once checks are green and QA passed the
 });
 
 import { reconcileReviewWork } from '../src/work-ledger.ts';
+import { closeStaleReadyCards } from '../src/ready-upkeep.ts';
 
 test('review coverage: a missed request is assigned to QA, QA waits silently, a pass needs the ready card, drafts and cards are waits, a withdrawn request closes', async () => {
   const db = open(':memory:');
@@ -298,13 +299,33 @@ test('review coverage: a missed request is assigned to QA, QA waits silently, a 
   await reconcileReviewWork(db, 'rows-backend', req, at(LEASE_MS + REDISPATCH_BACKOFF_MS[0] + MIN), deps);
   assert.equal(sent.length, 1);
   const w = getWork(db, 'review:rows-backend/70')!;
-  assert.deepEqual([w.state, w.card_id], ['blocked', 'qa-70-ready-fffffff']);
-  assert.equal((JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json).json).decisions as Json[]).filter((d) => d.id === 'qa-70-ready-fffffff').length, 1);
+  assert.deepEqual([w.state, w.card_id], ['blocked', 'qa-pr-70-ready-fffffff']);
+  assert.equal((JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json).json).decisions as Json[]).filter((d) => d.id === 'qa-pr-70-ready-fffffff').length, 1);
   await reconcileReviewWork(db, 'rows-backend', req, at(4 * 60 * MIN), deps);
   assert.equal(sent.length, 1);
   await reconcileReviewWork(db, 'rows-backend', [], at(5 * 60 * MIN), deps);
   assert.equal(getWork(db, 'review:rows-backend/70')!.state, 'resolved');
   assert.equal(getWork(db, 'review:rows-backend/70')!.evidence, 'github: review request satisfied or withdrawn');
+});
+
+test('ready card waits for every ready condition at the head, leads with the lookover line, and closes when the head moves', async () => {
+  const db = open(':memory:');
+  db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify({ decisions: [], asks: [] }));
+  const head = 'a'.repeat(40);
+  const facts: Json = { headRefOid: head, isDraft: false, mergeable: 'MERGEABLE', reviewThreads: { nodes: [{ isResolved: false }] }, reviews: { nodes: [] }, comments: { nodes: [] },
+    commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [{ __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclusion: 'SUCCESS' }] } } } }] } };
+  const deps = { send: async () => true, lastCall: () => null, qaRecords: () => [{ sha: 'aaaaaaa', verdict: 'approve' }], prFacts: async () => facts };
+  const req = [{ number: 71, url: url(71), title: 'Teammate PR', sha: head }];
+  const cards = () => JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json).json).decisions as Json[];
+  await reconcileReviewWork(db, 'rows-backend', req, at(0), deps);
+  assert.equal(cards().length, 0);
+  assert.equal(getWork(db, 'review:rows-backend/71')!.waiting_on, 'ready_conditions: open_threads');
+  facts.reviewThreads.nodes = [];
+  await reconcileReviewWork(db, 'rows-backend', req, at(MIN), deps);
+  assert.deepEqual(cards().map((d) => d.id), ['qa-pr-71-ready-aaaaaaa']);
+  assert.match(cards()[0].context, /^I would approve, you're just waiting for your manual lookover\n/);
+  assert.deepEqual(closeStaleReadyCards(db, 'ROWSHR/rows-backend', 71, head, new Date(at(2 * MIN))), []);
+  assert.deepEqual(closeStaleReadyCards(db, 'ROWSHR/rows-backend', 71, 'b'.repeat(40), new Date(at(2 * MIN))), ['qa-pr-71-ready-aaaaaaa']);
 });
 
 test('review coverage: QA findings drafted for Eric and an author addressing them are waits, not dispatches', async () => {
