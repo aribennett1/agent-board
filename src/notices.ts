@@ -5,6 +5,8 @@ import { feedHeadOf } from './pr-note.ts';
 import { attentionEvent } from './attention-telemetry.ts';
 import { cardIdsIn } from './notice-card-ids.ts';
 import { splitBoard } from './board-view.ts';
+import { hydrateRows } from './review-rows.ts';
+import { markMergeOnly } from './merge-only-cards.ts';
 
 /**
  * Notification gate (src/notices.ts postNotice). A bot statement (ab say / ab notify) reaches Eric as a NOTIFICATION by one of two paths;
@@ -204,4 +206,34 @@ export function postNoticeOnce(db: DatabaseSync, n: NoticeIn, once: { prefix: st
     if (db.prepare(`SELECT 1 FROM ${t} WHERE text LIKE ? ESCAPE '\\' AND ${col} >= ? LIMIT 1`).get(like, since)) return null;
   }
   return postNotice(db, { ...n, text: n.text.slice(0, 800), at: now.toISOString() });
+}
+
+/** The ids of the cards on Eric's Home (waiting on him) in a board document, as the UI works them out: review rows hydrated and the
+ * read-time merge-only marks applied (src/merge-only-cards.ts), then splitBoard().openIds. */
+function homeOpenIds(db: DatabaseSync, json: string | null | undefined): Set<string> {
+  if (!json) return new Set();
+  try {
+    const b = hydrateRows(JSON.parse(json));
+    try { markMergeOnly(b, db); } catch { /* no repo to check: the stored stamps decide, as before */ }
+    return new Set([...splitBoard(b).openIds].map(String));
+  } catch { return new Set(); }
+}
+
+/**
+ * Eric, Dec 23 2026: dismissing a card also dismisses the notifications linked to it that are already showing, like a pinned Slack
+ * draft notice goes when its card is sent or declined. Called once from the one board writer (sqlBoardIO.save, src/raise-core.ts) with
+ * the stored board before and after the write: every card that was on his Home before and is not after (cleared, answered, his note,
+ * superseded, stale, removed) dismisses the uncleared notifications whose link is that card id (or decision:<id>). A one-time side
+ * effect of the write: a notification posted later about the closed card is never touched. Returns the card ids that left Home.
+ */
+export function dismissNoticesOfClosedCards(db: DatabaseSync, before: string | null | undefined, after: string | null | undefined, at: string): string[] {
+  const was = homeOpenIds(db, before);
+  if (!was.size) return [];
+  const now = homeOpenIds(db, after);
+  const left = [...was].filter((id) => !now.has(id));
+  if (!left.length) return [];
+  const links = left.flatMap((id) => [id, 'decision:' + id]);
+  const ids = (db.prepare('SELECT id FROM ui_notifications WHERE cleared_at IS NULL AND link IN (' + links.map(() => '?').join(',') + ')').all(...links) as { id: number }[]).map((r) => r.id);
+  if (ids.length) clearNotices(db, ids, at, { by: 'script' });
+  return left;
 }

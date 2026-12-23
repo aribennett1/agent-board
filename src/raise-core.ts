@@ -15,6 +15,7 @@ import { isSlackDraft, misplacedSlackDraftError, normalizeSlack, slackDraftError
 import { cardTicketLinkError, linkCardRefs } from './ticket-links.ts';
 import { logEvent } from './ticket-events.ts';
 import { tx } from './board.ts';
+import { dismissNoticesOfClosedCards } from './notices.ts';
 import { raisedByFromId } from '../ui/src/raisedBy.ts';
 
 // ONE implementation of a card raise: the field rules, the normalisation and the board-document write. `ab raise` / `ab assistant` /
@@ -1228,8 +1229,12 @@ export function sqlBoardIO(db: DatabaseSync, o: { onDeclined?: RaiseOpts['onDecl
       // Read-time marks (src/merge-only-cards.ts) are never stored.
       delete b.merge_only; delete b.card_newer;
       try {
-        stampAuthors(b, () => (db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined)?.json);
-        db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at").run(JSON.stringify(b), b.updated_at);
+        const prev = (db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined)?.json;
+        stampAuthors(b, () => prev);
+        const next = JSON.stringify(b);
+        db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at").run(next, b.updated_at);
+        // A card that left Eric's Home takes the notifications linked to it with it (src/notices.ts dismissNoticesOfClosedCards).
+        try { dismissNoticesOfClosedCards(db, prev, next, b.updated_at); } catch { /* never fails the board write */ }
         return b.updated_at;
       } finally {
         hydrateRows(b);
