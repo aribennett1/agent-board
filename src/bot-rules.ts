@@ -81,9 +81,9 @@ A Slack message for the owner to send belongs on \`ab slack-draft\`, not a regul
 
 \`ab say --bot <name> --text "..." [--title "short complete line"] [--ref <ref>] [--answers <ask id>] [--next "when"]\` posts a statement. \`ab notify\` is an alias (\`--link\` means \`--ref\`).
 
-Three channels, enforced by the board: a card is for a decision or action Eric must take; a notification only answers a question he asked; everything else is the activity log.
+Three channels, enforced by the board: a card is for a decision or action Eric must take; a notification answers a question he asked, or states that Eric authorized it from outside the board (\`--eric-said "<what Eric authorized>"\`, with \`--ref <card id>\` to point at a card); everything else is the activity log.
 
-- It becomes a sidebar notification only when it answers one of Eric's own questions: \`--answers <ask id>\`, or his open free-text question on the \`--ref\` item (one notification per question). Then the text rules apply: ${SAY_MAX} visible characters or fewer, each paragraph ${PARA_MAX} or fewer, at least ${SAY_MIN_WORDS} plain words besides ids, ticket and PR mentions as markdown links
+- It becomes a sidebar notification only when it answers one of Eric's own questions: \`--answers <ask id>\`, or his open free-text question on the \`--ref\` item (one notification per question); or when it states Eric authorized it: \`--eric-said "<what Eric authorized>"\`. Then the text rules apply: ${SAY_MAX} visible characters or fewer, each paragraph ${PARA_MAX} or fewer, at least ${SAY_MIN_WORDS} plain words besides ids, ticket and PR mentions as markdown links
 - Anything else (progress, "pushed", "reviewed", CI status, "about to raise a card", bot-to-bot notes) goes to the activity log, exits 0 and prints \`"channel":"activity"\`. It never reaches Eric and is never refused for its shape
 - \`--title\`: optional, one complete line of ${MAX_VISIBLE} visible characters or fewer (never truncated)
 - \`--ref\` (optional): an http(s) link with no spaces, the id of a card on the board, or a wake item key (see below). \`decision:<id>\` is stored as the bare card id

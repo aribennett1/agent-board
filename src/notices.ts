@@ -20,12 +20,14 @@ export type NoticeIn = {
   /** Activity-log kind and category when it is not a notification. */
   kind?: string;
   category?: ActivityCategory;
+  /** Eric authorized this notification from outside the board (--eric-said "..."): it becomes a notification even without an eligible ask (Eric, Dec 23 2026). */
+  ericSaid?: string | null;
   /** A bot's own status line (ab say): a repeat of its line on the same item and head within SAY_DEDUPE_MS is dropped (repeatedStatement). */
   dedupe?: boolean;
 };
 
 export type NoticeOut =
-  | { channel: 'notification'; id: number; created_at: string; ask_id: string }
+  | { channel: 'notification'; id: number; created_at: string; ask_id: string | null }
   | { channel: 'activity'; id: null; activity_id: number | null; created_at: string; reason: string; duplicate_of?: number };
 
 /** Ask kinds that are Eric's own words (a free-text question or note), so a notification may answer them. */
@@ -116,6 +118,12 @@ export function postNotice(db: DatabaseSync, n: NoticeIn): NoticeOut {
   const created_at = n.at ?? new Date().toISOString();
   const link = n.link ?? null;
   const e = eligibleAsk(db, { ...n, at: created_at });
+  // Eric, Dec 23 2026: a bot may also post a notification when it states Eric authorized it (from anywhere outside the board).
+  if ('reason' in e && n.ericSaid?.trim()) {
+    const id = Number(db.prepare('INSERT INTO ui_notifications (bot, text, next_update, link, title, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(n.bot, n.text, n.next_update ?? null, link, n.title ?? null, created_at).lastInsertRowid);
+    notifyEvent(db, { id, bot: n.bot, text: n.text, link, created_at });
+    return { channel: 'notification', id, created_at, ask_id: null };
+  }
   if ('reason' in e) {
     const itemKey = n.itemKey ?? (link && !/^https?:/.test(link) ? link : null);
     const pr = prOfRef(itemKey, link, n.text);

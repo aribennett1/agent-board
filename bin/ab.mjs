@@ -94,6 +94,7 @@
 //                                                      A bot must never post a Slack draft; only the board posts it, after his Send.
 //                                                      Same group/card_ref/id-prefix rules as raise. -> {"ok","board":"live","card":{...}}
 //   ab notify --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." [--next "1:15 PM ET"] [--link url]
+//                                                      [--eric-said "<what Eric authorized>"]: Eric authorized this notification outside the board, so it is a notification even without a question of his.
 //                                                      (alias of ab say: same code path; --link is --ref, --next "<when>" is stored as next_update; prints posted/id/next_update/link)
 //                                                      posts a short Markdown status note to the Notifications tab (starting work, a next-update time, a QA approval).
 //                                                      Ticket and PR mentions in --text must be markdown links, same rule as raise.
@@ -1233,7 +1234,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const NO_QUESTION = ["--options", "--option", "--question", "--multi", "--multiSelect", "--allow-custom", "--priority", "--what-happens-after", "--context"];
   for (const a of args) if (NO_QUESTION.includes(a.split("=")[0])) dieRefuse(2, sayCmd + ": " + a.split("=")[0] + " is not allowed: a statement has no options and no question (use ab raise to ask Eric something)", "say_has_question");
   // A flag given twice left the second copy behind as "unexpected argument --text", which hid the cause (Grok Bot notify refused, Dec 2 2026 11:08 AM ET). Name it.
-  for (const f of ["--bot", "--text", "--title", "--ref", "--link", "--next", "--answers"]) { const n = args.filter((a) => a === f).length; if (n > 1) dieRefuse(2, sayCmd + ": " + f + " was given " + n + " times; pass it once (put the whole message in ONE --text, or --text - with a quoted heredoc)", "say_usage"); }
+  for (const f of ["--bot", "--text", "--title", "--ref", "--link", "--next", "--answers", "--eric-said"]) { const n = args.filter((a) => a === f).length; if (n > 1) dieRefuse(2, sayCmd + ": " + f + " was given " + n + " times; pass it once (put the whole message in ONE --text, or --text - with a quoted heredoc)", "say_usage"); }
   const sayBot = flag(args, "--bot") ?? callerBot(), sayNext = flag(args, "--next");
   let sayTitle = flag(args, "--title");
   // --text - reads the text from stdin (a quoted heredoc: --text - <<'EOF'), so long text never rides in a shell variable that can arrive empty (Engineer say_no_text twice, Dec 1 2026 6 PM).
@@ -1244,6 +1245,9 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   // --answers <ask id>: the question of Eric's this answers. Only such a statement becomes a notification (src/notices.ts eligibleAsk);
   // without it the board finds his open question on the --ref item itself, and anything else goes to the activity log.
   const sayAnswers = flag(args, "--answers");
+  // --eric-said "<what Eric authorized>": Eric authorized this notification outside the board, so it is a notification even without a question of his (Dec 23 2026).
+  const sayEricSaid = flag(args, "--eric-said");
+  if (sayEricSaid !== undefined && !String(sayEricSaid ?? "").trim()) dieRefuse(2, sayCmd + ": --eric-said needs what Eric authorized (his words or where he said it)", "say_usage");
   if (sayLink !== undefined) { if (sayRef !== undefined) dieRefuse(2, sayCmd + ": give --ref or --link, not both", "say_usage"); sayRef = sayLink; }
   // Strikes count per --ref, like raise counts per card: Engineer posting a batch of statements on different PRs with one shared slip
   // (placeholder card ids as --ref on #2024, #1838, #2103) woke triage on the 2nd though each retry posted 13s later (Dec 8 2026 7:59 AM ET).
@@ -1257,7 +1261,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const ciOnly = ciStatusOnly(sayText, sayTitle);
   // Only a statement that reaches Eric (an answer to his question) is held to the reading rules below; an activity-log line is kept as written.
   const rawRefKey = typeof sayRef === "string" && sayRef ? (isItemKey(sayRef) ? sayRef : /^https?:/.test(sayRef) ? null : "decision:" + sayRef.replace(/^decision:/, "")) : null;
-  const toEric = !("reason" in eligibleAsk(sql(), { bot: sayBot, answers: sayAnswers ?? null, link: sayRef ?? null, itemKey: rawRefKey, text: sayText }));
+  const toEric = !("reason" in eligibleAsk(sql(), { bot: sayBot, answers: sayAnswers ?? null, link: sayRef ?? null, itemKey: rawRefKey, text: sayText })) || !!sayEricSaid;
   // Bare ticket ids and PR numbers are linked here, not refused: a PR number takes the --ref's repo, else rows-backend (Dec 1 2026 Engineer refusal).
   // An over-long prose paragraph is split at sentence ends, not refused (Engineer say refused for 294 chars, Dec 1 2026), same as raise context.
   const text = splitLongParagraphs(linkBarePrs(linkBareTickets(fenceBareCode(sayText.trim())), refRepo(sayRef ?? sayLink) ?? "rows-backend"));
@@ -1316,9 +1320,9 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const title = noticeTitle(text, sayTitle) || null;
   let out;
   try {
-    out = postNotice(sql(), { bot: sayBot, text, link: storedRef, title, next_update: sayNext === undefined ? null : sayNext.trim(), at, answers: sayAnswers ?? null, itemKey: storedRef && isItemKey(storedRef) ? storedRef : storedRef && !/^https?:/.test(storedRef) ? "decision:" + storedRef : null, kind: "bot.statement", dedupe: true, ...(ciOnly ? { category: "ci" } : {}) });
+    out = postNotice(sql(), { bot: sayBot, text, link: storedRef, title, next_update: sayNext === undefined ? null : sayNext.trim(), at, answers: sayAnswers ?? null, itemKey: storedRef && isItemKey(storedRef) ? storedRef : storedRef && !/^https?:/.test(storedRef) ? "decision:" + storedRef : null, kind: "bot.statement", dedupe: true, ericSaid: sayEricSaid ?? null, ...(ciOnly ? { category: "ci" } : {}) });
   } catch (e) { die(6, "NOT POSTED: the notice could not be written (" + String(e?.message ?? e).slice(0, 200) + ")", "not_posted"); }
-  if (sayAnswers && out.channel === "activity") dieRefuse(2, sayCmd + ": --answers " + sayAnswers + " is not an open question of Eric's (" + out.reason + "); the statement was kept in the activity log only", "bad_answers");
+  if (sayAnswers && !sayEricSaid && out.channel === "activity") dieRefuse(2, sayCmd + ": --answers " + sayAnswers + " is not an open question of Eric's (" + out.reason + "); the statement was kept in the activity log only", "bad_answers");
   if (out.channel === "activity") {
     // Not an answer to Eric: an activity-log row plus, for a wake item or card, a structured completion record (what pr-watch and
     // rewake read as this bot's claim; objective GitHub state still decides resolution). The log row keeps ref and text so the
