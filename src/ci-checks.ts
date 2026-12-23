@@ -80,7 +80,9 @@ export function ciState(data: Json, gates = HUMAN_GATES()): { failed: { name: st
 
 export type FailureClass = 'infra' | 'code';
 export type FailureCategory = 'pint' | 'phpstan' | 'test' | 'coverage' | 'import' | 'infra' | 'unknown';
-type Patterns = { platform: string[]; real: string[]; categories: Record<string, string[]> };
+/** A hang we have seen before and know a rerun clears (eric-skills hooks/bin/ci-patterns.json known_hangs). */
+export type KnownHang = { name: string; check: string; test: string; runner?: string };
+type Patterns = { platform: string[]; real: string[]; categories: Record<string, string[]>; known_hangs?: KnownHang[] };
 export const DEFAULT_PATTERNS_FILE = '/workspace/eric-skills/hooks/bin/ci-patterns.json';
 let cached: { file: string; p: Patterns | null } | null = null;
 export function loadCiPatterns(file = process.env.AB_CI_PATTERNS || DEFAULT_PATTERNS_FILE): Patterns | null {
@@ -91,6 +93,16 @@ export function loadCiPatterns(file = process.env.AB_CI_PATTERNS || DEFAULT_PATT
   return p;
 }
 export const _resetCiPatterns = () => { cached = null; };
+
+/**
+ * The known signature a timed-out job matches, or null: the check's name, the test named as the likely hung one (never a test merely listed in
+ * the log tail), and the runner when the log names one (Eric, Dec 23 2026).
+ */
+export function knownHang(check: string, hang: string, log: string | null, patterns = loadCiPatterns()): KnownHang | null {
+  if (!hang.startsWith('likely hung test: ')) return null;
+  const runner = /Runner name: '?([^'\n\r]+)/.exec(log ?? '')?.[1]?.trim();
+  return (patterns?.known_hangs ?? []).find((k) => new RegExp(k.check, 'i').test(check) && new RegExp(k.test, 'i').test(hang) && (!k.runner || !runner || runner === k.runner)) ?? null;
+}
 
 /** Conclusions that are the platform's, never the code's. */
 const INFRA_CONCLUSIONS = new Set(['CANCELLED', 'TIMED_OUT', 'STARTUP_FAILURE', 'STALE', 'ERROR']);

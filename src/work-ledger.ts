@@ -17,7 +17,7 @@ import { openCardIds, settleCards, writeCard } from './card-write.ts';
 import { qaReadyCard } from './raise-core.ts';
 import { readyBlockers } from './ready-upkeep.ts';
 import { workflowRun } from './workflow-log.ts';
-import { ciState, CI_HOLD_CAP_MS, classifyFailure, contextsOf, failureFingerprint, isActivelyRunning, isCancelled, isPassed, isRunning, runIdOf, supersededCancel } from './ci-checks.ts';
+import { ciState, CI_HOLD_CAP_MS, classifyFailure, contextsOf, failureFingerprint, knownHang, isActivelyRunning, isCancelled, isPassed, isRunning, runIdOf, supersededCancel } from './ci-checks.ts';
 import { DEFAULT_BRANCHES } from './my-pr-status.ts';
 import { baseWithTip, isConflicting } from './pr-blockers.ts';
 import { errText, ghRun, ghWrite, invalidateGhReads } from './gh.ts';
@@ -661,8 +661,14 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
     if (String(f.conclusion).toUpperCase() === 'CANCELLED' && detailOf(w).hang_checked !== f.url && deps.own) {
       const notes = await (deps.cancelAnnotations ?? cancelAnnotations)(f.url).catch(() => null);
       if (notes && TIMEOUT_CANCEL.test(notes)) {
-        const hang = hangExcerpt(await (deps.jobLog ?? jobLog)(f.url).catch(() => null));
-        patchDetail(id, { cls: 'code', category: 'test', rule: 'timeout_hang', hang, hang_checked: f.url, kind_note: 'cancelled by the job timeout (hang)' }, { kind: 'failed_check', owner: 'Engineer' }, 'timeout_hang');
+        const log = await (deps.jobLog ?? jobLog)(f.url).catch(() => null);
+        const hang = hangExcerpt(log);
+        // A known signature takes the one infra rerun below; hanging again after it, or any unknown hang, is Engineer's.
+        const reruns = Number(detailOf(w).reruns ?? 0);
+        const known = reruns < MAX_INFRA_RERUNS ? knownHang(f.name, hang, log) : null;
+        workflowRun({ name: 'ci_signature', outcome: known ? 'known_rerun' : 'needs_engineer', key: `${pr}@${sha}:${f.url}`, repo: ref.repo, pr: ref.number, sha: sha ?? undefined, avoidedWakes: known ? 1 : 0, needsBot: !known, reason: known?.name });
+        if (known) patchDetail(id, { cls: 'infra', category: 'infra', rule: 'known_hang:' + known.name, fingerprint: failureFingerprint(f.name, { cls: 'infra', rule: 'known_hang:' + known.name }), hang, hang_checked: f.url, reruns }, {}, 'known_hang');
+        else patchDetail(id, { cls: 'code', category: 'test', rule: 'timeout_hang', hang, hang_checked: f.url, kind_note: 'cancelled by the job timeout (hang)' }, { kind: 'failed_check', owner: 'Engineer' }, 'timeout_hang');
       } else patchDetail(id, { hang_checked: f.url }, {}, 'cancel_reason_checked');
       w = getWork(db, id)!;
     }

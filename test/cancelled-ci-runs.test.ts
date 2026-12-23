@@ -15,7 +15,8 @@ const MIN = 60_000;
 const at = (ms: number) => new Date(T0 + ms);
 const dir = mkdtempSync(join(tmpdir(), 'cancelled-'));
 const patterns = join(dir, 'ci-patterns.json');
-writeFileSync(patterns, JSON.stringify({ platform: ['lost communication'], real: ['Failed asserting'], categories: {} }));
+writeFileSync(patterns, JSON.stringify({ platform: ['lost communication'], real: ['Failed asserting'], categories: {},
+  known_hangs: [{ name: 'large historical import', check: '^test\\b', test: 'JobApplicationLargeHistoricalImportTest', runner: 'rows-mac-mini1' }] }));
 process.env.AB_CI_PATTERNS = patterns;
 _resetCiPatterns();
 
@@ -87,6 +88,28 @@ test('a check cancelled by the job timeout is a hang: Engineer gets it as a fail
   assert.equal(e.db.prepare("select delivery from pr_watch_seen where pr='rows-backend#60' and kind='failed_check'").get()?.delivery, 'sent', 'the failed-check wake went to Engineer');
   const texts = e.sent.map((p) => JSON.stringify(p)).join('\n');
   assert.match(texts, /likely hung test: it waits for the payroll lock/);
+});
+
+test('a known hang gets the one infra rerun; hanging again after it goes to Engineer', async () => {
+  const timedOut = (job: number) => check('test', 'CANCELLED', { run: 889, job });
+  const data: Record<number, Json> = { 62: prData(62, [check('test', null)]) };
+  const reruns: string[] = [];
+  const e = setup(62, data, { lastCall: () => null, failureLog: async () => null, grokSend: async () => true,
+    cancelAnnotations: async () => 'The job has exceeded the maximum execution time of 30 minutes',
+    jobLog: async () => "Runner name: 'rows-mac-mini1'\n  ✓ step one\n  Tests\\Feature\\JobApplicationLargeHistoricalImportTest::test_fifteen_hundred_historical_rows_with_bad_rows_skipped_land_exactly\n",
+    rerun: async (a) => (reruns.push(a.runId), true) });
+  await e.run(0);
+  data[62] = prData(62, [timedOut(1)]);
+  await e.run(5 * MIN);
+  await e.run(30 * MIN);
+  assert.equal(reruns.length, 1);
+  assert.match(JSON.parse(getWork(e.db, 'ci:rows-backend/62:test')!.detail!).rule, /^known_hang:/);
+  data[62] = prData(62, [timedOut(2)]);
+  await e.run(60 * MIN);
+  await e.run(90 * MIN);
+  assert.equal(reruns.length, 1, 'never a second rerun');
+  const w = getWork(e.db, 'ci:rows-backend/62:test')!;
+  assert.deepEqual([w.owner, w.kind, JSON.parse(w.detail!).rule], ['Engineer', 'failed_check', 'timeout_hang']);
 });
 
 test('a cancel for another reason keeps today\'s infra behavior', async () => {
