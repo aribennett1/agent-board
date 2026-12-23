@@ -12,7 +12,7 @@ import { reconcileReviewWork, type ReviewWorkDeps } from './work-ledger.ts';
 import { draftedPrKeys, qaRecordsOf } from './feed.ts';
 import { ownEditsSame, ownEditsSameOnBase } from './merge-only-cards.ts';
 import { autoPassMergeOnly, type MergePassFn } from './merge-pass.ts';
-import { closeStaleReadyCards } from './ready-upkeep.ts';
+import { closeEndedReadyCards, closeStaleReadyCards, readyCardPrs } from './ready-upkeep.ts';
 import { labelConflicts, type AddLabel } from './conflict-label.ts';
 import { prDataAsync } from '../bin/gh-enrich.mjs';
 
@@ -151,7 +151,7 @@ async function runPushPass(db: DatabaseSync | null, deps: PushDeps): Promise<Pus
 
   let cands: Candidate[];
   try {
-    const listed = await listCandidates(gh, cfg, db ? [...new Set([...openDraftPrs(db, repoName).keys(), ...liveReviewPrs(db, repoName)])] : []);
+    const listed = await listCandidates(gh, cfg, db ? [...new Set([...openDraftPrs(db, repoName).keys(), ...liveReviewPrs(db, repoName), ...readyCardPrs(db, repoName)])] : []);
     cands = listed.cands;
     result.retired = listed.ended;
   } catch (e) {
@@ -166,6 +166,8 @@ async function runPushPass(db: DatabaseSync | null, deps: PushDeps): Promise<Pus
   if (!deps.dryRun && (deps.addLabel || !deps.gh)) await labelConflicts(cfg.repo, cands, deps.addLabel).catch((e) => console.error(`review-push-watch: conflict labels failed: ${errText(e)}`));
   result.requested = cands.filter((c) => c.requested).map((c) => ({ number: c.number, url: c.url, title: c.title, sha: c.sha }));
   // A drafted PR that merged or closed no longer asks Eric anything: its open comments and cards go (ab review-close). The next tick finds nothing left to retire.
+  // Its ready cards for Eric's lookover go the same way, every head (src/ready-upkeep.ts closeEndedReadyCards).
+  if (db && !deps.dryRun) for (const p of result.retired) closeEndedReadyCards(db, repoName, p.number, p.state, now);
   if (deps.retire && !deps.dryRun) for (const p of result.retired) await deps.retire(repoName, p.number, p.state).catch((e) => console.error(`review-push-watch: could not retire #${p.number}: ${errText(e)}`));
 
   const ledger = (n: number) => {
