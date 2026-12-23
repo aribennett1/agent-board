@@ -27,6 +27,7 @@ import { join } from 'node:path';
 import { httpTelemetry } from './telemetry-board.ts';
 import { telemetryHealthJson } from './telemetry-reports.ts';
 import { invalidateGhReads, startPoller } from './gh.ts';
+import { rollupIdeas } from './ideas.ts';
 import { deriveWakeSummaries, startFlowHeartbeat } from './telemetry-flow.ts';
 import { reconcilePosts } from './post-reconcile.ts';
 import { alertMissingWakeLinks } from './wake-alert.ts';
@@ -236,6 +237,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const noLink = alertMissingWakeLinks(db, envFile, new Date());
   console.log(noLink.length ? `wake links MISSING for: ${noLink.join(', ')}` : 'wake links ok');
   startFeedTimer(db);
+  startPoller('idea-rollup', async () => { rollupIdeas(db, new Date()); }, 30 * 60_000);
   // Engineer flow telemetry (instrumentation only): heartbeat gaps and derived wake summaries (src/telemetry-flow.ts). Never throws, wakes nobody.
   startFlowHeartbeat();
   startPoller('flow-derive', async () => { deriveWakeSummaries(new Date()); }, 5 * 60_000);

@@ -237,6 +237,10 @@
 //                                                      <repo>#<pr> is rows-backend#2354 or ROWSHR/rows-backend#2354 (or the PR link). My PRs shows "QA passed at <sha>" from it,
 //                                                      and the ready check (event pr.ready_check) tells QA to mark a draft ready only if it passed at the current head.
 //                                                      -> {"ok","repo","pr","sha","verdict","criteria","inserted","updated"}
+//   ab idea --bot <name> --text "what code could do instead" [--ref <repo>#<pr>|<card>] [--fix command|check|board-rule|prompt] | ab idea --list
+//                                                      file an optimization idea (src/ideas.ts). Use it when a command, check or board rule could
+//                                                      prevent a miss or save a turn (prompt rules last). The board sends Eric at most one card per
+//                                                      bot per day; nothing is built until he says so.
 //   ab spike-verdict --bot "Grok Bot" '<json>' | ab spike-verdict --bot "Grok Bot" < verdict.json
 //                                                      Grok Bot's verdict on a box resource alert (temporary spike or real problem), stored in telemetry.db (table spike_verdicts).
 //   ab ci-diagnosis <signature | ci:<repo>/<n>:<check>> --verdict code|not_ours|flaky --summary "<one line>" --bot <name> [--ttl-days N]
@@ -2313,6 +2317,15 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     else console.log(JSON.stringify({ ok: true, repo: v.repo, pr: v.pr, ref: v.ref, created: saveQaEscape(db, v, bot) }));
   } catch (e) { die(1, cmd + ": could not write the telemetry store (" + String(e.message ?? e).split("\n")[0].slice(0, 120) + ")"); }
   finally { try { db.close(); } catch { /* ignore */ } }
+} else if (cmd === "idea") {
+  const { addIdea, listIdeas, FIX_KINDS } = await import("../src/ideas.ts");
+  if (args.includes("--list")) console.log(JSON.stringify(listIdeas(sql())));
+  else {
+    const bot = flag(args, "--bot") ?? process.env.AGENT_BOT;
+    const text = flag(args, "--text"), ref = flag(args, "--ref"), fix = flag(args, "--fix");
+    if (!BOARD_BOTS.has(bot) || isBlank(text) || (fix !== undefined && !FIX_KINDS.includes(fix))) die(2, "idea: usage: ab idea --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text \"...\" [--ref <repo>#<pr>|<card>] [--fix " + FIX_KINDS.join("|") + "]");
+    console.log(JSON.stringify({ ok: true, ...addIdea(sql(), { bot, text, ref, fix }, new Date().toISOString()) }));
+  }
 } else if (cmd === "spike-verdict") {
   // Grok Bot's verdict on a box resource alert, kept in telemetry.db. Strict input, idempotent upsert on (resource, alert_at).
   const bot = flag(args, "--bot") ?? process.env.AGENT_BOT;
