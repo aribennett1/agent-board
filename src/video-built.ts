@@ -6,6 +6,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { makeBotSend, wakeBot, type WakeEntry } from './bot-wake.ts';
+import type { DeliverOpts } from './deliver.ts';
 import { workflowRun } from './workflow-log.ts';
 
 export const WAIT_MS = 30 * 60_000;
@@ -37,23 +38,33 @@ export function attached(dir: string, size: number, hash: string): boolean {
 export function wakeOf(row: { ticket: string; path: string; spec_sha: string }) {
   const summary = `${row.ticket}: built`;
   const item: WakeEntry = { key: `ticket:${row.ticket}`, kind: 'planner_video', ref: summary, link: null, state: `built:${row.spec_sha.slice(0, 12)}` };
-  return { item, payload: { event: 'planner_video.result', outcome: 'built', ticket: row.ticket, summary, video: row.path, instruction: `The video for ${row.ticket} is built and validated: ${row.path}. Attach it with ab raise --video when you raise the card.` } };
+  return { item, payload: { event: 'planner_video.result', to_bot: 'Planner' as const, outcome: 'built', ticket: row.ticket, summary, video: row.path, instruction: `The video for ${row.ticket} is built and validated: ${row.path}. Attach it with ab raise --video when you raise the card.` } };
 }
 
-export async function sweepVideoBuilds(db: DatabaseSync, o: { dir: string; now: Date; envFile?: string; send?: ReturnType<typeof makeBotSend> }): Promise<{ proven: number; woke: number }> {
+/**
+ * Proves attached builds, then retires every pending build of a ticket older than one of its proven builds: each render has new bytes, so an
+ * earlier render never matches and used to be retried forever (ROWS-7420, Dec 23 2026). What is still pending after 30 minutes wakes Planner
+ * through the real routing (to_bot Planner -> AB_WEBHOOK_URL_PLANNER); tests pass fetchImpl, never a send that skips routing.
+ */
+export async function sweepVideoBuilds(db: DatabaseSync, o: { dir: string; now: Date; envFile?: string; fetchImpl?: DeliverOpts['fetchImpl'] }): Promise<{ proven: number; superseded: number; woke: number }> {
   ensureVideoBuilds(db);
   const at = o.now.toISOString();
   const set = (hash: string, state: string) => db.prepare('UPDATE video_builds SET state = ?, done_at = ? WHERE sha256 = ?').run(state, at, hash);
-  const out = { proven: 0, woke: 0 };
-  for (const row of db.prepare("SELECT * FROM video_builds WHERE state = 'pending'").all() as any[]) {
-    if (attached(o.dir, row.size, row.sha256)) {
-      set(row.sha256, 'proven'); out.proven++;
-      workflowRun({ name: 'video_built', outcome: 'proven', key: `video:${row.sha256}`, avoidedWakes: 1 });
-      continue;
-    }
+  const pending = () => db.prepare("SELECT * FROM video_builds WHERE state = 'pending' ORDER BY at").all() as any[];
+  const out = { proven: 0, superseded: 0, woke: 0 };
+  for (const row of pending()) {
+    if (!attached(o.dir, row.size, row.sha256)) continue;
+    set(row.sha256, 'proven'); out.proven++;
+    workflowRun({ name: 'video_built', outcome: 'proven', key: `video:${row.sha256}`, avoidedWakes: 1 });
+  }
+  const gone = db.prepare("UPDATE video_builds SET state = 'superseded', done_at = ? WHERE state = 'pending' AND EXISTS (SELECT 1 FROM video_builds p WHERE p.state = 'proven' AND p.ticket = video_builds.ticket AND p.at > video_builds.at) RETURNING sha256").all(at) as { sha256: string }[];
+  for (const g of gone) workflowRun({ name: 'video_built', outcome: 'superseded', key: `video:${g.sha256}`, avoidedWakes: 1 });
+  out.superseded = gone.length;
+  const send = makeBotSend(db, { envFile: o.envFile, fetchImpl: o.fetchImpl });
+  for (const row of pending()) {
     if (o.now.getTime() - Date.parse(row.at) < WAIT_MS) continue;
     const w = wakeOf(row);
-    const ok = await wakeBot({ db, kind: 'act', items: [w.item], track: false, send: o.send ?? makeBotSend(db, { envFile: o.envFile }), payload: w.payload, task: TASK, bot: 'planner', at, refs: [w.item.key], okLine: `video-built: woke Planner for ${row.ticket} (no card after 30 min)`, failLine: `video-built: Planner's webhook did not accept the wake for ${row.ticket}; retried next pass` });
+    const ok = await wakeBot({ db, kind: 'act', items: [w.item], track: false, send, payload: w.payload, task: TASK, bot: 'Planner', at, refs: [w.item.key], okLine: `video-built: woke Planner for ${row.ticket} (no card after 30 min)`, failLine: `video-built: Planner's webhook did not accept the wake for ${row.ticket}; retried next pass` });
     if (ok) { set(row.sha256, 'woke'); out.woke++; workflowRun({ name: 'video_built', outcome: 'woke', key: `video:${row.sha256}`, needsBot: true, reason: 'no card carried the video after 30 minutes' }); }
   }
   return out;
