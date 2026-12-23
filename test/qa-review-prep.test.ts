@@ -12,6 +12,6 @@ test('one bundle: last reviewed head, checks, approvals at head, open threads an
   assert.match(text, /Last reviewed head: aaaaaaa \(approve\)/);
   assert.match(text, /Checks: 0\/1 passed; not passed: test \(failure\)/);
   assert.match(text, /at this head\): ✓ Cally approved/);
-  assert.match(text, /Open threads: 1\n  app\/A\.php:3 bugbot: N\+1/);
+  assert.match(text, /Open threads: 1\n  app\/A\.php:3 bugbot u/);
   assert.match(text, /Ticket: ROWS-12/);
 });

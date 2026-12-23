@@ -60,7 +60,7 @@ test('review coverage: QA approved the previous head and only the base merged si
   assert.equal(sent.length, 0, 'QA is not dispatched again');
   const w = getWork(db, 'review:rows-backend/81')!;
   assert.equal(w.state, 'blocked');
-  assert.match(String(w.card_id), /^qa-81-ready/);
+  assert.match(String(w.card_id), /^qa-pr-81-ready/);
   assert.equal(JSON.parse(w.detail!).qa_carried_from, A.slice(0, 7));
   const db2 = open(':memory:');
   db2.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify({ decisions: [], asks: [] }));

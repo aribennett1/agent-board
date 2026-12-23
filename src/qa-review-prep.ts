@@ -66,8 +66,10 @@ export async function qaReviewPrep(pr: PrepPr, deps: PrepDeps = {}): Promise<str
     if (gate) out.push('Approvals (review gate' + (gate.sha ? (now.startsWith(gate.sha) ? ', at this head' : ', STALE: evaluated at ' + gate.sha) : '') + '): ' + gate.items.map((i) => (i.ok ? '✓ ' : '✗ ') + i.text.replace(/`/g, '')).join('; '));
     else out.push('Approvals: no review-gate comment on the PR');
     const open = ((live.reviewThreads?.nodes ?? []) as Json[]).filter((t) => !t.isResolved);
+    
     out.push(`Open threads: ${open.length}`);
-    for (const t of open.slice(0, 10)) { const c = t.comments?.nodes?.[0]; out.push(`  ${t.path}:${t.line ?? t.originalLine ?? '?'} ${c?.author?.login ?? 'unknown'}: ${one(c?.body, 160)} ${c?.url ?? ''}`.trimEnd()); }
+    for (const t of open.slice(0, 10)) { const c = t.comments?.nodes?.[0]; // No comment text here: QA derives its own findings before reading Bugbot or reviewers (qa-clean-context-check).
+    out.push(`  ${t.path}:${t.line ?? t.originalLine ?? '?'} ${c?.author?.login ?? 'unknown'} ${c?.url ?? ''}`.trimEnd()); }
     if (open.length > 10) out.push(`  (${open.length - 10} more)`);
   }
   const ticket = ticketOfBranch(pr.branch ?? '') ?? ticketOfBranch(pr.title ?? '') ?? ticketOfBranch((body ?? '').slice(0, 400).toUpperCase());

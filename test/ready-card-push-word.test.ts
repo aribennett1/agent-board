@@ -48,6 +48,6 @@ test('review coverage: QA passed #2520 at a carried head, the board raises the r
   await reconcileReviewWork(db, 'rows-backend', [{ number: 2520, url, title, sha }], new Date('2026-12-22T01:49:54.000Z'), deps);
   const w = getWork(db, 'review:rows-backend/2520')!;
   assert.notEqual(w.waiting_on, 'ready_card_refused');
-  assert.equal(w.card_id, 'qa-2520-ready-9c8ce2a');
+  assert.equal(w.card_id, 'qa-pr-2520-ready-9c8ce2a');
   assert.equal(board(db).decisions.filter((d: any) => String(d.id).includes('2520-ready')).length, 1);
 });

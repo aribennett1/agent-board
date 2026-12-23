@@ -13,7 +13,7 @@ import { checkItemKey, itemKey as makeItemKey } from './item-keys.ts';
 import { blockerPlaceholderId, setBlockerPlaceholderQueued } from './pr-comment-card.ts';
 import { cardsOnPr } from './ticket-pr-link.ts';
 import { prIdentity } from './ui-modules.ts';
-import { openCardIds, settleCards, writeCard } from './card-write.ts';
+import { cardEverExisted, openCardIds, settleCards, writeCard } from './card-write.ts';
 import { qaReadyCard } from './raise-core.ts';
 import { readyBlockers } from './ready-upkeep.ts';
 import { workflowRun } from './workflow-log.ts';
@@ -1132,6 +1132,8 @@ export const REVIEW_INSTRUCTION = `Review requests to Eric that nothing on the b
 function raiseReadyCard(db: DatabaseSync, p: { number: number; url: string; title: string; sha: string }, now: Date): { id: string } | { waiting: string } {
   const short = p.sha.slice(0, 9);
   const id = `qa-pr-${p.number}-ready-${short.slice(0, 7)}`;
+  // A card Eric already dealt with under the older id format must not come back under the new one.
+  if (cardEverExisted(db, `qa-${p.number}-ready-${short.slice(0, 7)}`)) return { waiting: 'eric_final_review' };
   // A card title is 60 visible characters at most ("#N looks ready: " plus the PR's title, cut at a word).
   const room = 60 - `#${p.number} looks ready: `.length;
   const topic = p.title.length <= room ? p.title : `${p.title.slice(0, room - 1).replace(/\s+\S*$/, '').trimEnd()}…`;
