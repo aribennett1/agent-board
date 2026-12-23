@@ -4,6 +4,7 @@ import { readyBlockers } from '../src/ready-upkeep.ts';
 import { open } from '../src/db.ts';
 import { loadReviewPushConfig } from '../src/config.ts';
 import { runReviewPushWatch } from '../src/review-push-watch.ts';
+import { hydrateRows } from '../src/review-rows.ts';
 
 // Eric, Dec 23 2026: a ready card for his manual look-over comes down when its PR merges or closes.
 test('a merged or closed PR clears its ready cards (every head) and their notifications; other PRs untouched; a repeat is a no-op', async () => {
@@ -57,4 +58,58 @@ test('ready only when every condition holds at the head; Eric\'s own missing app
   assert.deepEqual(readyBlockers(pr({ comments: { nodes: [gate('x', '0000000')] } }), head), ['gate_not_at_head']);
   assert.deepEqual(readyBlockers(pr({ headRefOid: 'other' }), head), ['head_moved']);
   assert.deepEqual(readyBlockers(pr({ isDraft: true, mergeable: 'CONFLICTING', reviewThreads: { nodes: [{ isResolved: false }] }, comments: { nodes: [gate(' ')] } }), head), ['draft', 'not_mergeable', 'open_threads', 'qa_reviewer_approval']);
+});
+
+// Eric, Dec 23 2026 (grok-idea-qa-2026-12-23): QA drafts cards come down with their PR too, and the lookup sweeps cards left from before.
+test('drafts cards: a merged PR clears them (unposted drafts noted), the startup tick sweeps stale ready cards, open PRs untouched, a repeat is a no-op', async () => {
+  const db = open(':memory:');
+  const url = (n: number) => `https://github.com/ROWSHR/rows-backend/pull/${n}`;
+  const drafts = (n: number, id: string, rows: string[]) => ({ id, title: 'Review comments', group: `#${n}`, card_ref: url(n), raised_by: 'QA', question: `Which #${n} review comments should be posted inline on GitHub?`,
+    options: [], post_comments: rows.map((r, i) => ({ label: `#${i + 1} ${r}`, n: i + 1, review: r })) });
+  const row = (id: string, status: string) => ({ id, severity: 'low', path: 'src/a.php', line: 5, body: `Fix ${id}.`, status, head: '490620b0' });
+  const ready = (n: number, sha: string) => ({ id: `qa-pr-${n}-ready-${sha}`, raised_by: 'QA', priority: 'medium', group: `#${n}`, card_ref: url(n), sha, title: 'ready', question: 'Look it over?',
+    options: [{ id: 'look', label: "I'll look it over" }] });
+  db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, '2026-12-22T20:00:00.000Z')").run(JSON.stringify({
+    asks: [],
+    reviews: [
+      { repo: 'rows-backend', pr: 1917, verdict: 'v', comments: [row('c1', 'pending'), row('c2', 'pending'), row('c3', 'posted')], card: drafts(1917, 'qa-1917-drafts-490620b', ['c1', 'c2', 'c3']) },
+      { repo: 'rows-backend', pr: 2600, verdict: 'v', comments: [row('c1', 'pending')], card: drafts(2600, 'qa-2600-drafts-aaaaaaa', ['c1']) },
+    ],
+    decisions: [ready(2538, '7b18331'), ready(2601, '490620b')],
+  }));
+  const notice = Number(db.prepare("INSERT INTO ui_notifications (bot, text, link, created_at) VALUES ('QA', 'drafts', 'qa-1917-drafts-490620b', '2026-12-22T20:00:00.000Z')").run().lastInsertRowid);
+  const state: Record<number, string> = { 1917: 'MERGED', 2538: 'MERGED', 2600: 'OPEN', 2601: 'OPEN' };
+  const viewed: number[] = [];
+  const gh = async (args: string[]) => {
+    if (args[1] === 'list') return '[]';
+    if (args[1] !== 'view') return '';
+    viewed.push(Number(args[2]));
+    return JSON.stringify({ number: Number(args[2]), url: url(Number(args[2])), title: 'T', headRefOid: '490620b0ff', baseRefName: 'main', author: { login: 'teammate' }, state: state[Number(args[2])] });
+  };
+  const NOW = new Date('2026-12-23T22:00:00.000Z');
+  const run = () => runReviewPushWatch(db, { gh, send: async () => true, now: () => NOW, config: loadReviewPushConfig({}), unchangedEdits: () => true });
+  const stored = () => (db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string }).json;
+  const logged: string[] = [];
+  const orig = console.log;
+  console.log = (...a: unknown[]) => { logged.push(a.join(' ')); };
+  let r!: Awaited<ReturnType<typeof run>>;
+  try { r = await run(); } finally { console.log = orig; }
+  assert.deepEqual([...new Set(viewed)].sort(), [1917, 2538, 2600, 2601], 'every PR with an open ready or drafts card is looked up on the first (startup) tick');
+  assert.deepEqual(r.retired.map((p) => p.number).sort(), [1917, 2538]);
+  const b = hydrateRows(JSON.parse(stored()));
+  const cards = b.decisions as Record<string, any>[];
+  assert.deepEqual(cards.filter((d) => !d.answer && !d.superseded_by).map((d) => d.id).sort(), ['qa-2600-drafts-aaaaaaa', 'qa-pr-2601-ready-490620b'],
+    'only the open PRs keep their cards, and no fresh drafts card is derived for #1917');
+  const answer = (id: string) => cards.find((d) => d.id === id)?.answer?.answer_label ?? null;
+  assert.equal(answer('qa-pr-2538-ready-7b18331'), 'PR #2538 merged', 'a ready card left from before the merge-time clear is swept');
+  assert.equal(answer('qa-1917-drafts-490620b'), 'PR #1917 merged; 2 unposted drafts dropped');
+  assert.equal(b.reviews.find((x: Record<string, any>) => x.pr === 1917).closed?.state, 'merged', 'its drafted review is closed in the same write');
+  assert.ok(logged.some((l) => l.includes('qa-1917-drafts-490620b') && l.includes('2 unposted drafts dropped')), 'the dropped drafts are logged');
+  assert.ok((db.prepare('SELECT cleared_at FROM ui_notifications WHERE id = ?').get(notice) as { cleared_at: string | null }).cleared_at, 'its notification is dismissed');
+  const before = stored();
+  viewed.length = 0;
+  const again = await run();
+  assert.deepEqual(again.retired, [], 'nothing left open on the ended PRs');
+  assert.deepEqual([...new Set(viewed)].sort(), [2600, 2601]);
+  assert.equal(stored(), before, 'a repeat changes nothing');
 });
