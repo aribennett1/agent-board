@@ -6,16 +6,19 @@ import { reportFailure, type Failure } from './failure-hook.ts';
 // in the board DB by the CLI; the board server sends the wake once the window has passed unless the same card id succeeded meanwhile.
 // No CLI timer: a setTimeout would keep ab.mjs alive for the whole window.
 export const REFUSAL_DEBOUNCE_MS = 2 * 60_000;
+// An ab handoff refused for a note over HANDOFF_MAX (EGG-DEC24-2) parks for 45 s under handoff:<bot>:<item>: QA saves a shorter note 5-15 s later,
+// and wake_outbox #3028, #3061, #3090, #3093 woke Grok Bot for nothing. A successful handoff by that bot on that item clears it.
+export const HANDOFF_REFUSAL_DEBOUNCE_MS = 45_000;
 
 export function migrateRefusalDebounce(db: DatabaseSync): void {
   db.exec('CREATE TABLE IF NOT EXISTS refusal_debounce (card_id TEXT PRIMARY KEY, failure TEXT NOT NULL, due_at TEXT NOT NULL, created_at TEXT NOT NULL)');
 }
 
-/** Park a refusal wake for this card. A second refusal of the same card while one waits keeps the first due time. */
-export function deferRefusalWake(db: DatabaseSync, cardId: string, f: Omit<Failure, 'now'>, now = new Date()): void {
+/** Park a refusal wake for this card (or a handoff:<bot>:<item> key) for delayMs. A second refusal of the same key while one waits keeps the first due time. */
+export function deferRefusalWake(db: DatabaseSync, cardId: string, f: Omit<Failure, 'now'>, now = new Date(), delayMs = REFUSAL_DEBOUNCE_MS): void {
   migrateRefusalDebounce(db);
   db.prepare('INSERT INTO refusal_debounce (card_id, failure, due_at, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(card_id) DO UPDATE SET failure = excluded.failure')
-    .run(cardId, JSON.stringify(f), new Date(now.getTime() + REFUSAL_DEBOUNCE_MS).toISOString(), now.toISOString());
+    .run(cardId, JSON.stringify(f), new Date(now.getTime() + delayMs).toISOString(), now.toISOString());
 }
 
 /** The same card succeeded (ab raise / ab build passed): its waiting refusal wake is dropped. */

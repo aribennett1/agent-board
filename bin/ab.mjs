@@ -416,7 +416,7 @@ import { activeAuthorizationFor, authorizationsFor, authorizeFromAnswer, grantAu
 import { attentionEvent } from "../src/attention-telemetry.ts";
 import { reportFailureDetached } from "../src/failure-hook.ts";
 import { scratchBoard } from "../src/failure-hook.ts";
-import { deferRefusalWake, clearRefusalWake } from "../src/refusal-debounce.ts";
+import { deferRefusalWake, clearRefusalWake, HANDOFF_REFUSAL_DEBOUNCE_MS } from "../src/refusal-debounce.ts";
 import { confirmPost, postedLine } from "../src/bot-posts.ts";
 import { noticeTitle, noticeTitleError } from "../src/first-sentence.ts";
 import { dismissNote, noteError, NOTE_USAGE, postNote, restoreNote } from "../src/page-notes.ts";
@@ -518,14 +518,17 @@ function refusalNotice(msg, rule) {
 // A refusal or rejected write also wakes Grok Bot (src/failure-hook.ts), from a detached child so the exit does not cut it off. Off under tests (failureHookOff, not tied to telemetry).
 // Refusal wakes on a card (raise, build, assistant, slack-draft) are parked for 2 minutes and dropped if the same card id succeeds meanwhile
 // (src/refusal-debounce.ts; the board server sends the ones still parked). Other refusals (say, reply, note) wake as before.
+// An ab handoff note refused for length parks for 45 s under handoff:<bot>:<item> (handoffParkKey, EGG-DEC24-2); the same bot's successful
+// handoff on the same item drops it.
 let builtCardId = null;
+let handoffParkKey = null;
 const refusalCardId = () => (["raise", "build", "assistant", "slack-draft"].includes(cmd) ? (builtCardId ?? strikeItem) : null);
 const refusalWake = (msg, rule) => {
   const f = { kind: "refusal", ref: (process.env.AGENT_BOT?.trim() || "unknown") + ":" + cmd, error: "rule " + rule + ": " + msg };
-  const card = refusalCardId();
+  const card = refusalCardId() ?? (cmd === "handoff" ? handoffParkKey : null);
   if (!card) { reportFailureDetached(f, DB_PATH); return; }
   if (scratchBoard(DB_PATH)) return;   // tests park in their own temp DB; nothing is sent until the server flushes it
-  try { deferRefusalWake(sql(), card, f); } catch (e) { reportFailureDetached(f, DB_PATH); }
+  try { deferRefusalWake(sql(), card, f, new Date(), card === handoffParkKey ? HANDOFF_REFUSAL_DEBOUNCE_MS : undefined); } catch (e) { reportFailureDetached(f, DB_PATH); }
 };
 // ab raise --check: lint only, no write, no failure wake, no refusal notice. A bot runs it before the real raise so a
 // card shape mistake never reaches Eric's feed or wakes triage (Engineer raise refused 3 times on Dec 2 2026, 10:15 AM ET).
@@ -2451,9 +2454,11 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
       auto = m ? (m.on_item ? "reused_last_message_on_item" : "reused_last_message") : "placeholder";
     }
     const bad = handoffNoteError(note);
+    handoffParkKey = "handoff:" + bot + ":" + briefKey(item);
     if (bad) die(2, "handoff: " + bad, "handoff_note");
     const facts = gatherBrief(sql(), item, bot, b, card, { now: new Date(), defaultRepo: "rows-backend", files: () => null });
     const saved = saveHandoff(sql(), { item: briefKey(item), bot, note, head_sha: facts.pr?.head_sha ?? card?.sha ?? null, at: new Date().toISOString() }, seenOf(facts));
+    try { clearRefusalWake(sql(), [handoffParkKey, "handoff:" + bot + ":" + saved.item]); } catch { /* best effort: the parked wake still fires */ }
     log({ op: "handoff", item: saved.item, bot, ...(auto ? { auto } : {}) });
     if (auto) recordActivity(sql(), { kind: "handoff.auto_note", category: "internal", bot, itemKey: saved.item, source: "script", at: saved.at, text: bot + "'s handoff on " + saved.item + " came in blank; " + (auto === "placeholder" ? "stored \"no note given\" (nothing to reuse)" : "reused its last board message as the note") + ".", data: { handoff_id: saved.id, auto } });
     console.log(JSON.stringify({ ok: true, id: saved.id, item: saved.item, head_sha: saved.head_sha, at: saved.at, chars: saved.note.length, ...(auto ? { auto, note: saved.note } : {}), next: "ab brief " + itemArg(item) + " shows it" }));
