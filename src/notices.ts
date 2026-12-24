@@ -5,7 +5,8 @@ import { feedHeadOf } from './pr-note.ts';
 import { attentionEvent } from './attention-telemetry.ts';
 import { cardIdsIn } from './notice-card-ids.ts';
 import { splitBoard } from './board-view.ts';
-import { hydrateRows } from './review-rows.ts';
+import { cardPr, hydrateRows } from './review-rows.ts';
+import { cardIsAboutPr, prRefOf, type PrRef } from '../ui/src/prLink.ts';
 import { markMergeOnly } from './merge-only-cards.ts';
 
 /**
@@ -129,8 +130,9 @@ function askFor(db: DatabaseSync, n: Pick<NoticeIn, 'bot' | 'answers' | 'link' |
  */
 export function postNotice(db: DatabaseSync, n: NoticeIn): NoticeOut {
   const created_at = n.at ?? new Date().toISOString();
-  const link = n.link ?? null;
   const e = eligibleAsk(db, { ...n, at: created_at });
+  // The gate and the activity row see the link as given; a notification stores a PR ref resolved to its open card, so the feed links the card.
+  const link = 'reason' in e && !n.ericSaid?.trim() ? n.link ?? null : resolveNoticeLink(db, n.link);
   // Eric, Dec 23 2026: a bot may also post a notification when it states Eric authorized it (from anywhere outside the board).
   if ('reason' in e && n.ericSaid?.trim()) {
     const id = Number(db.prepare('INSERT INTO ui_notifications (bot, text, next_update, link, title, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(n.bot, n.text, n.next_update ?? null, link, n.title ?? null, created_at).lastInsertRowid);
@@ -210,13 +212,32 @@ export function postNoticeOnce(db: DatabaseSync, n: NoticeIn, once: { prefix: st
 
 /** The ids of the cards on Eric's Home (waiting on him) in a board document, as the UI works them out: review rows hydrated and the
  * read-time merge-only marks applied (src/merge-only-cards.ts), then splitBoard().openIds. */
-function homeOpenIds(db: DatabaseSync, json: string | null | undefined): Set<string> {
-  if (!json) return new Set();
+function homeOpen(db: DatabaseSync, json: string | null | undefined): { ids: Set<string>; cards: any[] } {
+  if (!json) return { ids: new Set(), cards: [] };
   try {
     const b = hydrateRows(JSON.parse(json));
     try { markMergeOnly(b, db); } catch { /* no repo to check: the stored stamps decide, as before */ }
-    return new Set([...splitBoard(b).openIds].map(String));
-  } catch { return new Set(); }
+    const ids = new Set([...splitBoard(b).openIds].map(String));
+    return { ids, cards: (Array.isArray(b.decisions) ? b.decisions : []).filter((d: any) => d && ids.has(String(d.id))) };
+  } catch { return { ids: new Set(), cards: [] }; }
+}
+const aboutPr = (d: any, p: Pick<PrRef, 'repo' | 'number'>) => cardIsAboutPr(String(d?.id ?? ''), cardPr(d), p);
+// A PR item key (pr: / mypr: / prc: / chk:), never a GitHub URL: an explicit URL link stays a URL.
+const prKeyRef = (link: string | null | undefined) => (link && !/^https?:/.test(link) ? prRefOf(link) : null);
+
+/**
+ * Dec 24 2026 (Eric, "No link"): QA notified with --ref pr:rows-backend/2718 and the feed showed the raw key. A notice link that is a PR item
+ * key is stored as the id of that PR's open card on Home (the newest when there are several), so the feed links the card and dismissing the
+ * card dismisses the notice. No open card: the key is kept (the feed links the GitHub PR). Other links are unchanged.
+ */
+export function resolveNoticeLink(db: DatabaseSync, link: string | null | undefined): string | null {
+  if (!link) return null;
+  const p = prKeyRef(link);
+  if (!p) return link;
+  const row = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined;
+  const hit = homeOpen(db, row?.json).cards.filter((d) => aboutPr(d, p))
+    .sort((a, b) => String(b.created_at ?? '').localeCompare(String(a.created_at ?? '')))[0];
+  return hit ? String(hit.id) : link;
 }
 
 /**
@@ -227,13 +248,20 @@ function homeOpenIds(db: DatabaseSync, json: string | null | undefined): Set<str
  * effect of the write: a notification posted later about the closed card is never touched. Returns the card ids that left Home.
  */
 export function dismissNoticesOfClosedCards(db: DatabaseSync, before: string | null | undefined, after: string | null | undefined, at: string): string[] {
-  const was = homeOpenIds(db, before);
-  if (!was.size) return [];
-  const now = homeOpenIds(db, after);
-  const left = [...was].filter((id) => !now.has(id));
+  const was = homeOpen(db, before);
+  if (!was.ids.size) return [];
+  const now = homeOpen(db, after);
+  const left = [...was.ids].filter((id) => !now.ids.has(id));
   if (!left.length) return [];
   const links = left.flatMap((id) => [id, 'decision:' + id]);
   const ids = (db.prepare('SELECT id FROM ui_notifications WHERE cleared_at IS NULL AND link IN (' + links.map(() => '?').join(',') + ')').all(...links) as { id: number }[]).map((r) => r.id);
+  // A notice still linked by PR key (posted when the PR had no open card, or before links were resolved) goes when the last open card on
+  // that PR leaves Home.
+  const leftCards = was.cards.filter((d) => left.includes(String(d.id)));
+  for (const r of db.prepare("SELECT id, link FROM ui_notifications WHERE cleared_at IS NULL AND link LIKE '%:%/%' AND link NOT LIKE 'http%'").all() as { id: number; link: string }[]) {
+    const p = prKeyRef(r.link);
+    if (p && leftCards.some((d) => aboutPr(d, p)) && !now.cards.some((d) => aboutPr(d, p))) ids.push(r.id);
+  }
   if (ids.length) clearNotices(db, ids, at, { by: 'script' });
   return left;
 }

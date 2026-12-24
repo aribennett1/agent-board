@@ -70,3 +70,35 @@ test('a notification posted after the card left Home stays visible', () => {
   assert.equal(a.code, 0, a.stderr);
   assert.equal(cleared(dbPath, late).cleared_at, null, 'posted onto an already-closed card: stays');
 });
+
+// Dec 24 2026 (Eric, "No link"): QA notified with --ref pr:rows-backend/2718 and the feed showed the raw key.
+test('a PR ref is stored as that PR\'s open card id, and the notice goes when the card is cleared', () => {
+  const dbPath = seed();
+  const n = notify(dbPath, 'pr:rows-backend/2400');
+  assert.equal(cleared(dbPath, n).link, CARD, 'pr:rows-backend/2400 resolved to engineer-pr-2400-retry-copy');
+  const m = notify(dbPath, 'mypr:rows-backend/2401');
+  assert.equal(cleared(dbPath, m).link, OTHER);
+  const none = notify(dbPath, 'pr:rows-backend/9999');
+  assert.equal(cleared(dbPath, none).link, 'pr:rows-backend/9999', 'no open card on that PR: the key is kept');
+  const r = ab(dbPath, 'clear', CARD, '--reason', 'Not relevant anymore');
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(cleared(dbPath, n).cleared_at);
+  assert.equal(cleared(dbPath, m).cleared_at, null);
+  assert.equal(cleared(dbPath, none).cleared_at, null);
+});
+
+test('a notice still linked by PR key is dismissed when the last open card on that PR leaves Home', () => {
+  const dbPath = seed();
+  const db = open(dbPath);
+  const at = new Date().toISOString();
+  const ins = db.prepare('INSERT INTO ui_notifications (bot, text, next_update, link, title, created_at) VALUES (?, ?, NULL, ?, NULL, ?)');
+  const legacy = Number(ins.run('QA', 'Ready for your look.', 'pr:rows-backend/2400', at).lastInsertRowid);
+  const url = Number(ins.run('QA', 'Ready for your look.', 'https://github.com/ROWSHR/rows-backend/pull/2400', at).lastInsertRowid);
+  const other = Number(ins.run('QA', 'Ready for your look.', 'pr:rows-backend/2401', at).lastInsertRowid);
+  db.close();
+  const r = ab(dbPath, 'clear', CARD, '--reason', 'Not relevant anymore');
+  assert.equal(r.code, 0, r.stderr);
+  assert.ok(cleared(dbPath, legacy).cleared_at, 'pr: key of the cleared card dismissed');
+  assert.equal(cleared(dbPath, url).cleared_at, null, 'an explicit GitHub URL link is left alone');
+  assert.equal(cleared(dbPath, other).cleared_at, null, 'another PR stays');
+});

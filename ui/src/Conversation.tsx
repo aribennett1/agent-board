@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { isValidElement, useEffect, useRef, useState, type ReactNode } from "react";
 import { setCardLocator } from "./jumpToCard";
 import { CardShell } from "./CardShell";
 import { CollapseChevron } from "./collapse";
@@ -18,7 +18,7 @@ import { optionColorClass } from "./optionColor";
 import { AlreadyDecidedBanner, PostApprovalBlock } from "./PostApprovalBlock";
 import { FindingDraft, FindingStatusLine, type OnAnswerFinding } from "./ReviewFindingsBlock";
 import { isFindingSettled } from "./reviewFindings";
-import { Markdown } from "./markdown";
+import { inline, Markdown } from "./markdown";
 import { Checks } from "./Checks";
 import { botPillClass, type BoardBot } from "./raisedBy";
 import { DEFAULT_BOT, RecipientPicker } from "./sendTo";
@@ -32,6 +32,33 @@ import { loadMoreDone, useDoneInfo, useFullDecision } from "./useLiveBoard";
 // ones as one line, and the whole back-and-forth folded under "Show the thread", oldest first. Cards that need the owner come
 // first; in-progress cards are folded; done cards hide behind a toggle. Every question renders once.
 
+// A topic's title, as inline markdown: QA titles its rows "[#2694](https://github.com/...) salaried pay range check looks ready" and the row
+// showed the raw markdown (Eric, Dec 24 2026). A link in the title opens the PR; a click anywhere else opens the item. A link can not sit inside
+// a <button>, so a title with a link is a span with the button role.
+export function TopicTitle({ label, onOpen }: { label: string; onOpen: () => void }) {
+  const parts = inline(label, "tt");
+  if (!parts.some((p) => isValidElement(p) && p.type === "a")) return <button type="button" className="topic-title" onClick={onOpen} title="Open this item">{parts}</button>;
+  const inLink = (e: { target: EventTarget }) => Boolean((e.target as HTMLElement).closest?.("a"));
+  return (
+    <span
+      role="button"
+      tabIndex={0}
+      className="topic-title"
+      title="Open this item"
+      onClick={(e) => {
+        if (inLink(e)) e.stopPropagation();
+        else onOpen();
+      }}
+      onKeyDown={(e) => {
+        if (inLink(e) || (e.key !== "Enter" && e.key !== " ")) return;
+        e.preventDefault();
+        onOpen();
+      }}
+    >
+      {parts}
+    </span>
+  );
+}
 
 // Collapse markdown and whitespace so we can tell when the topic-explain block or
 // the topic-summary line is already on screen in an open question or decision.
@@ -551,7 +578,7 @@ function TopicCard({ t, a, onOpen, sent, sentTo, markSent, holds, brief, detail,
         <div className="qa-row qa-grid">
           <div className="qa-title-cell">
             <CollapseChevron collapsed={!expanded} onToggle={() => setExpanded((x) => !x)} label={t.label} />
-            <button type="button" className="topic-title" onClick={openTopic} title="Open this item">{t.label}</button>
+            <TopicTitle label={t.label} onOpen={openTopic} />
           </div>
           <span className="qa-cell">{qa.dev}</span>
           <span className="qa-cell">{qa.pr}</span>
@@ -570,7 +597,7 @@ function TopicCard({ t, a, onOpen, sent, sentTo, markSent, holds, brief, detail,
       title={
         <div className="topic-head-left">
           {t.raisedBy && <span className={botPillClass(t.raisedBy)}>{t.raisedBy}</span>}
-          <button type="button" className="topic-title" onClick={openTopic} title="Open this item">{t.label}</button>
+          <TopicTitle label={t.label} onOpen={openTopic} />
         </div>
       }
       titleText={t.label}

@@ -19,6 +19,8 @@ import { isHomeQuestion } from "./cardLifecycle";
 import type { StaleContext } from "./triage";
 import { raisedByOf } from "./raisedBy";
 import { jumpToCard } from "./jumpToCard";
+import { cardIsAboutPr, prRefOf, prUrlOf } from "./prLink";
+import { reviewPr } from "./reviewFindings";
 
 // The notifications feed in the bottom of the sidebar: status notes the bots posted with `ab notify`, as chat bubbles,
 // oldest at the top and newest at the bottom, so a new note lands below what he is reading and nothing shifts. The list
@@ -124,6 +126,46 @@ function CardLink({ id, label }: { id: string; label?: string }) {
     >
       {label ?? id}
     </button>
+  );
+}
+
+/** The newest open card about the PR a notice link names (pr:/mypr:/prc:/chk:<repo>/<n>), or undefined. */
+export function openCardForPr(link: string, openCards: readonly Decision[]): Decision | undefined {
+  const p = /^https?:/.test(link) ? null : prRefOf(link);
+  if (!p) return undefined;
+  return openCards.filter((d) => cardIsAboutPr(String(d.id), reviewPr(d), p)).sort((a, b) => String(b.created_at ?? "").localeCompare(String(a.created_at ?? "")))[0];
+}
+
+// The "About card" line under a notice. A card id jumps to the card. A PR ref (Dec 24 2026, Eric: "No link" on QA's pr:rows-backend/2718)
+// jumps to that PR's open card, labelled #<n>, and links the GitHub PR when no card on Home is about it.
+function NoticeLink({ link, cardIds, openCards }: { link: string; cardIds: ReadonlySet<string>; openCards: readonly Decision[] }) {
+  const pr = /^https?:\/\//.test(link) ? null : prRefOf(link);
+  const prCard = pr ? openCardForPr(link, openCards) : undefined;
+  return (
+    <p className="notice-link">
+      {/^https?:\/\//.test(link) ? (
+        <a href={link} target="_blank" rel="noopener noreferrer">
+          {link}
+        </a>
+      ) : cardIds.has(link) ? (
+        <span>
+          About card <CardLink id={link} />
+        </span>
+      ) : pr && prCard ? (
+        <span>
+          About PR <CardLink id={String(prCard.id)} label={`#${pr.number}`} />
+        </span>
+      ) : pr ? (
+        <span>
+          About PR{" "}
+          <a className="card-link" href={prUrlOf(pr)} target="_blank" rel="noopener noreferrer" onClick={(e) => e.stopPropagation()}>
+            #{pr.number}
+          </a>
+        </span>
+      ) : (
+        <span>About card {link}</span>
+      )}
+    </p>
   );
 }
 
@@ -270,6 +312,7 @@ export function Notifications({
   const queuedDismissals = dismissedIds(outbox);
   const slackDrafts = openSlackNotices(decisions, localRecords, outbox, staleCtx);
   const cardIds = useMemo(() => new Set(decisions.map((d) => String(d.id))), [decisions]);
+  const openCards = useMemo(() => needsYou([...decisions], localRecords, staleCtx ?? {}), [decisions, localRecords, staleCtx]);
 
   // Oldest first, so a new note is added at the bottom.
   const visible = oldestFirst(items.filter((n) => !n.cleared_at && !hidden.has(n.id) && !queuedDismissals.has(n.id)));
@@ -354,21 +397,7 @@ export function Notifications({
                 </p>
                 <NoticeText n={n} cardIds={cardIds} />
                 {n.next_update && <p className="notice-next">Next update by {n.next_update}</p>}
-                {n.link && (
-                  <p className="notice-link">
-                    {/^https?:\/\//.test(n.link) ? (
-                      <a href={n.link} target="_blank" rel="noopener noreferrer">
-                        {n.link}
-                      </a>
-                    ) : cardIds.has(n.link) ? (
-                      <span>
-                        About card <CardLink id={n.link} />
-                      </span>
-                    ) : (
-                      <span>About card {n.link}</span>
-                    )}
-                  </p>
-                )}
+                {n.link && <NoticeLink link={n.link} cardIds={cardIds} openCards={openCards} />}
               </div>
               </ErrorBoundary>
             </li>
