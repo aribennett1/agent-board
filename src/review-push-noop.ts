@@ -6,6 +6,10 @@
 // - rebase_only:  the PR merged onto the current base tip gives the same tree at prev and at the new head (a rebase or a clean base merge).
 // - qa_passed_tree: the same, against a head QA approved (an older pass at an equivalent tree).
 // - non_code:     the PR's code merged onto the base tip differs from prev's only in files that are not app or test code (docs, markdown).
+// When the head conflicts with today's base tip (no landed tree), rebase_only / qa_passed_tree still hold on a trunk base if the head's tree is
+// exactly `git merge-tree --merge-base=<that head's merge-base> <new merge-base> <that head>`: the earlier head's own edits replayed onto the new
+// base by a clean 3-way merge. That is what a clean rebase or base merge produces; a hand edit, a dropped base change or a moved line gives another
+// tree. The sorted-lines check ownEditsSameOnBase (src/merge-only-cards.ts) is not used here: it cannot see a line moved or reordered.
 // Anything git can't say (unknown commit, conflicting merge, failed command) is null: QA is woken. Never throws.
 import { execFileSync } from 'node:child_process';
 import { qaRecordsOf } from './feed.ts';
@@ -18,6 +22,8 @@ export type NoopFn = (p: NoopInput) => NoopResult;
 export type NoopDeps = { repoDir?: string; records?: (repoFull: string, pr: number) => { sha: string; verdict?: string | null; at?: string }[]; fetch?: () => void };
 
 const SHA = /^[0-9a-f]{7,40}$/i;
+// The conflict fallback (see noopReviewPush) is for trunk bases only: a stacked PR's parent branch is rewritten too often to reason about.
+const TRUNK = /^(dev|develop|main|master)$/;
 // Directories whose every file is app, config or test code for the Laravel app, whatever the extension (Markdown mail templates live in resources/).
 const CODE_DIRS = /^(app|bootstrap|config|database|lang|public|resources|routes|storage|tests|src|lib|\.github\/workflows)\//;
 const DOC_FILE = /\.(md|markdown|rst|adoc)$/i;
@@ -72,14 +78,28 @@ export function noopReviewPush(p: NoopInput, deps: NoopDeps = {}): NoopResult {
       landed.set(sha, t);
       return t;
     };
-    const mine = landedTree(p.head);
-    if (!mine) return null;
-    if (p.prev && landedTree(p.prev) === mine) return { reason: 'rebase_only', from: p.prev };
     const passed = records.filter((r) => r.verdict === 'approve').sort((a, b) => String(b.at ?? '').localeCompare(String(a.at ?? '')));
-    for (const r of passed.slice(0, 10)) {
-      const full = git(dir, ['rev-parse', '--verify', '--quiet', r.sha + '^{commit}']);
-      if (full.ok && landedTree(full.out.trim()) === mine) return { reason: 'qa_passed_tree', from: full.out.trim() };
+    const passedShas = () => passed.slice(0, 10).map((r) => git(dir, ['rev-parse', '--verify', '--quiet', r.sha + '^{commit}'])).filter((r) => r.ok).map((r) => r.out.trim());
+    const mine = landedTree(p.head);
+    if (!mine) {
+      // The head conflicts with today's base tip, so there is no landed tree. On a trunk base only, the push is still a no-op when the head is
+      // exactly an earlier head's own edits replayed onto the head's merge-base (a clean rebase or base merge made before the tip moved on).
+      if (!TRUNK.test(p.base)) return null;
+      const mb = git(dir, ['merge-base', tip, p.head]);
+      const base = mb.ok ? mb.out.trim() : '';
+      if (!base) return null;
+      const replays = (from: string) => {
+        const fromBase = git(dir, ['merge-base', tip, from]);
+        if (!fromBase.ok || !fromBase.out.trim()) return false;
+        const m = git(dir, ['merge-tree', '--write-tree', `--merge-base=${fromBase.out.trim()}`, base, from]);
+        return m.ok && m.out.split('\n')[0]?.trim() === headTree;
+      };
+      if (p.prev && known(p.prev) && replays(p.prev)) return { reason: 'rebase_only', from: p.prev };
+      for (const sha of passedShas()) if (replays(sha)) return { reason: 'qa_passed_tree', from: sha };
+      return null;
     }
+    if (p.prev && landedTree(p.prev) === mine) return { reason: 'rebase_only', from: p.prev };
+    for (const sha of passedShas()) if (landedTree(sha) === mine) return { reason: 'qa_passed_tree', from: sha };
     if (p.prev) {
       const before = landedTree(p.prev);
       if (!before) return null;

@@ -29,6 +29,7 @@ import { handsOffReason, noteNotReady, notReadyLabelOf, NOT_READY_LABEL_NAME } f
 import { readGithubWrites, syncNotReadyAccess } from './github-writes.ts';
 import { DEDUPE_MS } from './failure-hook.ts';
 import { handedOffAt } from './item-brief.ts';
+import { HOLD_MAX_MS } from './review-push-inflight.ts';
 import { feedBaseOf, ownEditsSame, ownEditsSameOnBase } from './merge-only-cards.ts';
 import { diagnosisWakeNote, duplicateOf, failureSignature, hitDiagnosis, lookupDiagnosis } from './ci-diagnosis.ts';
 
@@ -1169,6 +1170,17 @@ function pushWatchWokeAt(db: DatabaseSync, n: number, sha: string): number | nul
   return null;
 }
 
+/**
+ * review-push-watch holds this exact head (review_push_held) because QA is still reviewing the PR: the push wakes QA once that review ends, so a
+ * dispatch here would be the second wake the hold exists to avoid (Eric, Dec 24 2026). Only within HOLD_MAX_MS of the first hold: past it the watcher wakes anyway.
+ */
+function pushHeldAt(db: DatabaseSync, repo: string, n: number, sha: string, now: Date): boolean {
+  try {
+    const r = db.prepare("SELECT since FROM review_push_held WHERE (repo = ? OR repo LIKE ?) AND pr = ? AND sha = ? AND reason != 'delivery_failed'").get(repo, `%/${repo}`, n, sha) as { since: string } | undefined;
+    return !!r && now.getTime() - Date.parse(r.since) < HOLD_MAX_MS;
+  } catch { return false; }
+}
+
 export async function reconcileReviewWork(db: DatabaseSync, repo: string, requested: { number: number; url: string; title: string; sha: string }[], now: Date, deps: ReviewWorkDeps = {}): Promise<{ dispatched: string[]; resolved: string[] }> {
   ensureWorkLedger(db);
   const at = now.toISOString();
@@ -1228,6 +1240,8 @@ export async function reconcileReviewWork(db: DatabaseSync, repo: string, reques
     // QA already handed off a review at this head without a qa-record (a re-review, Dec 16 2026 5:51 PM ET: #2161 at c30680d, #1764 at 87c5fa1 escalated
     // as "failed to start after 3 dispatches"): nothing to send and nothing to escalate until a new push (Eric, Dec 17 2026, card eggbot-bots-qa-dispatch).
     else if (handedOffAt(db, 'QA', [pr, key], p.sha)) waiting = 'qa_reviewed_at_head';
+    // review-push-watch is holding this head until QA's running review of the PR ends; it wakes QA once then (pushHeldAt).
+    else if (pushHeldAt(db, repo, p.number, p.sha, now)) waiting = 'review_push_held';
     else need = 'review';
     if (verdict && !detailOf(w0).qa_at) {
       setWork(db, id, { detail: JSON.stringify({ ...detailOf(w0), qa_at: at, qa_verdict: verdict }) }, 'qa_recorded', at);

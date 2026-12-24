@@ -4,6 +4,7 @@ import { open } from '../src/db.ts';
 import { loadReviewPushConfig } from '../src/config.ts';
 import { isBaseMergeOnly, runReviewPushWatch, type PushDeps, type PushPayload } from '../src/review-push-watch.ts';
 import type { NoopInput, NoopResult } from '../src/review-push-noop.ts';
+import { IN_FLIGHT_MS, qaReviewInFlight } from '../src/review-push-inflight.ts';
 
 type Json = Record<string, any>;
 const cfg = loadReviewPushConfig({});
@@ -42,14 +43,21 @@ function setup(list: Json[] = []) {
     return JSON.stringify(hit);
   };
   const send = async (p: PushPayload) => (sent.push(p), ok);
-  return {
-    db, sent, calls, compares, reviews, prCommits, listing,
+  // QA finishes each wake before the next tick unless a test keeps it busy (e.qaBusy = true): the in-flight hold is tested on its own below.
+  const e = { qaBusy: false };
+  const qaDone = () => void db.prepare("UPDATE wake_targets SET state = 'acted' WHERE lower(bot) = 'qa' AND state = 'waiting'").run();
+  return Object.assign(e, {
+    db, sent, calls, compares, reviews, prCommits, listing, qaDone,
     list: (l: Json[] | Error) => void (listing['review-requested'] = listing['reviewed-by'] = l),
     deliverOk: (v: boolean) => void (ok = v),
     // Fake shas are not in any clone: the own-edits check is stubbed as unchanged here; the tests below pass their own.
-    run: (unchangedEdits: (b: string, o: string, n: string) => boolean = () => true, extra: Partial<PushDeps> = {}) => runReviewPushWatch(db, { gh, send, now: () => NOW, config: cfg, unchangedEdits, ...extra }),
+    run: (unchangedEdits: (b: string, o: string, n: string) => boolean = () => true, extra: Partial<PushDeps> = {}) => {
+      if (!e.qaBusy) qaDone();
+      return runReviewPushWatch(db, { gh, send, now: () => NOW, config: cfg, unchangedEdits, ...extra });
+    },
     ledger: () => db.prepare('SELECT pr, last_sha, skipped FROM review_push_seen ORDER BY pr').all().map((r) => ({ ...r })) as Json[],
-  };
+    heldRows: () => db.prepare('SELECT pr, sha, hidden, reason FROM review_push_held ORDER BY pr').all().map((r) => ({ ...r })) as Json[],
+  });
 }
 const cmp = (prev: string, sha: string) => `repos/ROWSHR/rows-backend/compare/${prev}...${sha}`;
 
@@ -281,6 +289,7 @@ test('a base-merge-only push wakes QA when the PR\'s own edits changed (a merge 
   await e.run();
   e.list([pr(1, 'a2')]);
   e.compares.set(cmp('a1', 'a2'), { total_commits: 1, commits: [{ ...merge(), sha: 'm1' }] });
+  e.qaDone();
   const r = await runReviewPushWatch(e.db, { gh: async (args: string[]) => {
     if (args[0] === 'pr') return JSON.stringify([pr(1, 'a2')]);
     if (/commits$/.test(args[1])) return 'p1\nm1';
@@ -365,4 +374,145 @@ test('a listed PR GitHub already marks merged or closed wakes nobody (pr_closed)
   assert.deepEqual(r.closed.sort(), [1, 2]);
   assert.deepEqual(r.woke.map((p) => p.number), [3]);
   assert.deepEqual(e.sent[0].prs.map((p) => p.number), [3]);
+});
+
+// Bursts and QA's active job (Eric, Dec 24 2026: coalesce bursts, look at active jobs before waking QA).
+const heldLines = (db: ReturnType<typeof open>) => db.prepare("SELECT text FROM activity_log WHERE kind = 'review_push_held' ORDER BY id").all().map((r) => String((r as Json).text));
+
+test('a burst of pushes while QA is still on the PR is held, then woken once for the newest head from the head QA was handed', async () => {
+  const e = setup([pr(1, 'a1')]);
+  e.qaBusy = true;
+  await e.run();
+  assert.equal(e.sent.length, 1);
+
+  e.list([pr(1, 'a2')]);
+  e.compares.set(cmp('a1', 'a2'), { commits: [plain] });
+  const r = await e.run(() => true, { noop: () => null });
+  assert.equal(e.sent.length, 1, 'QA has not finished its a1 wake: no second wake');
+  assert.deepEqual(r.held.map((p) => [p.number, p.reason, p.prev_sha, p.new_sha]), [[1, 'qa_not_acted', 'a1', 'a2']]);
+  assert.deepEqual(e.ledger(), [{ pr: 1, last_sha: 'a1', skipped: 0 }], 'the ledger stays on the head QA was handed: a2 is not marked seen');
+  assert.deepEqual(e.heldRows().map((h) => [h.pr, h.sha, h.reason]), [[1, 'a2', 'qa_not_acted']]);
+  assert.equal(heldLines(e.db).length, 1);
+  assert.match(heldLines(e.db)[0], /^QA wake for rows-backend#1 at a2 held: QA has not finished its last wake for this PR\. It will cover a1\.\.the newest head/);
+
+  e.list([pr(1, 'a3')]);
+  e.compares.set(cmp('a1', 'a3'), { commits: [plain] });
+  await e.run(() => true, { noop: () => null });
+  assert.equal(e.sent.length, 1);
+  assert.deepEqual(e.heldRows().map((h) => h.sha), ['a3'], 'the newest head replaces the held one');
+  assert.equal(heldLines(e.db).length, 2);
+
+  const before = e.calls.length;
+  let asked = 0;
+  await e.run(() => true, { noop: () => (asked++, null) });
+  await e.run(() => true, { noop: () => (asked++, null) });
+  assert.equal(e.sent.length, 1);
+  assert.equal(asked, 0, 'the same held head while QA is busy: not re-checked');
+  assert.equal(e.calls.length - before, 4, 'only the two list searches per tick');
+  assert.equal(heldLines(e.db).length, 2, 'nothing more logged');
+
+  e.qaDone();
+  const done = await e.run(() => true, { noop: () => null });
+  assert.equal(e.sent.length, 2, 'one wake once QA is done');
+  assert.deepEqual(done.woke.map((p) => [p.prev_sha, p.new_sha]), [['a1', 'a3']], 'it covers every push of the burst');
+  assert.deepEqual(e.ledger(), [{ pr: 1, last_sha: 'a3', skipped: 0 }]);
+  assert.deepEqual(e.heldRows(), []);
+});
+
+test('comments hidden while a wake is held are named in the wake that follows', async () => {
+  const e = setup([pr(1, 'a1')]);
+  e.qaBusy = true;
+  await e.run();
+  e.list([pr(1, 'a2')]);
+  e.compares.set(cmp('a1', 'a2'), { commits: [plain] });
+  await e.run(() => true, { noop: () => assert.fail('hidden comments are never a no-op'), hide: async () => ['c7'] });
+  assert.equal(e.sent.length, 1);
+  assert.deepEqual(e.heldRows().map((h) => JSON.parse(h.hidden)), [['c7']]);
+  e.list([pr(1, 'a3')]);
+  e.compares.set(cmp('a1', 'a3'), { commits: [plain] });
+  e.qaDone();
+  const r = await e.run(() => true, { noop: () => assert.fail('held hidden comments still go to QA'), hide: async () => ['c8'] });
+  assert.deepEqual(r.woke.map((p) => [p.prev_sha, p.new_sha, p.hidden_comments]), [['a1', 'a3', ['c7', 'c8']]]);
+});
+
+test('a later push that makes the held burst a no-op against the head QA was handed is skipped and drops the hold', async () => {
+  const e = setup([pr(1, 'a1')]);
+  e.qaBusy = true;
+  await e.run();
+  e.list([pr(1, 'a2')]);
+  e.compares.set(cmp('a1', 'a2'), { commits: [plain] });
+  await e.run(() => true, { noop: () => null });
+  e.list([pr(1, 'a3')]);
+  const asked: NoopInput[] = [];
+  const r = await e.run(() => true, { noop: (p) => (asked.push(p), { reason: 'same_tree', from: 'a1' }) });
+  assert.deepEqual(asked.map((p) => [p.prev, p.head]), [['a1', 'a3']], 'decided against the head QA was handed, not the held one');
+  assert.deepEqual(r.noop.map((p) => p.reason), ['same_tree']);
+  assert.deepEqual(e.heldRows(), []);
+  assert.deepEqual(e.ledger(), [{ pr: 1, last_sha: 'a3', skipped: 1 }]);
+  e.qaDone();
+  await e.run(() => true, { noop: () => null });
+  assert.equal(e.sent.length, 1);
+});
+
+test('QA busy on another PR does not hold this one; QA working this PR (ab calls) holds it until the cap', async () => {
+  const e = setup([pr(1, 'a1'), pr(2, 'b1')]);
+  e.qaBusy = true;
+  await e.run();
+  e.db.prepare("UPDATE wake_targets SET state = 'acted' WHERE pr = 'rows-backend#2'").run();
+  e.list([pr(1, 'a1'), pr(2, 'b2')]);
+  e.compares.set(cmp('b1', 'b2'), { commits: [plain] });
+  const r = await e.run(() => true, { noop: () => null });
+  assert.deepEqual(r.woke.map((p) => [p.number, p.new_sha]), [[2, 'b2']], '#1 still in flight does not hold #2');
+
+  // QA acted on #2 but is still making ab calls on it: held as qa_working.
+  e.db.prepare("UPDATE wake_targets SET state = 'acted' WHERE pr = 'rows-backend#2'").run();
+  e.list([pr(1, 'a1'), pr(2, 'b3')]);
+  e.compares.set(cmp('b2', 'b3'), { commits: [plain] });
+  const busyAt = (t: Date) => (_r: string, n: number) => (n === 2 ? t.toISOString() : null);
+  const r2 = await e.run(() => true, { noop: () => null, lastQaCall: busyAt(NOW) });
+  assert.deepEqual(r2.held.map((p) => [p.number, p.reason]), [[2, 'qa_working']]);
+
+  // Still busy an hour later: the hold cap wakes QA anyway.
+  const later = new Date(NOW.getTime() + 61 * 60_000);
+  const gh = async (args: string[]) => (args[0] === 'pr' ? JSON.stringify([pr(1, 'a1'), pr(2, 'b3')]) : /commits$/.test(args[1]) ? 'p1' : /reviews$/.test(args[1]) ? '' : JSON.stringify({ commits: [plain] }));
+  const r3 = await runReviewPushWatch(e.db, { gh, send: async (p: PushPayload) => (e.sent.push(p), true), now: () => later, config: cfg, unchangedEdits: () => true, noop: () => null, lastQaCall: busyAt(later) });
+  assert.deepEqual(r3.held, []);
+  assert.deepEqual(r3.woke.map((p) => [p.number, p.prev_sha, p.new_sha]), [[2, 'b2', 'b3']]);
+});
+
+test('qaReviewInFlight: a queued wake or a fresh waiting wake is in flight; an old, acted or other-PR wake, or unreadable state, is not', () => {
+  const db = open(':memory:');
+  const at = NOW.toISOString();
+  assert.equal(qaReviewInFlight(db, 'rows-backend', 5, NOW, null), null, 'nothing known: wake');
+  db.prepare("INSERT INTO wake_outbox (idem_key, task, bot, kind, refs, payload, state, attempts, created_at, updated_at) VALUES ('k1', 'review-push-watch', 'qa', 'act', ?, '{}', 'held', 0, ?, ?)").run(JSON.stringify(['#50@abc1234', '#5@def5678']), at, at);
+  assert.deepEqual(qaReviewInFlight(db, 'rows-backend', 5, NOW, null), { reason: 'wake_queued', since: at });
+  assert.equal(qaReviewInFlight(db, 'rows-backend', 6, NOW, null), null, '#50 is not #5 and #5 is not #6');
+  db.prepare("UPDATE wake_outbox SET state = 'failed'").run();
+  assert.equal(qaReviewInFlight(db, 'rows-backend', 5, NOW, null), null, 'a failed wake left the ledger alone: the watcher re-sends it');
+  const target = (state: string, wokenAt: string) => db.prepare(`INSERT INTO wake_targets (key, kind, bot, item_key, pr, label, woken_at, retries, state, updated_at, wake_kind)
+    VALUES ('pr:QA:pr:rows-backend/5', 'pr', 'QA', 'pr:rows-backend/5', 'rows-backend#5', 'x', ?, 0, ?, ?, 'act') ON CONFLICT(key) DO UPDATE SET state = excluded.state, woken_at = excluded.woken_at`).run(wokenAt, state, wokenAt);
+  target('waiting', new Date(NOW.getTime() - 5 * 60_000).toISOString());
+  assert.equal(qaReviewInFlight(db, 'rows-backend', 5, NOW, null)?.reason, 'qa_not_acted');
+  target('waiting', new Date(NOW.getTime() - IN_FLIGHT_MS).toISOString());
+  assert.equal(qaReviewInFlight(db, 'rows-backend', 5, NOW, null), null, 'past the re-wake backstop: not a running job');
+  target('acted', new Date(NOW.getTime() - 5 * 60_000).toISOString());
+  assert.equal(qaReviewInFlight(db, 'rows-backend', 5, NOW, null), null);
+  assert.equal(qaReviewInFlight(db, 'rows-backend', 5, NOW, () => new Date(NOW.getTime() - 60_000).toISOString())?.reason, 'qa_working');
+  assert.equal(qaReviewInFlight(db, 'rows-backend', 5, NOW, () => undefined), null, 'telemetry unreadable: not busy');
+  db.exec('DROP TABLE wake_targets');
+  assert.equal(qaReviewInFlight(db, 'rows-backend', 5, NOW, null), null, 'unreadable: wake');
+});
+
+test('a wake QA did not accept keeps the hidden comment ids for the retry', async () => {
+  const e = setup([pr(1, 'a1')]);
+  await e.run();
+  e.list([pr(1, 'a2')]);
+  e.compares.set(cmp('a1', 'a2'), { commits: [plain] });
+  e.deliverOk(false);
+  await e.run(() => true, { hide: async () => ['c9'] });
+  assert.deepEqual(e.ledger(), [{ pr: 1, last_sha: 'a1', skipped: 0 }]);
+  e.deliverOk(true);
+  const r = await e.run(() => true, { hide: async () => [] });
+  assert.deepEqual(r.woke.map((p) => [p.new_sha, p.hidden_comments]), [['a2', ['c9']]]);
+  assert.deepEqual(e.heldRows(), []);
 });

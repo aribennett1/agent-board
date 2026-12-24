@@ -17,6 +17,7 @@ import { labelConflicts, type AddLabel, type RemoveLabel } from './conflict-labe
 import { noopReviewPush, type NoopFn, type NoopReason } from './review-push-noop.ts';
 import { recordActivity } from './activity.ts';
 import { workflowRun } from './workflow-log.ts';
+import { defaultLastQaCall, HOLD_MAX_MS, qaReviewInFlight, type InFlightReason, type LastQaCall } from './review-push-inflight.ts';
 import { prDataAsync } from '../bin/gh-enrich.mjs';
 
 // Wakes QA once per new head SHA on teammate PRs where Eric is asked to review or has reviewed.
@@ -29,6 +30,11 @@ import { prDataAsync } from '../bin/gh-enrich.mjs';
 // - A push QA would find nothing new in is not woken for (src/review-push-noop.ts: QA already recorded this head, same tree, rebase or clean merge only,
 //   an equivalent tree QA passed, docs-only change; Eric, Dec 24 2026 5:21 PM ET). It is recorded like a merge-only skip, with one activity line and an
 //   avoided-wake telemetry row. A listed PR that GitHub says is no longer open is dropped (pr_closed). Hidden comments and hand-resolved merges always wake QA.
+// - A burst is one wake, and QA is never woken for a PR it is still reviewing (Eric, Dec 24 2026: "coalesce bursts", "active jobs"). A new head
+//   that needs review while QA's last wake about that PR is still in flight (src/review-push-inflight.ts: its wake target is waiting, it made ab calls
+//   on the PR in the last 10 minutes, or the wake is still queued in the outbox) is deferred: the ledger stays on the head QA was handed, the newest
+//   head and any comments hidden meanwhile wait in review_push_held, and once the job ends ONE wake covers last_sha..latest head. Later pushes in
+//   the burst only move the held head. Unsure, or held longer than HOLD_MAX_MS, wakes. No-op pushes are still decided first and never wake.
 // - Every PR changed in one tick rides in one wake to QA's own webhook. It is an act wake (src/bot-wake.ts): each PR is an item and wake target, and src/rewake.ts wakes QA again after 10 minutes if nothing from it lands on the board for that PR.
 
 type Json = Record<string, any>;
@@ -62,9 +68,15 @@ export type PushDeps = { gh?: Gh; hide?: Hide; retire?: Retire; send: PushSend; 
   mergePass?: MergePassFn;
   /** Why this push is a no-op for QA, or null to wake (default: noopReviewPush on the local rows-backend clone). */
   noop?: NoopFn;
+  /** QA's latest ab call naming the PR (default: telemetry; off under an injected gh unless given). null turns the telemetry check off. */
+  lastQaCall?: LastQaCall | null;
   addLabel?: AddLabel; removeLabel?: RemoveLabel };
 export type NoopPr = PushPr & { reason: NoopReason; from: string | null; files?: string[] };
-export type PushResult = { seen: number; noop: NoopPr[]; closed: number[]; requested?: { number: number; url: string; title: string; sha: string }[]; review_work?: { dispatched: string[]; resolved: string[] }; woke: PushPr[]; merged: PushPr[]; reviewed: PushPr[]; retired: { number: number; state: 'merged' | 'closed' }[]; failed: number; delivered: boolean };
+/** A head that needs review, held while QA's review of the PR is in flight: qa_since is that wake, held_since the first deferral, held_sha the head held before. */
+export type HeldPr = PushPr & { reason: InFlightReason; qa_since: string; held_since: string; held_sha: string | null };
+type HeldRow = { sha: string; since: string; hidden: string };
+const parseIds = (s: string | undefined): string[] => { try { const v = JSON.parse(s ?? '[]'); return Array.isArray(v) ? v.map(String) : []; } catch { return []; } };
+export type PushResult = { seen: number; noop: NoopPr[]; held: HeldPr[]; closed: number[]; requested?: { number: number; url: string; title: string; sha: string }[]; review_work?: { dispatched: string[]; resolved: string[] }; woke: PushPr[]; merged: PushPr[]; reviewed: PushPr[]; retired: { number: number; state: 'merged' | 'closed' }[]; failed: number; delivered: boolean };
 
 const defaultGh: Gh = (args) => ghRun(args, 'review-push-watch', args[0] === 'api' ? 'api compare' : 'pr list');
 
@@ -142,6 +154,12 @@ const NOOP_WHY: Record<NoopReason, string> = {
   non_code: 'only non-code files changed',
 };
 
+const HELD_WHY: Record<InFlightReason, string> = {
+  wake_queued: 'a QA wake for this PR is still queued',
+  qa_working: 'QA is working on this PR right now',
+  qa_not_acted: 'QA has not finished its last wake for this PR',
+};
+
 /** One activity line, one skip note and one avoided-wake row per skipped head. The ledger moves to the head in the same pass, so a head is logged once. */
 function noteNoop(db: DatabaseSync, repo: string, repoName: string, p: NoopPr): void {
   const since = p.from && p.from !== p.new_sha ? ` (since ${p.from.slice(0, 7)})` : '';
@@ -178,7 +196,7 @@ async function runPushPass(db: DatabaseSync | null, deps: PushDeps): Promise<Pus
   const cfg = deps.config ?? loadReviewPushConfig();
   const gh = deps.gh ?? defaultGh;
   const now = (deps.now ?? (() => new Date()))();
-  const result: PushResult = { seen: 0, noop: [], closed: [], woke: [], merged: [], reviewed: [], retired: [], failed: 0, delivered: false };
+  const result: PushResult = { seen: 0, noop: [], held: [], closed: [], woke: [], merged: [], reviewed: [], retired: [], failed: 0, delivered: false };
   const at = now.toISOString();
   const repoName = cfg.repo.split('/').pop()!;
 
@@ -215,13 +233,31 @@ async function runPushPass(db: DatabaseSync | null, deps: PushDeps): Promise<Pus
       return null;
     }
   };
+  const heldOf = (n: number): HeldRow | null => {
+    try {
+      return (db?.prepare('SELECT sha, since, hidden FROM review_push_held WHERE repo = ? AND pr = ?').get(cfg.repo, n) as HeldRow | undefined) ?? null;
+    } catch {
+      return null;
+    }
+  };
+  const lastQaCall = deps.lastQaCall !== undefined ? deps.lastQaCall : deps.gh ? null : defaultLastQaCall;
+  // QA's review of this PR still running, unless the newest head has been held for HOLD_MAX_MS already. Unsure is null: wake.
+  const inFlight = (n: number, held: HeldRow | null) => {
+    if (!db || (held && now.getTime() - Date.parse(held.since) >= HOLD_MAX_MS)) return null;
+    return qaReviewInFlight(db, repoName, n, now, lastQaCall);
+  };
+  const dropHeld: number[] = [];
   for (const c of cands) {
     // A ready card for an older head closes itself (src/ready-upkeep.ts).
     if (db && !deps.dryRun) closeStaleReadyCards(db, repoName, c.number, c.sha, now);
     let prev = ledger(c.number);
-    if (prev === c.sha) continue;
-    // The head moved: open drafted comments whose code changed are hidden before QA is woken for them.
-    const hidden = deps.hide && !deps.dryRun ? await deps.hide(repoName, c.number, c.sha).catch(() => []) : [];
+    const held = heldOf(c.number);
+    if (prev === c.sha) { if (held) dropHeld.push(c.number); continue; }
+    // The same held head while QA is still on the PR: nothing new to decide, no git or gh work.
+    if (held?.sha === c.sha && inFlight(c.number, held)) continue;
+    // The head moved: open drafted comments whose code changed are hidden before QA is woken for them. Ones hidden while the wake was held ride along.
+    const fresh = deps.hide && !deps.dryRun ? await deps.hide(repoName, c.number, c.sha).catch(() => []) : [];
+    const hidden = [...new Set([...parseIds(held?.hidden), ...fresh])];
     if (!prev) {
       try {
         prev = await lastReviewedSha(gh, cfg, c.number);
@@ -254,6 +290,10 @@ async function runPushPass(db: DatabaseSync | null, deps: PushDeps): Promise<Pus
         note('error', 'compare_failed', { repo: cfg.repo, pr: c.number, sha: c.sha });
       }
     }
+    // This head needs review. If QA is still on the PR, hold it: the ledger stays on the head QA was handed, so nothing is marked seen, and the
+    // wake after the job covers every push of the burst at once.
+    const busy = inFlight(c.number, held);
+    if (busy) { result.held.push({ ...entry, reason: busy.reason, qa_since: busy.since, held_since: held?.since ?? at, held_sha: held?.sha ?? null }); continue; }
     result.woke.push(entry);
   }
 
@@ -262,8 +302,27 @@ async function runPushPass(db: DatabaseSync | null, deps: PushDeps): Promise<Pus
     const up = db.prepare('INSERT INTO review_push_seen (repo, pr, last_sha, skipped, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (repo, pr) DO UPDATE SET last_sha = excluded.last_sha, skipped = excluded.skipped, updated_at = excluded.updated_at');
     for (const p of prs) up.run(cfg.repo, p.number, p.new_sha, skipped, at);
   };
+  const unhold = (ns: number[]) => {
+    const del = db.prepare('DELETE FROM review_push_held WHERE repo = ? AND pr = ?');
+    for (const n of ns) del.run(cfg.repo, n);
+  };
+  const hold = (p: PushPr, reason: string, since: string) => db.prepare(`INSERT INTO review_push_held (repo, pr, sha, since, hidden, reason, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT (repo, pr) DO UPDATE SET sha = excluded.sha, hidden = excluded.hidden, reason = excluded.reason, updated_at = excluded.updated_at`)
+    .run(cfg.repo, p.number, p.new_sha, since, JSON.stringify(p.hidden_comments ?? []), reason, at);
   try {
-    tx(db, () => { record(result.merged, 1); record(result.reviewed, 1); record(result.noop, 1); });
+    tx(db, () => {
+      record(result.merged, 1); record(result.reviewed, 1); record(result.noop, 1);
+      unhold([...result.merged, ...result.reviewed, ...result.noop].map((p) => p.number).concat(dropHeld));
+      for (const p of result.held) hold(p, p.reason, p.held_since);
+    });
+    // One line per newly held head; the same head held again next tick logs nothing.
+    for (const p of result.held.filter((h) => h.held_sha !== h.new_sha)) {
+      const why = HELD_WHY[p.reason];
+      note('defer', p.reason, { repo: cfg.repo, pr: p.number, sha: p.new_sha, meta: { prev: p.prev_sha, replaces: p.held_sha, qa_since: p.qa_since, held_since: p.held_since } });
+      console.log(`review-push-watch: QA not woken yet for #${p.number} at ${p.new_sha.slice(0, 7)}: ${why}; one wake follows when it is done`);
+      recordActivity(db, { bot: 'board', kind: 'review_push_held', category: 'qa_review', itemKey: `${repoName}#${p.number}`, source: 'script',
+        text: `QA wake for ${repoName}#${p.number} at ${p.new_sha.slice(0, 7)} held: ${why}. It will cover ${p.prev_sha ? p.prev_sha.slice(0, 7) + '..' : 'the PR at '}the newest head once that review is done.` });
+    }
     for (const p of result.merged) note('skip', 'base_merge_only', { repo: cfg.repo, pr: p.number, sha: p.new_sha });
     for (const p of result.reviewed) note('skip', 'already_reviewed', { repo: cfg.repo, pr: p.number, sha: p.new_sha });
     for (const p of result.noop) noteNoop(db, cfg.repo, repoName, p);
@@ -279,10 +338,12 @@ async function runPushPass(db: DatabaseSync | null, deps: PushDeps): Promise<Pus
   const ok = await wakeBot({ db, kind: 'act', items, send: deps.send, payload, task: TASK, bot: 'qa', at, refs: result.woke.map((p) => `#${p.number}@${p.new_sha.slice(0, 7)}`), okLine: `review-push-watch: woke QA for ${result.woke.length} PR(s)`, failLine: `review-push-watch: QA's webhook did not accept the wake; ${result.woke.length} PR(s) retry next tick` });
   if (!ok) {
     note('error', 'delivery_failed', { repo: cfg.repo, meta: { prs: result.woke.length } });
+    // Comments hidden for this wake are hidden already: keep their ids so the retry still names them.
+    try { tx(db, () => { for (const p of result.woke) if (p.hidden_comments?.length) hold(p, 'delivery_failed', at); }); } catch { /* the retry still wakes QA */ }
     return result;
   }
   try {
-    tx(db, () => record(result.woke, 0));
+    tx(db, () => { record(result.woke, 0); unhold(result.woke.map((p) => p.number)); });
   } catch (e) {
     console.error(`review-push-watch: delivered but could not record: ${errText(e)}`);
     void reportFailure(db, { kind: 'review-push-watch', ref: cfg.repo, error: e });
@@ -323,5 +384,6 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   for (const p of r.reviewed) console.log(`SKIP     #${p.number} ${p.title} (Eric already reviewed this head) prev=${p.prev_sha} new=${p.new_sha}`);
   for (const p of r.noop) console.log(`SKIP     #${p.number} ${p.title} (${p.reason}: ${NOOP_WHY[p.reason]}) prev=${p.prev_sha} new=${p.new_sha}`);
   for (const n of r.closed) console.log(`SKIP     #${n} (no longer open)`);
-  if (!r.woke.length && !r.merged.length && !r.reviewed.length && !r.noop.length) console.log('nothing would wake QA');
+  for (const p of r.held) console.log(`HOLD     #${p.number} ${p.title} (${p.reason}: ${HELD_WHY[p.reason]}) prev=${p.prev_sha} new=${p.new_sha}`);
+  if (!r.woke.length && !r.merged.length && !r.reviewed.length && !r.noop.length && !r.held.length) console.log('nothing would wake QA');
 }

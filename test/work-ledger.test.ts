@@ -500,6 +500,20 @@ test('review coverage: a review-push-watch wake for the new head counts as a dis
   assert.equal(sent.length, 2, 'still unhandled after the lease: re-dispatched once');
 });
 
+test('review coverage: a head review-push-watch holds while QA is still reviewing the PR is a wait, not a dispatch, until the hold cap', async () => {
+  const db = reviewDb();
+  const sent: Json[] = [];
+  const deps = { send: async (p: Json) => (sent.push(p), true), lastCall: () => null, qaRecords: () => [], drafted: () => new Set<number>() };
+  const head = 'e'.repeat(40);
+  db.prepare("INSERT INTO review_push_held (repo, pr, sha, since, hidden, reason, updated_at) VALUES ('ROWSHR/rows-backend', 75, ?, ?, '[]', 'qa_not_acted', ?)").run(head, at(0).toISOString(), at(0).toISOString());
+  const req = [{ number: 75, url: 'https://github.com/ROWSHR/rows-backend/pull/75', title: 'T', sha: head }];
+  const r = await reconcileReviewWork(db, 'rows-backend', req, at(MIN), deps);
+  assert.deepEqual(r.dispatched, []);
+  assert.equal(sent.length, 0);
+  const late = await reconcileReviewWork(db, 'rows-backend', req, at(61 * MIN), deps);
+  assert.deepEqual(late.dispatched, ['review:rows-backend/75'], 'past the hold cap the ledger covers the request again');
+});
+
 test('review coverage: a push-watch wake for another head, or a failed one, is not a dispatch of this head', async () => {
   const db = reviewDb();
   const sent: Json[] = [];

@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { isNonCodePath, noopReviewPush, type NoopDeps } from '../src/review-push-noop.ts';
+import { ownEditsSameOnBase } from '../src/merge-only-cards.ts';
 
 // A tiny repo: dev (mirrored at origin/dev) and a feature branch whose first commit QA was handed (prev).
 function repo(t: { after: (f: () => void) => void }) {
@@ -90,6 +91,38 @@ test('a real code change wakes QA, and so does anything git cannot say', (t) => 
   r.git('checkout', '-q', 'feature');
   const docs = r.commit('README.md', '# readme\n');
   assert.equal(noopReviewPush(P(head, docs), deps(r.dir)), null);
+});
+
+// Replay: #1942 5342847->5316d97 and #2511 b4e3ad6->8ca6dec->1c88cf1 had the same own edits against their base but conflicted with the dev tip.
+test('a head that conflicts with the dev tip is rebase_only only when it is exactly prev\'s own edits replayed onto its new base', (t) => {
+  const r = repo(t);
+  const prev = r.commit('app/Feature.php', '<?php\na();\nb();\n');
+  r.advanceDev();
+  r.git('checkout', '-qb', 'rebased');
+  r.git('rebase', '-q', 'dev');
+  const rebased = r.git('rev-parse', 'HEAD');
+  r.git('checkout', '-qb', 'reordered');
+  const reordered = r.commit('app/Feature.php', '<?php\nb();\na();\n', 'reorder');
+  r.git('checkout', '-q', 'feature');
+  r.git('checkout', '-qb', 'merged', prev);
+  r.git('merge', '--no-ff', '-qm', 'Merge dev', 'dev');
+  const merged = r.git('rev-parse', 'HEAD');
+  const edited = r.commit('app/Other.php', '<?php // sneaked into the merge\n');
+  // Now dev itself writes app/Feature.php: every head above conflicts with the tip, so none has a landed tree.
+  r.git('checkout', '-q', 'dev');
+  r.commit('app/Feature.php', '<?php // dev side\n');
+  r.git('update-ref', 'refs/remotes/origin/dev', 'dev');
+  r.git('checkout', '-q', 'feature');
+  assert.throws(() => r.git('merge-tree', '--write-tree', 'origin/dev', rebased), 'merge-tree exits 1: a conflict');
+
+  assert.deepEqual(noopReviewPush(P(prev, rebased), deps(r.dir)), { reason: 'rebase_only', from: prev }, 'a clean rebase');
+  assert.deepEqual(noopReviewPush(P(prev, merged), deps(r.dir)), { reason: 'rebase_only', from: prev }, 'a clean dev merge');
+  assert.deepEqual(noopReviewPush(P('f'.repeat(40), rebased), deps(r.dir, [{ sha: prev, verdict: 'approve' }])), { reason: 'qa_passed_tree', from: prev });
+  // The same lines in another order: the sorted-lines signature calls it unchanged, the replay does not.
+  assert.equal(ownEditsSameOnBase('dev', prev, reordered, r.dir), true);
+  assert.equal(noopReviewPush(P(prev, reordered), deps(r.dir)), null, 'a reordered line is a code change');
+  assert.equal(noopReviewPush(P(prev, edited), deps(r.dir)), null, 'a merge followed by an own edit');
+  assert.equal(noopReviewPush({ ...P(prev, rebased), base: 'feature-parent' }, deps(r.dir)), null, 'a stacked base is never decided by the conflict fallback');
 });
 
 test('isNonCodePath is an allowlist: unknown files are code', () => {

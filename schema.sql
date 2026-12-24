@@ -374,6 +374,20 @@ CREATE TABLE IF NOT EXISTS review_push_seen (
   PRIMARY KEY (repo, pr)
 );
 
+-- A newer head src/review-push-watch.ts did not wake QA for yet because QA still has a review of the PR in flight (a burst of pushes is one wake).
+-- review_push_seen keeps the head QA was last handed, so the wake that follows covers last_sha..the latest head. hidden: drafted comment ids
+-- (JSON array) hidden since last_sha, named in that wake. since: the first deferral; after the hold cap QA is woken anyway.
+CREATE TABLE IF NOT EXISTS review_push_held (
+  repo TEXT NOT NULL,
+  pr INTEGER NOT NULL,
+  sha TEXT NOT NULL,
+  since TEXT NOT NULL,
+  hidden TEXT NOT NULL DEFAULT '[]',
+  reason TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (repo, pr)
+);
+
 -- Eric's open PRs QA was told about (src/pr-opened-watch.ts): state 'open' while GitHub lists the PR open, 'closed' once it is gone (a reopen is then a new open).
 -- how: opened | reopened | catch_up (the one-time first-run wake for a draft with no QA proof) | seeded (open at first run, not woken).
 CREATE TABLE IF NOT EXISTS pr_opened_seen (
