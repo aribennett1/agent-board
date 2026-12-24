@@ -275,8 +275,16 @@ export const BASE_SKILLS: Record<string, string[]> = {
   QA: ['qa-clean-context-check', 'rows-backend-standards', 'ponytail-review', 'learn-from-misses'],
   Planner: ['planner-learn-from-feedback', 'eric-context-story'],
 };
+/**
+ * QA re-reviewing a new push on a PR it already reviewed at an earlier head (Eric, Dec 24 2026: standing-load cuts). The review-prep bundle
+ * (qa-review-prep.ts) prints "Delta since then" exactly when the last reviewed head is set and is not the current head; a first review prints
+ * "Last reviewed head: none: ...", an already-recorded head prints no delta, and a brief without prep is never a re-review.
+ */
+const isQaRereview = (f: BriefFacts): boolean =>
+  f.bot === 'QA' && f.item.kind === 'pr' && !!f.pr && !!f.prep?.some((l) => l.startsWith('Delta since then'))
+  && !!f.prep.some((l) => l.startsWith('Last reviewed head: ') && !l.startsWith('Last reviewed head: none'));
 export function skillsFor(f: BriefFacts): string[] {
-  const out = [...(BASE_SKILLS[f.bot] ?? [])];
+  const out = isQaRereview(f) ? ['qa-rereview'] : [...(BASE_SKILLS[f.bot] ?? [])];
   const add = (s: string) => { if (!out.includes(s)) out.push(s); };
   const c = f.pr?.checks ?? {};
   const failing = (Array.isArray(c.failing) && c.failing.length > 0) || f.ledger.some((w) => w.kind === 'failed_check' && w.state !== 'resolved');

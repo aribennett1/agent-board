@@ -28,3 +28,26 @@ test('QA never gets the writing or card skills, and the brief prints the list on
   assert.match(out, /SKILLS \(load these; any other only when the work turns out to need it\): qa-clean-context-check, /);
   assert.equal(skillsFor(base({ bot: 'Somebody' })).length, 0);
 });
+
+// Eric, Dec 24 2026 (eggbot-bots-standing-load-cuts-2): a new push on a PR QA already reviewed loads only the delta-only re-check list.
+const QA_FOUR = ['qa-clean-context-check', 'rows-backend-standards', 'ponytail-review', 'learn-from-misses'];
+const prep = (last: string, delta: boolean) => ['REVIEW PREP (live read; head aaaaaaaaa)', 'Last reviewed head: ' + last,
+  ...(delta ? ['Delta since then (PR files only):', '  src/x.php | 2 +-', 'Merge check: not merge-only: code changed'] : []), 'Checks: 3/3 passed'];
+
+test('QA re-review of a new head loads qa-rereview instead of the four first-review skills', () => {
+  const f = base({ bot: 'QA', prep: prep('bbbbbbbbb (fail)', true) });
+  assert.deepEqual(skillsFor(f), ['qa-rereview']);
+  assert.match(renderBrief(f), /^SKILLS \(load these; any other only when the work turns out to need it\): qa-rereview$/m);
+});
+
+test('QA first review, no prep, already-recorded head, or a non-PR item keeps the four', () => {
+  assert.deepEqual(skillsFor(base({ bot: 'QA', prep: prep('none: first review, read the whole PR', false) })), QA_FOUR);
+  assert.deepEqual(skillsFor(base({ bot: 'QA' })), QA_FOUR);
+  assert.deepEqual(skillsFor(base({ bot: 'QA', prep: [] })), QA_FOUR);
+  assert.deepEqual(skillsFor(base({ bot: 'QA', prep: prep('aaaaaaaaa (pass)', false) })), QA_FOUR, 'QA already recorded the current head');
+  assert.deepEqual(skillsFor(base({ bot: 'QA', item: { kind: 'card', id: 'qa-x' }, pr: null, prep: prep('bbbbbbbbb (fail)', true) })), QA_FOUR);
+});
+
+test('Engineer briefs ignore prep', () => {
+  assert.deepEqual(skillsFor(base({ prep: prep('bbbbbbbbb (fail)', true) })), ['engineer-plan-and-verify', 'rows-backend-standards', 'ponytail', 'learn-from-misses']);
+});
