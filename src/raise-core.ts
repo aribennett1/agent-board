@@ -764,6 +764,7 @@ export function undoPassError(d: any): string | null {
   if (ids !== UNDO_PASS_YES + ",hold") return "undo-pass cards have exactly the options " + UNDO_PASS_YES + " and hold" + how;
   return null;
 }
+export const isQaOrReviewCard = (d: any) => d?.raised_by === "QA" || /^qa-/i.test(String(d?.id ?? "")) || d?.kind === "review";
 export const isPushCard = (d: any) => {
   // An undo-pass card asks to push a commit that is not stamped yet (Eric's pass is what clears it), so no push rule applies to it.
   if (isUndoPassCard(d)) return false;
@@ -774,6 +775,9 @@ export const isPushCard = (d: any) => {
   // PR's title, so #2520 "Add employee app device push token endpoints" read as a push card and the stamp gate refused it on every pass
   // (qa-2520-ready-9c8ce2a, review:rows-backend/2520 stuck in ready_card_refused, Dec 21-22 2026).
   if (QA_READY_ANY.test(String(d.id ?? ""))) return false;
+  // Any QA or review card (ready, drafts, ...) is about reviewing a PR, never a push: qa-pr-2562-drafts (a teammate PR, unstamped sha) was refused
+  // as unstamped_commit for its wording and QA had to reword it (Dec 24 2026 1:06 PM ET).
+  if (isQaOrReviewCard(d)) return false;
   const text = [d.id, d.title, d.question].filter(Boolean).join(" ");
   if (/\bpush[\s-]+hold\b/i.test(text)) return false;
   return /\bpush(?:ed)?\b/i.test(text) && (/^(?:pr|mypr):/i.test(d.group ?? "") || /#\d+|\bpr\b|\bbranch\b|\bcommit\b|\bpush\s+(?:it|now|this|the|fixes|to)\b/i.test(text));

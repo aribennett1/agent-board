@@ -51,3 +51,19 @@ test('review coverage: QA passed #2520 at a carried head, the board raises the r
   assert.equal(w.card_id, 'qa-pr-2520-ready-9c8ce2a');
   assert.equal(board(db).decisions.filter((d: any) => String(d.id).includes('2520-ready')).length, 1);
 });
+
+// qa-pr-2562-drafts (Dec 24 2026 1:06 PM ET) was refused as unstamped_commit: only ready cards were exempt. Every QA / review card is.
+test('a QA drafts or review card is not a push card in the raise rules or the UI; an Engineer push card still is', () => {
+  const drafts = { id: 'qa-pr-2562-drafts', raised_by: 'QA' as string | undefined, kind: undefined as string | undefined, group: '#2562', sha: 'dab7891fd',
+    title: 'Drafts for #2562 after the push', question: 'Post the drafted comments on PR #2562 at the pushed commit dab7891fd?' };
+  for (const d of [drafts, { ...drafts, raised_by: undefined }, { ...drafts, id: 'grok-pr-2562-review', raised_by: 'Grok Bot', kind: 'review' }]) {
+    assert.equal(isPushCard(d), false, d.id);
+    assert.equal(uiIsPushCard(d), false, d.id);
+    assert.equal(unstampedPushError(d, { stamps: {} }), null, d.id);
+    assert.equal(cardStale({ ...d, options: [] } as any, { heads: { '#2562': 'f'.repeat(40) } }).stale, false, d.id);
+  }
+  const push = { id: 'engineer-pr-2562-push', raised_by: 'Engineer', group: '#2562', sha: 'dab7891fd', title: 'Push the fix', question: 'Push commit dab7891fd to the branch?' };
+  assert.equal(isPushCard(push), true);
+  assert.equal(uiIsPushCard(push), true);
+  assert.match(unstampedPushError(push, { stamps: {} }) ?? '', /isn't stamped/);
+});

@@ -36,9 +36,10 @@ export function staleContext(board: Pick<Board, "stamps" | "heads"> & { merge_on
   return { stamps: board.stamps, heads: board.heads, merge_only: board.merge_only, card_newer: board.card_newer };
 }
 
-export function isPushCard(d: Pick<Decision, "title" | "question" | "sha"> & { id?: string }): boolean {
-  // A QA "ready" card asks Eric to look over a PR, never to push; its title carries the PR's title (#2520 "device push token endpoints").
-  if (/^qa-(pr-)?\d+-ready(?:-[0-9a-f]{7,40})?$/i.test(String(d.id ?? ""))) return false;
+export function isPushCard(d: Pick<Decision, "title" | "question" | "sha"> & { id?: string; raised_by?: string | null; kind?: string | null }): boolean {
+  // A QA or review card (ready, drafts, ...) asks Eric to look over a PR, never to push; its title carries the PR's title (#2520 "device push
+  // token endpoints"; qa-pr-2562-drafts, Dec 24 2026). Mirrors src/raise-core.ts isPushCard.
+  if (d.raised_by === "QA" || /^qa-/i.test(String(d.id ?? "")) || d.kind === "review") return false;
   return /\bpush\b/i.test(`${d.title ?? ""} ${d.question ?? ""}`);
 }
 

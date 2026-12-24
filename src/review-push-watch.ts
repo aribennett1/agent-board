@@ -13,7 +13,7 @@ import { draftedPrKeys, qaRecordsOf } from './feed.ts';
 import { ownEditsSame, ownEditsSameOnBase } from './merge-only-cards.ts';
 import { autoPassMergeOnly, type MergePassFn } from './merge-pass.ts';
 import { closeEndedCards, closeStaleReadyCards, endedCardPrs } from './ready-upkeep.ts';
-import { labelConflicts, type AddLabel } from './conflict-label.ts';
+import { labelConflicts, type AddLabel, type RemoveLabel } from './conflict-label.ts';
 import { prDataAsync } from '../bin/gh-enrich.mjs';
 
 // Wakes QA once per new head SHA on teammate PRs where Eric is asked to review or has reviewed.
@@ -54,7 +54,7 @@ export type PushDeps = { gh?: Gh; hide?: Hide; retire?: Retire; send: PushSend; 
   /** True only when the PR's own edits are known to be the same at prev and new (default: ownEditsSame or ownEditsSameOnBase on the local rows-backend clone). */
   unchangedEdits?: (base: string, prev: string, next: string) => boolean;
   mergePass?: MergePassFn;
-  addLabel?: AddLabel };
+  addLabel?: AddLabel; removeLabel?: RemoveLabel };
 export type PushResult = { seen: number; requested?: { number: number; url: string; title: string; sha: string }[]; review_work?: { dispatched: string[]; resolved: string[] }; woke: PushPr[]; merged: PushPr[]; reviewed: PushPr[]; retired: { number: number; state: 'merged' | 'closed' }[]; failed: number; delivered: boolean };
 
 const defaultGh: Gh = (args) => ghRun(args, 'review-push-watch', args[0] === 'api' ? 'api compare' : 'pr list');
@@ -162,8 +162,11 @@ async function runPushPass(db: DatabaseSync | null, deps: PushDeps): Promise<Pus
     return result;
   }
   result.seen = cands.length;
-  // Conflicted teammate PRs get their label from the board (src/conflict-label.ts). An injected gh (tests) writes nothing unless it brings addLabel.
-  if (!deps.dryRun && (deps.addLabel || !deps.gh)) await labelConflicts(cfg.repo, cands, deps.addLabel).catch((e) => console.error(`review-push-watch: conflict labels failed: ${errText(e)}`));
+  // Conflicted teammate PRs get their label from the board, and lose it once GitHub says MERGEABLE (src/conflict-label.ts; state in the board DB).
+  // An injected gh (tests) writes nothing unless it brings addLabel / removeLabel; a missing one of the two is then a no-op, never a real gh write.
+  const noLabelWrite = async () => undefined;
+  const writers = deps.gh ? { add: deps.addLabel ?? noLabelWrite, remove: deps.removeLabel ?? noLabelWrite } : { add: deps.addLabel, remove: deps.removeLabel };
+  if (!deps.dryRun && (deps.addLabel || deps.removeLabel || !deps.gh)) await labelConflicts(db, cfg.repo, cands, writers).catch((e) => console.error(`review-push-watch: conflict labels failed: ${errText(e)}`));
   result.requested = cands.filter((c) => c.requested).map((c) => ({ number: c.number, url: c.url, title: c.title, sha: c.sha }));
   // A drafted PR that merged or closed no longer asks Eric anything: its open comments and cards go (ab review-close). The next tick finds nothing left to retire.
   // Its ready and drafts cards go the same way, every head, before ab review-close settles the rows (src/ready-upkeep.ts closeEndedCards). Every PR with

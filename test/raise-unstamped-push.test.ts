@@ -68,3 +68,22 @@ test('ab build push is retired (push_card_retired); a card that is not a push ca
   delete plain.sha;
   assert.equal(run(db, 'raise', '--bot', 'Engineer', JSON.stringify(plain)).status, 0);
 });
+
+// qa-pr-2562-drafts (QA, teammate PR #2562, unstamped dab7891fd) was refused as unstamped_commit on Dec 24 2026 1:06 PM ET because its wording read
+// as a push card. A QA drafts / review card is about reviewing a PR, never a push, so no push rule applies; a real Engineer push card is still refused.
+test('a QA drafts card that says "push" on an unstamped commit posts; an Engineer push card on the same sha is still refused', () => {
+  const db = fresh();
+  const drafts = JSON.stringify({
+    id: 'qa-pr-9002-drafts', title: 'Drafted comments on #9002 after the latest push',
+    context: 'The teammate pushed new commits to the widget branch, and the review comments drafted for the PR are ready to look over.',
+    question: 'Look over the drafted review of PR #9002 at the pushed commit dddddd4?', what_happens_after: 'You read the drafts in the review page and decide.',
+    options: [{ id: 'look', label: "I'll look them over" }, { id: 'not-yet', label: 'Not yet' }], priority: 'medium', group: '#9002',
+    card_ref: 'https://github.com/ROWSHR/rows-backend/pull/9002', sha: 'dddddd4',
+  });
+  const r = run(db, 'raise', '--bot', 'QA', drafts);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.doesNotMatch(r.stderr + r.stdout, /unstamped_commit/);
+  const eng = run(db, 'raise', '--bot', 'Engineer', card('dddddd4'));
+  assert.equal(eng.status, 2, eng.stderr);
+  assert.equal(JSON.parse(eng.stdout).error.code, 'unstamped_commit');
+});
