@@ -14,6 +14,9 @@ import { ownEditsSame, ownEditsSameOnBase } from './merge-only-cards.ts';
 import { autoPassMergeOnly, type MergePassFn } from './merge-pass.ts';
 import { closeEndedCards, closeStaleReadyCards, endedCardPrs } from './ready-upkeep.ts';
 import { labelConflicts, type AddLabel, type RemoveLabel } from './conflict-label.ts';
+import { noopReviewPush, type NoopFn, type NoopReason } from './review-push-noop.ts';
+import { recordActivity } from './activity.ts';
+import { workflowRun } from './workflow-log.ts';
 import { prDataAsync } from '../bin/gh-enrich.mjs';
 
 // Wakes QA once per new head SHA on teammate PRs where Eric is asked to review or has reviewed.
@@ -23,6 +26,9 @@ import { prDataAsync } from '../bin/gh-enrich.mjs';
 //   skipped as merge-only), so a failed delivery or gh error retries next tick and a SHA is never sent twice.
 // - A PR with an open drafted comment on the board is in scope too (gh pr view), even when Eric is not requested or has not reviewed it (a teammate PR QA reviewed).
 //   On a new head, deps.hide hides the open comments whose code changed (src/review-stale-drafts.ts); the wake names them so QA rechecks (re-raise or addressed).
+// - A push QA would find nothing new in is not woken for (src/review-push-noop.ts: QA already recorded this head, same tree, rebase or clean merge only,
+//   an equivalent tree QA passed, docs-only change; Eric, Dec 24 2026 5:21 PM ET). It is recorded like a merge-only skip, with one activity line and an
+//   avoided-wake telemetry row. A listed PR that GitHub says is no longer open is dropped (pr_closed). Hidden comments and hand-resolved merges always wake QA.
 // - Every PR changed in one tick rides in one wake to QA's own webhook. It is an act wake (src/bot-wake.ts): each PR is an item and wake target, and src/rewake.ts wakes QA again after 10 minutes if nothing from it lands on the board for that PR.
 
 type Json = Record<string, any>;
@@ -54,8 +60,11 @@ export type PushDeps = { gh?: Gh; hide?: Hide; retire?: Retire; send: PushSend; 
   /** True only when the PR's own edits are known to be the same at prev and new (default: ownEditsSame or ownEditsSameOnBase on the local rows-backend clone). */
   unchangedEdits?: (base: string, prev: string, next: string) => boolean;
   mergePass?: MergePassFn;
+  /** Why this push is a no-op for QA, or null to wake (default: noopReviewPush on the local rows-backend clone). */
+  noop?: NoopFn;
   addLabel?: AddLabel; removeLabel?: RemoveLabel };
-export type PushResult = { seen: number; requested?: { number: number; url: string; title: string; sha: string }[]; review_work?: { dispatched: string[]; resolved: string[] }; woke: PushPr[]; merged: PushPr[]; reviewed: PushPr[]; retired: { number: number; state: 'merged' | 'closed' }[]; failed: number; delivered: boolean };
+export type NoopPr = PushPr & { reason: NoopReason; from: string | null; files?: string[] };
+export type PushResult = { seen: number; noop: NoopPr[]; closed: number[]; requested?: { number: number; url: string; title: string; sha: string }[]; review_work?: { dispatched: string[]; resolved: string[] }; woke: PushPr[]; merged: PushPr[]; reviewed: PushPr[]; retired: { number: number; state: 'merged' | 'closed' }[]; failed: number; delivered: boolean };
 
 const defaultGh: Gh = (args) => ghRun(args, 'review-push-watch', args[0] === 'api' ? 'api compare' : 'pr list');
 
@@ -80,13 +89,19 @@ export function isBaseMergeOnly(compare: Json, base: string, prShas?: Set<string
 
 type Candidate = { number: number; url: string; title: string; base: string; sha: string; requested?: boolean; author: string; mergeable: string | null; labels: string[] };
 
-async function listCandidates(gh: Gh, cfg: ReviewPushConfig, drafted: number[] = []): Promise<{ cands: Candidate[]; ended: PushResult['retired'] }> {
-  const search = (q: string) => gh(['pr', 'list', '--repo', cfg.repo, '--state', 'open', '--search', `${q}:${cfg.login}`, '--limit', '100', '--json', 'number,url,headRefOid,baseRefName,author,title,mergeable,labels']);
+async function listCandidates(gh: Gh, cfg: ReviewPushConfig, drafted: number[] = []): Promise<{ cands: Candidate[]; ended: PushResult['retired']; closed: number[] }> {
+  const search = (q: string) => gh(['pr', 'list', '--repo', cfg.repo, '--state', 'open', '--search', `${q}:${cfg.login}`, '--limit', '100', '--json', 'number,url,headRefOid,baseRefName,author,title,mergeable,labels,state']);
   const outs = await Promise.all([search('review-requested'), search('reviewed-by')]);
   const me = cfg.login.toLowerCase();
   const byNumber = new Map<number, Json>();
   const requested = new Set((JSON.parse(outs[0]) as Json[]).map((p) => Number(p.number)));
-  for (const o of outs) for (const p of JSON.parse(o) as Json[]) byNumber.set(Number(p.number), p);
+  // The search index can lag a merge or close by minutes: a row GitHub already marks as not open wakes nobody (pr_closed).
+  const closed = new Set<number>();
+  for (const o of outs) for (const p of JSON.parse(o) as Json[]) {
+    if (p.state && p.state !== 'OPEN') closed.add(Number(p.number));
+    else byNumber.set(Number(p.number), p);
+  }
+  for (const n of closed) byNumber.delete(n);
   // PRs QA has an open draft on, whoever asked for the review: not found by the searches above.
   const ended: PushResult['retired'] = [];
   for (const n of drafted.filter((n) => !byNumber.has(n))) {
@@ -100,7 +115,7 @@ async function listCandidates(gh: Gh, cfg: ReviewPushConfig, drafted: number[] =
     .filter((p) => String(p.author?.login ?? '').toLowerCase() !== me && p.headRefOid && Number(p.number) > 0)
     .map((p) => ({ number: Number(p.number), url: String(p.url), title: String(p.title ?? ''), base: String(p.baseRefName ?? ''), sha: String(p.headRefOid), requested: requested.has(Number(p.number)),
       author: String(p.author?.login ?? ''), mergeable: p.mergeable ?? null, labels: ((p.labels ?? []) as Json[]).map((l) => String(l.name)) }));
-  return { cands, ended };
+  return { cands, ended, closed: [...closed] };
 }
 
 /** commit_id of the login's latest submitted review, or null when there is none. */
@@ -117,6 +132,24 @@ async function prCommitShas(gh: Gh, cfg: ReviewPushConfig, n: number): Promise<S
   const out = await gh(['api', `repos/${cfg.repo}/pulls/${n}/commits`, '--paginate', '--jq', '.[].sha']);
   const shas = out.split('\n').map((l) => l.trim()).filter(Boolean);
   return new Set(shas.length >= 250 ? [] : shas);
+}
+
+const NOOP_WHY: Record<NoopReason, string> = {
+  qa_recorded: 'QA already recorded this head',
+  same_tree: 'same tree as the head QA was last handed',
+  rebase_only: 'rebase or clean base merge only: the PR merged onto the base tip is the same tree as before',
+  qa_passed_tree: 'the PR merged onto the base tip is the same tree as a head QA passed',
+  non_code: 'only non-code files changed',
+};
+
+/** One activity line, one skip note and one avoided-wake row per skipped head. The ledger moves to the head in the same pass, so a head is logged once. */
+function noteNoop(db: DatabaseSync, repo: string, repoName: string, p: NoopPr): void {
+  const since = p.from && p.from !== p.new_sha ? ` (since ${p.from.slice(0, 7)})` : '';
+  const files = p.files ? ` (${p.files.slice(0, 5).join(', ')})` : '';
+  note('skip', p.reason, { repo, pr: p.number, sha: p.new_sha, meta: { from: p.from, ...(p.files ? { files: p.files.slice(0, 20) } : {}) } });
+  workflowRun({ name: 'review_push_noop', outcome: p.reason, key: `${repo}#${p.number}@${p.new_sha}`, repo, pr: p.number, sha: p.new_sha, avoidedWakes: 1, reason: p.files?.join(', ') });
+  recordActivity(db, { bot: 'board', kind: 'review_push_skip', category: 'qa_review', itemKey: `${repoName}#${p.number}`, source: 'script',
+    text: `QA not woken for ${repoName}#${p.number} at ${p.new_sha.slice(0, 7)}${since}: ${NOOP_WHY[p.reason]}${files}.` });
 }
 
 const messageText = (prs: PushPr[]) => `New commits on ${prs.length} PR(s) you are reviewing:\n${prs.map((p) => `- #${p.number} ${p.title} ${p.url} (${p.prev_sha ? `${p.prev_sha.slice(0, 7)}..${p.new_sha.slice(0, 7)}` : `first look at ${p.new_sha.slice(0, 7)}`})`).join('\n')}`;
@@ -145,7 +178,7 @@ async function runPushPass(db: DatabaseSync | null, deps: PushDeps): Promise<Pus
   const cfg = deps.config ?? loadReviewPushConfig();
   const gh = deps.gh ?? defaultGh;
   const now = (deps.now ?? (() => new Date()))();
-  const result: PushResult = { seen: 0, woke: [], merged: [], reviewed: [], retired: [], failed: 0, delivered: false };
+  const result: PushResult = { seen: 0, noop: [], closed: [], woke: [], merged: [], reviewed: [], retired: [], failed: 0, delivered: false };
   const at = now.toISOString();
   const repoName = cfg.repo.split('/').pop()!;
 
@@ -154,6 +187,7 @@ async function runPushPass(db: DatabaseSync | null, deps: PushDeps): Promise<Pus
     const listed = await listCandidates(gh, cfg, db ? [...new Set([...openDraftPrs(db, repoName).keys(), ...liveReviewPrs(db, repoName), ...endedCardPrs(db, repoName)])] : []);
     cands = listed.cands;
     result.retired = listed.ended;
+    result.closed = listed.closed;
   } catch (e) {
     result.failed++;
     console.error(`review-push-watch: could not list PRs: ${errText(e)}`);
@@ -202,6 +236,11 @@ async function runPushPass(db: DatabaseSync | null, deps: PushDeps): Promise<Pus
     const pass = deps.dryRun ? null : (deps.mergePass ?? autoPassMergeOnly)(db, { repo: cfg.repo, pr: c.number, base: c.base, head: c.sha });
     if (pass?.status === 'passed' && !hidden.length) { result.merged.push(entry); continue; }
     if (pass?.status === 'hand_resolved') entry.merge_delta = { from: pass.from, files: pass.files, hunks: pass.hunks };
+    // A hand-resolved merge always goes to QA for its delta; hidden comments always go to QA to recheck.
+    if (!hidden.length && !entry.merge_delta) {
+      const why = pass?.status === 'recorded' ? { reason: 'qa_recorded' as const, from: c.sha } : (deps.noop ?? noopReviewPush)({ repo: cfg.repo, pr: c.number, base: c.base, prev, head: c.sha });
+      if (why) { result.noop.push({ ...entry, ...why }); continue; }
+    }
     if (prev && !entry.merge_delta) {
       try {
         const cmp = JSON.parse(await gh(['api', `repos/${cfg.repo}/compare/${prev}...${c.sha}`]));
@@ -224,9 +263,11 @@ async function runPushPass(db: DatabaseSync | null, deps: PushDeps): Promise<Pus
     for (const p of prs) up.run(cfg.repo, p.number, p.new_sha, skipped, at);
   };
   try {
-    tx(db, () => { record(result.merged, 1); record(result.reviewed, 1); });
+    tx(db, () => { record(result.merged, 1); record(result.reviewed, 1); record(result.noop, 1); });
     for (const p of result.merged) note('skip', 'base_merge_only', { repo: cfg.repo, pr: p.number, sha: p.new_sha });
     for (const p of result.reviewed) note('skip', 'already_reviewed', { repo: cfg.repo, pr: p.number, sha: p.new_sha });
+    for (const p of result.noop) noteNoop(db, cfg.repo, repoName, p);
+    for (const n of result.closed) note('skip', 'pr_closed', { repo: cfg.repo, pr: n });
   } catch (e) {
     console.error(`review-push-watch: could not record skipped pushes: ${errText(e)}`);
     void reportFailure(db, { kind: 'review-push-watch', ref: cfg.repo, error: e });
@@ -280,5 +321,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   for (const p of r.woke) console.log(`WAKE QA  #${p.number} ${p.title}\n         ${p.url}\n         prev=${p.prev_sha ?? 'null'} new=${p.new_sha}`);
   for (const p of r.merged) console.log(`SKIP     #${p.number} ${p.title} (base-merge only) prev=${p.prev_sha} new=${p.new_sha}`);
   for (const p of r.reviewed) console.log(`SKIP     #${p.number} ${p.title} (Eric already reviewed this head) prev=${p.prev_sha} new=${p.new_sha}`);
-  if (!r.woke.length && !r.merged.length && !r.reviewed.length) console.log('nothing would wake QA');
+  for (const p of r.noop) console.log(`SKIP     #${p.number} ${p.title} (${p.reason}: ${NOOP_WHY[p.reason]}) prev=${p.prev_sha} new=${p.new_sha}`);
+  for (const n of r.closed) console.log(`SKIP     #${n} (no longer open)`);
+  if (!r.woke.length && !r.merged.length && !r.reviewed.length && !r.noop.length) console.log('nothing would wake QA');
 }

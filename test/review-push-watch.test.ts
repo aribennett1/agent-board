@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { open } from '../src/db.ts';
 import { loadReviewPushConfig } from '../src/config.ts';
-import { isBaseMergeOnly, runReviewPushWatch, type PushPayload } from '../src/review-push-watch.ts';
+import { isBaseMergeOnly, runReviewPushWatch, type PushDeps, type PushPayload } from '../src/review-push-watch.ts';
+import type { NoopInput, NoopResult } from '../src/review-push-noop.ts';
 
 type Json = Record<string, any>;
 const cfg = loadReviewPushConfig({});
@@ -46,7 +47,7 @@ function setup(list: Json[] = []) {
     list: (l: Json[] | Error) => void (listing['review-requested'] = listing['reviewed-by'] = l),
     deliverOk: (v: boolean) => void (ok = v),
     // Fake shas are not in any clone: the own-edits check is stubbed as unchanged here; the tests below pass their own.
-    run: (unchangedEdits: (b: string, o: string, n: string) => boolean = () => true) => runReviewPushWatch(db, { gh, send, now: () => NOW, config: cfg, unchangedEdits }),
+    run: (unchangedEdits: (b: string, o: string, n: string) => boolean = () => true, extra: Partial<PushDeps> = {}) => runReviewPushWatch(db, { gh, send, now: () => NOW, config: cfg, unchangedEdits, ...extra }),
     ledger: () => db.prepare('SELECT pr, last_sha, skipped FROM review_push_seen ORDER BY pr').all().map((r) => ({ ...r })) as Json[],
   };
 }
@@ -295,4 +296,73 @@ test('the push wake tells QA to review only the delta since prev_sha', async () 
   await e.run();
   assert.match(e.sent[0].instruction, /review only the changes since prev_sha/);
   assert.match(e.sent[0].instruction, /do not re-review the whole PR/);
+});
+
+// No-op pushes (Eric, Dec 24 2026 5:21 PM ET: "Skip the no-op review-push wakes to QA").
+const activity = (db: ReturnType<typeof open>) => db.prepare("SELECT kind, item_key, text FROM activity_log WHERE kind = 'review_push_skip' ORDER BY id").all().map((r) => ({ ...r })) as Json[];
+
+test('a no-op push is not woken for: the ledger moves, one activity line is logged, and a rerun logs nothing more', async () => {
+  for (const reason of ['same_tree', 'rebase_only', 'qa_passed_tree', 'non_code', 'qa_recorded'] as const) {
+    const e = setup([pr(1, 'a1')]);
+    await e.run();
+    e.list([pr(1, 'a2')]);
+    const asked: NoopInput[] = [];
+    const noop = (p: NoopInput): NoopResult => (asked.push(p), { reason, from: 'a1', ...(reason === 'non_code' ? { files: ['README.md'] } : {}) });
+    const r = await e.run(() => true, { noop });
+    assert.equal(e.sent.length, 1, `${reason}: QA not woken again`);
+    assert.deepEqual(r.noop.map((p) => [p.number, p.reason, p.prev_sha, p.new_sha]), [[1, reason, 'a1', 'a2']]);
+    assert.deepEqual(asked, [{ repo: 'ROWSHR/rows-backend', pr: 1, base: 'main', prev: 'a1', head: 'a2' }]);
+    assert.deepEqual(e.ledger(), [{ pr: 1, last_sha: 'a2', skipped: 1 }]);
+    const lines = activity(e.db);
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].item_key, 'rows-backend#1');
+    assert.match(lines[0].text, /^QA not woken for rows-backend#1 at a2 \(since a1\): /);
+    if (reason === 'non_code') assert.match(lines[0].text, /only non-code files changed \(README\.md\)\.$/);
+    assert.ok(!e.calls.some((c) => c[1]?.includes('/compare/')), 'no compare call once the push is known to be a no-op');
+    await e.run(() => true, { noop });
+    await e.run(() => true, { noop });
+    assert.equal(e.sent.length, 1);
+    assert.equal(asked.length, 1, 'the head is settled: not checked again');
+    assert.equal(activity(e.db).length, 1);
+  }
+});
+
+test('a real code push still wakes QA; hidden comments and a hand-resolved merge wake QA without asking the no-op check', async () => {
+  const e = setup([pr(1, 'a1')]);
+  await e.run();
+  e.list([pr(1, 'a2')]);
+  e.compares.set(cmp('a1', 'a2'), { commits: [plain] });
+  let asked = 0;
+  const r = await e.run(() => true, { noop: () => (asked++, null) });
+  assert.equal(asked, 1);
+  assert.deepEqual(r.woke.map((p) => [p.prev_sha, p.new_sha]), [['a1', 'a2']]);
+  assert.equal(e.sent.length, 2);
+  assert.equal(activity(e.db).length, 0);
+
+  e.list([pr(1, 'a3')]);
+  const r2 = await e.run(() => true, { noop: () => (asked++, { reason: 'same_tree', from: 'a2' }), hide: async () => ['c1'] });
+  assert.equal(asked, 1, 'hidden comments: QA must recheck them');
+  assert.deepEqual(r2.woke.map((p) => [p.new_sha, p.hidden_comments]), [['a3', ['c1']]]);
+
+  e.list([pr(1, 'a4')]);
+  const r3 = await e.run(() => true, { noop: () => (asked++, { reason: 'rebase_only', from: 'a3' }), mergePass: () => ({ status: 'hand_resolved', from: 'a3', files: ['app/X.php'], hunks: '+x' }) });
+  assert.equal(asked, 1, 'a hand-resolved merge: QA reviews its delta');
+  assert.deepEqual(r3.woke.map((p) => [p.new_sha, p.merge_delta?.files]), [['a4', ['app/X.php']]]);
+});
+
+test('a head merge-pass finds already recorded by QA is skipped as qa_recorded', async () => {
+  const e = setup([pr(1, 'a1')]);
+  await e.run();
+  e.list([pr(1, 'a2')]);
+  const r = await e.run(() => true, { mergePass: () => ({ status: 'recorded' }), noop: () => assert.fail('not asked') });
+  assert.deepEqual(r.noop.map((p) => [p.reason, p.new_sha]), [['qa_recorded', 'a2']]);
+  assert.equal(e.sent.length, 1);
+});
+
+test('a listed PR GitHub already marks merged or closed wakes nobody (pr_closed)', async () => {
+  const e = setup([{ ...pr(1, 'a1'), state: 'MERGED' }, { ...pr(2, 'b1'), state: 'CLOSED' }, { ...pr(3, 'c1'), state: 'OPEN' }]);
+  const r = await e.run(() => true, { noop: () => null });
+  assert.deepEqual(r.closed.sort(), [1, 2]);
+  assert.deepEqual(r.woke.map((p) => p.number), [3]);
+  assert.deepEqual(e.sent[0].prs.map((p) => p.number), [3]);
 });
