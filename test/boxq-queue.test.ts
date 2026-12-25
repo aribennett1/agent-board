@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { open } from '../src/db.ts';
 import { boardFeed } from '../src/ui-routes.ts';
-import { boxqDbPath, readBoxqQueue } from '../src/boxq-queue.ts';
+import { boxqDbPath, boxqLimits, readBoxqQueue } from '../src/boxq-queue.ts';
 import { isItemKey, parseSayRef } from '../src/item-keys.ts';
 
 // The boxq queue reader (eric-skills ops/boxq) and its place in the board payload. Synthetic data only; never the box's real queue.
@@ -48,7 +48,56 @@ test('running first, then queued by priority DESC then id; positions, weight in 
   assert.equal(q.jobs[0].since, T(2)); assert.equal(q.jobs[1].since, T(1)); assert.equal(q.jobs[0].bot, 'QA');
   assert.equal(q.jobs[1].wait_reason, 'weight: 4+2 > 4'); assert.equal(q.jobs[0].wait_reason, null);
   assert.equal(q.weight_used, 4); assert.equal(q.weight_max, 4);
+  assert.deepEqual(q.jobs.map((j) => j.pool), ['heavy', 'heavy', 'heavy']); assert.equal(q.claude_used, 0); assert.equal(q.claude_slots, 5);
   assert.equal(q.cpu_some_avg10, 76.42); assert.equal(q.mem_available_mib, 6144);
+});
+
+test('an older boxq.db with no pool column: claude-tool / claude-launch monitors are claude, the rest heavy; weight counts heavy jobs only', () => {
+  const q = readBoxqQueue(queueDb([
+    { status: 'running', weight: 2, cmd: ['/usr/bin/node', '/workspace/eric-skills/ops/claude-tool', '--_monitor', '/r/1', '--_lock', '/l'], label: 'claude-tool t12', started: T(5) },
+    { status: 'running', weight: 2, cmd: ['/usr/bin/node', '/workspace/eric-skills/ops/claude-launch', '--_monitor', '/r/2'], started: T(4) },
+    { status: 'running', weight: 3, cmd: ['/workspace/eric-skills/ops/planner-video', 'render'], label: 'planner-video t9', started: T(3) },
+    { status: 'queued', weight: 2, cmd: ['npm', 'test'], label: 'claude-launch t40 #7' },
+    { status: 'queued', weight: 2, cmd: ['/workspace/eric-skills/ops/claude-tool', '--check'] },
+  ]), fakeProc());
+  assert.deepEqual(q.jobs.map((j) => j.pool), ['claude', 'claude', 'heavy', 'claude', 'heavy']);
+  assert.equal(q.claude_used, 2); assert.equal(q.weight_used, 3);
+  assert.equal(q.claude_slots, 5); assert.equal(q.weight_max, 4);
+});
+
+test('the pool column wins when set; NULL falls back to the command', () => {
+  const path = queueDb([
+    { status: 'running', weight: 2, cmd: ['node', '/x/ops/claude-tool', '--_monitor', '/r'], started: T(3) },
+    { status: 'running', weight: 1, cmd: ['npm', 'test'], started: T(2) },
+    { status: 'running', weight: 2, cmd: ['node', '/x/ops/claude-launch', '--_monitor', '/r'], started: T(1) },
+  ]);
+  const db = new DatabaseSync(path);
+  db.exec('ALTER TABLE jobs ADD COLUMN pool TEXT');
+  db.exec("UPDATE jobs SET pool = CASE id WHEN 1 THEN 'heavy' WHEN 2 THEN 'claude' ELSE NULL END");
+  db.close();
+  const q = readBoxqQueue(path, fakeProc());
+  assert.deepEqual(q.jobs.map((j) => j.pool), ['heavy', 'claude', 'claude']);
+  assert.equal(q.weight_used, 2); assert.equal(q.claude_used, 2);
+});
+
+test('limits: boxq-limits.json beside boxq.db wins over BOXQ_MAX_WEIGHT / BOXQ_CLAUDE_SLOTS, which win over 4 / 5', () => {
+  const prev = { w: process.env.BOXQ_MAX_WEIGHT, c: process.env.BOXQ_CLAUDE_SLOTS };
+  process.env.BOXQ_MAX_WEIGHT = '6'; process.env.BOXQ_CLAUDE_SLOTS = '7';
+  try {
+    const path = queueDb([{ status: 'running', started: T(1) }]);
+    let q = readBoxqQueue(path, fakeProc());
+    assert.deepEqual([q.weight_max, q.claude_slots], [6, 7]);
+    writeFileSync(join(path, '..', 'boxq-limits.json'), JSON.stringify({ max_weight: 8, claude_slots: 3 }));
+    q = readBoxqQueue(path, fakeProc());
+    assert.deepEqual([q.weight_max, q.claude_slots], [8, 3]);
+    assert.deepEqual([readBoxqQueue('/nonexistent/boxq.db').weight_max, readBoxqQueue('/nonexistent/boxq.db').claude_slots], [6, 7]);
+    delete process.env.BOXQ_MAX_WEIGHT; delete process.env.BOXQ_CLAUDE_SLOTS;
+    assert.deepEqual(boxqLimits('/nonexistent/boxq.db'), { max_weight: 4, claude_slots: 5 });
+    writeFileSync(join(path, '..', 'boxq-limits.json'), 'not json');
+    assert.deepEqual(boxqLimits(path), { max_weight: 4, claude_slots: 5 });
+  } finally {
+    for (const [k, v] of [['BOXQ_MAX_WEIGHT', prev.w], ['BOXQ_CLAUDE_SLOTS', prev.c]] as const) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
 });
 
 test('no file, an unreadable file, or only finished jobs: empty and idle, never a throw', () => {
