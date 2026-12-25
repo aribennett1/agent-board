@@ -13,6 +13,8 @@
 //     Exit 4 is terminal (answered, cleared, archived, identical resubmit): do not retry and do not re-ask under another id;
 //     report with ab reply <id> "text" --status <working|done|waiting:eric>. --check lints only (exit 1), writes nothing, wakes nobody.
 //     optional --video <path to .mp4> (200 MB or smaller): copied into replies; a re-raise without --video keeps the stored video.
+//     --changed / --force-card (Planner): a generic plan card on a ticket whose approach Eric already approved is raised normally instead of
+//     going straight to QA (src/plan-autoroute.ts), because the plan changed or needs his call.
 //     A card that posts a comment on GitHub (post_text, or one option with post_text, plus answers_comment for a reply) shows that text in an
 //     editable field with ONE Post button and Don't post. When Eric taps Post the BOARD posts exactly the text in the field (a PR comment, or a reply in
 //     the thread when answers_comment.url ends #discussion_r<id>) and nobody is woken; you never post it and never run ab posted for it. Don't post wakes
@@ -20,12 +22,14 @@
 //     post_text with answers_comment for a reply in a thread, or options:[{id:"post",label:"Post",post_text:"..."}] for a NEW top-level PR comment
 //     (a top-level post_text without answers_comment is refused by post_approval_fields); old cards with those options still work. Cards that edit an existing comment
 //     (current_text + post_text) are unchanged. If the post fails the card shows the error and stays open.
-//   ab build <undo-pass|decision|review|slack> --bot <name> [--pr N] [--repo R] [--ticket ROWS-N] [--topic words] [--worktree path | --sha S] [--flagged file] [--priority p] [--id id] [--raise] < prose.json
+//   ab build <undo-pass|decision|review|slack> --bot <name> [--pr N] [--repo R] [--ticket ROWS-N] [--topic words] [--worktree path | --sha S] [--flagged file] [--priority p] [--id id] [--raise] [--check] [--changed|--force-card] < prose.json
 //                                                      Builds a card from prose only and preflights it with the raise lint (every problem at once, structured,
 //                                                      exit 2, nothing written, nobody woken). --worktree reads the sha from git HEAD. --raise posts it via ab raise.
+//                                                      --check builds and lints only (with --raise too, the raise runs with --check); --changed / --force-card
+//                                                      are passed on to the raise (see raise above).
 //                                                      undo-pass: "let the undo check pass these hunks once and push <sha>", for a commit revert-check flags on
 //                                                      purpose (it cannot be stamped until Eric says yes). The hunks come from
-//                                                      revert-check --json, run in --worktree (REVERT_CHECK, default /workspace/eric-skills/hooks/bin/revert-check)
+//                                                      revert-check's JSON report, run in --worktree (REVERT_CHECK, default /workspace/eric-skills/hooks/bin/revert-check)
 //                                                      or read from --flagged <file>; the question and options (Pass once and push / Hold) are fixed.
 //   ab undo-pass <sha>                              read-only: the hunks Eric passed once on <sha> (an undo-pass card he answered "Pass once and
 //                                                      push" in the app or chat) as {"ok","sha","passes":[{id,pr,group,sha,answered_at,answered_by,hunks}]}.
@@ -33,6 +37,7 @@
 //   ab schema [undo-pass|decision|review|slack] [--json]          The one card schema: limits from the validator's constants, the prose you write, the
 //                                                      fields the builder fills, and a built example that passes lint.
 //   ab say --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." (or --text - to read stdin) [--title "short complete line"] [--ref <card id, PR/ticket link, or wake item key>] [--answers <ask id>] [--eric-said "<what Eric said, where/when>"] [--next "1:15 PM ET"]
+//                                                      [--link <url>] (same as --ref; give one of them) [--check] (lints only, writes nothing)
 //                                                      A STATEMENT. It becomes a sidebar NOTIFICATION when it answers a question Eric asked: --answers <ask id>,
 //                                                      or his open free-text question on the --ref item (src/notices.ts eligibleAsk); OR when Eric authorized it
 //                                                      outside the board (chat, voice call, group chat): --eric-said "<what Eric said, where/when>" with --ref <card id>
@@ -41,7 +46,7 @@
 //                                                      (800 chars, 280 per paragraph, ticket/PR mentions as markdown links) and it prints the notice id. Anything else
 //                                                      (progress, "pushed", "reviewed", CI status, "raising a card") goes to the ACTIVITY LOG instead, exit 0, with
 //                                                      a completion record for the --ref item: {"ok":true,"posted":null,"channel":"activity","activity_id","completion_id"}.
-//                                                      --options/--question and other raise-only flags exit 2. Never counts as waiting on Eric.
+//                                                      Raise-only flags (ab raise's --options, --question and the like) exit 2. Never counts as waiting on Eric.
 //   ab done <item key> --bot <name> --outcome <done|fixed|replied|waiting|not_needed|escalated|failed> [--sha S] [--url U] [--note "..."]
 //                                                      records structured completion evidence for a wake item (src/completion.ts). Nothing reaches Eric.
 //                                                      A claim only: pr-watch still needs GitHub state (passing check, thread reply) to close the item.
@@ -49,6 +54,10 @@
 //                                                      reads the activity log (newest first): routine work that is neither a card nor a notification.
 //                                                      15 rows by default, --limit up to 50, texts clipped; --full lifts both.
 //   ab auth check|list|grant|revoke ...               persistent authorization (src/authorization.ts): see `ab auth --help`.
+//                                                      check --pr N [--repo R] [--ticket ROWS-N] [--branch B] | list [--pr N] [--ticket T] [--all]
+//                                                      | grant --bot "Grok Bot" --source <ref> --quote "Eric's words" --said-at ISO --scope "what" [--pr N --repo R]
+//                                                      [--ticket T] [--branch B] [--work-item K] | revoke <id> --reason "..."
+//                                                      | use <id> --action push --sha S --outcome <minted|pushed|refused> [--pr N] [--branch B] (recorded by the push hooks)
 //   ab assistant '<json>' | ab assistant < finding.json
 //                                                      posts an assistant finding or proposed bot change on the Dr. Assistant tab
 //                                                      (#assistant). Same title/context/question rules as raise, plus required
@@ -61,6 +70,7 @@
 //                                                      are preselected; the owner can also answer in his own words. Answers come
 //                                                      back as decision.answered (or item.message for a note on the card).
 //                                                      A re-post of the same id updates the open card in place.
+//                                                      Takes raise's [--bot <name>] [--check] [--video <path to .mp4>] too (same code path).
 //                                                      -> {"ok","board":"live","card":{...,"section":"assistant","bot","rule",
 //                                                      "seen","proposed_fix","decision_id",...}}
 //   ab slack-posted <card-id> --channel C… --ts 1234.5678 [--permalink https://…] [--bot <name>]
@@ -69,16 +79,22 @@
 //                                                      on the card and in the log. The board shows "Waiting on product" on the
 //                                                      Planner ticket, and the Slack reply checker (src/slack-replies.ts, off until
 //                                                      SLACK_USER_TOKEN or AB_SLACK_BOT_TOKEN is set) watches the thread. -> {"ok","id","slack_posted"}
+//                                                      Board-only: [--board] [--text "posted text"] is the board's own record after it posted a Send itself
+//                                                      (src/slack-send.ts): it also clears any send error and stores the posted text.
 //   ab posted <card-id> --url https://… [--id N] [--bot <name>] [--board] [--text "..."]
 //                                                      the board's own record that a GitHub comment card was posted (src/github-post.ts); bots never run it.
 //   ab send-error <card-id> [--message "..."] [--maybe-posted]
-//   ab fix-sha <card-id> <sha> [--finding N]       The commit that holds the fix a reply claims; the board posts the reply by itself once it is on the PR branch.
-//   ab post-hold <card-id> [--reason R --message M --text T]   Board-only outbox: a reply Eric approved, held for its fix commit, queued after a GitHub error, or handed back (no --message clears it).
 //                                                      the board's own record of a failed Send / Post (slack-error is the old name); no --message clears it.
+//   ab slack-error <card-id> [--message "..."] [--maybe-posted]   the old name of ab send-error (same flags).
+//   ab fix-sha <card-id> <sha> [--finding N]       The commit that holds the fix a reply claims; the board posts the reply by itself once it is on the PR branch.
+//   ab post-hold <card-id> [--reason R --message M --text T [--sha S] [--attempt N --next ISO]]   Board-only outbox: a reply Eric approved, held for its
+//                                                      fix commit (--sha), queued after a GitHub error (retry: --attempt, backoff until --next), or handed back
+//                                                      (no --message clears it).
 //   ab slack-draft --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --id <id> --channel-id C… --channel "#name"
 //                                                      --text "..." --why "..." --group ROWS-1234 --card-ref <url>
 //                                                      [--thread ts] [--thread-link url] [--title "..."] [--priority high|medium|low]
 //                                                      [--text-file f]  or  ab slack-draft --bot QA '<json>'
+//                                                      [--link url] is the same as --card-ref; [--check] lints only; [--video <path to .mp4>] as for raise.
 //                                                      raises a Slack draft card. Eric sees a preview, can edit the text, and
 //                                                      taps Send to Slack or Don't send. NEVER POST A SLACK DRAFT YOURSELF: when he taps
 //                                                      Send the board posts his text (edited or not) to Slack as him, and you then get
@@ -92,11 +108,12 @@
 //                                                      that re-raise brings it back fresh (src/card-lifecycle.ts).
 //                                                      A note on a review finding parks it the same way; replying on the card
 //                                                      (ab reply decision:<id> "...") without rewriting the draft hands the finding
-//                                                      back to Eric, so use --status working to keep it parked.
+//                                                      back to Eric, so give that ab reply --status working to keep it parked.
 //                                                      slack.text must start with "This is Eric's bot posting on his behalf."
 //                                                      A bot must never post a Slack draft; only the board posts it, after his Send.
 //                                                      Same group/card_ref/id-prefix rules as raise. -> {"ok","board":"live","card":{...}}
 //   ab notify --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." [--next "1:15 PM ET"] [--link url] [--eric-said "<what Eric said, where/when>"]
+//                                                      [--title "short complete line"] [--answers <ask id>] [--check]: as for ab say.
 //                                                      [--eric-said "<what Eric said, where/when>"] + [--ref <card id>]: Eric authorized this notification outside the
 //                                                      board (chat, voice call, group chat), so it is a notification even without a question of his, e.g.
 //                                                      Example: ab notify --bot "dr eggbot" --text "A new card is up." --ref <card id> --eric-said "Eric asked on the call"
@@ -137,10 +154,11 @@
 //                                                      or already on the board, exit 4
 //   ab priority <id> <high|medium|low>              sets only that open card's priority (its updated_at stays)
 //                                                      -> {"ok","id","priority","was","live"}; unknown id exit 5, answered exit 4
-//   ab open                                         -> open Home decision ids, file vs served, file glance counts {waiting,tickets,others},
+//   ab open [--full]                                -> open Home decision ids, file vs served, file glance counts {waiting,tickets,others},
 //                                                      priority_open {high,medium,low}, open_priority [{id,priority}] (missing = medium),
-//                                                      and assistant_open (open Dr. Assistant card ids; not part of --chat)
-//   ab check [--chat id1,id2]                       -> same as open; exit 1 on any mismatch
+//                                                      and assistant_open (open Dr. Assistant card ids; not part of --chat). Compact by default:
+//                                                      one line, served_open only when it differs; --full prints the complete pretty view.
+//   ab check [--chat id1,id2] [--full]              -> same as open; exit 1 on any mismatch
 //   ab work [--unowned] [--all] [--pr <repo#N>] [--json]   (work ledger: each PR blocker and review request, its owner, state and wait; --unowned = nothing covers it)
 //   ab continuation register --job <launch id> < policy.json | ab continuation complete --job <launch id> [--status <s>] [--generation N]
 //   ab continuation show --job <launch id> | ab continuation workflows
@@ -158,7 +176,7 @@
 //                                                      non-blank strings, link http(s)) -> {"ok","live","counts":{waiting,tickets,others}}
 //   ab mypr '<json>' | ab mypr [-] < mine.json      replaces My PRs: [{"repo","number","title","link","state":"draft|ready|approved|
 //                                                      changes requested","ci"?:"passing|failing|pending|none","reviews"?:<int>}] -> {"ok","live","count"}
-//                                                      (ab glance keeps My PRs)
+//                                                      (ab glance keeps My PRs). [--no-gh] skips the GitHub refresh.
 //   ab pr-status <pr> --waiting-on <eric|product|qa|ci|base|engineer|reviewers>[,...] --note "..." [--card <id>] [--bot <name>]
 //                                                   Engineer: run it whenever you act on one of Eric's PRs. One line on who it waits on and why; the
 //                                                      newest note per PR replaces the older one. <pr>: 2114, #2114, owner/repo#2114 or a pull URL
@@ -179,6 +197,7 @@
 //                                                      the board and never posted. A pending body with a context section ("What this
 //                                                      PR adds", "Where this ... comes in", "The gap", ...) or with no context is refused (exit 2).
 //                                                      post_comments on raise follow the same rule ("context"? per finding).
+//                                                      [--no-gh] skips the GitHub refresh after the write.
 //   ab reviews --pr N [--repo R]                     one line per row of that PR: id, status, path:line. A row Eric declined (Don't post)
 //                                                      shows "declined by Eric <time>" and his note. Declined rows are never re-raised:
 //                                                      ab reviews / ab raise leave them as they are and print "skipped: declined by Eric (<repo>#<pr> <id>)" on stderr.
@@ -191,7 +210,10 @@
 //                                                      start_line must be <= line; a posted row is refused. Status, body and note stay as they are.
 //                                                      Board-only (the server's own Post, src/review-auto-post.ts): --auto-post <posting|posted|failed|holding> [--auto-sha <sha>] [--auto-next <iso>]
 //                                                      [--auto-reason <code>] [--auto-attempt <n>] stores the auto-post state on the row, and
-//                                                      --comment-id <id> the GitHub comment id it posted.
+//                                                      --comment-id <id> the GitHub comment id it posted. --clear-post (with pending, board-only): the row was
+//                                                      marked posted with a reply that is not its own, so its posted link, comment id and post state go.
+//                                                      --code-changed <new head sha> records that the code under the row changed (row.code_changed).
+//                                                      --card <id> names which card's finding when two cards on the PR number findings the same way.
 //                                                      Marks a drafted-review comment, or a finding on a per-comment ops
 //                                                      review card (pr201-ops-review and the like), as posted or not.
 //                                                      <comment-id> is the draft id (c1) or the finding number (1, #1, f1).
@@ -204,7 +226,7 @@
 //                                                      text. Status can be omitted when only those flags are set. Never
 //                                                      leave the card showing only "You said" plus the old comment text.
 //                                                      A plain ab reply on the card or PR thread (no --status) hands a parked note
-//                                                      back to Eric; --status working keeps it parked.
+//                                                      back to Eric; an ab reply --status working keeps it parked.
 //   ab review-status <repo>#<pr> <comment-id> addressed --note "fixed at <sha>"
 //                                                      QA only: the author already fixed it. Settles the row (skipped) with your note and
 //                                                      records addressed by QA; never "declined by Eric", so a later real finding of the same
@@ -227,8 +249,11 @@
 //                                                      attaches the full ticket (Markdown) and an "In plain words" summary.
 //                                                      Shown in this order on the item and its focus page: ticket, plain words,
 //                                                      then questions and plan. Bare ABC-123 = ticket:ABC-123. Both are required.
-//   ab plan <key> <file.md> [--no-questions]        attaches a plan file in full (rendered Markdown) plus its section 6 open questions
+//   ab plan <key> <file.md> [--context file.json] [--no-questions]
+//                                                      attaches a plan file in full (rendered Markdown) plus its section 6 open questions
 //                                                      as quick answers. Bare ABC-123 = ticket:ABC-123, other bare ids = decision:<id>
+//                                                      Each question needs a context paragraph: a "- Context: ..." line under it, or --context
+//                                                      <file.json> mapping question ids to paragraphs ({"Q1": "..."}).
 //   ab already-answered --card <id> --repeat-of <earlier card id> [--bot <name>]
 //                                                      tags a card as a repeat of an earlier card he already answered (open, answered or
 //                                                      archived; not itself). Capture only: nothing is woken or re-asked, the card's
@@ -236,6 +261,10 @@
 //                                                      optional "repeat_of":"<earlier card id>" (kept on a re-raise that leaves it out; unknown
 //                                                      earlier id: exit 2). Counts (total and per bot, last 7 days) are in the telemetry
 //                                                      report repeat-cards and GET /api/telemetry/health. -> {"ok","status":"repeat-tagged","id","repeat_of"}
+//   ab already-answered <item> <Qid> (--quote "his earlier words" --source "where" | --superseded-by "what replaces it") [--no-note]
+//                                                      marks a plan question as answered with Eric's own earlier words (or replaced by another
+//                                                      question), so the board never asks it again, and adds a one-line note on the item
+//                                                      (You already answered this: "..."); --no-note leaves the note out.
 //   ab qa-record --bot QA '<json>' | ab qa-record --bot QA < review.json
 //                                                      QA's per-criterion result for one review, stored in telemetry.db (table qa_reviews), not the board.
 //                                                      {"repo":"acme/app","pr":123,"sha":"<head sha reviewed, 7-40 hex>","verdict":"approve|request_changes|comment",
@@ -309,11 +338,22 @@
 //   ab push-card|ready-push --bot <name> --pr N [--repo R] [--worktree <path>] [--base <ref>]   checks, stamps and finds the authorization; raises no card
 //                                                      hooks/bin/ci on the worktree's HEAD (no skip variables), then ab stamp, then ab auth check; stops at the first failure
 //                                                      with a structured error (step, errors[]); on success prints the write-approval --authorization and push commands.
+//   ab ready-push --bot <name> --pr N [--repo R] [--worktree <path>] [--base <ref>]   another name for ab push-card (same flags).
 //   ab stamp <group> <sha>                          records the stamped SHA for a group (push-OK and open undo-pass cards go stale when they differ).
 //   ab heads <group> <sha>                          records the current PR head SHA for a group.
-//   ab show <card> [--json] | ab thread <card>      prints the card's id, bot, title/status line, then each reply in order as
+//   ab show <card> [--json]                         prints the card's id, bot, title/status line, then each reply in order as
 //                                                      "[at <iso>] <who>: <text>" (the exact stored at, the one ab reply --at matches).
 //                                                      --json prints {id, bot, title, status, replies:[{at, from, text, ...}]}. Read-only.
+//   ab thread <card> [--json]                       another name for ab show (same flags).
+//   ab wipe --yes                                   empties the board (cards, items, PRs, reviews, details, threads, asks) and sets reset_at, so
+//                                                      older asks are ignored when a browser re-syncs. Keeps ticket_summaries. Back up the board first.
+//   ab carry-cards --pr N --sha <stamped sha> [--dry-run]
+//                                                      open engineer-prc-N-<comment> cards hidden only because the stamp moved get carried_sha = the
+//                                                      stamp, so they stay on Eric's Home (src/carry-cards.ts). --dry-run shows what would change.
+//   ab plans [--plans-dir <dir>] [--repo R] [--author A] [--prs-json <file>] [--table]
+//                                                      read-only: plan files -> status/base -> PRs -> open cards (src/plans-report.ts). Defaults:
+//                                                      AB_PLANS_DIR or /workspace/plans, ROWSHR/rows-backend, aribennett1; --prs-json (or AB_PLANS_PRS_JSON)
+//                                                      reads the PR list from a file instead of GitHub; --table prints a table instead of JSON.
 //   ab context --bot <name> [--last N] [--clip N] [--asks N] [--since <rev>] [--page N] [--no-mark]
 //                                                      the bot's compact, read-only view of its conversations with Eric, as plain text:
 //                                                      its open cards, each thread cut to the last 5 messages ("(+K earlier, see
@@ -367,6 +407,8 @@
 //                                                      Strict (exit 2, project.ts unchanged): milestones a non-empty array, ids
 //                                                      unique with no spaces, counts non-negative integers, in_progress <= left,
 //                                                      done + left == total. -> {"ok","milestones","totals":{done,in_progress,left,total},"updated_at"}
+// Flags parsed elsewhere (pr-status): --waiting-on --note --card --bot
+// Flags parsed elsewhere (slack-draft): --id --channel-id --channel --text --text-file --why --group --card-ref --link --thread --thread-link --title --priority
 // Bot identity: `--bot <Name>` (or raised_by in a raise JSON) sets process.env.AGENT_BOT when it is unset, before any telemetry is
 // written, so the shared box needs no per-bot env: CLI telemetry events and spawned children carry the bot. An AGENT_BOT already
 // set is never overridden. A refused raise stores a short stable rule id (no_context, missing_link, cleared, answered, ...) in the
@@ -2108,7 +2150,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const options = []; for (let o; (o = flag(args, "--option")) !== undefined; ) options.push(o);
   const [target, text] = args;
   if (text !== undefined && (!nonBlank(text) || text.trimStart().startsWith("--"))) die(2, 'reply: the text must not be empty or start with "--" (a mistyped flag such as --text would be posted as the reply). Pass the reply as the second argument: ab reply <item> "text"');
-  if (!nonBlank(target) || (!nonBlank(text) && status === undefined && progress === undefined && atFlag === undefined)) die(2, 'reply: usage: ab reply <item> "text" [--bot <name>] [--image path] [--video path.mp4] [--alt "text"] [--svg file.svg] [--question "q" --context "short paragraph" --option "Label" ...] [--supersedes id,...] [--status working|done|passed:assistant|passed:ops|waiting:<who>] [--progress \"one short line\"] (text is optional with --status or --progress); or ab reply <item> --at <iso> "text" to replace an existing reply\'s text');
+  if (!nonBlank(target) || (!nonBlank(text) && status === undefined && progress === undefined && atFlag === undefined)) die(2, 'reply: usage: ab reply <item> "text" [--bot <name>] [--image path] [--video path.mp4] [--alt "text"] [--svg file.svg] [--question "q" --context "short paragraph" --option "Label" ... [--suggestion "text"] [--supersedes id,...] [--post-text "text" --answers-comment <json> | --no-post-text]] [--status working|done|passed:assistant|passed:ops|waiting:<who>] [--progress \"one short line\"] (text is optional with --status or --progress); or ab reply <item> --at <iso> "text" to replace an existing reply\'s text');
   if (question !== undefined && (!nonBlank(question) || options.length < 2 || !options.every(nonBlank))) die(2, "reply: --question needs text and at least two --option values");
   if (question === undefined && options.length) die(2, "reply: --option needs --question");
   if (question !== undefined) { const e = contextParaError(qContext); if (e) die(2, "reply: --question " + e); }

@@ -252,6 +252,17 @@ On the box, `/workspace/agent-board-ops/start.sh` (the live copy of `ops/start.s
 
 Commits on `main` in the live checkouts `/workspace/agent-board` and `/workspace/eric-skills` are pushed to GitHub automatically, so bots do not push them by hand. Post-commit and post-merge hooks push right away, and a pass every 10 minutes (`/workspace/eric-skills/ops/tooling-sync`, logged to `/workspace/agent-board-data/tooling-sync.log`) catches anything missed. The same pass also merges new GitHub commits and rebuilds and restarts the board when a change touches more than docs. See `ops/README.md` in the eric-skills repo.
 
+### Docblock check
+
+Commits here go through the shared eric-skills docblock pre-commit check (`/workspace/eric-skills/ops/docblock/docblock.py`, put in the hook by `ops/tooling-sync`; the rules are in the "Docblock pre-commit check" section of `ops/README.md` there). This repo's config is `.docblock.json` at the root. It names `bin/ab.mjs` as a dispatch CLI, so each `ab` command's flags are checked against its section of the file header. `npm test` runs both tests:
+
+```sh
+npm test -- test/docblock-examples.test.ts   # every JSDoc @example (a fence that asserts), run on a temp copy of the tree
+npm test -- test/ab-flag-docs.test.ts        # each ab command's accepted --flags match the flags in its header section
+```
+
+A command with no header section (`ab reply`) is checked against its `ab rules` section, which is what `ab help <cmd>` prints for it. Flags the checker cannot read (one read through a constant or an array, or a flag of a branch shared with another command) are listed one by one in `KNOWN_CHECKER_LIMITS` in that test, which fails when an entry stops matching. Generated `*.example.test.*` files only live in that temp copy, and are git-ignored. `DOCBLOCK_DIR` points the tests at another copy of the checker.
+
 ## Shipping (this box)
 
 Production is **`origin/main`**, served from **`/workspace/agent-board`**, the only checkout. Bots run `ab` from the same folder. Keep it on `main`; never check out another branch there.
