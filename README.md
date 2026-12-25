@@ -250,6 +250,8 @@ npm start                # node --env-file-if-exists=.env src/server.ts  —  lo
 
 On the box, `/workspace/agent-board-ops/start.sh` (the live copy of `ops/start.sh` in the private `aribennett1/eric-skills` repo) starts Tailscale if needed, serves port 8787 on the tailnet, and runs the board under `supervise-board.sh` in tmux session `agent-board`. This repo keeps versioned copies in `scripts/`. The supervisor restarts `npm start` if the process exits. Stop the board with `tmux kill-session -t agent-board`.
 
+Commits on `main` in the live checkouts `/workspace/agent-board` and `/workspace/eric-skills` are pushed to GitHub automatically, so bots do not push them by hand. Post-commit and post-merge hooks push right away, and a pass every 10 minutes (`/workspace/eric-skills/ops/tooling-sync`, logged to `/workspace/agent-board-data/tooling-sync.log`) catches anything missed. The same pass also merges new GitHub commits and rebuilds and restarts the board when a change touches more than docs. See `ops/README.md` in the eric-skills repo.
+
 ## Shipping (this box)
 
 Production is **`origin/main`**, served from **`/workspace/agent-board`**, the only checkout. Bots run `ab` from the same folder. Keep it on `main`; never check out another branch there.
