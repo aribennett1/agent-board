@@ -203,6 +203,33 @@ unchanged (`test/disposition-shadow.test.ts` "SHADOW CHANGES NOTHING" injects a 
 byte for byte). Cost per wake: two indexed reads per item before the send; the rest (cached feed / board doc parse, memoized per wake call,
 small file reads) after it. No git, network or subprocess.
 
+## Replay (PRD section 6 step 1)
+
+`npm run replay:disposition -- --db <board.db snapshot> --hourly <hourly export dir> [--since ISO] [--until ISO] [--export-through YYYY-MM-DDTHH]
+[--baseline-export-through YYYY-MM-DDTHH] [--write <report.md> | --json | --explain <wake ids>]`
+(`scripts/disposition-replay.mjs`, `src/disposition-replay.ts`). Read-only and offline: it opens the snapshot read-only (and refuses the live
+`agent-board-data/board.db`), reads the NDJSON export, and writes only the report. No new flag, table or runtime caller; the live shadow is unchanged.
+
+- **Events**: every delivered `wake_outbox` row in the range, one event per item, built with the live `eventOf`. The cleared payload's status is
+  recovered the way `shadowStatus` reads it: tooling-sync problem from the item key, CI result and Claude status from the target label.
+- **State as of the event**, never the snapshot's current state where history exists: work-ledger transitions, PR commits / closes
+  (`ticket_events`), CI check edges and Claude completions (telemetry), QA records, ci_diagnoses, wake targets, all cut at the event time. The
+  live adapter's `claudeItemDone` looks at pushes after the wake; the replay never does, or a turn's own push would predict its own suppression.
+- **CI edges**: `ci_begins` mostly carry GitHub's `startedAt`, but `ci_completes` is stamped when pr-watch first SAW the completion
+  (`value_kind: measured`, no GitHub time). A begun check whose only completion is a measured one after the event may already have finished:
+  required-pending is unknown (tried both ways), not true (`requiredPendingAsOf`). Reading it as true produced the first run's ten ci DEFERs.
+- **Unproven facts** (only current state or nothing could give them: drafted findings, review requests, threads, approvals, ledger leases, Claude
+  result text) stay null in the strict prediction and are tried with their plausible values; a suppression that some value flips is
+  `unverifiable`, never proof.
+- **Outcome**: write events (board mutations, pushes, commits, Claude dispatches, php-check requests, QA records) of the woken turn and its
+  subagents after delivery (`lifecycle.wake_begins` and `turn_attribution.wake_id`), plus the turn's own changed flags when it began at the wake.
+  Predicted SUPPRESS / DEFER + the turn acted = **false-suppression candidate**. No turn linked = unverifiable. `say`, `notify`, `done` and the
+  `completion.recorded` / `notice.suppressed` rows the same `ab say` / `ab done` call writes are marked statements only (still acted);
+  `handoff` counts as a write.
+- **Cost**: turn_attribution provider-reported cents per turn tree, counted once, only for turns whose every linked wake is avoidable (upper
+  bound: any); Claude Code's own estimate apart. An estimate, never a saving. Dedup follows docs/telemetry.md.
+- Report: `docs/disposition-replay-2026-12-25.md`. Tests: `test/disposition-replay.test.ts`.
+
 ## Limits
 
 - The legacy review-push watcher cannot tell "compared, changed" from "could not compare" (`noopReviewPush` returns null for both), so
