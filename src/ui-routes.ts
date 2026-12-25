@@ -44,6 +44,7 @@ import { makeGithubSend } from './github-post.ts';
 import { makeSlackSend, type SlackCall } from './slack-send.ts';
 import { reportFailure } from './failure-hook.ts';
 import { wakeFetch } from './test-run.ts';
+import { routeSessionLazy } from './session-route-lazy.ts';
 
 // The action board UI's server side, ported from the original local board's dev-server routes (/__ab/*):
 // the live board feed, the webhook forwarder, the conversation record, delivery log, priority and "Not relevant".
@@ -280,6 +281,11 @@ export function uiBuild(distDir = join(ROOT, 'ui', 'dist')): string | null {
   return /\/assets\/[\w.-]+\.js/.exec(readFileSync(file, 'utf8'))?.[0] ?? null;
 }
 
+/**
+ * Mount the board UI's /__ab/* routes on the app: the live board, the webhook forwarder (answers go through task-session routing,
+ * src/session-route-lazy.ts, unchanged unless AB_SESSION_ROUTING=fresh), the conversation record and the delivery log.
+ * @no-example mounts HTTP routes that read and write the board DB; covered by test/ui-routes.test.ts and test/session-routing.test.ts
+ */
 export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions = {}) {
   const fetchImpl = o.fetchImpl ?? wakeFetch(fetch as unknown as NonNullable<UiOptions['fetchImpl']>);
   const distDir = o.distDir ?? join(ROOT, 'ui', 'dist');
@@ -340,7 +346,8 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     // Eric's answer is an act wake: the header, its item line and `items` go out with it (src/wake-kind.ts). trackActWake starts the 30-minute re-wake clock and In flight auto-nudge at delivery.
     const item = itemOfEvent(p);
     const kind = wakeOf(p);
-    const sent = JSON.stringify(slimPayload(withWake(p, kind, item ? [item] : [], route.bot ?? null), route.bot));
+    // Task-scoped session routing (docs/session-routing.md): unchanged unless AB_SESSION_ROUTING=fresh; never throws.
+    const sent = JSON.stringify(await routeSessionLazy(db, slimPayload(withWake(p, kind, item ? [item] : [], route.bot ?? null), route.bot), route.via === 'bot' ? route.bot : null));
     try {
       const up = await fetchImpl(hook.url, { method: 'POST', headers, body: sent, signal: AbortSignal.timeout(15000) });
       status = up.status;

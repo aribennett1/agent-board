@@ -2459,6 +2459,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     const facts = gatherBrief(sql(), item, bot, b, card, { now: new Date(), defaultRepo: "rows-backend", files: () => null });
     const saved = saveHandoff(sql(), { item: briefKey(item), bot, note, head_sha: facts.pr?.head_sha ?? card?.sha ?? null, at: new Date().toISOString() }, seenOf(facts));
     try { clearRefusalWake(sql(), [handoffParkKey, "handoff:" + bot + ":" + saved.item]); } catch { /* best effort: the parked wake still fires */ }
+    // Task-scoped sessions (docs/session-routing.md): the run's conversation id goes on the item's active session, if there is one.
+    try { (await import("../src/session-route.ts")).noteHandoffRun(sql(), { role: bot, items: [saved.item, ...(facts.pr ? [facts.pr.repo.toLowerCase() + "#" + facts.pr.number] : [])], runtimeSessionId: sessionOf(), at: saved.at }); } catch { /* optional */ }
     log({ op: "handoff", item: saved.item, bot, ...(auto ? { auto } : {}) });
     if (auto) recordActivity(sql(), { kind: "handoff.auto_note", category: "internal", bot, itemKey: saved.item, source: "script", at: saved.at, text: bot + "'s handoff on " + saved.item + " came in blank; " + (auto === "placeholder" ? "stored \"no note given\" (nothing to reuse)" : "reused its last board message as the note") + ".", data: { handoff_id: saved.id, auto } });
     console.log(JSON.stringify({ ok: true, id: saved.id, item: saved.item, head_sha: saved.head_sha, at: saved.at, chars: saved.note.length, ...(auto ? { auto, note: saved.note } : {}), next: "ab brief " + itemArg(item) + " shows it" }));
