@@ -4148,6 +4148,24 @@ a.wb-car:hover { background: color-mix(in srgb, var(--car) 24%, transparent); }
 .popout-holder.is-popped .popout-btn {
   display: none;
 }
+/* The same icon at a video's top-right corner (Eric, Dec 25 2026), clear of the player controls along the bottom. */
+.video-popout-frame {
+  position: relative;
+}
+.item-thread .video-popout-frame {
+  margin-top: 8px;
+}
+.video-popout-frame > .thread-video {
+  margin-top: 0;
+}
+.popout-btn.video-popout-btn {
+  top: 6px;
+  right: 6px;
+  bottom: auto;
+}
+.popout-btn.video-popout-btn[hidden] {
+  display: none;
+}
 
 /* Pinned Slack draft notices: open slack_draft cards, derived live, at the top of the sidebar Notifications feed. */
 .notice-slack .slack-notice-bubble { padding-right: 9px; border-color: var(--cobalt); border-left: 3px solid var(--cobalt); background: var(--accent-soft); cursor: pointer; }

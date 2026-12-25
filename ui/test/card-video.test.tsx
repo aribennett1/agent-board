@@ -32,7 +32,7 @@ describe("card video", () => {
     expect(video!.hasAttribute("controls")).toBe(true);
     expect(video!.getAttribute("preload")).toBe("metadata");
     expect(video!.hasAttribute("playsinline") || (video as any).playsInline === true).toBe(true);
-    expect(container.querySelector("video.card-video")!.parentElement!.className).toBe("card-video-wrap");
+    expect(container.querySelector("video.card-video")!.closest("figure")!.className).toBe("card-video-wrap");
   });
 
   it("does not render a video for a missing field or an outside URL", () => {

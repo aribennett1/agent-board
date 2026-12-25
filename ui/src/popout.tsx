@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { refitPopOutFields } from "./GrowingTextarea";
 
@@ -294,15 +294,88 @@ export function PopOutBox({ children }: { children: ReactNode }) {
     const slot = slotRef.current;
     if (!slot || !holder) return;
     if (!isPoppedOut(holder) && holder.parentNode !== slot) slot.appendChild(holder);
+    notify(); // a reply box came onto a card: the icon beside its video can show
     return () => {
       if (isPoppedOut(holder)) dockPopOut();
       holder.remove();
+      notify();
     };
   }, [holder]);
   return (
     <div ref={slotRef} className="popout-slot">
       {holder ? createPortal(children, holder) : null}
     </div>
+  );
+}
+
+function PopOutIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+      <path d="M7 3.5H4A1.5 1.5 0 0 0 2.5 5v7A1.5 1.5 0 0 0 4 13.5h7a1.5 1.5 0 0 0 1.5-1.5V9" />
+      <path d="M9.5 2.5h4v4" />
+      <path d="M13.5 2.5 7.5 8.5" />
+    </svg>
+  );
+}
+
+// The card a video sits on, for finding its reply box: a Home question (li.tq) before the topic card around it, then a
+// board card, a list row, or the focus view. Not a plain <section>: thread replies sit in one, with the card's reply box
+// after it.
+const VIDEO_CARD = "li.tq, article, li.row, tr, [data-topic], .view.focus";
+
+/** The main reply box of the card around `from`: the last reply box on that card (the one at the bottom). */
+export function cardReplyBox(from: Element): { holder: HTMLDivElement; slot: HTMLElement } | null {
+  const card = from.closest(VIDEO_CARD);
+  if (!card) return null;
+  const slots = card.querySelectorAll<HTMLElement>(".popout-slot");
+  for (let i = slots.length - 1; i >= 0; i--) {
+    const slot = slots[i];
+    const holder = current?.slot === slot ? current.holder : slot.querySelector<HTMLDivElement>(":scope > .popout-holder");
+    if (holder) return { holder, slot };
+  }
+  return null;
+}
+
+/**
+ * The same pop-out icon, beside a video on a card (Eric, Dec 25 2026: no scrolling down to the reply box and back up).
+ * Pops out that card's main reply box into the one shared panel. Hidden when the card has no reply box, and hidden while
+ * that box is popped out, like the icon by the mic.
+ */
+export function VideoPopOutButton() {
+  const ref = useRef<HTMLButtonElement>(null);
+  const [state, setState] = useState<"none" | "docked" | "popped">("none");
+  useLayoutEffect(() => {
+    const btn = ref.current;
+    if (!btn) return;
+    const update = () => {
+      const box = cardReplyBox(btn);
+      setState(!box ? "none" : isPoppedOut(box.holder) ? "popped" : "docked");
+    };
+    update();
+    // Fires on pop out / dock, and whenever a reply box mounts or unmounts anywhere (answered, loaded later).
+    return onPopOutChange(update);
+  }, []);
+  return (
+    <button
+      ref={ref}
+      type="button"
+      className="popout-btn video-popout-btn"
+      aria-label="Pop out reply box"
+      title="Pop out reply box"
+      hidden={state !== "docked"}
+      onMouseDown={(e) => e.preventDefault()}
+      onClick={(e) => {
+        e.preventDefault();
+        e.stopPropagation(); // not the video, not the card's collapse toggle
+        const btn = ref.current;
+        const box = btn && cardReplyBox(btn);
+        if (!box) return;
+        if (isPoppedOut(box.holder)) dockPopOut();
+        else popOut(box.holder, box.slot);
+      }}
+    >
+      <PopOutIcon />
+    </button>
   );
 }
 
@@ -326,11 +399,7 @@ export function PopOutButton() {
         else popOut(holder, slot);
       }}
     >
-      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
-        <path d="M7 3.5H4A1.5 1.5 0 0 0 2.5 5v7A1.5 1.5 0 0 0 4 13.5h7a1.5 1.5 0 0 0 1.5-1.5V9" />
-        <path d="M9.5 2.5h4v4" />
-        <path d="M13.5 2.5 7.5 8.5" />
-      </svg>
+      <PopOutIcon />
     </button>
   );
 }

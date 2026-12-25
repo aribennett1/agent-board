@@ -7,6 +7,7 @@ import { AlreadyDecidedBanner, PostApprovalBlock } from "./PostApprovalBlock";
 import { GithubDraftBlock, isThreadPostOption, threadPostAnswer, threadQuestionDraft, threadQuestionHasDraft } from "./GithubDraft";
 import { Checks, type CheckStatus } from "./Checks";
 import { isCardVideo } from "./DecisionCard";
+import { VideoPopOutButton } from "./popout";
 import { useCachedVideoSrc } from "./videoCache";
 import { threadPostWords } from "./cardLifecycle";
 
@@ -181,5 +182,10 @@ export function Thread({
 function ThreadVideo({ src }: { src: string }) {
   const ref = useRef<HTMLVideoElement>(null);
   const playSrc = useCachedVideoSrc(src, () => ref.current);
-  return <video ref={ref} className="thread-video" src={playSrc} controls preload="metadata" playsInline />;
+  return (
+    <div className="video-popout-frame">
+      <video ref={ref} className="thread-video" src={playSrc} controls preload="metadata" playsInline />
+      <VideoPopOutButton />
+    </div>
+  );
 }

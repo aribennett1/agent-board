@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState, type ReactNode, useEffect } from "react";
 import { track } from "./attention";
 import { GrowingTextarea } from "./GrowingTextarea";
-import { PopOutBox } from "./popout";
+import { PopOutBox, VideoPopOutButton } from "./popout";
 import { useCachedVideoSrc } from "./videoCache";
 import type { AlreadyDecided, Decision, DetailSection, Priority } from "./data/types";
 import { AlreadyDecidedBanner, PostApprovalBlock } from "./PostApprovalBlock";
@@ -174,7 +174,10 @@ function CardVideoPlayer({ src }: { src: string }) {
   const playSrc = useCachedVideoSrc(src, () => ref.current);
   return (
     <figure className="card-video-wrap">
-      <video ref={ref} className="card-video" src={playSrc} controls preload="metadata" playsInline />
+      <div className="video-popout-frame">
+        <video ref={ref} className="card-video" src={playSrc} controls preload="metadata" playsInline />
+        <VideoPopOutButton />
+      </div>
     </figure>
   );
 }
