@@ -145,6 +145,33 @@ export function loadDispositionModes(env: Env = process.env): DispositionModes {
   return { enabled: env.AB_DISPOSITION?.trim().toLowerCase() !== 'off' && !killed, families, rolledBack };
 }
 
+export type ContinuationMode = 'off' | 'shadow';
+
+/**
+ * The typed continuation registry's mode (src/continuations.ts, PRD A3; docs/disposition.md "Continuations (A3)"). `shadow` (default) records
+ * what a registered continuation WOULD run; `off` records nothing (registration and completion return at once, the wake is unaffected).
+ * There is no enforce mode: any other value, `enforce` included, is shadow, and `requested` keeps what was asked for. Off also when the
+ * file `continuations.off` sits next to the board DB, or the disposition kill switch is on (AB_DISPOSITION=off / `disposition.off`).
+ * @example
+ * ```ts
+ * import { loadContinuationMode } from './config.ts';
+ * assert.deepEqual(loadContinuationMode({ AGENT_BOARD_DB: '/nonexistent/board.db' }), { mode: 'shadow', requested: 'shadow' });
+ * assert.deepEqual(loadContinuationMode({ AGENT_BOARD_DB: '/nonexistent/board.db', AB_CONTINUATIONS: 'enforce' }), { mode: 'shadow', requested: 'enforce' });
+ * assert.equal(loadContinuationMode({ AGENT_BOARD_DB: '/nonexistent/board.db', AB_CONTINUATIONS: 'off' }).mode, 'off');
+ * assert.equal(loadContinuationMode({ AGENT_BOARD_DB: '/nonexistent/board.db', AB_DISPOSITION: 'off' }).mode, 'off');
+ * ```
+ */
+export function loadContinuationMode(env: Env = process.env): { mode: ContinuationMode; requested: string } {
+  const v = env.AB_CONTINUATIONS?.trim().toLowerCase() || 'shadow';
+  const requested = /^[a-z]{1,20}$/.test(v) ? v : 'shadow';
+  const db = env.AGENT_BOARD_DB?.trim();
+  const dataDir = db ? dirname(resolve(db)) : '/workspace/agent-board-data';
+  let killed = false;
+  try { killed = existsSync(join(dataDir, 'continuations.off')); } catch { /* unreadable: not killed */ }
+  const off = requested === 'off' || killed || !loadDispositionModes(env).enabled;
+  return { mode: off ? 'off' : 'shadow', requested };
+}
+
 export type PlannerGlanceConfig ={ routedFile: string; plansDir: string; openTicketsFile: string };
 
 /** Planner ticket glance: the planner-routed file and open-tickets.json (defaults next to the db) and the plans dir (default /workspace/plans). */

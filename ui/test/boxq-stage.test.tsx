@@ -27,7 +27,8 @@ const MIXED: BoxqQueue = {
 test("boxqStage: head shows both pools and cpu, cars carry badge, bot, priority/weight and time", () => {
   const s = boxqStage(Q, now)!;
   expect(s.stage).toBe("boxq");
-  expect(s.label).toBe("boxq claude 0/5 · weight 4/4 · cpu 76%");
+  expect(s.label).toBe("boxq");
+  expect(s.stats).toEqual(["claude 0/5", "weight 4/4", "cpu 76%"]);
   expect(s.running).toBe(true);
   expect(s.items.map((i) => [i.name, i.badge, i.tone])).toEqual([["agent-board npm test", "running", "running"], ["npx vitest run", "#1", "queued"]]);
   expect(s.items[0].detail).toBe("QA · p50 w4 · 2m");
@@ -37,7 +38,8 @@ test("boxqStage: head shows both pools and cpu, cars carry badge, bot, priority/
 });
 test("mixed pools: claude sessions count against slots, show no weight; heavy jobs keep theirs", () => {
   const s = boxqStage(MIXED, now)!;
-  expect(s.label).toBe("boxq claude 2/5 · weight 2/4");
+  expect(s.label).toBe("boxq");
+  expect(s.stats).toEqual(["claude 2/5", "weight 2/4"]);
   expect(s.items.map((i) => i.detail)).toEqual(["none · p50 claude · 10m", "QA · p50 w2 · 2m", "none · p50 claude · 5m", "none · p50 claude · waiting 1m"]);
   expect(s.items[0].title).toContain("claude pool");
   expect(s.items[0].title).not.toMatch(/weight/);
@@ -51,7 +53,7 @@ test("idle queue: no stage, and the WorkBox renders nothing", () => {
 });
 test("WorkBox shows the boxq row even with no php-check or bot work", () => {
   render(<WorkBox bots={[]} queue={null} boxq={Q} now={now} />);
-  expect(screen.getByText(/boxq claude 0\/5 · weight 4\/4/)).toBeTruthy();
+  expect(document.querySelector('[data-stage="boxq"] .wb-stats')!.textContent).toBe("claude 0/5 · weight 4/4 · cpu 76%");
   expect(document.querySelector('[data-stage="boxq"].wb-boxq.wb-running')).toBeTruthy();
   expect(screen.getByText("npx vitest run")).toBeTruthy();
 });

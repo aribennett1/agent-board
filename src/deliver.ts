@@ -5,6 +5,7 @@ import { slimPayload } from './context.ts';
 import type { Fetch } from './webhook.ts';
 import { webhookDelivery } from './telemetry-board.ts';
 import { wakeFetch } from './test-run.ts';
+import { routeSessionLazy } from './session-route-lazy.ts';
 
 type Json = Record<string, any>;
 
@@ -54,6 +55,8 @@ export type DeliverOpts = {
 /**
  * POST a payload to the bot named in to_bot (or the card author) using the same routing as /__ab/webhook.
  * Never falls back to Grok Bot: if that bot has no hook, nothing is sent. Writes ui_delivery_log and never logs a URL or secret.
+ * The body passes through task-session routing (src/session-route-lazy.ts), which leaves it unchanged unless AB_SESSION_ROUTING=fresh.
+ * @no-example posts to a bot's webhook and writes the delivery log; covered by test/session-routing.test.ts and the deliver tests
  */
 export async function deliverToBot(db: DatabaseSync, payload: Json, opts: DeliverOpts = {}): Promise<'delivered' | 'failed'> {
   const at = (opts.now ?? (() => new Date()))().toISOString();
@@ -82,7 +85,8 @@ export async function deliverToBot(db: DatabaseSync, payload: Json, opts: Delive
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (hook.auth) headers.Authorization = hook.auth;
   const fetchImpl = opts.fetchImpl ?? wakeFetch(fetch as unknown as Fetch);
-  const body = JSON.stringify(slimPayload(payload, route.bot));
+  // Task-scoped session routing (docs/session-routing.md): unchanged unless AB_SESSION_ROUTING=fresh; never throws.
+  const body = JSON.stringify(await routeSessionLazy(db, slimPayload(payload, route.bot), route.via === 'bot' ? route.bot : null));
   try {
     const r = await fetchImpl(hook.url, { method: 'POST', headers, body, signal: AbortSignal.timeout(opts.timeoutMs ?? 15_000) });
     write(r.status, r.ok ? 'delivered' : 'failed');

@@ -142,6 +142,17 @@
 //                                                      and assistant_open (open Dr. Assistant card ids; not part of --chat)
 //   ab check [--chat id1,id2]                       -> same as open; exit 1 on any mismatch
 //   ab work [--unowned] [--all] [--pr <repo#N>] [--json]   (work ledger: each PR blocker and review request, its owner, state and wait; --unowned = nothing covers it)
+//   ab continuation register --job <launch id> < policy.json | ab continuation complete --job <launch id> [--status <s>] [--generation N]
+//   ab continuation show --job <launch id> | ab continuation workflows
+//                                                      Typed continuations (src/continuations.ts, PRD A3), SHADOW ONLY: nothing is ever run.
+//                                                      register: a launcher (claude-launch / claude-tool), right after it prints its launch id, registers
+//                                                      per-outcome policies {"policies":{"success"|"retryable_failure"|"needs_decision":{"workflow","params"}},
+//                                                      "approval_ref"?:"auth:<id>|standing:<kind>","approval_expires_at"?,"decision_mappings"?:[...]}; worktree,
+//                                                      branch, expected_head, bot, pr come from the run's meta.json. Only allowlisted workflows (ab continuation
+//                                                      workflows) with schema-valid params; exit 2 invalid, 4 conflict, 0 ok (also when AB_CONTINUATIONS=off).
+//                                                      complete: the completion callback (the claude-launch wake already runs it): revalidates head, worktree,
+//                                                      generation, prerequisites and approval, persists result + would-run, then acks (exit 0); duplicates are no-ops.
+//                                                      show: the registration and its result rows (JSON).
 //   ab glance < glance.json                         ({"waiting":[...],"tickets":[...],"others":[...]}; replaces the glance;
 //                                                      others is optional (missing = []), each exactly {title,author,who,link},
 //                                                      non-blank strings, link http(s)) -> {"ok","live","counts":{waiting,tickets,others}}
@@ -2459,6 +2470,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     const facts = gatherBrief(sql(), item, bot, b, card, { now: new Date(), defaultRepo: "rows-backend", files: () => null });
     const saved = saveHandoff(sql(), { item: briefKey(item), bot, note, head_sha: facts.pr?.head_sha ?? card?.sha ?? null, at: new Date().toISOString() }, seenOf(facts));
     try { clearRefusalWake(sql(), [handoffParkKey, "handoff:" + bot + ":" + saved.item]); } catch { /* best effort: the parked wake still fires */ }
+    // Task-scoped sessions (docs/session-routing.md): the run's conversation id goes on the item's active session, if there is one.
+    try { (await import("../src/session-route.ts")).noteHandoffRun(sql(), { role: bot, items: [saved.item, ...(facts.pr ? [facts.pr.repo.toLowerCase() + "#" + facts.pr.number] : [])], runtimeSessionId: sessionOf(), at: saved.at }); } catch { /* optional */ }
     log({ op: "handoff", item: saved.item, bot, ...(auto ? { auto } : {}) });
     if (auto) recordActivity(sql(), { kind: "handoff.auto_note", category: "internal", bot, itemKey: saved.item, source: "script", at: saved.at, text: bot + "'s handoff on " + saved.item + " came in blank; " + (auto === "placeholder" ? "stored \"no note given\" (nothing to reuse)" : "reused its last board message as the note") + ".", data: { handoff_id: saved.id, auto } });
     console.log(JSON.stringify({ ok: true, id: saved.id, item: saved.item, head_sha: saved.head_sha, at: saved.at, chars: saved.note.length, ...(auto ? { auto, note: saved.note } : {}), next: "ab brief " + itemArg(item) + " shows it" }));
@@ -2989,10 +3002,41 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const r = workReport(sql(), { unowned: args.includes("--unowned"), all: args.includes("--all"), pr: pr ?? null, now: new Date() });
   if (args.includes("--json")) console.log(JSON.stringify(r));
   else for (const w of r.items) console.log([w.id, w.state, w.owner ?? "-", w.waiting_on ?? "", "attempts " + w.attempts, w.card_id ?? "", w.evidence ?? ""].filter(Boolean).join("  "));
+} else if (cmd === "continuation") {
+  // Typed continuation registry (src/continuations.ts, PRD A3, docs/disposition.md "Continuations (A3)"). SHADOW: records what a registered
+  // continuation WOULD run; executes nothing. Never meant to fail a launch: the launcher ignores a non-zero exit.
+  const C = await import("../src/continuations.ts");
+  const sub = args.shift();
+  const usage = "usage: ab continuation register --job <launch id> < policy.json | complete --job <launch id> [--status <s>] [--generation N] | show --job <launch id> | workflows";
+  const job = flag(args, "--job");
+  const now = new Date().toISOString();
+  if (sub === "workflows") { console.log(JSON.stringify({ ok: true, registry_version: C.REGISTRY_VERSION, workflows: C.describeWorkflows() })); process.exit(0); }
+  if (!job || !["register", "complete", "show"].includes(sub)) die(2, usage);
+  if (sub === "register") {
+    const { loadContinuationMode } = await import("../src/config.ts");
+    if (loadContinuationMode().mode === "off") { console.log(JSON.stringify({ ok: true, skipped: "off" })); process.exit(0); }
+    let body;
+    try { body = JSON.parse(fs.readFileSync(0, "utf8") || "{}"); } catch { console.log(JSON.stringify({ ok: false, code: "invalid", errors: ["stdin must be one JSON object"] })); process.exit(2); }
+    if (!body || typeof body !== "object" || Array.isArray(body)) { console.log(JSON.stringify({ ok: false, code: "invalid", errors: ["stdin must be one JSON object"] })); process.exit(2); }
+    if (body.job_id !== undefined && body.job_id !== job) { console.log(JSON.stringify({ ok: false, code: "invalid", errors: ["job_id in the JSON differs from --job"] })); process.exit(2); }
+    const r = C.registerContinuation(sql(), { ...body, job_id: job }, now);
+    console.log(JSON.stringify(r.ok ? { ok: true, already: r.already, job_id: r.registration.job_id, generation: r.registration.generation, mode: "shadow" } : r));
+    process.exit(r.ok ? 0 : r.code === "conflict" ? 4 : r.code === "invalid" ? 2 : 1);
+  }
+  if (sub === "complete") {
+    const status = flag(args, "--status");
+    const g = flag(args, "--generation");
+    if (g !== undefined && !/^\d{1,9}$/.test(g)) die(2, "continuation complete: --generation must be a positive integer. " + usage);
+    if (status !== undefined && !/^[a-z_]{1,30}$/.test(status)) die(2, "continuation complete: --status must be a run status (finished, claude_failed, launch_failed, ...). " + usage);
+    const r = C.completeContinuation(sql(), { jobId: job, status: status ?? null, generation: g === undefined ? null : Number(g), at: now, source: "cli" });
+    console.log(JSON.stringify({ ok: r.ack, ack: r.ack, state: r.state, evaluation: r.evaluation, error: r.error }));
+    process.exit(r.ack ? 0 : 1);
+  }
+  console.log(JSON.stringify({ ok: true, ...C.continuationStatus(sql(), job) }));
 } else if (cmd === "rules") {
   if (args.some((a) => a !== "--fresh" && a !== FULL_FLAG)) die(2, "usage: ab rules [--full] [--fresh]");
   if (args.includes(FULL_FLAG)) printOnce("ab rules --full", rulesMarkdown());
   else printOnce("ab rules", markdownSummary(rulesMarkdown(), "ab rules --full"));
 } else {
-  die(2, "usage: ab raise|build|schema|say|note|assistant|slack-draft|slack-posted|posted|send-error|post-hold|fix-sha|answer|heal-answers|read|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|plans|carry-cards|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh|undo-pass|push-card|ci-diagnosis|work|ready-push|done|activity|auth|brief|handoff (see header of " + process.argv[1] + ")");
+  die(2, "usage: ab raise|build|schema|say|note|assistant|slack-draft|slack-posted|posted|send-error|post-hold|fix-sha|answer|heal-answers|read|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|plans|carry-cards|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh|undo-pass|push-card|ci-diagnosis|work|continuation|ready-push|done|activity|auth|brief|handoff (see header of " + process.argv[1] + ")");
 }
