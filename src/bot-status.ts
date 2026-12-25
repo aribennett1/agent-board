@@ -80,7 +80,7 @@ export function botStatus(db: DatabaseSync, env: LiveWorkEnv = defaultEnv(), myP
   const entries = threadEntries(db);
   const posts = new Map(botPosts(db).map((p) => [p.bot, p]));
   const open = openTargets(db);
-  const allBlocked = blockedItems(env, raw);
+  const allBlocked = blockedItems(env, raw, db);
   const woken = db.prepare('SELECT bot, MAX(woken_at) AS at FROM wake_targets GROUP BY bot').all() as Json[];
   const logged = db.prepare('SELECT bot, MAX(at) AS at FROM bot_wake_log GROUP BY bot').all() as Json[];
 

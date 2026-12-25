@@ -39,6 +39,10 @@ export type LiveWorkEnv = {
   worktrees: () => Map<string, string>;
   /** Uncommitted paths in a worktree right now (git status --porcelain lines); null when unknown. Optional: absent = unknown. */
   dirty?: (worktree: string) => number | null;
+  /** Whether a path exists on disk. Optional: absent = assume it exists (blocked rows are then not dropped for it). */
+  exists?: (path: string) => boolean;
+  /** A worktree's current HEAD sha; null when unknown. Optional: absent = unknown. */
+  head?: (worktree: string) => string | null;
 };
 
 const kill0 = (pid: number, group: boolean) => { try { process.kill(group ? -pid : pid, 0); return true; } catch (e: any) { return e?.code === 'EPERM'; } };
@@ -102,6 +106,13 @@ export function defaultEnv(now: Date = new Date()): LiveWorkEnv {
     dirty: (wt) => cached(`dirty:${wt}`, 15_000, t, () => {
       try { return git(wt, 'status', '--porcelain').split('\n').filter(Boolean).length; } catch { return null; }
     }),
+    exists: (p) => { try { return existsSync(p); } catch { return true; } },
+    head: (wt) => {
+      const wtGit = gitDirOf(wt), common = join(repoDir, '.git');
+      // HEAD moves: a checkout rewrites <gitdir>/HEAD, a commit appends to <gitdir>/logs/HEAD; branch refs may live loose or packed.
+      const fp = [join(wtGit, 'HEAD'), join(wtGit, 'logs', 'HEAD'), join(common, 'packed-refs')].map(stamp).join('|');
+      return cachedStable(`head:${wt}`, fp, t, () => { try { return git(wt, 'rev-parse', 'HEAD') || null; } catch { return null; } });
+    },
     worktrees: () => cachedStable('worktrees:' + repoDir, worktreesStamp(repoDir), t, () => {
       const out = new Map<string, string>();
       try {
@@ -248,14 +259,50 @@ export function handedItems(db: DatabaseSync, bot: string, runs: LiveRun[], feed
   return out.sort((a, b) => Date.parse(a.woken_at) - Date.parse(b.woken_at));
 }
 
+/** Completion outcomes that close a `claude:<launch_id>` item (waiting, failed, escalated, replied do not). */
+const CLOSED_OUTCOMES = ['done', 'fixed', 'not_needed'] as const;
+const safely = <T>(f: () => T, dflt: T): T => { try { return f(); } catch { return dflt; } };
+
+/** The board DB facts a Blocked row is rechecked against. Each lookup guards a missing table (test DBs) and then answers false; no db = false. */
+function blockedDbChecks(db: DatabaseSync | undefined) {
+  const short = (repo: unknown) => (typeof repo === 'string' && repo.trim() ? repo.trim().split('/').pop()!.toLowerCase() : null);
+  // pr_merged_seen / pr_opened_seen store the repo as configured (short or owner/name): compare short names. A run that names no repo matches any.
+  const repoMatch = (stored: string, repo: string | null) => !repo || stored.split('/').pop()!.toLowerCase() === repo;
+  return {
+    /** `ab done` (or fixed / not_needed) was recorded on claude:<launch_id>. */
+    done: (launchId: string): boolean => !!db && safely(() => !!db.prepare(`SELECT 1 FROM completion_records WHERE item_key = ? AND outcome IN (${CLOSED_OUTCOMES.map(() => '?').join(',')}) LIMIT 1`).get(`claude:${launchId}`, ...CLOSED_OUTCOMES), false),
+    /** The PR is merged (pr_merged_seen) or closed (pr_opened_seen state 'closed'). */
+    prGone: (pr: number, repoRaw: unknown): boolean => {
+      if (!db) return false;
+      const repo = short(repoRaw);
+      const rows = [
+        ...safely(() => db.prepare('SELECT repo FROM pr_merged_seen WHERE pr = ?').all(pr) as { repo: string }[], []),
+        ...safely(() => db.prepare("SELECT repo FROM pr_opened_seen WHERE pr = ? AND state = 'closed'").all(pr) as { repo: string }[], []),
+      ];
+      return rows.some((r) => repoMatch(String(r.repo), repo));
+    },
+  };
+}
+
 /**
  * Blocked work (t1298u), from claude-launch's own files: blocked-<worktree>.json (the environment preflight refused a launch) and the newest
  * finished run per worktree whose result.json carries `blocked` (it ended with changes left uncommitted; reason infra_failure when the
- * worktree's last php-check was one). Dropped when a live run is on the worktree, a newer run started there, or the worktree is clean now
- * (the work was committed or moved on). Ticket-only runs (no PR) are kept. Read-only; never throws.
+ * worktree's last php-check was one). Dropped when a live run is on the worktree or a newer run started there. Ticket-only runs (no PR) are kept.
+ *
+ * Every row is rechecked against live state on each build (EGG-DEC25: rows of shipped runs whose worktrees were deleted stayed forever). Dropped when any holds:
+ *   1. the worktree is gone from disk;
+ *   2. the worktree is clean now (measured dirty count 0);
+ *   3. run rows: the worktree's HEAD is no longer the run's head_after (committed, reset or moved on since); skipped when head_after is missing;
+ *   4. "pushed with that head" = HEAD differs from head_after AND HEAD is on origin/<branch>. That is a strict subset of 3, so 3 already drops
+ *      it and no extra git call is made. head_after already on origin with the edits on top is NOT a reason to drop: that work is still blocked;
+ *   5. claude:<launch_id> has a completion record done / fixed / not_needed (needs `db`);
+ *   6. the row's PR is merged (pr_merged_seen) or closed (pr_opened_seen state 'closed') (needs `db`).
+ * Preflight rows have no run head or launch id: only 1, 2 and 6 apply.
+ * The count shown is only ever the one measured now (env.dirty); the stored `uncommitted` in result.json / blocked-*.json is never shown.
+ * A worktree that exists but cannot be measured keeps its row with uncommitted null and "uncommitted count unknown". Read-only; never throws.
  */
-export function blockedItems(env: LiveWorkEnv = defaultEnv(), runs: LiveRun[] = liveRuns(env)): BlockedItem[] {
-  return cached(`blocked:${env.runsDir}`, env.runsCacheMs, env.now.getTime(), () => {
+export function blockedItems(env: LiveWorkEnv = defaultEnv(), runs: LiveRun[] = liveRuns(env), db?: DatabaseSync): BlockedItem[] {
+  return cached(`blocked:${env.runsDir}:${db ? 'db' : 'nodb'}`, env.runsCacheMs, env.now.getTime(), () => {
     let names: string[] = [];
     try { names = readdirSync(env.runsDir).filter((n) => !n.startsWith('lock-') && !n.startsWith('queue-')); } catch { return []; }
     const busy = new Set(runs.map((r) => r.worktree).filter(Boolean));
@@ -276,21 +323,41 @@ export function blockedItems(env: LiveWorkEnv = defaultEnv(), runs: LiveRun[] = 
     }
     const out: BlockedItem[] = [];
     const pr = (v: unknown) => { const x = Number(v); return Number.isInteger(x) && x > 0 ? x : null; };
-    const dirty = (wt: string) => env.dirty?.(wt) ?? null;
+    const exists = (wt: string) => safely(() => env.exists?.(wt) ?? true, true);
+    const dirty = (wt: string): number | null => safely(() => { const n = env.dirty?.(wt); return Number.isInteger(n) && (n as number) >= 0 ? (n as number) : null; }, null);
+    const head = (wt: string) => safely(() => env.head?.(wt) ?? null, null);
+    const checks = blockedDbChecks(db);
+    /** Rules 1, 2 and 6, shared by both row kinds: the count measured now (null = unknown), or undefined to drop the row. */
+    const recheck = (wt: string, prNo: number | null, repo: unknown): { n: number | null } | undefined => {
+      if (!exists(wt)) return undefined;
+      const n = dirty(wt);
+      if (n === 0) return undefined;
+      if (prNo !== null && checks.prGone(prNo, repo)) return undefined;
+      return { n };
+    };
+    const str = (v: unknown) => (typeof v === 'string' && v ? v : null);
     for (const [wt, { m, res }] of newest) {
       const b = res?.blocked;
-      if (!b || busy.has(wt) || dirty(wt) === 0) continue;
+      if (!b || busy.has(wt)) continue;
+      if (m.launch_id && checks.done(String(m.launch_id))) continue;
+      const headAfter = str(res?.head_after) ?? str(m.head_after);
+      if (headAfter) { const h = head(wt); if (h && h !== headAfter) continue; }
+      const live = recheck(wt, pr(m.pr), m.repo);
+      if (!live) continue;
+      const n = live.n;
       const reason = b.reason === 'infra_failure' ? 'infra_failure' : 'uncommitted_changes';
-      const n = dirty(wt) ?? (Number.isInteger(b.uncommitted) ? b.uncommitted : null);
+      const count = n === null ? 'uncommitted count unknown' : `${n} uncommitted`;
       out.push({ key: `blocked:run:${m.launch_id}`, bot: String(m.bot ?? 'Engineer'), pr: pr(m.pr), ticket: m.ticket ? String(m.ticket) : null, branch: m.branch ?? null, worktree: wt, reason,
-        detail: reason === 'infra_failure' ? `php-check infra failure, ${n ?? '?'} uncommitted` : `${n ?? '?'} uncommitted, not committed`, since: String(m.ended_at ?? res?.ended_at ?? m.started_at), uncommitted: n });
+        detail: reason === 'infra_failure' ? `php-check infra failure, ${count}` : `${count}, not committed`, since: String(m.ended_at ?? res?.ended_at ?? m.started_at), uncommitted: n });
     }
     for (const p of pre) {
       if (typeof p?.worktree !== 'string' || busy.has(p.worktree) || out.some((o) => o.worktree === p.worktree)) continue;
       const last = newest.get(p.worktree);
       if (last && Date.parse(last.at) > Date.parse(p.at)) continue;
+      const live = recheck(p.worktree, pr(p.pr), p.repo);
+      if (!live) continue;
       out.push({ key: `blocked:env:${p.worktree}`, bot: String(p.bot ?? 'Engineer'), pr: pr(p.pr), ticket: p.ticket ? String(p.ticket) : null, branch: p.branch ?? null, worktree: p.worktree,
-        reason: 'env_preflight', detail: `environment: ${p.cause ?? 'preflight failed'}`, since: String(p.at), uncommitted: Number.isInteger(p.uncommitted) ? p.uncommitted : null });
+        reason: 'env_preflight', detail: `environment: ${p.cause ?? 'preflight failed'}${live.n === null ? ', uncommitted count unknown' : ''}`, since: String(p.at), uncommitted: live.n });
     }
     return out.sort((a, b) => Date.parse(a.since) - Date.parse(b.since));
   });
