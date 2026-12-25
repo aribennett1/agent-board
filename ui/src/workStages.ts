@@ -41,7 +41,8 @@ export type StageItem = {
   link: string | null;
   stalled?: boolean;
 };
-export type Stage = { stage: StageKind; label: string; items: StageItem[]; train: boolean; running?: boolean; stalled?: boolean };
+// stats: extra head facts (boxq's pools and cpu), drawn as their own wrapping line under the label so a long head never spills onto the cars.
+export type Stage = { stage: StageKind; label: string; stats?: string[]; items: StageItem[]; train: boolean; running?: boolean; stalled?: boolean };
 type BotLike = { bot: string; live?: readonly LiveRunInfo[]; handed?: readonly HandedItem[]; blocked?: readonly BlockedItem[] };
 
 /** Two failures in a row is a loop; one counts once the run has been going this long. */

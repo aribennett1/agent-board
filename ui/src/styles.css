@@ -3911,6 +3911,11 @@ table.tasks td.up .php-check-chip { margin-bottom: 2px; }
 .work-box { display: flex; flex-direction: column; gap: 2px; margin-top: 6px; padding: 5px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--side); font-size: 12px; line-height: 20px; }
 .wb-row { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
 .wb-head { flex: none; display: inline-flex; align-items: center; gap: 6px; width: 104px; font-weight: 600; color: var(--text); white-space: nowrap; }
+/* A head with stats (boxq: pools, cpu) keeps the 104px column but wraps: label and count on the first line, the stats on their own lines
+   under it, one stat never split. Nothing reaches past the column into .wb-items, so the cars and their wrapped lines stay aligned. */
+.wb-head-stats { flex-wrap: wrap;white-space: normal; row-gap: 0; }
+.wb-stats { flex-basis: 100%; min-width: 0; padding-left: 13px; color: var(--quiet); font-size: 11px; font-weight: 500; line-height: 15px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.wb-stat { white-space: nowrap; }
 .wb-n { color: var(--quiet); font-weight: 500; font-variant-numeric: tabular-nums; }
 .wb-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--fill-none); align-self: center; }
 .wb-fixing .wb-dot { background: var(--fill-ok); animation: lw-pulse 1.2s ease-in-out infinite; }

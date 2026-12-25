@@ -68,7 +68,12 @@ export function WorkBox({ bots = [], queue, boxq, now }: { bots?: readonly BotSt
       <Legend />
       {stages.map((s) => (
         <div key={s.stage} className={["wb-row", `wb-${s.stage.replace("_", "-")}`, s.running ? "wb-running" : "", s.stalled ? "wb-stalled" : ""].filter(Boolean).join(" ")} data-stage={s.stage}>
-          <span className="wb-head"><span className="wb-dot" aria-hidden="true" />{s.label} <span className="wb-n">{s.items.length}</span></span>
+          <span className={s.stats?.length ? "wb-head wb-head-stats" : "wb-head"}>
+            <span className="wb-dot" aria-hidden="true" />{s.label} <span className="wb-n">{s.items.length}</span>
+            {!!s.stats?.length && (
+              <span className="wb-stats">{s.stats.map((x, i) => <Fragment key={x}>{i > 0 && " · "}<span className="wb-stat">{x}</span></Fragment>)}</span>
+            )}
+          </span>
           <span className="wb-items">
             {s.items.map((it, i) => (
               <Fragment key={it.key}>
