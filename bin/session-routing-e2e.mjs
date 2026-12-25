@@ -69,7 +69,7 @@ const server = createServer((req, res) => {
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const PORT = server.address().port;
 const HOOK = `http://127.0.0.1:${PORT}/planner`;
-writeFileSync(ENV_FILE, `AB_WEBHOOK_URL_PLANNER=${HOOK}\nAB_WEBHOOK_SECRET_PLANNER=Bearer e2e-fake-key-not-real\n`);
+writeFileSync(ENV_FILE, `AB_WEBHOOK_URL_PLANNER=${HOOK}\nAB_WEBHOOK_SECRET_PLANNER=Bearer fake-planner-key-not-real\n`);
 const localFetch = async (url, init) => {
   const u = new URL(url);
   if (u.hostname !== "127.0.0.1" || u.port !== String(PORT)) throw new Error("session-routing-e2e: refused a POST to a non-local URL");
@@ -220,7 +220,7 @@ await check("7 telemetry: ids present, no text or secrets", async () => {
   const ok = routes.length >= 5 && routes.every((e) => e.m.policy_version === SESSION_POLICY_VERSION && e.m.event_id && e.m.wake_delivery_kind && e.correlation_id === WORK_ITEM)
     && fresh.length === 2 && fresh.every((e) => e.m.run_job?.startsWith("run:" + e.m.event_id) && e.m.session_id && e.x.packet_bytes > 0 && e.x.packet_est_tokens > 0 && Array.isArray(e.m.skill_versions))
     && fresh[1]?.m.rotation_reason === "over_soft" && fresh[1]?.x.context_age_ms != null && linked?.session_id === FAKE_CONV && linked?.invocation_id === "e2e-fake-turn-0001"
-    && !/TEST answer, verbatim|TEST handoff note|e2e-fake-key|CONTEXT PACKET/.test(blob);
+    && !/TEST answer, verbatim|TEST handoff note|fake-planner-key|CONTEXT PACKET/.test(blob);
   const by = routes.reduce((a, e) => ((a[`${e.m.mode}/${e.outcome}`] = (a[`${e.m.mode}/${e.outcome}`] ?? 0) + 1), a), {});
   return { ok, detail: `session.route ${JSON.stringify(by)}; run_linked ${linked ? "yes" : "no"}` };
 });
