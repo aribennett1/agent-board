@@ -10,6 +10,7 @@ import { decideDisposition, DEFAULT_POLICY, familyOf, generationOf, idemKeyOf, i
 import { eventOf, gatherState, type DispositionReads, type EventItem, type GatherExtra, type PreSnapshot } from './disposition-state.ts';
 import { tx } from './board.ts';
 import { emit } from './telemetry.ts';
+import { continuationShadowFromWake } from './continuations.ts';
 
 /**
  * Families with a real enforcement hook. EMPTY: nothing enforces yet, so AB_DISPOSITION_<FAMILY>=enforce is inert (logged as shadow, with
@@ -162,6 +163,8 @@ export function shadowFinish(p: Pending | null, legacy: LegacyTrace, woke: boole
         // Telemetry (PRD section 5): one event per NEW row, after the commit, into the telemetry events table the hourly export carries.
         if (res.r && res.r.seen === 1) emitDisposition({ id: res.r.id, d, requested, woke: w, legacy: itemOutcome ?? legacy.outcome, bot, task: input.task, pr: item?.pr ?? null, sha: ev.sha, at: input.at, procState: res.life.proc_state, generation });
         out.push(d);
+        // PRD A3 (shadow): a Claude run's wake also records what its registered continuation WOULD run. After the legacy send, own try/catch.
+        if (d.family === 'claude_lifecycle') continuationShadowFromWake(db, { workItemId: d.workItemId, status: ev.status, at: input.at });
       } catch (e) {
         console.error('disposition shadow: one event not logged (wake unaffected): ' + String((e as Error)?.message ?? e).slice(0, 200));
       }

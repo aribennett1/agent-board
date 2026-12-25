@@ -1,6 +1,6 @@
 # Wake disposition (shadow mode)
 
-PRD "Deterministic Agent Efficiency", Workstream A (A1 pure disposition function, A2 rules, A4 durable processing). **Shadow only**: this
+PRD "Deterministic Agent Efficiency", Workstream A (A1 pure disposition function, A2 rules, A3 typed continuations, A4 durable processing). **Shadow only**: this
 changes nothing about what wakes, when, or what it says. It records, next to every wake, what deterministic rules *would* have done, so the
 rules can be measured before anything enforces them, and keeps every event that enforcement would hold back as a durable pending row.
 
@@ -31,7 +31,8 @@ Retired codes (`RETIRED_REASONS`): `reminder_bot_can_act`, `tooling_sync_failure
 | `src/disposition-state.ts` | The state adapter: reads current state from the board DB (work ledger, wake targets, dedup keys, cached PR/CI feed, drafted reviews, decision cards, authorizations, ci_diagnoses), the telemetry DB (`qa_reviews`), `CLAUDE_RUNS_DIR/<id>/result.json` + `meta.json`, and tooling-sync's state file. The payload only names the item; no fact is taken from it. Anything it cannot read becomes null / `unknown`. |
 | `src/disposition-log.ts` | Shadow logging at the choke points, the `wake_dispositions` table and its durable columns, admission lifecycle (`admitLifecycle`), `ENFORCEMENT_HOOKS` (empty). |
 | `src/disposition-queue.ts` | Durable processing (A4): claim, compare-and-set completion, retry with backoff, restart reconciliation, per-family rollback, watchdog, status. |
-| `src/config.ts` `loadDispositionModes` | The one config surface for the flags. |
+| `src/config.ts` `loadDispositionModes`, `loadContinuationMode` | The one config surface for the flags. |
+| `src/continuations.ts` | Typed continuation registry (A3, shadow): allowlist, registration at launch, revalidation and would-run recording at completion. `ab continuation`. |
 
 ## Dispositions
 
@@ -195,6 +196,133 @@ Each new `wake_dispositions` row is also one event in the telemetry `events` tab
 policy_version, event_id, work_item_id, state_version, mode, requested_mode, legacy, proc_state, generation, row_id`. Also
 `disposition.settled`, `disposition.rollback`, `disposition.overdue`. Ids, codes and versions only. `event_uid` is deterministic, so a
 re-sent event is not counted twice.
+
+## Continuations (A3, `src/continuations.ts`, shadow only)
+
+A typed continuation is what should follow a Claude job, registered when the job launches, per outcome. **This build executes nothing**: on
+completion it records what it WOULD run. `continuation_results` has `CHECK (mode = 'shadow')` and `CHECK (executed = 0)`, so no flag or
+code path in this build can record an execution.
+
+### Allowlist (`CONTINUATION_WORKFLOWS`, `REGISTRY_VERSION a3-2026-12-25.1`)
+
+Only workflows that already exist. Each one has a parameter schema (closed keys; enums or anchored patterns; no `..`), prerequisites,
+required approval and a bound it reuses. The would-run is recorded as an executable path from this table plus an argv array. It is never a
+shell string. `ab continuation workflows` prints the same table as JSON.
+
+| Workflow | Reuses | Launchers | Params | Prerequisites | Approval | Bound |
+|---|---|---|---|---|---|---|
+| `php-check` | `ops/php-check/php-check enqueue <branch> --bot B --checkout <wt> [--only f]` | claude-launch | `bot` Engineer\|QA, `only` ≤ 20 `tests/**.php` | rows-backend, worktree on branch | none (a check) | 1 |
+| `standing-push` | `ops/standing-push` (claude-launch `--then standing-push:<kind>`) | claude-launch | `kind` merge\|conflict\|test\|flaky\|coverage\|phpstan\|pint | rows-backend, PR, bot Engineer, worktree on branch, run committed, nothing uncommitted | `standing:<kind>` or an active `auth:<id>` covering the PR / branch | 1 |
+| `ci-rerun` | `ops/ci-rerun` (work ledger's bounded platform rerun) | claude-launch | `run_id` digits, `check`? | rows-backend, PR | `standing:infra` | `MAX_INFRA_RERUNS` (1) per worktree + head |
+| `pint-fix` | `ops/pint-fix` (work ledger `PINT_FIX_CMD`) | claude-launch | none | rows-backend, PR | `standing:pint` | 1 |
+| `targeted-wake` | `wakeBot` through `ops/wake-bot.mjs`, item `claude:<id>` | both | `bot` Engineer\|QA\|Planner\|Grok Bot, `reason` needs_decision\|unexpected_failure\|retryable_failure\|review_result | none | none | `MAX_DISPATCHES` (3) |
+
+There is no "relaunch the same Claude run" workflow in eric-skills, so none is listed. For a Claude job, the PRD's "retryable failure ->
+bounded retry" maps to `ci-rerun` when the failure is a CI platform failure. Otherwise it maps to `targeted-wake`. `REUSED_BOUNDS` copies
+the two ledger constants instead of importing them, because importing `src/work-ledger.ts` would create an import cycle through
+bot-wake.ts. The test asserts the copies stay equal.
+
+### Registration (at launch)
+
+Table `continuation_registrations` (board DB, `CREATE TABLE IF NOT EXISTS` on first use). Columns: `job_id` (the launch id, primary
+key), `scope` (resolved worktree), `generation`, `launcher`, `worktree`, `branch`, `expected_head`, `bot`, `repo`, `pr`, `approval_ref`,
+`approval_expires_at`, `policies` (JSON `{success, retryable_failure, needs_decision}`, each `{workflow, params}`), `decision_mappings`
+(JSON, the exact `DecisionMapping {decisionKind, version, answer, action}` shape `decideDisposition` matches, `action` allowlisted),
+`content_hash`, `registry_version`, `registered_at`.
+
+- The launcher leaves out worktree, branch, expected head (`head_before`), bot, PR, launcher and repo. Registration fills them from the
+  run's `meta.json`. If the launcher passes one of these fields and it disagrees with meta.json, the registration is refused.
+- **Generation** is per worktree: each registration on a worktree gets the next number. When a later job registers on the same worktree,
+  the earlier job's continuation becomes `stale_generation`.
+- Registering the same content again is idempotent (`already: true`). Different content for the same job is a conflict (exit 4).
+- `needs_decision` covers both "needs decision" and "unexpected failure" (PRD A3).
+
+**The call for the launchers.** Not wired yet: eric-skills is not edited here. Run it right after the launcher prints
+`{"status":"started","launch_id":...}`, and ignore a non-zero exit (the launch must never fail on this):
+
+```sh
+node /workspace/agent-board/bin/ab.mjs continuation register --job "$LAUNCH_ID" <<'JSON'
+{"policies": {
+   "success":           {"workflow": "php-check",     "params": {"bot": "Engineer"}},
+   "retryable_failure": {"workflow": "targeted-wake", "params": {"bot": "Engineer", "reason": "retryable_failure"}},
+   "needs_decision":    {"workflow": "targeted-wake", "params": {"bot": "Engineer", "reason": "needs_decision"}}},
+ "approval_ref": "standing:test"}
+JSON
+```
+
+Output: `{"ok":true,"already":false,"job_id","generation","mode":"shadow"}`. Exit 0 ok (also `{"ok":true,"skipped":"off"}` when off),
+2 invalid (`{"ok":false,"code":"invalid","errors":[...]}`, nothing written), 4 conflict. In `ops/lib/claude-run.mjs` the natural place is
+the background launch path, right after `meta.json` is written, through the existing `AB` constant. For `claude-launch --then
+standing-push:<kind>` the matching registration is `success -> standing-push {kind}` with `approval_ref standing:<kind>`; while shadow,
+`--then` keeps running it as today.
+
+### Completion (the callback)
+
+`completeContinuation` runs in two places. One is the claude-launch / claude-tool wake: `shadowFinish` in `src/disposition-log.ts`, after the
+legacy send, under its own try/catch, for any `claude_lifecycle` item `claude:<id>` that has a registration. The other is
+`ab continuation complete --job <id> [--status s] [--generation N]`. In order:
+
+1. **Outcome**, from `classifyOutcome`, which reuses the A2 claude rule (`decideDisposition`) on the same `gatherState` facts. Success
+   means status `ok`, no reported error and a reported result. **Exit code 0 alone is never success.** `dead: true` -> `retryable_failure`;
+   `blocked` -> `needs_decision`; any other failure -> `unexpected_failure` (the needs_decision slot); a missing, malformed or ambiguous
+   result -> `result_invalid`, which never completes; launch / queue / progress / stuck -> `not_terminal`, which is not recorded.
+2. **Revalidation**, against current state only, never the callback payload:
+   - Generation: the callback's own generation, and no newer registration on the worktree (`stale_generation`).
+   - Worktree: it exists, it is the run's worktree, and it is on the registered branch (`worktree_changed`).
+   - Head: the run started at `expected_head` (meta.json `head_before`), and the worktree is still at the run's `head_after` (`head_changed`).
+     HEAD is read from the worktree's git files, with no subprocess. An unreadable head gives `head_unknown`.
+   - Policy: the slot has a policy (`no_policy`), its workflow is still allowlisted for the launcher, and its params are still valid.
+   - Prerequisites (`prerequisite_failed`, with the prerequisite's name).
+   - Approval: `approval_missing`, `approval_expired` (the registered expiry passed, or the `authorizations` row is revoked or completed),
+     `approval_mismatch` (a different standing kind), `approval_out_of_scope` (the authorization does not cover this PR or branch).
+   - Bound: `retries_exhausted` (earlier would-runs of the workflow at the same worktree and head, by other jobs).
+3. **Persist, then ack.** One transaction writes `continuation_results`: `idem_key`, `job_id`, `generation`, `callback_generation`,
+   `scope`, `event_status`, `outcome`, `policy_slot`, `workflow`, `params`, `exec`, `argv`, `validation` (closed list `VALIDATIONS`),
+   `detail`, `would_run`, `would_avoid_wake`, `mode`, `requested_mode`, `executed`, `head_after`, `result_digest` (a hash of status,
+   outcome, head, commits and blocked; never the result text), `source` (`wake` / `cli`), `seen`, `at`. `ack: true` comes back only after
+   the commit. On failure it returns `ack: false`, the CLI exits 1, and the caller retries.
+4. **Idempotency.** It reuses the durable queue's key: `idemKeyOf(eventIdOf(['continuation.complete', job]), 'claude:<job>', generation)`.
+   The UNIQUE key is the atomic claim (two DB handles racing record once). After the first terminal record, any callback (duplicate, late,
+   out of order, another status, after a restart) only bumps `seen` and returns the stored record. The one exception: a stored
+   `result_invalid` is replaced once a valid result exists (`upgraded`). A stale-generation callback is recorded under its own generation's
+   key, so it never takes the current slot.
+
+`would_avoid_wake` is 1 when the would-run is valid and the workflow replaces the generic completion wake. That is every workflow except
+`targeted-wake`, which is itself a wake. It is an estimate for the shadow numbers, never measured savings.
+
+### Flags
+
+| Variable | Values | Default |
+|---|---|---|
+| `AB_CONTINUATIONS` | `off` = nothing registered or recorded (both entry points return at once). Any other value, `enforce` included, is `shadow`; `requested_mode` keeps what was asked. | `shadow` |
+| file `continuations.off` next to the board DB | present = off, in every process | absent |
+| `AB_DISPOSITION=off` / `disposition.off` | the disposition kill switch also turns continuations off; `AB_DISPOSITION_CLAUDE_LIFECYCLE=off` skips the wake hook (the family is not logged) | on |
+
+There is no enforce mode, and no flag added here can run a continuation.
+
+### Telemetry
+
+`source 'disposition'`: `continuation.registered` (meta: job_id, generation, registry_version, slots, workflows, mode) and
+`continuation.evaluated` (outcome = validation; metrics `would_run`, `would_avoid_wake`, `value_kind 'estimated'`; meta: job_id,
+generation, outcome, slot, workflow, validation, mode, requested_mode, registry_version, source). These carry ids and codes only, never
+params, prompts or result text.
+
+### Rollback
+
+`touch /workspace/agent-board-data/continuations.off`, or `AB_CONTINUATIONS=off` for one process. Nothing routes on these tables, so they
+can stay, or be dropped (`DROP TABLE continuation_registrations; DROP TABLE continuation_results`) and be recreated empty on next use.
+Reverting the commit is also safe: the only runtime caller is the one guarded line in `shadowFinish`.
+
+### Limits
+
+- Launchers do not call `register` yet (eric-skills is not edited here), so production records nothing until they do. A run that ends
+  before it is registered has no continuation (legacy wake, as always).
+- `registeredDecisionMappings` returns the registered mappings but is not wired into the shadow policy (`DEFAULT_POLICY` keeps none), so
+  decision-answer rows are unchanged.
+- Head checks read the local worktree's git files, not GitHub. The PR head on the remote is the CI / PR rules' job (A2).
+- standing-push's "tests-only kinds may only change tests/" check needs a git diff. It is not repeated here; claude-launch and
+  standing-push still enforce it.
+- The bound counts would-runs recorded here. It cannot see reruns the work ledger itself made.
 
 ## Safety
 
