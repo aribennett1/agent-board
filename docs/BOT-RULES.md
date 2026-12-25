@@ -84,7 +84,9 @@ Three channels, enforced by the board: a card is for a decision or action Eric m
 
 `ab reply <item> "text"` appends to that item's thread. `<item>` is a wake item key, a bare ticket key (`ROWS-1234` → `ticket:ROWS-1234`), a bare card id (→ `decision:<id>`), or a PR shorthand (`repo#N` or `#N`) for a PR already on the board. Unknown `kind:` prefixes are refused.
 
-Optional: `--image`, `--video`, `--svg`, `--question` with at least two `--option`s and `--context` (700 characters or fewer), `--status working|done|passed:assistant|passed:ops|waiting:<who>`, or `--at <iso>` to replace an existing reply's text. `--progress "one short line"` (90 characters or fewer) sets what the Where it's up to column shows.
+Optional: `--bot <name>` (who wrote it), `--image`, `--video`, `--svg`, `--question` with at least two `--option`s and `--context` (700 characters or fewer), `--status working|done|passed:assistant|passed:ops|waiting:<who>`, or `--at <iso>` to replace an existing reply's text. `--progress "one short line"` (90 characters or fewer) sets what the Where it's up to column shows. `--alt "text"` is the alt text of the `--image` or `--svg`.
+
+With a `--question` only: `--suggestion "text"` shows under it as what you suggest; `--supersedes <question-id,...>` marks those earlier questions on the item as replaced by this one; `--post-text "text"` with `--answers-comment '<json>'` (or `-` for stdin) makes it a GitHub post card for a reply in that comment's thread, the same post_text / answers_comment as on `ab raise` (no option may start with "Post"); `--no-post-text` sets post_text to null instead (a 👍 or no-text approval).
 
 On a card Eric already answered, a reply must carry `--status` (else refused, rule `reply_needs_status`) unless it asks a `--question`. `--status waiting:eric` puts that card back on his turn (Home and In flight) until he answers again, and is refused (rule `waiting_card_hidden`) when the card still would not be on his Home (stale SHA, settled, his note with you); with a `--question` it does not reopen the card, the question alone is his turn.
 
