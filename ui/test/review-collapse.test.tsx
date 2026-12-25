@@ -31,7 +31,7 @@ describe("review comment chevrons", () => {
     const skipped = document.querySelector('[data-comment-id="c1"]')!;
     expect(skipped.textContent).toMatch(/high.*app\/A\.php:141.*Default is not built.*Skipped/);
     // The chevron and the copy button of the comment's id.
-    expect([...skipped.querySelectorAll("button")].map((b) => b.getAttribute("aria-label"))).toEqual([expect.stringMatching(/^Expand /), "Copy card ID c1"]);
+    expect([...skipped.querySelectorAll("button")].map((b) => b.getAttribute("aria-label"))).toEqual([expect.stringMatching(/^Expand /), "Copy card ID rows-backend#2019:c1"]);
   });
 
   it("an expanded skipped comment has no answer boxes", () => {

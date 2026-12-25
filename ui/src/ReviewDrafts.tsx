@@ -113,7 +113,9 @@ function CommentCard({
     <CardShell
       id={`review:${reviewKey(draft, comment.id)}`}
       collapseKey={`review:${reviewKey(draft, comment.id)}`}
-      cardId={comment.id}
+      // The id he pastes to a bot is the board's own key for the row, "repo#pr:id": a bare "c1" repeats across PRs
+      // (Eric, Dec 25 2026: "Have the PR be part of the link when copied.").
+      cardId={reviewKey(draft, comment.id)}
       className={`review-comment ${status}`}
       data-comment-id={comment.id}
       label={`comment on ${where}`}

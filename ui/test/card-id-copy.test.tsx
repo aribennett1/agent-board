@@ -128,19 +128,36 @@ describe("the other shell kinds", () => {
     expect(idOf(document.querySelector('[data-note-id="grok-a"] .card-shell-head')!)).toEqual(["grok-a"]);
   });
 
-  it("a review comment card shows the comment's own id, collapsed or not", () => {
-    const draft = {
-      repo: "r",
-      pr: 1,
+  // Eric, Dec 25 2026: "Have the PR be part of the link when copied." The id is the board's "repo#pr:id" key for the row,
+  // which `ab review-status <repo>#<pr> <comment-id>` resolves straight back to the comment.
+  const reviewDraft = (pr: number) =>
+    ({
+      repo: "rows-backend",
+      pr,
       verdict: "ok",
       comments: [
         { id: "a", severity: "low", title: "Typo", path: "a.ts", line: 1, body: "SETTLED", status: "posted" },
-        { id: "b", severity: "high", title: "Bug", path: "b.ts", line: 2, body: "OPEN", status: "pending" },
+        { id: "c1", severity: "high", title: "Bug", path: "b.ts", line: 2, body: "OPEN", status: "pending" },
       ],
-    } as ReviewDraft;
-    render(<ReviewDrafts draft={draft} locals={{}} onReview={vi.fn(async () => true)} />);
-    expect(idOf(document.querySelector('[data-comment-id="a"] .card-shell-head')!)).toEqual(["a"]);
-    expect(idOf(document.querySelector('[data-comment-id="b"] .card-shell-head')!)).toEqual(["b"]);
+    }) as ReviewDraft;
+
+  it("a review comment card shows its repo#pr:id, collapsed or not", () => {
+    render(<ReviewDrafts draft={reviewDraft(2718)} locals={{}} onReview={vi.fn(async () => true)} />);
+    expect(idOf(document.querySelector('[data-comment-id="a"] .card-shell-head')!)).toEqual(["rows-backend#2718:a"]);
+    expect(idOf(document.querySelector('[data-comment-id="c1"] .card-shell-head')!)).toEqual(["rows-backend#2718:c1"]);
+  });
+
+  it("copying a review comment's id copies repo#pr:id, so the same comment id on two PRs copies two different ids", async () => {
+    render(
+      <>
+        <ReviewDrafts draft={reviewDraft(2718)} locals={{}} onReview={vi.fn(async () => true)} />
+        <ReviewDrafts draft={reviewDraft(2719)} locals={{}} onReview={vi.fn(async () => true)} />
+      </>,
+    );
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Copy card ID rows-backend#2718:c1" })));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Copy card ID rows-backend#2719:c1" })));
+    expect(writeText.mock.calls).toEqual([["rows-backend#2718:c1"], ["rows-backend#2719:c1"]]);
+    expect(screen.queryByRole("button", { name: "Copy card ID c1" })).toBeNull();
   });
 
   it("Home: a topic card around its decision shows the decision's id once, with no board prefix", () => {
