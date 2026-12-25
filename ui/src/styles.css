@@ -4079,21 +4079,65 @@ a.wb-car:hover { background: color-mix(in srgb, var(--car) 24%, transparent); }
   flex: 1;
   min-height: 0;
 }
+/* Popped out (Eric, Dec 25 2026: "put the buttons under the text field and have the text field occupy the entire
+   area"): every box is a column. The field fills the panel's width and all the height between the header and one
+   button row at the bottom, right-aligned. Docked boxes are untouched: .popout-actions is display: contents there,
+   so the buttons it wraps stay in the card's row exactly as before. */
+.popout-actions {
+  display: contents;
+}
 .popout-holder.is-popped > * {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  flex: 1 1 auto;
+  min-height: 0;
+  gap: 8px;
   margin: 0;
   max-width: none;
   width: 100%;
+  box-sizing: border-box;
+}
+/* Labels, status and error lines keep their own height; only the field (and the boxes around it) grow. */
+.popout-holder.is-popped > * > * {
+  flex: none;
+}
+.popout-holder.is-popped .draft-box {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.popout-holder.is-popped .draft-box > * {
+  flex: none;
+}
+.popout-holder.is-popped .popout-actions,
+.popout-holder.is-popped .composer-actions,
+.popout-holder.is-popped .note-actions,
+.popout-holder.is-popped .draft-actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin: 0;
 }
 .popout-holder.is-popped .mic-wrap,
 .popout-holder.is-popped .mic-wrap.inline {
   display: flex;
-  flex: 1;
+  flex-direction: column;
+  flex: 1 1 auto;
   max-width: none;
   min-width: 0;
+  min-height: 0;
+  width: 100%;
 }
 .popout-holder.is-popped textarea {
+  flex: 1 0 auto;
   width: 100%;
   max-width: none;
+  min-width: 0;
   min-height: 72px;
   max-height: none !important;
   resize: none;

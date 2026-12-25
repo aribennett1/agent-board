@@ -239,8 +239,10 @@ function TicketNote({ t, note }: { t: Ticket; note?: PlannerNote }) {
     <PopOutBox>
     <form className="ticket-note" onSubmit={(e) => { e.preventDefault(); send(); }}>
       <GrowingTextarea className="composer-input" rows={1} value={text} onChange={setText} onSubmit={send} aria-label={`Note to Planner about ${t.id}`} placeholder="Tell Planner about this ticket" />
-      <button type="submit" className="btn" disabled={!canSend}>Send</button>
-      {status && <span className={`msg-status ${rec?.status ?? "delivered"}`} aria-live="polite">{status}</span>}
+      <div className="popout-actions">
+        <button type="submit" className="btn" disabled={!canSend}>Send</button>
+        {status && <span className={`msg-status ${rec?.status ?? "delivered"}`} aria-live="polite">{status}</span>}
+      </div>
     </form>
     </PopOutBox>
   );

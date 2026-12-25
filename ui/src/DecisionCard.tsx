@@ -525,10 +525,13 @@ export function DecisionCard({
             aria-label="Your own answer"
             placeholder="None of these? Write your own answer"
           />
-          <button type="submit" className="btn" disabled={!custom}>
-            {sendLabel}
-          </button>
-          {enableSendTo && <RecipientPicker value={to} onChange={setRecipient} />}
+          {/* display: contents on the card (same row as before); the button row under the field when popped out. */}
+          <div className="popout-actions">
+            <button type="submit" className="btn" disabled={!custom}>
+              {sendLabel}
+            </button>
+            {enableSendTo && <RecipientPicker value={to} onChange={setRecipient} />}
+          </div>
         </form>
         </PopOutBox>
       )}

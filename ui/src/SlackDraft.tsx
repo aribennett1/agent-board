@@ -87,9 +87,11 @@ export function SlackDraftBlock({
           aria-label={`Tell ${bot} what to change`}
           placeholder={`Tell ${bot} what to change`}
         />
-        <button type="submit" className="btn" disabled={!note.trim()}>
-          {`Send to ${bot}`}
-        </button>
+        <div className="popout-actions">
+          <button type="submit" className="btn" disabled={!note.trim()}>
+            {`Send to ${bot}`}
+          </button>
+        </div>
       </form>
       </PopOutBox>
     </div>
