@@ -13,6 +13,7 @@
     "start": "node --env-file-if-exists=.env src/server.ts",
     "build": "npm --prefix ui run build",
     "setup": "npm ci && npm ci --prefix ui && npm run build",
+    "replay:disposition": "node scripts/disposition-replay.mjs",
     "prune": "node --env-file-if-exists=.env bin/ab.mjs prune"
   },
   "dependencies": {
