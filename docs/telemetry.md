@@ -272,6 +272,84 @@ Rows in the same `events` table (exported hourly and snapshotted like every othe
 Time lost to infrastructure = sum of `php_check.result.metrics.infra_lost_ms` + `php_check.recovery.duration_ms` + `claude_code.env_preflight.duration_ms` where blocked. The board's WorkBox shows a **Blocked** stage (purple, in the shared legend) from claude-launch's `blocked-<worktree>.json` and `result.json.blocked` (src/live-work.ts blockedItems), ticket-only work included.
 Not observable: why an `unknown_failure` exited nonzero (by design it is not guessed; the full log is kept); Claude's own reasoning about a failure.
 
+## Wake dispositions (PRD "Deterministic Agent Efficiency" section 5, Workstream A)
+
+What the deterministic wake rules (docs/disposition.md) decided, and what that would have saved. All of it is in the existing `events`
+table (`source = 'disposition'`). No new table or store, and no schema bump. The hourly export already carries every `events` column, so
+these fields reach `backups/telemetry/hourly/` without an eric-skills change (`test/disposition-telemetry.test.ts` runs the real exporter
+into a temp dir to prove it). Code: `src/disposition-telemetry.ts`, called from `src/disposition-log.ts` and `src/disposition-queue.ts`.
+Every write happens after the legacy send has returned and catches its own errors. An unwritable telemetry DB changes no wake (tested).
+Session, packet and rotation telemetry belong to Workstream B and are not covered here.
+
+| Kind | One per | Fields |
+| --- | --- | --- |
+| `wake.disposition` | new `wake_dispositions` row (board DB): one logical event (wake item) at one state | `outcome` = disposition (`SUPPRESS` / `EXECUTE` / `DEFER` / `ESCALATE`); `trigger` = wake task; `pr`, `ticket`, `sha`, `bot`; `correlation_id` = event id. `meta`: `family`, `reason`, `policy_version`, `event_id`, `work_item_id`, `state_version`, `generation`, `mode` (`shadow` / `enforced`), `requested_mode`, `legacy` (what the legacy path did), `proc_state`, `row_id`, `count_key` (idempotency key), `continuation_outcome` (always null here; see `disposition.continuation`), `wake_id` + `wake_id_attribution`, `deliverable_key` (ticket, else PR: the same key as `turn_attribution.deliverable_key`), `route_failure`, `avoided_basis`. `metrics`: `avoids_wake` (the rule's verdict), `woke` (the legacy path delivered; absent while a burst holds it), `would_avoid` (item level), `counted` |
+| `disposition.wake` | wake attempt that wrote at least one new row, and each held-wake settlement (`meta.held_settlement`) | `outcome` `would_avoid` / `would_wake` / `not_woken` / `held`; `correlation_id` = `wake:<wake_id>` (the same id the flow `wake.delivered` event uses). `metrics`: `items`, `items_counted`, `items_would_avoid`, `woke`, **`avoided_wakes_est`**. `meta`: `wake_id`, `legacy`, `mode`, `avoided_basis`, `policy_version`, `families`, `event_ids` |
+| `disposition.continuation` | (row, continuation outcome) | `outcome` = the continuation outcome; `meta.workflow` (allow-listed workflow id), `family`, `reason`, `policy_version`, `event_id`, `work_item_id`, `row_id`, `count_key`. Written by `setContinuationOutcome` |
+| `disposition.failure` | failure | `outcome`: `log_failed` (a shadow row could not be written), `process_error` (one failed processing attempt, retried), `claim_interrupted` (a claim expired before completion, so the process died; reconciled), `retries_exhausted` (row `failed`). `metrics.attempt`; `meta.ref`, `family`, `row_id`, `error_kind` (code or class name, never the message) |
+| `disposition.settled`, `disposition.rollback`, `disposition.overdue` | (existing, docs/disposition.md) | queue side effects, family rollbacks, watchdog findings |
+
+**Definitions.**
+- **Avoided wake:** the legacy path really woke a bot (`woke = 1`) and the rules would have avoided *every* item that wake carried. Items
+  the legacy path cut before sending (`not_ready`, `handled:*`, `unprovable_key`) do not count. A wake whose items are all duplicates
+  (below) counts 0. A held (burst) wake has no estimate at admission (`outcome = 'held'`); its settlement event carries it once.
+- **Route failure:** the legacy outcome `not_sent` (the webhook refused), `error` or `unprovable_key`. Read it from `wake.disposition`
+  `meta.route_failure`.
+- **Checkpoint failure:** Workstream A has no checkpoints; its equivalents are the `disposition.failure` kinds above. Checkpoint and
+  rotation failures belong to Workstream B.
+- **Continuation outcome:** nullable until the continuation registry (PRD A3) records one with
+  `setContinuationOutcome(db, { eventId, workItemId?, outcome, workflow?, at })`. It stores `continuation_outcome`,
+  `continuation_workflow` and `continuation_at` on the `wake_dispositions` row(s); these are additive columns, and old rows read NULL. It
+  then writes one `disposition.continuation` event per row. `outcome` and `workflow` must be short lower-case tokens, never free text.
+  Suggested outcomes are in `CONTINUATION_OUTCOMES`. Duplicate rows are never set.
+
+**Dedup rule** (the same one docs/disposition.md uses for rows: the same event and state is counted once).
+- **Item level.** `wake_dispositions` is unique on (event id, state version, task), so a re-sent event at the same state adds no row and no
+  event (`seen` counts the repeat), and the `event_uid` is that key. The same event at a *new* state (same idempotency key = event × work
+  item × generation) is a `duplicate` row with `metrics.counted = 0`. Count items with `sum(counted)`, never `count(*)`.
+- **Wake level.** Avoided wakes come only from `disposition.wake.metrics.avoided_wakes_est`. Never add the item-level `would_avoid` to it,
+  and never add both: a wake of three avoidable items is one avoided wake.
+- **Overlapping kinds.** Never sum across event kinds. `disposition.settled` (a deferred row reached its deadline in shadow),
+  `disposition.overdue` (watchdog) and `disposition.failure` describe the same rows from different angles. `retries_exhausted` can appear
+  both as a failure and as an overdue finding.
+- **Turns and cost.** A turn tree is counted once however many wakes point at it (`DISTINCT root_turn_id`).
+
+**Estimated vs measured.**
+- **Shadow mode.** Nothing is enforced, so every avoided count is an estimate. Those events carry `value_kind = 'estimated'` and
+  `meta.avoided_basis = 'estimated'`, and `mode = 'shadow'`. `enforced` / `measured` are reserved for the first enforcement hook (none
+  exists yet; docs/disposition.md).
+- **Measured cost** is never estimated here. It is the existing provider-reported `turn_attribution.cost_cents` (Cursor chargedCents, not
+  the bill) of the turn trees a disposition wake started. The join is `turn_attribution.wake_id` = `disposition.wake.meta.wake_id`, then
+  `turn_trees`.
+- **Estimated avoided cost** is the same measured cost, restricted to wakes with `avoided_wakes_est = 1`. It is labelled `estimated`
+  because it assumes the turn would not have run.
+- **Claude Code** cost (`claude_cost_usd`, Claude Code's own estimate) is always a separate row, never added to Cursor cents. The two
+  bills are different datasets.
+
+**Correlation.**
+- **`wake_id`.** The `wake_outbox` row of the same task, bot and timestamp. It is recorded only when exactly one row matches
+  (`wake_id_attribution = 'correlated'`), else null, never guessed. Answers forwarded from the UI and task notifications have no outbox row
+  and stay null; report row `wakes_without_wake_id` gives the coverage.
+- **Turn and provider cost.** `turn_attribution.wake_id` (then `cost_cents`, `steps`, `tokens`).
+- **Deliverable.** `meta.deliverable_key` = `turn_attribution.deliverable_key`.
+- **Work item.** `meta.work_item_id` = the ledger and flow `correlation_id` for `ci:` / `conflict:` items.
+- **Claude run.** The work item `claude:<launch_id>`.
+
+**Query.**
+- **Report.** `node bin/telemetry-report.mjs disposition-telemetry --days 7` (`sql/reports/54-disposition-telemetry.sql`). It returns one
+  row per `metric` + `key`, with `n` and a `basis`: `counted_once`, `estimated`, `measured`, `provider_reported`, `claude_estimate` or
+  `coverage`. Metrics: `dispositions`, `duplicate_rows`, `items_would_avoid`, `route_failures`, `wakes_seen`, `avoided_wakes`,
+  `wakes_without_wake_id`, `avoided_turns`, `est_avoided_cost_cents`, `est_avoided_claude_usd`, `woken_turns`, `woken_cost_cents`,
+  `woken_claude_usd`, `continuations` and `failures`.
+- **One event's history.** `SELECT * FROM events WHERE source = 'disposition' AND (correlation_id = '<event id>' OR json_extract(meta, '$.event_id') = '<event id>') ORDER BY occurred_at`.
+- **One wake end to end.** `SELECT * FROM events WHERE correlation_id = 'wake:<id>'` (flow delivery plus disposition summary), then
+  `SELECT * FROM turn_attribution WHERE wake_id = <id>`.
+- **Offline.** From the hourly export, the same SQL works on a DB restored with `telemetry-export.js restore`.
+
+**Never exported:** prompts, payload or message text, labels, links, code, transcripts or secrets. Only ids, codes, versions, counts and
+times are written (secret- and body-exclusion tests cover the wake payload, item labels and links, continuation input and error messages),
+and the exporter's own secret scan runs on every hour file.
+
 ## What is instrumented where
 
 | Boundary | Where | Events |

@@ -9,7 +9,7 @@ import { loadDispositionModes, type DispositionMode, type DispositionModes } fro
 import { decideDisposition, DEFAULT_POLICY, familyOf, generationOf, idemKeyOf, isStaleGeneration, type Disposition, type DispositionPolicy, type Family, type Generation } from './disposition.ts';
 import { eventOf, gatherState, type DispositionReads, type EventItem, type GatherExtra, type PreSnapshot } from './disposition-state.ts';
 import { tx } from './board.ts';
-import { emit } from './telemetry.ts';
+import { emitDispositionFailure, emitDispositionRow, emitWakeSummary, ensureDispositionTelemetryColumns, wakeIdFor, type WakeRow } from './disposition-telemetry.ts';
 import { continuationShadowFromWake } from './continuations.ts';
 
 /**
@@ -58,6 +58,7 @@ export function ensureDispositionLog(db: DatabaseSync): void {
   }
   db.exec(`CREATE INDEX IF NOT EXISTS wake_dispositions_proc ON wake_dispositions (proc_state, next_try_at) WHERE proc_state IN ('pending', 'claimed', 'legacy_redeliver');
   CREATE INDEX IF NOT EXISTS wake_dispositions_idem ON wake_dispositions (idem_key);`);
+  ensureDispositionTelemetryColumns(db); // continuation outcome (PRD 5), src/disposition-telemetry.ts
 }
 
 function ensureBaseTable(db: DatabaseSync): void {
@@ -132,6 +133,8 @@ export function shadowFinish(p: Pending | null, legacy: LegacyTrace, woke: boole
     const bot = String(legacy.bot ?? input.bot ?? '').toLowerCase() || 'unknown';
     const items: (EventItem | null)[] = input.items.length ? input.items : [null];
     const out: Disposition[] = [];
+    const wakeId = wakeIdFor(db, { task: input.task, bot, at: input.at }); // after the legacy send returned: correlation only (PRD 5)
+    const wakeRows: WakeRow[] = [];
     const ins = db.prepare(`INSERT INTO wake_dispositions (event_id, work_item_id, family, disposition, reason, policy_version, state_version, dep_version, mode, requested_mode,
       woke, legacy, avoids_wake, would_avoid, defer_until, action, unknown, bot, task, event, pr, at,
       idem_key, generation, item_kind, sha, ev_status, proc_state, next_try_at, deadline, resolution, resolved_at)
@@ -161,14 +164,21 @@ export function shadowFinish(p: Pending | null, legacy: LegacyTrace, woke: boole
           return { r, life };
         });
         // Telemetry (PRD section 5): one event per NEW row, after the commit, into the telemetry events table the hourly export carries.
-        if (res.r && res.r.seen === 1) emitDisposition({ id: res.r.id, d, requested, woke: w, legacy: itemOutcome ?? legacy.outcome, bot, task: input.task, pr: item?.pr ?? null, sha: ev.sha, at: input.at, procState: res.life.proc_state, generation });
+        if (res.r && res.r.seen === 1) emitDispositionRow({ id: res.r.id, eventId: d.eventId, workItemId: d.workItemId, family: d.family, disposition: d.disposition, reason: d.reason,
+          policyVersion: d.policyVersion, stateVersion: d.stateVersion, mode: 'shadow', requested, woke: w, avoidsWake: d.avoidsWake, legacy: itemOutcome ?? legacy.outcome,
+          procState: res.life.proc_state, generation, idemKey: idem, wakeId, pr: item?.pr ?? null, task: input.task, bot, sha: ev.sha, at: input.at });
+        // Items the legacy send carried (not cut before it) decide whether the wake itself would have been avoided.
+        if (res.r && !itemOutcome) wakeRows.push({ eventId: d.eventId, family: d.family, avoidsWake: d.avoidsWake, procState: res.life.proc_state, isNew: res.r.seen === 1 });
         out.push(d);
         // PRD A3 (shadow): a Claude run's wake also records what its registered continuation WOULD run. After the legacy send, own try/catch.
         if (d.family === 'claude_lifecycle') continuationShadowFromWake(db, { workItemId: d.workItemId, status: ev.status, at: input.at });
       } catch (e) {
         console.error('disposition shadow: one event not logged (wake unaffected): ' + String((e as Error)?.message ?? e).slice(0, 200));
+        emitDispositionFailure({ kind: 'log_failed', at: input.at, ref: `${input.task}:${bot}:${input.at}:${item?.key ?? ''}`, task: input.task, bot, error: e });
       }
     }
+    // The wake-level avoided-wake estimate (PRD 5): one event per wake attempt that wrote a new row; held wakes get theirs when settled.
+    emitWakeSummary({ task: input.task, bot, at: input.at, wakeId, legacy: legacy.outcome, woke: ok(woke), rows: wakeRows, policyVersion: out[0]?.policyVersion ?? null });
     return out;
   } catch (e) {
     console.error('disposition shadow: finish failed (wake unaffected): ' + String((e as Error)?.message ?? e).slice(0, 200));
@@ -193,8 +203,17 @@ export function settleHeldDispositions(db: DatabaseSync, bot: string, itemKeys: 
   try {
     if (!itemKeys.length || !dispositionSeams.modes().enabled) return;
     ensureDispositionLog(db);
-    const up = db.prepare("UPDATE wake_dispositions SET woke = ?, would_avoid = CASE WHEN ? = 1 THEN avoids_wake ELSE 0 END, legacy = legacy || ? WHERE bot = ? AND work_item_id = ? AND woke IS NULL AND legacy = 'held' AND at <= ?");
-    for (const k of new Set(itemKeys)) up.run(woke ? 1 : 0, woke ? 1 : 0, woke ? ':sent' : ':dropped', bot.toLowerCase(), k, at);
+    const up = db.prepare("UPDATE wake_dispositions SET woke = ?, would_avoid = CASE WHEN ? = 1 THEN avoids_wake ELSE 0 END, legacy = legacy || ? WHERE bot = ? AND work_item_id = ? AND woke IS NULL AND legacy = 'held' AND at <= ? RETURNING event_id, family, avoids_wake, proc_state, policy_version");
+    const settled: WakeRow[] = [];
+    let policyVersion: string | null = null;
+    for (const k of new Set(itemKeys)) {
+      for (const r of up.all(woke ? 1 : 0, woke ? 1 : 0, woke ? ':sent' : ':dropped', bot.toLowerCase(), k, at) as Record<string, any>[]) {
+        settled.push({ eventId: String(r.event_id), family: String(r.family), avoidsWake: r.avoids_wake === 1, procState: String(r.proc_state ?? 'done'), isNew: true });
+        policyVersion = r.policy_version ?? policyVersion;
+      }
+    }
+    // The held wake's own estimate, now that its outcome is known (its admission summary carried none, so nothing is counted twice).
+    emitWakeSummary({ task: 'held', bot: bot.toLowerCase(), at, wakeId: null, legacy: woke ? 'held:sent' : 'held:dropped', woke: woke ? 1 : 0, rows: settled, held: true, policyVersion });
   } catch (e) {
     console.error('disposition shadow: could not settle held rows (wake unaffected): ' + String((e as Error)?.message ?? e).slice(0, 200));
   }
@@ -252,17 +271,4 @@ function supersedeOlder(db: DatabaseSync, a: { bot: string; family: string; work
     .all(a.bot, a.workItemId, a.family, a.keepId) as { id: number; generation: string }[];
   const up = db.prepare("UPDATE wake_dispositions SET proc_state = 'superseded', resolution = ?, resolved_at = ?, claim_token = NULL, claim_until = NULL, state_seq = state_seq + 1 WHERE id = ? AND proc_state IN ('pending', 'claimed')");
   for (const r of rows) if (isStaleGeneration({ event: r.generation, current: a.current })) up.run('superseded_by:' + a.keepId, a.at, r.id);
-}
-
-/** One telemetry event per new disposition row (source 'disposition'): ids, codes, versions and outcomes only. Never throws. */
-function emitDisposition(a: { id: number; d: Disposition; requested: DispositionMode; woke: number | null; legacy: string; bot: string; task: string; pr: string | null; sha: string | null; at: string; procState: ProcState; generation: string | null }): void {
-  try {
-    emit({
-      event_uid: `disposition:${a.d.eventId}:${a.d.stateVersion}:${a.task}`, occurred_at: a.at, source: 'disposition', kind: 'wake.disposition', outcome: a.d.disposition,
-      bot: a.bot, trigger: a.task, pr: a.pr, sha: a.sha, correlation_id: a.d.eventId, value_kind: 'estimated',
-      metrics: { avoids_wake: a.d.avoidsWake ? 1 : 0, ...(a.woke === null ? {} : { woke: a.woke, would_avoid: a.d.avoidsWake && a.woke === 1 ? 1 : 0 }) },
-      meta: { family: a.d.family, disposition: a.d.disposition, reason: a.d.reason, policy_version: a.d.policyVersion, event_id: a.d.eventId, work_item_id: a.d.workItemId,
-        state_version: a.d.stateVersion, mode: 'shadow', requested_mode: a.requested, legacy: a.legacy, proc_state: a.procState, generation: a.generation, row_id: a.id },
-    });
-  } catch { /* telemetry never affects a wake */ }
 }

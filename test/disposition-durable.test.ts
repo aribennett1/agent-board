@@ -363,14 +363,14 @@ test('telemetry: each new disposition row is one event in the telemetry DB (ids,
     e.callback({ sha: A, at: at(1) }); // same event, same state: no second event
     closeTelemetry();
     const t = new DatabaseSync(join(e.dir, 'telemetry.db'));
-    const ev = t.prepare("SELECT kind, outcome, bot, trigger, value_kind, meta, metrics FROM events WHERE source = 'disposition'").all() as Json[];
+    const ev = t.prepare("SELECT kind, outcome, bot, trigger, value_kind, meta, metrics FROM events WHERE source = 'disposition' AND kind = 'wake.disposition'").all() as Json[];
     t.close();
     assert.equal(ev.length, 1);
     const meta = JSON.parse(ev[0].meta);
     assert.deepEqual([ev[0].kind, ev[0].outcome, ev[0].trigger, ev[0].value_kind], ['wake.disposition', 'DEFER', 'ci-wait', 'estimated']);
     assert.deepEqual([meta.family, meta.reason, meta.mode, meta.proc_state, meta.generation], ['ci', 'ci_pending', 'shadow', 'pending', A]);
     assert.match(meta.policy_version, /^a2-/);
-    assert.deepEqual(JSON.parse(ev[0].metrics), { avoids_wake: 1, woke: 1, would_avoid: 1 });
+    assert.deepEqual(JSON.parse(ev[0].metrics), { avoids_wake: 1, woke: 1, would_avoid: 1, counted: 1 });
   } finally {
     closeTelemetry();
     if (prev === undefined) delete process.env.TELEMETRY_DB; else process.env.TELEMETRY_DB = prev;

@@ -195,7 +195,9 @@ Each new `wake_dispositions` row is also one event in the telemetry `events` tab
 `value_kind 'estimated'`, metrics `avoids_wake`, `woke`, `would_avoid` (an estimate, never measured cost), meta `family, reason,
 policy_version, event_id, work_item_id, state_version, mode, requested_mode, legacy, proc_state, generation, row_id`. Also
 `disposition.settled`, `disposition.rollback`, `disposition.overdue`. Ids, codes and versions only. `event_uid` is deterministic, so a
-re-sent event is not counted twice.
+re-sent event is not counted twice. The full field list is in docs/telemetry.md "Wake dispositions". It also covers the wake-level
+avoided-wake estimate (`disposition.wake`), the `wake_id` / turn / cost / deliverable correlation, continuation outcomes
+(`setContinuationOutcome`) and `disposition.failure`, along with the dedup rule and report `disposition-telemetry`.
 
 ## Continuations (A3, `src/continuations.ts`, shadow only)
 
