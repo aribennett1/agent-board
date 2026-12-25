@@ -1,5 +1,7 @@
+import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { AUTHORS, type Author } from './db.ts';
+import { FAMILIES } from './disposition.ts';
 
 export type ServerConfig = { dbPath: string; port: number; githubWebhookSecret: string | null; webhook: WebhookConfig | null; timeZone: string };
 
@@ -89,7 +91,39 @@ export function loadAttentionConfig(env: Env = process.env): AttentionConfig {
   };
 }
 
-export type PlannerGlanceConfig = { routedFile: string; plansDir: string; openTicketsFile: string };
+const DISPOSITION_FAMILIES = FAMILIES;
+export type DispositionMode = 'off' | 'shadow' | 'enforce';
+export type DispositionModes = { /** false = AB_DISPOSITION=off: the kill switch, legacy routing only and no disposition rows. */ enabled: boolean; families: Record<(typeof DISPOSITION_FAMILIES)[number], DispositionMode> };
+
+/**
+ * Wake disposition modes (docs/disposition.md), the one config surface. Global kill switch (nothing computed or logged, legacy only):
+ * AB_DISPOSITION=off, or the file `disposition.off` next to the board DB (AB_DISPOSITION_KILL_FILE overrides the path), which also reaches the
+ * ops scripts that wake through ops/wake-bot.mjs in their own processes. AB_DISPOSITION_<FAMILY>=off|shadow|enforce per family (e.g.
+ * AB_DISPOSITION_CI); every family defaults to shadow and an unknown value is shadow, never enforce. `enforce` is inert until that family has an
+ * enforcement hook (src/disposition-log.ts ENFORCEMENT_HOOKS, empty today): it still logs as shadow.
+ * @example
+ * ```ts
+ * import { loadDispositionModes } from './config.ts';
+ * const m = loadDispositionModes({ AGENT_BOARD_DB: '/nonexistent/board.db' });
+ * assert.equal(m.enabled, true);
+ * assert.equal(m.families.ci, 'shadow');
+ * assert.equal(loadDispositionModes({ AB_DISPOSITION_CI: 'off' }).families.ci, 'off');
+ * assert.equal(loadDispositionModes({ AB_DISPOSITION_CI: 'bogus' }).families.ci, 'shadow');
+ * assert.equal(loadDispositionModes({ AB_DISPOSITION: 'off' }).enabled, false);
+ * assert.equal(loadDispositionModes({ AB_DISPOSITION_KILL_FILE: process.execPath }).enabled, false);
+ * ```
+ */
+export function loadDispositionModes(env: Env = process.env): DispositionModes {
+  const mode = (v: string | undefined): DispositionMode => { const s = v?.trim().toLowerCase(); return s === 'off' || s === 'enforce' ? s : 'shadow'; };
+  const families = Object.fromEntries(DISPOSITION_FAMILIES.map((f) => [f, mode(env[`AB_DISPOSITION_${f.toUpperCase()}`])])) as DispositionModes['families'];
+  let killed = false;
+  // With no AGENT_BOARD_DB (an ops script), the live data dir: ops/wake-bot.mjs opens the live board.db by the same default.
+  const db = env.AGENT_BOARD_DB?.trim();
+  try { killed = existsSync(env.AB_DISPOSITION_KILL_FILE?.trim() || join(db ? dirname(resolve(db)) : '/workspace/agent-board-data', 'disposition.off')); } catch { /* unreadable: not killed */ }
+  return { enabled: env.AB_DISPOSITION?.trim().toLowerCase() !== 'off' && !killed, families };
+}
+
+export type PlannerGlanceConfig ={ routedFile: string; plansDir: string; openTicketsFile: string };
 
 /** Planner ticket glance: the planner-routed file and open-tickets.json (defaults next to the db) and the plans dir (default /workspace/plans). */
 export function loadPlannerGlanceConfig(env: Env = process.env, dbPath = loadDbPath(env)): PlannerGlanceConfig {

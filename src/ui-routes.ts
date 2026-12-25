@@ -24,6 +24,7 @@ import { alertNoWakeLink } from './wake-alert.ts';
 import { slimPayload } from './context.ts';
 import { itemOfEvent, wakeOf, withWake } from './wake-kind.ts';
 import { trackActWake } from './bot-wake.ts';
+import { shadowBegin, shadowFinish, type LegacyTrace } from './disposition-log.ts';
 import { hydrateRows } from './review-rows.ts';
 import { markMergeOnly } from './merge-only-cards.ts';
 import { deliveryLogEntry } from './deliver.ts';
@@ -289,8 +290,29 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
   // Sends a board payload to the bot it is for (or the default hook) with the server-side URL and auth. The bot gets the
   // answer and the card it is about, not the browser's whole payload; the full payload is already recorded (recordAsk) and
   // the bot reads the rest with `ab context`. Records the delivery; status is null when nothing reached the receiver.
+  // Shadow disposition (src/disposition-log.ts): one wake_dispositions row per forwarded event, next to what the forward did. Never changes it.
   const forward = async (p: Json, how: { msgId?: string | null; local?: boolean; outcome?: string } = {}): Promise<{ status: number | null; hook: boolean }> => {
+    const trace: LegacyTrace = { outcome: 'unknown', items: new Map() };
+    let shadow: ReturnType<typeof shadowBegin> = null;
+    try {
+      const item = itemOfEvent(p);
+      const answer = isStr(p.answer) ? p.answer : isStr(p.action) ? p.action : null;
+      shadow = shadowBegin({ db, task: 'forward', bot: isStr(p.to_bot) ? p.to_bot : 'unknown', at: clock.now().toISOString(), event: isStr(p.event) ? p.event : null, status: answer ? answer.slice(0, 40) : null, items: item ? [{ key: item.key, kind: item.kind }] : [] });
+    } catch { /* shadow only */ }
+    let r: { status: number | null; hook: boolean } | undefined;
+    try {
+      r = await forwardLegacy(p, how, trace);
+      return r;
+    } finally {
+      try {
+        if (trace.outcome === 'unknown') trace.outcome = r?.status == null ? 'not_sent' : r.status < 300 ? 'sent' : 'http_' + r.status;
+        shadowFinish(shadow, trace, trace.outcome === 'sent');
+      } catch { /* never reaches the caller */ }
+    }
+  };
+  const forwardLegacy = async (p: Json, how: { msgId?: string | null; local?: boolean; outcome?: string }, trace: LegacyTrace): Promise<{ status: number | null; hook: boolean }> => {
     const route = routeWebhook(db, p, () => derivedDecisions(db), o.webhook ?? null, o.envFile);
+    trace.bot = route.bot ?? (route.via === 'default' ? 'Grok Bot' : null);
     const hook = route.webhook;
     // A paused bot: his answer is already stored on the board; hold the wake (rewake sends it once the bot is unpaused).
     if (route.bot && pausedBot(db, route.bot)) {
@@ -299,6 +321,7 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
       db.prepare("INSERT INTO wake_outbox (idem_key, task, bot, kind, refs, state, attempts, last_error, created_at, updated_at, completed_at) VALUES (?, 'forward', ?, ?, ?, 'paused', 0, 'held: bot paused', ?, ?, ?)")
         .run(`forward:${route.bot}:${ref}:${at}`, route.bot, wakeOf(p), JSON.stringify([ref]), at, at, at);
       webhookDelivery({ kind: `forward.${String(p.event)}`, event: p.event, recipient: route.bot, via: route.via, http: null, ok: null, startedAt: Date.now(), outcome: 'paused', refs: [p.item_key, p.link, p.card_ref], meta: { actor: 'human', decision_id: isStr(p.decision_id) ? p.decision_id : null, local: !!how.local } });
+      trace.outcome = 'paused';
       return { status: 202, hook: true };
     }
     // The answer fell back to Grok Bot's hook because the bot has no key: keep the fallback, but say so loudly.

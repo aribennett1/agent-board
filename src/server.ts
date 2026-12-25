@@ -9,6 +9,7 @@ import { serve } from '@hono/node-server';
 import { open } from './db.ts';
 import { loadServerConfig, loadPlannerGlanceConfig, ConfigError } from './config.ts';
 import { makeNotify, type Notify } from './webhook.ts';
+import { shadowBegin, shadowFinish } from './disposition-log.ts';
 import { OWNERS, addNote, expireStaleOpenWakes, getTask, ingest, printSender, runWake, type Clock } from './board.ts';
 import { boardVersion } from './version.ts';
 import { recordDeploy } from './deploy-record.ts';
@@ -74,7 +75,14 @@ export function createApp(db: DatabaseSync, clock: Clock, opts: AppOptions = {})
   // Gzip (or deflate) JSON and other compressible responses when the browser asks; the board payload is large enough
   // that this is most of the download time if it goes out raw.
   app.use(compress());
-  const notify = opts.notify ?? (async () => 'disabled' as const);
+  const rawNotify: Notify = opts.notify ?? (async () => 'disabled' as const);
+  // Shadow disposition (src/disposition-log.ts): one wake_dispositions row per task answer / message, next to what notify did. Never changes it.
+  const notify: Notify = async (p) => {
+    let s: ReturnType<typeof shadowBegin> = null;
+    try { s = shadowBegin({ db, task: 'notify', bot: 'Grok Bot', at: clock.now().toISOString(), event: p.event, items: [{ key: `task:${p.task_id}`, state: p.sent_at }] }); } catch { /* shadow only */ }
+    let r: Awaited<ReturnType<Notify>> | undefined;
+    try { r = await rawNotify(p); return r; } finally { try { shadowFinish(s, { outcome: r ?? 'error', items: new Map() }, r === 'sent'); } catch { /* never reaches the caller */ } }
+  };
   // An exception in a handler is a board failure: 500 as Hono does by default, and Grok Bot is woken (src/failure-hook.ts). Client errors (HTTPException 4xx) are not.
   app.onError((e, c) => {
     if (e instanceof HTTPException && e.status < 500) return e.getResponse();

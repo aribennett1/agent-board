@@ -1,0 +1,26 @@
+{
+  "_note": "Sanitized shapes of real wake events (eric-skills ops/lib/claude-run.mjs wake(), ops/ci-wait wake(), ops/tooling-sync wake(), src/review-push-watch.ts, src/rewake.ts, src/ui-routes.ts forward). Every id, title, sha, ticket and PR number is fake.",
+  "claude_finished": {
+    "bot": "Engineer", "task": "claude-launch", "kind": "act",
+    "items": [{ "key": "claude:fx-launch-0001", "kind": "claude_code", "ref": "claude:fx-launch-0001 – Claude Code finished on FAKE-101 #9001", "link": null, "label": "Claude Code finished on FAKE-101", "state": "finished", "pr": "rows-backend#9001" }],
+    "payload": { "event": "claude_code.result", "status": "finished", "launch_id": "fx-launch-0001", "session_id": "fx-session", "ticket": "FAKE-101", "pr": 9001, "worktree": "/tmp/fake-wt", "summary": "Claude Code finished: 1 commit.", "claude_said": "Done.", "instruction": "Judge the result." }
+  },
+  "claude_result_ok": { "status": "ok", "exit_code": 0, "launch_id": "fx-launch-0001", "agent": "claude", "ticket": "FAKE-101", "pr": 9001, "head_before": "1111111111111111111111111111111111111111", "head_after": "2222222222222222222222222222222222222222", "commits": 1, "files_changed": 2, "result": "Implemented the fake change and ran the tests.", "result_clipped": false },
+  "claude_result_exit0_no_outcome": { "exit_code": 0, "launch_id": "fx-launch-0002", "commits": 0, "result": null },
+  "ci_failed": {
+    "bot": "Engineer", "task": "ci-wait", "kind": "act",
+    "items": [{ "key": "ci:rows-backend#9002", "kind": "ci_result", "ref": "ci:rows-backend#9002 – failed at 3333333", "link": "https://github.com/ROWSHR/rows-backend/pull/9002", "label": "#9002 checks failed", "pr": "rows-backend#9002", "sha": "3333333333333333333333333333333333333333", "state": "failed" }],
+    "payload": { "event": "ci.result", "pr": 9002, "sha": "3333333333333333333333333333333333333333", "result": "failed", "local": null, "github": null, "summary": "1 check failed.", "record": "/tmp/fake.json", "instruction": "Read the summary." }
+  },
+  "tooling_conflict": {
+    "bot": "Grok Bot", "task": "tooling-sync", "kind": "act", "track": false,
+    "items": [{ "key": "failure:tooling-sync/agent-board/conflict", "kind": "tooling_sync", "ref": "agent-board: merge conflict in src/fake.ts", "link": null, "state": "conflict:444444444444" }],
+    "payload": { "event": "tooling_sync.alert", "repo": "agent-board", "problem": "conflict", "summary": "agent-board: merge conflict in src/fake.ts", "instruction": "Fix it through Claude Code." }
+  },
+  "review_push": {
+    "bot": "qa", "task": "review-push-watch", "kind": "act",
+    "items": [{ "key": "pr:rows-backend/9003", "kind": "review_push", "ref": "rows-backend#9003 new commits (5555555 -> 6666666): refresh your draft review", "pr": "rows-backend#9003", "link": "https://github.com/ROWSHR/rows-backend/pull/9003", "label": "#9003 new push", "state": "6666666666666666666666666666666666666666" }],
+    "payload": { "event": "pr.review_push", "to_bot": "QA", "repo": "ROWSHR/rows-backend", "text": "New commits on #9003.", "prs": [] }
+  },
+  "decision_answer": { "event": "decision.answered", "decision_id": "fx-decision-1", "answer": "approve", "answer_label": "Approve", "to_bot": "Engineer", "answered_at": "2026-12-25T12:00:00.000Z" }
+}

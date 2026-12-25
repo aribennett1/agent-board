@@ -14,6 +14,7 @@ import { isNotReady } from './not-ready.ts';
 import { wakeKeyEvent } from './telemetry-board.ts';
 import { wakeSent } from './telemetry-flow.ts';
 import { handledReason, noteSuppressed } from './wake-actionable.ts';
+import { settleHeldDispositions, shadowBegin, shadowFinish, type LegacyTrace } from './disposition-log.ts';
 
 export { ACT_HEADER, ACT_PROOF, FYI_HEADER, WAKE_OF, wakeOf, withWake, type WakeItem, type WakeKind } from './wake-kind.ts';
 
@@ -270,24 +271,55 @@ export type WakeBotArgs<P> = Omit<WakeAttempt<P>, 'targets' | 'kind' | 'payload'
  * and, when the webhook accepted it, every item becomes its own wake target (src/rewake.ts follows it to proof). A wake with nothing new is not sent.
  * An item whose key its proof `ab say --ref` would refuse is left out and reported once (failure hook); it never aborts the other items' wake.
  * Throws only when the board DB cannot record the wake (see sendWake); returns whether the webhook accepted it.
+ * Shadow disposition (src/disposition-log.ts, docs/disposition.md): one wake_dispositions row per item records what the deterministic rules would
+ * decide next to what this path did. It never changes what is sent, when, or the return value; a failure in it is logged and ignored.
+ * @no-example sends a webhook; covered by test/bot-wake.test.ts and test/disposition-shadow.test.ts
  */
 export async function wakeBot<P extends Record<string, any>>(a: WakeBotArgs<P>): Promise<boolean> {
+  const trace: LegacyTrace = { outcome: 'unknown', items: new Map() };
+  let shadow: ReturnType<typeof shadowBegin> = null;
+  try {
+    const bot = String(a.payload?.to_bot ?? a.bot);
+    const stateKeys = a.db && !DEDUP_EXEMPT_TASKS.has(a.task) ? new Map(a.items.map((e) => [e.key, wakeStateKey(bot, a.task, e).key])) : undefined;
+    shadow = shadowBegin({ db: a.db, task: a.task, bot, at: a.at, event: typeof a.payload?.event === 'string' ? a.payload.event : null, status: shadowStatus(a.payload), items: a.items, stateKeys });
+  } catch { /* shadow only: the wake goes on */ }
+  let ok: boolean | undefined;
+  try {
+    ok = await wakeBotLegacy(a, trace);
+    return ok;
+  } catch (e) {
+    trace.outcome = 'error';
+    throw e;
+  } finally {
+    try { shadowFinish(shadow, trace, trace.outcome === 'held' ? null : ok === true && trace.outcome === 'sent'); } catch { /* never reaches the caller */ }
+  }
+}
+
+/** The outcome an ops wake reports on its payload (a Claude run status, a CI result, a tooling-sync problem, a boxq exit code): an id, never text. */
+const shadowStatus = (p: Record<string, any> | undefined): string | null => {
+  const v = p?.event === 'tooling_sync.alert' ? p.problem : p?.event === 'boxq.done' ? p.exit_code : p?.event === 'ci.result' ? p.result : p?.status;
+  return typeof v === 'string' || typeof v === 'number' ? String(v).slice(0, 40) : null;
+};
+
+async function wakeBotLegacy<P extends Record<string, any>>(a: WakeBotArgs<P>, trace: LegacyTrace): Promise<boolean> {
   // A PR labeled "Not Ready For Tests" wakes no bot (Eric, Dec 16 2026 11:18 AM ET); only his own nudge goes through. Its items stay as they are and wake once the label is gone.
   if (a.task !== 'board-nudge' && a.items.some((e) => isNotReady(a.db, e.pr))) {
+    for (const e of a.items) if (isNotReady(a.db, e.pr)) trace.items.set(e.key, 'not_ready');
     a = { ...a, items: a.items.filter((e) => !isNotReady(a.db, e.pr)) };
     console.log(a.task + ': items on "Not Ready For Tests" PRs are not woken for');
-    if (!a.items.length) return false;
+    if (!a.items.length) { trace.outcome = 'not_ready'; return false; }
   }
   // Verify the originating condition is still open before a bot is woken about it (Eric, Dec 22 2026: no redundant inference).
   if (a.db && a.task !== 'board-nudge') {
     const db = a.db;
     const open = a.items.filter((e) => {
       const why = handledReason(db, a.bot, e, a.at);
+      if (why) trace.items.set(e.key, 'handled:' + why);
       if (why) { noteSuppressed(a.bot, e.key, why, a.at, a.at, e.pr); console.log(a.task + ': no wake for ' + e.key + ', already handled (' + why + ')'); }
       return !why;
     });
     // Nothing left to say counts as dealt with, like a deduped wake: the watcher marks its rows and does not ask again.
-    if (!open.length && a.items.length) { if (a.onDelivered) tx(db, () => a.onDelivered!(db)); return true; }
+    if (!open.length && a.items.length) { trace.outcome = 'handled'; if (a.onDelivered) tx(db, () => a.onDelivered!(db)); return true; }
     if (open.length < a.items.length) a = { ...a, items: open };
   }
   // Also untracked wakes (track: false): wake-pickup minted `pickup:` and `not-picked-up:` keys that ab say --ref refused (card eggbot-bots-pickup-item-keys).
@@ -296,8 +328,9 @@ export async function wakeBot<P extends Record<string, any>>(a: WakeBotArgs<P>):
     if (bad.size) {
       console.error(`${a.task}: ${bad.size} wake item(s) left out, their key would be refused by ab say --ref: ${[...bad].map(unprovableReason).join('; ')}`);
       void reportFailure(a.db, { kind: 'wake', ref: `${a.task}:unprovable item key`, error: [...bad].map(unprovableReason).join('; ') });
+      for (const k of bad) trace.items.set(k, 'unprovable_key');
       a = { ...a, items: a.items.filter((e) => !bad.has(e.key)) };
-      if (!a.items.length) return false;
+      if (!a.items.length) { trace.outcome = 'unprovable_key'; return false; }
     }
   }
   const payload = withWake(a.payload, a.kind, a.items.map(({ state: _s, ...e }) => e), a.payload.to_bot ?? a.bot);
@@ -307,13 +340,17 @@ export async function wakeBot<P extends Record<string, any>>(a: WakeBotArgs<P>):
   }));
   const db = a.db;
   const bot = String(a.payload.to_bot ?? a.bot);
+  trace.bot = bot;
   if (!db || DEDUP_EXEMPT_TASKS.has(a.task) || !a.items.length) {
-    if (db && holdWake(db, { ...a, payload, targets, kind: a.kind }, bot, [])) return true;
-    return sendWake({ ...a, payload, targets, kind: a.kind });
+    if (db && holdWake(db, { ...a, payload, targets, kind: a.kind }, bot, [])) { trace.outcome = 'held'; return true; }
+    const sent = await sendWake({ ...a, payload, targets, kind: a.kind });
+    trace.outcome = sent ? 'sent' : 'not_sent';
+    return sent;
   }
   const keys = a.items.map((e) => wakeStateKey(bot, a.task, e));
   const gate = claimWake(db, keys, a.at);
   if (gate.verdict !== 'send') {
+    trace.outcome = gate.verdict === 'delivered' ? 'deduped' : 'in_flight';
     // Nothing new: no webhook, so no model call. An already-delivered wake runs the caller's "it was sent" writes (its rows were handed over);
     // one another worker is sending right now does not (that send may still fail), so the caller keeps its rows for the next tick.
     if (gate.verdict === 'delivered' && a.onDelivered) tx(db, () => a.onDelivered!(db));
@@ -322,13 +359,14 @@ export async function wakeBot<P extends Record<string, any>>(a: WakeBotArgs<P>):
     return gate.verdict === 'delivered';
   }
   // A burst: the keys stay claimed (a watcher's next tick sees 'already waking') until flushHeldWakes sends the held wake and marks them delivered.
-  if (holdWake(db, { ...a, payload, targets, kind: a.kind }, bot, keys)) return true;
+  if (holdWake(db, { ...a, payload, targets, kind: a.kind }, bot, keys)) { trace.outcome = 'held'; return true; }
   let ok = false;
   try {
     ok = await sendWake({ ...a, payload, targets, kind: a.kind });
   } finally {
     settleClaims(db, keys, gate.prev, ok, a.at);
   }
+  trace.outcome = ok ? 'sent' : 'not_sent';
   if (ok) wakeKeyEvent('wake.delivered', { bot, task: a.task, kind: a.kind, at: a.at, keys });
   return ok;
 }
@@ -458,6 +496,11 @@ function holdWake<P>(db: DatabaseSync, a: WakeAttempt<P>, bot: string, keys: Wak
   return true;
 }
 
+/** The item keys a held wake's stored payload carries (for settling its shadow disposition rows). */
+const heldItemKeys = (payload: string | null): string[] => {
+  try { const p = payload ? JSON.parse(payload) : null; return Array.isArray(p?.items) ? p.items.map((i: { key?: unknown }) => i?.key).filter((k: unknown): k is string => typeof k === 'string') : []; } catch { return []; }
+};
+
 type HeldRow = { id: number; idem_key: string; task: string; bot: string; kind: WakeKind | null; refs: string; targets: string | null; payload: string | null; state_keys: string | null; created_at: string };
 
 /**
@@ -490,10 +533,11 @@ export async function flushHeldWakes(db: DatabaseSync, at: string, opts: { send?
   for (const r of rows) {
     if (settledReminder(db, r)) {
       db.prepare("UPDATE wake_outbox SET state = 'coalesced', completed_at = ?, updated_at = ?, payload = NULL, last_error = 'dropped: the bot acted on the reminder before it went out' WHERE id = ? AND state = 'held'").run(at, at, r.id);
+      settleHeldDispositions(db, r.bot, heldItemKeys(r.payload), false, at);
       continue;
     }
     const handled = dropHandledItems(db, r, at);
-    if (handled) { expireRow(db, r.id, at, handled); continue; }
+    if (handled) { expireRow(db, r.id, at, handled); settleHeldDispositions(db, r.bot, heldItemKeys(r.payload), false, at); continue; }
     byBot.set(r.bot.toLowerCase(), [...(byBot.get(r.bot.toLowerCase()) ?? []), r]);
   }
   let calls = 0;
@@ -507,7 +551,8 @@ export async function flushHeldWakes(db: DatabaseSync, at: string, opts: { send?
       for (const id of ids) up.run(at, at, why, id);
     };
     const onDelivered = (d: DatabaseSync) => { const up = d.prepare("UPDATE wake_state_keys SET state = 'delivered', updated_at = ? WHERE state_key = ?"); for (const k of keys) up.run(at, k); };
-    if (!live.length) { close(db, list.map((r) => r.id), 'coalesced: nothing left to send'); continue; }
+    if (!live.length) { close(db, list.map((r) => r.id), 'coalesced: nothing left to send'); settleHeldDispositions(db, b, list.flatMap((r) => heldItemKeys(r.payload)), false, at); continue; }
+    const listKeys = list.flatMap((r) => heldItemKeys(r.payload));
     const one = live.length === 1 ? live[0] : null;
     close(db, list.filter((r) => r !== one).map((r) => r.id), 'coalesced into the next wake to ' + b);
     const payloads = live.map((r) => JSON.parse(r.payload!) as Record<string, any>);
@@ -515,8 +560,8 @@ export async function flushHeldWakes(db: DatabaseSync, at: string, opts: { send?
     const refs = uniq(live.flatMap(refsOf));
     if (one) {
       calls++;
-      await sendWake({ db, send, payload: payloads[0], task: one.task, bot: one.bot, at, kind: one.kind ?? undefined, refs: refsOf(one), targets: one.targets ? targets : undefined,
-        idempotencyKey: one.idem_key, onDelivered, okLine: 'wake-coalesce: sent the held ' + one.task + ' wake to ' + b, failLine: 'wake-coalesce: the held ' + one.task + ' wake to ' + b + ' was not accepted; the outbox retries it' });
+      if (await sendWake({ db, send, payload: payloads[0], task: one.task, bot: one.bot, at, kind: one.kind ?? undefined, refs: refsOf(one), targets: one.targets ? targets : undefined,
+        idempotencyKey: one.idem_key, onDelivered, okLine: 'wake-coalesce: sent the held ' + one.task + ' wake to ' + b, failLine: 'wake-coalesce: the held ' + one.task + ' wake to ' + b + ' was not accepted; the outbox retries it' })) settleHeldDispositions(db, b, listKeys, true, at);
       continue;
     }
     const kind: WakeKind = live.some((r) => (r.kind ?? 'act') === 'act') ? 'act' : 'fyi';
@@ -529,10 +574,10 @@ export async function flushHeldWakes(db: DatabaseSync, at: string, opts: { send?
       read_more: 'ab context --bot ' + toBot,
     };
     calls++;
-    await sendWake({ db, send, payload, task: 'wake-coalesce', bot: b, at, kind, refs, targets: targets.length ? targets : undefined,
+    if (await sendWake({ db, send, payload, task: 'wake-coalesce', bot: b, at, kind, refs, targets: targets.length ? targets : undefined,
       idempotencyKey: 'coalesced:' + createHash('sha256').update(live.map((r) => r.id).join(',')).digest('hex').slice(0, 24),
       onDelivered, okLine: 'wake-coalesce: woke ' + b + ' once for ' + live.length + ' held wakes (' + uniq(live.map((r) => r.task)).join(', ') + ')',
-      failLine: 'wake-coalesce: ' + b + "'s webhook did not accept " + live.length + ' held wakes; the outbox retries them as one' });
+      failLine: 'wake-coalesce: ' + b + "'s webhook did not accept " + live.length + ' held wakes; the outbox retries them as one' })) settleHeldDispositions(db, b, listKeys, true, at);
   }
   return calls;
 }

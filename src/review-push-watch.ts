@@ -16,6 +16,8 @@ import { closeEndedCards, closeStaleReadyCards, endedCardPrs } from './ready-upk
 import { labelConflicts, type AddLabel, type RemoveLabel } from './conflict-label.ts';
 import { noopReviewPush, type NoopFn, type NoopReason } from './review-push-noop.ts';
 import { recordActivity } from './activity.ts';
+import { shadowLegacySkip } from './disposition-log.ts';
+import type { NoopProof } from './disposition.ts';
 import { workflowRun } from './workflow-log.ts';
 import { defaultLastQaCall, HOLD_MAX_MS, qaReviewInFlight, type InFlightReason, type LastQaCall } from './review-push-inflight.ts';
 import { prDataAsync } from '../bin/gh-enrich.mjs';
@@ -327,6 +329,13 @@ async function runPushPass(db: DatabaseSync | null, deps: PushDeps): Promise<Pus
     for (const p of result.reviewed) note('skip', 'already_reviewed', { repo: cfg.repo, pr: p.number, sha: p.new_sha });
     for (const p of result.noop) noteNoop(db, cfg.repo, repoName, p);
     for (const n of result.closed) note('skip', 'pr_closed', { repo: cfg.repo, pr: n });
+    // Shadow disposition (src/disposition-log.ts): the pushes this watcher already skipped or held, logged with woke = 0. Never changes them.
+    const shadowSkip = (p: PushPr, outcome: string, noop: NoopProof | null) => shadowLegacySkip({ db, task: TASK, bot: 'qa', at, event: 'pr.review_push',
+      items: [{ key: `pr:${repoName}/${p.number}`, kind: 'review_push', pr: `${repoName}#${p.number}`, sha: p.new_sha, state: p.new_sha }], extra: { noop, headSha: p.new_sha } }, outcome);
+    for (const p of result.noop) shadowSkip(p, 'noop:' + p.reason, p.reason);
+    for (const p of result.merged) shadowSkip(p, 'base_merge_only', 'rebase_only');
+    for (const p of result.reviewed) shadowSkip(p, 'already_reviewed', null);
+    for (const p of result.held.filter((h) => h.held_sha !== h.new_sha)) shadowSkip(p, 'held:' + p.reason, null);
   } catch (e) {
     console.error(`review-push-watch: could not record skipped pushes: ${errText(e)}`);
     void reportFailure(db, { kind: 'review-push-watch', ref: cfg.repo, error: e });
