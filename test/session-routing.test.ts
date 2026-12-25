@@ -80,6 +80,7 @@ test('shadow: records registry, context, packet size and rotation reason in tele
   const meta = JSON.parse(ev[0].meta), metrics = JSON.parse(ev[0].metrics);
   assert.equal(ev[0].outcome, 'shadow');
   assert.deepEqual([meta.mode, meta.rotation_reason, meta.context_state, meta.work_item], ['shadow', 'over_soft', 'measured', 'decision:' + PLAN.id]);
+  assert.deepEqual([meta.policy_version, meta.event_id, meta.run_job, meta.wake_delivery_kind, meta.wake_ask_ids], ['session-routing/1', 'ask.rewake:decision:' + PLAN.id + ':1', null, 'deliver.ask.rewake', [PLAN.id + ':answer']]);
   assert.deepEqual(meta.skill_versions, ['bro@v1', 'eric-context-story@v1', 'planner-learn-from-feedback@v1']);
   assert.equal(metrics.context_tokens, 98000);
   assert.ok(metrics.packet_bytes > 0 && metrics.packet_est_tokens === Math.ceil(metrics.packet_bytes / 4));

@@ -6,8 +6,23 @@ instead of waking the bot's long main conversation. It is off by default and lim
 Code: `src/session-route.ts` (the router; the wake path reaches it only through `src/session-route-lazy.ts`, which has no static
 imports so the router's module graph never changes the server's load order), `src/session-registry.ts` (B3), `src/session-context.ts` (context measurement),
 `src/session-rotation.ts` (B5), `src/session-checkpoint.ts` (B6), `src/session-packet.ts` + `src/session-item.ts` (B4),
-`src/session-capability.ts` + `bin/session-capability-check.mjs` (capability evidence).
-Tests: `test/session-library.test.ts`, `test/session-routing.test.ts`.
+`src/session-capability.ts` + `bin/session-capability-check.mjs` (capability evidence), `bin/session-routing-e2e.mjs` (controlled
+end-to-end test, below).
+Tests: `test/session-library.test.ts`, `test/session-routing.test.ts`, `test/session-routing-e2e.test.ts` (runs the e2e script).
+
+## Runtime capability (B1, checked Dec 25 2026)
+
+| Capability | Result |
+|---|---|
+| Fresh session from a webhook wake | Yes: each routine run starts fresh and cannot see the chat (documented; observed 34 of 109 wakes followed within 20 s by a new short conversation, median first step 27k tokens). |
+| Route a wake to a specific existing session | No supported interface (the webhook body has no session, thread or resume field). |
+| Resume a task session from the board | No. A bot's own session can talk to its subagents; the board cannot. |
+| Retire / reset a session | No API; routine runs end on their own. The UI "reset conversation" clears history and is never used. |
+| Observe context size | After the fact only: `provider_usage_events`, newest step per conversation (about 25 min lag). No pre-dispatch measurement. |
+
+So "routing" means: put the packet in the webhook body of the fresh routine run and have the run do the work instead of relaying it to
+the main chat. Every routed event is a new run; continuity lives in the registry, checkpoints and handoff notes. The main (human)
+conversation is never reset or redirected. Re-check with `node bin/session-capability-check.mjs`.
 
 ## Flags
 
@@ -90,11 +105,36 @@ question); if the required parts alone exceed it, the wake goes out legacy.
 ## Telemetry
 
 One `events` row per routing decision (`source = 'wake'`, `kind = 'session.route'`) in telemetry.db, so the hourly backups carry it.
-`outcome`: `fresh` | `legacy` | `shadow` | `error`. `meta`: mode (`shadow` | `enforced`), event, work item, reason, scope, generation,
-rotation action and reason, context state, skill versions, packet sha / state version / cut parts, missing checkpoint fields.
-`metrics`: context tokens and age (the session's in enforced mode, the main conversation's in shadow), main-conversation tokens and
-age, packet bytes and estimated tokens. Never prompts, packet text, Eric's words or secrets. Checkpoint escalations add
-`kind = 'session.checkpoint_failed'`.
+Columns: `bot`, `trigger` (the event), `correlation_id` (the canonical work item, like other work-item rows). `outcome`: `fresh` |
+`legacy` | `shadow` | `error`.
+
+`meta`:
+
+| Field | Meaning |
+|---|---|
+| `mode` | `shadow` or `enforced` |
+| `policy_version` | `SESSION_POLICY_VERSION` (`session-routing/1`), bumped when eligibility, claims, rotation or the packet change meaning |
+| `event`, `event_id` | the event and its id (`<card>:answer`, `<event>:<item key>:<reminder>`): the same id the run job uses |
+| `run_job` | the run job opened (`run:<event id>:<time>`), fresh only |
+| `session_id`, `runtime_session_id`, `scope`, `generation` | the registry row, the conversation id `ab handoff` reported for it (if any) |
+| `wake_*` | ids shared with the delivery (flat: telemetry meta keeps no nested objects): `wake_delivery_kind` (the webhook telemetry row written at the same POST, `forward.decision.answered` / `deliver.ask.rewake` / `deliver.bot.rewake`), `wake_ask_ids` (ui_ask_delivered / ask_rewakes keys), `wake_item_key`, `wake_decision_id`, `wake_reminder`, `wake_of` |
+| `work_item`, `reason` | `routed`, `rotated`, `active_claim`, `checkpoint_failed`, `no_work_item`, `shadow` |
+| `rotation_action`, `rotation_reason`, `context_state`, `main_context_state` | the rotation decision and whether its measurement was measured / stale / unknown |
+| `skill_versions`, `packet_sha`, `state_version`, `packet_cut` | `<skill>@<content hash>`, the packet's hash and input version, parts cut for the cap |
+| `checkpoint_missing` | fields a failed checkpoint lacked (route failures are outcome `error` with `error` = the exception name) |
+
+`metrics`: `context_tokens` and `context_age_ms` (the session's in enforced mode, the main conversation's in shadow), `main_context_tokens`,
+`main_context_age_ms`, `packet_bytes`, `packet_est_tokens` (bytes / 4).
+
+`ab handoff` on an item with an active session adds one `kind = 'session.run_linked'` row: `session_id` column = the run's
+`CURSOR_CONVERSATION_ID`, `invocation_id` = its `CURSOR_REQUEST_ID`, `correlation_id` = the work item, `meta` = registry session id,
+scope, generation, run jobs. Checkpoint escalations add `kind = 'session.checkpoint_failed'`. Never prompts, packet text, Eric's words
+or secrets.
+
+Joins: a `session.route` row -> its delivery = the `webhook` row of kind `meta.wake_delivery_kind` for the same bot and item within
+seconds (the runtime gives no wake id, docs/telemetry.md); -> the turn and its cost = the delivery's turn join (bot and time) for legacy
+routes, and for fresh routes `session.run_linked.session_id` = `provider_usage_events.conversation_id` (same `meta.session_id`), which is
+exactly the routed run's steps and cost. Estimated tokens (packet) are estimates; provider rows are measured.
 
 ## Registry migration
 
@@ -117,6 +157,18 @@ Add to the routine's instructions:
 
 ## Controlled end-to-end test (must pass before enabling)
 
+0. Local, isolated, re-runnable (also part of `npm test`): `node bin/session-routing-e2e.mjs [--json] [--baseline <telemetry.db>]`.
+   It makes a temp data dir (or uses an empty `--data-dir`; the live data dir and non-empty dirs are refused, exit 2), removes every
+   `AB_WEBHOOK_*` / `AGENT_BOARD_WEBHOOK*` variable from its own process, starts a fake Planner webhook on 127.0.0.1 and allows POSTs only
+   there, seeds one card "TEST session-routing (safe to ignore)", sets `AB_SESSION_ROUTING=fresh` in its own process only, and drives the
+   real paths (the answer forward `POST /__ab/webhook`, `deliverToBot`, `bin/ab.mjs handoff` as a child, `routeCallback`). Checks:
+   1 answer -> fresh with the answer verbatim; 2 a second event while the run is open -> legacy (byte-identical); 3 `ab handoff` with a
+   fake `CURSOR_CONVERSATION_ID` records the run; 4 the next reminder -> fresh with the handoff note, and (the fake run measured at 91k,
+   over soft) rotated to g2 through a checkpoint, first run closed; 5 a late callback for the first run's job routes by work item to g2,
+   never the retired g1; 6 flag off -> byte-identical legacy bodies for both POST points, shadow on and off; 7 telemetry rows carry the
+   ids above and no text or keys. Prints pass/fail, packet bytes, estimated tokens and webhook body bytes per check; exit 0 only if all
+   pass. `--baseline` opens a telemetry.db read-only and prints Planner's newest main-chat step (tokens, age, agent UUID) and min /
+   median / max first-step prompt tokens of the fresh runs that followed Planner deliveries (`freshRunReport` matches).
 1. Capability, read-only: `node bin/session-capability-check.mjs` reports deliveries followed within 20 s by a new short
    conversation (first step about 24k to 31k prompt tokens, at most 8 steps). Confirm the Planner webhook starts a fresh run.
 2. Probe, isolated: set `AB_WEBHOOK_URL_SESSIONTEST` / `AB_WEBHOOK_SECRET_SESSIONTEST` to a test routine (never a bot's real hook) and
@@ -137,3 +189,18 @@ Add to the routine's instructions:
 - Provider usage rows arrive by polling, so a measurement can be up to `AB_SESSION_CONTEXT_STALE_MIN` old before it counts as stale.
 - The capability check matches by time only (provider usage rows carry no bot), so a coincident unrelated conversation can match.
 - A ticket work item has no `ab brief` form: its packet carries the payload's data and the role's base skills only.
+
+## PRD items deliberately left open (Workstream B)
+
+- **Live pilot (section 6 step 3)**: not enabled. Planner's routine instruction must be changed by Planner itself (bot-only
+  UpdateRoutine), and that a routine run has the tools to finish work without WakeParent is unverified until one live controlled run
+  (steps 2 and 4 above). The flag stays off.
+- **Resume / direct routing (B1, B2 "resume the same active task")**: no runtime interface. Each event is a new run of the same task
+  session (registry, generation, checkpoint, handoff notes carry continuity); an open run keeps further events in the main chat.
+- **Pre-dispatch context (B5)**: none exists; rotation uses the newest recorded step and labels stale / unknown.
+- **Late callbacks in production (B6)**: `routeCallback` resolves job / work item to the active session, but job-completion callbacks
+  (Claude lifecycle, CI) are Workstream A's continuations and are not wired through it here; reminders and answers on the item already
+  route by work item.
+- **Expansion to QA, Engineer, Grok Bot (B2, section 6)**: only `AB_SESSION_ROUTING_BOTS`; not before the Planner pilot validates.
+- **Hourly backup export / reports (section 5)**: the rows live in telemetry.db `events`, which the existing hourly backup carries; no
+  dedicated report SQL yet, and no savings are claimed (nothing is enabled).

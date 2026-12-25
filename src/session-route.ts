@@ -26,6 +26,8 @@ type Json = Record<string, any>;
 
 export const ROUTED_EVENTS: ReadonlySet<string> = new Set(['decision.answered', 'ask.rewake', 'bot.rewake']);
 export const DEFAULT_RUN_TTL_MS = 60 * 60_000;
+/** The session routing / rotation policy version stamped on every session.route row. Bump it when eligibility, claims, rotation or the packet change meaning. */
+export const SESSION_POLICY_VERSION = 'session-routing/1';
 export type RoutingConfig = { mode: 'off' | 'fresh'; shadow: boolean; bots: string[]; runTtlMs: number };
 
 /**
@@ -91,7 +93,34 @@ export type RouteDeps = {
   log?: (line: string) => void;
 };
 
-type Outcome = { route: 'fresh' | 'legacy' | 'shadow'; reason: string; workItem: string | null; session: TaskSession | null; ctx: ContextMeasure | null; main: ContextMeasure | null; rotation: RotationDecision | null; packet: Packet | null; skills: string[]; checkpointFailed?: string[] };
+type Outcome = { route: 'fresh' | 'legacy' | 'shadow'; reason: string; workItem: string | null; session: TaskSession | null; ctx: ContextMeasure | null; main: ContextMeasure | null; rotation: RotationDecision | null; packet: Packet | null; skills: string[]; checkpointFailed?: string[]; runJob?: string };
+
+export type WakeRef = { delivery_kind: string; event_id: string; ask_ids: string[]; item_key: string | null; decision_id: string | null; reminder: number | null; of: number | null };
+
+/**
+ * The identifiers a session.route row shares with the wake it rode on, so it joins to the delivery and (by bot and time, docs/telemetry.md)
+ * the turn and its provider cost: the webhook telemetry kind written at the same POST (`forward.decision.answered` / `deliver.<event>`), the
+ * event id the run job uses, the ask ids (ui_ask_delivered / ask_rewakes), item key, card id and reminder number. Ids only, never text.
+ * @example
+ * ```ts
+ * import { wakeRefOf } from './session-route.ts'
+ * assert.deepEqual(wakeRefOf({ event: 'decision.answered', decision_id: 'p-1', custom_text: 'secret words' }),
+ *   { delivery_kind: 'forward.decision.answered', event_id: 'p-1:answer', ask_ids: ['p-1:answer'], item_key: null, decision_id: 'p-1', reminder: null, of: null })
+ * const r = wakeRefOf({ event: 'ask.rewake', item_key: 'decision:p-1', reminder: 1, of: 2, asks: [{ id: 'p-1:answer', text: 'words' }] })
+ * assert.deepEqual([r.delivery_kind, r.event_id, r.ask_ids, r.reminder], ['deliver.ask.rewake', 'ask.rewake:decision:p-1:1', ['p-1:answer'], 1])
+ * ```
+ */
+export function wakeRefOf(p: Json): WakeRef {
+  const ev = String(p?.event);
+  const str = (v: unknown) => (typeof v === 'string' && v ? v : null);
+  const int = (v: unknown) => (Number.isInteger(v) ? (v as number) : null);
+  const askIds = ev === 'decision.answered' ? (str(p.decision_id) ? [p.decision_id + ':answer'] : [])
+    : Array.isArray(p.asks) ? p.asks.map((a: Json) => str(a?.id)).filter((x: string | null): x is string => !!x).sort() : [];
+  return { delivery_kind: (ev === 'decision.answered' ? 'forward.' : 'deliver.') + ev, event_id: eventIdOf(p), ask_ids: askIds, item_key: str(p.item_key), decision_id: str(p.decision_id), reminder: int(p.reminder), of: int(p.of) };
+}
+
+/** Telemetry meta keeps flat values only (src/telemetry.ts cleanMeta drops nested objects), so the wake ref goes in as wake_<field>. */
+const wakeMeta = (w: WakeRef): Json => Object.fromEntries(Object.entries(w).filter(([k]) => k !== 'event_id').map(([k, v]) => ['wake_' + k, v]));
 
 /**
  * Route one outgoing payload (see the top of this file). Returns the payload itself (legacy, shadow, any failure) or a new object with the
@@ -117,7 +146,11 @@ export function routeSession(db: DatabaseSync, payload: Json, bot: string | null
   } catch (e) {
     const msg = String((e as Error)?.message ?? e).split('\n')[0].slice(0, 200);
     try { (deps.log ?? console.error)(`session-route: ${mode} failed for ${role} ${String(payload.event)}; sent legacy: ${msg}`); } catch { /* ignore */ }
-    try { (deps.emit ?? emit)({ source: 'wake', kind: 'session.route', outcome: 'error', bot: role, occurred_at: now.toISOString(), meta: { mode, event: String(payload.event), error: (e as Error)?.name ?? 'Error' } }); } catch { /* ignore */ }
+    try {
+      const w = wakeRefOf(payload);
+      (deps.emit ?? emit)({ source: 'wake', kind: 'session.route', outcome: 'error', bot: role, occurred_at: now.toISOString(), trigger: String(payload.event),
+        meta: { mode, policy_version: SESSION_POLICY_VERSION, event: String(payload.event), event_id: w.event_id, ...wakeMeta(w), error: (e as Error)?.name ?? 'Error' } });
+    } catch { /* ignore */ }
     return payload;
   }
 }
@@ -125,10 +158,15 @@ export function routeSession(db: DatabaseSync, payload: Json, bot: string | null
 /** Telemetry for one routing decision: sizes, states and reasons only (never packet text, prompts or secrets). */
 function record(deps: RouteDeps, mode: string, role: string, p: Json, now: Date, o: Outcome): void {
   const ctx = mode === 'shadow' ? o.main : o.ctx;
+  const w = wakeRefOf(p);
   (deps.emit ?? emit)({
     source: 'wake', kind: 'session.route', outcome: o.route, bot: role, occurred_at: now.toISOString(),
+    // correlation_id = the work item, as for other work-item rows (docs/telemetry.md), so the item's timeline includes its routing.
+    correlation_id: o.workItem ?? undefined, trigger: String(p.event),
     meta: {
-      mode, event: String(p.event), work_item: o.workItem, reason: o.reason, scope: o.session?.scope ?? null, generation: o.session?.generation ?? null,
+      mode, policy_version: SESSION_POLICY_VERSION, event: String(p.event), event_id: w.event_id, run_job: o.runJob ?? null, session_id: o.session?.id ?? null,
+      runtime_session_id: o.session?.runtime_session_id ?? null, ...wakeMeta(w),
+      work_item: o.workItem, reason: o.reason, scope: o.session?.scope ?? null, generation: o.session?.generation ?? null,
       rotation_reason: o.rotation?.reason ?? null, rotation_action: o.rotation?.action ?? null, context_state: ctx?.state ?? null, main_context_state: o.main?.state ?? null,
       skill_versions: o.skills, packet_cut: o.packet?.cut ?? [], packet_sha: o.packet?.sha ?? null, state_version: o.packet?.state_version ?? null,
       checkpoint_missing: o.checkpointFailed ?? null,
@@ -218,14 +256,18 @@ function enforce(db: DatabaseSync, p: Json, role: string, cfg: RoutingConfig, no
     session = sw.session;
   }
   const packet = packetFor(p, { role, workItem, facts, card, session, checkpoint, deps });
-  attachJob(db, session.id, 'run:' + eventIdOf(p) + ':' + at, at);
+  const runJob = 'run:' + eventIdOf(p) + ':' + at;
+  attachJob(db, session.id, runJob, at);
   touchSession(db, session.id, { at });
-  return { route: 'fresh', reason: rotation.action === 'rotate' ? 'rotated' : 'routed', workItem, session, ctx, main, rotation, packet, skills: skillsOf(packet) };
+  return { route: 'fresh', reason: rotation.action === 'rotate' ? 'rotated' : 'routed', workItem, session, ctx, main, rotation, packet, skills: skillsOf(packet), runJob };
 }
 
 /**
  * `ab handoff` reports the run's runtime conversation id (CURSOR_CONVERSATION_ID) onto the role's active session for the item, so the
  * rotation policy can measure that conversation. Only touches an existing active session; a no-op otherwise. Never throws.
+ * Each touched session also gets one telemetry row (kind `session.run_linked`): session id, scope, generation, its run jobs, and the run's
+ * conversation id in `session_id` (joins provider_usage_events.conversation_id, so the routed run's steps and cost) and turn id
+ * (CURSOR_REQUEST_ID) in `invocation_id`. Ids only.
  * @example
  * ```ts
  * import { DatabaseSync } from 'node:sqlite'
@@ -233,17 +275,28 @@ function enforce(db: DatabaseSync, p: Json, role: string, cfg: RoutingConfig, no
  * import { noteHandoffRun } from './session-route.ts'
  * const db = new DatabaseSync(':memory:')
  * const { session } = claimSession(db, { role: 'Planner', workItem: 'decision:a', at: '2026-12-25T10:00:00.000Z' })
- * noteHandoffRun(db, { role: 'Planner', items: ['decision:a'], runtimeSessionId: 'conv-9', at: '2026-12-25T10:10:00.000Z' })
+ * const rows = []
+ * noteHandoffRun(db, { role: 'Planner', items: ['decision:a'], runtimeSessionId: 'conv-9', at: '2026-12-25T10:10:00.000Z', turnId: 'req-1', emit: (e) => (rows.push(e), true) })
  * assert.equal(sessionById(db, session.id)?.runtime_session_id, 'conv-9')
+ * assert.deepEqual([rows[0].kind, rows[0].session_id, rows[0].invocation_id, rows[0].meta.generation], ['session.run_linked', 'conv-9', 'req-1', 1])
  * ```
  */
-export function noteHandoffRun(db: DatabaseSync, h: { role: string; items: string[]; runtimeSessionId: string | null; at: string }): void {
+export function noteHandoffRun(db: DatabaseSync, h: { role: string; items: string[]; runtimeSessionId: string | null; at: string; turnId?: string | null; emit?: typeof emit }): void {
   try {
     const has = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_sessions'").get();
     if (!has) return;
+    const seen = new Set<number>();
     for (const item of [...new Set(h.items.filter(Boolean))]) {
       const s = activeSession(db, h.role, item);
-      if (s) touchSession(db, s.id, { at: h.at, runtimeSessionId: h.runtimeSessionId });
+      if (!s || seen.has(s.id)) continue;
+      seen.add(s.id);
+      touchSession(db, s.id, { at: h.at, runtimeSessionId: h.runtimeSessionId });
+      try {
+        const turn = h.turnId === undefined ? process.env.CURSOR_REQUEST_ID?.trim() || null : h.turnId;
+        (h.emit ?? emit)({ source: 'wake', kind: 'session.run_linked', outcome: h.runtimeSessionId ? 'linked' : 'no_conversation_id', bot: h.role, occurred_at: h.at,
+          correlation_id: s.work_item, session_id: h.runtimeSessionId ?? undefined, invocation_id: turn ?? undefined,
+          meta: { policy_version: SESSION_POLICY_VERSION, session_id: s.id, scope: s.scope, generation: s.generation, work_item: s.work_item, run_jobs: s.active_jobs.filter((j) => j.startsWith('run:')) } });
+      } catch { /* telemetry never breaks a handoff */ }
     }
   } catch { /* the registry is optional */ }
 }
