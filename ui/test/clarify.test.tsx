@@ -107,7 +107,9 @@ describe("Explain this better", () => {
       const order = [...card(id!)!.querySelectorAll("button, input, textarea")].map((e) => e.textContent || e.getAttribute("aria-label"));
       // The CardShell chevron leads the header row; then the meta column.
       expect(order[0]).toMatch(/^Collapse card /);
-      expect(order.slice(1, 5)).toEqual(["High", "Medium", "Low", "Explain this better"]);
+      // The card id's copy button ends the header row.
+      expect(order[1]).toBe(`Copy card ID ${id}`);
+      expect(order.slice(2, 6)).toEqual(["High", "Medium", "Low", "Explain this better"]);
       expect(order.slice(1)).toContain("No");
       // The answer controls, then "Not relevant anymore" alone in the card footer.
       // The answer box carries its "Pop out" button (Eric, Dec 21 2026).

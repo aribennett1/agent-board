@@ -69,6 +69,7 @@ function Note({ note, now, onChange }: { note: PageNote; now: Date; onChange: (i
   return (
     <CardShell
       id={`note:${note.id}`}
+      cardId={note.id}
       label={`note ${note.title}`}
       className={`card note-card${dismissed ? " dismissed" : ""}`}
       data-note-id={note.id}

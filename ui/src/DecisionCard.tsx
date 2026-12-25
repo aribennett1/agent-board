@@ -283,6 +283,7 @@ export function DecisionCard({
   return (
     <CardShell
       id={decision.id}
+      cardId={decision.id}
       className={decision.section === "assistant" ? "card assistant-card" : "card"}
       data-decision-id={decision.id}
       data-priority={priority}

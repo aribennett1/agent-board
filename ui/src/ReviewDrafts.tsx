@@ -113,6 +113,7 @@ function CommentCard({
     <CardShell
       id={`review:${reviewKey(draft, comment.id)}`}
       collapseKey={`review:${reviewKey(draft, comment.id)}`}
+      cardId={comment.id}
       className={`review-comment ${status}`}
       data-comment-id={comment.id}
       label={`comment on ${where}`}

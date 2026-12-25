@@ -1,6 +1,7 @@
 import { isValidElement, useEffect, useRef, useState, type ReactNode } from "react";
 import { setCardLocator } from "./jumpToCard";
 import { CardShell } from "./CardShell";
+import { CardIdCopy, cardIdOf } from "./CardIdCopy";
 import { CollapseChevron } from "./collapse";
 import { isPerFindingReview } from "./reviewFindings";
 import type { Decision, ItemDetail, Priority, ReplyQuestion, TicketBrief as Brief } from "./data/types";
@@ -495,6 +496,8 @@ function TopicCard({ t, a, onOpen, sent, sentTo, markSent, holds, brief, detail,
   const ballText = open.length ? "Your turn" : t.ball === "Done" ? "Done" : t.ball === "You" ? "Assistant" : t.ball;
   const topicKey = t.keys.find((k) => k === t.key) ?? t.keys[0];
   const openTopic = () => onOpen(topicKey);
+  // The id he pastes to a bot: the decision's own id, not the board's "decision:" item key.
+  const cardId = cardIdOf(t.key);
   const bodyJsx = (
     <>
       {showSummary && <p className="topic-summary">{t.summary}</p>}
@@ -579,17 +582,19 @@ function TopicCard({ t, a, onOpen, sent, sentTo, markSent, holds, brief, detail,
           <div className="qa-title-cell">
             <CollapseChevron collapsed={!expanded} onToggle={() => setExpanded((x) => !x)} label={t.label} />
             <TopicTitle label={t.label} onOpen={openTopic} />
+            <CardIdCopy id={cardId} />
           </div>
           <span className="qa-cell">{qa.dev}</span>
           <span className="qa-cell">{qa.pr}</span>
           <span className="qa-cell">{open.length ? `${open.length} · ${ballText}` : ballText}</span>
         </div>
-        {expanded && <CardShell id={`topic:${t.key}`} label={t.label} bare>{bodyJsx}</CardShell>}
+        {expanded && <CardShell id={`topic:${t.key}`} cardId={cardId} label={t.label} bare>{bodyJsx}</CardShell>}
       </div>
     );
   return (
     <CardShell
       id={`topic:${t.key}`}
+      cardId={cardId}
       className={`topic topic-${t.group}`}
       data-topic={t.key}
       headerClassName="topic-head"

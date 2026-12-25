@@ -81,9 +81,10 @@ describe("review sort labels", () => {
     expect(sortBtn("Developer").textContent).toBe("Developer");
     expect(qaSection().querySelectorAll(".qa-panel").length).toBe(1);
     expect(qaSection().querySelectorAll(".qa-item .card-shell").length).toBe(0);
-    expect(rowCells(12)).toEqual(["QA question 12", "dev-a", "#12", "1 · Your turn"]);
+    // The title cell ends with the card's id (and its copy button).
+    expect(rowCells(12)).toEqual(["QA question 12qa-12", "dev-a", "#12", "1 · Your turn"]);
     expect(rowCells(21)[1]).toBe("Dev-A");
-    expect(rowCells(99)).toEqual(["QA question 99", "Unknown", "#99", "1 · Your turn"]);
+    expect(rowCells(99)).toEqual(["QA question 99qa-99", "Unknown", "#99", "1 · Your turn"]);
     expect(qaSection().querySelector(".topic-title")!.textContent).toBe("QA question 12");
   });
 

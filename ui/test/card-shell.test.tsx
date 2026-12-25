@@ -166,8 +166,9 @@ describe("every card kind renders its chevron through CardShell", () => {
     const question = `Should we ${"really ".repeat(30)}merge?`;
     render(<DecisionCard decision={{ ...decision, title: undefined, question }} index={1} onAnswer={vi.fn()} />);
     const card = document.querySelector<HTMLElement>('[data-decision-id="merge-42"]')!;
-    // Expanded: the header keeps the bot pill, the question is on the card exactly once (the body's full question).
-    expect(card.querySelector(".card-shell-head")!.textContent).toBe("QA");
+    // Expanded: the header keeps the bot pill (and the card's id), the question is on the card exactly once (the body's full question).
+    expect(card.querySelector(".card-shell-head")!.textContent).toBe("QAmerge-42");
+    expect(card.querySelector(".card-shell-head .card-id")!.textContent).toBe("merge-42");
     expect(screen.getAllByText(question)).toHaveLength(1);
     expect(card.textContent!.split("Should we").length - 1).toBe(1);
     expect(card.getAttribute("aria-labelledby")).toBe("q-merge-42");

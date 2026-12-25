@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState, type HTMLAttributes, type ReactNode } from "react";
 import { onPopOutChange, poppedSlot } from "./popout";
 import { CollapseChevron, useCollapsed } from "./collapse";
+import { CardIdCopy } from "./CardIdCopy";
 
 // The one card shell every board card renders through: an <article> with a header row (the chevron first, then the
 // card's title and its other header content: group/label, chips), an optional banner under that row, and a body that
@@ -13,6 +14,9 @@ import { CollapseChevron, useCollapsed } from "./collapse";
 type Props = Omit<HTMLAttributes<HTMLElement>, "id" | "title" | "children"> & {
   /** Names the card; the collapse state is stored under `card:<id>`. */
   id: string;
+  /** The card's own id as bots use it (decision.id, a note's id), shown in the header with a copy button. A nested shell
+   * whose id an enclosing card already shows drops it. A bare shell does not draw it: the caller puts it in its row. */
+  cardId?: string;
   /** Overrides the stored key (review comments keep their existing `review:...` entries). */
   collapseKey?: string;
   /** The card's title (with its bot pill), first after the chevron. A nested shell drops it when it repeats the outer title. */
@@ -37,8 +41,8 @@ type Props = Omit<HTMLAttributes<HTMLElement>, "id" | "title" | "children"> & {
   children?: ReactNode;
 };
 
-// The title text of the enclosing shell, or null at the top level.
-const OuterCard = createContext<{ titleText: string } | null>(null);
+// The title text of the enclosing shell and the card ids it (and its own enclosing shells) show, or null at the top level.
+const OuterCard = createContext<{ titleText: string; cardIds?: string[] } | null>(null);
 
 const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 
@@ -51,6 +55,7 @@ function repeats(inner: string | undefined, outer: string): boolean {
 
 export function CardShell({
   id,
+  cardId,
   collapseKey,
   title,
   titleText,
@@ -82,8 +87,11 @@ export function CardShell({
   const hiddenBody = !nested && stored && holdsPopOut;
   const shownTitle = folded && collapsedTitle !== undefined ? collapsedTitle : title;
   const titleShown = Boolean(shownTitle) && !(nested && repeats(titleText, outer.titleText));
-  const head = titleShown || header || !nested;
-  if (bare) return <OuterCard.Provider value={{ titleText: titleText ?? label }}>{children}</OuterCard.Provider>;
+  // One id per visible card: a nested shell does not repeat an id an enclosing card (or its row) already shows.
+  const idShown = cardId && !outer?.cardIds?.includes(cardId) ? cardId : undefined;
+  const cardIds = [...(outer?.cardIds ?? []), ...(cardId ? [cardId] : [])];
+  const head = titleShown || header || idShown || !nested;
+  if (bare) return <OuterCard.Provider value={{ titleText: titleText ?? label, cardIds }}>{children}</OuterCard.Provider>;
   return (
     <article
       ref={articleRef}
@@ -96,11 +104,12 @@ export function CardShell({
           {!nested && <CollapseChevron collapsed={folded} onToggle={toggle} label={label} />}
           {titleShown && shownTitle}
           {header}
+          {idShown && <CardIdCopy id={idShown} />}
         </header>
       )}
       {banner}
       {!collapsed && (
-        <OuterCard.Provider value={{ titleText: [outer?.titleText, titleText ?? label].filter(Boolean).join(" ") }}>
+        <OuterCard.Provider value={{ titleText: [outer?.titleText, titleText ?? label].filter(Boolean).join(" "), cardIds }}>
           {hiddenBody ? <div hidden>{children}</div> : children}
         </OuterCard.Provider>
       )}
