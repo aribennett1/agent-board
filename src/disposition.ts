@@ -7,7 +7,7 @@
 import { createHash } from 'node:crypto';
 
 /** Bump when a rule changes meaning: every logged row carries it, so shadow numbers from different rule sets are never mixed. */
-export const POLICY_VERSION = 'a2-2026-12-25.1';
+export const POLICY_VERSION = 'a2-2026-12-25.2';
 
 export const FAMILIES = ['claude_lifecycle', 'ci', 'pr_update', 'reminder', 'decision_answer', 'tooling_sync', 'unknown'] as const;
 export type Family = (typeof FAMILIES)[number];
@@ -19,7 +19,7 @@ export const REASONS = [
   // any family
   'unknown_family', 'unknown_state', 'unknown_status', 'batch_unchanged',
   // claude_lifecycle (claude-launch results, boxq jobs)
-  'claude_stuck', 'claude_stuck_superseded', 'claude_failed', 'completion_result_missing', 'completion_result_malformed', 'completion_result_ambiguous',
+  'claude_stuck', 'claude_stuck_superseded', 'claude_failed', 'claude_launch_failed', 'claude_progress_recorded', 'completion_result_missing', 'completion_result_malformed', 'completion_result_ambiguous',
   'completion_blocked', 'completion_work_landed', 'completion_needs_review', 'job_exit_code_not_success', 'job_failed',
   // ci
   'ci_head_changed', 'ci_already_resolved', 'ci_retries_exhausted', 'ci_failure_unknown', 'ci_failure_known', 'ci_required_checks_pending',
@@ -29,12 +29,14 @@ export const REASONS = [
   'pr_review_obligation', 'pr_noop_proven', 'pr_comparison_unknown', 'pr_actionable_change',
   // reminder
   'reminder_resolved', 'reminder_in_progress', 'reminder_actionable_change', 'reminder_deadline_reached', 'reminder_escalation_due',
-  'reminder_dependency_unchanged', 'reminder_bot_can_act',
+  'reminder_dependency_unchanged',
   // decision_answer
-  'decision_mapped_action', 'decision_mapping_unauthorized', 'decision_agent_session',
+  'decision_mapped_action', 'decision_mapping_unauthorized', 'decision_agent_session', 'decision_answer_not_persisted',
   // tooling_sync
-  'tooling_sync_recorded', 'tooling_sync_conflict', 'tooling_sync_repeated_failure', 'tooling_sync_failure_watch', 'tooling_sync_deploy_failed',
+  'tooling_sync_recorded', 'tooling_sync_conflict', 'tooling_sync_repeated_failure', 'tooling_sync_deploy_failed',
 ] as const;
+/** Codes earlier policy versions logged and the current rules no longer give (rows keep them; their policy_version says which rules ran). */
+export const RETIRED_REASONS = ['reminder_bot_can_act', 'tooling_sync_failure_watch'] as const;
 export type Reason = (typeof REASONS)[number];
 
 /** The no-op proofs src/review-push-noop.ts gives (exact git trees or QA's own record). Anything else is not a proof. */
@@ -130,6 +132,10 @@ export type DispositionState = {
     version: string | null;
     /** An active authorization row covers this decision. */
     authorized: boolean;
+    /** The board already stores exactly this answer on the card (PRD A2: persist the answer first). Null / absent when not read. */
+    answerPersisted?: boolean | null;
+    /** The stored answer carries free text (custom text): never a mapped action. */
+    freeText?: boolean | null;
   };
   tooling?: {
     /** tooling-sync's own consecutive push-failure count for the repo, from its state file. */
@@ -150,10 +156,6 @@ export type DispositionPolicy = {
   reminderDeadlineMs: number;
   /** Re-wakes before a reminder escalates. */
   reminderMaxRetries: number;
-  /** tooling-sync push failures in a row that count as repeated. */
-  toolingRepeatThreshold: number;
-  /** How long a single tooling-sync failure is watched before it counts. */
-  toolingRecheckMs: number;
   /** Empty by default: every decision answer goes to a scoped agent session. */
   decisionMappings: readonly DecisionMapping[];
 };
@@ -164,8 +166,6 @@ export const DEFAULT_POLICY: DispositionPolicy = Object.freeze({
   ciRecheckMs: 10 * 60_000,
   reminderDeadlineMs: 60 * 60_000,
   reminderMaxRetries: 1,
-  toolingRepeatThreshold: 3,
-  toolingRecheckMs: 15 * 60_000,
   decisionMappings: Object.freeze([]) as readonly DecisionMapping[],
 });
 
@@ -214,6 +214,69 @@ export const eventIdOf = (parts: readonly unknown[]): string => h(parts);
  */
 export const stateVersionOf = (state: DispositionState | null | undefined): string => { try { return h(state ?? null); } catch { return 'unhashable'; } };
 
+/** Same head when both are SHAs of 7+ characters and one is a prefix of the other (case-insensitive). */
+const sameSha = (a: string | null | undefined, b: string | null | undefined): boolean =>
+  !!a && !!b && a.length >= 7 && b.length >= 7 && (a.toLowerCase().startsWith(b.toLowerCase()) || b.toLowerCase().startsWith(a.toLowerCase()));
+
+export type Generation = { /** What the event itself is about. */ event: string | null; /** What the board's current state holds now. */ current: string | null };
+
+/**
+ * The generation of the work item an event is about (PRD A4): what makes a newer instance of the same item. PR / CI: the head SHA (the event's
+ * vs the current head); reminder: the wake episode (`firstWokenAt`); decision: the card version. Claude / boxq runs carry their launch id in
+ * the item key, so the key is the generation; tooling-sync and unknown events have none. null = not known.
+ * @example
+ * ```ts
+ * import { generationOf } from './disposition.ts';
+ * const ev = { id: 'x', event: 'ci.result', task: 'ci-wait', bot: 'engineer', at: '2026-12-25T12:00:00.000Z', workItemId: 'ci:r#7', itemKind: 'ci_result', pr: 'r#7', sha: 'A'.repeat(40), status: 'failed' };
+ * assert.deepEqual(generationOf(ev, { ci: { headSha: 'b'.repeat(40) } as any }), { event: 'a'.repeat(40), current: 'b'.repeat(40) });
+ * assert.deepEqual(generationOf({ ...ev, event: 'resource.alert', task: 'resource-watch', workItemId: null, itemKind: null }, {}), { event: null, current: null });
+ * ```
+ */
+export function generationOf(e: DispositionEvent, s: DispositionState | null | undefined): Generation {
+  try {
+    const low = (x: string | null | undefined) => (x ? x.toLowerCase() : null);
+    const f = familyOf(e);
+    if (f === 'ci') return { event: low(e.sha), current: low(s?.ci?.headSha) };
+    if (f === 'pr_update') return { event: low(e.sha), current: low(s?.pr?.headSha) };
+    if (f === 'reminder') { const g = s?.reminder?.firstWokenAt ?? null; return { event: g, current: g }; }
+    if (f === 'decision_answer') { const g = s?.decision?.version ?? null; return { event: g, current: g }; }
+    return { event: null, current: null };
+  } catch {
+    return { event: null, current: null };
+  }
+}
+
+/**
+ * True when the event is about an older generation than the board holds now (a different head SHA, an earlier episode): a stale or
+ * out-of-order callback. Unknown on either side is never stale (the legacy behaviour wins).
+ * @example
+ * ```ts
+ * import { isStaleGeneration } from './disposition.ts';
+ * assert.equal(isStaleGeneration({ event: 'a'.repeat(40), current: 'b'.repeat(40) }), true);
+ * assert.equal(isStaleGeneration({ event: 'abcdef1', current: 'abcdef1234567' }), false);
+ * assert.equal(isStaleGeneration({ event: null, current: 'b'.repeat(40) }), false);
+ * assert.equal(isStaleGeneration({ event: '2026-12-25T12:00:00.000Z', current: '2026-12-25T13:00:00.000Z' }), true);
+ * ```
+ */
+export function isStaleGeneration(g: Generation): boolean {
+  if (!g.event || !g.current) return false;
+  if (/^[0-9a-f]{7,40}$/i.test(g.event) && /^[0-9a-f]{7,40}$/i.test(g.current)) return !sameSha(g.event, g.current);
+  return g.event !== g.current;
+}
+
+/**
+ * The stable idempotency key of one logical event for one work item and generation (PRD A4): the same event about the same item at the same
+ * generation always has the same key, whatever the state around it; a new head or episode is a new key.
+ * @example
+ * ```ts
+ * import { idemKeyOf } from './disposition.ts';
+ * assert.equal(idemKeyOf('e1', 'ci:r#7', 'abc1234'), idemKeyOf('e1', 'ci:r#7', 'abc1234'));
+ * assert.notEqual(idemKeyOf('e1', 'ci:r#7', 'abc1234'), idemKeyOf('e1', 'ci:r#7', 'def5678'));
+ * assert.equal(idemKeyOf('e1', null, null).length, 16);
+ * ```
+ */
+export const idemKeyOf = (eventId: string, workItemId: string | null, generation: string | null): string => h(['idem', eventId, workItemId, generation]);
+
 const REMINDER_TASKS = new Set(['rewake', 'stuck']);
 const REMINDER_EVENTS = new Set(['ask.rewake', 'bot.rewake', 'bot.stuck']);
 const DECISION_EVENTS = new Set(['decision.answered', 'item.message', 'decision.clarify', 'review.answer', 'task.answered', 'task.message', 'decision.not_relevant']);
@@ -248,12 +311,12 @@ export function familyOf(e: DispositionEvent): Family {
   return 'unknown';
 }
 
-const sameSha = (a: string | null | undefined, b: string | null | undefined): boolean =>
-  !!a && !!b && a.length >= 7 && b.length >= 7 && (a.toLowerCase().startsWith(b.toLowerCase()) || b.toLowerCase().startsWith(a.toLowerCase()));
 const plus = (iso: string, ms: number): string | null => { const t = Date.parse(iso); return Number.isFinite(t) ? new Date(t + ms).toISOString() : null; };
 
 type Verdict = { d: DispositionKind; r: Reason; deferUntil?: string | null; action?: string | null };
 const exec = (r: Reason): Verdict => ({ d: 'EXECUTE', r });
+
+const PROGRESS = new Set(['started', 'queued', 'running', 'progress', 'launched']);
 
 function claudeRule(e: DispositionEvent, s: DispositionState): Verdict {
   const status = (e.status ?? '').toLowerCase();
@@ -263,8 +326,13 @@ function claudeRule(e: DispositionEvent, s: DispositionState): Verdict {
   }
   const c = s.claude;
   if (!c) return exec('unknown_state');
-  if (status === 'stuck') return c.resultFile !== 'missing' ? { d: 'SUPPRESS', r: 'claude_stuck_superseded' } : exec('claude_stuck');
-  if (['claude_failed', 'launch_failed', 'dead', 'failed', 'timed_out', 'cancelled'].includes(status)) return exec('claude_failed');
+  // Launch / queue / progress: the ledger and status record it; no agent wake (PRD A2).
+  if (PROGRESS.has(status)) return { d: 'SUPPRESS', r: 'claude_progress_recorded' };
+  // Stuck = the launcher's no-progress deadline passed while the run is still going: an exceeded deadline escalates (PRD A2).
+  if (status === 'stuck') return c.resultFile !== 'missing' ? { d: 'SUPPRESS', r: 'claude_stuck_superseded' } : { d: 'ESCALATE', r: 'claude_stuck' };
+  // An unexpected launch failure escalates; a run that started and then failed goes back to its bot (a targeted wake, PRD A3).
+  if (status === 'launch_failed') return { d: 'ESCALATE', r: 'claude_launch_failed' };
+  if (['claude_failed', 'dead', 'failed', 'timed_out', 'cancelled'].includes(status)) return exec('claude_failed');
   if (status !== 'finished') return exec('unknown_status');
   if (c.resultFile === 'missing') return { d: 'ESCALATE', r: 'completion_result_missing' };
   if (c.resultFile === 'malformed' || !c.result) return { d: 'ESCALATE', r: 'completion_result_malformed' };
@@ -312,9 +380,10 @@ function prRule(e: DispositionEvent, s: DispositionState): Verdict {
   const key = e.workItemId ?? '';
   const comment = COMMENT_KINDS.has(e.itemKind ?? '') || key.startsWith('prc:') || key.startsWith('rev:');
   const gate = key.startsWith('blk:') || e.itemKind === 'missing_approvals' || e.itemKind === 'resolved_unfixed';
+  // Pending findings are preserved before anything else, even on a closed PR (PRD A2).
+  if (pr.pendingFindings !== null && pr.pendingFindings > 0) return exec('pr_pending_findings');
   // A comment on a merged PR may still want an answer; head-based work on a closed PR has nothing left to do.
   if (pr.open === false && !comment) return { d: 'SUPPRESS', r: 'pr_closed' };
-  if (pr.pendingFindings !== null && pr.pendingFindings > 0) return exec('pr_pending_findings');
   if (comment) return pr.commentAnswered === true ? { d: 'SUPPRESS', r: 'pr_comment_answered' } : exec('pr_comment_open');
   if (gate) return exec('pr_gate_open');
   if (!pr.headSha) return exec('pr_comparison_unknown');
@@ -342,8 +411,8 @@ function reminderRule(e: DispositionEvent, s: DispositionState, p: DispositionPo
   if (r.dependency && r.dependencyBefore && r.dependency !== r.dependencyBefore) return exec('reminder_actionable_change');
   if (deadline && e.at >= deadline) return escalate ? { d: 'ESCALATE', r: 'reminder_escalation_due' } : exec('reminder_deadline_reached');
   if (escalate) return { d: 'ESCALATE', r: 'reminder_escalation_due' };
-  // Only a recorded outside wait that has not moved is held; local work the bot can do is never held back.
-  if (!r.externalWait) return exec('reminder_bot_can_act');
+  // PRD A2: defer while the dependency is unchanged and no escalation is due, until the durable deadline. (Policy .1 also required an outside
+  // wait and woke with `reminder_bot_can_act`; the PRD has no such condition, so that reason is retired.)
   if (!deadline || !r.dependency || !r.dependencyBefore) return exec('unknown_state');
   return { d: 'DEFER', r: 'reminder_dependency_unchanged', deferUntil: deadline };
 }
@@ -354,21 +423,20 @@ function decisionRule(e: DispositionEvent, s: DispositionState, p: DispositionPo
     ? p.decisionMappings.find((x) => x.decisionKind === d.kind && x.version === d.version && x.answer === e.status)
     : undefined;
   if (!m) return exec('decision_agent_session');
+  // Persist first: a mapping runs only on an answer the board already stores, exactly as given, with no free text (PRD A2).
+  if (d!.answerPersisted !== true || d!.freeText !== false) return exec('decision_answer_not_persisted');
   if (!d!.authorized) return exec('decision_mapping_unauthorized');
   return { d: 'EXECUTE', r: 'decision_mapped_action', action: m.action };
 }
 
-function toolingRule(e: DispositionEvent, s: DispositionState, p: DispositionPolicy): Verdict {
+function toolingRule(e: DispositionEvent): Verdict {
   const status = (e.status ?? '').toLowerCase();
   if (['success', 'ok', 'synced', 'deployed'].includes(status)) return { d: 'SUPPRESS', r: 'tooling_sync_recorded' };
   if (status === 'conflict') return { d: 'ESCALATE', r: 'tooling_sync_conflict' };
   if (status === 'deploy') return { d: 'ESCALATE', r: 'tooling_sync_deploy_failed' };
-  if (status === 'push' || status === 'failure' || status === 'failed') {
-    const n = s.tooling?.consecutiveFailures ?? null;
-    if (n === null) return exec('unknown_state');
-    if (n >= p.toolingRepeatThreshold) return { d: 'ESCALATE', r: 'tooling_sync_repeated_failure' };
-    return { d: 'DEFER', r: 'tooling_sync_failure_watch', deferUntil: plus(e.at, p.toolingRecheckMs) };
-  }
+  // tooling-sync sends a push alert only after its own repeat threshold (PUSH_FAILS_TO_WAKE = 3): the alert IS the existing repeated-failure
+  // escalation and is preserved as is (PRD A2). Policy .1 deferred it when the state file showed fewer failures; that reason is retired.
+  if (status === 'push' || status === 'failure' || status === 'failed') return { d: 'ESCALATE', r: 'tooling_sync_repeated_failure' };
   return exec('unknown_status');
 }
 
@@ -401,7 +469,7 @@ export function decideDisposition(event: DispositionEvent, state: DispositionSta
     else if (family === 'ci') v = ciRule(event, state, policy);
     else if (family === 'pr_update') v = prRule(event, state);
     else if (family === 'reminder') v = reminderRule(event, state, policy);
-    else v = toolingRule(event, state, policy);
+    else v = toolingRule(event);
   } catch {
     v = exec('unknown_state');
   }

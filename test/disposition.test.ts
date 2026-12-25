@@ -22,6 +22,7 @@ const remEv = (at = AT) => ev({ event: 'bot.rewake', task: 'rewake', workItemId:
 const rem = (x: Partial<NonNullable<DispositionState['reminder']>> = {}): DispositionState => ({ reminder: { targetState: 'waiting', inProgress: null, externalWait: 'work_waiting:ci_running', dependency: 'd1', dependencyBefore: 'd1', firstWokenAt: '2026-12-25T11:30:00.000Z', retries: 0, ...x } });
 
 const decEv = (answer: string | null = 'approve') => ev({ event: 'decision.answered', task: 'forward', workItemId: 'decision:card-1', itemKind: 'decision', status: answer });
+const stored = { kind: 'merge_ok', version: '2', answerPersisted: true, freeText: false };
 const mapped: DispositionPolicy = { ...DEFAULT_POLICY, decisionMappings: [{ decisionKind: 'merge_ok', version: '2', answer: 'approve', action: 'merge_pr' }] };
 
 const toolEv = (problem: string) => ev({ event: 'tooling_sync.alert', task: 'tooling-sync', bot: 'grok bot', workItemId: 'failure:tooling-sync/agent-board/' + problem, itemKind: 'tooling_sync', status: problem });
@@ -48,7 +49,9 @@ const TABLE: Row[] = [
   ['completion: clean success whose work already landed', claudeEv('finished'), claude({ workLanded: 'pushed' }), ['SUPPRESS', 'completion_work_landed']],
   ['completion: clean success still needs the bot\'s judgment', claudeEv('finished'), claude(), ['EXECUTE', 'completion_needs_review']],
   ['claude failed', claudeEv('claude_failed'), claude({ resultFile: 'missing', result: undefined }), ['EXECUTE', 'claude_failed']],
-  ['claude stuck while still running', claudeEv('stuck'), claude({ resultFile: 'missing', result: undefined, running: true }), ['EXECUTE', 'claude_stuck']],
+  ['claude stuck while still running: an exceeded deadline escalates', claudeEv('stuck'), claude({ resultFile: 'missing', result: undefined, running: true }), ['ESCALATE', 'claude_stuck']],
+  ['claude launch failure escalates', claudeEv('launch_failed'), claude({ resultFile: 'present', result: { ...okResult, status: 'launch_failed' } }), ['ESCALATE', 'claude_launch_failed']],
+  ['claude queue / progress is recorded without a wake', claudeEv('queued'), claude({ resultFile: 'missing', result: undefined, running: null }), ['SUPPRESS', 'claude_progress_recorded']],
   ['claude stuck but the run has since ended', claudeEv('stuck'), claude(), ['SUPPRESS', 'claude_stuck_superseded']],
   ['boxq exit 0 is not business success', ev({ event: 'boxq.done', task: 'boxq', workItemId: 'boxq:j1', status: '0' }), {}, ['EXECUTE', 'job_exit_code_not_success']],
   ['boxq non-zero exit', ev({ event: 'boxq.done', task: 'boxq', workItemId: 'boxq:j1', status: '2' }), {}, ['EXECUTE', 'job_failed']],
@@ -77,6 +80,7 @@ const TABLE: Row[] = [
   ['pr: review obligation on a newly opened PR', pushEv({ event: 'pr.opened', task: 'pr-opened-watch' }), pr({ reviewObligation: true, noop: 'same_tree' }), ['EXECUTE', 'pr_review_obligation']],
   ['pr: review obligation when nothing is proven', pushEv(), pr({ reviewObligation: true }), ['EXECUTE', 'pr_review_obligation']],
   ['pr: closed PR, head work is moot', pushEv(), pr({ open: false }), ['SUPPRESS', 'pr_closed']],
+  ['pr: pending findings are preserved even on a closed PR', pushEv(), pr({ open: false, pendingFindings: 1 }), ['EXECUTE', 'pr_pending_findings']],
   ['pr: comment answered', commentEv(), pr({ commentAnswered: true }), ['SUPPRESS', 'pr_comment_answered']],
   ['pr: comment open', commentEv(), pr({ commentAnswered: null }), ['EXECUTE', 'pr_comment_open']],
   ['pr: comment on a closed PR still wants an answer', commentEv(), pr({ open: false }), ['EXECUTE', 'pr_comment_open']],
@@ -90,13 +94,15 @@ const TABLE: Row[] = [
   ['reminder: deadline reached wakes', remEv('2026-12-25T12:31:00.000Z'), rem(), ['EXECUTE', 'reminder_deadline_reached']],
   ['reminder: deadline reached after the last try escalates', remEv('2026-12-25T12:31:00.000Z'), rem({ retries: 1 }), ['ESCALATE', 'reminder_escalation_due']],
   ['reminder: escalation due before the deadline', remEv(), rem({ retries: 1 }), ['ESCALATE', 'reminder_escalation_due']],
-  ['reminder: local work is never held back', remEv(), rem({ externalWait: null }), ['EXECUTE', 'reminder_bot_can_act']],
+  ['reminder: dependency unchanged defers whoever must act (PRD A2 has no outside-wait condition)', remEv(), rem({ externalWait: null }), ['DEFER', 'reminder_dependency_unchanged']],
   ['reminder: no previous dependency to compare', remEv(), rem({ dependencyBefore: null }), ['EXECUTE', 'unknown_state']],
   ['reminder: no wake target (no durable deadline)', remEv(), rem({ firstWokenAt: null }), ['EXECUTE', 'unknown_state']],
   // decision_answer
   ['decision: no mapping registered: scoped agent session', decEv(), { decision: { kind: null, version: null, authorized: false } }, ['EXECUTE', 'decision_agent_session']],
-  ['decision: exact registered + authorized mapping', decEv(), { decision: { kind: 'merge_ok', version: '2', authorized: true } }, ['EXECUTE', 'decision_mapped_action'], mapped],
-  ['decision: mapping matched but not authorized', decEv(), { decision: { kind: 'merge_ok', version: '2', authorized: false } }, ['EXECUTE', 'decision_mapping_unauthorized'], mapped],
+  ['decision: exact registered + authorized mapping on a persisted answer', decEv(), { decision: { ...stored, authorized: true } }, ['EXECUTE', 'decision_mapped_action'], mapped],
+  ['decision: mapping matched but not authorized', decEv(), { decision: { ...stored, authorized: false } }, ['EXECUTE', 'decision_mapping_unauthorized'], mapped],
+  ['decision: answer not persisted yet never runs the mapping', decEv(), { decision: { ...stored, authorized: true, answerPersisted: false } }, ['EXECUTE', 'decision_answer_not_persisted'], mapped],
+  ['decision: free text never runs the mapping', decEv(), { decision: { ...stored, authorized: true, freeText: true } }, ['EXECUTE', 'decision_answer_not_persisted'], mapped],
   ['decision: other version never maps', decEv(), { decision: { kind: 'merge_ok', version: '3', authorized: true } }, ['EXECUTE', 'decision_agent_session'], mapped],
   ['decision: other answer never maps', decEv('reject'), { decision: { kind: 'merge_ok', version: '2', authorized: true } }, ['EXECUTE', 'decision_agent_session'], mapped],
   ['decision: Eric\'s answer is never suppressed as a duplicate', decEv(), { deliveredUnchanged: true, decision: { kind: null, version: null, authorized: false } }, ['EXECUTE', 'decision_agent_session']],
@@ -104,8 +110,9 @@ const TABLE: Row[] = [
   ['tooling: success recorded without a wake', toolEv('success'), { tooling: { consecutiveFailures: 0 } }, ['SUPPRESS', 'tooling_sync_recorded']],
   ['tooling: conflict escalates', toolEv('conflict'), { tooling: { consecutiveFailures: 0 } }, ['ESCALATE', 'tooling_sync_conflict']],
   ['tooling: repeated push failures escalate', toolEv('push'), { tooling: { consecutiveFailures: 3 } }, ['ESCALATE', 'tooling_sync_repeated_failure']],
-  ['tooling: a single failure is watched', toolEv('push'), { tooling: { consecutiveFailures: 1 } }, ['DEFER', 'tooling_sync_failure_watch']],
-  ['tooling: failure count unknown', toolEv('push'), { tooling: { consecutiveFailures: null } }, ['EXECUTE', 'unknown_state']],
+  // tooling-sync alerts on push only after its own 3-in-a-row threshold: the alert is the existing escalation, preserved whatever the count reads now
+  ['tooling: a push alert escalates even if the count reads lower now', toolEv('push'), { tooling: { consecutiveFailures: 1 } }, ['ESCALATE', 'tooling_sync_repeated_failure']],
+  ['tooling: a push alert escalates with the count unknown', toolEv('push'), { tooling: { consecutiveFailures: null } }, ['ESCALATE', 'tooling_sync_repeated_failure']],
   ['tooling: failed deploy escalates', toolEv('deploy'), { tooling: { consecutiveFailures: null } }, ['ESCALATE', 'tooling_sync_deploy_failed']],
 ];
 
@@ -136,7 +143,7 @@ test('a reminder DEFER carries the durable deadline: first wake + policy deadlin
 });
 
 test('mapped decision carries the registered action and counts as an avoided wake', () => {
-  const d = decideDisposition(decEv(), { decision: { kind: 'merge_ok', version: '2', authorized: true } }, mapped);
+  const d = decideDisposition(decEv(), { decision: { ...stored, authorized: true } }, mapped);
   assert.equal(d.action, 'merge_pr');
   assert.equal(d.avoidsWake, true);
 });

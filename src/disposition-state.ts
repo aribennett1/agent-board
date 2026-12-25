@@ -257,7 +257,11 @@ function decisionState(db: DatabaseSync, ev: DispositionEvent, policy: Dispositi
   let authorized = false;
   try { authorized = !!db.prepare("SELECT 1 FROM authorizations WHERE source_kind = 'decision' AND source_id = ? AND status = 'active' LIMIT 1").get(id); } catch { unknown.push('authorizations'); }
   const version = d.version ?? d.rev ?? null;
-  return { kind: str(d.kind), version: version === null ? null : String(version), authorized };
+  // Persist first (PRD A2): the card must already hold exactly this answer; any custom text makes it free text.
+  const a = d.answer && typeof d.answer === 'object' ? d.answer : null;
+  const answerPersisted = !!a && !!a.answered_at && !!ev.status && (a.answer === ev.status || a.action === ev.status);
+  const freeText = a ? (typeof a.custom_text === 'string' && !!a.custom_text.trim()) : null;
+  return { kind: str(d.kind), version: version === null ? null : String(version), authorized, answerPersisted, freeText };
 }
 
 function toolingState(ev: DispositionEvent, repo: string | null, file: string | undefined, reads: DispositionReads, unknown: string[]): NonNullable<DispositionState['tooling']> {

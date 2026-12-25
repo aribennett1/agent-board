@@ -93,7 +93,12 @@ export function loadAttentionConfig(env: Env = process.env): AttentionConfig {
 
 const DISPOSITION_FAMILIES = FAMILIES;
 export type DispositionMode = 'off' | 'shadow' | 'enforce';
-export type DispositionModes = { /** false = AB_DISPOSITION=off: the kill switch, legacy routing only and no disposition rows. */ enabled: boolean; families: Record<(typeof DISPOSITION_FAMILIES)[number], DispositionMode> };
+export type DispositionModes = {
+  /** false = AB_DISPOSITION=off: the kill switch, legacy routing only and no disposition rows. */ enabled: boolean;
+  families: Record<(typeof DISPOSITION_FAMILIES)[number], DispositionMode>;
+  /** Families rolled back to legacy routing by their kill file (`disposition.<family>.off`); their pending rows are reconciled to legacy. */
+  rolledBack: (typeof DISPOSITION_FAMILIES)[number][];
+};
 
 /**
  * Wake disposition modes (docs/disposition.md), the one config surface. Global kill switch (nothing computed or logged, legacy only):
@@ -101,12 +106,24 @@ export type DispositionModes = { /** false = AB_DISPOSITION=off: the kill switch
  * ops scripts that wake through ops/wake-bot.mjs in their own processes. AB_DISPOSITION_<FAMILY>=off|shadow|enforce per family (e.g.
  * AB_DISPOSITION_CI); every family defaults to shadow and an unknown value is shadow, never enforce. `enforce` is inert until that family has an
  * enforcement hook (src/disposition-log.ts ENFORCEMENT_HOOKS, empty today): it still logs as shadow.
+ * Per-family rollback without a restart or code change (PRD A4 / section 6): the file `disposition.<family>.off` in the same directory
+ * (e.g. `disposition.ci.off`) turns that family off in every process on its next wake and wins over its env value; the family is listed in
+ * `rolledBack` so src/disposition-queue.ts hands its pending rows back to legacy routing.
  * @example
  * ```ts
+ * import { mkdtempSync, writeFileSync } from 'node:fs';
+ * import { tmpdir } from 'node:os';
+ * import { join } from 'node:path';
  * import { loadDispositionModes } from './config.ts';
  * const m = loadDispositionModes({ AGENT_BOARD_DB: '/nonexistent/board.db' });
  * assert.equal(m.enabled, true);
  * assert.equal(m.families.ci, 'shadow');
+ * const dir = mkdtempSync(join(tmpdir(), 'ab-flags-'));
+ * writeFileSync(join(dir, 'disposition.ci.off'), '');
+ * const r = loadDispositionModes({ AGENT_BOARD_DB: join(dir, 'board.db'), AB_DISPOSITION_CI: 'shadow' });
+ * assert.equal(r.families.ci, 'off');
+ * assert.deepEqual(r.rolledBack, ['ci']);
+ * assert.equal(r.families.reminder, 'shadow');
  * assert.equal(loadDispositionModes({ AB_DISPOSITION_CI: 'off' }).families.ci, 'off');
  * assert.equal(loadDispositionModes({ AB_DISPOSITION_CI: 'bogus' }).families.ci, 'shadow');
  * assert.equal(loadDispositionModes({ AB_DISPOSITION: 'off' }).enabled, false);
@@ -119,8 +136,13 @@ export function loadDispositionModes(env: Env = process.env): DispositionModes {
   let killed = false;
   // With no AGENT_BOARD_DB (an ops script), the live data dir: ops/wake-bot.mjs opens the live board.db by the same default.
   const db = env.AGENT_BOARD_DB?.trim();
-  try { killed = existsSync(env.AB_DISPOSITION_KILL_FILE?.trim() || join(db ? dirname(resolve(db)) : '/workspace/agent-board-data', 'disposition.off')); } catch { /* unreadable: not killed */ }
-  return { enabled: env.AB_DISPOSITION?.trim().toLowerCase() !== 'off' && !killed, families };
+  const dataDir = db ? dirname(resolve(db)) : '/workspace/agent-board-data';
+  try { killed = existsSync(env.AB_DISPOSITION_KILL_FILE?.trim() || join(dataDir, 'disposition.off')); } catch { /* unreadable: not killed */ }
+  const rolledBack: DispositionModes['rolledBack'] = [];
+  for (const f of DISPOSITION_FAMILIES) {
+    try { if (existsSync(join(dataDir, `disposition.${f}.off`))) { families[f] = 'off'; rolledBack.push(f); } } catch { /* unreadable: env value stands */ }
+  }
+  return { enabled: env.AB_DISPOSITION?.trim().toLowerCase() !== 'off' && !killed, families, rolledBack };
 }
 
 export type PlannerGlanceConfig ={ routedFile: string; plansDir: string; openTicketsFile: string };

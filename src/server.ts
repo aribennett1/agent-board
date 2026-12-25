@@ -10,6 +10,7 @@ import { open } from './db.ts';
 import { loadServerConfig, loadPlannerGlanceConfig, ConfigError } from './config.ts';
 import { makeNotify, type Notify } from './webhook.ts';
 import { shadowBegin, shadowFinish } from './disposition-log.ts';
+import { dispositionStatus, processDispositions, runWatchdog } from './disposition-queue.ts';
 import { OWNERS, addNote, expireStaleOpenWakes, getTask, ingest, printSender, runWake, type Clock } from './board.ts';
 import { boardVersion } from './version.ts';
 import { recordDeploy } from './deploy-record.ts';
@@ -119,7 +120,8 @@ export function createApp(db: DatabaseSync, clock: Clock, opts: AppOptions = {})
     if (b.on) kickGithubHeld(); // everything held goes out now (src/github-held.ts)
     return c.json(githubWritesView(db));
   });
-  app.get('/api/telemetry/health', (c) => c.json(telemetryHealthJson(), 200, { 'Cache-Control': 'no-store' }));
+  // `disposition`: shadow disposition flags, open / recent durable rows and watchdog findings (src/disposition-queue.ts). Read-only.
+  app.get('/api/telemetry/health', (c) => c.json({ ...telemetryHealthJson(), disposition: dispositionStatus(db, clock.now().toISOString()) }, 200, { 'Cache-Control': 'no-store' }));
 
 
   function readBody(raw: string): Json | null {
@@ -265,6 +267,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     // Wakes held as part of a burst go out as one per bot once its window ends (src/bot-wake.ts holdWake).
     await flushHeldWakes(db, now.toISOString(), { envFile });
   }, 15_000);
+  // Shadow disposition durable processing and watchdog (src/disposition-queue.ts, PRD A4): its own poller, so it never delays a wake. It settles,
+  // reconciles and rolls back wake_dispositions rows and records overdue work; it sends no wake and no notice (no family is enforced). Never throws.
+  startPoller('disposition-queue', async () => { const now = new Date().toISOString(); processDispositions(db, now); runWatchdog(db, now); }, 60_000);
   // Answers with no bot reply after 30 minutes: one re-wake of that bot, and a notification for Eric (src/rewake.ts).
   startRewakeTimer(db, makeRewakeSend(db, { envFile }));
   // New comments, reviews and failed checks on Eric's open PRs: one batched Engineer wake, polled adaptively (about 1 minute with active work, 3 minutes idle) (src/pr-watch.ts). Reads GitHub only.
