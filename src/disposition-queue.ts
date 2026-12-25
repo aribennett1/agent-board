@@ -29,6 +29,7 @@ import { dispositionSeams, ensureDispositionLog, ENFORCEMENT_HOOKS, PENDING_RECH
 import { claudeRunsDir } from './claude-item.ts';
 import { JOB_MAX_MS, WORK_JOBS_DIR } from './work-jobs.ts';
 import { emit } from './telemetry.ts';
+import { emitDispositionFailure } from './disposition-telemetry.ts';
 import { postNotice } from './notices.ts';
 
 /** Processing failures before a row is `failed` (one per OUTBOX_BACKOFF_MS step, then the last). */
@@ -167,13 +168,14 @@ export function settleOf(db: DatabaseSync, row: Row, now: string, policy: Dispos
 export function reconcileInterrupted(db: DatabaseSync, now: string): number {
   ensureDispositionLog(db);
   return tx(db, () => {
-    const rows = db.prepare("SELECT id, attempts FROM wake_dispositions WHERE proc_state = 'claimed' AND (claim_until IS NULL OR claim_until < ?)").all(now) as { id: number; attempts: number }[];
+    const rows = db.prepare("SELECT id, attempts, family FROM wake_dispositions WHERE proc_state = 'claimed' AND (claim_until IS NULL OR claim_until < ?)").all(now) as { id: number; attempts: number; family: string }[];
     const up = db.prepare(`UPDATE wake_dispositions SET proc_state = ?, attempts = ?, next_try_at = ?, last_error = 'interrupted: claim expired before completion', resolution = ?, resolved_at = ?,
       claim_token = NULL, claim_until = NULL, state_seq = state_seq + 1 WHERE id = ? AND proc_state = 'claimed'`);
     for (const r of rows) {
       const n = r.attempts + 1;
       if (n >= MAX_PROCESS_ATTEMPTS) up.run('failed', n, null, 'retries_exhausted', now, r.id);
       else up.run('pending', n, now, null, null, r.id);
+      emitDispositionFailure({ kind: n >= MAX_PROCESS_ATTEMPTS ? 'retries_exhausted' : 'claim_interrupted', at: now, ref: `row:${r.id}`, family: r.family, rowId: r.id, attempt: n });
     }
     return rows.length;
   });
@@ -250,7 +252,10 @@ export function processDispositions(db: DatabaseSync, now: string, o: { limit?: 
         const fail: Settle = n >= MAX_PROCESS_ATTEMPTS
           ? { proc_state: 'failed', resolution: 'retries_exhausted', last_error: errText(e), attempts: n }
           : { proc_state: 'pending', resolution: null, next_try_at: plusMs(now, OUTBOX_BACKOFF_MS[n - 1]), last_error: errText(e), attempts: n };
-        if (completeClaim(db, c, fail, now)) { if (fail.proc_state === 'failed') res.failed++; else res.repended++; } else res.lost++;
+        if (completeClaim(db, c, fail, now)) {
+          if (fail.proc_state === 'failed') res.failed++; else res.repended++;
+          emitDispositionFailure({ kind: fail.proc_state === 'failed' ? 'retries_exhausted' : 'process_error', at: now, ref: `row:${row.id}`, family: row.family, rowId: row.id, attempt: n, error: e, task: row.task, bot: row.bot });
+        } else res.lost++;
         continue;
       }
       // Persist the settled state first; the side effect runs only if this worker's compare-and-set won.
