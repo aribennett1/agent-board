@@ -46,7 +46,19 @@ export function targetKeys(d: Json): string[] {
 
 export type RepeatOk = { id: string; label: string; at: string; key: string };
 
-/** The earlier card that already holds his OK for what this raise asks about, or null. Never a re-raise of the card's own id, a statement, or a raise that names repeat_of. */
+/**
+ * The earlier card that already holds his OK for what this raise asks about, or null. Never a re-raise of the card's own id, a statement, or a raise that names repeat_of.
+ * A match is a card (not superseded) whose OK answer (isOkAnswer) is from the last 7 days and that shares a targetKeys key; the newest wins.
+ *
+ * @example
+ * ```ts
+ * import { repeatOk } from './repeat-ok.ts'
+ * const url = 'https://github.com/ROWSHR/rows-backend/pull/12#discussion_r5'
+ * const old = { id: 'a', group: '#12', answers_comment: { url }, answer: { answer: 'post', answer_label: 'Post', answered_by: 'app', answered_at: '2026-12-01T15:00:00Z' } }
+ * const hit = repeatOk([old], { id: 'b', group: '#12', answers_comment: { url } }, new Date('2026-12-02T00:00:00Z'))
+ * assert.deepEqual(hit, { id: 'a', label: 'Post', at: '2026-12-01T15:00:00Z', key: 'pr12#discussion_r5' })
+ * ```
+ */
 export function repeatOk(cards: Json[], d: Json, now: Date = new Date()): RepeatOk | null {
   if (d?.repeat_of || d?.kind === 'statement') return null;
   const mine = new Set(targetKeys(d));
@@ -62,6 +74,16 @@ export function repeatOk(cards: Json[], d: Json, now: Date = new Date()): Repeat
   return best;
 }
 
+/**
+ * The repeat_ok refusal text: which card already has his OK, his answer, and when (Eastern time).
+ *
+ * @example
+ * ```ts
+ * import { repeatOkMessage } from './repeat-ok.ts'
+ * const msg = repeatOkMessage('raise', { id: 'b' }, { id: 'a', label: 'Post', at: '2026-12-01T15:00:00Z', key: 'pr12#discussion_r5' })
+ * assert.match(msg, /^raise b asks for an OK Eric already gave on a: he answered "Post" on Dec 1/)
+ * ```
+ */
 export const repeatOkMessage = (cmd: string, d: Json, hit: RepeatOk): string => {
   const when = new Date(hit.at).toLocaleString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
   return `${cmd} ${d.id} asks for an OK Eric already gave on ${hit.id}: he answered "${hit.label}" on ${when} ET (same ${hit.key}).`;

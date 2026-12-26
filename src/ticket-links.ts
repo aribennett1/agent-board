@@ -45,7 +45,15 @@ export function bareRefs(text: string): BareRef[] {
 }
 
 /** Turns each bare ticket id (ROWS-1234) outside a markdown link or URL into [ROWS-1234](linear link). Ticket links have one fixed
- *  shape, so a statement (ab say) is fixed instead of refused (Dec 1 2026: a Grok Bot say was refused for a bare ticket id). */
+ *  shape, so a statement (ab say) is fixed instead of refused (Dec 1 2026: a Grok Bot say was refused for a bare ticket id).
+ *
+ * @example
+ * ```ts
+ * import { linkBareTickets } from './ticket-links.ts'
+ * assert.equal(linkBareTickets('See ROWS-12.'), 'See [ROWS-12](https://linear.app/rows/issue/ROWS-12).')
+ * assert.equal(linkBareTickets('[ROWS-12](x)'), '[ROWS-12](x)')
+ * ```
+ */
 export function linkBareTickets(text: string): string {
   if (typeof text !== 'string' || !text) return text;
   const masked = maskLinked(text);
@@ -58,7 +66,17 @@ export function linkBareTickets(text: string): string {
   return out + text.slice(last);
 }
 
-/** Repo named by an `ab say --ref` (a GitHub PR link or a pr:/mypr:/prc:/chk: item key), else null. */
+/**
+ * Repo named by an `ab say --ref` (a github.com/ROWSHR PR link or a pr:/mypr:/prc:/chk: item key), else null.
+ *
+ * @example
+ * ```ts
+ * import { refRepo } from './ticket-links.ts'
+ * assert.equal(refRepo('prc:api/12:34'), 'api')
+ * assert.equal(refRepo('https://github.com/ROWSHR/rows-backend/pull/9'), 'rows-backend')
+ * assert.equal(refRepo('ROWS-1'), null)
+ * ```
+ */
 export function refRepo(ref: unknown): string | null {
   if (typeof ref !== 'string') return null;
   const m = /github\.com\/ROWSHR\/([A-Za-z0-9._-]+)\/pull\//i.exec(ref) ?? /^(?:pr|mypr|prc|chk):([A-Za-z0-9._-]+)\//.exec(ref);
@@ -69,7 +87,16 @@ const ANY_PR_RE = /\b([A-Za-z0-9._-]+)#(\d+)\b|\bPR\s*#?(\d+)\b|#(\d{3,})\b/gi;
 
 /** Turns bare PR mentions (#2015, PR 2015, repo#2015) outside links/URLs into [#2015](https://github.com/ROWSHR/<repo>/pull/2015).
  *  A bare number uses defaultRepo (the --ref's repo, else rows-backend, the same default raise uses for a repo-less PR group).
- *  "finding #123"-style numbers are left alone, as bareRefs does (Dec 1 2026: an Engineer say was refused for a bare #2015). */
+ *  "finding #123"-style numbers are left alone, as bareRefs does (Dec 1 2026: an Engineer say was refused for a bare #2015).
+ *
+ * @example
+ * ```ts
+ * import { linkBarePrs } from './ticket-links.ts'
+ * assert.equal(linkBarePrs('Fixed in #2015 and api#7'),
+ *   'Fixed in [#2015](https://github.com/ROWSHR/rows-backend/pull/2015) and [#7](https://github.com/ROWSHR/api/pull/7)')
+ * assert.equal(linkBarePrs('see finding #123'), 'see finding #123')
+ * ```
+ */
 export function linkBarePrs(text: string, defaultRepo = 'rows-backend'): string {
   if (typeof text !== 'string' || !text) return text;
   const masked = maskLinked(text);
@@ -110,6 +137,18 @@ export function ownRefKeys(d: Json): Set<string> {
   return keys;
 }
 
+/**
+ * The refusal for bare ticket ids (ROWS-1234) and PR mentions (#2015, PR 2015, repo#2015) in text outside markdown links and URLs,
+ * showing the link to write for each (PRs with a <repo> placeholder), prefixed with `field: ` when given; null when there are none.
+ * Keys in ignore (the card's own ticket/PR) do not count.
+ *
+ * @example
+ * ```ts
+ * import { ticketLinkError } from './ticket-links.ts'
+ * assert.equal(ticketLinkError('See ROWS-12', 'context'), 'context: link tickets as [ROWS-12](https://linear.app/rows/issue/ROWS-12)')
+ * assert.equal(ticketLinkError('See ROWS-12', 'context', new Set(['ROWS-12'])), null)
+ * ```
+ */
 export function ticketLinkError(text: string, field?: string, ignore?: Set<string>): string | null {
   const refs = bareRefs(text).filter((r) => !ignore || (!ignore.has(r.key) && !ignore.has(r.key.toUpperCase())));
   if (!refs.length) return null;
@@ -223,6 +262,18 @@ export function linkCardRefs(d: Json): void {
   if (slack) set(slack, 'text');
 }
 
+/**
+ * ticketLinkError for each user-visible field of a card (visibleFields), ignoring the ticket/PR its group or card_ref already links
+ * (except in slack.text, which is posted off the board). Returns the first refusal, or null. Raise runs linkCardRefs first, so this
+ * only catches what that could not link.
+ *
+ * @example
+ * ```ts
+ * import { cardTicketLinkError } from './ticket-links.ts'
+ * assert.equal(cardTicketLinkError({ group: 'ROWS-12', context: 'About ROWS-12' }), null)
+ * assert.equal(cardTicketLinkError({ context: 'About #2015' }), 'context: link PRs as [#2015](https://github.com/ROWSHR/<repo>/pull/2015)')
+ * ```
+ */
 export function cardTicketLinkError(d: Json): string | null {
   const own = ownRefKeys(d);
   for (const [field, text] of visibleFields(d)) {

@@ -13,10 +13,33 @@ export type SlackDraftFields = {
 
 const SLACK_KEYS = new Set(['channel_id', 'channel', 'text', 'thread_ts', 'permalink']);
 
+/**
+ * True for a Slack draft card: kind "slack_draft", or a slack object (not an array) on the card.
+ *
+ * @example
+ * ```ts
+ * import { isSlackDraft } from './slack-draft.ts'
+ * assert.equal(isSlackDraft({ kind: 'slack_draft' }), true)
+ * assert.equal(isSlackDraft({ slack: { text: 'x' } }), true)
+ * assert.equal(isSlackDraft({}), false)
+ * ```
+ */
 export function isSlackDraft(d: { kind?: unknown; slack?: unknown }): boolean {
   return d.kind === 'slack_draft' || (d.slack != null && typeof d.slack === 'object' && !Array.isArray(d.slack));
 }
 
+/**
+ * The kind / slack field error of a card, or null. kind may only be slack_draft or undo_pass; a slack draft needs a slack object with only
+ * the known keys, a C/G/D channel_id, a channel name, text that starts with SLACK_PREFIX, and a valid thread_ts / https permalink when set.
+ *
+ * @example
+ * ```ts
+ * import { slackDraftError, SLACK_PREFIX } from './slack-draft.ts'
+ * assert.equal(slackDraftError({ kind: 'slack_draft', slack: { channel_id: 'C12345678', channel: '#qa', text: SLACK_PREFIX + ' Hi' } }), null)
+ * assert.equal(slackDraftError({ kind: 'note' }), 'kind must be slack_draft or undo_pass when set')
+ * assert.equal(slackDraftError({}), null)
+ * ```
+ */
 export function slackDraftError(d: { kind?: unknown; slack?: unknown }): string | null {
   // undo_pass (ab build undo-pass) is the other kind a raise may carry; its own rules are undoPassError (src/raise-core.ts).
   if (d.kind !== undefined && d.kind !== 'slack_draft' && d.kind !== 'undo_pass') return 'kind must be slack_draft or undo_pass when set';
@@ -50,6 +73,17 @@ export function withSlackPrefix(text: string): string {
   return `${SLACK_PREFIX}\n\n${text}`;
 }
 
+/**
+ * A slack object cleaned for storing: channel_id, channel, thread_ts and permalink trimmed (numbers made strings; empty thread_ts and
+ * permalink dropped), unknown keys dropped, and text trimmed with SLACK_PREFIX added when missing. Does not validate (see slackDraftError).
+ *
+ * @example
+ * ```ts
+ * import { normalizeSlack, SLACK_PREFIX } from './slack-draft.ts'
+ * const s = normalizeSlack({ channel_id: ' C12345678 ', channel: '#qa', text: 'Hi', thread_ts: '' } as any)
+ * assert.deepEqual(s, { channel_id: 'C12345678', channel: '#qa', text: SLACK_PREFIX + '\n\nHi' })
+ * ```
+ */
 export function normalizeSlack(s: SlackDraftFields): SlackDraftFields {
   const str = (v: unknown) => (typeof v === 'string' || typeof v === 'number' ? String(v).trim() : '');
   const out: SlackDraftFields = {

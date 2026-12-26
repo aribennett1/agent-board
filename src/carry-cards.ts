@@ -25,6 +25,22 @@ export function stampFor(b: Json, d: Json, pr: number): { key: string; sha: stri
   return null;
 }
 
+/**
+ * ab carry-cards for PR `pr` at the newly stamped `sha`: each open engineer-prc-<pr>-<comment> card hidden only because its group's stamp
+ * moved to sha gets carried_from / carried_sha / carried_at set (mutates b unless dryRun). Answered, superseded, push, sha-less, already
+ * carried and otherwise-closed cards are skipped with a reason. Returns {carried: [{id, from, to}], skipped: [{id, why}]}. Writes nothing
+ * else: the caller stores b.
+ *
+ * @example
+ * ```ts
+ * import { carryCards } from './carry-cards.ts'
+ * const b: any = { stamps: { '#12': 'bbbbbbb1' }, decisions: [{ id: 'engineer-prc-12-99', sha: 'aaaaaaa1', group: '#12' }, { id: 'engineer-prc-12-98', answer: {} }] }
+ * const r = carryCards(b, 12, 'bbbbbbb1', () => true, true)
+ * assert.deepEqual(r.carried, [{ id: 'engineer-prc-12-99', from: 'aaaaaaa1', to: 'bbbbbbb1' }])
+ * assert.deepEqual(r.skipped, [{ id: 'engineer-prc-12-98', why: 'answered' }])
+ * assert.equal(b.decisions[0].carried_sha, undefined)
+ * ```
+ */
 export function carryCards(b: Json, pr: number, sha: string, isOpen: (d: Json) => boolean, dryRun = false) {
   const re = new RegExp(`^engineer-prc-${pr}-\\d+$`);
   const carried: Json[] = [], skipped: Json[] = [];

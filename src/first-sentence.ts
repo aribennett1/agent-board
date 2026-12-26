@@ -32,14 +32,35 @@ export function firstSentence(text: string | null | undefined): string {
   return out.trim();
 }
 
-/** Why a given title cannot be used, or null: it must be one line of at most MAX_VISIBLE visible characters. */
+/**
+ * Why a given title cannot be used, or null: it must be one line of at most MAX_VISIBLE (100) visible characters.
+ *
+ * @example
+ * ```ts
+ * import { noticeTitleError } from './first-sentence.ts'
+ * assert.equal(noticeTitleError('Deploy done'), null)
+ * assert.equal(noticeTitleError('two\nlines'), 'title must be one line')
+ * assert.match(noticeTitleError('a'.repeat(101)), /^title is 101 visible characters/)
+ * ```
+ */
 export function noticeTitleError(title: string): string | null {
   if (/[\r\n]/.test(title)) return "title must be one line";
   const n = visibleLength(title.trim());
   return n > MAX_VISIBLE ? `title is ${n} visible characters; pass a short complete line of ${MAX_VISIBLE} or fewer` : null;
 }
 
-/** The title to store: the explicit one when valid, else the first sentence when it fits, else "" (no title). */
+/**
+ * The title to store: the explicit one (trimmed) when valid, else the first sentence when it fits, else "" (no title). An explicit
+ * title that is invalid gives "", not the first sentence.
+ *
+ * @example
+ * ```ts
+ * import { noticeTitle } from './first-sentence.ts'
+ * assert.equal(noticeTitle('Deployed the fix. More text here.'), 'Deployed the fix.')
+ * assert.equal(noticeTitle('Deployed the fix.', ' Deploy '), 'Deploy')
+ * assert.equal(noticeTitle('Deployed the fix.', 'two\nlines'), '')
+ * ```
+ */
 export function noticeTitle(text: string, explicit?: string | null): string {
   if (explicit != null && explicit.trim()) return noticeTitleError(explicit) ? "" : explicit.trim();
   const s = firstSentence(text);

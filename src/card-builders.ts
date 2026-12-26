@@ -101,7 +101,6 @@ export function slackDraftCard(o: { id: string; bot: string; why: string; group:
   };
 }
 
-/** Builds the full card from prose + records, then preflights it with the raise lint. Never drops prose: unknown prose keys are errors. */
 /** Engineer's decision cards need feature_summary: one line, one sentence, not a quote or "Bottom line". Returns the sentence or an error. */
 function featureSummaryOf(prose: Prose): { summary?: string; error?: string } {
   const v = prose.feature_summary;
@@ -118,6 +117,23 @@ const withSummary = (summary: string, context: unknown) => {
   return c.trimStart().startsWith(summary) ? c : lead + (c.trim() ? '\n\n' + c : '');
 };
 
+/**
+ * Builds the full card from prose + records, then preflights it with the raise lint. Never drops prose: unknown prose keys are errors.
+ * Fills id (cardId), raised_by, group and card_ref (from pr/repo or ticket, else group "bots"), priority (medium), tier, estimate, sha,
+ * option ids, glance and what_happens_after; review cards get Post / Don't post outcomes; undo-pass cards get their fixed question,
+ * options and flagged-hunk details; Engineer decision cards need feature_summary, which leads the context. Returns {ok: true, card}
+ * (the linted, normalised copy) or {ok: false, card, errors} with every problem found (lintRaise + allRaiseProblems, or raiseShapeError). Pure.
+ *
+ * @example
+ * ```ts
+ * import { buildCard } from './card-builders.ts'
+ * const b: any = buildCard('decision', { title: 'Vendor sync retry', context: 'x', extra: 1 } as any, { bot: 'QA', pr: 12, topic: 'retry' })
+ * assert.equal(b.ok, false)
+ * assert.equal(b.card.id, 'qa-pr-12-retry')
+ * assert.equal(b.card.card_ref, 'https://github.com/ROWSHR/rows-backend/pull/12')
+ * assert.ok(b.errors.some((e: any) => e.code === 'unknown_field'))
+ * ```
+ */
 export function buildCard(kind: BuildKind, prose: Prose, r: Records): Built {
   const errors: RaiseError[] = [];
   for (const k of Object.keys(prose ?? {})) if (!PROSE_KEYS.has(k)) errors.push(raiseError('unknown_field', 'unknown prose field ' + k + ' (the builder fills it, or ab schema ' + kind + ' lists the prose fields)'));

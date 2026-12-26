@@ -14,14 +14,38 @@ export function migrateRefusalDebounce(db: DatabaseSync): void {
   db.exec('CREATE TABLE IF NOT EXISTS refusal_debounce (card_id TEXT PRIMARY KEY, failure TEXT NOT NULL, due_at TEXT NOT NULL, created_at TEXT NOT NULL)');
 }
 
-/** Park a refusal wake for this card (or a handoff:<bot>:<item> key) for delayMs. A second refusal of the same key while one waits keeps the first due time. */
+/**
+ * Park a refusal wake for this card (or a handoff:<bot>:<item> key) for delayMs in refusal_debounce (created when missing); the
+ * server's flushRefusalWakes sends it once due. A second refusal of the same key while one waits keeps the first due time but
+ * replaces the stored failure.
+ *
+ * @example
+ * ```ts
+ * import { DatabaseSync } from 'node:sqlite'
+ * import { deferRefusalWake, clearRefusalWake } from './refusal-debounce.ts'
+ * const db = new DatabaseSync(':memory:')
+ * deferRefusalWake(db, 'qa-x', { kind: 'refusal' } as any, new Date('2026-12-01T00:00:00Z'))
+ * assert.equal((db.prepare('SELECT due_at FROM refusal_debounce').get() as any).due_at, '2026-12-01T00:02:00.000Z')
+ * assert.equal(clearRefusalWake(db, ['qa-x', null]), 1)
+ * ```
+ */
 export function deferRefusalWake(db: DatabaseSync, cardId: string, f: Omit<Failure, 'now'>, now = new Date(), delayMs = REFUSAL_DEBOUNCE_MS): void {
   migrateRefusalDebounce(db);
   db.prepare('INSERT INTO refusal_debounce (card_id, failure, due_at, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(card_id) DO UPDATE SET failure = excluded.failure')
     .run(cardId, JSON.stringify(f), new Date(now.getTime() + delayMs).toISOString(), now.toISOString());
 }
 
-/** The same card succeeded (ab raise / ab build passed): its waiting refusal wake is dropped. */
+/**
+ * The same card succeeded (ab raise / ab build passed): its waiting refusal wake is dropped. Deletes from refusal_debounce (created
+ * when missing); blank ids are skipped. Returns how many parked wakes were dropped.
+ *
+ * @example
+ * ```ts
+ * import { DatabaseSync } from 'node:sqlite'
+ * import { clearRefusalWake } from './refusal-debounce.ts'
+ * assert.equal(clearRefusalWake(new DatabaseSync(':memory:'), ['qa-none', undefined]), 0)
+ * ```
+ */
 export function clearRefusalWake(db: DatabaseSync, cardIds: (string | null | undefined)[]): number {
   migrateRefusalDebounce(db);
   let n = 0;

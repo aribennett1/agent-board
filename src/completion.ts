@@ -9,8 +9,25 @@ export type CompletionOutcome = (typeof COMPLETION_OUTCOMES)[number];
 export type CompletionIn = { itemKey: string; bot?: string | null; outcome: CompletionOutcome; sha?: string | null; evidence?: Record<string, unknown>; source?: 'bot' | 'script' | 'say'; at?: string };
 export type CompletionRow = { id: number; item_key: string; bot: string | null; outcome: CompletionOutcome; sha: string | null; evidence: Record<string, unknown>; source: string; verified: number; verified_by: string | null; verified_at: string | null; created_at: string };
 
+/**
+ * True when v is one of COMPLETION_OUTCOMES.
+ *
+ * @example
+ * ```ts
+ * import { isOutcome } from './completion.ts'
+ * assert.equal(isOutcome('replied'), true)
+ * assert.equal(isOutcome('maybe'), false)
+ * ```
+ */
 export const isOutcome = (v: unknown): v is CompletionOutcome => (COMPLETION_OUTCOMES as readonly string[]).includes(String(v));
 
+/**
+ * Stores one completion record (unverified) in completion_records and emits a completion.recorded telemetry event. Returns the new
+ * row id. Throws when itemKey is empty or has whitespace, or outcome is not a COMPLETION_OUTCOMES value. source defaults to "bot",
+ * at to now.
+ *
+ * @no-example writes completion_records and a telemetry event
+ */
 export function recordCompletion(db: DatabaseSync, c: CompletionIn): number {
   if (!c.itemKey || /\s/.test(c.itemKey)) throw new Error('recordCompletion: itemKey must be a non-empty key without spaces');
   if (!isOutcome(c.outcome)) throw new Error(`recordCompletion: outcome must be one of ${COMPLETION_OUTCOMES.join(', ')}`);

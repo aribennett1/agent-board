@@ -1,4 +1,4 @@
-// What kind of wake a payload is, and the one text every wake starts with. Pure and dependency-free: src/context.ts (slimPayload),
+// What kind of wake a payload is, and the one text every wake starts with. Pure (its one import is src/item-brief.ts for the brief lines): src/context.ts (slimPayload),
 // src/bot-wake.ts (wakeBot) and src/ui-routes.ts (the answer forward) all use it, so no path invents its own header.
 //
 // act: the bot has work to do (an answer from Eric, a comment on his PR). Its instruction starts with ACT_HEADER, then one line per item
@@ -45,13 +45,34 @@ export const WAKE_OF: Record<string, WakeKind> = {
 /** Events whose `text` is the script's own summary (Eric's words in `text` are never touched). */
 const TEXT_WAKES = new Set(['pr.watch', 'pr.review_push', 'pr.opened', 'pr.ready_check', 'resource.alert']);
 
+/**
+ * The wake kind of a payload: WAKE_OF[p.event], else "act".
+ *
+ * @example
+ * ```ts
+ * import { wakeOf } from './wake-kind.ts'
+ * assert.equal(wakeOf({ event: 'slack.sent' }), 'fyi')
+ * assert.equal(wakeOf({ event: 'something.new' }), 'act')
+ * ```
+ */
 export const wakeOf = (p: Json): WakeKind => WAKE_OF[String(p?.event)] ?? 'act';
 
 const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : null);
 const slug = (t: unknown) => String(t ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80).replace(/-+$/, '') || 'untitled';
 
 /** The detail key an item.message is stored under (the board's asks, bin/ab.mjs askOfBase, use the same). Section "item" carries the key
- *  itself: a note on a question whose key has no section of its own (prc:, chk:, other wake keys) once landed under ticket:<id> (Dec 10 2026). */
+ *  itself: a note on a question whose key has no section of its own (prc:, chk:, other wake keys) once landed under ticket:<id> (Dec 10 2026).
+ *  Otherwise by item_section: tickets → ticket:<id>, decision → decision:<id>, waiting → waiting:<title slug>, a PR link → pr: (mypr: for
+ *  section "mine") <repo>/<n>, else <section>:<title slug>.
+ *
+ * @example
+ * ```ts
+ * import { itemMessageKey } from './wake-kind.ts'
+ * assert.equal(itemMessageKey({ item_section: 'tickets', item_id: 'ROWS-1' }), 'ticket:ROWS-1')
+ * assert.equal(itemMessageKey({ item_section: 'mine', item_link: 'https://github.com/ROWSHR/rows-backend/pull/12' }), 'mypr:rows-backend/12')
+ * assert.equal(itemMessageKey({ item_section: 'item', item_id: 'prc:rows-backend/12:34' }), 'prc:rows-backend/12:34')
+ * ```
+ */
 export function itemMessageKey(p: Json): string {
   const sec = p.item_section;
   if (sec === 'item' && typeof p.item_id === 'string' && /^[a-z]+:\S/.test(p.item_id)) return p.item_id;
@@ -104,8 +125,19 @@ export function wakeHeader(kind: WakeKind, items: WakeItem[], bot?: string | nul
 }
 
 /**
- * The payload as the bot gets it: `wake`, the structured `items`, and an instruction that starts with the header block (a `text` field, when
- * the payload has one, starts with it too). A wake that already carries the header is returned as it is, so applying this twice is safe.
+ * The payload as the bot gets it: `wake`, the structured `items` (in wake order, each with its `ab say --ref` proof; set for every act
+ * wake), and an instruction that starts with the header block. For the script-summary events (pr.watch, pr.review_push, pr.opened,
+ * pr.ready_check, resource.alert) a `text` field starts with the header too; Eric's words in `text` are never touched. A payload whose
+ * instruction already starts with a header only gets `wake` set, so applying this twice is safe. Pure.
+ *
+ * @example
+ * ```ts
+ * import { withWake, ACT_HEADER } from './wake-kind.ts'
+ * const w: any = withWake({ event: 'item.message' }, 'act', [{ key: 'ticket:ROWS-1', kind: 'note', ref: 'ticket:ROWS-1 note', link: null }])
+ * assert.equal(w.wake, 'act')
+ * assert.ok(w.instruction.startsWith(ACT_HEADER + '\n- ticket:ROWS-1 note'))
+ * assert.equal(w.items[0].proof, 'ab say --ref ticket:ROWS-1')
+ * ```
  */
 export function withWake<P extends Json>(p: P, kind: WakeKind = wakeOf(p), items: WakeItem[] = [], bot: string | null = str(p.to_bot)): P & { wake: WakeKind } {
   if (typeof p.instruction === 'string' && (p.instruction.startsWith(ACT_HEADER) || p.instruction.startsWith(FYI_HEADER))) return { ...p, wake: kind };

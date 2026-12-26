@@ -8,10 +8,29 @@ import { collectorHealth, storageStats } from './usage-collector.ts';
 
 const REPORT_DIR = new URL('../sql/reports/', import.meta.url);
 
+/**
+ * The report names in sql/reports (file names without .sql, numeric prefix kept), sorted.
+ *
+ * @example
+ * ```ts
+ * import { listReports } from './telemetry-reports.ts'
+ * const names = listReports()
+ * assert.ok(names.length > 0 && names.every((n) => !n.endsWith('.sql')))
+ * ```
+ */
 export function listReports(): string[] {
   return readdirSync(REPORT_DIR).filter((f) => f.endsWith('.sql')).sort().map((f) => f.replace(/\.sql$/, ''));
 }
 
+/**
+ * Opens the telemetry DB read-only (2 s busy timeout). Throws when the file does not exist.
+ *
+ * @example
+ * ```ts
+ * import { openReadOnly } from './telemetry-reports.ts'
+ * assert.throws(() => openReadOnly('/nonexistent/telemetry.db'), /no telemetry DB at/)
+ * ```
+ */
 export function openReadOnly(path = telemetryDbPath()): DatabaseSync {
   if (!existsSync(path)) throw new Error(`no telemetry DB at ${path}`);
   const db = new DatabaseSync(path, { readOnly: true, timeout: 2000 });

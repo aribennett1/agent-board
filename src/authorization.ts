@@ -15,6 +15,14 @@ export type GrantIn = { sourceKind: SourceKind; sourceId: string; quote: string;
 export const authId = (kind: SourceKind, source: string) => `auth-${createHash('sha256').update(`${kind}\u0000${source}`).digest('hex').slice(0, 12)}`;
 const repoName = (r: string | null | undefined) => (r ? r.replace(/^[^/]+\//, '') : null);
 
+/**
+ * Stores an active authorization (id = authId of its source, so one row per source card or plan) and returns the stored row. An existing
+ * row is kept; only a re-grant from an answer (createdBy "answer") replaces an older answer's quote, time and scope. repo defaults to
+ * rows-backend when a PR is given (an owner/ prefix is dropped); the ticket is upper-cased; quote and scope are cut to 2000 chars.
+ * A new row emits an auth.granted telemetry event.
+ *
+ * @no-example writes the authorizations table and telemetry
+ */
 export function grantAuthorization(db: DatabaseSync, g: GrantIn): AuthRow {
   const id = authId(g.sourceKind, g.sourceId);
   const now = new Date().toISOString();
@@ -33,6 +41,11 @@ export function grantAuthorization(db: DatabaseSync, g: GrantIn): AuthRow {
   return row;
 }
 
+/**
+ * Marks an active authorization revoked with a reason (cut to 500 chars). Returns false when no active row has that id. Emits auth.revoked.
+ *
+ * @no-example writes the authorizations table and telemetry
+ */
 export function revokeAuthorization(db: DatabaseSync, id: string, o: { reason: string; at?: string }): boolean {
   const at = o.at ?? new Date().toISOString();
   const ok = Number(db.prepare("UPDATE authorizations SET status = 'revoked', revoked_at = ?, revoked_reason = ?, updated_at = ? WHERE id = ? AND status = 'active'").run(at, o.reason.slice(0, 500), at, id).changes) > 0;
@@ -46,7 +59,11 @@ export function completeAuthorization(db: DatabaseSync, id: string, at = new Dat
 
 export type AuthQuery = { repo?: string | null; pr?: number | null; ticket?: string | null; branch?: string | null; workItem?: string | null };
 
-/** Every active authorization covering any of the given handles, newest first. The sha never matters. */
+/**
+ * Every active authorization covering any of the given handles, newest first (o.all: revoked and completed ones too). The sha never matters.
+ * Handles: pr (with repo, default rows-backend; a row with no repo matches as rows-backend), ticket, branch (also its ROWS-N ticket), work
+ * item. No handle gives [].
+ */
 export function authorizationsFor(db: DatabaseSync, q: AuthQuery, o: { all?: boolean } = {}): AuthRow[] {
   const ors: string[] = [], ps: (string | number)[] = [];
   if (q.pr) { ors.push('(pr = ? AND coalesce(repo, ?) = ?)'); ps.push(Number(q.pr), repoName(q.repo) ?? 'rows-backend', repoName(q.repo) ?? 'rows-backend'); }
@@ -59,8 +76,28 @@ export function authorizationsFor(db: DatabaseSync, q: AuthQuery, o: { all?: boo
   if (!ors.length) return [];
   return db.prepare(`SELECT * FROM authorizations WHERE (${ors.join(' OR ')}) ${o.all ? '' : "AND status = 'active'"} ORDER BY granted_at DESC`).all(...ps) as AuthRow[];
 }
+/**
+ * The newest active authorization covering any of the given handles (authorizationsFor), or null.
+ *
+ * @example
+ * ```ts
+ * import { DatabaseSync } from 'node:sqlite'
+ * import { activeAuthorizationFor } from './authorization.ts'
+ * const db = new DatabaseSync(':memory:')
+ * db.exec('CREATE TABLE authorizations (id TEXT, pr INTEGER, repo TEXT, ticket TEXT, branch TEXT, work_item TEXT, status TEXT, granted_at TEXT)')
+ * db.prepare("INSERT INTO authorizations VALUES ('auth-1', 12, 'rows-backend', NULL, NULL, NULL, 'active', '2026-12-01')").run()
+ * assert.equal(activeAuthorizationFor(db, { pr: 12 })?.id, 'auth-1')
+ * assert.equal(activeAuthorizationFor(db, { pr: 13 }), null)
+ * assert.equal(activeAuthorizationFor(db, {}), null)
+ * ```
+ */
 export const activeAuthorizationFor = (db: DatabaseSync, q: AuthQuery): AuthRow | null => authorizationsFor(db, q)[0] ?? null;
 
+/**
+ * Logs one use of an authorization (a push, a dispatch) in authorization_uses and emits auth.used telemetry.
+ *
+ * @no-example writes authorization_uses and telemetry
+ */
 export function recordAuthorizationUse(db: DatabaseSync, u: { authId: string; action: string; sha?: string | null; repo?: string | null; pr?: number | null; branch?: string | null; outcome: string; at?: string }): void {
   const at = u.at ?? new Date().toISOString();
   db.prepare('INSERT INTO authorization_uses (auth_id, action, sha, repo, pr, branch, outcome, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(u.authId, u.action, u.sha ?? null, repoName(u.repo), u.pr ?? null, u.branch ?? null, u.outcome, at);
@@ -96,10 +133,6 @@ export function cardScope(d: Json): { repo: string | null; pr: number | null; ti
   return { repo: g ? g[1] : null, pr: g ? Number(g[2]) : null, ticket: t ? t[1].toUpperCase() : null };
 }
 
-/**
- * Eric's answer on a decision or plan card authorizes the work it approves, when the card is about a PR or ticket, is not a message or
- * undo-pass card (a review-fix reply that still needs its {commit} counts as code), and the chosen option (or his own words) is not a hold/decline. Returns the authorization or null.
- */
 /** Undo-check exception telemetry (spec sec. 15 I): his answer on an undo-pass card, with hashed file paths so recurrence is countable. */
 export function undoExceptionEvent(d: Json, at: string): void {
   if (!d?.answer || !(d.kind === 'undo_pass' || d.undo_pass)) return;
@@ -122,6 +155,15 @@ function noteOnApprovalCard(d: Json, a: Json, labels: string[]): boolean {
   return ok.length > 0 && !labels.some((l) => ok.includes(l.trim()));
 }
 
+/**
+ * Eric's answer on a decision or plan card authorizes the work it approves, when the card is about a PR or ticket, is not a message or
+ * undo-pass card (a review-fix reply that still needs its {commit} counts as code), and the chosen option (or his own words) is not a hold/decline.
+ * His written note on a plan approval card that offers an OK option does not count. Grants (grantAuthorization, createdBy "answer", kind
+ * plan for planner- ids or plan questions, else decision) and returns the authorization, or null. Also emits undo-exception telemetry for
+ * an undo-pass card. Never throws.
+ *
+ * @no-example writes the authorizations table and telemetry
+ */
 export function authorizeFromAnswer(db: DatabaseSync, d: Json, at: string): AuthRow | null {
   try { undoExceptionEvent(d, at); } catch { /* telemetry only */ }
   try {

@@ -76,6 +76,15 @@ let openFailedPath = '';
 const pending: Record<string, number> = {};
 const counters = { written: 0, duplicates: 0, dropped: 0, lastError: null as string | null };
 
+/**
+ * The telemetry DB path: TELEMETRY_DB (trimmed), else the default, resolved to an absolute path.
+ *
+ * @example
+ * ```ts
+ * import { telemetryDbPath } from './telemetry.ts'
+ * assert.equal(telemetryDbPath({ TELEMETRY_DB: ' /tmp/t.db ' }), '/tmp/t.db')
+ * ```
+ */
 export function telemetryDbPath(env: Record<string, string | undefined> = process.env): string {
   return resolve(env.TELEMETRY_DB?.trim() || DEFAULT_TELEMETRY_DB);
 }
@@ -258,6 +267,15 @@ export function _resetTelemetryForTests(): void {
 }
 
 // ── values ──────────────────────────────────────────────────────────────
+/**
+ * SHA-256 of s as 64 hex chars.
+ *
+ * @example
+ * ```ts
+ * import { hashOf } from './telemetry.ts'
+ * assert.equal(hashOf('abc'), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
+ * ```
+ */
 export const hashOf = (s: string | Buffer): string => createHash('sha256').update(s).digest('hex');
 const nowIso = () => new Date().toISOString();
 

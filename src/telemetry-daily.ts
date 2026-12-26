@@ -53,9 +53,14 @@ export function dailySummary(db: DatabaseSync, day: string, now = new Date()): {
 
 export function dailyDir(dbPath = telemetryDbPath()): string { return join(dirname(dbPath), 'telemetry-daily'); }
 
-/** Write today's (or the given day's) summary as JSON and markdown, atomically. Returns the JSON path. */
-// The reports take only :since, so a summary is right only for the day in progress: it is always today's ET day, and a past day's file is the
-// last hourly rewrite made on that day (a day the server was down for its last hours keeps a partial file, stated by its generated_at).
+/**
+ * Writes the summary of the ET day that opts.now (default: now) falls in, as <day>.json and <day>.md in opts.dir (default: telemetry-daily next
+ * to the telemetry DB), each atomically (tmp + rename). Returns the JSON path. Opens the telemetry DB read-only; throws when it is missing.
+ * There is no "given day": the reports take only :since, so a summary is right only for the day in progress, and a past day's file is the
+ * last hourly rewrite made on that day (a day the server was down for its last hours keeps a partial file, stated by its generated_at).
+ *
+ * @no-example reads the telemetry DB and writes files
+ */
 export function writeDailySummary(opts: { dbPath?: string; dir?: string; now?: Date } = {}): string {
   const now = opts.now ?? new Date();
   const day = etDay(now);

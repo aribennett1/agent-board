@@ -74,6 +74,13 @@ export function newestIntake(db: DatabaseSync, ticket: string): Json | null {
 
 export type RouteCheck = { route: false; why: string } | { route: true; ticket: string; intake: Json };
 
+/**
+ * Whether a Planner plan card goes straight to QA instead of Eric: only a generic plan card for a ticket whose newest intake card (live or
+ * cleared) Eric answered with an approval, and only when the caller did not say the plan changed (o.changed: --changed / --force-card).
+ * Returns {route: true, ticket, intake} or {route: false, why}. Reads the board database; writes nothing.
+ *
+ * @no-example reads the board document and ui_tombstones
+ */
 export function planAutoRouteCheck(db: DatabaseSync, d: Json, o: { changed?: boolean } = {}): RouteCheck {
   if (o.changed) return { route: false, why: '--changed / --force-card' };
   if (!isGenericPlanCard(d)) return { route: false, why: 'not a generic Planner plan card' };

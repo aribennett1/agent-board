@@ -21,7 +21,14 @@ export type PushCardResult =
 
 const lastJson = (s: string): any => { try { return JSON.parse(s.trim().split('\n').filter(Boolean).pop() ?? ''); } catch { return null; } };
 
-/** Runs the steps in order. `ab` is how to call this CLI again (node + bin/ab.mjs), `ci` the path of hooks/bin/ci; `exec` does git and the board, so a test hands in a fake. */
+/**
+ * Runs the steps in order (see the header) and stops at the first failure. `ab` is how to call this CLI again (node + bin/ab.mjs),
+ * `ci` the path of hooks/bin/ci; `exec` does git and the board, so a test hands in a fake. Returns {ok: true, sha, group, steps,
+ * authorization, next} where next is the write-approval and push commands to run, or {ok: false, exit, step, errors}: exit 2 for a
+ * bad or dirty worktree or failed checks, ab stamp's exit status for a failed stamp, 3 when no authorization covers the PR.
+ *
+ * @no-example runs git, hooks/bin/ci and ab stamp through exec
+ */
 export function runPushCard(o: PushCardOpts, exec: Exec, cfg: { ab: string[]; ci: string; env?: NodeJS.ProcessEnv }): PushCardResult {
   const fail = (step: PushCardStep, exit: number, errors: RaiseError[]): PushCardResult => ({ ok: false, exit, step, errors });
   const git = (...a: string[]) => exec('git', ['-C', o.worktree, ...a]);

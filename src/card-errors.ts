@@ -91,7 +91,21 @@ export function fieldOf(code: string, message: string): string {
 const KNOWN_FIELDS = new Set(['title', 'context', 'question', 'what_happens_after', 'details', 'options', 'priority', 'group', 'card_ref', 'glance', 'svg',
   'tier', 'estimate', 'sha', 'recommendation', 'slack', 'post_comments', 'post_text', 'current_text', 'repeat_of', 'fixes', 'fix_sha']);
 
-/** One structured error. `code` is the rule id (ab telemetry meta.rule); a refusal with no rule gets "usage_<cmd>", never "unclassified". */
+/**
+ * One structured error for a refusal: its class, category, field (from the message, else the rule's), a fix hint, and retry "none" for
+ * terminal codes, else "once". `code` is the rule id (ab telemetry meta.rule); callers pass "usage_<cmd>" for a refusal with no rule,
+ * never "unclassified". An unknown code is structural with a generic hint.
+ *
+ * @example
+ * ```ts
+ * import { raiseError } from './card-errors.ts'
+ * const e = raiseError('long_paragraph', 'context has a paragraph of 300 visible characters')
+ * assert.equal(e.class, 'format')
+ * assert.equal(e.field, 'context')
+ * assert.equal(e.retry, 'once')
+ * assert.equal(raiseError('cleared', 'refusing').retry, 'none')
+ * ```
+ */
 export function raiseError(code: string, message: string): RaiseError {
   const cls = errorClass(code);
   return { code, class: cls, category: errorCategory(code), field: fieldOf(code, message), message, hint: HINT[code] ?? (cls === 'format' ? 'Fix the named field once; ab schema shows the limit.' : 'Fix the named field once; ab build fills mechanical fields.'), retry: cls === 'terminal' ? 'none' : 'once' };

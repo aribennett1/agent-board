@@ -100,7 +100,8 @@ export function itemKeysOf(link: string | null | undefined, itemKey?: string | n
 }
 
 /** Path (a) of the notification gate: the ask this notice may answer, or the reason none qualifies (e.g. no_question). A no_question result still
- * becomes a notification when the caller passes ericSaid (path b). Pure over the db; the ask must be Eric's own question and not answered by a notification yet. */
+ * becomes a notification when the caller passes ericSaid (path b). Pure over the db; the ask must be Eric's own question and not answered by a notification yet.
+ * With text, a found ask is still refused as card_announcement when announcesCard says the text announces a card on that item. */
 export function eligibleAsk(db: DatabaseSync, n: Pick<NoticeIn, 'bot' | 'answers' | 'link' | 'itemKey' | 'at'> & { text?: string | null }): { ask: Ask } | { reason: string } {
   const e = askFor(db, n);
   if ('ask' in e && n.text != null && announcesCard(db, n.text, [...itemKeysOf(n.link, n.itemKey), e.ask.item_key])) return { reason: 'card_announcement' };
@@ -127,6 +128,8 @@ function askFor(db: DatabaseSync, n: Pick<NoticeIn, 'bot' | 'answers' | 'link' |
 /**
  * The one runtime writer of ui_notifications. Paths (see the gate docblock at the top of this file): (a) an eligible ask -> notification with its
  * origin row; (b) no eligible ask but ericSaid -> notification without an origin row; (c) otherwise -> activity log. Callers validate and own any transaction.
+ * In path (c) with n.dedupe (and no n.answers), a statement repeatedStatement matches (this bot, same item / PR / feed head) writes nothing and returns
+ * reason "duplicate" with duplicate_of. A notification's PR link is stored resolved to the PR's open card. Emits notify / attention telemetry.
  */
 export function postNotice(db: DatabaseSync, n: NoticeIn): NoticeOut {
   const created_at = n.at ?? new Date().toISOString();
@@ -199,7 +202,7 @@ export function clearNotices(db: DatabaseSync, target: number | null | readonly 
 /** Every script notice ends with this, so it is never counted as a bot post. */
 export const NOTICE_TAIL = '(This action was performed via scheduled script, not a bot.)';
 
-/** postNotice, unless a notice or activity row starting with `once.prefix` was created within `once.withinMs`: then nothing is written and null comes back. */
+/** postNotice (text cut to 800 chars), unless a notice (live or archived) or activity row starting with `once.prefix` was created within `once.withinMs`: then nothing is written and null comes back. */
 export function postNoticeOnce(db: DatabaseSync, n: NoticeIn, once: { prefix: string; withinMs: number }): NoticeOut | null {
   const now = n.at ? new Date(n.at) : new Date();
   const since = new Date(now.getTime() - once.withinMs).toISOString();

@@ -65,7 +65,13 @@ export function activityText(a: { kind: string; category: string; bot?: string |
   return `${who}: ${a.category.replace(/_/g, ' ')} (${a.kind})${on ? ` on ${on}` : ''}`;
 }
 
-/** Writes one activity row (and its ticket-ledger event). Never throws; returns the row id or null. */
+/**
+ * Writes one activity row (and its ticket-ledger event). Never throws; returns the row id or null. Fills what is left out: at (now), source
+ * ("script" when the text ends with the scheduled-script line), category (categoryOf), pr and ticket (from the item key, data.link or
+ * text), and the templated one-liner. a.suppressed also emits a notice.suppressed telemetry event.
+ *
+ * @no-example writes activity_log, a ticket event and telemetry
+ */
 export function recordActivity(db: DatabaseSync, a: ActivityIn): number | null {
   try {
     const at = a.at ?? new Date().toISOString();
@@ -85,6 +91,12 @@ export function recordActivity(db: DatabaseSync, a: ActivityIn): number | null {
 }
 
 export type ActivityQuery = { bot?: string; pr?: string; since?: string; limit?: number };
+/**
+ * Activity rows, newest first, filtered by bot (case-insensitive), pr ("repo#N") and since (ISO), up to limit (default 50, max 500).
+ * data is parsed from JSON. Read only.
+ *
+ * @no-example reads activity_log from the board database
+ */
 export function listActivity(db: DatabaseSync, q: ActivityQuery = {}): Record<string, unknown>[] {
   const where: string[] = [], params: (string | number)[] = [];
   if (q.bot) { where.push('lower(bot) = ?'); params.push(q.bot.toLowerCase()); }

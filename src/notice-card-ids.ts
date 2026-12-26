@@ -25,7 +25,12 @@ export function cardIdsIn(text: string): string[] {
   return [...new Set([...String(text ?? '').matchAll(TOKEN())].map((m) => m[0].toLowerCase()))];
 }
 
-/** closedReason(id): why a card that left the board is gone ("cleared" / "archived"), else null. */
+/**
+ * The problems that make ab say / notify / note refuse texts: each bot card id they name that is not open on Eric's Home (on the
+ * board but not his turn, gone per closedReason, or never seen but shaped like an ab build id), plus each review row (cN) they name
+ * next to its PR that is on his turn but hidden. closedReason(id): why a card that left the board is gone ("cleared" / "archived"),
+ * else null. Pure: reads only b.
+ */
 export function hiddenCardIds(texts: Array<string | undefined>, b: Json, closedReason: (id: string) => string | null): CardIdProblem[] {
   const all = texts.map((t) => String(t ?? '')).join('\n');
   const ids = cardIdsIn(all);

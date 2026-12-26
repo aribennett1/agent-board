@@ -54,7 +54,19 @@ export function resolveFix(text: string, fixSha?: unknown, reply = true): FixRep
   return { needs: true, sha, unresolved: false, body };
 }
 
-/** The refusal for ab raise / ab reply / ab build: a reply that claims a fix with no commit (field fix_sha), or a malformed fix_sha. Null when fine. A {commit} placeholder is allowed: the board never posts it until a commit is supplied. */
+/**
+ * The refusal for ab raise / ab reply / ab build: a reply that claims a fix with no commit (field fix_sha), or a malformed fix_sha. Null when fine.
+ * A {commit} placeholder is allowed: the board never posts it until a commit is supplied. Reads post_text, each option's post_text (with the
+ * card's fix_sha) and each unposted post_comments entry (with its own fix_sha; a new finding, not a reply, only counts a placeholder).
+ *
+ * @example
+ * ```ts
+ * import { fixReplyError } from './fix-claim.ts'
+ * assert.match(fixReplyError({ post_text: 'Done.' }), /^fix_sha needs a commit/)
+ * assert.equal(fixReplyError({ post_text: 'Done.', fix_sha: 'abc1234' }), null)
+ * assert.match(fixReplyError({ fix_sha: 'zz' }), /^fix_sha must be a commit sha/)
+ * ```
+ */
 export function fixReplyError(d: any): string | null {
   const one = (text: unknown, sha: unknown, at: string, reply: boolean): string | null => {
     if (sha !== undefined && sha !== null && !(typeof sha === 'string' && FIX_SHA_RE.test(sha))) return `${at}fix_sha must be a commit sha (7 to 40 hex characters)`;

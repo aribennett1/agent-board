@@ -27,6 +27,18 @@ const isObj = (v: unknown): v is Json => !!v && typeof v === 'object' && !Array.
 const text = (v: unknown, max: number) => (typeof v === 'string' && v.trim() && v.trim().length <= max && !/[\r\n]/.test(v.trim()) ? v.trim() : null);
 const num = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
 
+/**
+ * Validates `ab spike-verdict` JSON (SPIKE_VERDICT_USAGE) strictly: known fields only, resource, ISO alert_at, integer percent value,
+ * verdict, cleared_after_s (whole seconds or null), up to 10 top_procs, a short cause id, action and a one-line note.
+ * Returns {ok: true, value} or {ok: false, error} (the error starts "spike-verdict: ").
+ *
+ * @example
+ * ```ts
+ * import { parseSpikeVerdict } from './spike-verdict.ts'
+ * assert.equal(parseSpikeVerdict({ resource: 'gpu' }).ok, false)
+ * assert.match((parseSpikeVerdict({ resource: 'cpu', extra: 1 }) as any).error, /^spike-verdict: unknown field extra/)
+ * ```
+ */
 export function parseSpikeVerdict(v: unknown): Parsed<SpikeVerdict> {
   const bad = (error: string): Parsed<SpikeVerdict> => ({ ok: false, error: `spike-verdict: ${error}` });
   if (!isObj(v)) return bad('input must be a JSON object');

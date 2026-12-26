@@ -6,6 +6,16 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 
+/**
+ * A 32-hex-char hash of a read's arguments, ignoring --fresh and --no-mark, so the same read with or without them shares one memo.
+ *
+ * @example
+ * ```ts
+ * import { readArgsHash } from './context-reads.ts'
+ * assert.equal(readArgsHash(['context', '--fresh']), readArgsHash(['context']))
+ * assert.equal(readArgsHash(['context']).length, 32)
+ * ```
+ */
 export const readArgsHash = (args: readonly string[]): string =>
   createHash('sha256').update(JSON.stringify(args.filter((a) => a !== '--fresh' && a !== '--no-mark'))).digest('hex').slice(0, 32);
 
@@ -30,6 +40,21 @@ export function priorRead(db: DatabaseSync, key: string | null | undefined, args
 
 export type ReadWho = { bot?: string | null; session?: string | null };
 
+/**
+ * Records the rev this memo key was given for this read (context_reads upsert, with the bot and session), and drops memo rows more than
+ * 2 days older than `at`. Does nothing without a key; never throws.
+ *
+ * @example
+ * ```ts
+ * import { DatabaseSync } from 'node:sqlite'
+ * import { rememberRead, priorRead } from './context-reads.ts'
+ * const db = new DatabaseSync(':memory:')
+ * db.exec('CREATE TABLE context_reads (invocation_id TEXT, args_sha256 TEXT, rev TEXT, at TEXT, bot TEXT, session_id TEXT, PRIMARY KEY (invocation_id, args_sha256))')
+ * rememberRead(db, 'bot:QA', 'abc', 'r1', '2026-12-01T00:00:00.000Z')
+ * assert.equal(priorRead(db, 'bot:QA', 'abc'), 'r1')
+ * assert.equal(priorRead(db, null, 'abc'), null)
+ * ```
+ */
 export function rememberRead(db: DatabaseSync, key: string | null | undefined, argsSha: string, rev: string, at = new Date().toISOString(), who: ReadWho = {}): void {
   if (!key) return;
   try {

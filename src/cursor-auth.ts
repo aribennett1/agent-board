@@ -36,6 +36,16 @@ type FetchLike = typeof fetch;
 export function credDir(): string {
   return process.env.CURSOR_USAGE_CRED_DIR || DEFAULT_CRED_DIR;
 }
+/**
+ * Where the Cursor login credentials are stored: credentials.json in CURSOR_USAGE_CRED_DIR, else the default credentials dir.
+ *
+ * @example
+ * ```ts
+ * import { credPath } from './cursor-auth.ts'
+ * process.env.CURSOR_USAGE_CRED_DIR = '/tmp/cred-example'
+ * assert.equal(credPath(), '/tmp/cred-example/credentials.json')
+ * ```
+ */
 export function credPath(): string {
   return join(credDir(), "credentials.json");
 }
@@ -114,6 +124,19 @@ export interface PkceSession {
   url: string;
 }
 
+/**
+ * A new PKCE login session: a random verifier (keep it in memory only), its S256 challenge, a random uuid, and the cursor.com login URL
+ * to open. Pure apart from randomness.
+ *
+ * @example
+ * ```ts
+ * import { createHash } from 'node:crypto'
+ * import { createPkce } from './cursor-auth.ts'
+ * const s = createPkce()
+ * assert.equal(s.challenge, createHash('sha256').update(s.verifier).digest('base64url'))
+ * assert.ok(s.url.startsWith('https://cursor.com/loginDeepControl?challenge=' + s.challenge))
+ * ```
+ */
 export function createPkce(): PkceSession {
   const verifier = Buffer.from(randomBytes(32)).toString("base64url");
   const challenge = Buffer.from(createHash("sha256").update(verifier).digest()).toString("base64url");

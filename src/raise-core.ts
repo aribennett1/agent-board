@@ -55,25 +55,71 @@ export const BOARD_BOTS = new Set(["Planner", "QA", "Engineer", "dr eggbot", "Gr
 // Who wrote a card or a thread reply is never left blank (Eric, Dec 10 2026 11:49 AM ET: "We should programmatically prevent a card from
 // not having which bot it came from"). It is filled, not asked for: the caller's AGENT_BOT (which --bot sets), else the bot the card id's
 // prefix names. Only a write where neither says is refused (no_bot), and the DB write boundary (sqlBoardIO.save) holds the same line.
+/**
+ * The caller's bot: env.AGENT_BOT (which `ab --bot` sets), trimmed, when it is one of BOARD_BOTS; else undefined.
+ *
+ * @example
+ * ```ts
+ * import { callerBot } from './raise-core.ts'
+ * assert.equal(callerBot({ AGENT_BOT: ' QA ' }), 'QA')
+ * assert.equal(callerBot({ AGENT_BOT: 'Bob' }), undefined)
+ * ```
+ */
 export const callerBot = (env: Record<string, string | undefined> = process.env): string | undefined => {
   const b = env.AGENT_BOT?.trim();
   return b && BOARD_BOTS.has(b) ? b : undefined;
 };
-/** Fills a card's raised_by when it is left out: the id's bot prefix (a re-raise keeps its author), else the caller's bot. */
+/**
+ * Sets d.raised_by when it is undefined: the id's bot prefix, else the caller's bot (AGENT_BOT). Mutates d. A re-raise keeps its
+ * stored author because writeRaise copies it in before calling this.
+ *
+ * @example
+ * ```ts
+ * import { fillAuthor } from './raise-core.ts'
+ * const d: any = { id: 'qa-pr-12-ready' }
+ * fillAuthor(d)
+ * assert.equal(d.raised_by, 'QA')
+ * ```
+ */
 export function fillAuthor(d: Json): void {
   const by = authorOf(d);
   if (d.raised_by === undefined && by) d.raised_by = by;
 }
 /** The bot a card is from: its raised_by, else the id's bot prefix, else the caller's bot. */
 export const authorOf = (d: Json): string | undefined => (typeof d.raised_by === 'string' ? d.raised_by : undefined) ?? raisedByFromId(d.id) ?? callerBot();
-/** The bot a thread on detail key `key` belongs to when the key itself says (decision:<id> with a stored author or a bot prefix). */
+/**
+ * The bot a thread on detail key `key` belongs to when the key itself says: for decision:<id>, the card's stored raised_by, else the
+ * id's bot prefix. undefined for any other key.
+ *
+ * @example
+ * ```ts
+ * import { botOfKey } from './raise-core.ts'
+ * assert.equal(botOfKey({ decisions: [{ id: 'x-1', raised_by: 'Engineer' }] }, 'decision:x-1'), 'Engineer')
+ * assert.equal(botOfKey({}, 'decision:planner-rows-1'), 'Planner')
+ * assert.equal(botOfKey({}, 'pr:rows-backend/12'), undefined)
+ * ```
+ */
 export function botOfKey(b: Json, key: string): string | undefined {
   const id = /^decision:(.+)$/.exec(key)?.[1];
   if (!id) return undefined;
   const d = (b.decisions ?? []).find((x: Json) => x?.id === id);
   return (d && BOARD_BOTS.has(d.raised_by) ? d.raised_by : undefined) ?? raisedByFromId(id);
 }
-/** The one bot the board woke for detail key `key` (wake_targets), else undefined: a prc: / chk: thread is that bot's (Dec 10 2026 11:46 AM ET). */
+/**
+ * The one bot the board woke for detail key `key` (wake_targets), else undefined: a prc: / chk: thread is that bot's (Dec 10 2026 11:46 AM ET).
+ * Read only; undefined too when several bots were woken or the table cannot be read.
+ *
+ * @example
+ * ```ts
+ * import { DatabaseSync } from 'node:sqlite'
+ * import { wokenBotOf } from './raise-core.ts'
+ * const db = new DatabaseSync(':memory:')
+ * db.exec('CREATE TABLE wake_targets (bot TEXT, item_key TEXT)')
+ * db.prepare('INSERT INTO wake_targets VALUES (?, ?)').run('QA', 'prc:rows-backend/12:34')
+ * assert.equal(wokenBotOf(db, 'prc:rows-backend/12:34'), 'QA')
+ * assert.equal(wokenBotOf(db, 'prc:rows-backend/12:99'), undefined)
+ * ```
+ */
 export function wokenBotOf(db: DatabaseSync, key: string): string | undefined {
   try {
     const bots = (db.prepare('SELECT DISTINCT bot FROM wake_targets WHERE item_key = ?').all(key) as { bot: string }[]).map((r) => r.bot).filter((b) => BOARD_BOTS.has(b));
@@ -110,12 +156,41 @@ export function stampAuthors(b: Json, prevJson: () => string | undefined): void 
 export const ALLOWED = new Set(["id", "title", "card_ref", "context", "question", "what_happens_after", "details", "options", "multiSelect", "allowCustom", "priority", "pinned", "created_at", "section", "rule", "seen", "proposed_fix", "bot", "fixes", "svg", "tier", "estimate", "unblocks", "sha", "group", "glance", "joke", "recommendation", "draft", "superseded_by", "stale_reason", "severity", "answers_comment", "post_text", "current_text", "post_comments", "already_decided", "raised_by", "kind", "slack", "repeat_of", "fix_sha", "undo_pass"]);
 // Priority: missing (or anything else in a hand-edited file) means medium.
 export const PRIORITIES = ["high", "medium", "low"];
+/**
+ * True for "high", "medium" or "low".
+ *
+ * @example
+ * ```ts
+ * import { isPriority } from './raise-core.ts'
+ * assert.equal(isPriority('high'), true)
+ * assert.equal(isPriority('urgent'), false)
+ * ```
+ */
 export const isPriority = (v: any) => typeof v === "string" && PRIORITIES.includes(v);
+/**
+ * A card's priority: its priority field when valid, else "medium".
+ *
+ * @example
+ * ```ts
+ * import { priorityOf } from './raise-core.ts'
+ * assert.equal(priorityOf({ priority: 'low' }), 'low')
+ * assert.equal(priorityOf({ priority: 'urgent' }), 'medium')
+ * ```
+ */
 export const priorityOf = (d: any) => (isPriority(d.priority) ? d.priority : "medium");
 
 // Plain-words rules, shared by raise and lint. Each check returns an error that names the field, or null.
 // Ids say nothing on their own: URLs, ABC-1234, #123.
 export const IDS = /https?:\/\/\S+|\b[A-Za-z]+-\d+\b|#\d+/g;
+/**
+ * The plain words of a string, with ids (URLs, ABC-1234, #123) removed first. s must be a string (throws otherwise).
+ *
+ * @example
+ * ```ts
+ * import { words } from './raise-core.ts'
+ * assert.deepEqual(words('Fix ROWS-12 in #3 now'), ['Fix', 'in', 'now'])
+ * ```
+ */
 export const words = (s: any) => s.replace(IDS, " ").match(/\p{L}+/gu) || [];
 export const EXAMPLE = "the Q3 vendor contract";
 export const THING = "ticket|tickets|pr|prs|pull\\s+request|issue|card|bug|fix|change|branch|item|one";
@@ -139,6 +214,16 @@ export const QUESTION_CONTEXT_MAX = 700;
 export const VIDEO_MAX_MB = 200;
 // Length as Eric reads it: a markdown link counts as its label, not its URL. The board itself turns bare #2127 / ROWS-5266
 // into links, so counting URLs refused a 249-byte QA say as a 399-char paragraph (Dec 2 2026 3:09 PM ET).
+/**
+ * Length as Eric reads it: a markdown link to an http(s)/mailto URL counts as its label only. null/undefined count as 0.
+ *
+ * @example
+ * ```ts
+ * import { visibleLen } from './raise-core.ts'
+ * assert.equal(visibleLen('[PR](https://github.com/x/y/pull/1) ok'), 5)
+ * assert.equal(visibleLen(null), 0)
+ * ```
+ */
 export function visibleLen(s: any): number {
   return String(s ?? '').replace(/\[([^\]\n]*)\]\((?:https?:\/\/|mailto:)[^)\s]*\)/g, '$1').length;
 }
@@ -220,6 +305,19 @@ function splitBesideFences(text: string): string {
   if (!parts.some((p, i) => i % 2 === 0 && paragraphsOf(p).some((q) => visibleLen(q) > PARA_MAX))) return text;
   return parts.map((p, i) => (i % 2 ? p : p.trim() ? splitLongParagraphs(p.trim()) : '')).filter((p) => p !== '').join('\n\n');
 }
+/**
+ * Splits each prose paragraph longer than PARA_MAX (280 visible chars) at sentence ends, then at clause breaks (; : — –), into
+ * paragraphs that fit. Nothing is dropped or reordered. Lists split per bullet, blockquotes keep their "> ", and code fences and tables
+ * are left whole. A sentence with no break is left as is (paragraphError still refuses it). Text with nothing too long comes back unchanged.
+ *
+ * @example
+ * ```ts
+ * import { splitLongParagraphs } from './raise-core.ts'
+ * const a = 'A' + 'a'.repeat(199) + '.', b = 'B' + 'b'.repeat(99) + '.'
+ * assert.equal(splitLongParagraphs(a + ' ' + b), a + '\n\n' + b)
+ * assert.equal(splitLongParagraphs('Short.'), 'Short.')
+ * ```
+ */
 export function splitLongParagraphs(text: string): string {
   if (text.includes('```')) return splitBesideFences(text);
   return text.split(/\n\s*\n/).map((block) => {
@@ -300,6 +398,17 @@ const TABLE_LINE = /^\s*\|.*\|\s*$/;
 export function proseOnly(text: string): string {
   return text.replace(FENCE_BLOCK, '\n\n').split('\n').map((l) => (TABLE_LINE.test(l) || QUOTE_LINE.test(l) ? '' : l)).join('\n');
 }
+/**
+ * The refusal for the first prose paragraph of text over PARA_MAX visible chars (fences, tables and blockquotes not counted), naming
+ * `field` and how much to cut; null when all fit or text is not a non-empty string.
+ *
+ * @example
+ * ```ts
+ * import { paragraphError } from './raise-core.ts'
+ * assert.match(paragraphError('a'.repeat(300), 'context'), /^context has a paragraph of 300 visible characters/)
+ * assert.equal(paragraphError('Short.', 'context'), null)
+ * ```
+ */
 export function paragraphError(text: any, field: any) {
   if (text === undefined || text === null || text === "") return null;
   if (typeof text !== "string") return null;
@@ -364,6 +473,17 @@ export function questionError(q: any) {
 }
 export const SAY_MAX = CONTEXT_MAX; // a statement is a short update: same ceiling as a card's context
 export const TITLE_EXAMPLE = "for example \"Q3 vendor contract renewal\"";
+/**
+ * A card title's error, or null: required, one line, at most TITLE_MAX (60) visible chars, and at least two plain words besides
+ * ids and the words pr/ticket/issue.
+ *
+ * @example
+ * ```ts
+ * import { titleError } from './raise-core.ts'
+ * assert.equal(titleError('Q3 vendor contract renewal'), null)
+ * assert.match(titleError('#2027'), /is only an id/)
+ * ```
+ */
 export function titleError(t: any) {
   if (typeof t !== "string" || !t.trim()) return "title is required: a short bold topic for the top of the card, " + TITLE_EXAMPLE;
   const s = t.trim();
@@ -379,15 +499,47 @@ export function titleError(t: any) {
 // Standing rule (t103u): the owner answers every Assistant question himself. No option may accept several picks at once
 // ("Accept all 7 of Assistant's picks", "take the recommendations"), and no label is marked "(pick)": the pick is a hint.
 export const BULK_RE = /\b(?:accept|take|go with|approve|use|apply)\s+(?:all|every|both)\b|\ball\s+(?:\d+\s+)?(?:of\s+)?(?:assistant'?s\s+|the\s+)?(?:picks|recommendations|suggestions)\b|\btake\s+the\s+(?:picks|recommendations|suggestions)\b|\(pick\)/i;
+/**
+ * One error per option whose label is a bulk accept ("Accept all", "take the recommendations") or marks a pick ("(pick)"). [] when
+ * opts is not an array.
+ *
+ * @example
+ * ```ts
+ * import { bulkProblems } from './raise-core.ts'
+ * assert.equal(bulkProblems([{ label: 'Accept all' }, { label: 'Yes' }]).length, 1)
+ * assert.deepEqual(bulkProblems(undefined), [])
+ * ```
+ */
 export const bulkProblems = (opts: any) => (Array.isArray(opts) ? opts : []).filter((o: any) => BULK_RE.test(String(o?.label ?? ""))).map((o: any) => `option "${o.label}" is a bulk accept or marks a pick; each question is answered on its own (show the pick as "Assistant suggests: ..." instead)`);
 // t111u/t112u: every question the owner gets carries a short plain-words context paragraph (what the ticket is for, what
 // this part does, what exactly is asked and why). Short: at most QUESTION_CONTEXT_MAX chars, so no walls of text.
+/**
+ * The --context error for a question, or null: required (non-blank) and at most QUESTION_CONTEXT_MAX (700) visible chars.
+ *
+ * @example
+ * ```ts
+ * import { contextParaError } from './raise-core.ts'
+ * assert.match(contextParaError(''), /^needs --context/)
+ * assert.equal(contextParaError('The vendor ticket needs a renewal date.'), null)
+ * ```
+ */
 export function contextParaError(c: any) {
   if (!nonBlank(c)) return "needs --context: 2 to 4 plain sentences (or a tiny table) on what the ticket is for, what this part does, and what exactly you're asking and why";
   if (visibleLen(c.trim()) > QUESTION_CONTEXT_MAX) return "context is " + visibleLen(c.trim()) + " visible chars; keep it to " + QUESTION_CONTEXT_MAX + " or fewer (short and fun, no walls of text)";
   return null;
 }
-// An SVG for a reply, made safe to show: no scripts, event handlers, foreign content or outside links.
+/**
+ * An SVG made safe to show: strips the XML prolog, doctype, comments, script/foreignObject/iframe/object/embed/audio/video/style
+ * elements, on* handlers, non-# href / xlink:href and "javascript:". Returns the trimmed result, or null when src has no <svg tag.
+ * src must be a string.
+ *
+ * @example
+ * ```ts
+ * import { sanitizeSvg } from './raise-core.ts'
+ * assert.equal(sanitizeSvg('<svg onload="x()"><script>a</script><a href="http://e">t</a></svg>'), '<svg><a>t</a></svg>')
+ * assert.equal(sanitizeSvg('no svg here'), null)
+ * ```
+ */
 export function sanitizeSvg(src: any) {
   if (!/<svg[\s>]/i.test(src)) return null;
   let s = src.replace(/<\?xml[^>]*>/gi, "").replace(/<!DOCTYPE[^>]*>/gi, "").replace(/<!--[\s\S]*?-->/g, "");
@@ -414,6 +566,17 @@ export function assistantFixesError(fixes: any) {
   }
   return null;
 }
+/**
+ * The field error of a Dr. Assistant card, or null: section "assistant" (or unset), a valid fixes list when present, and non-blank
+ * rule and bot (one line); seen and proposed_fix are required unless fixes is given.
+ *
+ * @example
+ * ```ts
+ * import { assistantFieldError } from './raise-core.ts'
+ * assert.equal(assistantFieldError({ rule: 'r', seen: 's', proposed_fix: 'p', bot: 'QA' }), null)
+ * assert.equal(assistantFieldError({}), 'rule is required')
+ * ```
+ */
 export function assistantFieldError(d: any) {
   if (d.section !== undefined && d.section !== "assistant") return 'section must be "assistant"';
   const fe = assistantFixesError(d.fixes);
@@ -433,6 +596,17 @@ export function assistantFieldError(d: any) {
   }
   return null;
 }
+/**
+ * The svg field's error, or null when it is left out or is a safe SVG of at most 20000 chars (see sanitizeSvg).
+ *
+ * @example
+ * ```ts
+ * import { svgError } from './raise-core.ts'
+ * assert.equal(svgError(undefined), null)
+ * assert.equal(svgError('<svg></svg>'), null)
+ * assert.match(svgError('<b>bold</b>'), /not a safe SVG/)
+ * ```
+ */
 export function svgError(v: any) {
   if (v === undefined) return null;
   if (typeof v !== "string" || !v.trim()) return "svg must be an SVG document (leave it out when there is none)";
@@ -443,7 +617,29 @@ export function svgError(v: any) {
 
 export const ID_RE = /^[a-z0-9][a-z0-9-]{2,80}$/;
 export const TIERS = ["blocking", "quick", "decision", "fyi"];
+/**
+ * True for a string with a non-space character.
+ *
+ * @example
+ * ```ts
+ * import { nonBlank } from './raise-core.ts'
+ * assert.equal(nonBlank(' x '), true)
+ * assert.equal(nonBlank('  '), false)
+ * assert.equal(nonBlank(3), false)
+ * ```
+ */
 export const nonBlank = (v: any) => typeof v === "string" && !!v.trim();
+/**
+ * True for anything that is not a string with a non-space character (the opposite of nonBlank).
+ *
+ * @example
+ * ```ts
+ * import { isBlank } from './raise-core.ts'
+ * assert.equal(isBlank(''), true)
+ * assert.equal(isBlank(undefined), true)
+ * assert.equal(isBlank('x'), false)
+ * ```
+ */
 export const isBlank = (v: any) => typeof v !== "string" || !v.trim();
 /** True when the card is tied to a Linear ticket (its group or card_ref). */
 export function cardHasTicket(d: any) {
@@ -495,6 +691,17 @@ export function answersCommentError(c: any) {
   return null;
 }
 export const RAW_TICKET_RE = /^#{1,3}\s+[A-Z]+-\d+:|^\s*-\s*\*\*Ticket:\*\*|^\s*\*\*Priority:\*\*|^\s*\*\*Labels:\*\*|^\s*#{1,3}\s+Description\b/m;
+/**
+ * The error when the string v holds pasted raw ticket markdown (a "## ROWS-1:" heading, **Ticket:** / **Priority:** / **Labels:**
+ * lines, a Description heading), naming `where`; null otherwise or when v is not a string.
+ *
+ * @example
+ * ```ts
+ * import { rawTicketError } from './raise-core.ts'
+ * assert.match(rawTicketError('## ROWS-1: Fix login', 'context'), /^context contains raw ticket markdown/)
+ * assert.equal(rawTicketError('A plain summary', 'context'), null)
+ * ```
+ */
 export function rawTicketError(v: any, where: any) {
   if (typeof v !== "string") return null;
   if (RAW_TICKET_RE.test(v)) return where + " contains raw ticket markdown inline (put raw ticket in details.ticket behind Full ticket toggle, use a plain summary instead)";
@@ -525,6 +732,19 @@ export function postCommentsError(v: any) {
   }
   return null;
 }
+/**
+ * A review finding's number: its positive integer n, else the first #N in its label (or id), else fallback when that is a positive
+ * integer, else null.
+ *
+ * @example
+ * ```ts
+ * import { findingNumberOf } from './raise-core.ts'
+ * assert.equal(findingNumberOf({ label: '#3 typo' }, 1), 3)
+ * assert.equal(findingNumberOf({ n: 5, label: '#3' }, 1), 5)
+ * assert.equal(findingNumberOf({}, 2), 2)
+ * assert.equal(findingNumberOf({}, 0), null)
+ * ```
+ */
 export function findingNumberOf(c: any, fallback: any) {
   if (Number.isInteger(c?.n) && c.n > 0) return c.n;
   const m = /#(\d+)\b/.exec(String(c?.label ?? c?.id ?? ""));
@@ -532,6 +752,17 @@ export function findingNumberOf(c: any, fallback: any) {
   if (Number.isInteger(fallback) && fallback > 0) return fallback;
   return null;
 }
+/**
+ * True for a findings review card: it has post_comments, or its id/title/question/context says "review" and it offers several
+ * comment options (post_text or path) or talks about posting comments. One post_text option with no path is a single-comment card, not this.
+ *
+ * @example
+ * ```ts
+ * import { isPerFindingReviewCard } from './raise-core.ts'
+ * assert.equal(isPerFindingReviewCard({ post_comments: [{}] }), true)
+ * assert.equal(isPerFindingReviewCard({ title: 'Review #12', options: [{ id: 'post', post_text: 'LGTM' }] }), false)
+ * ```
+ */
 export function isPerFindingReviewCard(d: any) {
   if (Array.isArray(d.post_comments) && d.post_comments.length > 0) return true;
   const text = [d.id, d.title, d.question, d.context].filter(Boolean).join(" ");
@@ -574,6 +805,18 @@ function prcAnswersHint(d: any) {
   return ". This card answers review comment " + m[2] + " on #" + m[1] + ", so add \"answers_comment\":{\"author\":\"<their login>\",\"pr\":" + m[1] +
     ",\"path\":\"<file>\",\"line\":<line>,\"url\":\"" + url + "\",\"body\":\"<their comment>\"} and put your reply in options:[{id:\"post\",label:\"Post\",post_text:\"<exact reply>\"}]";
 }
+/**
+ * The GitHub-post field error of a card, or null. Checks answers_comment, post_comments, post_text and already_decided shapes and the
+ * per-finding review rules; then a card whose question or options ask to post, reply, approve or 👍 on GitHub must carry answers_comment
+ * plus post_text (or post_comments, or an option with post_text). Slack drafts, Planner cards and bot-setup cards with no PR are exempt.
+ *
+ * @example
+ * ```ts
+ * import { postApprovalError } from './raise-core.ts'
+ * assert.match(postApprovalError({ id: 'engineer-x', group: '#12', question: 'Post this reply on #12?' }), /require answers_comment/)
+ * assert.equal(postApprovalError({ id: 'engineer-x', group: '#12', question: 'Which date format?' }), null)
+ * ```
+ */
 export function postApprovalError(d: any) {
   if (isSlackDraft(d)) return null;
   // Planner's plan and intake cards (planner-... ids, by the id prefix raisedByFromId reads) never post to GitHub, so wording like
@@ -692,6 +935,17 @@ export function editCardError(d: any) {
   return null;
 }
 // Each check is [rule id, error]. The ids are stable (raise telemetry meta.rule); messages can be reworded freely.
+/**
+ * The stored-field rules a card breaks, as [rule id, error] pairs (only the failing ones), in check order: context, question, title,
+ * svg, diagram, raw ticket text, long paragraphs, bulk options, assistant or triage fields, GitHub post fields, finding keys, reply
+ * thread, fix sha, edit-card fields. Shared by raise (raiseChecks adds prc_no_context) and lint.
+ *
+ * @example
+ * ```ts
+ * import { storedChecks } from './raise-core.ts'
+ * assert.deepEqual(storedChecks({}).map(([rule]) => rule), ['no_context', 'no_question', 'bad_title'])
+ * ```
+ */
 export const storedChecks = (d: any) => [
   [/^context is required/.test(contextError(d.context) ?? "") ? "no_context" : "bad_context", contextError(d.context)],
   [!isBlank(d.question) ? "vague_question" : "no_question", questionError(d.question)],
@@ -727,8 +981,28 @@ export function prcContextError(d: any) {
 }
 /** Everything a raise is checked against: the stored-field rules plus the rules that only apply to a new raise. */
 export const raiseChecks = (d: any) => [...storedChecks(d), ["prc_no_context", prcContextError(d)]].filter(([, e]) => e);
+/**
+ * The error messages of storedChecks(d), without their rule ids.
+ *
+ * @example
+ * ```ts
+ * import { storedProblems } from './raise-core.ts'
+ * assert.equal(storedProblems({})[1], 'question is required')
+ * ```
+ */
 export const storedProblems = (d: any) => storedChecks(d).map(([, e]) => e);
-// details: a non-empty array of non-blank strings or {label, items, ordered?} objects. Returns an error or null.
+/**
+ * details must be a non-empty array of non-blank strings or {label, items, ordered?} objects (items: non-empty strings). Returns the
+ * first error, or null.
+ *
+ * @example
+ * ```ts
+ * import { detailsError } from './raise-core.ts'
+ * assert.equal(detailsError(['a', { label: 'Steps', items: ['x'] }]), null)
+ * assert.match(detailsError([]), /^details must be a non-empty array/)
+ * assert.match(detailsError([{ label: 'L', items: ['x'], extra: 1 }]), /unknown key extra/)
+ * ```
+ */
 export function detailsError(v: any) {
   if (!Array.isArray(v) || !v.length) return "details must be a non-empty array (leave it out when there is nothing)";
   for (let n = 0; n < v.length; n++) {
@@ -742,9 +1016,28 @@ export function detailsError(v: any) {
   }
   return null;
 }
-// details as plain text lines for the chat card: "- item", "Label:", "1. item".
+/**
+ * details (already valid per detailsError) as plain text lines for the chat card: "- item", "Label:", "1. item".
+ *
+ * @example
+ * ```ts
+ * import { detailsText } from './raise-core.ts'
+ * assert.equal(detailsText(['a', { label: 'Steps', items: ['x', 'y'], ordered: true }]), '- a\nSteps:\n1. x\n2. y')
+ * ```
+ */
 export const detailsText = (v: any) => v.flatMap((e: any) => typeof e === "string" ? ["- " + e]
   : [e.label + ":", ...e.items.map((x: any, i: any) => (e.ordered ? i + 1 + ". " : "- ") + x)]).join("\n");
+/**
+ * True when two commit shas name the same commit: case-insensitive, one a prefix of the other, comparing at least 7 characters.
+ *
+ * @example
+ * ```ts
+ * import { sameSha } from './raise-core.ts'
+ * assert.equal(sameSha('abc1234ff', 'ABC1234'), true)
+ * assert.equal(sameSha('abc12', 'abc12'), false)
+ * assert.equal(sameSha(null, 'abc1234'), false)
+ * ```
+ */
 export const sameSha = (a: any, b: any) => {
   if (!a || !b) return false;
   const x = String(a).toLowerCase(), y = String(b).toLowerCase();
@@ -765,6 +1058,17 @@ export function undoPassError(d: any): string | null {
   return null;
 }
 export const isQaOrReviewCard = (d: any) => d?.raised_by === "QA" || /^qa-/i.test(String(d?.id ?? "")) || d?.kind === "review";
+/**
+ * True when a card asks about pushing a commit to a PR: "push"/"pushed" in its id, title or question, with a pr:/mypr: group or a
+ * PR/branch/commit mention. Never for undo-pass, bot-setup, QA or review cards, or "push hold" wording.
+ *
+ * @example
+ * ```ts
+ * import { isPushCard } from './raise-core.ts'
+ * assert.equal(isPushCard({ group: '#12', title: 'Push the fix to #12' }), true)
+ * assert.equal(isPushCard({ group: 'bots', title: 'Push the fix to #12' }), false)
+ * ```
+ */
 export const isPushCard = (d: any) => {
   // An undo-pass card asks to push a commit that is not stamped yet (Eric's pass is what clears it), so no push rule applies to it.
   if (isUndoPassCard(d)) return false;
@@ -831,6 +1135,21 @@ export const SETUP_GROUPS = new Set(["bots", "setup"]);
 // card with group "" / null / "Bots" passed those and was refused missing_group (Grok Bot push card, Dec 4 2026 11:51 AM ET).
 export const isSetupGroup = (g: any) => g === undefined || g === null || (typeof g === "string" && (!g.trim() || /^(?:bots|setup|bots\/setup)$/i.test(g.trim())));
 export const TICKET_OR_PR_URL = /^https:\/\/(?:linear\.app\/|github\.com\/[^/]+\/[^/]+\/pull\/)/i;
+/**
+ * Checks a card's group and card_ref (link) and returns {rule, msg} (rule missing_group, missing_link, bad_link or link_mismatch), or
+ * null. group must be a ticket (ROWS-1234), a PR (#1234 or repo#1234), or a bot-setup group (left out, "bots", "setup").
+ * Mutates d: a set setup group becomes "bots"; a missing card_ref is filled from a ticket or rows-backend PR group; a ticket group with
+ * a ROWSHR PR link is regrouped under that PR.
+ *
+ * @example
+ * ```ts
+ * import { groupLinkError } from './raise-core.ts'
+ * const d: any = { group: '#12' }
+ * assert.equal(groupLinkError(d), null)
+ * assert.equal(d.card_ref, 'https://github.com/ROWSHR/rows-backend/pull/12')
+ * assert.equal(groupLinkError({ group: 'misc' }).rule, 'missing_group')
+ * ```
+ */
 export function groupLinkError(d: any) {
   const url = typeof d.card_ref === "string" ? d.card_ref.trim() : "";
   if (isSetupGroup(d.group)) {
@@ -866,11 +1185,32 @@ export function groupLinkError(d: any) {
   if (g.repo && g.repo.toLowerCase() !== m[1].toLowerCase()) return { rule: "link_mismatch", msg: "card_ref repo must match group " + g.repo };
   return null;
 }
+/**
+ * what_happens_after's error, or null: required, with at least AFTER_MIN_WORDS (4) plain words besides ids.
+ *
+ * @example
+ * ```ts
+ * import { afterError } from './raise-core.ts'
+ * assert.equal(afterError('Engineer merges the PR today'), null)
+ * assert.match(afterError('ok'), /at least 4 plain words/)
+ * ```
+ */
 export function afterError(t: any) {
   if (typeof t !== "string" || !t.trim()) return "what_happens_after is required, in plain words";
   if (words(t).length < AFTER_MIN_WORDS) return "what_happens_after needs at least " + AFTER_MIN_WORDS + " plain words";
   return null;
 }
+/**
+ * The options error of a card, or null. Needs at least two options, none preselected, except: a free-text card (allowCustom, no
+ * options), a findings review card, or a GitHub comment card (posts from its own post_text). Slack drafts must have no options.
+ *
+ * @example
+ * ```ts
+ * import { optionsShapeError } from './raise-core.ts'
+ * assert.match(optionsShapeError({ options: [{ id: 'a', label: 'A' }] }), /at least two options/)
+ * assert.equal(optionsShapeError({ allowCustom: true }), null)
+ * ```
+ */
 export function optionsShapeError(d: any) {
   if (isSlackDraft(d)) return Array.isArray(d.options) && d.options.length ? "slack_draft cards use Send to Slack / Don't send, not options" : null;
   const freeText = d.allowCustom === true && (!Array.isArray(d.options) || d.options.length === 0);
@@ -894,7 +1234,19 @@ export function handsToError(d: any): string | null {
   return null;
 }
 export const fail = (rule: any, msg: any) => ({ rule, msg });
-/** New-write / re-raise checks. Does not infer the author from the id prefix. */
+/**
+ * New-write / re-raise checks, run by writeRaise after the author is filled: raised_by is a board bot, the id has that bot's prefix,
+ * then Slack draft, what_happens_after, options and hands_to, group and link (groupLinkError, which may fill or change group/card_ref),
+ * a PR group for review cards, and priority. Returns the first failure as {rule, msg} (msg starts with `cmd: `), or null. Does not infer
+ * the author from the id prefix. scriptStatement: a script's kind "statement" card skips the Slack and options checks.
+ *
+ * @example
+ * ```ts
+ * import { raiseShapeError } from './raise-core.ts'
+ * assert.equal(raiseShapeError({ id: 'qa-x' }, 'raise').rule, 'no_bot')
+ * assert.equal(raiseShapeError({ id: 'x-1', raised_by: 'QA' }, 'raise').rule, 'bad_id_prefix')
+ * ```
+ */
 export function raiseShapeError(d: any, cmd: any, scriptStatement = false) {
   if (!BOARD_BOTS.has(d.raised_by)) return fail("no_bot", cmd + ": --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> is required (or set raised_by in the JSON). A re-raise may omit it only when the card already has a stored author.");
   const prefixes = prefixesFor(d.raised_by);
@@ -915,7 +1267,15 @@ export function raiseShapeError(d: any, cmd: any, scriptStatement = false) {
 }
 /** Every problem on a card in one pass, as [rule, message] pairs, so ONE correction fixes the lot (each check alone stops at its first
  *  error: Engineer's card was refused five rules on five tries in 22s, Dec 7 2026 4:25 PM ET). Best effort, on a copy; never changes a verdict.
- *  Used by the ab refusal text and by the card builders' preflight. */
+ *  Used by the ab refusal text and by the card builders' preflight.
+ *
+ * @example
+ * ```ts
+ * import { allRaiseProblems } from './raise-core.ts'
+ * const rules = allRaiseProblems({ foo: 1 }).map(([rule]) => rule)
+ * assert.ok(rules.includes('unknown_field') && rules.includes('no_context') && rules.includes('no_priority'))
+ * ```
+ */
 export function allRaiseProblems(input: any): [string, string][] {
   const out: [string, string][] = [];
   const add = (r: string, m: any) => { if (m && !out.some((x) => x[0] === r && x[1] === String(m))) out.push([r, String(m)]); };
@@ -937,13 +1297,35 @@ export function allRaiseProblems(input: any): [string, string][] {
   } catch { /* best effort */ }
   return out;
 }
+/**
+ * A new empty board document: updated_at at the epoch, no decisions, empty glance lists.
+ *
+ * @example
+ * ```ts
+ * import { EMPTY_BOARD } from './raise-core.ts'
+ * assert.deepEqual(EMPTY_BOARD().decisions, [])
+ * assert.equal(EMPTY_BOARD().updated_at, '1970-01-01T00:00:00.000Z')
+ * ```
+ */
 export const EMPTY_BOARD = () => ({ updated_at: new Date(0).toISOString(), decisions: [] as Json[], glance: { waiting: [], tickets: [], others: [], mine: [] } });
 
 // ---- the raise pipeline ----
 
 /**
- * Every check and normalisation of a raise that needs no board: id, options, flags, per-field lint, quiet swap, code fences, ticket links. Mutates d
- * (options default, trimmed context, fenced code). `cmd` is "raise", "assistant" or "slack-draft"; it only words the messages.
+ * Every check and normalisation of a raise that needs no board: id, options, flags, details, per-field lint (raiseChecks), finding context,
+ * quiet swap, code fences, ticket links, Slack-draft misuse. Returns the first refusal as a Fail (exit code 2), or null. Mutates d: long
+ * paragraphs split, empty details dropped, options defaulted to [], assistant fields trimmed, a string answers_comment.pr made a number,
+ * QA's post texts quiet-swapped, code fenced, ticket/PR refs linked, context trimmed. `cmd` is "raise", "assistant" or "slack-draft"; it
+ * words the messages, and "assistant" adds the assistant rules. opts.statement: a script's kind "statement" card skips the diagram,
+ * raw-ticket, what_happens_after, link and Slack checks.
+ *
+ * @example
+ * ```ts
+ * import { lintRaise } from './raise-core.ts'
+ * const f: any = lintRaise({ id: 'Bad Id' }, 'raise')
+ * assert.equal(f.rule, 'bad_id')
+ * assert.match(f.msg, /use "bad-id"/)
+ * ```
  */
 export function lintRaise(d: Json, cmd: string, opts: { statement?: boolean } = {}): Fail | null {
   const asAssistant = cmd === 'assistant';
@@ -1044,7 +1426,14 @@ export function qaReadyKey(id: unknown): { pr: string; sha: string; short: boole
 }
 /**
  * The id a raise is stored under: qa-<N>-ready-<sha> becomes qa-pr-<N>-ready-<sha>, unless that short id is already on the board (raised before
- * this rule), which keeps its id so re-raising it still updates that card.
+ * this rule), which keeps its id so re-raising it still updates that card. Any other id is returned as is.
+ *
+ * @example
+ * ```ts
+ * import { storedQaReadyId } from './raise-core.ts'
+ * assert.equal(storedQaReadyId({ decisions: [] }, 'qa-12-ready-abcdef1'), 'qa-pr-12-ready-abcdef1')
+ * assert.equal(storedQaReadyId({ decisions: [{ id: 'qa-12-ready-abcdef1' }] }, 'qa-12-ready-abcdef1'), 'qa-12-ready-abcdef1')
+ * ```
  */
 export function storedQaReadyId(b: Json, id: string): string {
   if (!qaReadyKey(id)?.short) return id;
@@ -1068,7 +1457,16 @@ export function qaReadyCard(d: Json): { pr: string; sha: string | null } | null 
 
 /**
  * A new QA ready card whose PR and commit (from its id, either format) already have an open ready card under another id: the refusal message
- * naming that card, or null. An answered or replaced card does not block, and neither does another commit.
+ * naming that card, or null. An answered or replaced card does not block, and neither does another commit. sha is the new card's sha field,
+ * used when its id names no commit.
+ *
+ * @example
+ * ```ts
+ * import { openQaReadyDuplicate } from './raise-core.ts'
+ * const open = [{ id: 'qa-pr-12-ready-abcdef1' }]
+ * assert.match(openQaReadyDuplicate(open, 'qa-12-ready-abcdef1'), /repeats the open QA ready card qa-pr-12-ready-abcdef1/)
+ * assert.equal(openQaReadyDuplicate(open, 'qa-12-ready-1234567'), null)
+ * ```
  */
 export function openQaReadyDuplicate(cards: Json[], id: string, sha?: unknown): string | null {
   const ready = qaReadyCard({ id, sha });
@@ -1084,6 +1482,13 @@ export function openQaReadyDuplicate(cards: Json[], id: string, sha?: unknown): 
  * The board part of a raise, atomic (see the header): refuses a cleared or archived id, applies the shared reraise() lifecycle, the shape rules that
  * need the stored card (author, group, link kept on a re-raise), stamps created_at / updated_at / reraised_at and stores the board. d must have
  * passed lintRaise. Returns the stored card, or the refusal with the exit code `ab` gives it (board untouched).
+ * Side effects (through io, in one transaction): writes the board document; a new qa-<N>-ready-<sha> id is stored as qa-pr-<N>-ready-<sha>
+ * (d.id is changed); older open push cards for the same group at another sha, older open QA ready cards for the same PR, and
+ * open PR-comment placeholders this card names are marked superseded_by it. o.video may copy a file. o.dryRun stops before any write.
+ * Exit codes: 2 for field rules, 4 for terminal refusals (cleared, archived, duplicate QA ready, lifecycle, retired push card), 6 when the
+ * write fails (NOT POSTED).
+ *
+ * @no-example writes the board document through io
  */
 export function writeRaise(io: BoardIO, d: Json, o: RaiseOpts): RaiseOk | Fail {
   const now = () => (o.now ?? new Date()).toISOString();
@@ -1191,7 +1596,12 @@ export function writeRaise(io: BoardIO, d: Json, o: RaiseOpts): RaiseOk | Fail {
   });
 }
 
-/** The ui_log row (and ticket event) of a board operation: `ab` logs raise after it knows whether the live server serves the card. */
+/**
+ * The ui_log row (and ticket event) of a board operation: `ab` logs raise after it knows whether the live server serves the card.
+ * Inserts JSON.stringify(line) into ui_log, then logEvent(db, {...line, ...ev}) (src/ticket-events.ts). Returns the logged JSON.
+ *
+ * @no-example writes ui_log and ticket event rows
+ */
 export function writeLog(db: DatabaseSync, line: Json, ev: Json = {}): string {
   const json = JSON.stringify(line);
   db.prepare('INSERT INTO ui_log (json) VALUES (?)').run(json);
@@ -1199,16 +1609,38 @@ export function writeLog(db: DatabaseSync, line: Json, ev: Json = {}): string {
   return json;
 }
 
-/** SQL storage: the board document in ui_doc, tombstones, the archive and the read marks, with the transaction a raise needs. */
 /** The post-write check's default report: a review row on Eric's turn that no card on his Home shows (hydrateRows rules this out, so it is a board bug). */
 export const reportHiddenRows = (gaps: HiddenRow[]): void => {
   for (const g of gaps) console.error(`ab: visibility check: ${g.repo}#${g.pr} ${g.row} is ${rowVisibilityLabel({ state: 'hidden', card: g.card, why: g.why })}`);
 };
 
-/** A card id the board knows: on the board (open or answered), archived, or cleared (kept in ui_tombstones so ab restore can bring it back). Used by repeat_of. */
+/**
+ * A card id the board knows: on the board (open or answered), archived, or cleared (kept in ui_tombstones so ab restore can bring it back). Used by repeat_of.
+ *
+ * @example
+ * ```ts
+ * import { DatabaseSync } from 'node:sqlite'
+ * import { cardKnownIn } from './raise-core.ts'
+ * const db = new DatabaseSync(':memory:')
+ * db.exec('CREATE TABLE archive_cards (card_id TEXT); CREATE TABLE ui_tombstones (card_id TEXT)')
+ * db.prepare('INSERT INTO archive_cards VALUES (?)').run('qa-old')
+ * assert.equal(cardKnownIn(db, { decisions: [{ id: 'qa-open' }] }, 'qa-open'), true)
+ * assert.equal(cardKnownIn(db, { decisions: [] }, 'qa-old'), true)
+ * assert.equal(cardKnownIn(db, { decisions: [] }, 'qa-new'), false)
+ * ```
+ */
 export function cardKnownIn(db: DatabaseSync, b: Json, id: string): boolean {
   return (b.decisions ?? []).some((x: Json) => x.id === id) || !!db.prepare('SELECT 1 FROM archive_cards WHERE card_id = ?').get(id) || !!db.prepare('SELECT 1 FROM ui_tombstones WHERE card_id = ?').get(id);
 }
+/**
+ * SQL storage: the board document in ui_doc, tombstones, the archive and the read marks, with the transaction a raise needs (BoardIO).
+ * load() hydrates review rows (an empty board when there is no row; {error} when the JSON is corrupt). save() stamps updated_at,
+ * folds review rows (storeRows, which may call o.onDeclined), drops read-time marks, stamps authors (throws NoAuthorError for a new card or
+ * bot reply with no bot), writes ui_doc, dismisses notices of cards that left Home, then reports review rows Home cannot show (o.onHiddenRows,
+ * default stderr). tx() runs fn in one BEGIN IMMEDIATE transaction and rolls back when it returns ok:false.
+ *
+ * @no-example reads and writes the board database
+ */
 export function sqlBoardIO(db: DatabaseSync, o: { onDeclined?: RaiseOpts['onDeclined']; now?: () => Date; where?: string; onHiddenRows?: (gaps: HiddenRow[]) => void } = {}): BoardIO {
   return {
     tx: (fn) => {

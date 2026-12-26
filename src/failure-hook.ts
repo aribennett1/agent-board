@@ -98,16 +98,32 @@ export const reportWakeFailure = (db: DatabaseSync | null, bot: string, task: st
 export const failureHookOff = (env: NodeJS.ProcessEnv = process.env): boolean =>
   env.AB_FAILURE_HOOK_DISABLE === '1' || !!(env.NODE_TEST_CONTEXT || env.VITEST);
 
-/** For a CLI about to process.exit: reports from a detached child on the same board DB, so the exit does not cut the wake off. */
 /** The live board DB named in the repo's .env (AGENT_BOARD_DB), resolved; null when .env or the key is missing. */
 export function liveBoardDb(envFile = fileURLToPath(new URL('../.env', import.meta.url))): string | null {
   try { const v = parseEnv(readFileSync(envFile, 'utf8')).AGENT_BOARD_DB; return v ? resolve(v) : null; } catch { return null; }
 }
 
 /** A CLI run against a scratch board (a demo or mock-up copy, AGENT_BOARD_DB pointed elsewhere) must not wake the real Grok Bot:
- *  on Dec 2 2026 at 11:19 AM ET a demo of the reply_needs_status refusal on /workspace/grok-waiting-demo/board.db woke a triage run. */
+ *  on Dec 2 2026 at 11:19 AM ET a demo of the reply_needs_status refusal on /workspace/grok-waiting-demo/board.db woke a triage run.
+ *  True only when the live DB is known (live, default from the repo's .env) and dbPath resolves to another file.
+ *
+ * @example
+ * ```ts
+ * import { scratchBoard } from './failure-hook.ts'
+ * assert.equal(scratchBoard('/tmp/demo/board.db', '/data/board.db'), true)
+ * assert.equal(scratchBoard('/data/board.db', '/data/board.db'), false)
+ * assert.equal(scratchBoard('/tmp/demo/board.db', null), false)
+ * ```
+ */
 export const scratchBoard = (dbPath: string, live: string | null = liveBoardDb()): boolean => !!live && resolve(dbPath) !== live;
 
+/**
+ * For a CLI about to process.exit: reports from a detached child on the same board DB, so the exit does not cut the wake off.
+ * The child runs this file, which records the failure and wakes Grok Bot (reportFailure). Skipped under a test runner, with
+ * AB_FAILURE_HOOK_DISABLE=1, or on a scratch board (scratchBoard). The error text is scrubbed first; a spawn failure is only logged.
+ *
+ * @no-example spawns a process that writes the board and wakes a bot
+ */
 export function reportFailureDetached(f: Omit<Failure, 'now'>, dbPath: string): void {
   if (failureHookOff() || scratchBoard(dbPath)) return;
   try {

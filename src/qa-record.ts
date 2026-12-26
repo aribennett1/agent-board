@@ -40,6 +40,18 @@ function head(v: unknown, allowed: string[], what: string): Parsed<{ repo: strin
   return { ok: true, value: { repo: o.repo, pr: o.pr as number, o } };
 }
 
+/**
+ * Validates `ab qa-record` JSON (QA_RECORD_USAGE): only the known fields, repo like acme/app, positive pr, 7-40 hex sha, a known verdict,
+ * and 1-50 criteria {id, pass, note?} with unique ids. Returns {ok: true, value} with sha and criterion ids lower-cased, or {ok: false, error}.
+ *
+ * @example
+ * ```ts
+ * import { parseQaRecord } from './qa-record.ts'
+ * const r = parseQaRecord({ repo: 'ROWSHR/rows-backend', pr: 12, sha: 'ABCDEF1', verdict: 'approve', criteria: [{ id: 'Tests', pass: true }] })
+ * assert.deepEqual(r, { ok: true, value: { repo: 'ROWSHR/rows-backend', pr: 12, sha: 'abcdef1', verdict: 'approve', criteria: [{ id: 'tests', pass: true, note: null }] } })
+ * assert.equal(parseQaRecord({ repo: 'x', pr: 0 }).ok, false)
+ * ```
+ */
 export function parseQaRecord(v: unknown): Parsed<QaRecord> {
   const h = head(v, ['repo', 'pr', 'sha', 'verdict', 'criteria'], 'qa-record');
   if (!h.ok) return h;
@@ -80,6 +92,20 @@ export function parseQaShort(ref: string | undefined, sha: string | undefined, p
   return parseQaRecord({ repo: `${owner}/${name}`, pr, sha, verdict: pass ? 'approve' : 'request_changes', criteria: [{ id: 'qa-review', pass, ...(note === undefined ? {} : { note }) }] });
 }
 
+/**
+ * Validates `ab qa-escape` JSON (QA_ESCAPE_USAGE): repo, pr, approved_sha, found_by (bugbot, reviewer, ci, human), optional found_sha,
+ * ref (one line, 300 max), summary (one line, 300 max), optional criterion. Returns {ok: true, value} (shas and criterion lower-cased,
+ * missing found_sha / criterion as null) or {ok: false, error}.
+ *
+ * @example
+ * ```ts
+ * import { parseQaEscape } from './qa-record.ts'
+ * const r: any = parseQaEscape({ repo: 'acme/app', pr: 1, approved_sha: 'abcdef1', found_by: 'bugbot', ref: 'r1', summary: 'Missed null check' })
+ * assert.equal(r.ok, true)
+ * assert.equal(r.value.found_sha, null)
+ * assert.match((parseQaEscape({ repo: 'acme/app', pr: 1, approved_sha: 'abcdef1', found_by: 'robot' }) as any).error, /found_by must be/)
+ * ```
+ */
 export function parseQaEscape(v: unknown): Parsed<QaEscape> {
   const h = head(v, ['repo', 'pr', 'approved_sha', 'found_by', 'found_sha', 'ref', 'summary', 'criterion'], 'qa-escape');
   if (!h.ok) return h;
@@ -135,6 +161,20 @@ export const QA_FINDING_USAGE = `{"fid":"rows-backend#2112:985f1a2:1","stage":"f
 const FID = /^([\w.-]+)#(\d+):([0-9a-f]{7}):(\d+)$/;
 const FINDING_FIELDS = ['fid', 'stage', 'source', 'truth', 'where', 'reason', 'row', 'url', 'ref', 'by', 'rules_sha', 'rules_dirty', 'ts', 'v', 'repo', 'pr', 'sha7', 'n', 'bot'];
 
+/**
+ * Validates one `ab qa-finding` stage event (QA_FINDING_USAGE). fid (<repo>#<pr>:<sha7>:<n>) gives repo, pr, sha7 and n (any of those
+ * also given must match); stage must be one of STAGES; reason is required for missed / dropped / omitted / lost / dismissed and url for
+ * posted; truth only with source "replay". Returns {ok: true, value} or {ok: false, error}.
+ *
+ * @example
+ * ```ts
+ * import { parseQaFinding } from './qa-record.ts'
+ * const r: any = parseQaFinding({ fid: 'rows-backend#2112:985f1a2:1', stage: 'found' })
+ * assert.equal(r.ok, true)
+ * assert.equal(r.value.pr, 2112)
+ * assert.match((parseQaFinding({ fid: 'rows-backend#2112:985f1a2:1', stage: 'dropped' }) as any).error, /reason .* is required for dropped/)
+ * ```
+ */
 export function parseQaFinding(v: unknown): Parsed<QaFinding> {
   const w = 'qa-finding';
   const s = strict(v, FINDING_FIELDS, w);

@@ -23,6 +23,12 @@ function sumBy<T>(xs: T[], key: (x: T) => string, val: (x: T) => number): Map<st
   return m;
 }
 
+/**
+ * The weekly markdown report since `since`, from the tasks, state changes and wakes tables: time waiting per state, time to merge, and
+ * wake costs (token figures are estimates from SETUP_TOKENS and TOKENS_PER_MIN). Read only.
+ *
+ * @no-example reads the board database
+ */
 export function weeklyReport(db: DatabaseSync, { since, now }: { since: string; now: Date }): string {
   const q = <T>(sql: string, ...args: (string | number)[]) => db.prepare(sql).all(...args) as T[];
   const nowIso = now.toISOString();

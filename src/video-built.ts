@@ -20,6 +20,13 @@ export function ensureVideoBuilds(db: DatabaseSync): void {
 const sha256 = (file: string) => createHash('sha256').update(readFileSync(file)).digest('hex');
 export const repliesDir = (dbPath: string, env = process.env) => resolve(env.AGENT_BOARD_REPLIES_DIR || join(dirname(dbPath), 'replies'));
 
+/**
+ * Records a built planner video in video_builds (created when missing), keyed by the file's sha256: size, ticket, absolute path, spec sha
+ * and time. Re-recording the same bytes refreshes at and spec_sha and sets the row back to pending unless it is already proven. Returns
+ * the sha256. Throws when the video file cannot be read.
+ *
+ * @no-example reads the video file and writes video_builds
+ */
 export function recordVideoBuilt(db: DatabaseSync, v: VideoBuilt, at: string): { sha256: string } {
   ensureVideoBuilds(db);
   const video = resolve(v.video);

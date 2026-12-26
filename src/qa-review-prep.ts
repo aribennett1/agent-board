@@ -33,6 +33,14 @@ export function deltaStat(dir: string, base: string, last: string, head: string)
   return (lines.length > 21 ? [...lines.slice(0, 20), `(${lines.length - 21} more files)`, lines.at(-1)!] : lines).map((l) => '  ' + l.trim());
 }
 
+/**
+ * The REVIEW PREP lines of QA's brief for one PR, from a live GitHub read: current head vs the feed's, QA's last reviewed head, the diff
+ * stat of the PR's own files since then and the merge-only check, checks, mergeable / draft / review decision, the review-gate approvals,
+ * open threads (location and author only, never comment text), and the ticket with the PR description. [] when the PR has no head or base.
+ * deps replaces the GitHub reads, QA records and repo dir (tests). Logs a qa_review_prep workflow run.
+ *
+ * @no-example calls GitHub and git, and writes the workflow log
+ */
 export async function qaReviewPrep(pr: PrepPr, deps: PrepDeps = {}): Promise<string[]> {
   const head = pr.head_sha, base = pr.base;
   if (!head || !base) return [];

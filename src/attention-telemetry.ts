@@ -5,7 +5,13 @@ import { attribute, emit, fromEnv, normalizeBot } from './telemetry.ts';
 
 type Fields = { bot?: unknown; refs?: unknown[]; outcome?: string; uid?: string; at?: string; meta?: Record<string, unknown>; metrics?: Record<string, number | null | undefined> };
 
-/** One attention/authorization event. kind is dotted (notice.suppressed, auth.used, message.delivered, card.attempt, context.read, ...). Never throws. */
+/**
+ * Emits one attention/authorization event to telemetry (source board_mutation). kind is dotted (notice.suppressed, auth.used,
+ * message.delivered, card.attempt, context.read, ...). PR, ticket and repo are attributed from f.refs; the bot is f.bot, else the
+ * caller's env (unless AB_TELEMETRY_SERVER=1). outcome defaults to "ok", at to now. Never throws.
+ *
+ * @no-example writes a telemetry event
+ */
 export function attentionEvent(kind: string, f: Fields = {}): void {
   try {
     const a = attribute({ refs: (f.refs ?? []).filter((x): x is string => typeof x === 'string') });

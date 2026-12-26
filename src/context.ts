@@ -116,6 +116,22 @@ function renderCard(board: Json, d: Json, o: ContextOptions, cut: { clipN: numbe
 
 export type BotContext = { text: string; open: number; asks: number; /** Item keys whose messages from Eric this view showed. */ read_keys: string[] };
 
+/**
+ * The `ab context --bot <name>` text for o.bot: its open cards (every card it raised with o.full), each with question, options, parked
+ * revise note, answer and the last o.last thread lines (unread messages from Eric are always shown), then Eric's latest messages to it
+ * that are not on those cards (unread first, then read ones from the last 3 days, up to o.asks). Text is clipped to o.clip unless
+ * o.full. Returns the text, the open-card and shown-message counts, and read_keys (the item keys whose messages it showed). Pure.
+ *
+ * @example
+ * ```ts
+ * import { buildContext } from './context.ts'
+ * const c = buildContext({ decisions: [{ id: 'qa-x', title: 'Vendor', question: 'Which?', raised_by: 'QA' }], asks: [] },
+ *   { bot: 'QA', now: new Date('2026-12-01T15:00:00Z'), isOpen: () => true })
+ * assert.equal(c.open, 1)
+ * assert.deepEqual(c.read_keys, ['decision:qa-x'])
+ * assert.match(c.text, /OPEN CARDS \(1\)\n• qa-x \[medium\] Vendor/)
+ * ```
+ */
 export function buildContext(board: Json, o: ContextOptions): BotContext {
   const last = o.last ?? DEFAULTS.last;
   const clipN = o.clip ?? DEFAULTS.clip;
@@ -163,6 +179,17 @@ export function cardDetail(board: Json, d: Json, o: ContextOptions): string {
 export const PAGE_BYTES = 24_000;
 const bytes = (s: string) => Buffer.byteLength(s, 'utf8');
 
+/**
+ * Cuts text into pages of at most max UTF-8 bytes, on line boundaries; a single line longer than a page is cut by code points.
+ * Nothing is dropped. Always returns at least one page (['']). It adds no "next page" pointer: the caller does.
+ *
+ * @example
+ * ```ts
+ * import { paginate } from './context.ts'
+ * assert.deepEqual(paginate('a\nb\nc', 4), ['a\nb', 'c'])
+ * assert.deepEqual(paginate(''), [''])
+ * ```
+ */
 export function paginate(text: string, max = PAGE_BYTES): string[] {
   const pages: string[] = [];
   let cur: string[] = [];
@@ -214,6 +241,22 @@ const KEEP: Record<string, string[]> = {
 };
 const PAYLOAD_CLIP = 600;
 
+/**
+ * A wake payload slimmed for the bot's webhook. For a known event (decision.answered, item.message, decision.clarify,
+ * decision.not_relevant, review.answer, pr.attention) only its listed fields plus wake and items are kept, strings clipped to 600 chars
+ * (Eric's text, custom_text, body and answer_label are never clipped); a review.answer body loses its context story (and gets QA's quiet
+ * swap); a revise note gets REVISE_INSTRUCTION; read_more names `ab context --bot <bot>` when bot is given. An unknown event passes
+ * through whole with wake added. Pure.
+ *
+ * @example
+ * ```ts
+ * import { slimPayload } from './context.ts'
+ * const out = slimPayload({ event: 'item.message', item_id: 'ROWS-1', text: 'hi', extra: 1 }, 'QA')
+ * assert.equal(out.text, 'hi')
+ * assert.equal(out.extra, undefined)
+ * assert.equal(out.read_more, 'ab context --bot QA')
+ * ```
+ */
 export function slimPayload(p: Json, bot: BoardBot | null): Json {
   const keep = KEEP[String(p.event)];
   // Every event carries wake ('act' | 'fyi') and its items (src/wake-kind.ts), whatever else it keeps.

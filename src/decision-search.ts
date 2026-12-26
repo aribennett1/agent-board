@@ -54,6 +54,23 @@ export function linkGraph(cards: SearchCard[]): Map<string, Set<string>> {
   return g;
 }
 
+/**
+ * `ab decisions`: scores every non-statement card (live and archived) and Eric's notes on other items against the query. A named PR or
+ * ticket scores 4, one linked to it on the board (linkGraph) 2, and a term whose stemmed words all appear 1 + its word count; zero-score
+ * hits and ones older than q.days are dropped. Hits are sorted by score, then open / settled / note / closed, then newest, and paged by
+ * q.offset and q.limit (default 10, max 25) within 16 KB. Returns the text, the shown hits, the total, and next (the --more offset, or
+ * null). isOpen is the caller's open test. Pure.
+ *
+ * @example
+ * ```ts
+ * import { searchDecisions } from './decision-search.ts'
+ * const cards = [{ card: { id: 'qa-x', group: '#123', question: 'Merge it?', answer: { answer_label: 'Yes', answered_at: '2026-12-01T15:00:00Z' } } }]
+ * const r = searchDecisions(cards, [], { prs: ['123'], tickets: [], terms: [], now: new Date('2026-12-02T00:00:00Z') }, () => false)
+ * assert.equal(r.total, 1)
+ * assert.equal(r.hits[0].kind, 'settled')
+ * assert.equal(r.next, null)
+ * ```
+ */
 export function searchDecisions(cards: SearchCard[], asks: Json[], q: DecisionQuery, isOpen: (d: Json) => boolean): SearchResult {
   const limit = Math.min(Math.max(1, q.limit ?? SEARCH.limit), SEARCH.maxLimit);
   const offset = Math.max(0, q.offset ?? 0);

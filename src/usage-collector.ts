@@ -110,6 +110,16 @@ export function accountId(): string {
   }
 }
 
+/**
+ * Agent id -> name, read from <dir>/<uuid>/profile.json for every uuid-named folder that has a string name. Unreadable folders or a
+ * missing dir give an empty map.
+ *
+ * @example
+ * ```ts
+ * import { defaultAgentNames } from './usage-collector.ts'
+ * assert.equal(defaultAgentNames('/nonexistent/agents').size, 0)
+ * ```
+ */
 export function defaultAgentNames(dir = '/home/box/agent-data/agents'): Map<string, string> {
   const m = new Map<string, string>();
   try {
@@ -219,6 +229,11 @@ class Ctx {
   }
 }
 
+/**
+ * Opens (creating when needed) the telemetry DB for the collector, with a 5 s busy timeout so it waits for writers instead of dropping data.
+ *
+ * @no-example creates and opens the telemetry DB
+ */
 export function openCollectorDb(path = telemetryDbPath()): DatabaseSync {
   const db = openTelemetryDb(path);
   db.exec('PRAGMA busy_timeout = 5000'); // the collector is off the hot path; wait for writers rather than drop data
@@ -687,6 +702,12 @@ export function importCsv(file: string, deps: CollectorDeps = {}): { rows: numbe
 // ── storage health + retention ──────────────────────────────────────────
 const COUNT_TABLES = ['events', 'provider_quota_snapshots', 'provider_period_usage', 'provider_usage_breakdown', 'provider_usage_events', 'provider_aggregated_usage', 'provider_revisions', 'collector_runs'];
 
+/**
+ * Storage health numbers for the telemetry DB: file and WAL sizes (0 when missing), row counts of the collector tables that exist, and
+ * collector run timings over the last 24 h. Read only.
+ *
+ * @no-example reads the telemetry DB and its files
+ */
 export function storageStats(db: DatabaseSync, path = telemetryDbPath()): Record<string, number> {
   const m: Record<string, number> = {};
   const size = (p: string) => { try { return statSync(p).size; } catch { return 0; } };
@@ -782,6 +803,13 @@ function turnAttribution(c: Ctx, w: { since: string; until: string }): Attributi
   }
 }
 
+/**
+ * One collector pass: runs the requested jobs (quota, detail, backfill, turn costs; with `due`, only jobs whose interval has passed),
+ * fetching usage from the provider API and writing it to the telemetry DB with job state and telemetry events. Returns which jobs ran
+ * and their results, or skipped "db_unavailable" when the DB cannot be opened.
+ *
+ * @no-example calls the provider API and writes the telemetry DB
+ */
 export async function runPass(what: { quota?: boolean; detail?: boolean; due?: boolean; backfillDays?: number; turnCosts?: { since: string; until: string } }, deps: CollectorDeps = {}): Promise<PassResult> {
   const out: PassResult = { ran: [], results: [] };
   let c: Ctx;

@@ -41,6 +41,17 @@ export function checkNameFromKey(key: string): string | null {
 
 export const isHttpRef = (v: string) => /^https?:\/\//.test(v) && !/\s/.test(v);
 
+/**
+ * True for a wake item key: `kind:rest` with a kind in ITEM_KEY_KINDS and no whitespace.
+ *
+ * @example
+ * ```ts
+ * import { isItemKey } from './item-keys.ts'
+ * assert.equal(isItemKey('prc:rows-backend/12:345'), true)
+ * assert.equal(isItemKey('nope:x'), false)
+ * assert.equal(isItemKey('pr:a b'), false)
+ * ```
+ */
 export function isItemKey(k: string): boolean {
   return typeof k === 'string' && !/\s/.test(k) && ITEM_KEY_RE.test(k);
 }
@@ -65,7 +76,16 @@ export function assertProvableKeys(keys: string[]): void {
 /**
  * The stored thread key for an `ab reply` / `ab read` / `ab plan` target.
  * A bare ABC-123 is a ticket; any other bare id is a decision. PR shorthand (`repo#N` or `#N`) is left to the caller.
- * Null when the string is empty, has spaces, or uses an unknown `kind:` prefix.
+ * Null when the string is empty, has spaces, or uses an unknown `kind:` prefix. A valid item key is returned as is.
+ *
+ * @example
+ * ```ts
+ * import { detailKeyOf } from './item-keys.ts'
+ * assert.equal(detailKeyOf('ROWS-12'), 'ticket:ROWS-12')
+ * assert.equal(detailKeyOf('qa-pr-12-ready'), 'decision:qa-pr-12-ready')
+ * assert.equal(detailKeyOf('pr:rows-backend/12'), 'pr:rows-backend/12')
+ * assert.equal(detailKeyOf('foo:bar'), null)
+ * ```
  */
 export function detailKeyOf(k: string): string | null {
   if (typeof k !== 'string' || !k.trim() || /\s/.test(k)) return null;
@@ -80,7 +100,18 @@ export type ParsedSayRef =
   | { kind: 'item'; key: string }
   | { kind: 'bad' };
 
-/** Classify `ab say --ref`. A `decision:<card-id>` is stored as the bare card id so proof can match it. */
+/**
+ * Classify `ab say --ref`: an http(s) URL, a card (a `decision:<card-id>` is stored as the bare card id so proof can match it; a bare
+ * id matching ID_RE is a card too), any other item key, or bad.
+ *
+ * @example
+ * ```ts
+ * import { parseSayRef } from './item-keys.ts'
+ * assert.deepEqual(parseSayRef('decision:qa-pr-12-ready'), { kind: 'card', id: 'qa-pr-12-ready', fromKey: true })
+ * assert.deepEqual(parseSayRef('pr:rows-backend/12'), { kind: 'item', key: 'pr:rows-backend/12' })
+ * assert.deepEqual(parseSayRef('rows-backend#12'), { kind: 'bad' })
+ * ```
+ */
 export function parseSayRef(raw: string): ParsedSayRef {
   if (typeof raw !== 'string' || !raw) return { kind: 'bad' };
   if (isHttpRef(raw)) return { kind: 'url', stored: raw };

@@ -7,7 +7,18 @@
 export const FULL_FLAG = '--full';
 const INDEX_LINE_MAX = 110;
 
-/** The help index: the first usage line of every command in the help text (lines that start with "ab <cmd>"), clipped to one line each. */
+/**
+ * The help index: every indented line of the help header that starts with "ab <cmd>", trimmed and clipped to 110 chars, under a
+ * one-line lead that names ab help <cmd> and --full.
+ *
+ * @example
+ * ```ts
+ * import { helpIndex } from './short-output.ts'
+ * const out = helpIndex(['  ab say --ref KEY "text"   posts a note', 'not a command'])
+ * assert.match(out, /^ab commands \(one line each\)/)
+ * assert.ok(out.endsWith('\n  ab say --ref KEY "text"   posts a note'))
+ * ```
+ */
 export function helpIndex(head: string[]): string {
   const cmds = head.filter((l) => /^\s+ab [\w-]/.test(l)).map((l) => {
     const t = l.trim();
@@ -18,7 +29,17 @@ export function helpIndex(head: string[]): string {
 
 const PARA_CLIP = 320;
 
-/** A markdown note as its title and, for each "## " section, the heading and its first paragraph (clipped), with how to print it whole. */
+/**
+ * A markdown note as its title and, for each "## " section, the heading and its first paragraph (lines joined, clipped to 320 chars),
+ * ending with "(Short form. <fullCommand> prints every rule.)".
+ *
+ * @example
+ * ```ts
+ * import { markdownSummary } from './short-output.ts'
+ * const out = markdownSummary('# Rules\n\n## One\n\nFirst para.\nmore\n\nSecond.', 'ab rules --full')
+ * assert.equal(out, '# Rules\n\n## One\nFirst para. more\n\n(Short form. ab rules --full prints every rule.)\n')
+ * ```
+ */
 export function markdownSummary(md: string, fullCommand: string): string {
   const lines = md.split('\n');
   const out: string[] = [];
@@ -37,7 +58,18 @@ export function markdownSummary(md: string, fullCommand: string): string {
   return out.join('\n') + '\n';
 }
 
-/** The "## <heading>" section of a markdown note whose heading names ab <cmd> (as in "## `ab reply`"), with its heading; null when none does. */
+/**
+ * The "## <heading>" section of a markdown note whose heading names ab <cmd> (as in "## `ab reply`"), with its heading and a
+ * "(From ab rules; ...)" tail; null when none does.
+ *
+ * @example
+ * ```ts
+ * import { markdownSection } from './short-output.ts'
+ * const md = '# T\n## `ab reply`\nbody\n## other\nx'
+ * assert.equal(markdownSection(md, 'reply'), '## `ab reply`\nbody\n\n(From ab rules; ab help --full prints every command.)')
+ * assert.equal(markdownSection(md, 'say'), null)
+ * ```
+ */
 export function markdownSection(md: string, cmd: string): string | null {
   const lines = md.split('\n');
   const want = new RegExp('^## .*\\bab ' + cmd.replace(/[^\w-]/g, '') + '\\b');

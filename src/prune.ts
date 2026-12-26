@@ -38,11 +38,27 @@ const olderThan = (iso: unknown, days: number, now: Date) => {
   return Number.isFinite(t) && t < now.getTime() - days * MS_DAY;
 };
 
+/**
+ * How many of each thing a prune plan moves.
+ *
+ * @example
+ * ```ts
+ * import { countsOf } from './prune.ts'
+ * const plan = { cards: [{ id: 'a' }], details: {}, asks: [], logIds: [1, 2], deliveryLogIds: [], notificationIds: [] }
+ * assert.deepEqual(countsOf(plan), { cards: 1, details: 0, asks: 0, log: 2, delivery_log: 0, notifications: 0 })
+ * ```
+ */
 export function countsOf(p: PrunePlan): PruneCounts {
   return { cards: p.cards.length, details: Object.keys(p.details).length, asks: p.asks.length, log: p.logIds.length, delivery_log: p.deliveryLogIds.length, notifications: p.notificationIds.length };
 }
 
-/** What would move. Pure with respect to `board`; reads the log and notification ids from `db`. */
+/**
+ * What would move. Pure with respect to `board`; reads the log and notification ids from `db`. Cards: not open (o.isOpen) and last
+ * answered/updated/created more than cardDays ago, with their decision details and asks. Asks not on a card: older than askDays and not a
+ * reply. ui_log / ui_delivery_log rows older than logDays; notifications cleared more than notificationDays ago. Defaults: PRUNE_DEFAULTS.
+ *
+ * @no-example reads ui_log, ui_delivery_log and ui_notifications from the board database
+ */
 export function planPrune(db: DatabaseSync, board: Json, o: PruneOptions): PrunePlan {
   const cardDays = o.cardDays ?? PRUNE_DEFAULTS.cardDays;
   const askDays = o.askDays ?? PRUNE_DEFAULTS.askDays;
@@ -67,7 +83,17 @@ export function planPrune(db: DatabaseSync, board: Json, o: PruneOptions): Prune
   return { cards: old, details, asks: moveAsks, logIds, deliveryLogIds, notificationIds };
 }
 
-/** The board document without what the plan moves. */
+/**
+ * The board document without what the plan moves (a new object; board is not changed).
+ *
+ * @example
+ * ```ts
+ * import { boardAfter } from './prune.ts'
+ * const board = { decisions: [{ id: 'a' }, { id: 'b' }], asks: [{ id: 1 }], details: { 'decision:a': {} } }
+ * const plan = { cards: [{ id: 'a' }], details: { 'decision:a': {} }, asks: [{ id: 1 }], logIds: [], deliveryLogIds: [], notificationIds: [] }
+ * assert.deepEqual(boardAfter(board, plan), { decisions: [{ id: 'b' }], asks: [], details: {} })
+ * ```
+ */
 export function boardAfter(board: Json, plan: PrunePlan): Json {
   const gone = new Set(plan.cards.map((d) => String(d.id)));
   const askIds = new Set(plan.asks.map((a) => a.id));
@@ -83,7 +109,11 @@ export function boardAfter(board: Json, plan: PrunePlan): Json {
 
 const chunk = <T,>(xs: T[], n = 500) => Array.from({ length: Math.ceil(xs.length / n) }, (_, i) => xs.slice(i * n, i * n + n));
 
-/** Copies everything in the plan into the archive tables, removes it from the live ones and writes the shortened board document (writeBoard), all in one transaction. */
+/**
+ * Copies everything in the plan into the archive tables, removes it from the live ones and writes the shortened board document (writeBoard), all in one transaction.
+ *
+ * @no-example moves rows into the archive tables and rewrites the board
+ */
 export function applyPrune(db: DatabaseSync, plan: PrunePlan, now: Date, writeBoard: () => void): void {
   const at = now.toISOString();
   db.exec('BEGIN IMMEDIATE');

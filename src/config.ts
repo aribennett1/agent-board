@@ -9,6 +9,17 @@ export class ConfigError extends Error {}
 
 type Env = Record<string, string | undefined>;
 
+/**
+ * The board database path: AGENT_BOARD_DB (trimmed), else ./agent-board.db. Throws ConfigError when AGENT_BOARD_DB is set but blank.
+ *
+ * @example
+ * ```ts
+ * import { loadDbPath } from './config.ts'
+ * assert.equal(loadDbPath({ AGENT_BOARD_DB: ' /tmp/x.db ' }), '/tmp/x.db')
+ * assert.equal(loadDbPath({}), './agent-board.db')
+ * assert.throws(() => loadDbPath({ AGENT_BOARD_DB: ' ' }), /must not be empty/)
+ * ```
+ */
 export function loadDbPath(env: Env = process.env): string {
   const dbPath = (env.AGENT_BOARD_DB ?? './agent-board.db').trim();
   if (!dbPath) throw new ConfigError('AGENT_BOARD_DB must not be empty');

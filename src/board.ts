@@ -29,7 +29,12 @@ export type Wake = { id: number; task_id: string; bot: Bot; reason: string; cycl
 export type Sender = (wake: Wake) => boolean;
 type Run = Clock & { send: Sender };
 
-// Shadow mode: this build never calls a bot, it only logs who it would wake.
+/**
+ * Shadow mode: this build never calls a bot, it only logs who it would wake. Prints one "wake <bot> on <task> (<reason>)" line to stdout
+ * and reports the send as delivered (true).
+ *
+ * @no-example prints to stdout
+ */
 export const printSender: Sender = (w) => {
   console.log(`wake ${w.bot} on ${w.task_id} (${w.reason})${w.rewake_of ? ` re-wake of #${w.rewake_of}` : ''}`);
   return true;
@@ -76,6 +81,11 @@ function mustState(s: string): asserts s is State {
   if (!Object.hasOwn(OWNERS, s)) throw new Error(`unknown state ${s}`);
 }
 
+/**
+ * Creates a task row (state defaults to planning) and emits task.create telemetry. Throws on an unknown state or an existing id.
+ *
+ * @no-example writes the tasks table and telemetry
+ */
 export function addTask(db: DatabaseSync, t: { id: string; title: string; ticket?: string; pr?: number; state?: string }, c: Clock): void {
   const state = t.state ?? 'planning';
   mustState(state);
@@ -113,6 +123,13 @@ function closeWake(db: DatabaseSync, task: string, bot: string, outcome: Outcome
     .run(now, outcome, task, bot);
 }
 
+/**
+ * Adds a note to a task in one transaction: stores it at the task's cycle, ingests a note:<kind> event, and closes the author's open wake
+ * when the kind counts as work (work, review_pass, review_changes, answer, question) or pass-through (pass_through, info). Emits telemetry.
+ * Returns the note id. Throws on an empty body or an unknown task.
+ *
+ * @no-example writes notes, events and wakes
+ */
 export function addNote(
   db: DatabaseSync,
   n: { task: string; author: string; kind: string; body: string; supersedes?: number },
@@ -134,6 +151,12 @@ export function addNote(
   });
 }
 
+/**
+ * Moves a task to another state in one transaction (newCycle bumps its cycle), logs a state_changes row and a state:<to> event, and
+ * closes the caller's open wake as real work. Emits telemetry. Throws on an unknown state or task, or when the task is already in it.
+ *
+ * @no-example writes tasks, state_changes, events and wakes
+ */
 export function setState(db: DatabaseSync, s: { task: string; by: string; to: string; newCycle?: boolean }, c: Clock): void {
   mustState(s.to);
   tx(db, () => {
@@ -150,7 +173,12 @@ export function setState(db: DatabaseSync, s: { task: string; by: string; to: st
   });
 }
 
-/** First thing a bot runs on wake. Returns the wake it checked in to, if any. */
+/**
+ * First thing a bot runs on wake. Returns the wake it checked in to, if any. Adds a "started" note, stamps checkin_at on the bot's newest
+ * open wake and emits wake.ack. Throws when bot is not one of BOTS.
+ *
+ * @no-example writes notes, events and wakes
+ */
 export function checkin(db: DatabaseSync, task: string, bot: string, c: Clock): number | null {
   if (!(BOTS as readonly string[]).includes(bot)) throw new Error(`not a bot: ${bot}`);
   return tx(db, () => {
@@ -246,7 +274,12 @@ export function deliver(db: DatabaseSync, w: Wake, send: Sender): void {
   wakeEvent('wake.sent', w, { outcome: ok ? 'delivered' : 'failed', reason: w.reason });
 }
 
-/** The save/event script: one wake per task per settled batch, owner only, real work only. */
+/**
+ * The save/event script: one wake per task per settled batch, owner only, real work only. A batch is settled when the task's newest
+ * unprocessed event is at least BATCH_MS old. Each planned wake is sent with c.send. Returns the wakes sent.
+ *
+ * @no-example sends wakes and writes the board database
+ */
 export function runWake(db: DatabaseSync, c: Run): Wake[] {
   const due = db.prepare('SELECT task_id FROM events WHERE processed_at IS NULL GROUP BY task_id HAVING max(created_at) <= ?')
     .all(ago(c, BATCH_MS)) as { task_id: string }[];
@@ -318,7 +351,12 @@ const EXPECT: Record<State, [string[], string[]] | null> = {
   done: [['Done'], ['merged']],
 };
 
-/** Compare DB state with Linear + GitHub; returns the number of mismatches. */
+/**
+ * Compare DB state with Linear + GitHub; returns the number of mismatches. Logs a drift_checks row per known task and raises one drift
+ * card per distinct mismatch (an identical one is not raised again). Unknown tasks are skipped with a warning; a malformed row throws.
+ *
+ * @no-example writes drift_checks and cards
+ */
 export function runDrift(db: DatabaseSync, rows: DriftRow[], c: Clock): number {
   let mismatches = 0;
   for (const row of rows) {
@@ -346,7 +384,12 @@ export function runDrift(db: DatabaseSync, rows: DriftRow[], c: Clock): number {
   return mismatches;
 }
 
-/** Hourly backstop. Safe to run repeatedly. */
+/**
+ * Hourly backstop. Safe to run repeatedly. Runs runWake, runLiveness, runFailedWakes and (with drift rows) runDrift, and returns the
+ * counts {wakes, rewakes, cards (new card rows), mismatches}.
+ *
+ * @no-example sends wakes and writes the board database
+ */
 export function runTick(db: DatabaseSync, c: Run, drift?: DriftRow[]) {
   const cards = () => (db.prepare('SELECT count(*) AS n FROM cards').get() as { n: number }).n;
   const before = cards();

@@ -7,7 +7,17 @@ const WAITING = /\b(?:queued|pending|not (?:yet )?(?:failed|finished|started|run
 const DENIED_FAILURE = /\b(?:not|no|none|nothing|never|without|hasn'?t|haven'?t|isn'?t|aren'?t|wasn'?t)\b(?:\s+\w+){0,3}?\s+(?:fail(?:ed|ing|ure|ures|s)?|errors?|red|broken)\b/gi;
 const FAILURE = /\b(?:fail(?:ed|ing|ure|ures|s)?|errors?|red|broken|timed out|cancell?ed|crash(?:ed|es)?)\b/i;
 
-/** True when the text is a CI-status update (queued, pending, "not failed", waiting for a runner) that names no failing check. */
+/**
+ * True when the texts (joined) are a CI-status update (queued, pending, "not failed", waiting for a runner) that names no failing check.
+ *
+ * @example
+ * ```ts
+ * import { ciStatusOnly } from './ci-status-notice.ts'
+ * assert.equal(ciStatusOnly('CI is still queued, nothing has failed'), true)
+ * assert.equal(ciStatusOnly('CI is queued', 'lint failed on #12'), false)
+ * assert.equal(ciStatusOnly('Merged #12'), false)
+ * ```
+ */
 export function ciStatusOnly(...texts: Array<string | undefined>): boolean {
   const text = texts.filter(Boolean).join('\n');
   if (!CI_WORDS.test(text) || !WAITING.test(text)) return false;

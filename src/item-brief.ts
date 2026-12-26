@@ -113,6 +113,12 @@ export function fallbackHandoffNote(m: { text: string } | null): string {
   return t.length <= HANDOFF_MAX ? t : t.slice(0, HANDOFF_MAX - 1).trimEnd() + '…';
 }
 
+/**
+ * Stores an `ab handoff` note (trimmed) in handoff_notes, with what the brief showed (seen, as JSON) for the next brief to compare.
+ * Returns the stored note with its id. Does not check the note: see handoffNoteError.
+ *
+ * @no-example writes handoff_notes in the board database
+ */
 export function saveHandoff(db: DatabaseSync, n: Omit<HandoffNote, 'id'>, seen: Seen | null = null): HandoffNote {
   const r = db.prepare('INSERT INTO handoff_notes (item, bot, note, head_sha, at, seen) VALUES (?, ?, ?, ?, ?, ?)').run(n.item, n.bot, n.note.trim(), n.head_sha, n.at, seen ? JSON.stringify(seen) : null);
   return { id: Number(r.lastInsertRowid), ...n, note: n.note.trim() };
@@ -142,6 +148,10 @@ const fp = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 
 const threadFp = (t: { url: string; body: string }) => fp(t.url + '\n' + t.body);
 const cardFp = (c: BriefCard) => fp([c.id, c.open, c.answer?.at ?? '', c.answer?.label ?? '', c.question ?? ''].join('|'));
 const failingOf = (f: Pick<BriefFacts, 'pr'>): string[] => (Array.isArray(f.pr?.checks?.failing) ? f.pr.checks.failing.map(String) : []);
+/**
+ * What a brief showed, as fingerprints stored with a handoff: the PR head, a hash per unresolved thread (url + body) and per card (id,
+ * open, answer, question), failing checks, approvers and who requested changes. Pure.
+ */
 export const seenOf = (f: BriefFacts): Seen => ({ head: f.pr?.head_sha ?? null, threads: (f.pr?.unresolved ?? []).map(threadFp), cards: f.cards.map(cardFp),
   failing: failingOf(f), approved: f.pr?.approved_by ?? [], changes: f.pr?.changes_requested_by ?? [] });
 

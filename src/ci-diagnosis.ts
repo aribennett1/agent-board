@@ -111,6 +111,11 @@ export function hitDiagnosis(db: DatabaseSync, signature: string, at: string): v
   try { db.prepare('UPDATE ci_diagnoses SET hits = hits + 1, last_hit_at = ? WHERE signature = ?').run(at, signature); } catch { /* a missed count is harmless */ }
 }
 
+/**
+ * Every unexpired CI diagnosis (expires_at after `at`), newest first. Creates the ci_diagnoses table when missing.
+ *
+ * @no-example reads (and may create) ci_diagnoses in the board database
+ */
 export function listDiagnoses(db: DatabaseSync, at = new Date().toISOString()): Diagnosis[] {
   ensureCiDiagnoses(db);
   return db.prepare('SELECT * FROM ci_diagnoses WHERE expires_at > ? ORDER BY recorded_at DESC').all(at) as Diagnosis[];

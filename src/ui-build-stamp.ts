@@ -33,6 +33,12 @@ export function uiSourceHash(uiRoot: string): string {
   return h.digest('hex');
 }
 
+/**
+ * Writes the UI build stamp (STAMP_NAME in distDir): the UI source hash, the repo's git HEAD (null when git fails) and the build time.
+ * Returns the stamp. assertUiBuildFresh compares it later.
+ *
+ * @no-example runs git and writes a file into distDir
+ */
 export function writeUiStamp(distDir: string, uiRoot: string, repoRoot: string, now = () => new Date()): UiStamp {
   let head: string | null = null;
   try {

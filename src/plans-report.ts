@@ -69,6 +69,11 @@ export function categorize(kind: PlanStatus['kind'], prs: PrLite[]): PlanCategor
   return 'pending_or_blocked';
 }
 
+/**
+ * Every PR (any state, up to 1000) `author` opened in `repo`, via `gh pr list` through src/gh.ts: number, title, state, branches, draft, url.
+ *
+ * @no-example calls GitHub through gh
+ */
 export async function fetchPrs(repo: string, author: string): Promise<PrLite[]> {
   // Through src/gh.ts, like every other gh read (silent-exit naming, transient retry, telemetry).
   const out = await ghRun(['pr', 'list', '--repo', repo, '--author', author, '--state', 'all', '--limit', '1000',
@@ -77,6 +82,13 @@ export async function fetchPrs(repo: string, author: string): Promise<PrLite[]> 
 }
 
 
+/**
+ * `ab plans`: every plan file under plansDir with its status, the PRs whose title or branch names its ticket, the open cards that name the
+ * ticket or one of those PRs, and a category (categorize). Returns per-plan rows plus counts and tickets by category. Reads the plan files;
+ * writes nothing.
+ *
+ * @no-example reads plan files from plansDir
+ */
 export function buildPlansReport(o: { plansDir: string; prs: PrLite[]; openCards: { id: string; group?: string; card_ref?: string | null }[] }) {
   const plans = readPlans(o.plansDir).map((p) => {
     const prs = o.prs.filter((pr) => mentionsTicket(pr, p.ticket)).sort((a, b) => a.number - b.number);
@@ -102,6 +114,10 @@ export function buildPlansReport(o: { plansDir: string; prs: PrLite[]; openCards
   return { ok: true, plans_dir: o.plansDir, count: plans.length, counts, by_category, plans };
 }
 
+/**
+ * A buildPlansReport result as an aligned text table (ticket, category, status, prs, open cards, base; cells cut to 60 chars) and a
+ * line of counts per category. Pure.
+ */
 export function plansTable(r: ReturnType<typeof buildPlansReport>): string {
   const rows = r.plans.map((p) => [p.ticket, p.category, p.status_kind, p.prs.map((x) => '#' + x.number + ' ' + x.state.toLowerCase() + (x.draft ? ' draft' : '')).join(', ') || '-',
     p.open_cards.join(', ') || '-', p.base ?? '-'].map((s) => String(s).slice(0, 60)));

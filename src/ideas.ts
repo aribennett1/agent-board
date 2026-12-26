@@ -28,6 +28,12 @@ export function sameIdea(a: string, b: string): boolean {
   return both > 0 && both / (x.size + y.size - both) >= 0.6;
 }
 
+/**
+ * Files an `ab idea` (whitespace collapsed, cut to 600 chars) in the ideas table (created when missing), unless one of the last 500
+ * ideas says the same thing (sameIdea): then it returns that idea's id as {id, duplicate_of} and stores nothing. Logs an idea workflow run.
+ *
+ * @no-example writes the ideas table and the workflow log
+ */
 export function addIdea(db: DatabaseSync, i: { bot: string; text: string; ref?: string | null; fix?: string | null }, at: string): { id: number; duplicate_of?: number } {
   ensureIdeas(db);
   const text = i.text.replace(/\s+/g, ' ').trim();
@@ -38,6 +44,16 @@ export function addIdea(db: DatabaseSync, i: { bot: string; text: string; ref?: 
   return { id };
 }
 
+/**
+ * The newest `limit` ideas (default 50), newest first. Creates the ideas table when missing.
+ *
+ * @example
+ * ```ts
+ * import { DatabaseSync } from 'node:sqlite'
+ * import { listIdeas } from './ideas.ts'
+ * assert.deepEqual(listIdeas(new DatabaseSync(':memory:')), [])
+ * ```
+ */
 export const listIdeas = (db: DatabaseSync, limit = 50): Idea[] => { ensureIdeas(db); return db.prepare('SELECT * FROM ideas ORDER BY id DESC LIMIT ?').all(limit) as Idea[]; };
 
 const etDay = (d: Date) => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(d);

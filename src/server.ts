@@ -69,6 +69,13 @@ function normalizeGithub(event: string, b: Json): { pr: unknown; type: string; p
 
 export type AppOptions = { notify?: Notify; githubWebhookSecret?: string | null; assistantName?: string; ui?: UiOptions };
 
+/**
+ * The board's Hono app on db: the HTTP API (board, UI routes, webhooks, wakes) with telemetry and compression middleware. opts.notify
+ * delivers wakes (default: disabled), githubWebhookSecret checks GitHub webhook signatures, ui configures the UI routes. Does not listen:
+ * the caller serves it.
+ *
+ * @no-example the routes read and write the board database and send wakes
+ */
 export function createApp(db: DatabaseSync, clock: Clock, opts: AppOptions = {}) {
   const app = new Hono();
   // Telemetry: one event per non-GET request (observational; src/telemetry-board.ts).

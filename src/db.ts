@@ -11,6 +11,13 @@ export type Author = (typeof AUTHORS)[number];
 
 const schema = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8');
 
+/**
+ * Opens (creating when missing) the board database at path: WAL mode, foreign keys on, a 5 s busy timeout, schema.sql applied, then every
+ * migration and repair (notifications, attention, client writes, pr-watch, wake, ticket events, PR notes). Under NODE_ENV=test it throws
+ * when path is the live board.db (assertNotLiveDb).
+ *
+ * @no-example creates and migrates a database file
+ */
 export function open(path: string): DatabaseSync {
   // timeout: concurrent bot CLIs queue on the write lock instead of failing
   assertNotLiveDb(path);

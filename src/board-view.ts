@@ -82,6 +82,7 @@ function turnOfSettled(c: Json, b: Json): EricsTurn {
  * reuse rule, the In flight table and the notice card-id check all ask this, so none of them can drift from Home.
  */
 export const ericsTurn = (d: Json, b: Json): EricsTurn => turnOfSettled(settledCard(d, arr(b.asks)), b);
+/** ericsTurn(d, b).open: the card is waiting on Eric and visible on his Home. */
 export const onEricsTurn = (d: Json, b: Json): boolean => ericsTurn(d, b).open;
 
 /**
