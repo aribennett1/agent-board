@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // ab: the ONLY supported way to raise, answer, clear, restore or check a decision on the Action Board
-// (app/src/data/board.ts, served by the dev server). Run it from anywhere: paths are found from this file.
+// (the SQLite board database, AGENT_BOARD_DB, served by the board server). Run it from anywhere: paths are found from this file.
+// Any command with --help or -h (or ab help <cmd>) prints its section below and exits 0.
 // `ab raise` writes the board, confirms the live server serves it, and only then prints
 // the chat-card payload. No board write => no card text => no chat-only decision.
 //
@@ -10,11 +11,15 @@
 //     you write only the prose; it fills id, group, card_ref, sha, priority, tier, estimate, option ids and glance, and preflights with this lint.
 //     A refusal prints {"ok":false,"exit","error":{code,class,field,message,hint,retry},"errors":[...]} on stdout and every problem on stderr.
 //     Exit 2: fix every listed error in ONE retry; the next refusal of the same card wakes Grok Bot and logs it in the activity log (no notice to Eric).
-//     Exit 4 is terminal (answered, cleared, archived, identical resubmit): do not retry and do not re-ask under another id;
-//     report with ab reply <id> "text" --status <working|done|waiting:eric>. --check lints only (exit 1), writes nothing, wakes nobody.
+//     Exit 4 is terminal (answered, cleared, archived, identical resubmit, the same question under a new id, a second open QA ready card
+//     for the same commit, an OK Eric already gave in the last 7 days): do not retry and do not re-ask under another id;
+//     report with ab reply <id> "text" --status <working|done|waiting:eric>. --check lints only (a refusal exits 1 with {"ok":false,"check":true,...}),
+//     writes nothing, wakes nobody. Exit 3: written, but the live server does not serve it, or Home hides it because its sha is not the
+//     group's stamp or head (run hooks/bin/ci and ab stamp, then re-raise). On success prints {"ok","board":"live","posted","card":{...}}.
 //     optional --video <path to .mp4> (200 MB or smaller): copied into replies; a re-raise without --video keeps the stored video.
-//     --changed / --force-card (Planner): a generic plan card on a ticket whose approach Eric already approved is raised normally instead of
-//     going straight to QA (src/plan-autoroute.ts), because the plan changed or needs his call.
+//     A generic Planner plan card on a ticket whose approach Eric already approved is not raised: it goes straight to QA and prints
+//     {"ok","routed_to_qa":true,"card_raised":false,...} (src/plan-autoroute.ts). --changed / --force-card raise it normally instead,
+//     because the plan changed or needs his call.
 //     A card that posts a comment on GitHub (post_text, or one option with post_text, plus answers_comment for a reply) shows that text in an
 //     editable field with ONE Post button and Don't post. When Eric taps Post the BOARD posts exactly the text in the field (a PR comment, or a reply in
 //     the thread when answers_comment.url ends #discussion_r<id>) and nobody is woken; you never post it and never run ab posted for it. Don't post wakes
@@ -24,7 +29,8 @@
 //     (current_text + post_text) are unchanged. If the post fails the card shows the error and stays open.
 //   ab build <undo-pass|decision|review|slack> --bot <name> [--pr N] [--repo R] [--ticket ROWS-N] [--topic words] [--worktree path | --sha S] [--flagged file] [--priority p] [--id id] [--raise] [--check] [--changed|--force-card] < prose.json
 //                                                      Builds a card from prose only and preflights it with the raise lint (every problem at once, structured,
-//                                                      exit 2, nothing written, nobody woken). --worktree reads the sha from git HEAD. --raise posts it via ab raise.
+//                                                      exit 2, nothing written, nobody woken). --worktree reads the sha from git HEAD. Without --raise it prints
+//                                                      {"ok","card"}; --raise posts it via ab raise (exit code and output are the raise's). push is retired (refused).
 //                                                      --check builds and lints only (with --raise too, the raise runs with --check); --changed / --force-card
 //                                                      are passed on to the raise (see raise above).
 //                                                      undo-pass: "let the undo check pass these hunks once and push <sha>", for a commit revert-check flags on
@@ -32,10 +38,12 @@
 //                                                      revert-check's JSON report, run in --worktree (REVERT_CHECK, default /workspace/eric-skills/hooks/bin/revert-check)
 //                                                      or read from --flagged <file>; the question and options (Pass once and push / Hold) are fixed.
 //   ab undo-pass <sha>                              read-only: the hunks Eric passed once on <sha> (an undo-pass card he answered "Pass once and
-//                                                      push" in the app or chat) as {"ok","sha","passes":[{id,pr,group,sha,answered_at,answered_by,hunks}]}.
+//                                                      push" in the app or chat) as {"ok","sha","passes":[{id,pr,group,sha,answered_at,answered_by,answer_label,hunks}]}.
 //                                                      revert-check runs this and lets exactly those hunks through on exactly that commit.
-//   ab schema [undo-pass|decision|review|slack] [--json]          The one card schema: limits from the validator's constants, the prose you write, the
-//                                                      fields the builder fills, and a built example that passes lint.
+//   ab schema [undo-pass|decision|review|slack] [--json] [--full] [--fresh]   The one card schema: limits from the validator's constants, the prose
+//                                                      you write, the fields the builder fills, and a built example that passes lint. Short by default
+//                                                      (examples only for the named kind); --full adds every refusal's fix and every example; --json is
+//                                                      always whole. Printed once per bot session, then "unchanged (<hash>)"; --fresh reprints.
 //   ab say --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." (or --text - to read stdin) [--title "short complete line"] [--ref <card id, PR/ticket link, or wake item key>] [--answers <ask id>] [--eric-said "<what Eric said, where/when>"] [--next "1:15 PM ET"]
 //                                                      [--link <url>] (same as --ref; give one of them) [--check] (lints only, writes nothing)
 //                                                      A STATEMENT. It becomes a sidebar NOTIFICATION when it answers a question Eric asked: --answers <ask id>,
@@ -47,13 +55,20 @@
 //                                                      (progress, "pushed", "reviewed", CI status, "raising a card") goes to the ACTIVITY LOG instead, exit 0, with
 //                                                      a completion record for the --ref item: {"ok":true,"posted":null,"channel":"activity","activity_id","completion_id"}.
 //                                                      Raise-only flags (ab raise's --options, --question and the like) exit 2. Never counts as waiting on Eric.
+//                                                      An --answers id that is not an open question of his exits 2 (bad_answers) with the line kept in the
+//                                                      activity log only. The same line on the same item within a few minutes is not added again ("deduped":true, exit 0).
+//                                                      Text naming a card id Eric cannot see (cleared, answered, archived, unknown) exits 2 (card_not_open).
 //   ab done <item key> --bot <name> --outcome <done|fixed|replied|waiting|not_needed|escalated|failed> [--sha S] [--url U] [--note "..."]
 //                                                      records structured completion evidence for a wake item (src/completion.ts). Nothing reaches Eric.
 //                                                      A claim only: pr-watch still needs GitHub state (passing check, thread reply) to close the item.
+//                                                      Also writes an activity-log row. <item key> may be a card id, an https link or a work-ledger id.
+//                                                      -> {"ok","id","item_key","outcome","created_at"}
 //   ab activity [--bot B] [--pr repo#N] [--since ISO] [--limit N] [--json] [--full]
 //                                                      reads the activity log (newest first): routine work that is neither a card nor a notification.
 //                                                      15 rows by default, --limit up to 50, texts clipped; --full lifts both.
-//   ab auth check|list|grant|revoke ...               persistent authorization (src/authorization.ts): see `ab auth --help`.
+//   ab auth check|list|grant|revoke|use ...           persistent authorization (src/authorization.ts); a new sha never invalidates it.
+//                                                      check exits 3 with {"ok":false,"rule":"no_authorization"} when nothing covers it.
+//                                                      grant is Grok Bot only (Eric's chat words); his board answers grant by themselves.
 //                                                      check --pr N [--repo R] [--ticket ROWS-N] [--branch B] | list [--pr N] [--ticket T] [--all]
 //                                                      | grant --bot "Grok Bot" --source <ref> --quote "Eric's words" --said-at ISO --scope "what" [--pr N --repo R]
 //                                                      [--ticket T] [--branch B] [--work-item K] | revoke <id> --reason "..."
@@ -87,9 +102,11 @@
 //                                                      the board's own record of a failed Send / Post (slack-error is the old name); no --message clears it.
 //   ab slack-error <card-id> [--message "..."] [--maybe-posted]   the old name of ab send-error (same flags).
 //   ab fix-sha <card-id> <sha> [--finding N]       The commit that holds the fix a reply claims; the board posts the reply by itself once it is on the PR branch.
+//                                                      Never posts anything itself. A card with several findings needs --finding N; an already posted reply or
+//                                                      settled finding exits 4, a card that is not a GitHub reply exits 2, unknown card exit 5. -> {"ok","id","fix_sha"}
 //   ab post-hold <card-id> [--reason R --message M --text T [--sha S] [--attempt N --next ISO]]   Board-only outbox: a reply Eric approved, held for its
 //                                                      fix commit (--sha), queued after a GitHub error (retry: --attempt, backoff until --next), or handed back
-//                                                      (no --message clears it).
+//                                                      (no --message clears it). R is needs_sha, not_on_branch, retry or returned; --reason and --text go with --message.
 //   ab slack-draft --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --id <id> --channel-id C… --channel "#name"
 //                                                      --text "..." --why "..." --group ROWS-1234 --card-ref <url>
 //                                                      [--thread ts] [--thread-link url] [--title "..."] [--priority high|medium|low]
@@ -115,7 +132,7 @@
 //   ab notify --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> --text "..." [--next "1:15 PM ET"] [--link url] [--eric-said "<what Eric said, where/when>"]
 //                                                      [--title "short complete line"] [--answers <ask id>] [--check]: as for ab say.
 //                                                      [--eric-said "<what Eric said, where/when>"] + [--ref <card id>]: Eric authorized this notification outside the
-//                                                      board (chat, voice call, group chat), so it is a notification even without a question of his, e.g.
+//                                                      board (chat, voice call, group chat), so it is a notification even without a question of his.
 //                                                      Example: ab notify --bot "dr eggbot" --text "A new card is up." --ref <card id> --eric-said "Eric asked on the call"
 //                                                      (alias of ab say: same code path; --link is --ref, --next "<when>" is stored as next_update; prints posted/id/next_update/link)
 //                                                      posts a short Markdown status note to the Notifications tab (starting work, a next-update time, a QA approval).
@@ -128,25 +145,35 @@
 //                                                      Eric can edit a note's body and dismiss it. If he edited it, your re-post does NOT overwrite his text: it only updates
 //                                                      your latest version (he can switch to it). A dismissed note stays dismissed (a re-post is saved but stays hidden).
 //                                                      Bare ticket ids and PR numbers are linked, like ab say. --check lints only (writes nothing, wakes nobody).
-//                                                      -> {"ok","posted","id","status":"created|updated|unchanged","kept_edit","dismissed"}; stderr: POSTED note <id> <iso time> <board url>#notes
+//                                                      -> {"ok","posted","id","status":"created|updated|unchanged","bot","title","kept_edit","dismissed"}; stderr: POSTED note <id> <iso time> <board url>#notes
 //                                                      Also: --dismiss [--reason "why"] dismisses a note (tombstoned as note:<id>, kept with its text and his edit); --restore brings it back.
+//                                                      Either prints {"ok","status":"dismissed|restored","id"}.
 //                                                      Exit 5 when there is no live note (or, for --restore, no dismissed one) by that id.
 //   ab read <id|item>                               marks the human's messages on that item as read by the assistant (blue checks on the board).
 //                                                      <id> is a decision id (task:T-1:4 too) or an item key (ticket:PROJ-1, decision:<id>).
-//                                                      ab answer and ab reply do this for their item too. Deterministic: no AI involved.
+//                                                      Both ab answer and ab reply do this for their item too. Deterministic: no AI involved. -> {"ok","key","read":true}
 //   ab answer <id> <opt[,opt]> --by chat|app [--at ISO]
+//                                                      records Eric's answer on a card (several option ids only on a multiSelect card) and marks the item read.
+//                                                      An answer on a decision or plan card about a PR or ticket also grants the authorization for that work
+//                                                      (src/authorization.ts). -> {"ok","status":"answered","live","answer","authorization"?}
+//                                                      Already answered: {"ok","status":"already-answered","answer"}, exit 0. Unknown id exit 5; bad option exit 2.
 //   ab answer <id> --custom "text" --by chat|app [--at ISO]
 //   ab answer <id> --action send --text "final text" --by chat|app [--at ISO]
 //   ab answer <id> --action decline --by chat|app [--at ISO]
 //   ab split-context [--dry-run] [--backup <db>]         moves a leading context story out of open drafted comment bodies into context,
-//                                                        recovers missing context (backup, card, matching card finding) and lists drafts still missing it
-//   ab heal-answers                                      closes cards he answered that the board never marked answered
-//   ab clear <id> --reason "why"                    (tombstoned: raise refuses it later) -> {"ok","status":"cleared","id"}
-//                                                      the tombstone line in .ab-cleared.jsonl is {id, reason, at, card}: card is
-//                                                      the removed decision as it was (lines from before this have no card).
-//                                                      The app's "Not relevant anymore" control clears with --reason "not relevant".
+//                                                        recovers missing context (backup, card, matching card finding) and lists drafts still missing it.
+//                                                        --backup <db> is an earlier board database to recover from; --dry-run writes nothing.
+//                                                        -> {"ok","moved","recovered","missing","dry_run"}
+//   ab heal-answers                                      closes cards he answered that the board never marked answered and parks findings whose
+//                                                        last word from him is a note. Safe to rerun. -> {"ok","healed","parked"}
+//   ab clear <id> --reason "why"                    (tombstoned: raise refuses it later) -> {"ok","status":"cleared","id"}; unknown id exit 5
+//                                                      the tombstone row (ui_tombstones table) is {id, reason, at, card}: card is
+//                                                      the removed decision as it was (rows from before this have no card).
+//                                                      The app's "Not relevant anymore" control clears with --reason "not relevant",
+//                                                      which also settles a review card's open comments as Don't post.
 //   ab review-close <repo>#<pr> --state merged|closed   the PR is over: its open comments are settled skipped, its review is marked closed (no card is derived for it again) and
 //                                                      its unanswered review and GitHub-draft cards are cleared (tombstoned). The board's review-push-watch runs it when it sees the PR merged or closed.
+//                                                      -> {"ok","pr","state","settled","cleared":[card ids]}
 //   ab restore <id>                                 puts the card saved by the latest clear back at the end of decisions (answer
 //                                                      dropped; priority, created_at, updated_at kept) and appends {id, restored, at}
 //                                                      to the tombstones, so raise accepts the id again -> {"ok","status":"restored","id"}
@@ -154,11 +181,14 @@
 //                                                      or already on the board, exit 4
 //   ab priority <id> <high|medium|low>              sets only that open card's priority (its updated_at stays)
 //                                                      -> {"ok","id","priority","was","live"}; unknown id exit 5, answered exit 4
-//   ab open [--full]                                -> open Home decision ids, file vs served, file glance counts {waiting,tickets,others},
+//   ab open [--full]                                -> open Home decision ids in the database vs the live server, glance counts {waiting,tickets,others},
 //                                                      priority_open {high,medium,low}, open_priority [{id,priority}] (missing = medium),
-//                                                      and assistant_open (open Dr. Assistant card ids; not part of --chat). Compact by default:
-//                                                      one line, served_open only when it differs; --full prints the complete pretty view.
-//   ab check [--chat id1,id2] [--full]              -> same as open; exit 1 on any mismatch
+//                                                      assistant_open (open Dr. Assistant card ids; not part of --chat), stale_hidden (open cards Home hides
+//                                                      because their sha moved) and problems (server down or stale, review rows no card shows). Compact by
+//                                                      default: one line, served_open only when it differs; --full prints the complete pretty view.
+//                                                      Exit 0 even with problems (1 only for a corrupt board).
+//   ab check [--chat id1,id2] [--full]              -> same as open; exit 1 on any problem. --chat names the ids carded in chat:
+//                                                      each one not open on the board, and each open card not in the list, is a problem.
 //   ab work [--unowned] [--all] [--pr <repo#N>] [--json]   (work ledger: each PR blocker and review request, its owner, state and wait; --unowned = nothing covers it)
 //   ab continuation register --job <launch id> < policy.json | ab continuation complete --job <launch id> [--status <s>] [--generation N]
 //   ab continuation show --job <launch id> | ab continuation workflows
@@ -169,14 +199,17 @@
 //                                                      branch, expected_head, bot, pr come from the run's meta.json. Only allowlisted workflows (ab continuation
 //                                                      workflows) with schema-valid params; exit 2 invalid, 4 conflict, 0 ok (also when AB_CONTINUATIONS=off).
 //                                                      complete: the completion callback (the claude-launch wake already runs it): revalidates head, worktree,
-//                                                      generation, prerequisites and approval, persists result + would-run, then acks (exit 0); duplicates are no-ops.
-//                                                      show: the registration and its result rows (JSON).
+//                                                      generation, prerequisites and approval, persists result + would-run, then acks (exit 0, exit 1 when it
+//                                                      cannot ack); duplicates are no-ops. show: the registration and its result rows (JSON).
+//                                                      workflows: the allowlist with its registry version. The launcher ignores a non-zero exit.
 //   ab glance < glance.json                         ({"waiting":[...],"tickets":[...],"others":[...]}; replaces the glance;
 //                                                      others is optional (missing = []), each exactly {title,author,who,link},
 //                                                      non-blank strings, link http(s)) -> {"ok","live","counts":{waiting,tickets,others}}
+//                                                      My PRs is kept. A non-empty "parked" list is retired (exit 2: raise those as decisions).
 //   ab mypr '<json>' | ab mypr [-] < mine.json      replaces My PRs: [{"repo","number","title","link","state":"draft|ready|approved|
 //                                                      changes requested","ci"?:"passing|failing|pending|none","reviews"?:<int>}] -> {"ok","live","count"}
-//                                                      (ab glance keeps My PRs). [--no-gh] skips the GitHub refresh.
+//                                                      (ab glance keeps My PRs). The GitHub refresh (read-only gh calls: CI report on failing PRs, review facts on
+//                                                      changes requested) adds "gh" to the output; [--no-gh] (or AB_NO_GH=1) skips it.
 //   ab pr-status <pr> --waiting-on <eric|product|qa|ci|base|engineer|reviewers>[,...] --note "..." [--card <id>] [--bot <name>]
 //                                                   Engineer: run it whenever you act on one of Eric's PRs. One line on who it waits on and why; the
 //                                                      newest note per PR replaces the older one. <pr>: 2114, #2114, owner/repo#2114 or a pull URL
@@ -187,10 +220,12 @@
 //                                                      kind of yours that nothing backs shows as its own chip marked from the note, and one the board
 //                                                      contradicts shows small as "the board sees something else". A note over a day old, or older than
 //                                                      the PR's last update, shows "may be out of date" -> {"ok","pr","waiting_on":[...],"note","card","bot","set_at"}
+//                                                      A --card not on the board exits 5. Without --bot the note is AGENT_BOT's, else Engineer's.
 //   ab reviews [--replace] [-] < drafts.json        upserts drafted reviews by repo+pr: [{"repo","pr","verdict","notes"?,"done"?,
 //                                                      "comments":[{"id","severity":"high|medium|low","title"?,"path","line":<int>|null,
 //                                                      "start_line"?:<int below line, multi-line comment>,"head"?:<sha drafted at>,
-//                                                      "context"?,"body","status":"pending|posted|skipped"}]}] -> {"ok","live","set","total"}
+//                                                      "context"?,"body","status":"pending|posted|skipped|addressed","url"?,"note"?}]}] -> {"ok","live","set","total"}
+//                                                      Without --replace other PRs' reviews stay; --replace drops every review not in the input.
 //                                                      body is the ONLY text posted on GitHub: it starts at the ask ("What do you
 //                                                      think about ...") plus its suggestion or code. The story for Eric (what the PR
 //                                                      adds, where the code comes in, the gap, diagrams) goes in "context", shown on
@@ -202,6 +237,12 @@
 //                                                      shows "declined by Eric <time>" and his note. Declined rows are never re-raised:
 //                                                      ab reviews / ab raise leave them as they are and print "skipped: declined by Eric (<repo>#<pr> <id>)" on stderr.
 //                                                      (same file as the row, and the same body, the same line, or the same id within 10 lines)
+//                                                      Read-only. Each row also says whether Eric can see it; no drafted review for that PR exits 5.
+//   ab gh-refresh                                   the whole GitHub refresh through gh (read-only on GitHub): CI failure reports and change-request
+//                                                      facts on My PRs, Ready to approve on others' PRs that ask for Eric's review, and posted review comments
+//                                                      deleted on GitHub (marked skipped). Writes the results on the board.
+//                                                      -> {"ok","live","needs_brief","approvals","ci","changes","comments","errors"}; needs_brief lists My PRs
+//                                                      whose change requests have no up-to-date plain-words brief. Exit 2 when gh is off (AB_NO_GH or AB_NO_SERVER).
 //   ab review-status <repo>#<pr> <comment-id> <pending|posted|skipped> [--url <posted comment>] [--note "why"]
 //                                                      [--answer-to-question "text"] [--body "revised will-post text"] [--context "text"]
 //                                                      --body follows the reviews rule above; --context replaces the board-only story.
@@ -227,6 +268,8 @@
 //                                                      leave the card showing only "You said" plus the old comment text.
 //                                                      A plain ab reply on the card or PR thread (no --status) hands a parked note
 //                                                      back to Eric; an ab reply --status working keeps it parked.
+//                                                      No review or card for the PR, or no such comment, exits 5; a finding number on two cards
+//                                                      without --card exits 2. -> {"ok","live","pr","done"?,"comments"?:[{id,status,line?,start_line?}],"findings"?}
 //   ab review-status <repo>#<pr> <comment-id> addressed --note "fixed at <sha>"
 //                                                      QA only: the author already fixed it. Settles the row (skipped) with your note and
 //                                                      records addressed by QA; never "declined by Eric", so a later real finding of the same
@@ -239,21 +282,28 @@
 //   ab review-rows [--dry-run]                       one-time move to one record per drafted review: each card with findings
 //                                                      (qa-<pr>-drafts) on a PR that has a drafted review becomes that review's
 //                                                      `card` and leaves decisions (save() does this on every write); closes rows
-//                                                      he already answered -> {"ok","migrated","skipped","done","dropped","closed"}
+//                                                      he already answered -> {"ok","migrated","skipped","done","dropped","linked","closed","dry_run"}
 //   ab detail <key> [json|-] | ab detail <key> --clear
 //                                                      merges {"summary"?,"plan"?,"discussion"?:[{"author","body","at"?,"link"?}],"actions"?:[...],
 //                                                      "questions"?:[{"id","question","body"?,"recommendation"?}]} into the item's chevron.
 //                                                      key: ticket:PROJ-2512, pr:app/209, mypr:app/209, waiting:<slug>,
-//                                                      decision:<id>, page:tickets (shown above My tickets)
+//                                                      decision:<id>, page:tickets (shown above My tickets). --clear removes the item's detail.
+//                                                      A question re-sent under the same id with new words is asked again. -> {"ok","live","key","fields"}
 //   ab ticket <key> <ticket.md> --plain "text" | --plain-file <f.md>
 //                                                      attaches the full ticket (Markdown) and an "In plain words" summary.
 //                                                      Shown in this order on the item and its focus page: ticket, plain words,
 //                                                      then questions and plan. Bare ABC-123 = ticket:ABC-123. Both are required.
+//                                                      -> {"ok","live","key","chars","plain"}
+//   ab ticket-summaries '<json>' | ab ticket-summaries [-] < summaries.json
+//                                                      merges {"PROJ-4411":"short summary",...} (one line, 120 chars or fewer each) into the summaries the board
+//                                                      shows next to the first mention of each ticket key. ab lint lists PROJ- keys that have none. -> {"ok","live","count"}
 //   ab plan <key> <file.md> [--context file.json] [--no-questions]
-//                                                      attaches a plan file in full (rendered Markdown) plus its section 6 open questions
-//                                                      as quick answers. Bare ABC-123 = ticket:ABC-123, other bare ids = decision:<id>
+//                                                      attaches a plan file in full (rendered Markdown) plus its open questions as quick answers: the
+//                                                      "Questions for the owner" section when there is one, else section 6. --no-questions attaches none.
+//                                                      Bare ABC-123 = ticket:ABC-123, other bare ids = decision:<id>
 //                                                      Each question needs a context paragraph: a "- Context: ..." line under it, or --context
-//                                                      <file.json> mapping question ids to paragraphs ({"Q1": "..."}).
+//                                                      <file.json> mapping question ids to paragraphs ({"Q1": "..."}); a missing one exits 2.
+//                                                      Answers already recorded for the same question are kept. -> {"ok","live","key","chars","questions"}
 //   ab already-answered --card <id> --repeat-of <earlier card id> [--bot <name>]
 //                                                      tags a card as a repeat of an earlier card he already answered (open, answered or
 //                                                      archived; not itself). Capture only: nothing is woken or re-asked, the card's
@@ -265,6 +315,12 @@
 //                                                      marks a plan question as answered with Eric's own earlier words (or replaced by another
 //                                                      question), so the board never asks it again, and adds a one-line note on the item
 //                                                      (You already answered this: "..."); --no-note leaves the note out.
+//                                                      No such plan question on the item exits 2. -> {"ok","live","key","question"}
+//   ab ask '<json>' | ab ask [-] < payload.json      Board-only (the /__ab/webhook forwarder runs it): records what Eric sent (item.message,
+//                                                      decision.answered, decision.clarify, decision.not_relevant, review.answer, or a ready ask) in
+//                                                      board.asks, and stores a card answer on the card in the same write (a note parks the card instead).
+//                                                      An answer on a PR or ticket card grants the authorization for that work. Same id twice: no new
+//                                                      ask ("duplicate":true). Asks from before ab wipe are ignored. -> {"ok","live","id","key","kind","settled"}
 //   ab qa-record --bot QA '<json>' | ab qa-record --bot QA < review.json
 //                                                      QA's per-criterion result for one review, stored in telemetry.db (table qa_reviews), not the board.
 //                                                      {"repo":"acme/app","pr":123,"sha":"<head sha reviewed, 7-40 hex>","verdict":"approve|request_changes|comment",
@@ -280,15 +336,19 @@
 //   ab idea --bot <name> --text "what code could do instead" [--ref <repo>#<pr>|<card>] [--fix command|check|board-rule|prompt] | ab idea --list
 //                                                      file an optimization idea (src/ideas.ts). Use it when a command, check or board rule could
 //                                                      prevent a miss or save a turn (prompt rules last). The board sends Eric at most one card per
-//                                                      bot per day; nothing is built until he says so.
+//                                                      bot per day; nothing is built until he says so. --list prints the stored ideas (JSON).
 //   ab video-built --ticket ROWS-N --video <mp4> --spec-sha <sha>   planner-video's result when nothing was published: Planner is woken only if no
-//                                                      card carries the video within 30 minutes
+//                                                      card carries the video within 30 minutes. A missing flag or video file exits 2.
 //   ab spike-verdict --bot "Grok Bot" '<json>' | ab spike-verdict --bot "Grok Bot" < verdict.json
 //                                                      Grok Bot's verdict on a box resource alert (temporary spike or real problem), stored in telemetry.db (table spike_verdicts).
+//                                                      Idempotent per (resource, alert_at). Bad input exit 2; telemetry off or unavailable exit 1, nothing recorded.
+//                                                      -> {"ok","resource","alert_at","verdict","created"}
 //   ab ci-diagnosis <signature | ci:<repo>/<n>:<check>> --verdict code|not_ours|flaky --summary "<one line>" --bot <name> [--ttl-days N]
 //                                                      caches a CI failure diagnosis by its normalized failure fingerprint (src/ci-diagnosis.ts; a failed-check
 //                                                      wake names the signature). code: the summary rides on the next wake for the same failure; not_ours: the
-//                                                      work ledger waits without waking anyone; flaky: the ledger reruns it once per head. Expires after 3 days.
+//                                                      work ledger waits without waking anyone; flaky: the ledger reruns it once per head. Expires after 3 days
+//                                                      (--ttl-days up to 14). A ci: work item that is unknown or has no signature exits 5.
+//                                                      -> {"ok","signature","verdict","expires_at","check","pr"}
 //   ab ci-diagnosis --list                             the live diagnoses, newest first (JSON lines).
 //   ab qa-escape --bot QA '<json>' | ab qa-escape --bot QA < escape.json
 //                                                      an escape: QA approved at approved_sha and someone else found a problem later (table qa_escapes).
@@ -314,6 +374,7 @@
 //   ab supersede <id> --by <id> [--force]           marks a Home decision as superseded (not an open ask). A live
 //                                                      unanswered question can only be closed by a card about the same
 //                                                      PR and comment; pass --force to close it against an unrelated card.
+//                                                      Unknown id (either one) exit 5. -> {"ok","live","id","superseded_by"}
 //                                                      The existing form ab supersede <item> <question-id> [--by <question-id>]
 //                                                      still marks a thread question as replaced.
 //   ab brief <item> --bot <name>                    prints one compact brief for one work item (a PR: 2095, #2095, rows-backend#2095, a PR wake key;
@@ -325,35 +386,45 @@
 //                                                      line, --since <version> prints only the lines that changed (a subagent re-checking its item), --fresh all.
 //                                                      It leads with NEXT (the next required operation) and what changed since the bot's last handoff;
 //                                                      threads and cards unchanged since then print as one line, --full prints them in full.
-//   ab writes [on|off] --bot <name> --eric-said ".." the GitHub writes switch (github-writes.env). No argument: status {on, allow, held}. on/off
+//                                                      A card id not on the board or in the archive exits 5.
+//   ab writes [on|off] --bot <name> --eric-said ".." the GitHub writes switch (github-writes.env). No argument: status {on, allow, file, held}. on/off
 //                                                      only when Eric asked in his own words (quote them); he can also use the board's sidebar chip.
 //   ab handoff <item> --bot <name> --note "what was done, what is left"   (or the note on stdin: < note.txt; --note wins when both are given)
 //                                                      stores a short handoff note (1500 characters at most; longer is refused, exit 2) on the item with
 //                                                      the time and the PR's head sha; the next ab brief for the item shows it. Run it when the work ends.
 //                                                      A blank note is never refused: the board stores the bot's newest board message (on the item first)
 //                                                      marked "(auto: reused last message)", or "(auto) no note given", and writes an activity line.
+//                                                      -> {"ok","id","item","head_sha","at","chars","auto"?,"note"?,"next"}
 //   ab brief '<json>' | ab brief < brief.json       stores a ticket brief on board.briefs[group]: {group, title, summary,
 //                                                      ticket?, svg?, pr_stand?, decisions?, gaps?, plan_link?, ticket_link?}.
-//                                                      Concise plain words and an optional diagram; never a raw ticket dump.
+//                                                      Concise plain words and an optional diagram; never a raw ticket dump. group, title and summary
+//                                                      are required; ticket is {id, summary} with a one-line summary of 160 chars or fewer. -> {"ok","live","group"}
 //   ab push-card|ready-push --bot <name> --pr N [--repo R] [--worktree <path>] [--base <ref>]   checks, stamps and finds the authorization; raises no card
 //                                                      hooks/bin/ci on the worktree's HEAD (no skip variables), then ab stamp, then ab auth check; stops at the first failure
 //                                                      with a structured error (step, errors[]); on success prints the write-approval --authorization and push commands.
+//                                                      The worktree defaults to the current directory; ERIC_CI overrides the ci path. Old card flags
+//                                                      are accepted and ignored. Success -> {"ok","sha","group","steps","authorization","next"}.
 //   ab ready-push --bot <name> --pr N [--repo R] [--worktree <path>] [--base <ref>]   another name for ab push-card (same flags).
-//   ab stamp <group> <sha>                          records the stamped SHA for a group (push-OK and open undo-pass cards go stale when they differ).
-//   ab heads <group> <sha>                          records the current PR head SHA for a group.
+//   ab stamp <group> <sha>                          records the stamped SHA for a group. Open push and undo-pass cards of that group on
+//                                                      another sha are superseded (stale) at once. -> {"ok","live","group","sha","store","superseded"?}
+//   ab heads <group> <sha>                          records the current PR head SHA for a group; supersedes the same cards the same way as stamp.
 //   ab show <card> [--json]                         prints the card's id, bot, title/status line, then each reply in order as
 //                                                      "[at <iso>] <who>: <text>" (the exact stored at, the one ab reply --at matches).
-//                                                      --json prints {id, bot, title, status, replies:[{at, from, text, ...}]}. Read-only.
+//                                                      --json prints {id, bot, title, status, why?, replies:[{at, from, text, ...}]}. Read-only.
+//                                                      status is open or closed (with why) as Home sees it, n/a for a thread with no card. No card and no thread by that id exits 2.
 //   ab thread <card> [--json]                       another name for ab show (same flags).
 //   ab wipe --yes                                   empties the board (cards, items, PRs, reviews, details, threads, asks) and sets reset_at, so
 //                                                      older asks are ignored when a browser re-syncs. Keeps ticket_summaries. Back up the board first.
+//                                                      -> {"ok","live","reset_at"}
 //   ab carry-cards --pr N --sha <stamped sha> [--dry-run]
 //                                                      open engineer-prc-N-<comment> cards hidden only because the stamp moved get carried_sha = the
 //                                                      stamp, so they stay on Eric's Home (src/carry-cards.ts). --dry-run shows what would change.
+//                                                      -> {"ok","pr","sha","carried",...,"written"} (written false when nothing needed carrying)
 //   ab plans [--plans-dir <dir>] [--repo R] [--author A] [--prs-json <file>] [--table]
 //                                                      read-only: plan files -> status/base -> PRs -> open cards (src/plans-report.ts). Defaults:
 //                                                      AB_PLANS_DIR or /workspace/plans, ROWSHR/rows-backend, aribennett1; --prs-json (or AB_PLANS_PRS_JSON)
 //                                                      reads the PR list from a file instead of GitHub; --table prints a table instead of JSON.
+//                                                      PR list unreadable (gh or file) exits 5.
 //   ab context --bot <name> [--last N] [--clip N] [--asks N] [--since <rev>] [--page N] [--no-mark]
 //                                                      the bot's compact, read-only view of its conversations with Eric, as plain text:
 //                                                      its open cards, each thread cut to the last 5 messages ("(+K earlier, see
@@ -364,7 +435,11 @@
 //                                                      nothing changed. In a bot run the board also remembers the bot's last read: the
 //                                                      same view again (this turn or a later one) prints one "unchanged since rev <id>"
 //                                                      line; --fresh prints it in full. Marks the shown messages read unless --no-mark.
+//                                                      --last N messages per thread (default 5), --clip N characters per text (240), --asks N of Eric's
+//                                                      latest messages (8).
+//                                                      A --page past the last page exits 2.
 //   ab context --bot <name> --card <id> [--page N]   one card in full (any bot's, archived too): context, every thread message, unclipped.
+//                                                      A card not on the board or in the archive exits 2.
 //   ab context --bot <name> --full --reason "why" [--page N]
 //                                                      every card of yours, closed too, unclipped, one 24 KB page at a time. Needs
 //                                                      --reason. To check what Eric already decided, use ab decisions instead.
@@ -383,20 +458,26 @@
 //   ab lint                                         -> {"ok","failing":[{"id","problems":[...]}]}: open decisions breaking
 //                                                      the title/context/question rules above, including the 3-line paragraph
 //                                                      cap and a missing diagram on relationship/flow/timeline decisions; exit 1 if any (fix with ab raise, ab reply --at, or ab plan,
-//                                                      or ab backfill-titles for cards raised before titles were stored)
+//                                                      or ab backfill-titles for cards raised before titles were stored).
+//                                                      Also lists open thread and plan questions with no context paragraph, bulk-accept options,
+//                                                      PROJ- ticket keys with no ab ticket-summaries entry, and raw ticket dumps in details and briefs. Read-only.
 //   ab rules [--full] [--fresh]                     prints the shared board-usage note (docs/BOT-RULES.md), generated from the same
 //                                                      constants the CLI lints with: short by default (each section's heading and first
 //                                                      paragraph), --full for every rule. Like ab help and ab schema (text, not --json): printed
 //                                                      once per bot session, then "unchanged (<hash>)" while it is the same; --fresh reprints.
-//   ab help [cmd] [--full]                          the one-line index of every command; ab help <cmd> (or ab <cmd> --help) prints that
-//                                                      command's section; --full prints this whole header. ab schema and ab activity are
-//                                                      short by default too; --full prints everything.
+//   ab help [cmd] [--full] [--fresh]                the one-line index of every command; ab help <cmd> (or ab <cmd> --help) prints that
+//                                                      command's section (a command with no section here, like reply, prints its ab rules section);
+//                                                      --full prints this whole header. Printed once per bot session, then "unchanged (<hash>)";
+//                                                      --fresh reprints. ab schema and ab activity are short by default too; --full prints everything.
 //   ab backfill-titles < map.json                   one-shot: {"<decision id>":"<title>"} sets the title on open cards that have
 //                                                      none (same title rules; any invalid title: exit 2, nothing written;
 //                                                      card stamps unchanged) -> {"ok","wrote","set","unknown","skipped_answered",
 //                                                      "skipped_has_title","still_missing"}
-//   ab backfill-stamps [--dry-run]                  one-shot: fill missing created_at/updated_at from .ab-log.jsonl
+//   ab backfill-stamps [--dry-run]                  one-shot: fill missing created_at/updated_at from the board's log (ui_log table)
 //                                                      -> {"ok","dry_run","wrote","stamped","blank","no_history","unchanged","counts"}
+//   ab drop-bulk-options                            one-off cleanup: removes bulk-accept options from every card (unless it is the answer already
+//                                                      given) and strips "(pick)" from option labels on cards and thread questions. Idempotent.
+//                                                      -> {"ok","live","removed","relabeled"}
 //   ab project-refresh '<json>' | ab project-refresh [-] < project.json
 //                                                      rewrites the milestones in project.ts (the project tab) from
 //                                                      {"title"?,"parent"?:{"id","url"},"updated_at"?:"<ISO with zone, default now>",
@@ -409,16 +490,25 @@
 //                                                      done + left == total. -> {"ok","milestones","totals":{done,in_progress,left,total},"updated_at"}
 // Flags parsed elsewhere (pr-status): --waiting-on --note --card --bot
 // Flags parsed elsewhere (slack-draft): --id --channel-id --channel --text --text-file --why --group --card-ref --link --thread --thread-link --title --priority
+// Flags parsed elsewhere (help, schema): --fresh
+// Flags parsed elsewhere (schema): --full
 // Bot identity: `--bot <Name>` (or raised_by in a raise JSON) sets process.env.AGENT_BOT when it is unset, before any telemetry is
 // written, so the shared box needs no per-bot env: CLI telemetry events and spawned children carry the bot. An AGENT_BOT already
 // set is never overridden. A refused raise stores a short stable rule id (no_context, missing_link, cleared, answered, ...) in the
+// ab.raise telemetry event's meta.rule (never the message text); the full list is in docs/telemetry.md.
 // Bot turns: an ab call with a bot identity and CURSOR_REQUEST_ID is part of that bot's turn (bot + request id). Its first call writes a
 // bot_turns row in telemetry.db with hashes of the board state the bot cares about (its cards, PR heads, My PRs' CI); later calls
 // move the end hash, so reports can say how often nothing changed since the bot's previous turn. Hashes only; never fails or slows
 // a command (src/telemetry-turns.ts, docs/telemetry.md).
-// ab.raise telemetry event's meta.rule (never the message text); the full list is in docs/telemetry.md.
-// Exit codes: 0 ok, 1 check/lint found problems, 2 bad input (including input that is not JSON) or a corrupt file, 3 written but the live server does not
-// serve it (raise only), 4 refused (answered, cleared, or already on the board), 5 unknown id or lock timeout, 6 written but the row could not be read back (NOT POSTED).
+// Refusals (raise, build, assistant, slack-draft, say, notify, reply, note): a bot's first lint refusal of a card is quiet (no wake, no notice);
+// the next refusal of the same card within 30 minutes wakes Grok Bot and, for raise/assistant/slack-draft/say/note, writes at most one
+// refusal line per bot per hour to the activity log (it does not reach Eric). Card refusal wakes wait 2 minutes and are dropped if the
+// same card id then succeeds (src/refusal-debounce.ts).
+// Exit codes: 0 ok, 1 check/lint found problems (also any --check refusal, and qa-record, qa-escape, qa-finding and spike-verdict
+// when the telemetry store is off or unavailable), 2 bad input (including input that is not JSON) or a corrupt file, 3 written but the live
+// server does not serve it or Home hides it (raise family; also ab auth check with no authorization), 4 refused for good (answered, cleared,
+// archived, already on the board, already posted, identical resubmit, duplicate question; ab continuation register conflict), 5 unknown id
+// or lock timeout, 6 written but the row could not be read back (NOT POSTED).
 // Stamps: a new raise sets created_at (given or now) and updated_at = created_at ("added" on the card). A re-raise replaces
 // the card in place (same slot), keeps its created_at (a given one is ignored) and sets updated_at = now; so does answer.
 // updated_at is set by ab only, so raise refuses it as input. A re-raise also sets reraised_at = updated_at (an answer moves updated_at
@@ -426,11 +516,16 @@
 // A re-raise that reopens a card he wrote on before the bot read his words prints them: {"unread_answers":[{id,at,text}]} and a stderr line;
 // the retired ask stays NEW in ab context. (A re-raise never drops an answer: a final one refuses it, a written one stays an ask.)
 // Writes are serialized by a lock dir (<db>.ab.lock: wait up to 10s then exit 5; stale after 30s). A corrupt board document is refused, exit 2.
-// Exit 2 is also a write refused because AGENT_BOARD_DB is not the database the live server serves (raise, assistant, slack-draft, say, notify, reply); exit 3 then names the same cause.
+// Exit 2 is also a write refused because AGENT_BOARD_DB is not the database the live server serves (raise, assistant, slack-draft, say, notify, note, reply);
+// exit 3 then names the same cause.
 // project-refresh uses the same kind of lock (<db>.project.lock).
 // Env: AGENT_BOARD_DB (the SQLite board, default ./agent-board.db), AB_URL (default http://127.0.0.1:<PORT>), PORT (default 8787),
-// AGENT_BOARD_HOST (default localhost, used for the card footer), AB_NO_SERVER=1 (tests). AB_FILE (the retired board.ts file mode)
-// must be unset or empty: a non-empty AB_FILE exits 2.
+// AGENT_BOARD_HOST (default localhost, used for the card footer), AB_PUBLIC_URL (board link in POSTED lines, default http://<host>:<port>),
+// AGENT_BOARD_REPLIES_DIR (where --video and reply images are copied, default replies/ beside the database), AGENT_BOARD_TIMEZONE
+// (default America/New_York, for context, brief and decisions), AB_NO_GH=1 (skip every gh call), AB_NO_SERVER=1 (tests: no server
+// checks, no gh), AGENT_BOT and --bot (the calling bot), CURSOR_CONVERSATION_ID (keys quiet refusals of a call with no bot),
+// AB_LEGACY_STRIKES=1 (rollback to the old 3-strike refusal rules), ERIC_CI (push-card), REVERT_CHECK (build undo-pass).
+// AB_FILE (the retired board.ts file mode) must be unset or empty: a non-empty AB_FILE exits 2.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -555,7 +650,8 @@ const URL_ = process.env.AB_URL || "http://127.0.0.1:" + PORT;
 
 // rule: a short stable id for a refused raise (telemetry meta.rule on the ab.raise event; never the message text).
 let noticing = false;
-// A linter refusal tells Eric once an hour per bot (src/notices.ts); never changes the output or the exit code.
+// A linter refusal is reported once an hour per bot through postNoticeOnce (src/notices.ts). It answers no question of Eric's, so the
+// notification gate keeps it in the activity log. Never changes the output or the exit code.
 function refusalNotice(msg, rule) {
   if (noticing) return;
   noticing = true;
@@ -1324,7 +1420,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   // Strikes count per --ref, like raise counts per card: Engineer posting a batch of statements on different PRs with one shared slip
   // (placeholder card ids as --ref on #2024, #1838, #2103) woke triage on the 2nd though each retry posted 13s later (Dec 8 2026 7:59 AM ET).
   if (typeof sayRef === "string" && sayRef.trim()) strikeItem = "ref-" + sayRef.trim();
-  if (args.length) dieRefuse(2, sayCmd + ": unexpected argument " + args[0] + " (usage: ab " + sayCmd + " --bot <name> --text \"...\" [--title \"short complete line\"] [--ref <card id, PR/ticket link, or wake item key>] [--next \"1:15 PM ET\"])", "say_usage");
+  if (args.length) dieRefuse(2, sayCmd + ": unexpected argument " + args[0] + " (usage: ab " + sayCmd + " --bot <name> --text \"...\" [--title \"short complete line\"] [--ref <card id, PR/ticket link, or wake item key> | --link <url>] [--answers <ask id>] [--eric-said \"<what Eric said, where/when>\"] [--next \"1:15 PM ET\"] [--check])", "say_usage");
   if (!BOARD_BOTS.has(sayBot)) dieRefuse(2, sayCmd + ": --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> is required", sayBot === undefined ? "no_bot" : "bad_bot");
   adoptBot(sayBot);
   // An empty --text usually means an unset shell variable (--text "$MSG"): Engineer say refused, argv 77 bytes, Dec 1 2026 6 PM. Say so, so the retry fixes the cause.
@@ -1465,7 +1561,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const sub = args.shift();
   const pr = flag(args, "--pr"), repo = flag(args, "--repo"), ticket = flag(args, "--ticket"), branch = flag(args, "--branch"), workItem = flag(args, "--work-item");
   const q = { repo: repo ?? null, pr: pr ? Number(String(pr).replace(/^#/, "")) : null, ticket: ticket ?? null, branch: branch ?? null, workItem: workItem ?? null };
-  const AUTH_USAGE = "usage: ab auth check --pr N [--repo R] [--ticket ROWS-N] [--branch B] | ab auth list [--pr N] [--ticket T] [--all] | ab auth grant --bot \"Grok Bot\" --source <ref> --quote \"Eric's words\" --said-at ISO --scope \"what\" [--pr N --repo R] [--ticket T] [--branch B] [--work-item K] | ab auth revoke <id> --reason \"...\"";
+  const AUTH_USAGE = "usage: ab auth check --pr N [--repo R] [--ticket ROWS-N] [--branch B] | ab auth list [--pr N] [--ticket T] [--all] | ab auth grant --bot \"Grok Bot\" --source <ref> --quote \"Eric's words\" --said-at ISO --scope \"what\" [--pr N --repo R] [--ticket T] [--branch B] [--work-item K] | ab auth revoke <id> --reason \"...\" | ab auth use <id> --action push --sha S --outcome <minted|pushed|refused> [--pr N] [--branch B]";
   if (sub === "check") {
     const a = activeAuthorizationFor(sql(), q);
     if (!a) { attentionEvent("auth.missing", { refs: [q.pr ? "pr:" + (q.repo ?? "rows-backend") + "/" + q.pr : null, q.ticket, q.branch], outcome: "no_authorization", meta: { ...q } }); console.log(JSON.stringify({ ok: false, rule: "no_authorization", hint: "No active authorization covers this PR, ticket or branch. Standing fix kinds use write-approval --standing; a behavior change outside an approved plan or decision needs a decision card (ab build decision)." })); process.exit(3); }
@@ -2336,8 +2432,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   console.log(JSON.stringify({ ok: true, key, read: true }));
 } else if (cmd === "wipe") {
   // ab wipe --yes: empties the board (cards, items, PRs, reviews, details, threads, asks) and sets reset_at, so asks
-  // older than the wipe are ignored when a browser re-syncs. Keeps ticket_summaries. Back up board.ts first.
-  if (!args.includes("--yes")) die(2, "wipe: usage: ab wipe --yes (back up app/src/data/board.ts first)");
+  // older than the wipe are ignored when a browser re-syncs. Keeps ticket_summaries. Back up the board database first.
+  if (!args.includes("--yes")) die(2, "wipe: usage: ab wipe --yes (back up the board database, AGENT_BOARD_DB, first)");
   lock(); const f = load();
   const at = new Date().toISOString();
   f.b = { updated_at: f.b.updated_at, reset_at: at, decisions: [], glance: { waiting: [], tickets: [], others: [], mine: [] }, reviews: [], details: {}, asks: [], ticket_summaries: f.b.ticket_summaries ?? {} };
@@ -2615,8 +2711,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   log({ op: "drop-bulk-options", removed, relabeled });
   console.log(JSON.stringify({ ok: true, live, removed, relabeled }));
 } else if (cmd === "plan") {
-  // ab plan <key> <file.md> [--no-questions]: attaches the plan file's full Markdown to the item, and (unless
-  // --no-questions) the open questions from its section 6 as quick answers. A bare ABC-123 key means ticket:ABC-123;
+  // ab plan <key> <file.md> [--context file.json] [--no-questions]: attaches the plan file's full Markdown to the item, and (unless
+  // --no-questions) its open questions (planQuestions: "Questions for the owner", else section 6) as quick answers. A bare ABC-123 key means ticket:ABC-123;
   // any other bare key means decision:<id>; page:tickets shows the text above My tickets.
   const noQ = args.includes("--no-questions"); const rest = args.filter((a) => a !== "--no-questions");
   const ctxFile = flag(rest, "--context");
@@ -2915,7 +3011,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   log({ op: "project-refresh", milestones: r.milestones.length });
   console.log(JSON.stringify({ ok: true, milestones: r.milestones.length, totals, updated_at: updated }));
 } else if (cmd === "schema") {
-  // ab schema [push|decision|review|slack] [--json]: THE card schema, generated from the validator's constants and the builders (src/card-builders.ts).
+  // ab schema [undo-pass|decision|review|slack] [--json] [--full]: THE card schema, generated from the validator's constants and the builders (src/card-builders.ts).
   const kind = args.find((a) => !a.startsWith("--"));
   if (kind && !BUILD_KINDS.includes(kind)) die(2, "usage: ab schema [" + BUILD_KINDS.join("|") + "] [--json] [--full]", "usage_schema");
   const sc = cardSchema(kind);
@@ -3032,7 +3128,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   const bad = diagnosisError(d);
   if (bad) die(2, "ci-diagnosis: " + bad + ". " + usage);
   const ttl = flag(args, "--ttl-days");
-  if (ttl !== undefined && !(Number(ttl) > 0 && Number(ttl) <= 14)) die(2, "ci-diagnosis: --ttl-days must be a number from 0 to 14 (default " + DEFAULT_TTL_DAYS + ")");
+  if (ttl !== undefined && !(Number(ttl) > 0 && Number(ttl) <= 14)) die(2, "ci-diagnosis: --ttl-days must be a number above 0 and at most 14 (default " + DEFAULT_TTL_DAYS + ")");
   const row = item ?? sql().prepare("SELECT id, pr, sha, detail FROM work_items WHERE json_extract(detail, '$.signature') = ? ORDER BY updated_at DESC LIMIT 1").get(signature) ?? null;
   const saved = recordDiagnosis(sql(), { ...d, bot, check_name: row ? JSON.parse(row.detail ?? "{}").check ?? null : null, pr: row?.pr ?? null, sha: row?.sha ?? null, ttlDays: ttl === undefined ? undefined : Number(ttl) });
   log({ op: "ci-diagnosis", signature, verdict: saved.verdict, bot });
@@ -3080,5 +3176,5 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (args.includes(FULL_FLAG)) printOnce("ab rules --full", rulesMarkdown());
   else printOnce("ab rules", markdownSummary(rulesMarkdown(), "ab rules --full"));
 } else {
-  die(2, "usage: ab raise|build|schema|say|note|assistant|slack-draft|slack-posted|posted|send-error|post-hold|fix-sha|answer|heal-answers|read|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|gh-refresh|detail|ticket|ticket-summaries|plan|plans|carry-cards|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|backfill-stamps|backfill-titles|project-refresh|undo-pass|push-card|ci-diagnosis|work|continuation|ready-push|done|activity|auth|brief|handoff (see header of " + process.argv[1] + ")");
+  die(2, "usage: ab raise|build|schema|say|note|assistant|slack-draft|slack-posted|posted|send-error|slack-error|post-hold|fix-sha|answer|heal-answers|read|show|thread|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|review-close|review-rows|split-context|gh-refresh|detail|ticket|ticket-summaries|plan|plans|carry-cards|stamp|heads|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|help|backfill-stamps|backfill-titles|project-refresh|undo-pass|push-card|ci-diagnosis|work|continuation|ready-push|done|activity|auth|writes|brief|handoff|idea|video-built|spike-verdict|qa-record|qa-escape|qa-finding (ab help lists them; see header of " + process.argv[1] + ")");
 }
