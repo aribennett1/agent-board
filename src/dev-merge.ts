@@ -57,6 +57,18 @@ export type PlanRow = { branch: string; base: string; parent?: string; depth: nu
  * Stack order, root to leaf: a PR whose base is another listed PR's branch comes right after
  * that parent, so dev goes into A, then A into B, then B into C. Roots keep their input order.
  * A base cycle (never valid on GitHub) leaves those branches out of the order; the caller reports them.
+ *
+ * @example
+ * ```ts
+ * import { stackOrder } from './dev-merge.ts'
+ * const bases = { a: 'dev', b: 'a', c: 'b', x: 'dev' }
+ * assert.deepEqual(stackOrder(['c', 'x', 'b', 'a'], (br) => bases[br]), [
+ *   { branch: 'x', base: 'dev', parent: undefined, depth: 0 },
+ *   { branch: 'a', base: 'dev', parent: undefined, depth: 0 },
+ *   { branch: 'b', base: 'a', parent: 'a', depth: 1 },
+ *   { branch: 'c', base: 'b', parent: 'b', depth: 2 },
+ * ])
+ * ```
  */
 export function stackOrder(branches: string[], baseOf: (branch: string) => string): PlanRow[] {
   const listed = new Set(branches);
@@ -83,7 +95,18 @@ export type OpenPr = { headRefName: string; baseRefName: string; /** Not based o
 export type GhRead = (args: string[]) => Promise<string>;
 const ghRead: GhRead = (args) => ghRun(args, 'dev-merge', args.slice(0, 2).join(' '));
 
-/** `owner/name` of the checkout's origin on GitHub (e.g. ROWSHR/rows-backend). Throws when origin is not a GitHub repo. */
+/**
+ * `owner/name` of the checkout's origin on GitHub (e.g. ROWSHR/rows-backend). Throws when origin is not a GitHub repo.
+ * Runs `git remote get-url origin` in `repo` through `run` (default: a real subprocess).
+ *
+ * @example
+ * ```ts
+ * import { repoSlug } from './dev-merge.ts'
+ * assert.equal(repoSlug('/repo', () => ({ code: 0, out: 'git@github.com:ROWSHR/rows-backend.git\n' })), 'ROWSHR/rows-backend')
+ * assert.equal(repoSlug('/repo', () => ({ code: 0, out: 'https://github.com/o/widgets\n' })), 'o/widgets')
+ * assert.throws(() => repoSlug('/repo', () => ({ code: 0, out: 'https://gitlab.com/o/w.git' })), /is not a GitHub repo/)
+ * ```
+ */
 export function repoSlug(repo: string, run: Runner = spawnRun): string {
   const r = run('git', ['remote', 'get-url', 'origin'], repo);
   const m = /github\.com[:/]([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/.exec(r.out.trim());
@@ -93,7 +116,9 @@ export function repoSlug(repo: string, run: Runner = spawnRun): string {
 
 /**
  * Open PRs in `slug` by every author in `authors` (Eric plus the PRs he took over, from pr-authors.ts), read-only.
- * Listed per author in order; a branch already listed is kept once. Any gh failure rejects: no partial run.
+ * Listed per author in order; a branch already listed is kept once. Any gh failure rejects: no partial run. Rejects when `authors` is empty.
+ * notReady: the PR is hands-off (src/not-ready.ts handsOffReason).
+ * @no-example async, and lists PRs with gh unless a GhRead is injected, covered by test/dev-merge.test.ts
  */
 export async function openPrs(slug: string, authors: string[], gh: GhRead = ghRead): Promise<OpenPr[]> {
   if (!authors.length) throw new Error('no PR authors to list');
@@ -121,6 +146,7 @@ const withBase = (cmd: string, base: string) => cmd.replaceAll('{base}', base);
  * abort and report. Otherwise push (no force, no Pint/PHPStan/tests/CI/stamps).
  * Stacked PRs run root to leaf. When a branch is not cleanly up to date or pushed,
  * every branch stacked on it is skipped.
+ * @no-example runs git (merge, push) on real worktrees and writes notes and a wake to the board DB, covered by test/dev-merge.test.ts
  */
 export function devMerge(
   db: DatabaseSync,
@@ -260,7 +286,15 @@ export function devMerge(
   return { results, wake: o.wake === false ? null : report(db, results, o, fallback) };
 }
 
-/** Exit code of a one-branch attempt: 0 merged and pushed or up to date, 10 conflict, 1 anything else. */
+/**
+ * Exit code of a one-branch attempt: 0 merged and pushed or up to date, 10 conflict, 1 anything else (including no result).
+ *
+ * @example
+ * ```ts
+ * import { devMergeExit } from './dev-merge.ts'
+ * assert.deepEqual(['pushed', 'up_to_date', 'conflict', 'push_failed', undefined].map(devMergeExit), [0, 0, 10, 1, 1])
+ * ```
+ */
 export const devMergeExit = (s: Status | undefined): number => (s === 'pushed' || s === 'up_to_date' ? 0 : s === 'conflict' ? 10 : 1);
 
 const BODY: Record<Status, (r: Result, base: string) => string> = {

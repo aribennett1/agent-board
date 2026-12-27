@@ -30,11 +30,19 @@ const derived = new WeakSet<object>();
 const derivedFrom = new WeakSet<object>();
 const shared = (f: Json) => JSON.stringify(ROW_FIELDS.map((k) => f[onCard(k)] ?? null));
 
-/** repo and PR number a card is about: its PR link (glance.pr.link or card_ref), else a pr:<repo>/<n> group. */
 /**
  * A drafted review's repo is the short name ("rows-backend"): every lookup (draftOf, cardPr, prLink) matches on it. QA's ab reviews with
  * "ROWSHR/rows-backend" (#2161, Dec 16 2026 2:35 PM ET) made a second record no card could find, so every board write added a new
  * qa-2161-drafts-N card whose finding never got its row's text, and the page crashed on the missing body.
+ * Trims and drops one leading "<owner>/" segment.
+ *
+ * @example
+ * ```ts
+ * import { reviewRepo } from './review-rows.ts'
+ * assert.equal(reviewRepo('ROWSHR/rows-backend'), 'rows-backend')
+ * assert.equal(reviewRepo(' rows-backend '), 'rows-backend')
+ * assert.equal(reviewRepo(undefined), '')
+ * ```
  */
 export const reviewRepo = (repo: unknown): string => String(repo ?? '').trim().replace(/^[\w.-]+\//, '');
 
@@ -52,6 +60,7 @@ function normalizeReviews(b: Json): void {
   b.reviews = out;
 }
 
+/** repo (short name) and PR number a card is about: its PR link (glance.pr.link or card_ref), else a pr:<repo>/<n> group; null when neither names a PR. */
 export function cardPr(d: Json): { repo: string; pr: number } | null {
   const link = d?.glance?.pr?.link ?? (typeof d?.card_ref === 'string' ? d.card_ref : '');
   const m = /github\.com\/[^/]+\/([\w.-]+)\/pull\/(\d+)/.exec(String(link));
@@ -76,7 +85,16 @@ const labelId = (f: Json) => /\b(c\d+)\b/.exec(String(f.label ?? ''))?.[1];
 
 /** How far a declined comment with the same id may have moved and still be the same finding. */
 export const DECLINE_NEAR_LINES = 10;
-/** A row Eric turned down with Don't post (status skipped plus declined info). */
+/**
+ * A row Eric turned down with Don't post (status skipped plus declined info).
+ *
+ * @example
+ * ```ts
+ * import { isDeclinedRow } from './review-rows.ts'
+ * assert.equal(isDeclinedRow({ id: 'c1', status: 'skipped', declined: { at: '2026-12-01T00:00:00Z', by: 'Eric' } }), true)
+ * assert.equal(isDeclinedRow({ id: 'c1', status: 'skipped' }), false) // skipped for another reason (PR closed)
+ * ```
+ */
 export const isDeclinedRow = (r: Json | undefined) => !!r && r.status === 'skipped' && !!r.declined;
 /**
  * Decline rule: comment `f` on the same PR is the declined row `r` again when it is on the same file (path) and any of:
@@ -91,7 +109,19 @@ export function declinedMatch(r: Json, f: Json): boolean {
   const id = f.id ?? f.review ?? labelId(f);
   return typeof id === 'string' && id === r.id && (!lines || Math.abs(f.line - r.line) <= DECLINE_NEAR_LINES);
 }
-/** The declined row a comment would re-raise, or undefined. A comment that names an open row of its own is an update to that row, never suppressed. */
+/**
+ * The declined row a comment would re-raise (the declinedMatch rule), or undefined. A comment that names an open row of its own
+ * (id, review, or the cN in its label) is an update to that row, never suppressed.
+ *
+ * @example
+ * ```ts
+ * import { declinedHit } from './review-rows.ts'
+ * const rows = [{ id: 'c1', path: 'app/A.php', line: 10, body: 'Use a constant.', status: 'skipped', declined: { at: 't', by: 'Eric' } }]
+ * assert.equal(declinedHit(rows, { path: 'app/A.php', line: 40, body: 'Use  a constant.' })?.id, 'c1') // same body
+ * assert.equal(declinedHit(rows, { id: 'c1', path: 'app/A.php', line: 15, body: 'Reworded.' })?.id, 'c1') // same id, near line
+ * assert.equal(declinedHit(rows, { path: 'app/A.php', line: 40, body: 'Something else.' }), undefined)
+ * ```
+ */
 export function declinedHit(rows: Json[], f: Json): Json | undefined {
   const id = f.id ?? f.review ?? labelId(f);
   const own = typeof id === 'string' ? rows.find((r) => r.id === id) : undefined;
@@ -102,6 +132,17 @@ export function declinedHit(rows: Json[], f: Json): Json | undefined {
 /**
  * A row whose stored body is the text Eric approved (answered.final_text: he edited it and tapped Post). A pass that comes back
  * with QA's original draft (answered.from) or the same body is the same comment, not a new unanswered one: the row keeps his text and his answer.
+ * Compares whitespace-insensitively. False for a row without answered.final_text.
+ *
+ * @example
+ * ```ts
+ * import { keepsApproved } from './review-rows.ts'
+ * const row = { body: 'Use a named constant.', answered: { at: 't', action: 'post', final_text: true, from: 'Magic number.' } }
+ * assert.equal(keepsApproved(row, 'Magic number.'), true)
+ * assert.equal(keepsApproved(row, 'Use  a named constant.'), true)
+ * assert.equal(keepsApproved(row, 'A new comment.'), false)
+ * assert.equal(keepsApproved({ body: 'x', answered: { action: 'post' } }, 'x'), false)
+ * ```
  */
 export const keepsApproved = (row: Json | undefined, incoming: unknown): boolean =>
   !!row?.answered?.final_text && (norm(incoming) === norm(row.body) || norm(incoming) === norm(row.answered.from));
@@ -123,6 +164,21 @@ function skipOpenRows(r: Json | undefined, note: string, extra: Json = {}): stri
  * - the review's open rows are settled skipped with a note (not declined: a later real finding is not suppressed) and the review is marked `closed`, so hydrateRows never derives a card for it again;
  * - every unanswered review card on the PR (post_comments) and unanswered GitHub draft card is removed from board.decisions; the caller tombstones `removed`.
  * Idempotent: a second call on a closed review changes nothing.
+ * `repo` is the short repo name (see reviewRepo). Mutates `b`; returns whether anything changed, the settled row ids and the removed cards.
+ *
+ * @example
+ * ```ts
+ * import { closeReview } from './review-rows.ts'
+ * const b = {
+ *   reviews: [{ repo: 'widgets', pr: 5, comments: [{ id: 'c1', status: 'pending' }, { id: 'c2', status: 'posted' }] }],
+ *   decisions: [{ id: 'qa-5-drafts', group: 'pr:widgets/5', post_comments: [{ review: 'c1' }] }],
+ * }
+ * const r = closeReview(b, 'widgets', 5, 'merged', '2026-12-01T00:00:00Z')
+ * assert.deepEqual([r.changed, r.settled, r.removed.map((d) => d.id)], [true, ['c1'], ['qa-5-drafts']])
+ * assert.equal(b.reviews[0].comments[0].status, 'skipped')
+ * assert.deepEqual(b.reviews[0].closed, { state: 'merged', at: '2026-12-01T00:00:00Z' })
+ * assert.equal(closeReview(b, 'widgets', 5, 'merged', '2026-12-02T00:00:00Z').changed, false)
+ * ```
  */
 export function closeReview(b: Json, repo: string, pr: number, state: 'merged' | 'closed', at: string): { changed: boolean; settled: string[]; removed: Json[] } {
   const r = draftOf(b, { repo, pr });
@@ -136,7 +192,21 @@ export function closeReview(b: Json, repo: string, pr: number, state: 'merged' |
   return { changed: marked || settledIds.length > 0 || removed.length > 0, settled: settledIds, removed };
 }
 
-/** Eric's "Not relevant anymore" on a review card: its open rows are Don't post (declined by him), so the card is not derived again and a re-raise of the same finding stays suppressed. Returns the row ids. */
+/**
+ * Eric's "Not relevant anymore" on a review card: its open rows are Don't post (declined by him), so the card is not derived again and a
+ * re-raise of the same finding stays suppressed. Only rows the card references by id (post_comments[].review) on its drafted review are
+ * touched; they are set skipped with declined {at, by: 'Eric', note} in place. Returns the row ids.
+ *
+ * @example
+ * ```ts
+ * import { dismissCardRows } from './review-rows.ts'
+ * const b = { reviews: [{ repo: 'widgets', pr: 5, comments: [{ id: 'c1', status: 'pending' }, { id: 'c2', status: 'pending' }] }] }
+ * const card = { id: 'qa-5-drafts', group: 'pr:widgets/5', post_comments: [{ review: 'c1' }] }
+ * assert.deepEqual(dismissCardRows(b, card, '2026-12-01T00:00:00Z'), ['c1'])
+ * assert.equal(b.reviews[0].comments[0].declined.by, 'Eric')
+ * assert.equal(b.reviews[0].comments[1].status, 'pending')
+ * ```
+ */
 export function dismissCardRows(b: Json, card: Json, at: string): string[] {
   const draft = draftFor(b, card);
   const rows = new Set((Array.isArray(card?.post_comments) ? card.post_comments : []).map((f: Json) => f?.review).filter((x: unknown) => typeof x === 'string'));
@@ -212,7 +282,22 @@ export type RowVisibility = { state: 'settled' } | { state: 'visible'; card: str
  * Where a drafted-review row stands for Eric: settled (not on his turn: posted, skipped, answered, code changed, his note parked),
  * visible (on his turn on a card he can see), held (its card has his note, the bot's turn), or hidden (on his turn, but its card
  * is not on Home: answered, settled, stale or superseded, or no card at all). One rule (ericsTurn) for ab reviews, the post-write
- * check and the notice card-id check. Call on a hydrated board.
+ * check and the notice card-id check. Call on a hydrated board. `v` is a per-call cache; leave it out.
+ *
+ * @example
+ * ```ts
+ * import { hydrateRows, rowVisibility } from './review-rows.ts'
+ * const b = hydrateRows({
+ *   asks: [], details: {}, decisions: [], stamps: {}, heads: {}, glance: { waiting: [], tickets: [], others: [], mine: [] },
+ *   reviews: [{ repo: 'widgets', pr: 9100, comments: [
+ *     { id: 'c1', severity: 'low', path: 'app/A.php', line: 10, body: 'one', status: 'pending' },
+ *     { id: 'c2', severity: 'low', path: 'app/A.php', line: 20, body: 'two', status: 'posted' },
+ *   ] }],
+ * })
+ * const r = b.reviews[0]
+ * assert.deepEqual(rowVisibility(b, r, r.comments[0]), { state: 'visible', card: 'qa-9100-drafts' })
+ * assert.deepEqual(rowVisibility(b, r, r.comments[1]), { state: 'settled' })
+ * ```
  */
 export function rowVisibility(b: Json, r: Json, c: Json, v: Vis = vis(b)): RowVisibility {
   const held = holders(b, r, String(c.id));
@@ -228,7 +313,18 @@ export function rowVisibility(b: Json, r: Json, c: Json, v: Vis = vis(b)): RowVi
   return { state: 'hidden', card: String(d.id), why: d.superseded_by ? `superseded by ${d.superseded_by}` : t.open ? 'open' : t.why };
 }
 
-/** The one wording of a row's visibility (ab reviews, ab check, the post-write check, the notice card-id refusal). Empty when settled. */
+/**
+ * The one wording of a row's visibility (ab reviews, ab check, the post-write check, the notice card-id refusal). Empty when settled.
+ *
+ * @example
+ * ```ts
+ * import { rowVisibilityLabel } from './review-rows.ts'
+ * assert.equal(rowVisibilityLabel({ state: 'visible', card: 'qa-5-drafts' }), 'visible to Eric on qa-5-drafts')
+ * assert.equal(rowVisibilityLabel({ state: 'held', card: 'qa-5-drafts' }), 'with the bot: his note on qa-5-drafts')
+ * assert.equal(rowVisibilityLabel({ state: 'hidden', card: null, why: 'no card holds it' }), 'pending, NOT visible to Eric (no card holds it)')
+ * assert.equal(rowVisibilityLabel({ state: 'settled' }), '')
+ * ```
+ */
 export function rowVisibilityLabel(v: RowVisibility): string {
   if (v.state === 'visible') return `visible to Eric on ${v.card}`;
   if (v.state === 'held') return `with the bot: his note on ${v.card}`;
@@ -238,7 +334,18 @@ export function rowVisibilityLabel(v: RowVisibility): string {
 
 export type HiddenRow = { repo: string; pr: number; row: string; card: string | null; why: string };
 
-/** Every row on Eric's turn that he cannot see (rowVisibility hidden), on reviews that still ask him (not closed). Empty after hydrateRows by construction. */
+/**
+ * Every row on Eric's turn that he cannot see (rowVisibility hidden), on reviews that still ask him (not closed). Empty after hydrateRows by construction.
+ *
+ * @example
+ * ```ts
+ * import { hiddenPendingRows, hydrateRows } from './review-rows.ts'
+ * const b = { asks: [], details: {}, decisions: [], stamps: {}, heads: {}, glance: { waiting: [], tickets: [], others: [], mine: [] },
+ *   reviews: [{ repo: 'widgets', pr: 9100, comments: [{ id: 'c1', severity: 'low', path: 'app/A.php', line: 10, body: 'one', status: 'pending' }] }] }
+ * assert.deepEqual(hiddenPendingRows(b).map((h) => [h.row, h.why]), [['c1', 'no card holds it']]) // raw: no card yet
+ * assert.deepEqual(hiddenPendingRows(hydrateRows(b)), [])
+ * ```
+ */
 export function hiddenPendingRows(b: Json): HiddenRow[] {
   const v = vis(b);
   const out: HiddenRow[] = [];
@@ -333,7 +440,22 @@ function uniqueNumbers(d: Json) {
   }
 }
 
-/** The Home card of every drafted review that has one, added to board.decisions; each row copied onto the findings that point at it. Idempotent; returns the board. */
+/**
+ * The Home card of every drafted review that has one, added to board.decisions; each row copied onto the findings that point at it.
+ * Also (see the file header): normalizes review repos to short names, hands parked notes back after a bot reply, folds several open
+ * QA cards on one review into the oldest, and derives a qa-<pr>-drafts card for open rows no live card holds. Mutates and returns `b`. Idempotent.
+ *
+ * @example
+ * ```ts
+ * import { hydrateRows } from './review-rows.ts'
+ * const b = hydrateRows({ asks: [], decisions: [], details: {}, glance: {}, reviews: [{ repo: 'ROWSHR/widgets', pr: 7, comments: [
+ *   { id: 'c1', severity: 'low', path: 'app/A.php', line: 3, body: 'Rename this.', status: 'pending' }] }] })
+ * assert.equal(b.reviews[0].repo, 'widgets')
+ * const card = b.decisions.find((d) => d.id === 'qa-7-drafts')
+ * assert.equal(card.post_comments[0].review, 'c1')
+ * assert.equal(card.post_comments[0].body, 'Rename this.') // the row's fields, copied onto the finding
+ * ```
+ */
 export function hydrateRows(b: Json): Json {
   normalizeReviews(b);
   const thread = (k: string) => b.details?.[k]?.thread;
@@ -545,6 +667,21 @@ export function storeRows(b: Json, onSuppressed?: (s: { repo: string; pr: number
  * becomes that review's `card`, its answers and notes already live on the rows. Safe to rerun.
  * migrated: cards moved now; done: reviews whose card was already on the record; skipped: cards left in board.decisions
  * (no drafted review for the PR, or superseded history that is not on the record); dropped: superseded cards the record already has. Call on a hydrated board.
+ * linked: "repo#pr:rowId" for each inline finding storeRows linked to a row. Re-hydrates `b` before returning.
+ *
+ * @example
+ * ```ts
+ * import { hydrateRows, migrateCards } from './review-rows.ts'
+ * const b = hydrateRows({ asks: [], details: {}, stamps: {}, heads: {}, glance: { waiting: [], tickets: [], others: [], mine: [] },
+ *   reviews: [{ repo: 'widgets', pr: 7, comments: [{ id: 'c1', severity: 'low', path: 'app/A.php', line: 3, body: 'x', status: 'pending' }] }],
+ *   decisions: [{ id: 'qa-7-old', raised_by: 'QA', title: 'Review comments', question: 'Which #7 review comments should be posted inline on GitHub?',
+ *     options: [], group: 'pr:widgets/7', created_at: '2026-12-01T10:00:00.000Z',
+ *     post_comments: [{ label: '#1 c1', n: 1, severity: 'low', path: 'app/A.php', line: 3, body: 'x', status: 'pending' }] }] })
+ * const r = migrateCards(b)
+ * assert.equal(r.migrated, 1)
+ * assert.equal(b.reviews[0].card.id, 'qa-7-old')
+ * assert.deepEqual(migrateCards(b).migrated, 0) // safe to rerun
+ * ```
  */
 export function migrateCards(b: Json): { migrated: number; skipped: number; done: number; dropped: number; linked: string[] } {
   const withCard = () => (Array.isArray(b.reviews) ? b.reviews : []).filter((r: Json) => r?.card).length;
@@ -561,7 +698,20 @@ const anchorKey = (r: Json | undefined) => `${r?.path ?? ''}\u0000${r?.line ?? '
 /**
  * A comment whose post failed and whose anchor (path, line, start_line) then moved was re-anchored by its bot: his Post still stands, so it is queued
  * again (auto_post posting, due now) with his answer kept, never put back on his turn. Returns true only then.
- * Not for a post that succeeded or is still in flight, and not when the anchor did not move.
+ * Not for a post that succeeded or is still in flight, and not when the anchor did not move. A row hidden for changed code
+ * (prev.code_changed) that comes back at a newer head counts as moved even on the same lines. Mutates `next` only.
+ *
+ * @example
+ * ```ts
+ * import { clearFailedPostOnReanchor } from './review-rows.ts'
+ * const at = '2026-12-01T12:00:00.000Z'
+ * const prev = { path: 'app/A.php', line: 10, answered: { at, action: 'post' }, auto_post: { state: 'failed', for: at } }
+ * const moved = { path: 'app/A.php', line: 12 }
+ * assert.equal(clearFailedPostOnReanchor(prev, moved), true)
+ * assert.equal(moved.auto_post.state, 'posting')
+ * assert.equal(moved.answered.at, at)
+ * assert.equal(clearFailedPostOnReanchor(prev, { path: 'app/A.php', line: 10 }), false) // same anchor
+ * ```
  */
 export function clearFailedPostOnReanchor(prev: Json | undefined, next: Json): boolean {
   // A hidden comment (code_changed) re-raised at a newer head counts as moved even when its lines are the same.
@@ -610,7 +760,18 @@ export function markAnswered(b: Json, p: Json): boolean {
 /**
  * One-time backfill for rows stored before answers were kept on the row: his latest Post / Don't post (card or Reviews
  * tab) on a still-open row, after its last rewrite, becomes the row's answered. A later note wins over an older tap.
- * Call on a hydrated board; returns "repo#pr:id" for each row it closed.
+ * Call on a hydrated board; returns "repo#pr:id" for each row it closed. It sets `answered` only: status is left for the poster
+ * (Post) or stays as it was (Don't post).
+ *
+ * @example
+ * ```ts
+ * import { backfillAnswers } from './review-rows.ts'
+ * const b = { decisions: [], reviews: [{ repo: 'widgets', pr: 7, comments: [{ id: 'c1', status: 'pending' }] }],
+ *   asks: [{ id: 'widgets#7:c1:post:1', kind: 'review', ref: 'widgets#7:c1', at: '2026-12-01T00:00:00Z' }] }
+ * assert.deepEqual(backfillAnswers(b), ['widgets#7:c1'])
+ * assert.deepEqual(b.reviews[0].comments[0].answered, { at: '2026-12-01T00:00:00Z', action: 'post' })
+ * assert.deepEqual(backfillAnswers(b), []) // already answered
+ * ```
  */
 export function backfillAnswers(b: Json): string[] {
   const asks: Json[] = (Array.isArray(b.asks) ? b.asks : []).filter((a: Json) => a?.kind === 'review' && typeof a.ref === 'string' && typeof a.at === 'string');

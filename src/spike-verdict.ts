@@ -67,7 +67,10 @@ export function parseSpikeVerdict(v: unknown): Parsed<SpikeVerdict> {
   return { ok: true, value: { resource: v.resource as SpikeVerdict['resource'], alert_at: new Date(v.alert_at).toISOString(), value: v.value as number, verdict: v.verdict as SpikeVerdict['verdict'], cleared_after_s: v.cleared_after_s as number | null, top_procs, cause: v.cause.toLowerCase(), action: v.action as SpikeVerdict['action'], note } };
 }
 
-/** Upsert one verdict, keyed (resource, alert_at). Returns true when it was new. */
+/**
+ * Upsert one verdict, keyed (resource, alert_at). Returns true when it was new.
+ * @no-example writes spike_verdicts, covered by test/spike-verdict.test.ts
+ */
 export function saveSpikeVerdict(db: DatabaseSync, r: SpikeVerdict, bot: string | null, at = new Date().toISOString()): boolean {
   const isNew = !db.prepare('SELECT 1 FROM spike_verdicts WHERE resource = ? AND alert_at = ?').get(r.resource, r.alert_at);
   db.prepare(`INSERT INTO spike_verdicts (created_at, bot, resource, alert_at, value, verdict, cleared_after_s, cause, action, note, top_procs_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

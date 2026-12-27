@@ -646,7 +646,9 @@ const HEADERS: Record<string, string[]> = {
 };
 
 /** Import the dashboard's usage CSV export. Columns are matched by header name; rows already present (same call
- * from the API, or an earlier import) are skipped. value_kind provider_reported, origin csv. Never throws. */
+ * from the API, or an earlier import) are skipped. value_kind provider_reported, origin csv. Never throws.
+ * @no-example reads a CSV file and writes the telemetry DB (deps.db, else the configured one), covered by test/usage-collector.test.ts
+ */
 export function importCsv(file: string, deps: CollectorDeps = {}): { rows: number; inserted: number; duplicates: number; skipped: number; error?: string } {
   const out = { rows: 0, inserted: 0, duplicates: 0, skipped: 0 } as { rows: number; inserted: number; duplicates: number; skipped: number; error?: string };
   const started = Date.now();
@@ -738,7 +740,10 @@ function lockFile(): string {
   return join(dirname(telemetryDbPath()), 'usage-collect.lock');
 }
 
-/** One collector pass at a time across processes (O_EXCL lock file; stale after 30 min or a dead pid). */
+/**
+ * One collector pass at a time across processes (O_EXCL lock file; stale after 30 min or a dead pid).
+ * @no-example creates a lock file next to the telemetry DB
+ */
 export function withLock<T>(fn: () => Promise<T>): Promise<T | null> {
   const p = lockFile();
   try {
@@ -909,7 +914,11 @@ export async function runPass(what: { quota?: boolean; detail?: boolean; due?: b
   return out;
 }
 
-/** Collector health for reports and GET /api/telemetry/health (read-only). */
+/**
+ * Collector health for reports and GET /api/telemetry/health (read-only): auth_expired, per-endpoint state, last run per job, and the
+ * non-ok runs of the last 24 hours by endpoint and outcome.
+ * @no-example needs the telemetry DB's collector tables, covered by test/usage-collector.test.ts
+ */
 export function collectorHealth(db: DatabaseSync): Record<string, unknown> {
   const states = db.prepare('SELECT endpoint, last_attempt_at, last_success_at, last_error, consecutive_failures, coverage_start, coverage_end, extra FROM collector_state WHERE collector = ? ORDER BY endpoint').all(COLLECTOR) as any[];
   const auth = states.find((s) => s.endpoint === 'auth');

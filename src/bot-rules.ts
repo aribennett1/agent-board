@@ -32,7 +32,17 @@ const setup = [...SETUP_GROUPS].join(' or ');
 const kinds = ITEM_KEY_KINDS.map((k) => `\`${k}:…\``).join(', ');
 const idShape = 'lowercase kebab, 3–81 characters (`' + String(ID_RE) + '`)';
 
-/** The markdown body of docs/BOT-RULES.md, including the trailing newline. */
+/**
+ * The markdown body of docs/BOT-RULES.md, including the trailing newline.
+ *
+ * @example
+ * ```ts
+ * import { rulesMarkdown } from './bot-rules.ts'
+ * const md = rulesMarkdown()
+ * assert.ok(md.startsWith('# Board rules for bots\n'))
+ * assert.ok(md.endsWith('\n'))
+ * ```
+ */
 export function rulesMarkdown(): string {
   return `# Board rules for bots
 

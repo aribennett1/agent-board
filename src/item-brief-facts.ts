@@ -54,7 +54,11 @@ function checkDetail(detail: string | null): { check?: string; run?: string } {
   try { const d = JSON.parse(detail ?? '{}') as Json; return { ...(d.check ? { check: String(d.check) } : {}), ...(d.run ? { run: String(d.run) } : {}) }; } catch { return {}; }
 }
 
-/** Everything renderBrief prints for one item. board: the board document; card: the item's card when it is a card (from the board or the archive). */
+/**
+ * Everything renderBrief prints for one item. board: the board document; card: the item's card when it is a card (from the board or the archive).
+ * A card tied to a PR also gets that PR's facts and handoff notes.
+ * @no-example reads the feed, work ledger and handoff notes from the board DB, and lists changed files with git unless deps.files is given
+ */
 export function gatherBrief(db: DatabaseSync, item: BriefItem, bot: string, board: Json, card: Json | null, deps: BriefDeps): BriefFacts {
   const feed = feedPrs(db);
   let prRef: { repo: string; number: number } | null = item.kind === 'pr' ? { repo: item.repo, number: item.number } : null;
@@ -102,5 +106,14 @@ export function gatherBrief(db: DatabaseSync, item: BriefItem, bot: string, boar
   };
 }
 
-/** A card's own text for its brief, cut at max with the command that prints it whole. */
+/**
+ * A card's own text for its brief, cut at max (default 3000, newlines kept) with the command that prints it whole.
+ *
+ * @example
+ * ```ts
+ * import { clipCardText } from './item-brief-facts.ts'
+ * assert.equal(clipCardText('Merge it?', 'qa-x', 'QA'), 'Merge it?')
+ * assert.match(clipCardText('word '.repeat(10), 'qa-x', 'QA', 20), /…\n\(cut; whole card: ab context --bot QA --card qa-x\)$/)
+ * ```
+ */
 export const clipCardText = (text: string, id: string, bot: string, max = 3000): string => (text.length <= max ? text : clipKeepLines(text, max) + '\n(cut; whole card: ab context --bot ' + bot + ' --card ' + id + ')');

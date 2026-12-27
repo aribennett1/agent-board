@@ -9,7 +9,17 @@ type Json = Record<string, any>;
 
 const text = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
 
-/** The finding number on a per-comment review card: its n, else #N in the label, else its place in the list. */
+/**
+ * The finding number on a per-comment review card: its n (a positive integer), else #N in the label, else its 1-based place in the list (`index` + 1).
+ *
+ * @example
+ * ```ts
+ * import { findingNumber } from './finding-notes.ts'
+ * assert.equal(findingNumber({ n: 3 }, 0), 3)
+ * assert.equal(findingNumber({ label: '#2 c5' }, 0), 2)
+ * assert.equal(findingNumber({}, 4), 5)
+ * ```
+ */
 export function findingNumber(c: Json, index: number): number | null {
   if (Number.isInteger(c.n) && c.n > 0) return c.n;
   const m = /#(\d+)\b/.exec(String(c.label ?? ''));
@@ -38,7 +48,20 @@ export function markNotePending(board: Json, p: Json): boolean {
 /**
  * The bot's update of a draft. `next` comes from the bot and never carries pending_bot itself; a comment whose body is
  * unchanged keeps the parked note, a rewritten one drops it (and on a card, revision_at marks the rewrite so older notes
- * no longer count). keyOf gives the same key for the same finding in both lists.
+ * no longer count). keyOf gives the same key for the same finding in both lists. With `stampRewrite`, a rewritten finding gets
+ * revision_at = `now`; without it a rewrite keeps no stamp. Mutates `next` (carryItem).
+ *
+ * @example
+ * ```ts
+ * import { carryPendingBot } from './finding-notes.ts'
+ * const note = { at: '2026-12-01T00:00:00Z', note: 'shorter' }
+ * const prev = [{ n: 1, body: 'a', pending_bot: note }, { n: 2, body: 'b', pending_bot: note }]
+ * const next = [{ n: 1, body: 'a' }, { n: 2, body: 'b, rewritten' }]
+ * carryPendingBot(prev, next, (c) => c.n, new Date('2026-12-02T00:00:00Z'), true)
+ * assert.equal(next[0].pending_bot.note, 'shorter') // unchanged body keeps the note
+ * assert.equal(next[1].pending_bot, undefined)
+ * assert.equal(next[1].revision_at, '2026-12-02T00:00:00.000Z')
+ * ```
  */
 export function carryPendingBot(prev: Json[] | undefined, next: Json[], keyOf: (c: Json, i: number) => unknown, now: Date = new Date(), stampRewrite = false): void {
   next.forEach((c, i) => {
@@ -49,7 +72,20 @@ export function carryPendingBot(prev: Json[] | undefined, next: Json[], keyOf: (
 
 const sortAt = (a: Json, b: Json) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0);
 
-/** Parks every open finding whose latest word from him is a note (older boards never stored the state). Returns "card:n" / "repo#pr:id" labels. */
+/**
+ * Parks every open finding whose latest word from him is a note (older boards never stored the state). Returns "<card id>:<n>" / "<repo>#<pr>:<id>" labels.
+ * Skips answered cards, a card with a "<id>:all:" ask, a finding already parked, and a note the bot already replied to on that item's thread.
+ * The note text is the ask text after its first ": ". Mutates `board`.
+ *
+ * @example
+ * ```ts
+ * import { healNotes } from './finding-notes.ts'
+ * const f = { n: 1, body: 'x' }
+ * const board = { decisions: [{ id: 'qa-7', post_comments: [f] }], asks: [{ id: 'qa-7:1:note:1', kind: 'review', text: 'Finding 1: shorter please', at: '2026-12-01T00:00:00Z' }] }
+ * assert.deepEqual(healNotes(board), ['qa-7:1'])
+ * assert.deepEqual(f.pending_bot, { at: '2026-12-01T00:00:00.000Z', note: 'shorter please' })
+ * ```
+ */
 export function healNotes(board: Json): string[] {
   const asks: Json[] = (Array.isArray(board.asks) ? board.asks : []).filter((a: Json) => a.kind === 'review' && typeof a.id === 'string').sort(sortAt);
   const parked: string[] = [];

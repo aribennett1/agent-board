@@ -38,6 +38,13 @@ export function flagSet(argv: string[]): string[] {
 /**
  * Byte count per section of a text report whose sections start with an upper-case header line ("OPEN CARDS (3)").
  * Returns parallel arrays (telemetry meta keeps arrays of primitives only), at most 20 sections; the rest is '(other)'.
+ * Lines before the first header count as '(header)'. Each line counts its UTF-8 bytes plus one for the newline.
+ *
+ * @example
+ * ```ts
+ * import { sectionBytes } from './telemetry-exec.ts'
+ * assert.deepEqual(sectionBytes('ab context\nOPEN CARDS (1)\n• d1\nASKS:\n  none'), { names: ['(header)', 'OPEN CARDS', 'ASKS'], bytes: [11, 22, 13] })
+ * ```
  */
 export function sectionBytes(text: string): { names: string[]; bytes: number[] } {
   const names: string[] = ['(header)'];
@@ -53,7 +60,17 @@ export function sectionBytes(text: string): { names: string[]; bytes: number[] }
   return { names, bytes };
 }
 
-/** Bytes of `ab context` card blocks (a `• id [... closed]` line and its indented lines), split open vs closed. */
+/**
+ * Bytes of `ab context` card blocks (a `• id [... closed]` line and its indented lines), split open vs closed. A card is closed when its
+ * bullet line has ", closed]"; a block ends at the next bullet or an upper-case section header. Any "• " line counts as a card, so the
+ * "• " ask lines under ERIC'S LATEST MESSAGES are counted as open cards too.
+ *
+ * @example
+ * ```ts
+ * import { cardBlockBytes } from './telemetry-exec.ts'
+ * assert.deepEqual(cardBlockBytes('OPEN\n• d1 [QA]\n  ask\n• d2 [QA, closed]\n  why\nASKS\n  none'), { open_cards: 1, open_card_bytes: 18, closed_cards: 1, closed_card_bytes: 26 })
+ * ```
+ */
 export function cardBlockBytes(text: string): { open_cards: number; open_card_bytes: number; closed_cards: number; closed_card_bytes: number } {
   const r = { open_cards: 0, open_card_bytes: 0, closed_cards: 0, closed_card_bytes: 0 };
   let closed: boolean | null = null;

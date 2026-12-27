@@ -42,7 +42,10 @@ export function readGithubWrites(file = githubWritesFile()): GithubWrites {
   return { on: (vals.GITHUB_WRITES ?? 'on').toLowerCase() === 'on', allow, file };
 }
 
-/** Set GITHUB_WRITES, keeping the exceptions and comments; atomic (temp file + rename). One activity line says who flipped it and why. */
+/**
+ * Set GITHUB_WRITES, keeping the exceptions and comments; atomic (temp file + rename). One activity line says who flipped it and why (only when `db` is given).
+ * @no-example rewrites the GitHub writes env file
+ */
 export function setGithubWrites(db: DatabaseSync | null, on: boolean, o: { by: string; said?: string | null; at?: string; file?: string }): GithubWrites {
   const file = o.file ?? githubWritesFile();
   let text = '';
@@ -109,7 +112,10 @@ export function syncNotReadyAccess(db: DatabaseSync, file = githubWritesFile(), 
   return removed;
 }
 
-/** What the board chip and GET /api/github-writes show. */
+/**
+ * What the board chip and GET /api/github-writes show: the switch and its exceptions (read from `file`) plus the count of held writes in `db`.
+ * @no-example reads the GitHub writes env file from disk
+ */
 export function githubWritesView(db: DatabaseSync, file = githubWritesFile()): GithubWrites & { held: number } {
   return { ...readGithubWrites(file), held: heldCount(db) };
 }

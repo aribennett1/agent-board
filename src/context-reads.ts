@@ -22,17 +22,47 @@ export const readArgsHash = (args: readonly string[]): string =>
 /** A short stable id of a text (help, rules, schema). */
 export const textHash = (text: string): string => 'h' + createHash('sha256').update(text).digest('hex').slice(0, 10);
 
-/** ab context's memo key: the calling bot, across its turns. */
+/**
+ * ab context's memo key: the calling bot, across its turns.
+ *
+ * @example
+ * ```ts
+ * import { botMemoKey } from './context-reads.ts'
+ * assert.equal(botMemoKey('QA'), 'bot:QA')
+ * ```
+ */
 export const botMemoKey = (bot: string): string => `bot:${bot}`;
 
 /**
  * A bot's session, as the Grok Bot runtime gives every command a bot runs: its conversation (CURSOR_CONVERSATION_ID), else its turn
  * (CURSOR_REQUEST_ID). Null outside a bot run (Eric or a script in a shell), which always gets the full text.
+ *
+ * @example
+ * ```ts
+ * import { sessionOf } from './context-reads.ts'
+ * assert.equal(sessionOf({ CURSOR_CONVERSATION_ID: ' c1 ', CURSOR_REQUEST_ID: 'r1' }), 'c1')
+ * assert.equal(sessionOf({ CURSOR_REQUEST_ID: 'r1' }), 'r1')
+ * assert.equal(sessionOf({}), null)
+ * ```
  */
 export const sessionOf = (env: Record<string, string | undefined> = process.env): string | null =>
   env.CURSOR_CONVERSATION_ID?.trim() || env.CURSOR_REQUEST_ID?.trim() || null;
 
-/** The rev this memo key was last given for the same read, or null. */
+/**
+ * The rev this memo key was last given for the same read, or null (also null without a key, or when the context_reads table is missing).
+ *
+ * @example
+ * ```ts
+ * import { DatabaseSync } from 'node:sqlite'
+ * import { priorRead } from './context-reads.ts'
+ * const db = new DatabaseSync(':memory:')
+ * assert.equal(priorRead(db, 'bot:QA', 'abc'), null) // no table yet: never throws
+ * db.exec('CREATE TABLE context_reads (invocation_id TEXT, args_sha256 TEXT, rev TEXT, at TEXT, bot TEXT, session_id TEXT, PRIMARY KEY (invocation_id, args_sha256))')
+ * db.prepare('INSERT INTO context_reads (invocation_id, args_sha256, rev, at) VALUES (?, ?, ?, ?)').run('bot:QA', 'abc', 'r1', '2026-12-01T00:00:00.000Z')
+ * assert.equal(priorRead(db, 'bot:QA', 'abc'), 'r1')
+ * assert.equal(priorRead(db, 'bot:QA', 'other'), null)
+ * ```
+ */
 export function priorRead(db: DatabaseSync, key: string | null | undefined, argsSha: string): string | null {
   if (!key) return null;
   try { return (db.prepare('SELECT rev FROM context_reads WHERE invocation_id = ? AND args_sha256 = ?').get(key, argsSha) as { rev: string } | undefined)?.rev ?? null; } catch { return null; }
@@ -74,6 +104,22 @@ export function sessionBot(db: DatabaseSync, session: string | null): string | n
 /**
  * help / rules / schema: the full text on the first read in a session, then "<what>: unchanged (<hash>)" while the text stays the same.
  * Every call is recorded with its bot (the caller's own, else the one its session named). --fresh (fresh) prints it in full again.
+ * Without a session nothing is remembered and the full text always comes back. Writes context_reads in `db`.
+ *
+ * @example
+ * ```ts
+ * import { DatabaseSync } from 'node:sqlite'
+ * import { onceInSession } from './context-reads.ts'
+ * const db = new DatabaseSync(':memory:')
+ * db.exec('CREATE TABLE context_reads (invocation_id TEXT, args_sha256 TEXT, rev TEXT, at TEXT, bot TEXT, session_id TEXT, PRIMARY KEY (invocation_id, args_sha256))')
+ * const o = { what: 'ab help say', text: 'Usage: ab say ...', fresh: false, bot: 'QA', session: 's1', at: '2026-12-01T00:00:00.000Z' }
+ * assert.equal(onceInSession(db, o).out, 'Usage: ab say ...')
+ * const again = onceInSession(db, o)
+ * assert.equal(again.unchanged, true)
+ * assert.match(again.out, /^ab help say: unchanged \(h[0-9a-f]{10}\)\./)
+ * assert.equal(onceInSession(db, { ...o, fresh: true }).out, 'Usage: ab say ...')
+ * assert.equal(onceInSession(db, { ...o, session: null }).unchanged, false)
+ * ```
  */
 export function onceInSession(db: DatabaseSync, o: { what: string; text: string; fresh: boolean; bot: string | null; session: string | null; at?: string }):
   { out: string; unchanged: boolean; hash: string; bot: string | null } {
@@ -127,6 +173,24 @@ export type DeltaRead = { out: string; mode: 'full' | 'unchanged' | 'delta'; ver
 /**
  * A repeatable read with versions. key: who it is for (bot:<name> plus the item, so two bots never share versions); what: the read ("ab brief rows-backend#2446").
  * since: the version the caller holds (--since). session: the caller's session, for the unchanged line.
+ * Modes: full (text plus a version footer), unchanged (since is the current version, or the same session already got it), delta (only the
+ * changed lines since `since`, when that snapshot is kept and the change is at most 60% of the text). Keeps the newest 5 versions per key and
+ * read, for 2 days. Writes context_snapshots (created if missing) and context_reads in `db`.
+ *
+ * @example
+ * ```ts
+ * import { DatabaseSync } from 'node:sqlite'
+ * import { versionedRead } from './context-reads.ts'
+ * const db = new DatabaseSync(':memory:')
+ * db.exec('CREATE TABLE context_reads (invocation_id TEXT, args_sha256 TEXT, rev TEXT, at TEXT, bot TEXT, session_id TEXT, PRIMARY KEY (invocation_id, args_sha256))')
+ * const base = { key: 'bot:QA:widgets#7', what: 'ab brief widgets#7', at: '2026-12-01T00:00:00.000Z' }
+ * const v1 = versionedRead(db, { ...base, text: 'PR widgets#7\nCI: green\nReview: pending\nOwner: QA\nNext: review' })
+ * assert.equal(v1.mode, 'full')
+ * assert.equal(versionedRead(db, { ...base, text: 'PR widgets#7\nCI: green\nReview: pending\nOwner: QA\nNext: review', since: v1.version }).mode, 'unchanged')
+ * const v2 = versionedRead(db, { ...base, text: 'PR widgets#7\nCI: red\nReview: pending\nOwner: QA\nNext: review', since: v1.version })
+ * assert.equal(v2.mode, 'delta')
+ * assert.match(v2.out, /^- CI: green\n\+ CI: red$/m)
+ * ```
  */
 export function versionedRead(db: DatabaseSync, o: { key: string; what: string; text: string; fresh?: boolean; since?: string | null; session?: string | null; bot?: string | null; at?: string }): DeltaRead {
   const at = o.at ?? new Date().toISOString();

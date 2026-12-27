@@ -114,7 +114,10 @@ function planNote(d: Json, ticket: string, intake: Json): string {
 
 export type RouteResult = { ticket: string; intake: string; auth_id: string; handoff_id: number; qa_wake: 'delivered' | 'failed' };
 
-/** Records approval, stores the plan note, wakes QA, logs one activity line. The card itself is never written to the board. */
+/**
+ * Records approval, stores the plan note, wakes QA, logs one activity line. The card itself is never written to the board.
+ * @no-example grants an authorization, writes a handoff note and wakes QA over its webhook
+ */
 export async function autoRoutePlanToQa(db: DatabaseSync, d: Json, c: Extract<RouteCheck, { route: true }>, o: { envFile?: string } = {}): Promise<RouteResult> {
   const at = new Date().toISOString();
   const a = c.intake.answer ?? {};

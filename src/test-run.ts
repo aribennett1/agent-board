@@ -5,6 +5,14 @@ import { resolve } from 'node:path';
  * Dec 17 2026: cancelled-ci-runs.test.ts left out its grokSend stub, so escalateInfra fell back to Grok Bot's real webhook from the repo .env
  * and every npm test woke the real Grok Bot about rows-backend#61 "test" (run 888). Eric, 2:18 PM ET, card eggbot-bots-test-wake-isolation:
  * "Yes, isolate tests and drop non-feed infra events".
+ *
+ * @example
+ * ```ts
+ * import { isTestRun } from './test-run.ts'
+ * assert.equal(isTestRun({ NODE_ENV: 'test' }), true)
+ * assert.equal(isTestRun({ NODE_TEST_CONTEXT: 'child-v8' }), true)
+ * assert.equal(isTestRun({}), false)
+ * ```
  */
 export const isTestRun = (env: NodeJS.ProcessEnv = process.env): boolean => env.NODE_ENV === 'test' || !!(env.NODE_TEST_CONTEXT || env.VITEST);
 

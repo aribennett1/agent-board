@@ -51,6 +51,21 @@ const UNDO_PASS_OPTIONS = (sha: string, n: number): BuildOption[] => [
 /**
  * The flagged hunks of a `revert-check --json` report, for an undo-pass card. The report must be for this exact commit (head_oid),
  * so the card can only name hunks the check really flagged on it. A file flagged as a whole (no hunks) is one entry, lines "whole file".
+ * Either sha may be a prefix of the other (case-insensitive). An error when the report is for another commit or flags nothing.
+ *
+ * @example
+ * ```ts
+ * import { undoHunksOf } from './card-builders.ts'
+ * const report = { head_oid: 'abcdef1234567890', files: [
+ *   { path: 'app/A.php', hunks: [{ old_start: 10, old_count: 2, new_start: 10, new_count: 0, sample_lines: ['- $x = 1;'] }] },
+ *   { path: 'app/B.php' },
+ * ] }
+ * assert.deepEqual(undoHunksOf(report, 'abcdef1'), { hunks: [
+ *   { path: 'app/A.php', lines: '-10,2 +10,0', sample_lines: ['- $x = 1;'] },
+ *   { path: 'app/B.php', lines: 'whole file', sample_lines: [] },
+ * ] })
+ * assert.match(undoHunksOf(report, '1234567').error, /^the revert-check report is for abcdef123, not 1234567/)
+ * ```
  */
 export function undoHunksOf(report: Json, sha: string): { hunks: UndoHunk[] } | { error: string } {
   const head = String(report?.head_oid ?? '');
@@ -86,7 +101,19 @@ export function cardId(kind: BuildKind, r: Records): string {
   return id.slice(0, 81).replace(/-+$/, '');
 }
 
-/** The Slack draft card: one shape for `ab slack-draft` flags and `ab build slack`. */
+/**
+ * The Slack draft card: one shape for `ab slack-draft` flags and `ab build slack`. The slack object goes through normalizeSlack (SLACK_PREFIX added);
+ * title defaults to "Slack message to <channel>", priority to medium. Does not validate (ab raise's lint does).
+ *
+ * @example
+ * ```ts
+ * import { slackDraftCard } from './card-builders.ts'
+ * const d = slackDraftCard({ id: 'planner-rows-1-slack', bot: 'Planner', why: 'Product owns the retry count.', group: 'ticket:ROWS-1', card_ref: 'ROWS-1',
+ *   slack: { channel_id: 'C0123456789', channel: '#product', text: 'How many retries?' } })
+ * assert.deepEqual([d.kind, d.title, d.question, d.priority], ['slack_draft', 'Slack message to #product', 'Send this message to #product?', 'medium'])
+ * assert.ok(d.slack.text.endsWith('How many retries?'))
+ * ```
+ */
 export function slackDraftCard(o: { id: string; bot: string; why: string; group: string; card_ref: string; title?: string; priority?: string; slack: Json }): Json {
   const slack = normalizeSlack(o.slack as any);
   const name = slack.channel;
@@ -255,6 +282,15 @@ export const exampleOf = (kind: BuildKind) => buildCard(kind, EXAMPLES[kind].pro
 /**
  * The card contract ("docblock") printed by `ab brief <item> --bot <name>` and `ab schema`, so a bot sees the exact limits right before it
  * raises a card without running `ab rules --full` (Eric, Dec 21 2026: bots should follow the rules deterministically, and it should not be hard).
+ * Returns the lines; the limits come from the raise validator's constants.
+ *
+ * @example
+ * ```ts
+ * import { cardContract } from './card-builders.ts'
+ * const lines = cardContract()
+ * assert.equal(lines[0], 'CARD CONTRACT (the raise rules, checked the same way by ab build and ab raise)')
+ * assert.match(lines[1], /^  title: \d+ characters or fewer$/)
+ * ```
  */
 export const cardContract = (): string[] => [
   'CARD CONTRACT (the raise rules, checked the same way by ab build and ab raise)',
@@ -267,7 +303,19 @@ export const cardContract = (): string[] => [
   '  a card id is never blocked: fix the listed errors and raise it again; only the exact same refused payload is refused again (identical_resubmit)',
 ];
 
-/** `ab schema [kind]` as data: the limits from the validator's constants, the prose the bot writes, and a built example that passes lint. */
+/**
+ * `ab schema [kind]` as data: the limits from the validator's constants, the prose the bot writes, and a built example that passes lint.
+ * Keys: limits, required, exit_codes, refusals, kinds (one entry per BUILD_KINDS kind, or only `kind`).
+ *
+ * @example
+ * ```ts
+ * import { cardSchema } from './card-builders.ts'
+ * const s = cardSchema('slack')
+ * assert.deepEqual(Object.keys(s.kinds), ['slack'])
+ * assert.equal(s.kinds.slack.example.card.kind, 'slack_draft')
+ * assert.ok(s.required.includes('raised_by'))
+ * ```
+ */
 export function cardSchema(kind?: BuildKind): Json {
   const limits = {
     title: 'one line, ' + TITLE_MAX + ' characters or fewer, at least two plain words besides ids',

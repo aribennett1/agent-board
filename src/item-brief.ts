@@ -34,7 +34,19 @@ export function briefItemOfKey(key: string): string | null {
   return card && ID_RE.test(card[1]) ? card[1] : null;
 }
 
-/** "2095", "#2095", "rows-backend#2095", a PR link, a PR-scoped wake key, "decision:<id>" or a bare card id. defaultRepo names the repo of a bare number. */
+/**
+ * "2095", "#2095", "rows-backend#2095", a PR link, a PR-scoped wake key, "decision:<id>" or a bare card id. defaultRepo names the repo of a bare number.
+ * Null for blank text, text with whitespace, or anything that is none of those.
+ *
+ * @example
+ * ```ts
+ * import { parseBriefItem } from './item-brief.ts'
+ * assert.deepEqual(parseBriefItem('#2095', 'rows-backend'), { kind: 'pr', repo: 'rows-backend', number: 2095 })
+ * assert.deepEqual(parseBriefItem('pr:rows-backend/2095', 'x'), { kind: 'pr', repo: 'rows-backend', number: 2095 })
+ * assert.deepEqual(parseBriefItem('decision:engineer-pr-2095-merge', 'x'), { kind: 'card', id: 'engineer-pr-2095-merge' })
+ * assert.equal(parseBriefItem('two words', 'x'), null)
+ * ```
+ */
 export function parseBriefItem(raw: string, defaultRepo: string): BriefItem | null {
   const s = String(raw ?? '').trim();
   if (!s || /\s/.test(s)) return null;
@@ -47,9 +59,27 @@ export function parseBriefItem(raw: string, defaultRepo: string): BriefItem | nu
   return ID_RE.test(s) ? { kind: 'card', id: s } : null;
 }
 
-/** The key notes are stored under: "<repo>#<n>" for a PR, "decision:<id>" for a card. */
+/**
+ * The key notes are stored under: "<repo>#<n>" for a PR (repo lower-cased), "decision:<id>" for a card.
+ *
+ * @example
+ * ```ts
+ * import { briefKey } from './item-brief.ts'
+ * assert.equal(briefKey({ kind: 'pr', repo: 'Rows-Backend', number: 12 }), 'rows-backend#12')
+ * assert.equal(briefKey({ kind: 'card', id: 'qa-pr-12-tests' }), 'decision:qa-pr-12-tests')
+ * ```
+ */
 export const briefKey = (i: BriefItem): string => (i.kind === 'pr' ? i.repo.toLowerCase() + '#' + i.number : 'decision:' + i.id);
-/** How the item is written in a command. */
+/**
+ * How the item is written in a command: "<repo>#<n>" (repo lower-cased) for a PR, the bare id for a card.
+ *
+ * @example
+ * ```ts
+ * import { itemArg } from './item-brief.ts'
+ * assert.equal(itemArg({ kind: 'pr', repo: 'rows-backend', number: 12 }), 'rows-backend#12')
+ * assert.equal(itemArg({ kind: 'card', id: 'qa-pr-12-tests' }), 'qa-pr-12-tests')
+ * ```
+ */
 export const itemArg = (i: BriefItem): string => (i.kind === 'pr' ? i.repo.toLowerCase() + '#' + i.number : i.id);
 
 const botArg = (bot: string): string => (/^[\w-]+$/.test(bot) ? bot : JSON.stringify(bot));
@@ -70,7 +100,18 @@ export function wakeBriefLines(keys: string[], bot: string | null | undefined): 
 
 export type HandoffNote = { id: number; item: string; bot: string; note: string; head_sha: string | null; at: string };
 
-/** Why a note is refused, or null. */
+/**
+ * Why a note is refused, or null. Refused only when blank or over HANDOFF_MAX characters after trimming
+ * (bin/ab.mjs stores a blank handoff with fallbackHandoffNote instead of refusing it).
+ *
+ * @example
+ * ```ts
+ * import { handoffNoteError } from './item-brief.ts'
+ * assert.equal(handoffNoteError('Pushed abc1234; CI pending.'), null)
+ * assert.match(handoffNoteError('  '), /^the note is empty/)
+ * assert.match(handoffNoteError('x'.repeat(1501)), /^the note is 1501 characters; the limit is 1500/)
+ * ```
+ */
 export function handoffNoteError(note: string): string | null {
   const t = note.trim();
   if (!t) return 'the note is empty: pass --note "what was done, what is left"';
@@ -86,6 +127,21 @@ export const HANDOFF_REUSED_MARK = '(auto: reused last message) ';
  * A blank handoff is not refused (Eric, Dec 17 2026 12:25 AM ET, card grok-bots-handoff-empty-note: "Sure, make it easier to send"; Engineer sent
  * it blank three times, Dec 15 to Dec 16 11:50 PM ET, and each refusal woke a triage run). The bot's newest board message stands in for the note:
  * its newest reply on the item's thread or ab say line about the item, else its newest anywhere. Null when it has written nothing.
+ * Reads thread replies in `details`, the bot's ab say lines (activity_log) and its notices (ui_notifications); the bot name is matched case-insensitively.
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { lastBotMessage } from './item-brief.ts'
+ * const db = open(':memory:')
+ * const details = {
+ *   'pr:rows-backend/12': { thread: [{ from: 'bot', bot: 'Engineer', text: 'Pushed abc1234.', at: '2026-12-01T10:00:00Z' }] },
+ *   'pr:rows-backend/13': { thread: [{ from: 'bot', bot: 'Engineer', text: 'Other PR.', at: '2026-12-02T10:00:00Z' }] },
+ * }
+ * assert.deepEqual(lastBotMessage(db, details, { kind: 'pr', repo: 'rows-backend', number: 12 }, 'engineer'), { text: 'Pushed abc1234.', at: '2026-12-01T10:00:00Z', on_item: true })
+ * assert.equal(lastBotMessage(db, details, { kind: 'pr', repo: 'rows-backend', number: 99 }, 'Engineer').text, 'Other PR.') // newest anywhere
+ * assert.equal(lastBotMessage(db, {}, { kind: 'card', id: 'qa-x' }, 'QA'), null)
+ * ```
  */
 export function lastBotMessage(db: DatabaseSync, details: Json | null | undefined, item: BriefItem, bot: string): { text: string; at: string; on_item: boolean } | null {
   const who = bot.toLowerCase();
@@ -106,7 +162,17 @@ export function lastBotMessage(db: DatabaseSync, details: Json | null | undefine
   return newest(all.filter((x) => x.on_item)) ?? newest(all);
 }
 
-/** The note to store for a blank handoff: the reused message (marked, cut to the cap) or the placeholder. */
+/**
+ * The note to store for a blank handoff: the reused message (marked, cut to the cap) or the placeholder.
+ *
+ * @example
+ * ```ts
+ * import { fallbackHandoffNote, HANDOFF_PLACEHOLDER } from './item-brief.ts'
+ * assert.equal(fallbackHandoffNote({ text: 'Pushed abc1234.' }), '(auto: reused last message) Pushed abc1234.')
+ * assert.equal(fallbackHandoffNote(null), HANDOFF_PLACEHOLDER)
+ * assert.equal(fallbackHandoffNote({ text: 'x'.repeat(2000) }).length, 1500)
+ * ```
+ */
 export function fallbackHandoffNote(m: { text: string } | null): string {
   if (!m) return HANDOFF_PLACEHOLDER;
   const t = HANDOFF_REUSED_MARK + m.text;
@@ -151,6 +217,16 @@ const failingOf = (f: Pick<BriefFacts, 'pr'>): string[] => (Array.isArray(f.pr?.
 /**
  * What a brief showed, as fingerprints stored with a handoff: the PR head, a hash per unresolved thread (url + body) and per card (id,
  * open, answer, question), failing checks, approvers and who requested changes. Pure.
+ *
+ * @example
+ * ```ts
+ * import { seenOf } from './item-brief.ts'
+ * assert.deepEqual(seenOf({ pr: null, cards: [] }), { head: null, threads: [], cards: [], failing: [], approved: [], changes: [] })
+ * const s = seenOf({ pr: { head_sha: 'abc1234', unresolved: [{ url: 'u', body: 'b' }], checks: { failing: ['php'] }, approved_by: ['ann'], changes_requested_by: [] },
+ *   cards: [{ id: 'qa-x', title: 't', open: true, at: 't' }] })
+ * assert.deepEqual([s.head, s.threads.length, s.cards.length, s.failing, s.approved], ['abc1234', 1, 1, ['php'], ['ann']])
+ * assert.match(s.threads[0], /^[0-9a-f]{16}$/)
+ * ```
  */
 export const seenOf = (f: BriefFacts): Seen => ({ head: f.pr?.head_sha ?? null, threads: (f.pr?.unresolved ?? []).map(threadFp), cards: f.cards.map(cardFp),
   failing: failingOf(f), approved: f.pr?.approved_by ?? [], changes: f.pr?.changes_requested_by ?? [] });
@@ -304,7 +380,21 @@ export function skillsFor(f: BriefFacts): string[] {
   return out;
 }
 
-/** The brief as text: deterministic for the same facts, at most BRIEF_MAX_CHARS. */
+/**
+ * The brief as text: deterministic for the same facts, at most BRIEF_MAX_CHARS. Starts "BRIEF <item> for <bot>", then "NEXT: <nextOperation>".
+ * Threads and cards unchanged since the bot's last handoff (f.since) print as one line each; `full` prints them in full again.
+ *
+ * @example
+ * ```ts
+ * import { renderBrief } from './item-brief.ts'
+ * const f = { item: { kind: 'card', id: 'engineer-pr-12-merge' }, bot: 'Engineer', card_text: 'Merge the cache fix?', pr: null, pr_missing: null, wait: null,
+ *   cards: [], ledger: [], status_note: null, files: null, notes: [], feed_at: null }
+ * const lines = renderBrief(f).split('\n')
+ * assert.equal(lines[0], 'BRIEF engineer-pr-12-merge for Engineer')
+ * assert.match(lines[1], /^NEXT: no open blocker recorded/)
+ * assert.ok(lines.includes('HANDOFF NOTES (newest first)'))
+ * ```
+ */
 export function renderBrief(f: BriefFacts, o: { full?: boolean } = {}): string {
   const arg = itemArg(f.item), L: string[] = [];
   // Text the bot had at its last handoff prints as one line; ab brief --full prints it all again.

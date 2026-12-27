@@ -43,6 +43,14 @@ export type CardKind = (typeof CARD_KINDS)[number];
  * A statement card (`ab say`): a bot's response to Eric that needs no answer. It lives in the same card document as every
  * other card (kind: "statement"), is never on his turn, and only leaves the board when he dismisses it (`ab clear`, the
  * same cleared state as any card). Every count of cards waiting on him goes through isYourTurn / isOpen, which exclude it.
+ *
+ * @example
+ * ```ts
+ * import { isStatement } from './card-lifecycle.ts'
+ * assert.equal(isStatement({ id: 'x', kind: 'statement' }), true)
+ * assert.equal(isStatement({ id: 'x' }), false)
+ * assert.equal(isStatement(null), false)
+ * ```
  */
 export const isStatement = (d: Json | null | undefined): boolean => d?.kind === 'statement';
 
@@ -62,6 +70,13 @@ const ms = (v: unknown) => {
  * An undo-pass card (`ab build undo-pass`): asks Eric to let the undo check (eric-skills hooks/bin/revert-check) pass the hunks it flagged on
  * one exact commit, once, and push it. That commit cannot be stamped until he says yes, so it is never a push card (no stamp needed to raise
  * it, never hidden for an unstamped sha) and goes stale only when a different sha is stamped or becomes the PR head (`ab stamp` / `ab heads`).
+ *
+ * @example
+ * ```ts
+ * import { isUndoPassCard } from './card-lifecycle.ts'
+ * assert.equal(isUndoPassCard({ kind: 'undo_pass' }), true)
+ * assert.equal(isUndoPassCard({ kind: 'push' }), false)
+ * ```
  */
 export const isUndoPassCard = (d: Json | null | undefined): boolean => d?.kind === 'undo_pass';
 /** The option id of "Pass once and push": `ab undo-pass <sha>` reads only cards answered with it, and revert-check passes their hunks. */
@@ -86,6 +101,14 @@ export function cardKindOf(d: Json): CardKind {
  * The text a github_post card posts, when the board can post it for him: the card's post_text, else the first option's.
  * Null when there is nothing to edit and post (a 👍 with no text, a diff against an existing comment, per-finding review
  * comments, a Slack draft, or any other kind of card). The Post button always sends the text left in the field, not this.
+ *
+ * @example
+ * ```ts
+ * import { githubDraftOf } from './card-lifecycle.ts'
+ * assert.equal(githubDraftOf({ answers_comment: 'https://github.com/o/r/pull/1#issuecomment-2', post_text: 'Fixed in abc123.' }), 'Fixed in abc123.')
+ * assert.equal(githubDraftOf({ answers_comment: 'u', options: [{ label: 'Post', post_text: 'Thanks!' }] }), 'Thanks!')
+ * assert.equal(githubDraftOf({ title: 'Merge it?', options: [{ label: 'Yes' }] }), null)
+ * ```
  */
 export function githubDraftOf(d: Json): string | null {
   if (cardKindOf(d) !== 'github_post') return null;
@@ -95,14 +118,31 @@ export function githubDraftOf(d: Json): string | null {
 
 // ---- What Eric said -------------------------------------------------------------------------------------------
 
-/** A revise note on a draft card: his words telling the bot what to change. Never an answer and never a Send. */
+/**
+ * A revise note on a draft card: his words telling the bot what to change. Never an answer and never a Send.
+ *
+ * @example
+ * ```ts
+ * import { isRevise } from './card-lifecycle.ts'
+ * assert.equal(isRevise({ event: 'decision.answered', action: 'revise', text: 'shorter' }), true)
+ * assert.equal(isRevise({ event: 'decision.answered', action: 'send' }), false)
+ * ```
+ */
 export const isRevise = (p: Json | null | undefined): boolean => p?.event === 'decision.answered' && p.action === 'revise';
 
 /** An ask (board.asks entry) recorded from a revise note, under any id shape it was ever stored with. */
 export const isReviseAsk = (a: Json | null | undefined): boolean =>
   !!a && (a.kind === 'revise' || a.action === 'revise' || /:revise:/.test(String(a.id ?? '')));
 
-/** The ask id of a revise note: its own id per note (never "<id>:answer"), so nothing reads it as the card's answer. */
+/**
+ * The ask id of a revise note: its own id per note (never "<id>:answer"), so nothing reads it as the card's answer.
+ *
+ * @example
+ * ```ts
+ * import { reviseAskId } from './card-lifecycle.ts'
+ * assert.equal(reviseAskId({ decision_id: 'd1', answered_at: '2026-12-01T10:00:00.000Z' }), 'd1:revise:2026-12-01T10:00:00.000Z')
+ * ```
+ */
 export const reviseAskId = (p: Json): string => `${p.decision_id}:revise:${p.answered_at}`;
 
 /** "Q3: ..." or "PROJ-12 Q3b. ...": words that answer a labelled plan or thread question. */
@@ -155,7 +195,20 @@ export function isCardNoteAsk(a: Json | null | undefined): boolean {
 /** His reply to a thread question, as the board sends it: 'Answer to "<question>": <answer>'. */
 const THREAD_ANSWER = /^Answer to "([\s\S]+?)": ([\s\S]+)$/;
 
-/** The thread question on item `key` that a reply 'Answer to "<q>": <answer>' answers (the newest live one with that text, else the newest), and his answer. */
+/**
+ * The thread question on item `key` that a reply 'Answer to "<q>": <answer>' answers (the newest live one with that text, else the newest),
+ * and his answer. Null when the text is not in that shape or no question on the item has that text.
+ *
+ * @example
+ * ```ts
+ * import { threadAnswerOf } from './card-lifecycle.ts'
+ * const b = { details: { 'pr:o/r/1': { thread: [{ question: { id: 'q1', text: 'Ship it?' } }] } } }
+ * const r = threadAnswerOf(b, 'pr:o/r/1', 'Answer to "Ship it?": yes')
+ * assert.equal(r.question.id, 'q1')
+ * assert.equal(r.answer, 'yes')
+ * assert.equal(threadAnswerOf(b, 'pr:o/r/1', 'just a message'), null)
+ * ```
+ */
 export function threadAnswerOf(b: Json, key: string, text: string): { entry: Json; question: Json; answer: string } | null {
   const m = THREAD_ANSWER.exec(String(text ?? '').trim());
   if (!m) return null;
@@ -164,7 +217,17 @@ export function threadAnswerOf(b: Json, key: string, text: string): { entry: Jso
   return entry ? { entry, question: entry.question, answer: m[2].trim() } : null;
 }
 
-/** A thread question by its id, with the item it sits on. */
+/**
+ * A thread question by its id, with the item key it sits on (searches every item's details thread). Null when no item has it.
+ *
+ * @example
+ * ```ts
+ * import { threadQuestionById } from './card-lifecycle.ts'
+ * const b = { details: { 'pr:o/r/1': { thread: [{ question: { id: 'q1', text: 'Ship it?' } }] } } }
+ * assert.equal(threadQuestionById(b, 'q1').key, 'pr:o/r/1')
+ * assert.equal(threadQuestionById(b, 'q9'), null)
+ * ```
+ */
 export function threadQuestionById(b: Json, id: string): { key: string; entry: Json; question: Json } | null {
   for (const [key, det] of Object.entries((b?.details ?? {}) as Record<string, Json>)) {
     const entry = (Array.isArray(det?.thread) ? det.thread : []).find((t: Json) => t?.question?.id === id);
@@ -175,7 +238,15 @@ export function threadQuestionById(b: Json, id: string): { key: string; entry: J
 
 /**
  * The thread's Post / Don't post block (ui/src/GithubDraft.tsx) answers 'Post\n<the text left in the field>', so an edited reply
- * reaches the poster inside the item message. Returns that answer word ('Post') and the edited text; any other answer is unchanged.
+ * reaches the poster inside the item message. Returns that answer word ('Post') and the edited text; any other answer comes back
+ * trimmed as `words`, with no `text`.
+ *
+ * @example
+ * ```ts
+ * import { threadPostWords } from './card-lifecycle.ts'
+ * assert.deepEqual(threadPostWords('Post\nEdited reply'), { words: 'Post', text: 'Edited reply' })
+ * assert.deepEqual(threadPostWords(" Don't post "), { words: "Don't post" })
+ * ```
  */
 export function threadPostWords(answer: string): { words: string; text?: string } {
   const m = /^(Post)\n([\s\S]+)$/i.exec(String(answer ?? '').trim());
@@ -225,8 +296,19 @@ function localAt(rec: unknown): string | undefined {
 
 /**
  * Cleared: off his turn and off the board. The board has his answer, the card is settled (a review card with every
- * finding settled), his note is parked with the bot, or this browser has an answer or note for the card as it is now
- * (`local`, when given). A re-raise after a note makes `local` stale, so the fresh card shows.
+ * finding settled), his note is parked with the bot, the board already sent its text (sentOut), or this browser has an
+ * answer or note for the card as it is now (`local`, when given). A re-raise after a note makes `local` stale, so the fresh card shows.
+ *
+ * @example
+ * ```ts
+ * import { isCleared } from './card-lifecycle.ts'
+ * assert.equal(isCleared({ id: 'd1' }), false)
+ * assert.equal(isCleared({ id: 'd1', answer: { answer: 'yes' } }), true)
+ * assert.equal(isCleared({ id: 'd1', posted: { url: 'u' } }), true)
+ * const card = { id: 'd1', updated_at: '2026-12-02T00:00:00Z' }
+ * assert.equal(isCleared(card, { at: '2026-12-01T00:00:00Z' }), false) // local answer predates the re-raise
+ * assert.equal(isCleared(card, { at: '2026-12-03T00:00:00Z' }), true)
+ * ```
  */
 export function isCleared(d: Json, local?: unknown): boolean {
   if (d.answer || d.settled || noteOf(d) || sentOut(d)) return true;
@@ -307,7 +389,17 @@ export function releaseHandedBack(x: Json | undefined, ...threads: unknown[]): b
   return true;
 }
 
-/** Drops any parked note (a final answer or the bot's rewrite answered it). */
+/**
+ * Drops any parked note (a final answer or the bot's rewrite answered it): deletes pending_bot and revise_pending in place.
+ *
+ * @example
+ * ```ts
+ * import { clearNote } from './card-lifecycle.ts'
+ * const d = { id: 'd1', pending_bot: { at: '2026-12-01T00:00:00Z', note: 'shorter' }, revise_pending: { at: 'x', note: 'y' } }
+ * clearNote(d)
+ * assert.deepEqual(d, { id: 'd1' })
+ * ```
+ */
 export function clearNote(x: Json | undefined): void {
   if (!x) return;
   delete x.pending_bot;
@@ -318,6 +410,21 @@ export function clearNote(x: Json | undefined): void {
  * Carries the lifecycle state of one card, finding or question across the bot's update of it (`next` is the bot's copy
  * and never brings lifecycle fields of its own). Unchanged: his parked note and the re-ask stamp stay. Changed: the note
  * is dropped (the bot answered it) and, when `stamp.now` is given, that field marks the re-ask so older words stop counting.
+ * Mutates `next` only.
+ *
+ * @example
+ * ```ts
+ * import { carryItem } from './card-lifecycle.ts'
+ * const prev = { pending_bot: { at: '2026-12-01T00:00:00Z', note: 'why?' }, revision_at: '2026-11-30T00:00:00Z' }
+ * const same = { body: 'x' }
+ * carryItem(prev, same, false, { field: 'revision_at' })
+ * assert.equal(same.pending_bot.note, 'why?')
+ * assert.equal(same.revision_at, '2026-11-30T00:00:00Z')
+ * const rewritten = { body: 'y' }
+ * carryItem(prev, rewritten, true, { field: 'revision_at', now: new Date('2026-12-02T00:00:00Z') })
+ * assert.equal(rewritten.pending_bot, undefined)
+ * assert.equal(rewritten.revision_at, '2026-12-02T00:00:00.000Z')
+ * ```
  */
 export function carryItem(prev: Json | undefined, next: Json, changed: boolean, stamp?: { field: 'revision_at' | 'asked_at'; now?: Date }): void {
   clearNote(next);
@@ -330,7 +437,18 @@ export function carryItem(prev: Json | undefined, next: Json, changed: boolean, 
   } else if (stamp?.now) next[stamp.field] = stamp.now.toISOString(); // always now: a stamp the bot copied back would be stale
 }
 
-/** The bot re-asked this finding or question in place (a rewrite): his parked note is answered and older words stop counting. */
+/**
+ * The bot re-asked this finding or question in place (a rewrite): his parked note is answered and older words stop counting.
+ * Mutates `x`: drops the parked note and sets `field` (default revision_at) to `now`.
+ *
+ * @example
+ * ```ts
+ * import { reaskItem } from './card-lifecycle.ts'
+ * const q = { pending_bot: { at: '2026-12-01T00:00:00Z', note: 'why?' } }
+ * reaskItem(q, new Date('2026-12-02T00:00:00Z'), 'asked_at')
+ * assert.deepEqual(q, { asked_at: '2026-12-02T00:00:00.000Z' })
+ * ```
+ */
 export function reaskItem(x: Json, now: Date, field: 'revision_at' | 'asked_at' = 'revision_at'): void {
   clearNote(x);
   x[field] = now.toISOString();
@@ -385,7 +503,16 @@ export function reraise(prev: Json | undefined, next: Json): Reraise {
 
 /**
  * After a reopen: his old answer asks for the card keep their words and time (history) under a retired id, so the
- * answer heal and the "same ask twice" check never read them as an answer to the fresh card. Returns the new ids.
+ * answer heal and the "same ask twice" check never read them as an answer to the fresh card. Renames each `<id>:answer` ask of
+ * item decision:<id> in board.asks to `<id>:answer:<its at>`, in place. Returns the new ids.
+ *
+ * @example
+ * ```ts
+ * import { retireAnswerAsks } from './card-lifecycle.ts'
+ * const board = { asks: [{ id: 'd1:answer', item_key: 'decision:d1', at: '2026-12-01T00:00:00Z' }, { id: 'd2:answer', item_key: 'decision:d2', at: 't' }] }
+ * assert.deepEqual(retireAnswerAsks(board, 'd1'), ['d1:answer:2026-12-01T00:00:00Z'])
+ * assert.equal(board.asks[1].id, 'd2:answer')
+ * ```
  */
 export function retireAnswerAsks(board: Json, id: string): string[] {
   const out: string[] = [];
@@ -404,13 +531,35 @@ export const REPLY_STATUSES = 'working, done, passed:assistant, passed:ops or wa
 /**
  * A bot reply on a card he already answered must say where things stand (--status), so a "waiting on you" never hides on a
  * closed card (reviewer-rings sat 14 hours, Dec 2 2026). A reply that asks him a question (--question) already asks.
+ * Returns the refusal text, or null when the reply is fine.
+ *
+ * @example
+ * ```ts
+ * import { replyStatusError } from './card-lifecycle.ts'
+ * const answered = { id: 'd1', answer: { answer: 'yes' } }
+ * assert.match(replyStatusError(answered, undefined, undefined), /^card d1 is already answered, so a reply on it needs --status/)
+ * assert.equal(replyStatusError(answered, 'done', undefined), null)
+ * assert.equal(replyStatusError({ id: 'd2' }, undefined, undefined), null)
+ * ```
  */
 export function replyStatusError(d: Json | null | undefined, status: unknown, question: unknown): string | null {
   if (!d?.answer || str(status) || str(question)) return null;
   return `card ${d.id} is already answered, so a reply on it needs --status: ${REPLY_STATUSES}`;
 }
 
-/** A waiting:eric reply (no --question) on a card whose text the board already sent: refused terminally (rule already_sent), never reopened. */
+/**
+ * A waiting:eric reply (no --question) on a card whose text the board already sent: refused terminally (rule already_sent), never reopened.
+ * Returns the refusal text, or null when the reply is fine.
+ *
+ * @example
+ * ```ts
+ * import { sentOutReplyError } from './card-lifecycle.ts'
+ * const sent = { id: 'd1', posted: { url: 'https://github.com/o/r/pull/1#issuecomment-2' } }
+ * assert.match(sentOutReplyError(sent, 'waiting:eric', undefined), /^card d1 was already posted to GitHub/)
+ * assert.equal(sentOutReplyError(sent, 'waiting:eric', 'New question?'), null)
+ * assert.equal(sentOutReplyError(sent, 'done', undefined), null)
+ * ```
+ */
 export function sentOutReplyError(d: Json | null | undefined, status: unknown, question: unknown): string | null {
   if (!d || str(question) || str(status).toLowerCase() !== 'waiting:eric' || !sentOut(d)) return null;
   return `card ${d.id} ${sentOutReason(d)}`;
@@ -422,6 +571,19 @@ export function sentOutReplyError(d: Json | null | undefined, status: unknown, q
  * answer or claim never closes the card again. His next answer closes it as usual. Only new replies do this, never history.
  * A reply that asks a question (`question`) never reopens: the question is already his turn, and a reopen asked the same
  * thing twice on one card, where answering the question left the card open (ROWS-5016, Dec 9 2026).
+ * Never reopens a superseded card or one whose text the board already sent (sentOut). Mutates `d` and board.asks; true when it reopened.
+ *
+ * @example
+ * ```ts
+ * import { reopenForEric } from './card-lifecycle.ts'
+ * const d = { id: 'd1', answer: { answer: 'yes', at: '2026-12-01T00:00:00Z' } }
+ * const board = { decisions: [d], asks: [{ id: 'd1:answer', item_key: 'decision:d1', at: '2026-12-01T00:00:00Z' }] }
+ * assert.equal(reopenForEric(board, d, 'waiting:eric', '2026-12-02T00:00:00Z'), true)
+ * assert.equal(d.answer, undefined)
+ * assert.equal(d.reopened.answer.answer, 'yes')
+ * assert.equal(board.asks[0].id, 'd1:answer:2026-12-01T00:00:00Z')
+ * assert.equal(reopenForEric(board, d, 'waiting:eric', '2026-12-03T00:00:00Z'), false) // no answer left to reopen
+ * ```
  */
 export function reopenForEric(board: Json, d: Json | undefined, status: unknown, at: string, question?: unknown): boolean {
   if (!d?.answer || d.superseded_by || question || str(status).toLowerCase() !== 'waiting:eric' || sentOut(d)) return false;

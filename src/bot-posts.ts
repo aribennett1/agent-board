@@ -92,13 +92,33 @@ export function postExists(db: DatabaseSync, kind: 'card' | 'notice' | 'note', i
 
 export type Confirmed = { kind: 'card' | 'notice' | 'note'; id: string; at: string; link: string | null };
 
-/** After a write commits: re-read the post. Returns what to print, or null when the row cannot be read back (the caller exits non-zero).
- *  link: the card's board URL (#decision/<id>), the Notes tab (#notes) for a note, or, for a notice, the board URL. */
+/**
+ * After a write commits: re-read the post. Returns what to print, or null when the row cannot be read back (the caller exits non-zero).
+ * link: the card's board URL (#decision/<id>), the Notes tab (#notes) for a note, or, for a notice, the board URL. The bot argument is unused.
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { confirmPost } from './bot-posts.ts'
+ * const db = open(':memory:')
+ * assert.equal(confirmPost(db, 'card', 'd1', 'QA', '2026-12-01T00:00:00Z', 'http://board/'), null) // no such card
+ * const id = String(db.prepare("INSERT INTO ui_notifications (bot, text, created_at) VALUES ('QA', 'Done.', '2026-12-01T00:00:00Z')").run().lastInsertRowid)
+ * assert.deepEqual(confirmPost(db, 'notice', id, 'QA', '2026-12-01T00:00:00Z', 'http://board/'), { kind: 'notice', id, at: '2026-12-01T00:00:00Z', link: 'http://board' })
+ * ```
+ */
 export function confirmPost(db: DatabaseSync, kind: 'card' | 'notice' | 'note', id: string, _bot: BoardBot, at: string, baseUrl: string): Confirmed | null {
   if (!postExists(db, kind, id)) return null;
   const base = baseUrl.replace(/\/+$/, '');
   return { kind, id, at, link: kind === 'card' ? `${base}/#decision/${id}` : kind === 'note' ? `${base}/#notes` : base };
 }
 
-/** The one stderr line for a confirmed post. */
+/**
+ * The one stderr line for a confirmed post.
+ *
+ * @example
+ * ```ts
+ * import { postedLine } from './bot-posts.ts'
+ * assert.equal(postedLine({ kind: 'card', id: 'd1', at: '2026-12-01T00:00:00Z', link: 'http://board/#decision/d1' }), 'POSTED card d1 2026-12-01T00:00:00Z http://board/#decision/d1')
+ * ```
+ */
 export const postedLine = (p: Confirmed) => `POSTED ${p.kind} ${p.id} ${p.at} ${p.link}`;

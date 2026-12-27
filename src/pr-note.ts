@@ -29,7 +29,19 @@ export function parsePrRef(raw: string): { repo: string; number: number } | null
   return m ? make(`${m[1]}/${m[2]}`, m[3]) : null;
 }
 
-/** The checked fields of an `ab pr-status` call, or the reason it is refused (the message is the usage error). `args` is the command's own arguments. */
+/**
+ * The checked fields of an `ab pr-status` call, or the reason it is refused (the message is the usage error). `args` is the command's own arguments.
+ * The note is whitespace-collapsed and at most 280 chars; --waiting-on repeats or is comma separated and is deduplicated; bot defaults to `defaultBot`.
+ *
+ * @example
+ * ```ts
+ * import { parsePrNote } from './pr-note.ts'
+ * assert.deepEqual(parsePrNote(['#2114', '--waiting-on', 'qa,ci', '--note', 'Waiting  on QA.']),
+ *   { ok: true, repo: 'ROWSHR/rows-backend', number: 2114, waiting_on: ['qa', 'ci'], note: 'Waiting on QA.', card: null, bot: 'Engineer' })
+ * assert.match(parsePrNote(['2114', '--waiting-on', 'nobody', '--note', 'x']).error, /^pr-status: --waiting-on must be one or more of/)
+ * assert.match(parsePrNote(['--note', 'x']).error, /^pr-status: the PR is required/)
+ * ```
+ */
 export function parsePrNote(args: string[], defaultBot = 'Engineer'): { ok: true; repo: string; number: number; waiting_on: Who[]; note: string; card: string | null; bot: string } | { ok: false; error: string } {
   const rest = [...args];
   const take = (name: string): string | undefined | null => {
@@ -73,7 +85,18 @@ export function feedHeadOf(db: DatabaseSync, repo: string, number: number): stri
   } catch { return null; }
 }
 
-/** Stores the note and the head it was written against; the newest write for a PR replaces the older one. */
+/**
+ * Stores the note and the head it was written against (feedHeadOf: null when the feed does not list the PR); the newest write for a PR replaces the older one.
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { savePrNote } from './pr-note.ts'
+ * const db = open(':memory:')
+ * const n = savePrNote(db, 'ROWSHR/rows-backend', 2114, { bot: 'Engineer', waiting_on: ['qa'], note: 'Waiting on QA.', card: null }, new Date('2026-12-01T00:00:00Z'))
+ * assert.deepEqual([n.pr, n.set_at, n.head_sha], ['rowshr/rows-backend#2114', '2026-12-01T00:00:00.000Z', null])
+ * ```
+ */
 export function savePrNote(db: DatabaseSync, repo: string, number: number, n: { bot: string; waiting_on: Who[]; note: string; card: string | null }, now: Date): PrNote {
   const pr = prKey(repo, number);
   const set_at = now.toISOString();
@@ -99,6 +122,7 @@ export function readPrNotes(db: DatabaseSync): Map<string, PrNote> {
 /**
  * pr_notes first had one kind per row under a CHECK that allows one word. Rebuild such a table without the CHECK, turning each
  * old value into a one-item JSON list. A table already in the new shape (or none) is left alone, so it is safe to run on every open.
+ * @no-example rebuilds the pr_notes table of an existing board DB, covered by test/pr-note.test.ts
  */
 export function migratePrNotes(db: DatabaseSync): void {
   const sql = (db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pr_notes'").get() as { sql: string } | undefined)?.sql ?? '';

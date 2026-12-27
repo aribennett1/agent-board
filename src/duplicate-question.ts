@@ -32,7 +32,21 @@ const hunkKeys = (d: Json): string[] => (Array.isArray(d?.undo_pass?.hunks) ? d.
  */
 const sameUndoPass = (a: Json, b: Json): boolean => sameSha(a.sha, b.sha) && JSON.stringify(hunkKeys(a)) === JSON.stringify(hunkKeys(b));
 
-/** The bot's earlier card this raise repeats, or null. Never matches the card's own id, a replaced card, or a raise that names repeat_of. */
+/**
+ * The bot's earlier card this raise repeats, or null. Never matches the card's own id, a replaced card, or a raise that names repeat_of.
+ * Only cards by the same bot (`bot`, else d.raised_by) in the same group that `stillOpen` says are open count, and the question text
+ * (a Slack draft's message text) must overlap by SAME_QUESTION or more. Statements and a raise with no group never match. Best score wins.
+ *
+ * @example
+ * ```ts
+ * import { duplicateQuestion } from './duplicate-question.ts'
+ * const old = { id: 'd1', raised_by: 'Engineer', group: 'pr:widgets/7', question: 'Should I merge the widget cache fix into main today?' }
+ * const raise = { id: 'd2', group: 'pr:widgets/7', question: 'Should I merge the widget cache fix into main today?' }
+ * assert.deepEqual(duplicateQuestion([old], raise, 'Engineer', () => true), { id: 'd1', state: 'open', score: 1 })
+ * assert.equal(duplicateQuestion([old], raise, 'Engineer', () => false), null) // answered: may ask again
+ * assert.equal(duplicateQuestion([old], { ...raise, repeat_of: 'd1' }, 'Engineer', () => true), null)
+ * ```
+ */
 export function duplicateQuestion(cards: Json[], d: Json, bot: string | undefined, stillOpen: (c: Json) => boolean): { id: string; state: 'open'; score: number } | null {
   const who = norm(bot ?? d?.raised_by);
   const group = norm(d?.group);

@@ -184,6 +184,8 @@ function feedPrs(db: DatabaseSync): Map<number, PrRef> {
 /**
  * Marks the board (in memory only) with merge_only: ids of stamp-stale review/decision cards whose PR's own edits are the same at the
  * card's sha and the PR head, and card_newer: ids of stamp-stale cards raised on a commit newer than the stamp (for the stale wording).
+ * Reads the PR list from the ui_feed row in `db` (rows-backend PRs only) and runs git in `repo`. Returns `b`.
+ * @no-example runs git against a local rows-backend checkout and reads the board DB's feed, covered by test/merge-only-cards.test.ts
  */
 export function markMergeOnly(b: Json, db: DatabaseSync, repo: string = process.env.ROWS_BACKEND_DIR || DEFAULT_REPO_DIR): Json {
   delete b.merge_only; delete b.card_newer;

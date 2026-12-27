@@ -9,6 +9,7 @@ import { withTelemetryDb } from './telemetry.ts';
 import { workflowRun } from './workflow-log.ts';
 
 type Json = Record<string, any>;
+/** What kind of fix an idea proposes: the values `ab idea --fix` accepts. */
 export const FIX_KINDS = ['command', 'check', 'board-rule', 'prompt'] as const;
 export const IDEA_HOUR_ET = 17;
 const SAID = 'Eric, Dec 23 2026 3:55 PM ET: "Sure" (daily optimization idea card and notification)';

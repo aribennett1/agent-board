@@ -24,6 +24,16 @@ const META_MAX = 4096;
  * Off with AB_TELEMETRY_DISABLE=1, and under `node --test` (NODE_TEST_CONTEXT) or vitest (VITEST), both inherited by spawned CLI
  * children, unless the test names its own TELEMETRY_DB. A TELEMETRY_DB that resolves to the live DEFAULT_TELEMETRY_DB does not count
  * as "its own": a shell that exports the live path (bots do) must not make `npm test` write the live store.
+ *
+ * @example
+ * ```ts
+ * import { telemetryDisabled, DEFAULT_TELEMETRY_DB } from './telemetry.ts'
+ * assert.equal(telemetryDisabled({ AB_TELEMETRY_DISABLE: '1' }), true)
+ * assert.equal(telemetryDisabled({}), false)
+ * assert.equal(telemetryDisabled({ NODE_TEST_CONTEXT: 'child-v8' }), true)
+ * assert.equal(telemetryDisabled({ NODE_TEST_CONTEXT: 'child-v8', TELEMETRY_DB: '/tmp/t.db' }), false)
+ * assert.equal(telemetryDisabled({ NODE_TEST_CONTEXT: 'child-v8', TELEMETRY_DB: DEFAULT_TELEMETRY_DB }), true)
+ * ```
  */
 export const telemetryDisabled = (env: Record<string, string | undefined> = process.env): boolean =>
   env.AB_TELEMETRY_DISABLE === '1' || (!!(env.NODE_TEST_CONTEXT || env.VITEST) && (!env.TELEMETRY_DB?.trim() || resolve(env.TELEMETRY_DB.trim()) === DEFAULT_TELEMETRY_DB));
@@ -109,6 +119,8 @@ function ensureDir(dir: string): void {
  * First-open races (several processes creating the DB at once) can make `PRAGMA journal_mode = WAL` or the
  * migration fail with a generic SQLITE error that busy_timeout does not cover; retry those briefly (jittered) so
  * one lost race does not trigger the 30 s open backoff and drop every later write.
+ * The default path is telemetryDbPath() (TELEMETRY_DB, else DEFAULT_TELEMETRY_DB, the live store).
+ * @no-example creates and migrates a DB file (the live telemetry store by default)
  */
 export function openTelemetryDb(path = telemetryDbPath()): DatabaseSync {
   const wait = new Int32Array(new SharedArrayBuffer(4));
@@ -235,6 +247,7 @@ function flushHealth(c: Conn): void {
 /**
  * Run fn on the cached telemetry connection (same disabled switch, open backoff and error swallowing as emit()), for the
  * telemetry-owned tables that are not `events` (bot_turns). Returns undefined when disabled, unavailable or failed. Never throws.
+ * @no-example opens the configured telemetry DB
  */
 export function withTelemetryDb<T>(fn: (db: DatabaseSync) => T): T | undefined {
   try {
@@ -247,7 +260,10 @@ export function withTelemetryDb<T>(fn: (db: DatabaseSync) => T): T | undefined {
   }
 }
 
-/** Close the cached connection (tests; long-lived processes never need it). */
+/**
+ * Close the cached connection (tests; long-lived processes never need it).
+ * @no-example closes the shared module-level connection
+ */
 export function closeTelemetry(): void {
   try { conn?.db.close(); } catch { /* ignore */ }
   conn = null;
@@ -303,7 +319,10 @@ function cleanMeta(m: TelemetryEvent['meta']): string | null {
 const str = (v: unknown): string | null => (v === undefined || v === null || v === '' ? null : String(v).slice(0, STR_MAX));
 const int = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? Math.round(v) : null);
 
-/** Write one event. Returns true when stored (or already stored: same event_uid), false when dropped. Never throws. */
+/**
+ * Write one event. Returns true when stored (or already stored: same event_uid), false when dropped. Never throws.
+ * @no-example writes to the telemetry DB
+ */
 export function emit(e: TelemetryEvent): boolean {
   try {
     if (telemetryDisabled()) return false;
@@ -358,7 +377,15 @@ export function emit(e: TelemetryEvent): boolean {
 /**
  * Identifiers inherited from the environment, for CLI processes only (the server must not use this: its env is
  * whatever started it). CURSOR_CONVERSATION_ID / CURSOR_REQUEST_ID are set by the Grok Bot runtime for every
- * command a bot runs; AB_TELEMETRY_* are set by span({ propagateEnv }) for child processes.
+ * command a bot runs; AB_TELEMETRY_* are set by span({ propagateEnv }) for child processes. AGENT_BOT gives `bot` (normalized).
+ *
+ * @example
+ * ```ts
+ * import { fromEnv } from './telemetry.ts'
+ * assert.deepEqual(fromEnv({ AB_TELEMETRY_CORRELATION_ID: 'c1', AB_TELEMETRY_PARENT: 'p1', CURSOR_CONVERSATION_ID: 's1', CURSOR_REQUEST_ID: 'r1' }),
+ *   { correlation_id: 'c1', parent_event_uid: 'p1', session_id: 's1', invocation_id: 'r1' })
+ * assert.deepEqual(fromEnv({}), {})
+ * ```
  */
 export function fromEnv(env: Record<string, string | undefined> = process.env): Partial<TelemetryEvent> {
   const out: Partial<TelemetryEvent> = {};
@@ -524,6 +551,18 @@ export type AttributeCtx = {
 /**
  * Deterministic attribution. 'exact' when ticket/PR/repo come from explicit identifiers (args, git, structured refs);
  * 'correlated' when only a naming convention or checkout location ties it; 'unknown' when nothing does.
+ * With `cwd` it reads that checkout's .git files (no subprocess); without it, it is pure.
+ *
+ * @example
+ * ```ts
+ * import { attribute } from './telemetry.ts'
+ * const a = attribute({ refs: ['https://github.com/ROWSHR/rows-backend/pull/42'] })
+ * assert.deepEqual([a.pr, a.repo, a.attribution], ['rows-backend#42', 'rows-backend', 'exact'])
+ * const c = attribute({ conventionRefs: ['engineer-pr-2104-merge'] })
+ * assert.deepEqual([c.pr, c.attribution], ['2104', 'correlated'])
+ * assert.equal(attribute({}).attribution, 'unknown')
+ * assert.equal(attribute({ repo: 'agent-board' }).work_category, 'board_dev')
+ * ```
  */
 export function attribute(ctx: AttributeCtx): Pick<TelemetryEvent, 'repo' | 'worktree' | 'sha' | 'ticket' | 'pr' | 'bot' | 'work_category' | 'attribution'> & { branch: string | null } {
   let exact = false;
@@ -577,7 +616,11 @@ export function attribute(ctx: AttributeCtx): Pick<TelemetryEvent, 'repo' | 'wor
 // ── CLI wrapper (bin/ab.mjs) ────────────────────────────────────────────
 let cliBot: string | null = null;
 let cliRule: string | null = null;
-/** The stable id of the rule that refused this ab command (`no_context`, `cleared`, ...): goes in the CLI event's meta.rule, never the message. */
+/**
+ * The stable id of the rule that refused this ab command (`no_context`, `cleared`, ...): goes in the CLI event's meta.rule, never the message.
+ * Only a 2-40 char [a-z0-9_] id is kept; anything else is ignored.
+ * @no-example sets process-wide CLI state read at exit by instrumentCli
+ */
 export function setRefusalRule(rule: unknown): void {
   if (typeof rule === 'string' && /^[a-z0-9_]{2,40}$/.test(rule)) cliRule = rule;
 }
@@ -585,7 +628,8 @@ let cliObserved: { meta: Record<string, unknown>; metrics: Record<string, number
 /**
  * Facts a CLI command knows about what it read or wrote, merged into its one ab_cli event at exit (no extra event, no
  * output change): board_rev (the board document's updated_at when loaded), wrote (it saved the board), section names and
- * bytes, record counts. Primitive values and arrays of primitives only; content never.
+ * bytes, record counts. Primitive values and arrays of primitives only; content never. Non-finite metrics are dropped. Never throws.
+ * @no-example sets process-wide CLI state read at exit by instrumentCli
  */
 export function cliObserve(f: { meta?: Record<string, unknown>; metrics?: Record<string, number | null | undefined> }): void {
   try {
@@ -608,7 +652,9 @@ const BOARD_BOT_NAMES = new Set(['Planner', 'QA', 'Engineer', 'dr eggbot', 'Grok
 /**
  * The shared box cannot hold per-bot env, so bots pass `--bot <Name>` instead of AGENT_BOT. Adopt a valid board bot
  * name into process.env.AGENT_BOT (when unset) so this process's telemetry (fromEnv) and its children carry the bot.
- * An existing AGENT_BOT is never overridden. Returns the name when it was adopted.
+ * An existing AGENT_BOT is never overridden. Returns the name when it was adopted, else null.
+ * Valid names: Planner, QA, Engineer, dr eggbot, Grok Bot.
+ * @no-example sets process.env.AGENT_BOT
  */
 export function adoptBot(name: unknown): string | null {
   try {
@@ -626,6 +672,8 @@ const isRefArg = (a: string) => a.length < 300 && !a.trimStart().startsWith('{')
  * Observe one CLI process: command, duration, exit code, stdout/stderr bytes, args hash, bot. Counts bytes as they
  * pass through process.stdout/stderr.write (the bytes themselves are untouched) and writes one event from the exit
  * handler. Children inherit AB_TELEMETRY_PARENT so their events nest under this one. Never throws.
+ * A `--bot <Name>` in argv is adopted (adoptBot) even with telemetry off. Returns the event uid, or null when telemetry is off.
+ * @no-example wraps process.stdout / stderr and registers an exit handler
  */
 export function instrumentCli(tool: string, argv: string[], hooks?: CliHooks): { uid: string } | null {
   try {
@@ -723,7 +771,9 @@ export const OP_TO_STATE: Record<string, string> = {
 
 /**
  * One board-document mutation (the metadata line bin/ab.mjs writes to ui_log: op, ids, counts; never text).
- * actor 'human' when the board UI ran ab (AB_TELEMETRY_ACTOR), else the bot (--bot / AGENT_BOT) or script.
+ * actor: AB_TELEMETRY_ACTOR when set (the board UI sets it when it runs ab), 'human' when o.by is 'app', else 'bot' (--bot / AGENT_BOT) or 'script'.
+ * Emits one board_mutation event, kind card.<op>. Returns emit's result. Never throws.
+ * @no-example writes a telemetry event
  */
 export function boardOp(o: Record<string, unknown>, bot: string | null = null): boolean {
   try {

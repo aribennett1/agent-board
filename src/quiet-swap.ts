@@ -41,7 +41,20 @@ export function quietSwapBody(body: string): string | null {
   return `\`${method}()\`${block ? `\n\n${block.replace(/^[ \t]*(?=```)/, '')}` : ''}`;
 }
 
-/** Rewrites a review comment's body (and its title or summary when set) in place. Returns true when it changed. */
+/**
+ * Rewrites a review comment's body (and its title or summary when set, to "Use `method()`") in place. Returns true when it changed.
+ * Does not check the author: callers apply it to QUIET_SWAP_AUTHOR's comments only.
+ *
+ * @example
+ * ```ts
+ * import { applyQuietSwap } from './quiet-swap.ts'
+ * const c = { title: 'Avoid events', body: 'Use `updateQuietly()` here, `update()` fires observers.\n```suggestion\n$m->updateQuietly($x);\n```' }
+ * assert.equal(applyQuietSwap(c), true)
+ * assert.equal(c.body, '`updateQuietly()`\n\n```suggestion\n$m->updateQuietly($x);\n```')
+ * assert.equal(c.title, 'Use `updateQuietly()`')
+ * assert.equal(applyQuietSwap({ body: 'Rename this variable.' }), false)
+ * ```
+ */
 export function applyQuietSwap(c: { body?: unknown; title?: unknown; summary?: unknown }): boolean {
   if (typeof c.body !== 'string') return false;
   const next = quietSwapBody(c.body);
@@ -61,7 +74,16 @@ export function applyQuietSwap(c: { body?: unknown; title?: unknown; summary?: u
   return changed;
 }
 
-/** The same trim for a bare text string (post_text, a posted body). Non-quiet text comes back unchanged. */
+/**
+ * The same trim for a bare text string (post_text, a posted body). Non-quiet text comes back unchanged.
+ *
+ * @example
+ * ```ts
+ * import { quietSwapText } from './quiet-swap.ts'
+ * assert.equal(quietSwapText('Prefer `saveQuietly()` over `save()` so no observer fires.'), '`saveQuietly()`')
+ * assert.equal(quietSwapText('Looks good.'), 'Looks good.')
+ * ```
+ */
 export function quietSwapText(text: string): string {
   return quietSwapBody(text) ?? text;
 }

@@ -63,6 +63,20 @@ export type AuthQuery = { repo?: string | null; pr?: number | null; ticket?: str
  * Every active authorization covering any of the given handles, newest first (o.all: revoked and completed ones too). The sha never matters.
  * Handles: pr (with repo, default rows-backend; a row with no repo matches as rows-backend), ticket, branch (also its ROWS-N ticket), work
  * item. No handle gives [].
+ *
+ * @example
+ * ```ts
+ * import { DatabaseSync } from 'node:sqlite'
+ * import { authorizationsFor } from './authorization.ts'
+ * const db = new DatabaseSync(':memory:')
+ * db.exec('CREATE TABLE authorizations (id TEXT, pr INTEGER, repo TEXT, ticket TEXT, branch TEXT, work_item TEXT, status TEXT, granted_at TEXT)')
+ * const add = db.prepare('INSERT INTO authorizations VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+ * add.run('auth-1', 12, null, null, null, null, 'active', '2026-12-01')
+ * add.run('auth-2', null, null, 'ROWS-5', null, null, 'revoked', '2026-12-02')
+ * assert.deepEqual(authorizationsFor(db, { repo: 'ROWSHR/rows-backend', pr: 12 }).map((r) => r.id), ['auth-1']) // no repo on the row: rows-backend
+ * assert.deepEqual(authorizationsFor(db, { branch: 'eric/rows-5-fix' }).map((r) => r.id), []) // revoked
+ * assert.deepEqual(authorizationsFor(db, { branch: 'eric/rows-5-fix' }, { all: true }).map((r) => r.id), ['auth-2'])
+ * ```
  */
 export function authorizationsFor(db: DatabaseSync, q: AuthQuery, o: { all?: boolean } = {}): AuthRow[] {
   const ors: string[] = [], ps: (string | number)[] = [];

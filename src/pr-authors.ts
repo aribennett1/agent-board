@@ -25,5 +25,15 @@ export const AUTHOR = cfg.owner;
 export const TAKEN_OVER_AUTHORS: readonly string[] = cfg.taken_over.authors;
 export const TAKEN_OVER_REPO = cfg.taken_over.repo;
 
-/** Every author whose open PRs in TAKEN_OVER_REPO are Eric's: him first, then the taken-over ones. */
+/**
+ * Every author whose open PRs in `repo` are Eric's: him first, then, only when `repo` is TAKEN_OVER_REPO, the taken-over ones.
+ * Any other repo gives [AUTHOR].
+ *
+ * @example
+ * ```ts
+ * import { AUTHOR, TAKEN_OVER_AUTHORS, TAKEN_OVER_REPO, prAuthors } from './pr-authors.ts'
+ * assert.deepEqual(prAuthors(TAKEN_OVER_REPO), [AUTHOR, ...TAKEN_OVER_AUTHORS])
+ * assert.deepEqual(prAuthors('some-org/other-repo'), [AUTHOR])
+ * ```
+ */
 export const prAuthors = (repo: string): string[] => (repo === TAKEN_OVER_REPO ? [AUTHOR, ...TAKEN_OVER_AUTHORS] : [AUTHOR]);

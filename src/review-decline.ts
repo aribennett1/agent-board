@@ -10,7 +10,10 @@ type Json = Record<string, any>;
 
 export type DecisionTelemetry = { repo: string; pr: number; row_id: string; card_id: string | null; decision: 'declined' | 'reraise_suppressed'; has_note: 0 | 1; bot_wake_avoided: 0 | 1 };
 
-/** One review_decisions row: ids, counts and flags only, never a comment body or note text. Never throws. */
+/**
+ * One review_decisions row: ids, counts and flags only, never a comment body or note text. Never throws.
+ * @no-example writes a row to the telemetry DB
+ */
 export function writeDecision(t: DecisionTelemetry, at: string = new Date().toISOString()): void {
   try {
     withTelemetryDb((db) => db.prepare('INSERT INTO review_decisions (ts, repo, pr, row_id, card_id, decision, has_note, bot_wake_avoided) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')

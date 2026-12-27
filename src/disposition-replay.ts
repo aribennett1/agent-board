@@ -95,8 +95,10 @@ export type BoardHistory = {
 };
 
 /**
- * Reads the snapshot tables the replay needs (wake_outbox rows from `since`, ticket_events, the work ledger, ci_diagnoses, wake_targets,
- * handoff_notes, and any live wake_dispositions rows). Read-only; a missing table is named in `missing`, never fatal.
+ * Reads the snapshot tables the replay needs (wake_outbox rows created in [since, until), the PR commit / opened / merged / closed
+ * ticket_events, the work ledger, ci_diagnoses, wake_targets, handoff_notes, and live wake_dispositions rows in [since, until)).
+ * ticket_events, the ledger, diagnoses, targets and handoffs are read whole, not cut to the window. Read-only; a missing table is named in
+ * `missing`, never fatal.
  * @no-example reads a board DB; covered by test/disposition-replay.test.ts
  */
 export function readBoardHistory(db: DatabaseSync, since: string, until: string): BoardHistory {
@@ -547,7 +549,8 @@ const NOT_WRITES = new Set(['card.displayed', 'card.opened', 'card.attempt', 'no
 const WEAK = new Set(['say', 'notify', 'done', 'stamp', 'activity', 'completion.recorded', 'notice.suppressed']);
 
 /**
- * One action label per write event (board mutation, push, commit, Claude dispatch, php-check request, QA record), or null for a read.
+ * One action label per write event (board mutation, push, commit, Claude dispatch, php-check request, and the ab qa-record, qa-finding,
+ * reviews and pr-status calls, plus ab work when it wrote), or null for a read.
  * @example
  * ```ts
  * import { actionOf } from './disposition-replay.ts';
@@ -677,8 +680,10 @@ export type ReplayRow = {
 export type ReplayResult = { rows: ReplayRow[]; wakes: number; policyVersion: string; board: BoardHistory; tel: Telemetry; ix: TelIndex; since: string; until: string; decisions: { n: number; observed: number; acted: number } };
 
 /**
- * Replays every wake_outbox row in [since, until) that was delivered (completed / acked), item by item, in time order (so a reminder compares
- * its dependency with the previous replayed decision for the same item, as the live log does). Itemless wakes are one event.
+ * Replays every wake_outbox row in `board.wakes` that was delivered (telemetry has its wake.delivered, or its state is completed / acked), item
+ * by item, in time order (so a reminder compares its dependency with the previous replayed decision for the same item, as the live log does).
+ * Itemless wakes are one event. The wakes are NOT filtered by time here: readBoardHistory(db, since, until) already cut them to the window.
+ * `o.since` / `o.until` bound only the count of Eric's answer / message deliveries (`decisions`). `policy` defaults to DEFAULT_POLICY.
  * @no-example needs a board snapshot and an export; covered by test/disposition-replay.test.ts
  */
 export function runReplay(board: BoardHistory, tel: Telemetry, o: { since: string; until: string; policy?: DispositionPolicy }): ReplayResult {
@@ -918,7 +923,7 @@ export type ReportInput = { result: ReplayResult; baselineWindow: [string, strin
 /**
  * The markdown report (docs/disposition-replay-YYYY-MM-DD.md): baseline check, per-family tables (whole range and PRD window), reasons,
  * cost estimate, the false-suppression candidates one per line, variant-only candidates, coverage gaps and the recommendation. Ids, codes,
- * counts and times only.
+ * counts and times only. The title and the regenerate command it prints name 2026-12-25 whatever the replay window is (hardcoded).
  * @no-example renders a whole replay; covered by test/disposition-replay.test.ts
  */
 export function renderReport(inp: ReportInput): string {

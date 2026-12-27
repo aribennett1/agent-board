@@ -80,7 +80,20 @@ export function itemMessageKey(p: Json): string {
   return sec === 'tickets' ? `ticket:${p.item_id}` : sec === 'decision' ? `decision:${p.item_id}` : sec === 'waiting' ? `waiting:${slug(p.item_title)}` : m ? `${sec === 'mine' ? 'mypr' : 'pr'}:${m[1]}/${m[2]}` : `${sec}:${slug(p.item_title)}`;
 }
 
-/** The item an answer-type payload from Eric is about, by the same key the board stores the ask under (bin/ab.mjs askOfBase). Null for events that are not about one item. */
+/**
+ * The item an answer-type payload from Eric is about, by the same key the board stores the ask under (bin/ab.mjs askOfBase). Null for events that are not about one item.
+ * Handles item.message (kind note), decision.answered / decision.not_relevant (kind answer), decision.clarify (kind clarify) and review.answer (kind review).
+ *
+ * @example
+ * ```ts
+ * import { itemOfEvent } from './wake-kind.ts'
+ * const a = itemOfEvent({ event: 'decision.answered', decision_id: 'd1', question: 'Merge it?' })
+ * assert.deepEqual([a.key, a.kind, a.link], ['decision:d1', 'answer', null])
+ * assert.equal(itemOfEvent({ event: 'item.message', item_section: 'tickets', item_id: 'ROWS-1', item_title: 'Fix it' }).key, 'ticket:ROWS-1')
+ * assert.equal(itemOfEvent({ event: 'review.answer', repo: 'widgets', pr: 7, action: 'post', comment_id: 'c1' }).key, 'pr:widgets/7')
+ * assert.equal(itemOfEvent({ event: 'ci.failed' }), null)
+ * ```
+ */
 export function itemOfEvent(p: Json): WakeItem | null {
   const e = p?.event;
   if (e === 'item.message') {

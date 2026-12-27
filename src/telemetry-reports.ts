@@ -37,7 +37,10 @@ export function openReadOnly(path = telemetryDbPath()): DatabaseSync {
   return db;
 }
 
-/** Run one report (name with or without the numeric prefix) for rows since `since` (ISO). */
+/**
+ * Run one report (name with or without the numeric prefix) for rows since `since` (ISO). Throws on an unknown name, listing the known ones.
+ * @no-example needs a telemetry DB with the report tables
+ */
 export function runReport(db: DatabaseSync, name: string, since: string): Record<string, unknown>[] {
   const file = listReports().find((r) => r === name || r.replace(/^\d+-/, '') === name);
   if (!file) throw new Error(`unknown report ${name} (have: ${listReports().join(', ')})`);
@@ -71,7 +74,15 @@ function summaries(db: DatabaseSync): Record<string, unknown> {
   return out;
 }
 
-/** Collector + storage health for GET /api/telemetry/health. Read-only; returns { available: false } on any error. */
+/**
+ * Collector + storage health for GET /api/telemetry/health. Read-only; returns { available: false, error } on any error (a missing DB included).
+ *
+ * @example
+ * ```ts
+ * import { telemetryHealthJson } from './telemetry-reports.ts'
+ * assert.deepEqual(telemetryHealthJson('/nonexistent/telemetry.db'), { available: false, error: 'no telemetry DB at /nonexistent/telemetry.db' })
+ * ```
+ */
 export function telemetryHealthJson(path = telemetryDbPath()): Record<string, unknown> {
   let db: DatabaseSync | null = null;
   try {
@@ -88,7 +99,17 @@ export function telemetryHealthJson(path = telemetryDbPath()): Record<string, un
 }
 
 const cell = (v: unknown): string => (v === null || v === undefined ? '' : typeof v === 'number' && !Number.isInteger(v) ? String(Math.round(v * 100) / 100) : String(v));
-/** Plain-text tables, one per report (bin/telemetry-report.mjs and the daily summary share it). */
+/**
+ * Plain-text tables, one per report (bin/telemetry-report.mjs and the daily summary share it). Columns come from the first row,
+ * cells are cut to 40 chars, non-integers are rounded to 2 decimals; a report with no rows prints "(no rows)".
+ *
+ * @example
+ * ```ts
+ * import { renderTables } from './telemetry-reports.ts'
+ * assert.equal(renderTables({ cost: [{ bot: 'QA', usd: 1.234 }], empty: [] }, '2026-12-01'),
+ *   '\n== cost (since 2026-12-01) ==\nbot  usd \nQA   1.23\n\n== empty (since 2026-12-01) ==\n(no rows)')
+ * ```
+ */
 export function renderTables(out: Record<string, Record<string, unknown>[]>, since: string): string {
   const lines: string[] = [];
   for (const [n, rows] of Object.entries(out)) {

@@ -96,6 +96,15 @@ function samePr(a: { repo?: string; number: number } | null, b: { repo?: string;
 /**
  * True when `by` can close `target` with `ab supersede` without --force: same comment (when either names one),
  * otherwise the same PR, otherwise the same group. A live unanswered question about a different PR or comment is unrelated.
+ * The PR comes from cardPrRef (a PR link, or a "<repo>#<n>" / "#<n>" group); a "pr:<repo>/<n>" group is only compared as a group.
+ *
+ * @example
+ * ```ts
+ * import { relatedForSupersede } from './pr-comment-card.ts'
+ * assert.equal(relatedForSupersede({ id: 'a', group: 'widgets#7' }, { id: 'b', card_ref: 'https://github.com/o/widgets/pull/7' }), true)
+ * assert.equal(relatedForSupersede({ id: 'a', group: 'widgets#7' }, { id: 'b', group: 'widgets#8' }), false)
+ * assert.equal(relatedForSupersede({ id: 'a', group: 'ticket:ROWS-1' }, { id: 'b', group: 'TICKET:ROWS-1' }), true)
+ * ```
  */
 export function relatedForSupersede(target: Json, by: Json): boolean {
   const tc = cardCommentId(target);

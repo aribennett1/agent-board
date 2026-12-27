@@ -303,7 +303,7 @@ export type RegisterResult = { ok: true; registration: Registration; already: bo
  * launcher) are filled from the run's meta.json (CLAUDE_RUNS_DIR/<job>/meta.json: what the launcher recorded at launch); a field given
  * that disagrees with meta.json is refused. The generation is the next one for this worktree (scope): a later job on the same worktree
  * makes this one's continuation stale. Registering the same content again is idempotent (`already`); different content for the same
- * job is a conflict. Never throws.
+ * job is a conflict. A new registration emits a continuation.registered telemetry event. Never throws.
  * @example
  * ```ts
  * import { DatabaseSync } from 'node:sqlite';
@@ -625,8 +625,10 @@ export type CompletionResult = {
  * The completion callback (shadow): revalidates the job's registered continuation against current state and persists the result and what it
  * WOULD run, in one transaction, BEFORE returning ack. Idempotent on the durable queue's key (src/disposition.ts idemKeyOf over the job's
  * event id, its `claude:<id>` work item and its generation): a duplicate or late callback (any status, after the first terminal record)
- * returns the stored record and changes nothing; only a stored result_invalid may be replaced once a valid result exists. Non-terminal
- * callbacks are not recorded. Executes nothing. Never throws.
+ * returns the stored record and changes nothing but that row's `seen` count; only a stored result_invalid may be replaced once a valid result
+ * exists. Non-terminal callbacks are not recorded. With the continuation mode off it returns state 'off' (ack true) and touches nothing.
+ * An unregistered job is state 'unregistered' (ack true); a bad job id or a crash is state 'error' with ack false. Without `status` it is read
+ * from the run's result.json (default finished). A recorded or upgraded result emits continuation.evaluated telemetry. Executes nothing. Never throws.
  * @no-example writes the board DB and reads run files; covered by test/continuations.test.ts
  */
 export function completeContinuation(db: DatabaseSync, a: { jobId: string; status?: string | null; generation?: number | null; at: string; source: 'wake' | 'cli'; runsDir?: string }): CompletionResult {

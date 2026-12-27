@@ -63,7 +63,21 @@ const toDeclined = (c: Finding): Declined => ({
   note: (c.note ?? '').trim() || DEFAULT_NOTE,
 });
 
-/** Everything skipped so far on one PR: its stored declined list plus the skipped comments of its previous pass. */
+/**
+ * Everything skipped so far on one PR: its stored declined list plus the skipped comments of its previous pass, without duplicates
+ * (matchesDeclined). A comment skipped as "Deleted on GitHub ..." is not Eric declining it and is left out. Keeps the newest 60.
+ *
+ * @example
+ * ```ts
+ * import { declinedOf } from './declined.ts'
+ * const prior = { comments: [
+ *   { path: 'app/A.php', line: 3, title: 'Magic number', body: 'Use a constant.', status: 'skipped', note: 'Not worth it' },
+ *   { path: 'app/B.php', line: 9, title: 'Typo', body: 'x', status: 'skipped', note: 'Deleted on GitHub' },
+ *   { path: 'app/C.php', line: 1, title: 'Open', body: 'y', status: 'pending' },
+ * ] }
+ * assert.deepEqual(declinedOf(prior), [{ path: 'app/A.php', line: 3, title: 'Magic number', body: 'Use a constant.', note: 'Not worth it' }])
+ * ```
+ */
 export function declinedOf(prior: { declined?: Declined[]; comments?: Finding[] } | undefined): Declined[] {
   const out: Declined[] = [...(prior?.declined ?? [])];
   for (const c of prior?.comments ?? []) {
@@ -74,7 +88,19 @@ export function declinedOf(prior: { declined?: Declined[]; comments?: Finding[] 
   return out.slice(-MAX_DECLINED);
 }
 
-/** File every new finding that matches an earlier skip as skipped, carrying the earlier note. Posted ones stay posted. */
+/**
+ * File every new finding that matches an earlier skip (matchesDeclined) as skipped, carrying the earlier note. Posted and already-skipped
+ * ones are left as they are. Returns new objects for the carried findings (the input is not mutated) and how many were carried.
+ *
+ * @example
+ * ```ts
+ * import { carryDeclined } from './declined.ts'
+ * const known = [{ path: 'app/A.php', line: 3, title: 'Magic number', body: 'Use a constant.', note: 'Not worth it' }]
+ * const r = carryDeclined(known, [{ path: './app/A.php', line: 40, title: 'magic number', status: 'pending' }, { path: 'app/A.php', title: 'Other', status: 'pending' }])
+ * assert.equal(r.carried, 1)
+ * assert.deepEqual([r.comments[0].status, r.comments[0].note, r.comments[1].status], ['skipped', 'Not worth it', 'pending'])
+ * ```
+ */
 export function carryDeclined<T extends Finding>(known: Declined[], incoming: T[]): { comments: T[]; carried: number } {
   let carried = 0;
   const comments = incoming.map((c) => {
@@ -87,7 +113,19 @@ export function carryDeclined<T extends Finding>(known: Declined[], incoming: T[
   return { comments, carried };
 }
 
-/** Skipped findings for one PR across stored reviews and decision cards, for a card that carries its own findings. */
+/**
+ * Skipped findings for one PR across stored reviews (matching repo and pr) and decision cards (group "pr:<repo>/<pr>", their post_comments),
+ * for a card that carries its own findings. Deduplicated with matchesDeclined.
+ *
+ * @example
+ * ```ts
+ * import { declinedForPr } from './declined.ts'
+ * const skip = { path: 'app/A.php', line: 3, title: 'Magic number', body: 'x', status: 'skipped', note: 'No' }
+ * const board = { reviews: [{ repo: 'widgets', pr: 7, comments: [skip] }], decisions: [{ id: 'qa-7', group: 'pr:widgets/7', post_comments: [{ ...skip }] }] }
+ * assert.deepEqual(declinedForPr(board, 'widgets', 7).map((d) => d.title), ['Magic number'])
+ * assert.deepEqual(declinedForPr(board, 'widgets', 8), [])
+ * ```
+ */
 export function declinedForPr(board: any, repo: string, pr: number): Declined[] {
   const out: Declined[] = [];
   const add = (src: Declined[]) => { for (const d of src) if (!out.some((o) => matchesDeclined({ path: d.path, line: d.line, title: d.title, body: d.body }, o))) out.push(d); };

@@ -45,7 +45,19 @@ export function loadServerConfig(env: Env = process.env): ServerConfig {
   return { dbPath, port, githubWebhookSecret: secret ?? null, webhook: loadWebhookConfig(env), timeZone };
 }
 
-/** The bot identity for CLI writes: --bot flag, else AGENT_BOT. */
+/**
+ * The bot identity for CLI writes (bin/board.ts): --bot flag, else AGENT_BOT. Must be one of AUTHORS (planner, engineer, qa, ops, chief,
+ * human, script: lower case, not the board bot names ab uses). Throws ConfigError when missing or unknown.
+ *
+ * @example
+ * ```ts
+ * import { resolveAuthor } from './config.ts'
+ * assert.equal(resolveAuthor('qa', {}), 'qa')
+ * assert.equal(resolveAuthor(undefined, { AGENT_BOT: 'engineer' }), 'engineer')
+ * assert.throws(() => resolveAuthor(undefined, {}), /--bot or AGENT_BOT is required/)
+ * assert.throws(() => resolveAuthor('QA', {}), /bot must be one of/)
+ * ```
+ */
 export function resolveAuthor(flag: string | undefined, env: Env = process.env): Author {
   const b = flag ?? env.AGENT_BOT;
   if (!b) throw new ConfigError(`--bot or AGENT_BOT is required (one of ${AUTHORS.join(', ')})`);
@@ -185,7 +197,17 @@ export function loadContinuationMode(env: Env = process.env): { mode: Continuati
 
 export type PlannerGlanceConfig ={ routedFile: string; plansDir: string; openTicketsFile: string };
 
-/** Planner ticket glance: the planner-routed file and open-tickets.json (defaults next to the db) and the plans dir (default /workspace/plans). */
+/**
+ * Planner ticket glance: the planner-routed file and open-tickets.json (defaults next to the db) and the plans dir (default /workspace/plans).
+ * Overrides: AB_PLANNER_ROUTED_FILE, AB_OPEN_TICKETS_FILE, AB_PLANS_DIR. Reads no files.
+ *
+ * @example
+ * ```ts
+ * import { loadPlannerGlanceConfig } from './config.ts'
+ * assert.deepEqual(loadPlannerGlanceConfig({}, '/data/board.db'), { routedFile: '/data/planner-routed.txt', openTicketsFile: '/data/open-tickets.json', plansDir: '/workspace/plans' })
+ * assert.equal(loadPlannerGlanceConfig({ AB_PLANS_DIR: '/tmp/plans' }, '/data/board.db').plansDir, '/tmp/plans')
+ * ```
+ */
 export function loadPlannerGlanceConfig(env: Env = process.env, dbPath = loadDbPath(env)): PlannerGlanceConfig {
   const dir = dirname(resolve(dbPath));
   return {

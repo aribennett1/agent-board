@@ -100,7 +100,13 @@ export function ericEvent(db: DatabaseSync, p: Json, text: string, at: string, k
   recordEvent(db, { ticket: tickets, bot: 'Eric', kind: 'eric.answered', at, detail: { card, text: clip(text), event: p.event, ...(p.kind ? { ask: p.kind } : {}) }, source_key: key });
 }
 
-/** One ui_log line ({at, bot?, op, ...}), written by bin/ab.mjs log() and read back by the backfill: the same mapping both times. */
+/**
+ * One ui_log line ({at, bot?, op, ...}), written by bin/ab.mjs log() and read back by the backfill: the same mapping both times.
+ * Records one ticket event for the ops it maps (raise, slack-draft, assistant, answer, clear, supersede, slack-posted, reply, plan, ticket,
+ * detail, review-status); any other op is ignored. `b` is the board document to find the card in (default: the board in `db`); a card not
+ * on it is looked up in archive_cards.
+ * @no-example writes a ticket event row, covered by test/ticket-events.test.ts
+ */
 export function logEvent(db: DatabaseSync, o: Json, b?: Json): void {
   const KIND: Record<string, string> = { raise: 'card.raised', 'slack-draft': 'slack.drafted', assistant: 'card.raised', answer: 'eric.answered', clear: 'card.cleared', supersede: 'card.superseded',
     'slack-posted': 'slack.posted', reply: 'bot.reply', plan: 'plan.written', ticket: 'ticket.written', detail: 'detail.updated', 'review-status': 'review.status' };

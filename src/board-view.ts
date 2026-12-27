@@ -80,15 +80,47 @@ function turnOfSettled(c: Json, b: Json): EricsTurn {
  * THE test of "waiting on Eric and visible to him" for one card on board `b` (asks, stamps, heads): the same chain Home uses
  * (withSettled, needsYou, isActionable: isCleared, findingOnEricsTurn, cardStale). bin/ab.mjs, ab reviews, the review card
  * reuse rule, the In flight table and the notice card-id check all ask this, so none of them can drift from Home.
+ * Closed reasons (`why`): a statement, stale: <reason>, answered, every finding answered, his note is with the bot (held: true), cleared.
+ *
+ * @example
+ * ```ts
+ * import { ericsTurn } from './board-view.ts'
+ * const b = { asks: [], details: {}, decisions: [], stamps: {}, heads: {}, glance: { waiting: [], tickets: [], others: [], mine: [] } }
+ * const d = { id: 'engineer-merge-it', raised_by: 'Engineer', title: 'Merge the cache fix', question: 'Merge the cache fix?', options: [{ id: 'yes', label: 'Yes' }], created_at: '2026-12-01T00:00:00Z' }
+ * assert.deepEqual(ericsTurn(d, b), { open: true })
+ * assert.deepEqual(ericsTurn({ ...d, answer: { answer: 'yes' } }, b), { open: false, held: false, why: 'answered' })
+ * assert.deepEqual(ericsTurn({ ...d, pending_bot: { at: '2026-12-02T00:00:00Z', note: 'why?' } }, b), { open: false, held: true, why: 'his note is with the bot' })
+ * ```
  */
 export const ericsTurn = (d: Json, b: Json): EricsTurn => turnOfSettled(settledCard(d, arr(b.asks)), b);
-/** ericsTurn(d, b).open: the card is waiting on Eric and visible on his Home. */
+/**
+ * ericsTurn(d, b).open: the card is waiting on Eric and visible on his Home.
+ *
+ * @example
+ * ```ts
+ * import { onEricsTurn } from './board-view.ts'
+ * const b = { asks: [], details: {}, decisions: [], stamps: {}, heads: {}, glance: { waiting: [], tickets: [], others: [], mine: [] } }
+ * const d = { id: 'engineer-merge-it', raised_by: 'Engineer', title: 'Merge the cache fix', question: 'Merge the cache fix?', options: [{ id: 'yes', label: 'Yes' }], created_at: '2026-12-01T00:00:00Z' }
+ * assert.equal(onEricsTurn(d, b), true)
+ * assert.equal(onEricsTurn({ ...d, superseded_by: 'engineer-merge-it-v2' }, b), false)
+ * ```
+ */
 export const onEricsTurn = (d: Json, b: Json): boolean => ericsTurn(d, b).open;
 
 /**
  * Whether a card is still open work: on Eric's turn, or held with the bot by his note. An answered, settled (every finding answered),
  * posted, stale or superseded card is not. ab's duplicate_question check asks this too, so an answered card never blocks a new one
  * while Home treats it as answered (Engineer's -v3 rebuild of engineer-prc-2360-4918644217, Dec 14 2026).
+ *
+ * @example
+ * ```ts
+ * import { cardStillOpen } from './board-view.ts'
+ * const b = { asks: [], details: {}, decisions: [], stamps: {}, heads: {}, glance: { waiting: [], tickets: [], others: [], mine: [] } }
+ * const d = { id: 'engineer-merge-it', raised_by: 'Engineer', title: 'Merge the cache fix', question: 'Merge the cache fix?', options: [{ id: 'yes', label: 'Yes' }], created_at: '2026-12-01T00:00:00Z' }
+ * assert.equal(cardStillOpen(d, b), true)
+ * assert.equal(cardStillOpen({ ...d, pending_bot: { at: '2026-12-02T00:00:00Z', note: 'why?' } }, b), true) // held with the bot
+ * assert.equal(cardStillOpen({ ...d, answer: { answer: 'yes' } }, b), false)
+ * ```
  */
 export function cardStillOpen(d: Json, b: Json): boolean {
   const t = ericsTurn(d, b);

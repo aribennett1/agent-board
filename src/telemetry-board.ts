@@ -127,7 +127,17 @@ export function taskEvent(kind: string, f: { task?: Json | null; taskId: string;
 
 /**
  * gh call facts for the subprocess event: normalized operation + fingerprint, target repo/PR (exact: from the args),
- * response sha256 (equality only), and the refresh cycle it ran in. Never the query variables' other values or the body.
+ * SHA-256 of stdout (first 32 hex chars, equality only; null for empty output). Never the query variables' other values or the body.
+ * The refresh cycle is not added here: subprocessEvent adds it when it emits. `{}` if the args cannot be read.
+ *
+ * @example
+ * ```ts
+ * import { ghEventMeta } from './telemetry-board.ts'
+ * const m = ghEventMeta(['api', 'repos/ROWSHR/rows-backend/pulls/42/comments'], '[]')
+ * assert.deepEqual([m.op, m.target_repo, m.target_pr], ['api repos/:o/:r/pulls/:n/comments', 'rows-backend', 'rows-backend#42'])
+ * assert.match(m.out_sha256, /^[0-9a-f]{32}$/)
+ * assert.equal(ghEventMeta(['pr', 'view', '7', '--repo', 'ROWSHR/widgets'], '').out_sha256, null)
+ * ```
  */
 export function ghEventMeta(args: string[], stdout: string | null | undefined): Json {
   try {
@@ -136,7 +146,12 @@ export function ghEventMeta(args: string[], stdout: string | null | undefined): 
   } catch { return {}; }
 }
 
-/** One subprocess run through a shared helper (category, duration, exit, output size, refresh cycle when inside one). */
+/**
+ * Emits one telemetry event (source subprocess, kind = `category`) for a subprocess run through a shared helper: duration from `startedAt`
+ * (epoch ms) to now, outcome ok / exit_<code> / error (code null), output size, retries, the refresh cycle when inside one, and `meta`
+ * (a ghEventMeta result's target_pr "<repo>#<n>" also sets the event's pr and repo). Never throws.
+ * @no-example writes a telemetry event
+ */
 export function subprocessEvent(f: { category: string; startedAt: number; code: number | null; outBytes?: number | null; uid?: string; parent?: string | null; retries?: number; meta?: Json }): void {
   safe(() => {
     const cycle = currentCycle();

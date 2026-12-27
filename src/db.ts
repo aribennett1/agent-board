@@ -92,7 +92,11 @@ export function migratePrWatch(db: DatabaseSync) {
   }
 }
 
-/** Existing DBs may have wake_targets without the per-item columns and bot_wake_log without kind (src/wake-kind.ts). Safe to run again; old rows stay fyi. */
+/**
+ * Existing DBs may have wake_targets without the per-item columns and bot_wake_log without kind (src/wake-kind.ts). Safe to run again; old rows stay fyi.
+ * Also adds handoff_notes.seen, context_reads.bot / session_id and wake_outbox.payload / state_keys when missing. Tables that do not exist are skipped.
+ * @no-example alters the tables of an existing board DB, covered by every open()
+ */
 export function migrateWake(db: DatabaseSync) {
   // Handoff notes written before the brief's since-your-handoff delta keep seen NULL (everything prints in full).
   const handoff = (db.prepare('PRAGMA table_info(handoff_notes)').all() as { name: string }[]).map((c) => c.name);

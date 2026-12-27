@@ -24,7 +24,8 @@ export const DEFAULT_CAPABILITY_OPTS: CapabilityOpts = { windowMs: 20_000, minTo
 const ms = (s: string) => Date.parse(s);
 
 /**
- * Deliveries from two sources, de-duplicated: a telemetry row within 2 s of a wake_outbox row for the same bot is the same delivery.
+ * Deliveries from two sources, de-duplicated: a telemetry row within 2 s of a wake_outbox row for the same bot (case-insensitive) is the same
+ * delivery. Rows with an unparseable time are dropped; the result is sorted by time, then bot.
  * @example
  * ```ts
  * import { mergeDeliveries } from './session-capability.ts'

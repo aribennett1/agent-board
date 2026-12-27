@@ -90,7 +90,11 @@ export function loadCredentials(): CursorCredentials | null {
   }
 }
 
-/** Atomic write (tmp + fsync + rename), file 0600, dir 0700. */
+/**
+ * Saves the Cursor credentials to credPath(): atomic write (tmp + fsync + rename), file 0600, dir 0700. email and expiry are read from the
+ * access token's JWT when not given. Returns what was stored.
+ * @no-example writes the credentials file
+ */
 export function saveCredentials(input: { accessToken: string; refreshToken?: string | null; email?: string | null }): CursorCredentials {
   ensureDir();
   const info = jwtInfo(input.accessToken);
@@ -153,7 +157,10 @@ export interface PollResult {
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-/** Poll until the browser sign-in completes. 404 = pending; backoff min(1s*1.2^i, 10s). */
+/**
+ * Poll until the browser sign-in completes. 404 = pending; backoff min(1s*1.2^i, 10s). Gives up after timeoutMs (default 30 min).
+ * @no-example async network polling (fetch and sleep are injectable), covered by test/cursor-auth.test.ts
+ */
 export async function pollForLogin(
   pkce: Pick<PkceSession, "uuid" | "verifier">,
   opts: { timeoutMs?: number; fetchImpl?: FetchLike; sleepImpl?: (ms: number) => Promise<void>; onPending?: (i: number) => void } = {},

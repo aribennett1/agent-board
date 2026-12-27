@@ -117,6 +117,17 @@ export function buildPlansReport(o: { plansDir: string; prs: PrLite[]; openCards
 /**
  * A buildPlansReport result as an aligned text table (ticket, category, status, prs, open cards, base; cells cut to 60 chars) and a
  * line of counts per category. Pure.
+ *
+ * @example
+ * ```ts
+ * import { plansTable } from './plans-report.ts'
+ * const r = { plans: [{ ticket: 'ROWS-1', category: 'open_pr', status_kind: 'approved', prs: [{ number: 12, state: 'OPEN', draft: true }], open_cards: [], base: 'dev' }],
+ *   counts: { approved_no_pr: 0, approved_closed_pr: 0, pending_or_blocked: 0, open_pr: 1, merged: 0, dropped: 0 } }
+ * const lines = plansTable(r).split('\n')
+ * assert.match(lines[0], /^ticket\s+category\s+status\s+prs\s+open cards\s+base$/)
+ * assert.match(lines[1], /^ROWS-1\s+open_pr\s+approved\s+#12 open draft\s+-\s+dev$/)
+ * assert.match(lines[3], /^approved_no_pr: 0 .* open_pr: 1 /)
+ * ```
  */
 export function plansTable(r: ReturnType<typeof buildPlansReport>): string {
   const rows = r.plans.map((p) => [p.ticket, p.category, p.status_kind, p.prs.map((x) => '#' + x.number + ' ' + x.state.toLowerCase() + (x.draft ? ' draft' : '')).join(', ') || '-',

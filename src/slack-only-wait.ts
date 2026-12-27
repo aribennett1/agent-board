@@ -20,7 +20,21 @@ export function onlySlackLeft(board: Json, d: Json, replied: ReadonlySet<string>
   return sent && !mates.some((c: Json) => !sentOut(c) && ericsTurn(c, board).open) ? sent : null;
 }
 
-/** Refusal for ab reply --status waiting:eric (no --question) that would put an answered card back on his turn while only a sent Slack draft is left. */
+/**
+ * Refusal for ab reply --status waiting:eric (no --question) that would put an answered card back on his turn while only a sent Slack draft is left
+ * (onlySlackLeft). Returns the refusal text, or null.
+ *
+ * @example
+ * ```ts
+ * import { slackOnlyReplyError } from './slack-only-wait.ts'
+ * const d = { id: 'plan-1', group: 'ticket:ROWS-1', answer: { answer: 'Go' } }
+ * const sent = { id: 'slack-1', group: 'ticket:ROWS-1', kind: 'slack_draft', slack: { text: 'x' }, slack_posted: { at: 't' } }
+ * const board = { decisions: [d, sent] }
+ * assert.match(slackOnlyReplyError(board, d, 'waiting:eric', undefined, new Set()), /waits on product, not on Eric/)
+ * assert.equal(slackOnlyReplyError(board, d, 'waiting:eric', undefined, new Set(['slack-1'])), null) // product replied: news for him
+ * assert.equal(slackOnlyReplyError(board, d, 'done', undefined, new Set()), null)
+ * ```
+ */
 export function slackOnlyReplyError(board: Json, d: Json | null | undefined, status: unknown, question: unknown, replied: ReadonlySet<string>): string | null {
   if (!d?.answer || question || String(status ?? '').trim().toLowerCase() !== 'waiting:eric') return null;
   const sent = onlySlackLeft(board, d, replied);

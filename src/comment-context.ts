@@ -47,7 +47,17 @@ export function contextLabel(paragraph: string): string | null {
   return (m[1] ?? m[2]).trim();
 }
 
-/** Why a comment body still carries the context story, or null when it is a clean posted body. */
+/**
+ * Why a comment body still carries the context story, or null when it is a clean posted body. `field` names the field in the message.
+ * Paragraphs inside code fences are never read. Null for a non-string body.
+ *
+ * @example
+ * ```ts
+ * import { contextInBodyError } from './comment-context.ts'
+ * assert.match(contextInBodyError('**What this PR adds.** A cache.\n\nWhat do you think about a TTL?'), /^body opens a context section \("What this PR adds"\)/)
+ * assert.equal(contextInBodyError('What do you think about a TTL?'), null)
+ * ```
+ */
 export function contextInBodyError(body: unknown, field = 'body'): string | null {
   if (typeof body !== 'string') return null;
   for (const p of paragraphs(body)) {
@@ -111,7 +121,20 @@ const open = (c: { status?: string }) => c.status !== 'posted' && c.status !== '
 const reviewKey = (r: { repo: string; pr: number }, c: Draft, i: number) => `review:${r.repo}#${r.pr}:${c.id ?? i}`;
 const findingKey = (d: Card, c: Draft, i: number) => `${d.id}:${c.n ?? i + 1}`;
 
-/** Moves the context story out of every open drafted comment (Reviews tab and per-finding cards). Safe to rerun. */
+/**
+ * Moves the context story out of every open drafted comment (Reviews tab and per-finding cards) with moveContextOut. Mutates `b`.
+ * Returns the moved keys: "review:<repo>#<pr>:<id>" for a Reviews-tab row, "<card id>:<n>" for a card finding. Safe to rerun.
+ *
+ * @example
+ * ```ts
+ * import { splitBoardContext } from './comment-context.ts'
+ * const c = { id: 'c1', status: 'pending', body: '**The gap.** No retry today.\n\nWhat do you think about adding a retry?' }
+ * const b = { reviews: [{ repo: 'widgets', pr: 7, comments: [c] }] }
+ * assert.deepEqual(splitBoardContext(b), ['review:widgets#7:c1'])
+ * assert.deepEqual([c.context, c.body], ['**The gap.** No retry today.', 'What do you think about adding a retry?'])
+ * assert.deepEqual(splitBoardContext(b), [])
+ * ```
+ */
 export function splitBoardContext(b: Board): string[] {
   const moved: string[] = [];
   for (const r of b.reviews ?? []) (r.comments ?? []).forEach((c, i) => { if (open(c) && moveContextOut(c)) moved.push(reviewKey(r, c, i)); });
@@ -128,7 +151,18 @@ function cardPr(d: Card): number | null {
 /**
  * Fills context on open drafted comments that have none, in order: the same comment's story in an earlier board (the
  * pre-split backup), the card's own context (for a finding on a card), or the context of the card finding for the same
- * PR comment (label "#1 c3" for Reviews-tab c3). Returns what was filled and from where. Safe to rerun.
+ * PR comment (label "#1 c3" for Reviews-tab c3). Returns what was filled and from where (backup, card, or "card <id>"). Mutates `b`. Safe to rerun.
+ * A Reviews-tab row never takes its review card's own context: only a backup story or a matching card finding's context.
+ *
+ * @example
+ * ```ts
+ * import { recoverBoardContext } from './comment-context.ts'
+ * const f = { n: 1, status: 'pending', body: 'What do you think about a TTL?' }
+ * const b = { decisions: [{ id: 'qa-7', context: 'The cache never expires.', post_comments: [f] }] }
+ * assert.deepEqual(recoverBoardContext(b), [{ id: 'qa-7:1', from: 'card' }])
+ * assert.equal(f.context, 'The cache never expires.')
+ * assert.deepEqual(recoverBoardContext(b), [])
+ * ```
  */
 export function recoverBoardContext(b: Board, earlier?: Board): { id: string; from: string }[] {
   const out: { id: string; from: string }[] = [];
@@ -165,7 +199,19 @@ export function recoverBoardContext(b: Board, earlier?: Board): { id: string; fr
   return out;
 }
 
-/** Open drafted comments that still have no context for Eric. */
+/**
+ * Open drafted comments that still have no context for Eric (same keys as splitBoardContext). Findings on an answered card are not counted.
+ *
+ * @example
+ * ```ts
+ * import { missingContext } from './comment-context.ts'
+ * const b = {
+ *   reviews: [{ repo: 'widgets', pr: 7, comments: [{ id: 'c1', status: 'pending', body: 'x' }, { id: 'c2', status: 'posted', body: 'y' }] }],
+ *   decisions: [{ id: 'qa-7', answer: { answer: 'Post' }, post_comments: [{ n: 1, status: 'pending', body: 'z' }] }],
+ * }
+ * assert.deepEqual(missingContext(b), ['review:widgets#7:c1'])
+ * ```
+ */
 export function missingContext(b: Board): string[] {
   const out: string[] = [];
   for (const r of b.reviews ?? []) (r.comments ?? []).forEach((c, i) => { if (open(c) && !hasText(c.context)) out.push(reviewKey(r, c, i)); });
@@ -173,7 +219,18 @@ export function missingContext(b: Board): string[] {
   return out;
 }
 
-/** Why an unposted drafted comment cannot be stored without context, or null. */
+/**
+ * Why an unposted drafted comment cannot be stored without context, or null. `field` names the comment in the message.
+ * Posted and skipped comments never need it.
+ *
+ * @example
+ * ```ts
+ * import { missingContextError } from './comment-context.ts'
+ * assert.match(missingContextError({ status: 'pending', body: 'What do you think?' }, 'post_comments[0]'), /^post_comments\[0\] needs a non-empty "context"/)
+ * assert.equal(missingContextError({ status: 'pending', body: 'x', context: 'Why.' }, 'f'), null)
+ * assert.equal(missingContextError({ status: 'posted', body: 'x' }, 'f'), null)
+ * ```
+ */
 export function missingContextError(c: Draft, field: string): string | null {
   if (!open(c) || hasText(c.context)) return null;
   return `${field} needs a non-empty "context": the story Eric reads on the board before he decides (what the PR adds, how the code works today, the gap). It is never posted; the body stays the ask only`;

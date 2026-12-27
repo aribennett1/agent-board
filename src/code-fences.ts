@@ -78,7 +78,18 @@ function fenceListItems(text: string): string {
   return changed ? out.join('\n') : text;
 }
 
-/** Wrap unambiguous unfenced code (language-tag prefix, or the same on a list item). */
+/**
+ * Wrap unambiguous unfenced code (language-tag prefix, or the same on a list item). The text after the tag must look like code
+ * (looksLikeCode); anything else comes back unchanged.
+ *
+ * @example
+ * ```ts
+ * import { fenceBareCode } from './code-fences.ts'
+ * assert.equal(fenceBareCode('php $x = 1;'), '```php\n$x = 1;\n```')
+ * assert.equal(fenceBareCode('- sql SELECT 1;'), '- ```sql\n  SELECT 1;\n  ```')
+ * assert.equal(fenceBareCode('php is fine here'), 'php is fine here')
+ * ```
+ */
 export function fenceBareCode(text: string): string {
   if (typeof text !== 'string' || !text) return text;
   const whole = wrapLangPrefixed(text);
@@ -177,7 +188,20 @@ function setExtra(d: Json, field: string, value: string): void {
   if (row && typeof row === 'object' && !Array.isArray(row)) (row as Json)[m[2]] = value;
 }
 
-/** Wrap language-prefixed unfenced code on every user-visible card field. Mutates `d`. */
+/**
+ * Wrap language-prefixed unfenced code on every user-visible card field (ticket-links visibleFields) plus seen, proposed_fix and
+ * fixes[].seen / .proposed, with fenceBareCode. Mutates `d`.
+ *
+ * @example
+ * ```ts
+ * import { applyCodeFences } from './code-fences.ts'
+ * const d = { title: 'Fix', context: 'php $x = 1;', proposed_fix: 'ts const y = 2;' }
+ * applyCodeFences(d)
+ * assert.equal(d.context, '```php\n$x = 1;\n```')
+ * assert.equal(d.proposed_fix, '```ts\nconst y = 2;\n```')
+ * assert.equal(d.title, 'Fix')
+ * ```
+ */
 export function applyCodeFences(d: Json): void {
   for (const [field, text] of visibleFields(d)) {
     const next = fenceBareCode(text);

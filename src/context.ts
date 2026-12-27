@@ -168,7 +168,18 @@ export function buildContext(board: Json, o: ContextOptions): BotContext {
   return { text: out.join('\n'), open: open.length, asks: picked.length, read_keys: [...new Set([...cardKeys, ...picked.map((a) => String(a.item_key))])] };
 }
 
-/** One card in full (context, every thread message, unclipped), any bot's: the on-demand detail behind a clipped view. */
+/**
+ * One card in full (context, every thread message, unclipped), any bot's: the on-demand detail behind a clipped view.
+ * The first line names the card, the time (ET) and who raised it. Read-only.
+ *
+ * @example
+ * ```ts
+ * import { cardDetail } from './context.ts'
+ * const d = { id: 'd1', raised_by: 'Engineer', title: 'Merge it?', question: 'Merge #12?', options: [{ label: 'Yes' }] }
+ * const out = cardDetail({ decisions: [d], details: {}, asks: [] }, d, { bot: 'Engineer', now: new Date('2026-12-01T15:00:00Z'), isOpen: () => true })
+ * assert.match(out.split('\n')[0], /^ab context --card d1 \(.+ ET\), raised by Engineer\.$/)
+ * ```
+ */
 export function cardDetail(board: Json, d: Json, o: ContextOptions): string {
   const full = { ...o, full: true };
   return [`ab context --card ${d.id} (${stamp(o.now.toISOString(), o.now, o.timeZone)} ET), raised by ${raisedByOf(d, board.details) ?? 'unknown'}.`, '', ...renderCard(board, d, full, { clipN: DEFAULTS.clip, last: DEFAULTS.last })].join('\n');
@@ -223,6 +234,16 @@ export function paginate(text: string, max = PAGE_BYTES): string[] {
  * A short stable id of what a view says, for `--since <rev>`. The time stamp in the first line and NEW marks (which
  * reading itself clears) do not count, so the rev only moves when the board says something different. Without --since a
  * call always prints the data: a fresh session or a reset context never gets "unchanged".
+ * Returns "r" plus the first 10 hex chars of a SHA-256.
+ *
+ * @example
+ * ```ts
+ * import { contextRev } from './context.ts'
+ * const a = contextRev('ab context (Dec 1, 10:00 AM ET)\n• NEW card d1')
+ * assert.match(a, /^r[0-9a-f]{10}$/)
+ * assert.equal(contextRev('ab context (Dec 1, 10:05 AM ET)\n• card d1'), a) // header and NEW marks do not count
+ * assert.notEqual(contextRev('ab context (Dec 1, 10:05 AM ET)\n• card d2'), a)
+ * ```
  */
 export function contextRev(text: string): string {
   const body = text.split('\n').slice(1).join('\n').replace(/\bNEW /g, '');

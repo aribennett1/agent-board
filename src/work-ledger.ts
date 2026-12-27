@@ -262,7 +262,29 @@ export function unownedWork(db: DatabaseSync, now: Date): WorkItem[] {
   });
 }
 
-/** ab work: open items (or every item with all), newest first; unowned = the invariant's violations. */
+/**
+ * ab work: open items oldest first (first_seen_at, id); with `all`, every item including resolved ones, most recently updated first;
+ * with `unowned`, only the invariant's violations (unownedWork, oldest first; it wins over `all`). `pr` ("<repo>#<n>") filters to one PR.
+ * counts is the number of returned items per state. Creates the ledger tables if missing; otherwise read-only.
+ *
+ * @example
+ * ```ts
+ * import { DatabaseSync } from 'node:sqlite'
+ * import { ensureWorkLedger, workReport } from './work-ledger.ts'
+ * const db = new DatabaseSync(':memory:')
+ * ensureWorkLedger(db)
+ * const add = db.prepare('INSERT INTO work_items (id, kind, pr, state, first_seen_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
+ * add.run('ci:widgets/1', 'ci', 'widgets#1', 'unassigned', '2026-12-01T00:00:00Z', '2026-12-03T00:00:00Z')
+ * add.run('conflict:widgets/2', 'conflict', 'widgets#2', 'working', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z')
+ * add.run('ci:widgets/3', 'ci', 'widgets#3', 'resolved', '2026-12-01T00:00:00Z', '2026-12-04T00:00:00Z')
+ * const now = new Date('2026-12-05T00:00:00Z')
+ * const open = workReport(db, { now })
+ * assert.deepEqual(open.items.map((w) => w.id), ['ci:widgets/1', 'conflict:widgets/2'])
+ * assert.deepEqual(open.counts, { unassigned: 1, working: 1 })
+ * assert.equal(workReport(db, { all: true, now }).items[0].id, 'ci:widgets/3')
+ * assert.deepEqual(workReport(db, { pr: 'widgets#2', now }).items.map((w) => w.id), ['conflict:widgets/2'])
+ * ```
+ */
 export function workReport(db: DatabaseSync, o: { unowned?: boolean; all?: boolean; pr?: string | null; now: Date }): { items: WorkItem[]; counts: Record<string, number> } {
   ensureWorkLedger(db);
   let items = o.unowned ? unownedWork(db, o.now) : o.all ? (db.prepare('SELECT * FROM work_items ORDER BY updated_at DESC').all() as unknown as WorkItem[]) : openWork(db);

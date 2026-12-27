@@ -29,7 +29,16 @@ export function cardIdsIn(text: string): string[] {
  * The problems that make ab say / notify / note refuse texts: each bot card id they name that is not open on Eric's Home (on the
  * board but not his turn, gone per closedReason, or never seen but shaped like an ab build id), plus each review row (cN) they name
  * next to its PR that is on his turn but hidden. closedReason(id): why a card that left the board is gone ("cleared" / "archived"),
- * else null. Pure: reads only b.
+ * else null. Pure: reads only b. A never-seen id that is not shaped like an ab build id (engineer-plan-and-verify) is not a problem.
+ *
+ * @example
+ * ```ts
+ * import { hiddenCardIds } from './notice-card-ids.ts'
+ * const b = { asks: [], details: {}, decisions: [], stamps: {}, heads: {}, glance: { waiting: [], tickets: [], others: [], mine: [] } }
+ * const gone = (id) => (id === 'qa-pr-2114-tests' ? 'cleared' : null)
+ * assert.deepEqual(hiddenCardIds(['See qa-pr-2114-tests and engineer-pr-2115-merge.', 'Used engineer-plan-and-verify.'], b, gone),
+ *   [{ id: 'qa-pr-2114-tests', why: 'cleared' }, { id: 'engineer-pr-2115-merge', why: 'no such card on the board' }])
+ * ```
  */
 export function hiddenCardIds(texts: Array<string | undefined>, b: Json, closedReason: (id: string) => string | null): CardIdProblem[] {
   const all = texts.map((t) => String(t ?? '')).join('\n');

@@ -25,7 +25,16 @@ export function markRevisePending(board: Json, p: Json): boolean {
 /**
  * Everything one payload from him does to the stored board, in the same write that records the ask: a finding note
  * parks the finding, a Post / Don't post closes its row, a revise note parks the card, and an answer settles the card.
- * noted: a note or row answer changed something; settled: the board changed at all.
+ * noted: a note or row answer changed something; settled: the board changed at all. Mutates `board`.
+ *
+ * @example
+ * ```ts
+ * import { recordResponse } from './answered.ts'
+ * const d = { id: 'd1', options: [{ id: 'yes', label: 'Yes' }], created_at: '2026-12-01T00:00:00Z' }
+ * const p = { event: 'decision.answered', decision_id: 'd1', answer: 'yes', answer_label: 'Yes', answered_at: '2026-12-02T00:00:00Z' }
+ * assert.deepEqual(recordResponse({ decisions: [d] }, p), { noted: false, settled: true })
+ * assert.deepEqual(d.answer, { answer: 'yes', answer_label: 'Yes', answered_by: 'app', answered_at: '2026-12-02T00:00:00.000Z' })
+ * ```
  */
 export function recordResponse(board: Json, p: Json): { noted: boolean; settled: boolean } {
   const noted = markNotePending(board, p) || markAnswered(board, p) || markRevisePending(board, p);
@@ -94,7 +103,20 @@ export function payloadOfAsk(d: Json, a: Json): Json | null {
   return one ? { ...base, answer: one.id, answer_label: one.label } : { ...base, answer: 'custom', answer_label: said, custom_text: said };
 }
 
-/** Marks every card he answered but the board never closed (an answer ask exists, the card has no answer). Returns the ids. */
+/**
+ * Marks every card he answered but the board never closed (an "<id>:answer" ask exists, the card has no answer), from the newest such ask
+ * (payloadOfAsk, settleDecision: an ask older than the card's latest revision does not count). Mutates `board`. Returns the ids.
+ *
+ * @example
+ * ```ts
+ * import { healAnswers } from './answered.ts'
+ * const d = { id: 'd1', options: [{ id: 'yes', label: 'Yes' }] }
+ * const board = { decisions: [d], asks: [{ id: 'd1:answer', item_key: 'decision:d1', kind: 'answer', text: 'Yes', at: '2026-12-01T00:00:00Z' }] }
+ * assert.deepEqual(healAnswers(board), ['d1'])
+ * assert.equal(d.answer.answer, 'yes')
+ * assert.deepEqual(healAnswers(board), [])
+ * ```
+ */
 export function healAnswers(board: Json): string[] {
   const healed: string[] = [];
   for (const d of Array.isArray(board.decisions) ? board.decisions : []) {

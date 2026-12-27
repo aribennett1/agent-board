@@ -153,6 +153,7 @@ export function stampAuthors(b: Json, prevJson: () => string | undefined): void 
   const newEntry = loose.find(([k, e]) => !((prev.details?.[k]?.thread ?? []) as Json[]).some((o) => o?.at === e.at && o?.from === 'bot'));
   if (newEntry) throw new NoAuthorError('bot: the reply on ' + newEntry[0] + ' names no bot. Pass --bot <' + [...BOARD_BOTS].join('|') + '> (or set AGENT_BOT); nothing was written');
 }
+/** The top-level card fields a raise may carry: ab raise refuses any other key as unknown_field (a video goes through --video, never the JSON). */
 export const ALLOWED = new Set(["id", "title", "card_ref", "context", "question", "what_happens_after", "details", "options", "multiSelect", "allowCustom", "priority", "pinned", "created_at", "section", "rule", "seen", "proposed_fix", "bot", "fixes", "svg", "tier", "estimate", "unblocks", "sha", "group", "glance", "joke", "recommendation", "draft", "superseded_by", "stale_reason", "severity", "answers_comment", "post_text", "current_text", "post_comments", "already_decided", "raised_by", "kind", "slack", "repeat_of", "fix_sha", "undo_pass"]);
 // Priority: missing (or anything else in a hand-edited file) means medium.
 export const PRIORITIES = ["high", "medium", "low"];
@@ -1396,7 +1397,10 @@ export type RaiseOpts = {
   statement?: boolean;
   /** CLI --video: copies the file and returns the stored path (may exit the process itself on a bad file). */
   video?: (id: string) => string;
-  /** A re-raise of a draft Eric declined is dropped: the CLI says so on stderr and logs it. */
+  /**
+   * Not read by writeRaise. The declined-draft callback that is used is sqlBoardIO's own `onDeclined` option (passed to storeRows): a re-raise
+   * of a draft Eric declined is dropped there, and the CLI says so on stderr and logs it.
+   */
   onDeclined?: (x: { repo: string; pr: number; row: Json; cardId: string | null }) => void;
   /** `ab raise --check`: run every refusal the real write runs (cleared, archived, lifecycle, stored-card shape rules), then stop before
    *  storing. --check used to skip raiseShapeError, so a bad group passed --check and was refused missing_group on the real raise
@@ -1485,6 +1489,8 @@ export function openQaReadyDuplicate(cards: Json[], id: string, sha?: unknown): 
  * Side effects (through io, in one transaction): writes the board document; a new qa-<N>-ready-<sha> id is stored as qa-pr-<N>-ready-<sha>
  * (d.id is changed); older open push cards for the same group at another sha, older open QA ready cards for the same PR, and
  * open PR-comment placeholders this card names are marked superseded_by it. o.video may copy a file. o.dryRun stops before any write.
+ * Declined findings: post_comments are run through carryDeclined only for a group shaped "pr:<repo>/<n>", which raiseShapeError then refuses
+ * (missing_group), so in practice nothing is carried here; declined rows are handled when the board is stored (sqlBoardIO, storeRows).
  * Exit codes: 2 for field rules, 4 for terminal refusals (cleared, archived, duplicate QA ready, lifecycle, retired push card), 6 when the
  * write fails (NOT POSTED).
  *

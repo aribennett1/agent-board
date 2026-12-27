@@ -186,7 +186,18 @@ export function isSlackSendPrompt(s: string): boolean {
 const MISPLACED =
   'this looks like a Slack message draft (the standing "This is Eric\'s bot posting on his behalf." line used as the message, or a Send / Post to Slack option). Use ab slack-draft instead.';
 
-/** Refuse a Slack message draft on a regular decision card or reply. slack_draft cards are allowed. */
+/**
+ * Refuse a Slack message draft on a regular decision card or reply. slack_draft cards are allowed. Returns the refusal text, or null.
+ * A draft is the standing SLACK_PREFIX line used as message text (not just quoted), or a question / option label that is a Send / Post to Slack prompt.
+ *
+ * @example
+ * ```ts
+ * import { misplacedSlackDraftError, SLACK_PREFIX } from './slack-draft.ts'
+ * assert.match(misplacedSlackDraftError({ title: 'Reply', context: SLACK_PREFIX + ' Shipped today.' }), /Use ab slack-draft instead/)
+ * assert.equal(misplacedSlackDraftError({ kind: 'slack_draft', context: SLACK_PREFIX + ' Shipped.' }), null)
+ * assert.equal(misplacedSlackDraftError({ title: 'Merge it?', question: 'Merge #12?' }), null)
+ * ```
+ */
 export function misplacedSlackDraftError(d: SlackDraftScan): string | null {
   if (isSlackDraft(d)) return null;
   const { bodies, prompts } = takeStrings(d);

@@ -84,6 +84,16 @@ const PR_LINK = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)\/?$/;
 /**
  * The short form of a QA result: `--pass` (verdict approve) or `--fail` (request_changes) for one PR head, stored as one criterion, qa-review.
  * It is the same row ab qa-record's JSON writes, so a full review's JSON for the same sha refines it; My PRs reads "QA passed at <sha>" from it.
+ * `ref` is <repo>#<pr> (owner ROWSHR when left out), owner/repo#<pr> or the PR link; the sha and note go through parseQaRecord.
+ *
+ * @example
+ * ```ts
+ * import { parseQaShort } from './qa-record.ts'
+ * assert.deepEqual(parseQaShort('rows-backend#12', 'ABCDEF1', true),
+ *   { ok: true, value: { repo: 'ROWSHR/rows-backend', pr: 12, sha: 'abcdef1', verdict: 'approve', criteria: [{ id: 'qa-review', pass: true, note: null }] } })
+ * assert.equal(parseQaShort('https://github.com/ROWSHR/rows-backend/pull/12', 'abcdef1', false, 'Login broken').value.verdict, 'request_changes')
+ * assert.equal(parseQaShort('12', 'abcdef1', true).ok, false)
+ * ```
  */
 export function parseQaShort(ref: string | undefined, sha: string | undefined, pass: boolean, note?: string): Parsed<QaRecord> {
   const m = PR_REF.exec(ref ?? '') ?? PR_LINK.exec(ref ?? '');
@@ -121,7 +131,10 @@ export function parseQaEscape(v: unknown): Parsed<QaEscape> {
   return { ok: true, value: { repo, pr, approved_sha: o.approved_sha.toLowerCase(), found_by: o.found_by as QaEscape['found_by'], found_sha: typeof o.found_sha === 'string' ? o.found_sha.toLowerCase() : null, ref, summary, criterion: typeof o.criterion === 'string' ? o.criterion.toLowerCase() : null } };
 }
 
-/** Upsert one review: a row per criterion, keyed (repo, pr, sha, criterion); a re-run updates pass, note and the review's verdict. */
+/**
+ * Upsert one review: a row per criterion, keyed (repo, pr, sha, criterion); a re-run updates pass, note and the review's verdict. One transaction.
+ * @no-example writes qa_reviews in the telemetry DB, covered by test/qa-record.test.ts
+ */
 export function saveQaRecord(db: DatabaseSync, r: QaRecord, bot: string | null, at = new Date().toISOString()): { inserted: number; updated: number } {
   let inserted = 0;
   db.exec('BEGIN IMMEDIATE');
@@ -142,7 +155,10 @@ export function saveQaRecord(db: DatabaseSync, r: QaRecord, bot: string | null, 
   return { inserted, updated: r.criteria.length - inserted };
 }
 
-/** Upsert one escape, keyed (repo, pr, ref). Returns true when it was new. */
+/**
+ * Upsert one escape, keyed (repo, pr, ref). Returns true when it was new.
+ * @no-example writes qa_escapes in the telemetry DB, covered by test/qa-record.test.ts
+ */
 export function saveQaEscape(db: DatabaseSync, e: QaEscape, bot: string | null, at = new Date().toISOString()): boolean {
   const isNew = !db.prepare('SELECT 1 FROM qa_escapes WHERE repo = ? AND pr = ? AND ref = ?').get(e.repo, e.pr, e.ref);
   db.prepare(`INSERT INTO qa_escapes (repo, pr, ref, approved_sha, found_by, found_sha, summary, criterion, bot, recorded_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -239,6 +255,7 @@ function stageColumns(f: QaFinding): [string, string | null][] {
  * Apply one stage event to its finding row. created: the fid row was new. changed: anything was written; a re-sent identical event
  * (same values in the stage's columns, same source/truth when carried) writes nothing, so replays and a second --import are safe.
  * The stage's *_at is the event's ts (or now); recorded_at and updated_at are `at`.
+ * @no-example writes qa_findings in the telemetry DB, covered by test/qa-record.test.ts
  */
 export function saveQaFinding(db: DatabaseSync, f: QaFinding, bot: string | null, at = new Date().toISOString()): { created: boolean; changed: boolean } {
   db.exec('BEGIN IMMEDIATE');
@@ -274,7 +291,10 @@ export function saveQaFinding(db: DatabaseSync, f: QaFinding, bot: string | null
   }
 }
 
-/** One-shot import of QA's finding-log.jsonl: ts order (stable), blank lines skipped, a bad line is reported (1-based line number) and never fatal. */
+/**
+ * One-shot import of QA's finding-log.jsonl: ts order (stable), blank lines skipped, a bad line is reported (1-based line number) and never fatal.
+ * @no-example writes qa_findings in the telemetry DB through saveQaFinding, covered by test/qa-record.test.ts
+ */
 export function importQaFindings(db: DatabaseSync, jsonl: string, bot: string | null): { rows: number; applied: number; duplicates: number; bad: number[] } {
   const good: { f: QaFinding; i: number }[] = [];
   const bad: number[] = [];

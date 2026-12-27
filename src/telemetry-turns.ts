@@ -121,7 +121,10 @@ export function turnStartedEvent(f: { bot: string; session: string | null; invoc
   } catch { /* observational only */ }
 }
 
-/** Hooks for instrumentCli: snapshot when the bot is known (once), record the turn at exit. Needs CURSOR_REQUEST_ID; nothing otherwise. */
+/**
+ * Hooks for instrumentCli: snapshot when the bot is known (once), record the turn at exit. Needs CURSOR_REQUEST_ID; nothing otherwise.
+ * @no-example reads the board DB at `boardDb` and writes bot_turns telemetry at exit
+ */
 export function turnHooks(boardDb: string, env: Record<string, string | undefined> = process.env): CliHooks {
   let bot: string | null = null;
   let start: Snapshot | null = null;

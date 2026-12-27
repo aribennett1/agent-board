@@ -21,7 +21,19 @@ export type NoteStatus = 'created' | 'updated' | 'unchanged';
 const COLS = 'id, bot, title, body, bot_body, posted_at, created_at, edited_at, cleared_at';
 const get = (db: DatabaseSync, id: string) => db.prepare(`SELECT ${COLS} FROM ui_page_notes WHERE id = ?`).get(id) as PageNote | undefined;
 
-/** The first thing wrong with a note a bot posts, as {rule, error}, or null. Same id, bot and title rules as a card or statement. */
+/**
+ * The first thing wrong with a note a bot posts, as {rule, error}, or null. Same id, bot and title rules as a card or statement:
+ * a board bot, a lowercase-kebab id with the bot's prefix (qa-, engineer-, ...), a title noticeTitleError accepts, and a non-blank body.
+ *
+ * @example
+ * ```ts
+ * import { noteError } from './page-notes.ts'
+ * assert.equal(noteError({ id: 'qa-test-plan', bot: 'QA', title: 'Test plan', body: '# Plan' }), null)
+ * assert.equal(noteError({ id: 'engineer-plan', bot: 'QA', title: 'Plan', body: 'x' }).rule, 'bad_id_prefix')
+ * assert.equal(noteError({ id: 'qa-plan', title: 'Plan', body: 'x' }).rule, 'no_bot')
+ * assert.equal(noteError({ id: 'qa-plan', bot: 'QA', title: 'Plan', body: ' ' }).rule, 'note_no_body')
+ * ```
+ */
 export function noteError(n: Partial<NoteIn>): { rule: string; error: string } | null {
   const bad = (rule: string, error: string) => ({ rule, error: `note: ${error}` });
   if (typeof n.bot !== 'string' || !BOARD_BOTS.has(n.bot)) return bad(n.bot === undefined ? 'no_bot' : 'bad_bot', '--bot <Planner|QA|Engineer|dr eggbot|Grok Bot> is required');
@@ -34,7 +46,22 @@ export function noteError(n: Partial<NoteIn>): { rule: string; error: string } |
   return null;
 }
 
-/** Creates the note, or replaces the bot's version of it (see the edit rule above). The same content again changes nothing. A dismissed note stays dismissed. */
+/**
+ * Creates the note, or replaces the bot's version of it (see the edit rule above). The same content again changes nothing. A dismissed note stays dismissed.
+ * Title and body are trimmed. kept_edit: Eric had edited the body, so only bot_body changed. Does not validate: run noteError first.
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { postNote } from './page-notes.ts'
+ * const db = open(':memory:')
+ * const n = { id: 'qa-test-plan', bot: 'QA', title: 'Test plan', body: '# Plan\n- login' }
+ * assert.equal(postNote(db, n, '2026-12-01T00:00:00Z').status, 'created')
+ * assert.equal(postNote(db, n, '2026-12-01T01:00:00Z').status, 'unchanged')
+ * const r = postNote(db, { ...n, body: '# Plan\n- login\n- logout' }, '2026-12-01T02:00:00Z')
+ * assert.deepEqual([r.status, r.note.body, r.kept_edit], ['updated', '# Plan\n- login\n- logout', false])
+ * ```
+ */
 export function postNote(db: DatabaseSync, n: NoteIn, at: string): { note: PageNote; status: NoteStatus; kept_edit: boolean } {
   const title = n.title.trim();
   const body = n.body.trim();
@@ -67,7 +94,20 @@ export function useBotVersion(db: DatabaseSync, id: string): PageNote | null {
 const tomb = (db: DatabaseSync, id: string, line: Record<string, unknown>) =>
   db.prepare('INSERT INTO ui_tombstones (card_id, json) VALUES (?, ?)').run(`note:${id}`, JSON.stringify({ id: `note:${id}`, ...line }));
 
-/** Dismisses a live note and keeps it as a tombstone line {id: "note:<id>", reason, at, note}. False when there is no live note by that id. */
+/**
+ * Dismisses a live note and keeps it as a tombstone line {id: "note:<id>", reason, at, note}. False when there is no live note by that id.
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { dismissNote, postNote } from './page-notes.ts'
+ * const db = open(':memory:')
+ * postNote(db, { id: 'qa-test-plan', bot: 'QA', title: 'Test plan', body: 'x' }, '2026-12-01T00:00:00Z')
+ * assert.equal(dismissNote(db, 'qa-test-plan', '2026-12-02T00:00:00Z'), true)
+ * assert.equal(dismissNote(db, 'qa-test-plan', '2026-12-03T00:00:00Z'), false) // already dismissed
+ * assert.equal(dismissNote(db, 'qa-missing', '2026-12-03T00:00:00Z'), false)
+ * ```
+ */
 export function dismissNote(db: DatabaseSync, id: string, at: string, reason = 'dismissed'): boolean {
   const note = get(db, id);
   if (!note || note.cleared_at) return false;
@@ -76,7 +116,20 @@ export function dismissNote(db: DatabaseSync, id: string, at: string, reason = '
   return true;
 }
 
-/** Brings a dismissed note back, as it was (his edit included), and appends {id, restored, at}. False when it is not dismissed. */
+/**
+ * Brings a dismissed note back, as it was (his edit included), and appends the tombstone line {id: "note:<id>", restored, at}. False when it is not dismissed.
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { dismissNote, postNote, restoreNote } from './page-notes.ts'
+ * const db = open(':memory:')
+ * postNote(db, { id: 'qa-test-plan', bot: 'QA', title: 'Test plan', body: 'x' }, '2026-12-01T00:00:00Z')
+ * assert.equal(restoreNote(db, 'qa-test-plan', '2026-12-02T00:00:00Z'), false) // live: nothing to restore
+ * dismissNote(db, 'qa-test-plan', '2026-12-02T00:00:00Z')
+ * assert.equal(restoreNote(db, 'qa-test-plan', '2026-12-03T00:00:00Z'), true)
+ * ```
+ */
 export function restoreNote(db: DatabaseSync, id: string, at: string): boolean {
   const note = get(db, id);
   if (!note?.cleared_at) return false;

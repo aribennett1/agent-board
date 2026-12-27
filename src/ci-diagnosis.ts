@@ -76,7 +76,18 @@ export function failureSignature(check: string, log: string | null | undefined):
 
 export const isVerdict = (v: unknown): v is Verdict => typeof v === 'string' && (VERDICTS as readonly string[]).includes(v);
 
-/** Why a diagnosis can't be stored, or null. */
+/**
+ * Why a diagnosis can't be stored, or null: the signature must be "cf" + 14 hex, the verdict one of VERDICTS (code, not_ours, flaky),
+ * and the summary one non-blank line of MAX_SUMMARY (300) characters or fewer.
+ *
+ * @example
+ * ```ts
+ * import { diagnosisError } from './ci-diagnosis.ts'
+ * assert.equal(diagnosisError({ signature: 'cf0123456789abcd', verdict: 'flaky', summary: 'Redis timeout in setup.' }), null)
+ * assert.match(diagnosisError({ signature: 'ci:widgets/7', verdict: 'flaky', summary: 'x' }), /^signature must be a failure signature/)
+ * assert.match(diagnosisError({ signature: 'cf0123456789abcd', verdict: 'maybe', summary: 'x' }), /^--verdict must be one of code, not_ours, flaky/)
+ * ```
+ */
 export function diagnosisError(d: { signature?: unknown; verdict?: unknown; summary?: unknown }): string | null {
   if (typeof d.signature !== 'string' || !/^cf[0-9a-f]{14}$/.test(d.signature)) return 'signature must be a failure signature (cf + 14 hex), or a ci: work item that has one';
   if (!isVerdict(d.verdict)) return '--verdict must be one of ' + VERDICTS.join(', ');
@@ -85,7 +96,19 @@ export function diagnosisError(d: { signature?: unknown; verdict?: unknown; summ
   return null;
 }
 
-/** Store (or replace) the diagnosis for a signature. */
+/**
+ * Store (or replace) the diagnosis for a signature, live for `ttlDays` (default DEFAULT_TTL_DAYS, 3) from `at`. A replace keeps the hit count
+ * and keeps the old check_name when none is given. Creates ci_diagnoses when missing. Does not validate: run diagnosisError first.
+ *
+ * @example
+ * ```ts
+ * import { DatabaseSync } from 'node:sqlite'
+ * import { recordDiagnosis } from './ci-diagnosis.ts'
+ * const db = new DatabaseSync(':memory:')
+ * const d = recordDiagnosis(db, { signature: 'cf0123456789abcd', verdict: 'flaky', summary: ' Redis timeout in setup. ', bot: 'Engineer', at: '2026-12-01T00:00:00.000Z' })
+ * assert.deepEqual([d.summary, d.expires_at, d.hits], ['Redis timeout in setup.', '2026-12-04T00:00:00.000Z', 0])
+ * ```
+ */
 export function recordDiagnosis(db: DatabaseSync, d: { signature: string; verdict: Verdict; summary: string; bot: string; check_name?: string | null; pr?: string | null; sha?: string | null; at?: string; ttlDays?: number }): Diagnosis {
   ensureCiDiagnoses(db);
   const at = d.at ?? new Date().toISOString();
