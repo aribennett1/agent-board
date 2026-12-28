@@ -120,9 +120,12 @@ const isBotLogin = (l: string): boolean => /\[bot\]$/i.test(l) || /^cursor$/i.te
 const parse = (s: unknown): Record<string, unknown> => { try { return JSON.parse(String(s ?? '{}')) ?? {}; } catch { return {}; } };
 const str = (v: unknown): string | null => (typeof v === 'string' && v ? v : v == null ? null : String(v));
 
-/** The PR and comment id named by a PR comment wake key (`prc:<repo>/<n>:<id>`) or its placeholder card (`decision:engineer-prc-<n>-<id>`). */
+/**
+ * The PR and comment id named by a PR comment wake key (`prc:<repo>/<n>:<id>`, or `prc:<repo>#<n>:<id>` as some closes write it) or its
+ * placeholder card (`decision:engineer-prc-<n>-<id>`).
+ */
 function commentRef(itemKey: string): { repo: string | null; number: number; id: string } | null {
-  const prc = /^prc:([\w.-]+)\/(\d+):(r?\d+)$/.exec(itemKey);
+  const prc = /^prc:([\w.-]+)[/#](\d+):(r?\d+)$/.exec(itemKey);
   if (prc) return { repo: prc[1], number: Number(prc[2]), id: prc[3] };
   const card = /^decision:engineer-prc-(\d+)-(r?\d+)$/.exec(itemKey);
   return card ? { repo: null, number: Number(card[1]), id: card[2] } : null;
@@ -131,7 +134,8 @@ function commentRef(itemKey: string): { repo: string | null; number: number; id:
 /**
  * The evidence fields a waiting completion stores so pr-watch can match later comments in that thread or file: `until` (normalized,
  * default "change"), and for a PR comment key the comment's `pr`, `comment_id`, `author`, `path`, `line`, `snippet` (pr_watch_seen), the
- * `sha` (opts.sha, else the wake target's branch_sha_at_wake) and the author's `reviewer_state` (their reviews in pr_watch_seen, only those
+ * `sha` (opts.sha, else the wake target's branch_sha_at_wake under this key or the comment's prc key, else the head recorded on the
+ * opts.activityId `ab say` line) and the author's `reviewer_state` (their reviews in pr_watch_seen, only those
  * first seen by opts.asOf when it is given).
  * Best effort: whatever cannot be found is left out. Throws on an invalid `until`.
  *
@@ -148,7 +152,7 @@ function commentRef(itemKey: string): { repo: string | null; number: number; id:
  * assert.deepEqual(waitEvidence(db, 'decision:some-card', {}), { until: 'change' })
  * ```
  */
-export function waitEvidence(db: DatabaseSync, itemKey: string, opts: { until?: string | null; sha?: string | null; asOf?: string | null } = {}): Record<string, unknown> {
+export function waitEvidence(db: DatabaseSync, itemKey: string, opts: { until?: string | null; sha?: string | null; asOf?: string | null; activityId?: unknown } = {}): Record<string, unknown> {
   if (opts.until != null && !isValidUntil(opts.until)) throw new Error(`waitEvidence: invalid until "${opts.until}"`);
   const out: Record<string, unknown> = { until: parseUntil(opts.until).join(',') };
   const ref = commentRef(itemKey);
@@ -170,10 +174,32 @@ export function waitEvidence(db: DatabaseSync, itemKey: string, opts: { until?: 
       const state = reviewerStateOf(reviews, row.author);
       if (state) out.reviewer_state = state;
     }
-    const sha = opts.sha ?? (db.prepare("SELECT branch_sha_at_wake AS sha FROM wake_targets WHERE item_key = ? AND branch_sha_at_wake IS NOT NULL ORDER BY woken_at DESC LIMIT 1").get(itemKey) as { sha: string } | undefined)?.sha;
+    const sha = opts.sha ?? wakeShaOf(db, itemKey, ref) ?? activityHeadOf(db, opts.activityId);
     if (sha) out.sha = sha;
   } catch { /* best effort: the record still carries until */ }
   return out;
+}
+
+/**
+ * The head SHA at the comment's wake: wake_targets.branch_sha_at_wake under the key itself, else under the comment's prc wake key (Engineer
+ * often closes with the decision card id, `decision:engineer-prc-<n>-<id>`, or `prc:<repo>#<n>:<id>`, while the wake is stored as
+ * `prc:<repo>/<n>:<id>`; with no repo known, any prc key for that PR ending in `:<id>`).
+ */
+function wakeShaOf(db: DatabaseSync, itemKey: string, ref: { repo: string | null; number: number; id: string }): string | null {
+  const repo = ref.repo ?? '%';
+  const ids = [...new Set([ref.id, ref.id.replace(/^r/, '')])];
+  const keys = ids.flatMap((id) => [`prc:${repo}/${ref.number}:${id}`, `prc:${repo}#${ref.number}:${id}`]);
+  const row = db.prepare(`SELECT branch_sha_at_wake AS sha FROM wake_targets WHERE branch_sha_at_wake IS NOT NULL AND (item_key = ? OR ${keys.map(() => 'item_key LIKE ?').join(' OR ')})
+    ORDER BY (item_key = ?) DESC, woken_at DESC LIMIT 1`).get(itemKey, ...keys, itemKey) as { sha: string | null } | undefined;
+  return row?.sha || null;
+}
+
+/** The head SHA an `ab say` line recorded (activity_log.data.head of that activity), or null. */
+function activityHeadOf(db: DatabaseSync, activityId: unknown): string | null {
+  const id = Number(activityId);
+  if (!Number.isInteger(id) || id <= 0) return null;
+  const head = parse((db.prepare('SELECT data FROM activity_log WHERE id = ?').get(id) as { data: string | null } | undefined)?.data).head;
+  return typeof head === 'string' && /^[0-9a-f]{7,40}$/i.test(head) ? head : null;
 }
 
 export type ThreadEvent = { author: string; snippet: string; path: string | null; thread_comment_ids?: string[] };
@@ -197,9 +223,10 @@ function waitOf(db: DatabaseSync, r: CRow): Wait | null {
   let w: Record<string, unknown>;
   if (r.outcome === 'waiting') w = parse(r.evidence);
   else if (r.outcome === 'done' && commentRef(r.item_key)) {
-    const text = sayText(db, parse(r.evidence));
+    const ev = parse(r.evidence);
+    const text = sayText(db, ev);
     if (text == null || !isWaitingCloseText(text)) return null;
-    w = waitEvidence(db, r.item_key, { sha: r.sha, asOf: r.created_at });
+    w = waitEvidence(db, r.item_key, { sha: r.sha, asOf: r.created_at, activityId: ev.activity_id });
   } else return null;
   return { item_key: r.item_key, pr: str(w.pr), until: parseUntil(str(w.until)), comment_id: str(w.comment_id), author: str(w.author), path: str(w.path), sha: str(w.sha), reviewer_state: str(w.reviewer_state) };
 }
@@ -208,8 +235,8 @@ function waitOf(db: DatabaseSync, r: CRow): Wait | null {
 function activeWaits(db: DatabaseSync, prKey: string): Wait[] {
   const m = /^([\w.-]+)#(\d+)$/.exec(prKey);
   if (!m) return [];
-  const rows = db.prepare("SELECT id, item_key, outcome, sha, evidence, created_at FROM completion_records WHERE (outcome = 'waiting' AND lower(json_extract(evidence, '$.pr')) = lower(?)) OR item_key LIKE ? OR item_key LIKE ? ORDER BY created_at DESC, id DESC")
-    .all(prKey, `prc:${m[1]}/${m[2]}:%`, `decision:engineer-prc-${m[2]}-%`) as CRow[];
+  const rows = db.prepare("SELECT id, item_key, outcome, sha, evidence, created_at FROM completion_records WHERE (outcome = 'waiting' AND lower(json_extract(evidence, '$.pr')) = lower(?)) OR item_key LIKE ? OR item_key LIKE ? OR item_key LIKE ? ORDER BY created_at DESC, id DESC")
+    .all(prKey, `prc:${m[1]}/${m[2]}:%`, `prc:${m[1]}#${m[2]}:%`, `decision:engineer-prc-${m[2]}-%`) as CRow[];
   const latest = new Map<string, CRow>();
   for (const r of rows) if (!latest.has(r.item_key)) latest.set(r.item_key, r);
   const out: Wait[] = [];

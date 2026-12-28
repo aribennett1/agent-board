@@ -259,3 +259,40 @@ test('a new review with no inline comment this pass is left alone', async () => 
   await e.start(undefined, CALLY_NOTE, () => e.say(SAY_4263));
   assert.deepEqual(e.urls(await e.pass(pr([thread([CALLY_NOTE])], { reviews: [CR(1), CR(450)] }))), [reviewUrl(450)]);
 });
+
+// Engineer often closes with the decision card id (`decision:engineer-prc-2361-<id>`) while the wake is stored as `prc:rows-backend/2361:<id>`;
+// the close still needs the head at the wake, or a non-repeat comment after a new push stays quiet forever under until=change.
+test('a say close under decision:engineer-prc-2361-<id> takes the sha from the prc wake target; a later non-repeat comment at a new head wakes', async () => {
+  const e = setup();
+  await e.start(undefined, CALLY_NOTE, () => e.say(SAY_4263, 'decision:engineer-prc-2361-100'));
+  const rec = e.db.prepare('SELECT item_key, outcome FROM completion_records ORDER BY id DESC LIMIT 1').get() as Json;
+  assert.deepEqual({ ...rec }, { item_key: 'decision:engineer-prc-2361-100', outcome: 'done' });
+  const same = c(110, 'cally', 'Also rename $x to $rounded.');
+  assert.deepEqual(e.urls(await e.pass(pr([thread([CALLY_NOTE, same])], { reviews: [CR(1)] }))), [], 'same head: the wait holds');
+  assert.equal(e.delivery(110), 'wait_suppressed');
+  const fresh = c(111, 'cally', 'The new commit breaks the rounding test.');
+  assert.deepEqual(e.urls(await e.pass(pr([thread([CALLY_NOTE, same, fresh])], { sha: SHA2, reviews: [CR(1)] }))), [fresh.url], 'new head + non-repeat wakes');
+});
+
+test('a say close falls back to the head on its activity line when no wake target has a sha', async () => {
+  const e = setup();
+  await e.start(undefined, CALLY_NOTE, () => {
+    e.db.prepare('UPDATE wake_targets SET branch_sha_at_wake = NULL').run();
+    const out = e.say(SAY_4263, 'decision:engineer-prc-2361-100');
+    e.db.prepare("UPDATE activity_log SET data = json_set(coalesce(data, '{}'), '$.head', ?) WHERE id = ?").run(SHA1, out.activity_id);
+  });
+  const same = c(112, 'cally', 'Also rename $x to $rounded.');
+  assert.deepEqual(e.urls(await e.pass(pr([thread([CALLY_NOTE, same])], { reviews: [CR(1)] }))), [], 'same head: the wait holds');
+  const fresh = c(113, 'cally', 'The new commit breaks the rounding test.');
+  assert.deepEqual(e.urls(await e.pass(pr([thread([CALLY_NOTE, same, fresh])], { sha: SHA2, reviews: [CR(1)] }))), [fresh.url]);
+});
+
+test('a prc:rows-backend#2361:<id> waiting close is recognized', async () => {
+  const e = setup();
+  await e.start(undefined, CALLY_NOTE, () => e.say(SAY_4263, 'prc:rows-backend#2361:100'));
+  const again = c(114, 'cally', CALLY_NOTE.body);
+  assert.deepEqual(e.urls(await e.pass(pr([thread([CALLY_NOTE, again])], { reviews: [CR(1)] }))), []);
+  assert.equal(e.delivery(114), 'wait_suppressed');
+  const fresh = c(115, 'cally', 'The new commit breaks the rounding test.');
+  assert.deepEqual(e.urls(await e.pass(pr([thread([CALLY_NOTE, again, fresh])], { sha: SHA2, reviews: [CR(1)] }))), [fresh.url], 'the sha came from the slash-form wake target');
+});
