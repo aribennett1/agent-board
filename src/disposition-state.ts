@@ -126,7 +126,11 @@ function claudeState(db: DatabaseSync, ev: DispositionEvent, dir: string, unknow
     };
   }
   let workLanded: 'pushed' | 'handoff' | null = null;
-  try { workLanded = claudeItemDone(db, { bot: ev.bot, item_key: ev.workItemId!, pr: ev.pr, woken_at: ev.at }, dir); } catch { unknown.push('work_landed'); }
+  try {
+    const done = claudeItemDone(db, { bot: ev.bot, item_key: ev.workItemId!, pr: ev.pr, woken_at: ev.at }, dir);
+    // A tooling run that is merged, names another bot, or is off Engineer's lane is landed work too: it counts as pushed.
+    workLanded = done === 'handoff' ? 'handoff' : done ? 'pushed' : null;
+  } catch { unknown.push('work_landed'); }
   return { resultFile: res.kind === 'ok' ? 'present' : res.kind, result, running: m ? m.status === 'running' && res.kind === 'missing' : null, workLanded };
 }
 

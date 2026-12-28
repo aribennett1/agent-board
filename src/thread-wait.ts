@@ -1,7 +1,8 @@
 // Waiting on an outside person in a PR review thread (`ab done <prc key> --outcome waiting [--until ...]`). Cally's repeat "waiting on Ethan's ruling"
 // status notes on #2361 each came with a new GitHub URL, so pr-watch woke Engineer for every one after Engineer had already closed the thread as
 // waiting. The waiting record stores which thread, author and file it is about (waitEvidence), and pr-watch drops a new comment there
-// (suppressedByThreadWait) until the record's `until` condition holds.
+// (suppressedByThreadWait) until the record's `until` condition holds. Engineer usually closes such a comment with `ab say --ref <prc key>`
+// ("repeats her point ... waiting on Ethan's ruling", "is a status note only"); that done/say record counts as a waiting close too (isWaitingCloseText).
 import type { DatabaseSync } from 'node:sqlite';
 import { commentIdOf } from './pr-comment-card.ts';
 
@@ -64,6 +65,33 @@ export function isRepeatWaitingSnippet(snippet: string): boolean {
   return REPEAT_NOTE.some((re) => re.test(String(snippet ?? '')));
 }
 
+const WAITING_CLOSE = [
+  /\brepeat(?:s|ed|ing)?\b/i,
+  /\bwaiting (?:on|for)\b/i,
+  /\bstatus note\b/i,
+  /\bno (?:new )?(?:card|action|finding|change)s?\b/i,
+  /\bnothing (?:to do|new|to change)\b/i,
+];
+const FIX_CLAIM = /\b(?:fixed|pushed|committed)\b/i;
+
+/**
+ * True when Engineer's board text closing a PR comment (`ab say --ref <prc key>`) says the comment is a repeat, a status note, waiting on
+ * someone, or needs no action / no card, and claims no fix ("Fixed in abc1234 and pushed." never counts). Engineer closes waiting threads
+ * this way, not with `ab done --outcome waiting` (#2361, activities 4263-4268, 4342, 4402).
+ *
+ * @example
+ * ```ts
+ * import { isWaitingCloseText } from './thread-wait.ts'
+ * assert.equal(isWaitingCloseText("Repeat Cally note, still waiting on Ethan's ruling, no action yet."), true)
+ * assert.equal(isWaitingCloseText("Cally's comment is a status note only."), true)
+ * assert.equal(isWaitingCloseText('Fixed in abc1234 and pushed.'), false)
+ * ```
+ */
+export function isWaitingCloseText(text: string): boolean {
+  const t = String(text ?? '');
+  return !FIX_CLAIM.test(t) && WAITING_CLOSE.some((re) => re.test(t));
+}
+
 export type ReviewLike = { author: string | null | undefined; state: string | null | undefined; at?: string | null };
 
 /**
@@ -103,7 +131,8 @@ function commentRef(itemKey: string): { repo: string | null; number: number; id:
 /**
  * The evidence fields a waiting completion stores so pr-watch can match later comments in that thread or file: `until` (normalized,
  * default "change"), and for a PR comment key the comment's `pr`, `comment_id`, `author`, `path`, `line`, `snippet` (pr_watch_seen), the
- * `sha` (opts.sha, else the wake target's branch_sha_at_wake) and the author's `reviewer_state` (their reviews in pr_watch_seen).
+ * `sha` (opts.sha, else the wake target's branch_sha_at_wake) and the author's `reviewer_state` (their reviews in pr_watch_seen, only those
+ * first seen by opts.asOf when it is given).
  * Best effort: whatever cannot be found is left out. Throws on an invalid `until`.
  *
  * @example
@@ -119,7 +148,7 @@ function commentRef(itemKey: string): { repo: string | null; number: number; id:
  * assert.deepEqual(waitEvidence(db, 'decision:some-card', {}), { until: 'change' })
  * ```
  */
-export function waitEvidence(db: DatabaseSync, itemKey: string, opts: { until?: string | null; sha?: string | null } = {}): Record<string, unknown> {
+export function waitEvidence(db: DatabaseSync, itemKey: string, opts: { until?: string | null; sha?: string | null; asOf?: string | null } = {}): Record<string, unknown> {
   if (opts.until != null && !isValidUntil(opts.until)) throw new Error(`waitEvidence: invalid until "${opts.until}"`);
   const out: Record<string, unknown> = { until: parseUntil(opts.until).join(',') };
   const ref = commentRef(itemKey);
@@ -136,7 +165,7 @@ export function waitEvidence(db: DatabaseSync, itemKey: string, opts: { until?: 
     if (row) {
       const d = parse(row.detail);
       Object.assign(out, { author: row.author, path: str(d.path), line: typeof d.line === 'number' ? d.line : null, snippet: row.snippet });
-      const reviews = (db.prepare("SELECT author, detail, first_seen FROM pr_watch_seen WHERE pr = ? AND kind = 'review'").all(row.pr) as { author: string; detail: string | null; first_seen: string }[])
+      const reviews = (db.prepare("SELECT author, detail, first_seen FROM pr_watch_seen WHERE pr = ? AND kind = 'review' AND (? IS NULL OR first_seen <= ?)").all(row.pr, opts.asOf ?? null, opts.asOf ?? null) as { author: string; detail: string | null; first_seen: string }[])
         .map((r) => { const rd = parse(r.detail); return { author: r.author, state: str(rd.state), at: str(rd.created_at) ?? r.first_seen }; });
       const state = reviewerStateOf(reviews, row.author);
       if (state) out.reviewer_state = state;
@@ -149,17 +178,53 @@ export function waitEvidence(db: DatabaseSync, itemKey: string, opts: { until?: 
 
 export type ThreadEvent = { author: string; snippet: string; path: string | null; thread_comment_ids?: string[] };
 export type ThreadWaitCtx = { headSha?: string | null; reviewerState?: string | null };
-type Wait = { item_key: string; until: string[]; comment_id: string | null; author: string | null; path: string | null; sha: string | null; reviewer_state: string | null };
+type Wait = { item_key: string; pr: string | null; until: string[]; comment_id: string | null; author: string | null; path: string | null; sha: string | null; reviewer_state: string | null };
+type CRow = { id: number; item_key: string; outcome: string; sha: string | null; evidence: string; created_at: string };
 
-/** The latest waiting record on this PR that matches the event's thread, or its author and file for a repeat note, and is still the item's latest completion. */
+/** The board text of an `ab say` completion (its evidence.activity_id), or null when the activity row is gone. */
+function sayText(db: DatabaseSync, evidence: Record<string, unknown>): string | null {
+  const id = Number(evidence.activity_id);
+  if (!Number.isInteger(id) || id <= 0) return null;
+  try { return (db.prepare('SELECT text FROM activity_log WHERE id = ?').get(id) as { text: string | null } | undefined)?.text ?? null; } catch { return null; }
+}
+
+/**
+ * The wait a completion records, or null when it is not a waiting close: an explicit `outcome = 'waiting'` record (its stored evidence), or a
+ * `done` close on a PR comment item whose board text isWaitingCloseText (Engineer's `ab say`; those rows store only activity_id, so the
+ * comment fields come from waitEvidence, with the reviewer state as of the close).
+ */
+function waitOf(db: DatabaseSync, r: CRow): Wait | null {
+  let w: Record<string, unknown>;
+  if (r.outcome === 'waiting') w = parse(r.evidence);
+  else if (r.outcome === 'done' && commentRef(r.item_key)) {
+    const text = sayText(db, parse(r.evidence));
+    if (text == null || !isWaitingCloseText(text)) return null;
+    w = waitEvidence(db, r.item_key, { sha: r.sha, asOf: r.created_at });
+  } else return null;
+  return { item_key: r.item_key, pr: str(w.pr), until: parseUntil(str(w.until)), comment_id: str(w.comment_id), author: str(w.author), path: str(w.path), sha: str(w.sha), reviewer_state: str(w.reviewer_state) };
+}
+
+/** The wait of every item on PR `prKey` whose latest completion is a waiting close, newest first. A later completion that is not one ends it. */
+function activeWaits(db: DatabaseSync, prKey: string): Wait[] {
+  const m = /^([\w.-]+)#(\d+)$/.exec(prKey);
+  if (!m) return [];
+  const rows = db.prepare("SELECT id, item_key, outcome, sha, evidence, created_at FROM completion_records WHERE (outcome = 'waiting' AND lower(json_extract(evidence, '$.pr')) = lower(?)) OR item_key LIKE ? OR item_key LIKE ? ORDER BY created_at DESC, id DESC")
+    .all(prKey, `prc:${m[1]}/${m[2]}:%`, `decision:engineer-prc-${m[2]}-%`) as CRow[];
+  const latest = new Map<string, CRow>();
+  for (const r of rows) if (!latest.has(r.item_key)) latest.set(r.item_key, r);
+  const out: Wait[] = [];
+  for (const r of latest.values()) {
+    const w = waitOf(db, r);
+    if (w && (!w.pr || w.pr.toLowerCase() === prKey.toLowerCase())) out.push(w);
+  }
+  return out;
+}
+
+/** The newest active wait on this PR that matches the event's thread, or its author and file for a repeat note. */
 function matchingWait(db: DatabaseSync, prKey: string, e: ThreadEvent): Wait | null {
-  const rows = db.prepare("SELECT c.item_key, c.evidence FROM completion_records c WHERE c.outcome = 'waiting' AND lower(json_extract(c.evidence, '$.pr')) = lower(?) AND NOT EXISTS (SELECT 1 FROM completion_records n WHERE n.item_key = c.item_key AND n.outcome <> 'waiting' AND (n.created_at > c.created_at OR (n.created_at = c.created_at AND n.id > c.id))) ORDER BY c.created_at DESC, c.id DESC")
-    .all(prKey) as { item_key: string; evidence: string }[];
   const ids = new Set((e.thread_comment_ids ?? []).map(String));
   const repeat = isRepeatWaitingSnippet(e.snippet);
-  for (const r of rows) {
-    const ev = parse(r.evidence);
-    const w: Wait = { item_key: r.item_key, until: parseUntil(str(ev.until)), comment_id: str(ev.comment_id), author: str(ev.author), path: str(ev.path), sha: str(ev.sha), reviewer_state: str(ev.reviewer_state) };
+  for (const w of activeWaits(db, prKey)) {
     const sameThread = !!w.comment_id && ids.has(w.comment_id);
     const sameFileRepeat = repeat && !!w.author && !!w.path && w.author.toLowerCase() === e.author.toLowerCase() && w.path === e.path;
     if (sameThread || sameFileRepeat) return w;
@@ -169,7 +234,7 @@ function matchingWait(db: DatabaseSync, prKey: string, e: ThreadEvent): Wait | n
 
 /**
  * Why a new review comment on PR `prKey` should not wake Engineer because Engineer already closed its thread as waiting (`ab done --outcome
- * waiting [--until ...]`), or null when it should wake. A waiting record matches when its comment is in the event's review thread, or the
+ * waiting [--until ...]`, or an `ab say` close whose text isWaitingCloseText, until "change"), or null when it should wake. A waiting record matches when its comment is in the event's review thread, or the
  * event is a repeat waiting note by the same author on the same file. It then wakes only once its `until` condition holds:
  * `reply_from:<login>` that login (or another non-bot person with a real comment) writes, ignoring head pushes; otherwise a different author;
  * `change` / `reviewer_state` the reviewer's state moved; `head_change` a new head; `change` a new head with a real comment; `non_repeat` a real comment.

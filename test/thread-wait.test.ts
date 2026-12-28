@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { open } from '../src/db.ts';
 import { ABSORB_MS, runPrWatch, eventsOf, type PrWatchPayload } from '../src/pr-watch.ts';
-import { isRepeatWaitingSnippet, isValidUntil, parseUntil, reviewerStateOf } from '../src/thread-wait.ts';
+import { isRepeatWaitingSnippet, isValidUntil, isWaitingCloseText, parseUntil, reviewerStateOf } from '../src/thread-wait.ts';
 import { abEnv } from './helpers.ts';
 
 // Cally's repeat "waiting on Ethan's ruling" notes on #2361 woke Engineer once per comment after Engineer had closed the thread as waiting.
@@ -51,13 +51,22 @@ function setup() {
     assert.equal(r.status, 0, r.stderr);
   };
   /** Seeds an empty PR, then Cally's first comment (with her CHANGES_REQUESTED review) wakes Engineer, who closes it as waiting. */
-  const start = async (until?: string) => {
+  const start = async (until?: string, first: Json = FIRST, close: (() => void) | null = () => waitOn(until)) => {
     await pass(pr([]), 0);
-    const woke = await pass(pr([thread([FIRST])], { reviews: [review(1, 'cally', 'CHANGES_REQUESTED')] }));
-    assert.ok(urls(woke).includes(FIRST.url), 'the first comment wakes Engineer');
-    waitOn(until);
+    const woke = await pass(pr([thread([first])], { reviews: [review(1, 'cally', 'CHANGES_REQUESTED')] }));
+    assert.ok(urls(woke).includes(first.url), 'the first comment wakes Engineer');
+    close?.();
   };
-  return { db, cli, pass, urls, delivery, evidence, start, waitOn };
+  /** Engineer's usual close: `ab say --ref <prc key>` (a done/say completion carrying only the activity id). */
+  const say = (text: string, key = 'prc:rows-backend/2361:100') => {
+    // ab say keeps one line per item and head within a few minutes; age the earlier lines so each close here is its own row.
+    db.prepare("UPDATE activity_log SET at = '2026-01-01T00:00:00.000Z'").run();
+    const r = cli('say', '--bot', 'Engineer', '--ref', key, '--text', text);
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    return JSON.parse(r.stdout);
+  };
+  const reviewDelivery = (n: number) => (db.prepare("SELECT delivery FROM pr_watch_seen WHERE ext_id = ?").get(`${URL}#pullrequestreview-${n}`) as { delivery: string | null } | undefined)?.delivery;
+  return { db, cli, pass, urls, delivery, reviewDelivery, evidence, start, waitOn, say };
 }
 
 test('parseUntil / isValidUntil: tokens, the default, and refusals', () => {
@@ -177,4 +186,76 @@ test('a later non-waiting completion on the item ends the wait', async () => {
   assert.equal(e.cli('done', 'prc:rows-backend/2361:100', '--bot', 'Engineer', '--outcome', 'replied').status, 0);
   const woke = await e.pass(pr([thread([FIRST, REPEAT])], { reviews: [review(1, 'cally', 'CHANGES_REQUESTED')] }));
   assert.deepEqual(e.urls(woke), [REPEAT.url]);
+});
+
+// Engineer closes these comments with `ab say`, not `ab done --outcome waiting` (#2361: activities 4263-4268, 4342/4343, 4402/4403).
+const CALLY_NOTE = c(100, 'cally', "waiting on ethan's ruling.. this still drops the old hours column");
+const SAY_4263 = "Cally repeats her point and says she is waiting on Ethan's ruling. Eric already answered it, and the ROWS-6543 ticket now records his call. No new card until Ethan responds.";
+const CR = (n: number) => review(n, 'cally', 'CHANGES_REQUESTED');
+const reviewUrl = (n: number) => `${URL}#pullrequestreview-${n}`;
+
+test('isWaitingCloseText: repeat, status-note, waiting and no-card closes count; fixes and CI notes do not', () => {
+  for (const s of [SAY_4263, "Repeat Cally note on line 40, still waiting on Ethan's ruling, no action yet.", "Cally's comment on app/A.php is a status note only.",
+    'This only repeats the Dec 25 status note on the hours column. No new finding, so no card.', "This is the same audit-log point. It's already on Eric's open audit-log card, waiting on his yes or no."])
+    assert.equal(isWaitingCloseText(s), true, s);
+  for (const s of ['Fixed in abc1234 and pushed.', 'Every check on #2361 is green and the branch is up to date.']) assert.equal(isWaitingCloseText(s), false, s);
+});
+
+test('an ab say waiting close (activity 4263 text) suppresses a later identical note by the same author on the same file in a new thread', async () => {
+  const e = setup();
+  await e.start(undefined, CALLY_NOTE, () => e.say(SAY_4263));
+  const again = c(400, 'cally', CALLY_NOTE.body);
+  const woke = await e.pass(pr([thread([CALLY_NOTE]), thread([again])], { sha: SHA2, reviews: [CR(1)] }));
+  assert.deepEqual(e.urls(woke), []);
+  assert.equal(e.delivery(400), 'wait_suppressed');
+  // Another waiting say on the item keeps the wait; a later non-waiting say ends it.
+  e.say("Repeat Cally note, still waiting on Ethan's ruling, no action yet.");
+  const again2 = c(401, 'cally', CALLY_NOTE.body);
+  assert.deepEqual(e.urls(await e.pass(pr([thread([CALLY_NOTE]), thread([again]), thread([again2])], { sha: SHA2, reviews: [CR(1)] }))), []);
+  assert.equal(e.delivery(401), 'wait_suppressed');
+  e.say('Fixed in abc1234 and pushed.');
+  const again3 = c(402, 'cally', CALLY_NOTE.body);
+  assert.deepEqual(e.urls(await e.pass(pr([thread([CALLY_NOTE]), thread([again]), thread([again2]), thread([again3])], { sha: SHA2, reviews: [CR(1)] }))), [again3.url]);
+});
+
+test('a normal ab say close does not suppress, nor does a waiting say whose activity row is gone', async () => {
+  const again = c(400, 'cally', CALLY_NOTE.body);
+  const e = setup();
+  await e.start(undefined, CALLY_NOTE, () => e.say('Fixed in abc1234 and pushed.'));
+  assert.deepEqual(e.urls(await e.pass(pr([thread([CALLY_NOTE]), thread([again])], { reviews: [CR(1)] }))), [again.url]);
+
+  const f = setup();
+  await f.start(undefined, CALLY_NOTE, () => { const out = f.say(SAY_4263); f.db.prepare('DELETE FROM activity_log WHERE id = ?').run(out.activity_id); });
+  assert.deepEqual(f.urls(await f.pass(pr([thread([CALLY_NOTE]), thread([again])], { reviews: [CR(1)] }))), [again.url]);
+});
+
+test('a CHANGES_REQUESTED review whose only new inline comments were wait_suppressed is wait_suppressed too, and stays quiet later', async () => {
+  const e = setup();
+  await e.start(undefined, CALLY_NOTE, () => e.say(SAY_4263));
+  const again = c(400, 'cally', CALLY_NOTE.body);
+  const data = pr([thread([CALLY_NOTE]), thread([again])], { reviews: [CR(1), CR(450)] });
+  assert.deepEqual(e.urls(await e.pass(data)), []);
+  assert.equal(e.delivery(400), 'wait_suppressed');
+  assert.equal(e.reviewDelivery(450), 'wait_suppressed');
+  // The uncovered-comment path leaves both alone later.
+  const later = e.urls([...await e.pass(data, 3 * 60 * MIN), ...await e.pass(data, 2 * 24 * 60 * MIN)]);
+  assert.ok(!later.includes(reviewUrl(450)) && !later.includes(again.url), later.join(' '));
+  assert.equal(e.reviewDelivery(450), 'wait_suppressed');
+});
+
+test('a CHANGES_REQUESTED review that also brings a new non-suppressed inline comment still wakes', async () => {
+  const e = setup();
+  await e.start(undefined, CALLY_NOTE, () => e.say(SAY_4263));
+  const again = c(400, 'cally', CALLY_NOTE.body);
+  const real = c(410, 'cally', 'The new migration drops the tenant index.');
+  const woke = await e.pass(pr([thread([CALLY_NOTE]), thread([again]), thread([real], 'database/migrations/x.php')], { reviews: [CR(1), CR(450)] }));
+  assert.equal(e.delivery(400), 'wait_suppressed');
+  assert.notEqual(e.reviewDelivery(450), 'wait_suppressed');
+  assert.deepEqual(e.urls(woke).sort(), [real.url, reviewUrl(450)].sort());
+});
+
+test('a new review with no inline comment this pass is left alone', async () => {
+  const e = setup();
+  await e.start(undefined, CALLY_NOTE, () => e.say(SAY_4263));
+  assert.deepEqual(e.urls(await e.pass(pr([thread([CALLY_NOTE])], { reviews: [CR(1), CR(450)] }))), [reviewUrl(450)]);
 });

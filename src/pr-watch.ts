@@ -636,16 +636,35 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
     tx(db, () => {
       const failedNow: { name: string; run?: string }[] = [];
       const failedExt: string[] = [];
+      // A taken-over PR (Zach's) read for the first time: its old comments and reviews are backlog, but its current merge blockers and failed checks are not.
+      const quietOf = (f: Found) => (seed || (backlogOnly && !isBlockerKind(f.kind) && f.kind !== 'failed_check')) && !f.open; // an open Bugbot thread is never seeded quietly
+      const priorOf = (f: Found) => db.prepare('SELECT sent_at FROM pr_watch_seen WHERE pr = ? AND kind = ? AND ext_id = ?').get(key, f.kind, f.ext_id) as { sent_at: string | null } | undefined;
+      // A new comment in a thread (or a repeat waiting note on a file) Engineer closed as waiting on someone else stays quiet until its --until condition holds.
+      // Worked out for every new review comment first, so a review can see whether all of its author's new inline comments this pass were kept quiet.
+      const waitReasons = new Map<Found, string | null>();
+      const inlineByAuthor = new Map<string, { all: number; quiet: number }>();
+      for (const f of found) {
+        if (f.kind !== 'review_comment' || ignore.has(f.author.toLowerCase()) || quietOf(f) || priorOf(f)) continue;
+        const reason = suppressedByThreadWait(db, key, f, { headSha: sha || null, reviewerState: reviewerStateOf(reviewsOf(data), f.author) });
+        waitReasons.set(f, reason);
+        const n = inlineByAuthor.get(f.author.toLowerCase()) ?? { all: 0, quiet: 0 };
+        n.all++;
+        if (reason) n.quiet++;
+        inlineByAuthor.set(f.author.toLowerCase(), n);
+      }
+      // A new review (CHANGES_REQUESTED wrapper, Dec 27 wake 3337) whose author's new inline comments this pass were all kept quiet only wraps them: quiet too.
+      // One with no inline comment this pass, or any that still wakes, stays as it is; an APPROVED review stays FYI.
+      const reviewWaitReason = (f: Found): string | null => {
+        if (f.kind !== 'review' || f.state === 'APPROVED' || quietOf(f) || priorOf(f)) return null;
+        const n = inlineByAuthor.get(f.author.toLowerCase());
+        return n && n.all > 0 && n.quiet === n.all ? 'review_wraps_waiting_comments' : null;
+      };
       for (const f of found) {
         if (ignore.has(f.author.toLowerCase())) continue;
-        // A taken-over PR (Zach's) read for the first time: its old comments and reviews are backlog, but its current merge blockers and failed checks are not.
-        const quiet = (seed || (backlogOnly && !isBlockerKind(f.kind) && f.kind !== 'failed_check')) && !f.open; // an open Bugbot thread is never seeded quietly
-        const prior = db.prepare('SELECT sent_at FROM pr_watch_seen WHERE pr = ? AND kind = ? AND ext_id = ?').get(key, f.kind, f.ext_id) as { sent_at: string | null } | undefined;
+        const quiet = quietOf(f);
+        const prior = priorOf(f);
         if (!prior?.sent_at) f.repeat_of = repeatOfFinding(db, ref.number, f, found) ?? undefined;
-        // A new comment in a thread (or a repeat waiting note on a file) Engineer closed as waiting on someone else stays quiet until its --until condition holds.
-        const waitReason = !quiet && !prior && f.kind === 'review_comment'
-          ? suppressedByThreadWait(db, key, f, { headSha: sha || null, reviewerState: reviewerStateOf(reviewsOf(data), f.author) })
-          : null;
+        const waitReason = waitReasons.get(f) ?? reviewWaitReason(f);
         const detail = detailOf(f);
         const item = (state: PlanItem['state']) => {
           if (state === 'new' || state === 'resent' || state === 'retry' || f.kind === 'failed_check' || f.bugbot) result.items.push({ pr: key, draft, kind: f.kind, state, where: where(f), url: f.url });
