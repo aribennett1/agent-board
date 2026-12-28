@@ -610,8 +610,101 @@ async function labelStep(db: DatabaseSync, ref: { repo: string; number: number }
   return true;
 }
 
+/** detail.rule of a ci: item that records a superseded cancelled check (recordSupersededCancels). */
+export const SUPERSEDED_CANCEL = 'superseded_cancel';
+/** waiting_on of that item while GitHub's rollup is red and no other ci: item of the PR is open. */
+export const SUPERSEDED_CANCEL_WAIT = 'superseded_cancel_rollup_red';
+
+export type SupersededCancel = { name: string; url: string; runId: string | null; twin: 'passed' | 'running' };
+
 /**
- * Reconcile one of Eric's PRs after pr-watch read it. Never throws past its caller's try. Returns what it did, for tests and the pass log.
+ * The CANCELLED check runs at the head that a newer run of the same check replaced (supersededCancel: it passed or still runs), the latest one per
+ * check name, leaving out names that really fail at the head (`failing`). failedAtHead drops these, so they never wake anyone, but GitHub's
+ * statusCheckRollup can stay FAILURE on them (rows-backend#2650 at 76b1a97, Dec 23 2026: "Flaky Test Check (Run 7)" cancelled in run 51394532976
+ * while run 51394536103 passed it, so Eric saw a red PR and the ledger had no item).
+ *
+ * @example
+ * ```ts
+ * import { supersededCancelsOf } from './work-ledger.ts'
+ * const run = (conclusion: string, startedAt: string, id: string) => ({ __typename: 'CheckRun', name: 'Flaky Test Check (Run 7)', status: 'COMPLETED', conclusion, startedAt, detailsUrl: 'https://github.com/o/r/actions/runs/' + id + '/job/1' })
+ * const cs = [run('CANCELLED', '2026-12-23T17:30:00Z', '51394532976'), run('SUCCESS', '2026-12-23T17:31:00Z', '51394536103')]
+ * assert.deepEqual(supersededCancelsOf(cs), [{ name: 'Flaky Test Check (Run 7)', url: cs[0].detailsUrl, runId: '51394532976', twin: 'passed' }])
+ * assert.deepEqual(supersededCancelsOf(cs, ['Flaky Test Check (Run 7)']), [])
+ * assert.deepEqual(supersededCancelsOf([cs[0]]), []) // no newer run: a failure of its own (failedAtHead)
+ * ```
+ */
+export function supersededCancelsOf(contexts: Json[], failing: string[] = []): SupersededCancel[] {
+  const started = (x: Json) => Date.parse(x?.startedAt ?? '') || 0;
+  const latest = new Map<string, Json>();
+  for (const c of contexts) {
+    if (!isCancelled(c) || !supersededCancel(c, contexts) || failing.includes(String(c.name))) continue;
+    const prev = latest.get(String(c.name));
+    if (!prev || started(c) > started(prev)) latest.set(String(c.name), c);
+  }
+  return [...latest.values()].map((c): SupersededCancel => {
+    const passed = contexts.some((o) => o !== c && o?.__typename === 'CheckRun' && o.name === c.name && started(o) > started(c) && isPassed(o));
+    const url = String(c.detailsUrl ?? '');
+    return { name: String(c.name), url, runId: runIdOf(url), twin: passed ? 'passed' : 'running' };
+  });
+}
+
+/**
+ * Records every superseded cancelled check at the head as a ci: item (`ci:<repo>/<n>:<check>`, detail.rule superseded_cancel), so the ledger
+ * never shows nothing while GitHub shows a red PR. While the rollup is FAILURE or ERROR and no other ci: item of the PR is open, the item is open:
+ * owned by the script, waiting on superseded_cancel_rollup_red, so `ab work` lists it; it wakes nobody (no plan, no dispatch, no GitHub write).
+ * Otherwise it is kept resolved with the reason. Returns the ids left open.
+ */
+function recordSupersededCancels(db: DatabaseSync, ref: { repo: string; number: number }, sha: string | null, data: Json, list: SupersededCancel[], at: string): string[] {
+  const pr = `${ref.repo}#${ref.number}`;
+  const rollup = String(data?.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? '').toUpperCase() || 'UNKNOWN';
+  const red = rollup === 'FAILURE' || rollup === 'ERROR';
+  const idOf = (s: SupersededCancel) => `ci:${ref.repo}/${ref.number}:${s.name}`;
+  const mine = new Set(list.map(idOf));
+  const otherOpen = openWork(db, { pr }).filter((w) => w.id.startsWith('ci:') && !mine.has(w.id)).map((w) => w.id);
+  const opened: string[] = [], fresh: string[] = [];
+  for (const s of list) {
+    const id = idOf(s);
+    const twin = s.twin === 'passed' ? 'passed' : 'is running';
+    const detail: Json = { label: `cancelled check "${s.name}" (a newer run ${twin})`, check: s.name, run: s.url, conclusion: 'CANCELLED', superseded_cancel: true, rule: SUPERSEDED_CANCEL,
+      cancelled_run: s.runId, rollup, note: `cancelled; newer run of the same check ${twin}; GitHub rollup ${rollup}` };
+    const w = getWork(db, id);
+    if (red && !otherOpen.length) {
+      if (w?.state !== 'waiting' || w.waiting_on !== SUPERSEDED_CANCEL_WAIT) fresh.push(id);
+      observeWork(db, { id, kind: 'failed_check', pr, sha, owner: 'script', wake_key: checkItemKey(ref.repo, ref.number, s.name), detail }, at);
+      setWork(db, id, { owner: 'script', state: 'waiting', waiting_on: SUPERSEDED_CANCEL_WAIT, lease_until: null, next_try_at: null }, SUPERSEDED_CANCEL_WAIT, at);
+      opened.push(id);
+      continue;
+    }
+    const why = red ? `superseded_cancel: GitHub rollup ${rollup}, covered by open ${otherOpen.join(', ')}` : `superseded_cancel: GitHub rollup ${rollup} at ${(sha ?? '').slice(0, 7)}; "${s.name}" was cancelled and a newer run ${twin}`;
+    if (!w) { observeWork(db, { id, kind: 'failed_check', pr, sha, owner: 'script', wake_key: checkItemKey(ref.repo, ref.number, s.name), detail }, at); resolveWork(db, id, why, at); }
+    else if (w.state !== 'resolved') { setWork(db, id, { owner: 'script', sha, detail: JSON.stringify({ ...detailOf(w), ...detail }) }, SUPERSEDED_CANCEL, at); resolveWork(db, id, why, at); }
+    else setWork(db, id, { sha, detail: JSON.stringify({ ...detailOf(w), ...detail }) }, SUPERSEDED_CANCEL, at); // already resolved: keep the record current, no transition
+  }
+  if (fresh.length) console.log(`work-ledger: ${pr} rollup ${rollup} with only superseded cancelled check(s) at ${(sha ?? '').slice(0, 7)}: ${fresh.join(', ')} open, waiting on ${SUPERSEDED_CANCEL_WAIT}; nobody woken`);
+  return opened;
+}
+
+/**
+ * Reconcile one of Eric's PRs after pr-watch read it. Never throws past its caller's try. Returns what it did, for tests and the pass log:
+ * dispatched, resolved, reran and escalated item ids, whether it marked a draft ready, and the ids left waiting (with GB-327, Dec 28 2026, a
+ * superseded cancelled check recorded open because the rollup is red: recordSupersededCancels, only with deps.ericPr).
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { getWork, reconcilePrWork } from './work-ledger.ts'
+ * const db = open(':memory:')
+ * const run = (conclusion: string, startedAt: string, id: string) => ({ __typename: 'CheckRun', name: 'Flaky Test Check (Run 7)', status: 'COMPLETED', conclusion, startedAt, detailsUrl: 'https://github.com/ROWSHR/widgets/actions/runs/' + id + '/job/1' })
+ * const data = (state: string) => ({ headRefOid: 'a'.repeat(40), headRefName: 'ericb/x', baseRefName: 'dev', mergeable: 'MERGEABLE', baseRef: { compare: { behindBy: 0 } },
+ *   commits: { nodes: [{ commit: { statusCheckRollup: { state, contexts: { nodes: [run('CANCELLED', '2026-12-23T17:30:00Z', '1'), run('SUCCESS', '2026-12-23T17:31:00Z', '2')] } } } }] } })
+ * const deps = { ericPr: true, rerunRun: async () => false, lastCall: () => null }
+ * const id = 'ci:widgets/7:Flaky Test Check (Run 7)'
+ * return reconcilePrWork(db, { repo: 'widgets', number: 7 }, data('FAILURE'), new Date('2026-12-28T00:00:00Z'), deps).then((red) => {
+ *   assert.deepEqual(red.waiting, [id])
+ *   assert.equal(getWork(db, id)?.waiting_on, 'superseded_cancel_rollup_red')
+ *   return reconcilePrWork(db, { repo: 'widgets', number: 7 }, data('SUCCESS'), new Date('2026-12-28T00:05:00Z'), deps)
+ * }).then(() => assert.equal(getWork(db, id)?.state, 'resolved'))
+ * ```
  */
 export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; number: number }, data: Json, now: Date, deps: PrWorkDeps = {}): Promise<{ dispatched: string[]; resolved: string[]; reran: string[]; escalated: string[]; readied: boolean; waiting: string[] }> {
   ensureWorkLedger(db);
@@ -672,6 +765,13 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
     present.add(id);
     const key = checkItemKey(ref.repo, ref.number, f.name);
     let w = getWork(db, id);
+    // A superseded-cancel record (recordSupersededCancels) whose check now really fails: close the record and drop its marks, so the failure
+    // starts fresh, classified and owned by Engineer like any other.
+    if (w && detailOf(w).rule === SUPERSEDED_CANCEL) {
+      const { superseded_cancel: _s, rule: _r, note: _n, rollup: _ro, cancelled_run: _c, ...rest } = detailOf(w);
+      setWork(db, id, { state: 'resolved', waiting_on: null, resolved_at: w.resolved_at ?? at, evidence: w.evidence ?? `github: "${f.name}" now fails at ${(sha ?? '').slice(0, 7)}`, detail: JSON.stringify(rest) }, 'superseded_cancel_replaced', at);
+      w = getWork(db, id);
+    }
     const fresh = !w || w.state === 'resolved' || (sha && w.sha !== sha);
     let detail: Json = { label: `failed check "${f.name}"`, check: f.name, run: f.url, conclusion: f.conclusion };
     if (fresh && deps.own && !quiet) {
@@ -939,6 +1039,10 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
     }
   }
 
+  // Superseded cancels (a newer run of the same check passed or runs) are no failure for wakes, but GitHub's rollup can stay red on them: recorded below, after step 2.
+  const supersededIds = deps.ericPr === true && !deps.dryRun ? supersededCancelsOf(contexts, ci.failed.map((f) => f.name)) : [];
+  for (const s of supersededIds) present.add(`ci:${ref.repo}/${ref.number}:${s.name}`);
+
   // 2. Resolve only from GitHub state.
   for (const w of openWork(db, { pr })) {
     if (present.has(w.id) || w.kind === 'review_request' || w.kind === 'ready_setup') continue;
@@ -959,6 +1063,8 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
     else if (w.kind === 'draft') resolveWork(db, w.id, 'github: ready for review', at);
     out.resolved.push(w.id);
   }
+
+  if (supersededIds.length) out.waiting.push(...recordSupersededCancels(db, ref, sha, data, supersededIds, at));
 
   // 3. Every open item: owned, waiting, carded or dispatched.
   const exhausted: WorkItem[] = [];

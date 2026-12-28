@@ -30,6 +30,7 @@ import type { ThreadGh } from './review-threads.ts';
 import { checkDiagnosisNote } from './ci-diagnosis.ts';
 import { reviewerStateOf, suppressedByThreadWait, type ReviewLike } from './thread-wait.ts';
 import { noteSuppressed } from './wake-actionable.ts';
+import { reconcileThreads } from './thread-reconcile.ts';
 export { checksRunning };
 
 /** The PR's GraphQL reviews as reviewerStateOf reads them. */
@@ -70,6 +71,9 @@ const reviewsOf = (pr: Json): ReviewLike[] => (pr?.reviews?.nodes ?? []).map((r:
 //   by Eric's account or an ignored one and no `ab say` naming it, and has no OPEN Home card naming it (a handling placeholder, a closed, answered or archived card does not count)
 //   goes back to pending, gets a placeholder (a new `-2`, `-3` id when the old one is dead) and wakes Engineer again, at most once an hour. One rule: commentCovered (src/pr-comment-card.ts).
 //   A real card raised for the comment supersedes the leftover placeholder (src/raise-core.ts). Failed checks and approvals are never reopened.
+// - Unresolved review threads (GB-327): each pass also compares the PR's unresolved threads whose last comment is a reviewer's (Bugbot included) with the
+//   board's open cards (src/thread-reconcile.ts). An uncovered one, past the hour the wake path has it, goes on Eric's Home: its handling placeholder is
+//   reopened as a question card, or a card is written when none is open. No wake. A Bugbot repeat is tied to its first card only while that card is open.
 // - Each pass also reads the PR's review comments, reviews and issue comments through the paginated REST API (read-only) and adds what GraphQL's page limits dropped; a failed REST read is logged and skipped.
 // - The first time a check is seen failing, Eric also gets a board notification (one per PR per poll, Grok Bot) in the same transaction as its pr_watch_seen row,
 //   so it never repeats and does not depend on the wake being sent, absorbed or failing. Seeded backlog and --dry-run post nothing.
@@ -719,6 +723,11 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
     });
     if (!deps.dryRun) settleProof(db, key, data, at, ignore);
     if (!deps.dryRun) clearGoneBlockers(db, key, blockerKeys.get(key) ?? new Set(), at, now);
+    // GitHub's unresolved review threads against the board's open cards (src/thread-reconcile.ts, GB-327): an uncovered one goes on Eric's Home. No wake.
+    if (!deps.dryRun && !seed) {
+      try { reconcileThreads(db, { repo: ref.repo, number: ref.number, link: info.get(key)!.link }, data, now, ignore); }
+      catch (e) { console.error(`pr-watch: thread reconcile on ${key} failed: ${errText(e)}`); void reportFailure(db, { kind: 'pr-watch', ref: `threads ${key}`, error: e }); }
+    }
     if (!deps.dryRun && deps.work !== false) {
       // The ownership ledger: every failed check, conflict and draft here is owned, waiting, carded or dispatched; resolved only from this data.
       try {

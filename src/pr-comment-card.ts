@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { cardEverExisted, settleCards, writeCard, type NewCard } from './card-write.ts';
 import { NOTICE_TAIL } from './bot-wake.ts';
 import { PARA_MAX } from './raise-core.ts';
-import { isHomeQuestion, isPrCommentPlaceholder, isStatement } from './card-lifecycle.ts';
+import { isHomeQuestion, isPrCommentPlaceholder, isStatement, sentOut } from './card-lifecycle.ts';
 
 // One PR comment (or review) on one of Eric's PRs, as the board names it: the id of the comment on GitHub, the key of its wake item, the id of
 // the placeholder card the script creates for it, and the check that says whether an open Home card already covers it (commentCovered).
@@ -134,6 +134,21 @@ const loadDecisions = (db: DatabaseSync): Json[] => {
 };
 
 /**
+ * The live board's cards (ui_doc 'board' decisions), parsed once per board version. Read-only: callers must not change what it returns.
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { liveDecisions } from './pr-comment-card.ts'
+ * const db = open(':memory:')
+ * assert.deepEqual(liveDecisions(db), [])
+ * db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify({ decisions: [{ id: 'a' }] }))
+ * assert.deepEqual(liveDecisions(db).map((d) => d.id), ['a'])
+ * ```
+ */
+export const liveDecisions = (db: DatabaseSync): Json[] => loadDecisions(db);
+
+/**
  * True when the comment already has a card Eric can see: a live card on the board that names it and is open and on Home
  * (a question, Post or waiting card: not a statement, not answered, settled or superseded). A handling placeholder, a closed
  * card and an archived card do not cover it. `handled` is the caller's proof (resolved thread, a reply, an `ab say`), lazy so it costs nothing when a card already covers it.
@@ -182,19 +197,44 @@ export function ensurePlaceholder(db: DatabaseSync, c: CommentRef, now: Date): b
  * Link repeat Bugbot findings to the card you already have (Eric, Dec 17 2026 10:19 AM ET, card eggbot-bots-bugbot-repeat: "Yes, attach repeats to the
  * first card"). Bugbot re-posted one finding on PayOptionsResource.php:109 of #2446 fourteen times, and each repeat opened a new card.
  * `earlierUrls` are the same finding's earlier comments (oldest first) on the same file and line that GitHub still shows current, so those lines are unchanged.
- * Returns the card of the first one that has a card: a live card naming the comment, else its placeholder id if that card ever existed (answered or archived:
- * his earlier answer). Null when none has one, so the repeat gets its own card as before.
+ * Returns the first still-open card naming one of them (a handling placeholder or a Home card: not answered, settled, superseded or posted). A first card
+ * that is closed absorbs nothing: Bugbot thread 4968297393 on #2446 (Dec 17 2026) was tied to engineer-prc-2446-4907238272, posted and closed on Dec 14,
+ * so the repeat never got a card and sat unresolved on GitHub (GB-327). Null when none is open, so the repeat gets its own card.
  */
 export function firstFindingCard(db: DatabaseSync, number: number, earlierUrls: string[]): string | null {
   for (const url of earlierUrls) {
     const id = commentIdOf(url);
     if (!id) continue;
-    const live = loadDecisions(db).find((d) => !d.superseded_by && cardNamesComment(d, url, id, number));
+    const live = loadDecisions(db).find((d) => cardStillOpen(d) && cardNamesComment(d, url, id, number));
     if (live) return String(live.id);
-    if (cardEverExisted(db, placeholderId(number, id))) return placeholderId(number, id);
   }
   return null;
 }
+
+/**
+ * A live card nobody closed yet: no answer, not settled, not superseded, not posted or sent to Slack. A handling placeholder counts.
+ *
+ * @example
+ * ```ts
+ * import { cardStillOpen } from './pr-comment-card.ts'
+ * assert.equal(cardStillOpen({ id: 'engineer-prc-1-2', kind: 'statement' }), true)
+ * assert.equal(cardStillOpen({ id: 'engineer-prc-1-2', posted: { url: 'u', at: '2026-12-14T00:00:00Z' } }), false)
+ * assert.equal(cardStillOpen({ id: 'engineer-prc-1-2', answer: { answer: 'fix' } }), false)
+ * ```
+ */
+export const cardStillOpen = (d: Json): boolean => !d.answer && !d.settled && !d.superseded_by && !sentOut(d);
+
+/**
+ * Open and on Eric's Home: cardStillOpen and not a statement or handling placeholder.
+ *
+ * @example
+ * ```ts
+ * import { openOnHome } from './pr-comment-card.ts'
+ * assert.equal(openOnHome({ id: 'engineer-prc-1-2', question: 'Fix it?' }), true)
+ * assert.equal(openOnHome({ id: 'engineer-prc-1-2', kind: 'statement' }), false)
+ * ```
+ */
+export const openOnHome = (d: Json): boolean => cardStillOpen(d) && isHomeQuestion(d);
 
 /** The wake line for a repeat finding: no new card; his answer on the first card, when he gave one, applies to this thread too. */
 export function repeatFindingRef(db: DatabaseSync, cardId: string): string {
