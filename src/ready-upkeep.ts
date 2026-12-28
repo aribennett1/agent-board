@@ -12,8 +12,22 @@ import { workflowRun } from './workflow-log.ts';
 
 type Json = Record<string, any>;
 
-/** What still keeps a QA-passed teammate PR from being ready for Eric's lookover at `head`; empty when it is. His own approval never counts. */
-export function readyBlockers(data: Json, head: string, me = 'aribennett1'): string[] {
+/** What still keeps a QA-passed teammate PR from being ready for Eric's lookover at `head`; empty when it is. Missing human approvals never count,
+ *  including an unmet required one such as Ethan's on a Tier 3 PR (Eric, Dec 28 2026: he is a human reviewer too, so his card goes up once CI, the QA
+ *  reviewer and the bot reviews pass).
+ * @example
+ * ```ts
+ * import { readyBlockers } from './ready-upkeep.ts'
+ * const gate = (cally: string) => ({ author: { login: 'github-actions' }, body: '<!-- review-gate -->\n### Review gate: Tier 3 — 3 human approvals\n- [ ] 1/3 human approvals on the current commit\n' +
+ *   '- [ ] Approval from `zedatrix`\n' + `- [${cally}] Cally approved the current commit\n` + '- [x] Bot review `Cursor Bugbot` passed\nEvaluated at `abc1234`' })
+ * const checks = { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [{ __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclusion: 'SUCCESS' }] } } } }] }
+ * const pr = (cally: string) => ({ headRefOid: 'abc1234def', mergeable: 'MERGEABLE', commits: checks, comments: { nodes: [gate(cally)] } })
+ * assert.deepEqual(readyBlockers(pr('x'), 'abc1234def'), [])
+ * assert.deepEqual(readyBlockers(pr(' '), 'abc1234def'), ['qa_reviewer_approval'])
+ * assert.deepEqual(readyBlockers(pr('x'), 'fff0000'), ['head_moved'])
+ * ```
+ */
+export function readyBlockers(data: Json, head: string): string[] {
   const out: string[] = [];
   if (data.headRefOid !== head) return ['head_moved'];
   if (data.isDraft) out.push('draft');
@@ -27,7 +41,6 @@ export function readyBlockers(data: Json, head: string, me = 'aribennett1'): str
     for (const i of gate.items) {
       if (i.ok) continue;
       if (i.kind === 'qa') out.push('qa_reviewer_approval');
-      else if (i.kind === 'required' && !i.who?.some((w) => w.toLowerCase() === me.toLowerCase())) out.push('required_approval');
       else if (i.kind === 'bot') out.push('bot_review');
     }
   }

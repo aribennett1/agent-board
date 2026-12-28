@@ -60,6 +60,16 @@ test('ready only when every condition holds at the head; Eric\'s own missing app
   assert.deepEqual(readyBlockers(pr({ isDraft: true, mergeable: 'CONFLICTING', reviewThreads: { nodes: [{ isResolved: false }] }, comments: { nodes: [gate(' ')] } }), head), ['draft', 'not_mergeable', 'open_threads', 'qa_reviewer_approval']);
 });
 
+// Eric, Dec 28 2026: on a Tier 3 PR, Ethan's required approval doesn't hold up Eric's ready card; the QA reviewer and bot reviews still do.
+test('Tier 3: an unmet required human approval does not block the ready card; Cally and the bot reviews still do', () => {
+  const tier3 = (cally: string, aikido: string) => ({ author: { login: 'github-actions' }, body: '<!-- review-gate -->\n### Review gate: Tier 3 — 3 human approvals\n' +
+    '- [ ] 1/3 human approvals on the current commit\n- [ ] Approval from `zedatrix`\n' + `- [${cally}] Cally approved the current commit\n` +
+    '- [x] Bot review `Cursor Bugbot` passed\n' + `- [${aikido}] Bot review \`Aikido Security: check code\` passed\nEvaluated at \`abc1234\`` });
+  assert.deepEqual(readyBlockers(pr({ comments: { nodes: [tier3('x', 'x')] } }), head), []);
+  assert.deepEqual(readyBlockers(pr({ comments: { nodes: [tier3(' ', 'x')] } }), head), ['qa_reviewer_approval']);
+  assert.deepEqual(readyBlockers(pr({ comments: { nodes: [tier3('x', ' ')] } }), head), ['bot_review']);
+});
+
 // Eric, Dec 23 2026 (grok-idea-qa-2026-12-23): QA drafts cards come down with their PR too, and the lookup sweeps cards left from before.
 test('drafts cards: a merged PR clears them (unposted drafts noted), the startup tick sweeps stale ready cards, open PRs untouched, a repeat is a no-op', async () => {
   const db = open(':memory:');
