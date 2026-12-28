@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -17,16 +18,33 @@ import { feedPrs } from './feed-prs.ts';
 export const CLAUDE_KEY_RE = /^claude:([\w-]+)$/;
 export const claudeRunsDir = (): string => process.env.CLAUDE_RUNS_DIR || '/workspace/agent-board-data/claude-runs';
 
-export type ClaudeRun = { ended_at: string | null; head_after: string | null; pr: string | null; ticket?: string | null; branch?: string | null };
+// Tooling runs (ops/claude-tool on agent-board or eric-skills, no rows-backend PR) never close by push or handoff above. When one lands in Engineer's
+// wake_targets, rewake.ts kept reminding Engineer about board work that was never Engineer's (activity 4240, Dec 25 2026). Also closed:
+//   wrong_bot             the run names another bot than the woken one,
+//   tooling_off_engineer  a tooling run woken on Engineer,
+//   merged                a tooling run whose head_after is already in the live checkout's HEAD.
+
+export type ClaudeRun = {
+  ended_at: string | null; head_after: string | null; pr: string | null; ticket?: string | null; branch?: string | null;
+  command?: string | null; work_category?: string | null; bot?: string | null; repo?: string | null; worktree?: string | null;
+};
 export type ClaudeTarget = { bot: string; item_key: string; pr: string | null; woken_at: string };
-export type ClaudeDone = 'pushed' | 'handoff';
+export type ClaudeDone = 'pushed' | 'handoff' | 'wrong_bot' | 'tooling_off_engineer' | 'merged';
+export type ClaudeDoneOpts = { isMerged?: (repoPath: string, sha: string) => boolean };
+
+const TOOLING_REPO_RE = /^aribennett1\/(agent-board|eric-skills)$/i;
 
 const readJson = (f: string): Record<string, unknown> => {
   try { return existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : {}; } catch { return {}; }
 };
 const str = (v: unknown): string | null => (typeof v === 'string' && v ? v : null);
 
-/** The run's end time (meta.json), PR and the head it left (result.json, else meta.json); null fields when the run's files are gone. */
+/**
+ * The run's end time (meta.json), PR and the head it left (result.json, else meta.json), plus its command, work category, bot, repo and
+ * worktree (meta.json, else result.json); null fields when the run's files are gone.
+ *
+ * @no-example reads the run's meta.json and result.json from the claude-runs directory
+ */
 export function claudeRun(itemKey: string, dir = claudeRunsDir()): ClaudeRun {
   const id = CLAUDE_KEY_RE.exec(itemKey)?.[1];
   if (!id) return { ended_at: null, head_after: null, pr: null };
@@ -35,8 +53,39 @@ export function claudeRun(itemKey: string, dir = claudeRunsDir()): ClaudeRun {
   const pr = String(meta.pr ?? result.pr ?? '');
   const branch = str(meta.branch) ?? str(result.branch);
   const ticket = ticketsIn(meta.ticket, result.ticket)[0] ?? ticketsIn(branch)[0] ?? null;
-  return { ended_at: str(meta.ended_at) ?? str(result.ended_at), head_after: str(result.head_after) ?? str(meta.head_after), pr: /^\d+$/.test(pr) ? 'rows-backend#' + pr : null, ticket, branch };
+  const either = (k: string) => str(meta[k]) ?? str(result[k]);
+  return {
+    ended_at: str(meta.ended_at) ?? str(result.ended_at), head_after: str(result.head_after) ?? str(meta.head_after), pr: /^\d+$/.test(pr) ? 'rows-backend#' + pr : null, ticket, branch,
+    command: either('command'), work_category: either('work_category'), bot: either('bot'), repo: either('repo'), worktree: either('worktree'),
+  };
 }
+
+/**
+ * True for a board tooling run, not product work: launched by ops/claude-tool, filed as board_dev work, or run on agent-board or eric-skills.
+ *
+ * @example
+ * ```ts
+ * import { isToolingClaudeRun } from './claude-item.ts'
+ * const base = { ended_at: null, head_after: null, pr: null }
+ * assert.equal(isToolingClaudeRun({ ...base, command: 'claude-tool' }), true)
+ * assert.equal(isToolingClaudeRun({ ...base, repo: 'aribennett1/Eric-Skills' }), true)
+ * assert.equal(isToolingClaudeRun({ ...base, repo: 'ROWSHR/rows-backend', work_category: 'pr_fix' }), false)
+ * ```
+ */
+export function isToolingClaudeRun(run: ClaudeRun): boolean {
+  return run.command === 'claude-tool' || run.work_category === 'board_dev' || TOOLING_REPO_RE.test(run.repo ?? '');
+}
+
+/** The live checkout a tooling repo's work merges into (agent-board or eric-skills under /workspace), or null for any other repo. */
+const liveRepoPath = (repo: string | null | undefined): string | null => {
+  const m = TOOLING_REPO_RE.exec(repo ?? '');
+  return m ? `/workspace/${m[1].toLowerCase()}` : null;
+};
+
+/** `git merge-base --is-ancestor sha HEAD` in repoPath; false on any error (fail open: the item stays open). */
+const gitIsMerged = (repoPath: string, sha: string): boolean => {
+  try { execFileSync('git', ['-C', repoPath, 'merge-base', '--is-ancestor', sha, 'HEAD'], { stdio: 'ignore', timeout: 5_000 }); return true; } catch { return false; }
+};
 
 const shaMatch = (a: string | null | undefined, b: string | null | undefined): boolean => !!a && !!b && a.length >= 7 && b.length >= 7 && (a.startsWith(b) || b.startsWith(a));
 
@@ -56,10 +105,25 @@ export function claudeRunPr(db: DatabaseSync, run: ClaudeRun): string | null {
   return hit ? `${hit.repo}#${hit.number}` : null;
 }
 
-/** Why this Claude Code item is done, or null while it still waits for Engineer. */
-export function claudeItemDone(db: DatabaseSync, t: ClaudeTarget, dir = claudeRunsDir()): ClaudeDone | null {
+/**
+ * Why this Claude Code item is done for the woken bot, or null while it still waits for them: wrong_bot, tooling_off_engineer, merged
+ * (tooling runs), else pushed or handoff on the run's rows-backend PR. opts.isMerged replaces the git ancestry check (tests).
+ *
+ * @no-example reads the run's files, board tables, and may run git in the live checkout
+ */
+export function claudeItemDone(db: DatabaseSync, t: ClaudeTarget, dir = claudeRunsDir(), opts: ClaudeDoneOpts = {}): ClaudeDone | null {
   if (!CLAUDE_KEY_RE.test(t.item_key)) return null;
   const run = claudeRun(t.item_key, dir);
+  if (run.bot && run.bot.toLowerCase() !== t.bot.toLowerCase()) return 'wrong_bot';
+  if (isToolingClaudeRun(run)) {
+    if (t.bot.toLowerCase() === 'engineer') return 'tooling_off_engineer';
+    const repoPath = liveRepoPath(run.repo);
+    if (run.head_after && repoPath) {
+      let merged = false;
+      try { merged = (opts.isMerged ?? gitIsMerged)(repoPath, run.head_after); } catch { /* fail open */ }
+      if (merged) return 'merged';
+    }
+  }
   const named = t.pr ?? run.pr; // older wake targets carry no PR; the run's own meta names it
   const pr = named ?? claudeRunPr(db, run); // a run launched before its PR existed: the PR opened later for its ticket and head or branch
   if (!pr) return null;

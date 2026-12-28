@@ -58,9 +58,13 @@
 //                                                      An --answers id that is not an open question of his exits 2 (bad_answers) with the line kept in the
 //                                                      activity log only. The same line on the same item within a few minutes is not added again ("deduped":true, exit 0).
 //                                                      Text naming a card id Eric cannot see (cleared, answered, archived, unknown) exits 2 (card_not_open).
-//   ab done <item key> --bot <name> --outcome <done|fixed|replied|waiting|not_needed|escalated|failed> [--sha S] [--url U] [--note "..."]
+//   ab done <item key> --bot <name> --outcome <done|fixed|replied|waiting|not_needed|escalated|failed> [--until <condition>] [--sha S] [--url U] [--note "..."]
 //                                                      records structured completion evidence for a wake item (src/completion.ts). Nothing reaches Eric.
 //                                                      A claim only: pr-watch still needs GitHub state (passing check, thread reply) to close the item.
+//                                                      --until (only with --outcome waiting, comma-separated): change (default), head_change, reviewer_state,
+//                                                      non_repeat or reply_from:<login>. On a PR comment item, new comments in that thread (and repeat waiting
+//                                                      notes by the same author on the same file) do not wake Engineer until it holds (src/thread-wait.ts).
+//                                                      --until with another outcome, or an unknown token, exits 2 (until_needs_waiting, bad_until).
 //                                                      Also writes an activity-log row. <item key> may be a card id, an https link or a work-ledger id.
 //                                                      -> {"ok","id","item_key","outcome","created_at"}
 //   ab activity [--bot B] [--pr repo#N] [--since ISO] [--limit N] [--json] [--full]
@@ -559,6 +563,7 @@ import { NOTICE_TAIL, eligibleAsk, postNotice, postNoticeOnce } from "../src/not
 import { botMemoKey, onceInSession, priorRead, readArgsHash, rememberRead, sessionOf, versionedRead } from "../src/context-reads.ts";
 import { migrateWake } from "../src/db.ts";
 import { COMPLETION_OUTCOMES, isOutcome, recordCompletion } from "../src/completion.ts";
+import { isValidUntil, waitEvidence } from "../src/thread-wait.ts";
 import { listActivity, recordActivity } from "../src/activity.ts";
 import { activeAuthorizationFor, authorizationsFor, authorizeFromAnswer, grantAuthorization, recordAuthorizationUse, revokeAuthorization } from "../src/authorization.ts";
 import { attentionEvent } from "../src/attention-telemetry.ts";
@@ -1511,18 +1516,22 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   announce(posted);
   console.log(JSON.stringify({ ok: true, posted, id, bot: sayBot, title, text, ref: storedRef, link: storedRef, next_update: sayNext === undefined ? null : sayNext.trim(), created_at: at }));
 } else if (cmd === "done") {
-  // ab done <item key> --bot <name> --outcome <...> [--sha S] [--url U] [--note "..."]: structured completion evidence (src/completion.ts). Never a notice.
-  const doneBot = flag(args, "--bot") ?? callerBot(), outcome = flag(args, "--outcome"), sha = flag(args, "--sha"), url = flag(args, "--url"), note = flag(args, "--note");
+  // ab done <item key> --bot <name> --outcome <...> [--until C] [--sha S] [--url U] [--note "..."]: structured completion evidence (src/completion.ts). Never a notice.
+  const doneBot = flag(args, "--bot") ?? callerBot(), outcome = flag(args, "--outcome"), until = flag(args, "--until"), sha = flag(args, "--sha"), url = flag(args, "--url"), note = flag(args, "--note");
   const key = args[0];
-  if (!key || args.length > 1) die(2, "usage: ab done <item key> --bot <name> --outcome <" + COMPLETION_OUTCOMES.join("|") + "> [--sha S] [--url U] [--note \"...\"]");
+  if (!key || args.length > 1) die(2, "usage: ab done <item key> --bot <name> --outcome <" + COMPLETION_OUTCOMES.join("|") + "> [--until <condition>] [--sha S] [--url U] [--note \"...\"]");
   if (!BOARD_BOTS.has(doneBot)) die(2, "done: --bot <Planner|QA|Engineer|dr eggbot|Grok Bot> is required", doneBot === undefined ? "no_bot" : "bad_bot");
   adoptBot(doneBot);
   if (!isOutcome(outcome)) die(2, "done: --outcome must be one of " + COMPLETION_OUTCOMES.join(", "), "bad_outcome");
+  if (until !== undefined && outcome !== "waiting") die(2, "done: --until only goes with --outcome waiting", "until_needs_waiting");
+  if (until !== undefined && !isValidUntil(String(until))) die(2, "done: --until must be change, head_change, reviewer_state, non_repeat or reply_from:<login> (comma-separated for several)", "bad_until");
   const parsed = parseSayRef(workItemProofKey(key));
   if (parsed.kind === "bad") die(2, "done: " + key + " is not a wake item key, card id or https link", "bad_ref");
   const itemKey = parsed.kind === "item" ? parsed.key : parsed.kind === "card" ? "decision:" + parsed.id : parsed.stored;
   const at = new Date().toISOString();
-  const id = recordCompletion(sql(), { itemKey, bot: doneBot, outcome, sha: sha ?? null, evidence: { ...(url ? { url } : {}), ...(note ? { note: String(note).slice(0, 500) } : {}) }, source: "bot", at });
+  // A waiting record says what it waits for, and on a PR comment which thread, author and file, so pr-watch stays quiet there (src/thread-wait.ts).
+  const waitFields = outcome === "waiting" ? waitEvidence(sql(), itemKey, { until: until ?? null, sha: sha ?? null }) : {};
+  const id = recordCompletion(sql(), { itemKey, bot: doneBot, outcome, sha: sha ?? null, evidence: { ...waitFields, ...(url ? { url } : {}), ...(note ? { note: String(note).slice(0, 500) } : {}) }, source: "bot", at });
   recordActivity(sql(), { kind: "completion." + outcome, category: "completion", bot: doneBot, itemKey, text: note ? String(note).slice(0, 2000) : null, data: { completion_id: id, ...(sha ? { sha } : {}), ...(url ? { url } : {}) }, at });
   log({ op: "done", key: itemKey, outcome, completion_id: id });
   console.log(JSON.stringify({ ok: true, id, item_key: itemKey, outcome, created_at: at }));

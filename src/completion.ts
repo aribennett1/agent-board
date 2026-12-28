@@ -23,17 +23,20 @@ export const isOutcome = (v: unknown): v is CompletionOutcome => (COMPLETION_OUT
 
 /**
  * Stores one completion record (unverified) in completion_records and emits a completion.recorded telemetry event. Returns the new
- * row id. Throws when itemKey is empty or has whitespace, or outcome is not a COMPLETION_OUTCOMES value. source defaults to "bot",
- * at to now.
+ * row id. Throws when itemKey is empty or has whitespace, outcome is not a COMPLETION_OUTCOMES value, or evidence.until is set on an
+ * outcome other than "waiting". A "waiting" record always stores evidence.until ("change" when not given; src/thread-wait.ts reads it).
+ * source defaults to "bot", at to now.
  *
  * @no-example writes completion_records and a telemetry event
  */
 export function recordCompletion(db: DatabaseSync, c: CompletionIn): number {
   if (!c.itemKey || /\s/.test(c.itemKey)) throw new Error('recordCompletion: itemKey must be a non-empty key without spaces');
   if (!isOutcome(c.outcome)) throw new Error(`recordCompletion: outcome must be one of ${COMPLETION_OUTCOMES.join(', ')}`);
+  if (c.evidence?.until != null && c.outcome !== 'waiting') throw new Error('recordCompletion: evidence.until only goes with outcome "waiting"');
+  const evidence = c.outcome === 'waiting' ? { ...c.evidence, until: c.evidence?.until ?? 'change' } : (c.evidence ?? {});
   const at = c.at ?? new Date().toISOString();
   const id = Number(db.prepare('INSERT INTO completion_records (item_key, bot, outcome, sha, evidence, source, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-    .run(c.itemKey, c.bot ?? null, c.outcome, c.sha ?? null, JSON.stringify(c.evidence ?? {}), c.source ?? 'bot', at).lastInsertRowid);
+    .run(c.itemKey, c.bot ?? null, c.outcome, c.sha ?? null, JSON.stringify(evidence), c.source ?? 'bot', at).lastInsertRowid);
   attentionEvent('completion.recorded', { bot: c.bot, refs: [c.itemKey], at, outcome: c.outcome, uid: `completion:${id}`, meta: { completion_id: id, item_key: c.itemKey, source: c.source ?? 'bot', sha: c.sha ?? null } });
   return id;
 }

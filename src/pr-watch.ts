@@ -28,7 +28,12 @@ import { handsOffReason, isNotReady, noteNotReady } from './not-ready.ts';
 import { rerequestChangesReviewers } from './rereview.ts';
 import type { ThreadGh } from './review-threads.ts';
 import { checkDiagnosisNote } from './ci-diagnosis.ts';
+import { reviewerStateOf, suppressedByThreadWait, type ReviewLike } from './thread-wait.ts';
+import { noteSuppressed } from './wake-actionable.ts';
 export { checksRunning };
+
+/** The PR's GraphQL reviews as reviewerStateOf reads them. */
+const reviewsOf = (pr: Json): ReviewLike[] => (pr?.reviews?.nodes ?? []).map((r: Json) => ({ author: r?.author?.login ?? null, state: r?.state ?? null, at: r?.submittedAt ?? null }));
 
 // The ONE detector-to-queue path for PR problems on Eric's open PRs (drafts included): changes requested, comments, failing checks. pr_watch_seen is the
 // queue (identity = comment/review URL id, or `${headSha}:${checkName}`), and only this file's dispatch (wakeBot in runPrWatch) wakes Engineer about them
@@ -222,6 +227,8 @@ export type Found = {
   created_at?: string;
   /** A Bugbot finding repeated on unchanged lines: the card of its first report (repeatOfFinding); no new card. */
   repeat_of?: string;
+  /** Review comments only: the comment ids (`5056998759` of `#discussion_r5056998759`) of every comment in the same review thread (src/thread-wait.ts). */
+  thread_comment_ids?: string[];
 };
 
 /** Everything on one PR that could be an event, before the ignore list and the seen check. */
@@ -231,11 +238,12 @@ export function eventsOf(pr: Json): Found[] {
   for (const t of pr?.reviewThreads?.nodes ?? []) {
     const cs: Json[] = t?.comments?.nodes ?? [];
     const open = !t?.isResolved && !cs.slice(1).some((c) => !isBugbot(c?.author?.login ?? 'unknown'));
+    const threadIds = cs.map((c) => commentIdOf(c?.url)).filter((id): id is string => !!id);
     cs.forEach((c, i) => {
       if (!c?.url) return;
       const author = c.author?.login ?? 'unknown';
       const bugbot = i === 0 && isBugbot(author);
-      out.push({ ...base, kind: 'review_comment', ext_id: String(c.url), author, url: String(c.url), snippet: clip(c.body), path: t.path ?? null, line: t.line ?? t.originalLine ?? null, outdated: !!t.isOutdated, bugbot, open: bugbot && open, created_at: c.createdAt ? String(c.createdAt) : undefined });
+      out.push({ ...base, kind: 'review_comment', ext_id: String(c.url), author, url: String(c.url), snippet: clip(c.body), path: t.path ?? null, line: t.line ?? t.originalLine ?? null, outdated: !!t.isOutdated, bugbot, open: bugbot && open, created_at: c.createdAt ? String(c.createdAt) : undefined, thread_comment_ids: threadIds });
     });
   }
   const reviewBodies = new Map<string, string>();
@@ -632,14 +640,22 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
         if (ignore.has(f.author.toLowerCase())) continue;
         // A taken-over PR (Zach's) read for the first time: its old comments and reviews are backlog, but its current merge blockers and failed checks are not.
         const quiet = (seed || (backlogOnly && !isBlockerKind(f.kind) && f.kind !== 'failed_check')) && !f.open; // an open Bugbot thread is never seeded quietly
-        const unsent = !(db.prepare('SELECT sent_at FROM pr_watch_seen WHERE pr = ? AND kind = ? AND ext_id = ?').get(key, f.kind, f.ext_id) as { sent_at: string | null } | undefined)?.sent_at;
-        if (unsent) f.repeat_of = repeatOfFinding(db, ref.number, f, found) ?? undefined;
+        const prior = db.prepare('SELECT sent_at FROM pr_watch_seen WHERE pr = ? AND kind = ? AND ext_id = ?').get(key, f.kind, f.ext_id) as { sent_at: string | null } | undefined;
+        if (!prior?.sent_at) f.repeat_of = repeatOfFinding(db, ref.number, f, found) ?? undefined;
+        // A new comment in a thread (or a repeat waiting note on a file) Engineer closed as waiting on someone else stays quiet until its --until condition holds.
+        const waitReason = !quiet && !prior && f.kind === 'review_comment'
+          ? suppressedByThreadWait(db, key, f, { headSha: sha || null, reviewerState: reviewerStateOf(reviewsOf(data), f.author) })
+          : null;
         const detail = detailOf(f);
         const item = (state: PlanItem['state']) => {
           if (state === 'new' || state === 'resent' || state === 'retry' || f.kind === 'failed_check' || f.bugbot) result.items.push({ pr: key, draft, kind: f.kind, state, where: where(f), url: f.url });
         };
         const r = db.prepare('INSERT OR IGNORE INTO pr_watch_seen (pr, kind, ext_id, author, url, snippet, first_seen, sent_at, delivery, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-          .run(key, f.kind, f.ext_id, f.author, f.url, f.snippet, at, quiet ? at : null, quiet ? 'seeded' : null, detail);
+          .run(key, f.kind, f.ext_id, f.author, f.url, f.snippet, at, quiet || waitReason ? at : null, quiet ? 'seeded' : waitReason ? 'wait_suppressed' : null, detail);
+        if (r.changes && waitReason) {
+          if (!deps.dryRun) noteSuppressed('Engineer', commentKey(ref.repo, ref.number, commentIdOf(f.url) ?? f.ext_id), waitReason, f.ext_id, at, key);
+          continue;
+        }
         if (r.changes) {
           item(quiet ? 'seeded' : 'new');
           if (f.kind === 'failed_check' && !deps.dryRun) db.prepare('DELETE FROM pr_watch_meta WHERE key = ?').run(holdKey(key, f.ext_id));
@@ -665,7 +681,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
         if (!row.sent_at) {
           db.prepare('UPDATE pr_watch_seen SET detail = ? WHERE pr = ? AND kind = ? AND ext_id = ?').run(detail, key, f.kind, f.ext_id);
           item('retry');
-        } else if ((row.delivery === 'seeded' && f.open) || (f.body && (f.kind === 'review_comment' || f.kind === 'issue_comment') && !isBugbot(f.author) && (row.delivery === 'seeded' || row.sent_at <= rewakeBefore) && !commentCovered(db, f.url, ref.number, () => commentHandled(db, data, f, found, ignore)))) {
+        } else if (row.delivery !== 'wait_suppressed' && ((row.delivery === 'seeded' && f.open) || (f.body && (f.kind === 'review_comment' || f.kind === 'issue_comment') && !isBugbot(f.author) && (row.delivery === 'seeded' || row.sent_at <= rewakeBefore) && !commentCovered(db, f.url, ref.number, () => commentHandled(db, data, f, found, ignore))))) {
           // Uncovered human comments, seeded or sent: the first-pass seed buried real feedback, and pre-placeholder 'sent' rows never got a card.
           // Only thread and PR comments by people count: a review's substance is its inline comments, and Bugbot stays on the open-thread path above. An open Home card naming the comment, or proof it was handled (commentHandled), leaves it alone;
           // an unanswered one that was sent is re-woken at most once per UNCOVERED_REWAKE_MS (a seeded one never was sent).

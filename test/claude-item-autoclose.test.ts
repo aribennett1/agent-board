@@ -45,8 +45,9 @@ function setup(pr = PR, id = ID, wokenAt = T0 + 5 * MIN) {
 
 test('the run files give its end time and head; a missing run gives nulls', () => {
   run();
-  assert.deepEqual(claudeRun('claude:' + ID, runs), { ended_at: iso(T0 + 3 * MIN), head_after: HEAD, pr: PR, ticket: null, branch: null });
-  assert.deepEqual(claudeRun('claude:nope', runs), { ended_at: null, head_after: null, pr: null, ticket: null, branch: null });
+  const none = { command: null, work_category: null, bot: null, repo: null, worktree: null };
+  assert.deepEqual(claudeRun('claude:' + ID, runs), { ended_at: iso(T0 + 3 * MIN), head_after: HEAD, pr: PR, ticket: null, branch: null, ...none });
+  assert.deepEqual(claudeRun('claude:nope', runs), { ended_at: null, head_after: null, pr: null, ticket: null, branch: null, ...none });
   assert.deepEqual(claudeRun('ticket:ROWS-1', runs), { ended_at: null, head_after: null, pr: null });
 });
 
@@ -135,7 +136,7 @@ function setupNoPr(id = NOPR_ID) {
 
 test('no PR: the run reads its ticket and branch from meta.json', () => {
   runNoPr();
-  assert.deepEqual(claudeRun('claude:' + NOPR_ID, runs), { ended_at: iso(T0 + 3 * MIN), head_after: NOPR_HEAD, pr: null, ticket: 'ROWS-7304', branch: BRANCH });
+  assert.deepEqual(claudeRun('claude:' + NOPR_ID, runs), { ended_at: iso(T0 + 3 * MIN), head_after: NOPR_HEAD, pr: null, ticket: 'ROWS-7304', branch: BRANCH, command: null, work_category: null, bot: null, repo: null, worktree: null });
 });
 
 test('no PR: a pr.opened for the run\'s ticket after the run ended, at the run\'s head, closes it as pushed', async () => {

@@ -1,0 +1,207 @@
+// Waiting on an outside person in a PR review thread (`ab done <prc key> --outcome waiting [--until ...]`). Cally's repeat "waiting on Ethan's ruling"
+// status notes on #2361 each came with a new GitHub URL, so pr-watch woke Engineer for every one after Engineer had already closed the thread as
+// waiting. The waiting record stores which thread, author and file it is about (waitEvidence), and pr-watch drops a new comment there
+// (suppressedByThreadWait) until the record's `until` condition holds.
+import type { DatabaseSync } from 'node:sqlite';
+import { commentIdOf } from './pr-comment-card.ts';
+
+/** The fixed `--until` tokens; `reply_from:<login>` is the one parameterized form. */
+export const UNTIL_TOKENS = ['change', 'head_change', 'reviewer_state', 'non_repeat'] as const;
+const REPLY_FROM = /^reply_from:([a-z\d](?:[a-z\d-]*[a-z\d])?(?:\[bot\])?)$/;
+
+/**
+ * The tokens of an `--until` value: comma-separated, trimmed, lower-cased, de-duplicated. Empty or missing gives `['change']`, the default.
+ * Unknown tokens are kept, so isValidUntil can refuse them.
+ *
+ * @example
+ * ```ts
+ * import { parseUntil } from './thread-wait.ts'
+ * assert.deepEqual(parseUntil(' Head_Change, reply_from:Ethan '), ['head_change', 'reply_from:ethan'])
+ * assert.deepEqual(parseUntil(null), ['change'])
+ * ```
+ */
+export function parseUntil(spec?: string | null): string[] {
+  const tokens = [...new Set(String(spec ?? '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean))];
+  return tokens.length ? tokens : ['change'];
+}
+
+/**
+ * True when every token of a non-empty `--until` value is one of UNTIL_TOKENS or `reply_from:<login>`.
+ *
+ * @example
+ * ```ts
+ * import { isValidUntil } from './thread-wait.ts'
+ * assert.equal(isValidUntil('reviewer_state,reply_from:ethan'), true)
+ * assert.equal(isValidUntil('forever'), false)
+ * assert.equal(isValidUntil(''), false)
+ * ```
+ */
+export function isValidUntil(spec: string): boolean {
+  if (!String(spec ?? '').trim()) return false;
+  return parseUntil(spec).every((t) => (UNTIL_TOKENS as readonly string[]).includes(t) || REPLY_FROM.test(t));
+}
+
+const REPEAT_NOTE = [
+  /\bwaiting (?:on|for)\b/i,
+  /\bstill (?:waiting|holds|drops|blocks|blocked|pending|stands|applies|open)\b/i,
+  /\b(?:confirmed|looks good|verified|re-?checked)\b[^.\n]{0,40}?\bat `?[0-9a-f]{7,40}\b/i,
+  /\bstatus note\b/i,
+];
+
+/**
+ * True when a comment is only a repeat waiting or status note ("waiting on Ethan's ruling", "still holds", "confirmed at abc1234",
+ * "status note"), not new feedback.
+ *
+ * @example
+ * ```ts
+ * import { isRepeatWaitingSnippet } from './thread-wait.ts'
+ * assert.equal(isRepeatWaitingSnippet("Status note: still waiting on Ethan's ruling."), true)
+ * assert.equal(isRepeatWaitingSnippet('Looks good at 1a2b3c4d, nothing else.'), true)
+ * assert.equal(isRepeatWaitingSnippet('This drops the tenant scope on line 40.'), false)
+ * ```
+ */
+export function isRepeatWaitingSnippet(snippet: string): boolean {
+  return REPEAT_NOTE.some((re) => re.test(String(snippet ?? '')));
+}
+
+export type ReviewLike = { author: string | null | undefined; state: string | null | undefined; at?: string | null };
+
+/**
+ * A reviewer's standing review state on a PR, as GitHub shows it: their latest APPROVED, CHANGES_REQUESTED or DISMISSED review, else
+ * COMMENTED when that is all they left, else null. A later comment-only review never hides an earlier verdict (each repeat review thread
+ * comes wrapped in one). Reviews without `at` keep their list order.
+ *
+ * @example
+ * ```ts
+ * import { reviewerStateOf } from './thread-wait.ts'
+ * const rs = [{ author: 'Cally', state: 'CHANGES_REQUESTED', at: '2026-12-27T10:00:00Z' }, { author: 'cally', state: 'COMMENTED', at: '2026-12-27T11:00:00Z' }]
+ * assert.equal(reviewerStateOf(rs, 'CALLY'), 'CHANGES_REQUESTED')
+ * assert.equal(reviewerStateOf(rs, 'ethan'), null)
+ * ```
+ */
+export function reviewerStateOf(reviews: ReviewLike[], login: string): string | null {
+  const who = login.toLowerCase();
+  const mine = reviews.map((r, i) => ({ ...r, i })).filter((r) => String(r.author ?? '').toLowerCase() === who && r.state && r.state !== 'PENDING')
+    .sort((a, b) => (a.at && b.at ? a.at.localeCompare(b.at) : 0) || a.i - b.i);
+  const verdict = mine.filter((r) => r.state !== 'COMMENTED').at(-1) ?? mine.at(-1);
+  return verdict?.state ?? null;
+}
+
+const shaSame = (a: string, b: string): boolean => a.startsWith(b) || b.startsWith(a);
+const isBotLogin = (l: string): boolean => /\[bot\]$/i.test(l) || /^cursor$/i.test(l);
+const parse = (s: unknown): Record<string, unknown> => { try { return JSON.parse(String(s ?? '{}')) ?? {}; } catch { return {}; } };
+const str = (v: unknown): string | null => (typeof v === 'string' && v ? v : v == null ? null : String(v));
+
+/** The PR and comment id named by a PR comment wake key (`prc:<repo>/<n>:<id>`) or its placeholder card (`decision:engineer-prc-<n>-<id>`). */
+function commentRef(itemKey: string): { repo: string | null; number: number; id: string } | null {
+  const prc = /^prc:([\w.-]+)\/(\d+):(r?\d+)$/.exec(itemKey);
+  if (prc) return { repo: prc[1], number: Number(prc[2]), id: prc[3] };
+  const card = /^decision:engineer-prc-(\d+)-(r?\d+)$/.exec(itemKey);
+  return card ? { repo: null, number: Number(card[1]), id: card[2] } : null;
+}
+
+/**
+ * The evidence fields a waiting completion stores so pr-watch can match later comments in that thread or file: `until` (normalized,
+ * default "change"), and for a PR comment key the comment's `pr`, `comment_id`, `author`, `path`, `line`, `snippet` (pr_watch_seen), the
+ * `sha` (opts.sha, else the wake target's branch_sha_at_wake) and the author's `reviewer_state` (their reviews in pr_watch_seen).
+ * Best effort: whatever cannot be found is left out. Throws on an invalid `until`.
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { waitEvidence } from './thread-wait.ts'
+ * const db = open(':memory:')
+ * const url = 'https://github.com/ROWSHR/rows-backend/pull/2361#discussion_r5056998759'
+ * db.prepare("INSERT INTO pr_watch_seen (pr, kind, ext_id, author, url, snippet, first_seen, detail) VALUES ('rows-backend#2361', 'review_comment', ?, 'cally', ?, 'Still waiting on Ethan', 'x', ?)")
+ *   .run(url, url, JSON.stringify({ path: 'app/A.php', line: 12 }))
+ * const ev = waitEvidence(db, 'prc:rows-backend/2361:5056998759', { until: 'reply_from:Ethan', sha: 'abc1234' })
+ * assert.deepEqual(ev, { until: 'reply_from:ethan', pr: 'rows-backend#2361', comment_id: '5056998759', author: 'cally', path: 'app/A.php', line: 12, snippet: 'Still waiting on Ethan', sha: 'abc1234' })
+ * assert.deepEqual(waitEvidence(db, 'decision:some-card', {}), { until: 'change' })
+ * ```
+ */
+export function waitEvidence(db: DatabaseSync, itemKey: string, opts: { until?: string | null; sha?: string | null } = {}): Record<string, unknown> {
+  if (opts.until != null && !isValidUntil(opts.until)) throw new Error(`waitEvidence: invalid until "${opts.until}"`);
+  const out: Record<string, unknown> = { until: parseUntil(opts.until).join(',') };
+  const ref = commentRef(itemKey);
+  if (!ref) return out;
+  try {
+    const like = `%${ref.id.replace(/^r/, '')}`;
+    const prLike = ref.repo ? `${ref.repo}#${ref.number}` : `%#${ref.number}`;
+    const rows = db.prepare('SELECT pr, ext_id, author, snippet, detail FROM pr_watch_seen WHERE pr LIKE ? AND ext_id LIKE ? ORDER BY first_seen DESC')
+      .all(prLike, like) as { pr: string; ext_id: string; author: string; snippet: string; detail: string | null }[];
+    const row = rows.find((r) => commentIdOf(r.ext_id) === ref.id);
+    const pr = row?.pr ?? (ref.repo ? `${ref.repo}#${ref.number}` : null);
+    if (pr) out.pr = pr;
+    out.comment_id = ref.id;
+    if (row) {
+      const d = parse(row.detail);
+      Object.assign(out, { author: row.author, path: str(d.path), line: typeof d.line === 'number' ? d.line : null, snippet: row.snippet });
+      const reviews = (db.prepare("SELECT author, detail, first_seen FROM pr_watch_seen WHERE pr = ? AND kind = 'review'").all(row.pr) as { author: string; detail: string | null; first_seen: string }[])
+        .map((r) => { const rd = parse(r.detail); return { author: r.author, state: str(rd.state), at: str(rd.created_at) ?? r.first_seen }; });
+      const state = reviewerStateOf(reviews, row.author);
+      if (state) out.reviewer_state = state;
+    }
+    const sha = opts.sha ?? (db.prepare("SELECT branch_sha_at_wake AS sha FROM wake_targets WHERE item_key = ? AND branch_sha_at_wake IS NOT NULL ORDER BY woken_at DESC LIMIT 1").get(itemKey) as { sha: string } | undefined)?.sha;
+    if (sha) out.sha = sha;
+  } catch { /* best effort: the record still carries until */ }
+  return out;
+}
+
+export type ThreadEvent = { author: string; snippet: string; path: string | null; thread_comment_ids?: string[] };
+export type ThreadWaitCtx = { headSha?: string | null; reviewerState?: string | null };
+type Wait = { item_key: string; until: string[]; comment_id: string | null; author: string | null; path: string | null; sha: string | null; reviewer_state: string | null };
+
+/** The latest waiting record on this PR that matches the event's thread, or its author and file for a repeat note, and is still the item's latest completion. */
+function matchingWait(db: DatabaseSync, prKey: string, e: ThreadEvent): Wait | null {
+  const rows = db.prepare("SELECT c.item_key, c.evidence FROM completion_records c WHERE c.outcome = 'waiting' AND lower(json_extract(c.evidence, '$.pr')) = lower(?) AND NOT EXISTS (SELECT 1 FROM completion_records n WHERE n.item_key = c.item_key AND n.outcome <> 'waiting' AND (n.created_at > c.created_at OR (n.created_at = c.created_at AND n.id > c.id))) ORDER BY c.created_at DESC, c.id DESC")
+    .all(prKey) as { item_key: string; evidence: string }[];
+  const ids = new Set((e.thread_comment_ids ?? []).map(String));
+  const repeat = isRepeatWaitingSnippet(e.snippet);
+  for (const r of rows) {
+    const ev = parse(r.evidence);
+    const w: Wait = { item_key: r.item_key, until: parseUntil(str(ev.until)), comment_id: str(ev.comment_id), author: str(ev.author), path: str(ev.path), sha: str(ev.sha), reviewer_state: str(ev.reviewer_state) };
+    const sameThread = !!w.comment_id && ids.has(w.comment_id);
+    const sameFileRepeat = repeat && !!w.author && !!w.path && w.author.toLowerCase() === e.author.toLowerCase() && w.path === e.path;
+    if (sameThread || sameFileRepeat) return w;
+  }
+  return null;
+}
+
+/**
+ * Why a new review comment on PR `prKey` should not wake Engineer because Engineer already closed its thread as waiting (`ab done --outcome
+ * waiting [--until ...]`), or null when it should wake. A waiting record matches when its comment is in the event's review thread, or the
+ * event is a repeat waiting note by the same author on the same file. It then wakes only once its `until` condition holds:
+ * `reply_from:<login>` that login (or another non-bot person with a real comment) writes, ignoring head pushes; otherwise a different author;
+ * `change` / `reviewer_state` the reviewer's state moved; `head_change` a new head; `change` a new head with a real comment; `non_repeat` a real comment.
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { recordCompletion } from './completion.ts'
+ * import { suppressedByThreadWait } from './thread-wait.ts'
+ * const db = open(':memory:')
+ * recordCompletion(db, { itemKey: 'prc:rows-backend/2361:100', bot: 'Engineer', outcome: 'waiting', evidence: { until: 'change', pr: 'rows-backend#2361', comment_id: '100', author: 'cally', path: 'app/A.php', sha: 'aaaaaaa' } })
+ * const ev = { author: 'cally', snippet: "Still waiting on Ethan's ruling.", path: 'app/A.php', thread_comment_ids: ['100', '101'] }
+ * assert.equal(suppressedByThreadWait(db, 'rows-backend#2361', ev, { headSha: 'aaaaaaa' }), 'thread_waiting')
+ * assert.equal(suppressedByThreadWait(db, 'rows-backend#2361', { ...ev, author: 'ethan', snippet: 'Ruling: keep it.' }, { headSha: 'aaaaaaa' }), null)
+ * ```
+ */
+export function suppressedByThreadWait(db: DatabaseSync, prKey: string, event: ThreadEvent, ctx: ThreadWaitCtx = {}): string | null {
+  const w = matchingWait(db, prKey, event);
+  if (!w) return null;
+  const has = (t: string) => w.until.includes(t);
+  const author = event.author.toLowerCase();
+  const sameAuthor = !!w.author && w.author.toLowerCase() === author;
+  const repeat = isRepeatWaitingSnippet(event.snippet);
+  const replyFrom = w.until.filter((t) => t.startsWith('reply_from:')).map((t) => t.slice('reply_from:'.length));
+  if (replyFrom.length) {
+    if (replyFrom.includes(author)) return null;
+    if (!sameAuthor && !repeat && !isBotLogin(author)) return null;
+  } else if (!sameAuthor) return null;
+  const headMoved = !!ctx.headSha && !!w.sha && !shaSame(ctx.headSha, w.sha);
+  if ((has('reviewer_state') || has('change')) && ctx.reviewerState && w.reviewer_state && ctx.reviewerState !== w.reviewer_state) return null;
+  if (has('head_change') && headMoved) return null;
+  if (has('change') && headMoved && !repeat) return null;
+  if (has('non_repeat') && !repeat) return null;
+  return 'thread_waiting';
+}
