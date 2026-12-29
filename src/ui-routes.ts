@@ -2,6 +2,7 @@ import { clearNotices } from './notices.ts';
 import { approveMessage } from './message-approval.ts';
 import { attentionEvent } from './attention-telemetry.ts';
 import { listActivity } from './activity.ts';
+import { runAbRetrying } from './ab-retry.ts';
 import { dismissNote, editNote, listNoteItems, listNotes, noteItemsError, restoreNote, setNoteItems, useBotVersion } from './page-notes.ts';
 import { botStatus } from './bot-status.ts';
 import { taskTableOf } from './task-table.ts';
@@ -75,7 +76,9 @@ export type UiOptions = {
   assistantName?: string;
   timeZone?: string;
   /** Override the ab runner (tests). */
-  runAb?: (args: string[], stdin?: string) => Promise<{ code: number | null }>;
+  runAb?: (args: string[], stdin?: string) => Promise<{ code: number | null; timedOut?: boolean }>;
+  /** Waits between retries of a board write that found the board busy (src/ab-retry.ts); tests shorten them. */
+  abRetryDelaysMs?: readonly number[];
   /** The .env file re-read on every forward for the per-bot webhook keys (AB_WEBHOOK_URL_<BOT>, AB_WEBHOOK_SECRET_<BOT>). */
   envFile?: string;
   /** Override the GitHub / Linear fetchers behind the feed (tests). */
@@ -88,11 +91,11 @@ export type UiOptions = {
   githubSend?: { gh?: GhRunner; quickRetry?: boolean };
 };
 
-type RunAb = (args: string[], stdin?: string) => Promise<{ code: number | null }>;
+type RunAb = (args: string[], stdin?: string) => Promise<{ code: number | null; timedOut?: boolean }>;
 
 /** Runs bin/ab.mjs against dbPath for the server (actor human); the ab event nests under this subprocess event. Code null when there is no dbPath, a timeout or a crash. */
 export function makeRunAb(dbPath?: string): RunAb {
-  return (args, stdin) => new Promise<{ code: number | null }>((done) => {
+  return (args, stdin) => new Promise<{ code: number | null; timedOut?: boolean }>((done) => {
     if (!dbPath) return done({ code: null });
     const uid = randomUUID();
     const startedAt = Date.now();
@@ -102,7 +105,7 @@ export function makeRunAb(dbPath?: string): RunAb {
     const child = execFile(process.execPath, [AB_BIN, ...args], { env, timeout: 15000 }, (err, stdout) => {
       const code = !err ? 0 : typeof err.code === 'number' && !err.killed ? err.code : null;
       subprocessEvent({ category: `ab.${args[0] ?? ''}`, startedAt, code, uid, outBytes: typeof stdout === 'string' ? Buffer.byteLength(stdout) : null, meta: { actor: 'human', timed_out: !!err?.killed } });
-      done({ code });
+      done({ code, ...(err?.killed ? { timedOut: true } : {}) });
     });
     if (stdin !== undefined) child.stdin?.end(stdin);
   });
@@ -310,7 +313,12 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
   const distDir = o.distDir ?? join(ROOT, 'ui', 'dist');
   const repliesDir = o.repliesDir ?? (o.dbPath ? join(resolve(o.dbPath, '..'), 'replies') : null);
   const runAb = o.runAb ?? makeRunAb(o.dbPath);
-  const recordAsk = (body: string) => runAb(['ask', '-'], body).then((r) => r.code === 0);
+  // `ab ask` stores his answer on the card: a busy board (lock exit 5, timeout) is retried, and a write still lost is logged loudly (src/ab-retry.ts, GB-340).
+  const recordAsk = (body: string) => {
+    let what = 'ab ask';
+    try { const p = JSON.parse(body); const id = p?.decision_id ?? p?.card_id ?? p?.item_id ?? p?.id; if (isStr(id)) what = `storing his answer on ${id}`; } catch { /* ab refuses it */ }
+    return runAbRetrying(runAb, ['ask', '-'], { stdin: body, delays: o.abRetryDelaysMs, db, what, now: () => clock.now() });
+  };
 
   // Sends a board payload to the bot it is for (or the default hook) with the server-side URL and auth. The bot gets the
   // answer and the card it is about, not the browser's whole payload; the full payload is already recorded (recordAsk) and
@@ -390,8 +398,8 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
   const autoPost = makeAutoPost({ db, runAb, gh: o.autoPost?.gh, env: o.autoPost?.env, netRetryMs: o.autoPost?.netRetryMs, now: () => clock.now(), wake: (p) => forward(p) });
 
   // Send on a Slack draft: the board posts Eric's text to Slack itself; the bot only hears that it is done (or nothing when it failed).
-  const slackSend = makeSlackSend({ db, runAb, slack: o.slackSend?.slack, env: o.slackSend?.env, now: () => clock.now() });
-  const githubSend = makeGithubSend({ db, runAb, gh: o.githubSend?.gh, now: () => clock.now(), quickRetry: o.githubSend?.quickRetry, wake: (p) => forward(p) });
+  const slackSend = makeSlackSend({ db, runAb, abRetryDelaysMs: o.abRetryDelaysMs, slack: o.slackSend?.slack, env: o.slackSend?.env, now: () => clock.now() });
+  const githubSend = makeGithubSend({ db, runAb, abRetryDelaysMs: o.abRetryDelaysMs, gh: o.githubSend?.gh, now: () => clock.now(), quickRetry: o.githubSend?.quickRetry, wake: (p) => forward(p) });
   // Every destination the board posts to itself: its Send / Post is posted before anything is recorded; the bot is told afterwards (notice) or not at all.
   type Sent = { ok: boolean | null; duplicate?: boolean; error?: string; held?: string };
   const senders: { name: string; target: (p: Json) => { cardId: string; text: string } | null; post: (id: string, text: string) => Promise<any>; notice?: (sent: any, p: Json) => Json; declinesQuietly?: (p: Json) => boolean }[] = [

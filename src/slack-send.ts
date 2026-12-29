@@ -20,6 +20,7 @@
 import { approvedFor, changedAfterApproval, dueRetries, markAttempt } from './message-approval.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { errText } from './gh.ts';
+import { runAbRetrying } from './ab-retry.ts';
 import { hydrateRows } from './review-rows.ts';
 import { SLACK_PREFIX, isSlackDraft } from './slack-draft.ts';
 import { reportFailure } from './failure-hook.ts';
@@ -96,7 +97,9 @@ export type SendOutcome =
 export type SlackSendDeps = {
   db: DatabaseSync;
   /** Runs `ab` (the same runner the UI routes use); slack-posted and slack-error write the card. */
-  runAb: (args: string[], stdin?: string) => Promise<{ code: number | null }>;
+  runAb: (args: string[], stdin?: string) => Promise<{ code: number | null; timedOut?: boolean }>;
+  /** Waits between retries of a card write that found the board busy (src/ab-retry.ts); default 1 s, 3 s. */
+  abRetryDelaysMs?: readonly number[];
   slack?: SlackCall;
   env?: Record<string, string | undefined>;
   now?: () => Date;
@@ -193,7 +196,8 @@ export function makeSlackSend(deps: SlackSendDeps) {
     settleCards(deps.db, [String(card.id)], { by: id }, at);
     return id;
   }
-  const writeCard = (args: string[]) => deps.runAb(args).then((r) => r.code === 0, () => false);
+  // slack-posted / slack-error: a busy board (lock, timeout) is retried, and a write still lost is logged loudly (src/ab-retry.ts, GB-340).
+  const writeCard = (args: string[]) => runAbRetrying(deps.runAb, args, { delays: deps.abRetryDelaysMs, db: deps.db, what: `${args[0]} on ${args[1]}`, now });
 
   /** Posts the answer's text for a Send on a slack_draft card. Never throws. */
   async function post(cardId: string, answerText: string): Promise<SendOutcome> {

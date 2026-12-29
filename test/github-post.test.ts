@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { open } from '../src/db.ts';
 import { createApp } from '../src/server.ts';
+import { makeRunAb } from '../src/ui-routes.ts';
+import { approveMessage } from '../src/message-approval.ts';
 import { GhApiError } from '../src/gh.ts';
 import type { GhRunner } from '../src/review-auto-post.ts';
 import { spawnSync } from 'node:child_process';
@@ -47,7 +49,7 @@ const card = (extra: Json = {}) => ({
   ...extra,
 });
 
-function setup(o: { gh?: ReturnType<typeof mockGh>; card?: Json; details?: Json } = {}) {
+function setup(o: { gh?: ReturnType<typeof mockGh>; card?: Json; details?: Json; runAb?: (real: RunAb) => RunAb } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'github-post-'));
   const dbPath = join(dir, 'board.db');
   const e = env();
@@ -55,7 +57,8 @@ function setup(o: { gh?: ReturnType<typeof mockGh>; card?: Json; details?: Json 
   db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify({ updated_at: 'x', asks: [], glance: { waiting: [], tickets: [], others: [], mine: [] }, decisions: [o.card ?? card()], ...(o.details ? { details: o.details } : {}) }));
   const g = o.gh ?? mockGh();
   const bot: Json[] = [];
-  const app = createApp(db, e.clock, { ui: { dbPath, webhook: HOOK, fetchImpl: async (_u, init) => (bot.push(JSON.parse(init.body)), { ok: true, status: 200 }), githubSend: { gh: g.gh, quickRetry: false } } });
+  const runAb = o.runAb ? { runAb: o.runAb(makeRunAb(dbPath)), abRetryDelaysMs: [5, 5] } : {};
+  const app = createApp(db, e.clock, { ui: { dbPath, webhook: HOOK, fetchImpl: async (_u, init) => (bot.push(JSON.parse(init.body)), { ok: true, status: 200 }), githubSend: { gh: g.gh, quickRetry: false }, ...runAb } });
   const stored = () => JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string }).json);
   const send = (body: Json) => app.request('/__ab/webhook', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ event: 'decision.answered', decision_id: 'qa-1917-status-comment', answered_at: nextAt(), ...body }) });
   const tap = (text: string | null = EDITED) => send({ answer: 'send', answer_label: 'Post to GitHub', action: 'send', ...(text !== null ? { text } : {}) });
@@ -65,8 +68,9 @@ function setup(o: { gh?: ReturnType<typeof mockGh>; card?: Json; details?: Json 
   const notices = () => (db.prepare('SELECT text FROM activity_log').all() as { text: string }[]).map((n) => n.text);
   const sendRaw = (body: Json) => app.request('/__ab/webhook', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   const write = (b: Json) => db.prepare("UPDATE ui_doc SET json = ? WHERE key = 'board'").run(JSON.stringify(b));
-  return { g, bot, tap, send, sendRaw, write, dbPath, cardNow: () => stored().decisions[0], stored, sweep, sweepNotDue: () => app.githubSend.sweep(), notices };
+  return { g, bot, tap, send, sendRaw, write, dbPath, db, advance: e.advance, cardNow: () => stored().decisions[0], stored, sweep, sweepNotDue: () => app.githubSend.sweep(), notices };
 }
+type RunAb = (args: string[], stdin?: string) => Promise<{ code: number | null; timedOut?: boolean }>;
 
 test('Post sends exactly the edited text once as a PR comment, records it on the card, closes it, and wakes nobody', async () => {
   const e = setup();
@@ -574,4 +578,110 @@ test('a thread question on a PR comment item answered "Just thumbs up" adds the 
   o.write({ ...o.stored(), asks: [{ ...ask, at: '2026-12-20T10:00:00.000Z' }] });
   await o.sweepNotDue();
   assert.equal(old.posts().length, 0);
+});
+
+// GB-340: engineer-prc-2745-5090545589 (Dec 29 2026 3:22 PM ET). His Post was approved, but `ab post-hold` and the `ab ask` that stores his answer both
+// exited 5 (board locked by another ab), so the card had no post_hold (the sweep never saw it) and no answer (it read as waiting on him). Nothing posted.
+const LOCKED_ID = 'engineer-prc-2745-5090545589';
+const FIX_TEXT = 'Good catch, the check now runs before the payroll lock. Fixed in {commit}.';
+const lockedCard = (extra: Json = {}) => ({
+  id: LOCKED_ID, title: 'Cally on the payroll check', raised_by: 'Engineer', group: 'pr:rows-backend/2745', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2745',
+  question: 'Reply to Cally?', created_at: '2026-11-26T09:00:00.000Z',
+  answers_comment: { author: 'cally', pr: 2745, url: 'https://github.com/ROWSHR/rows-backend/pull/2745#discussion_r5090545589', body: 'Should this check run before the lock?' },
+  options: [{ id: 'post', label: 'Fix and post the reply', post_text: FIX_TEXT }, { id: 'skip', label: "Don't post" }],
+  ...extra,
+});
+/** An ab runner whose commands exit 5 (board locked) while `down` says so, counting every call per command. */
+function lockedAb(down: (cmd: string, n: number) => boolean) {
+  const calls: Record<string, number> = {};
+  const wrap = (real: RunAb): RunAb => async (args, stdin) => {
+    const n = (calls[args[0]] = (calls[args[0]] ?? 0) + 1);
+    return down(args[0], n) ? { code: 5 } : real(args, stdin);
+  };
+  return { wrap, calls };
+}
+const tapPost = (e: ReturnType<typeof setup>, text = FIX_TEXT) => e.send({ decision_id: LOCKED_ID, answer: 'send', answer_label: 'Post to GitHub', action: 'send', text });
+const replyPosts = (g: { posts: () => { args: string[] }[] }) => g.posts().filter((p) => p.args.some((a) => /\/replies$/.test(a)));
+
+test('GB-340: a post-hold write that hits the board lock once is retried and lands', async () => {
+  const ab = lockedAb((cmd, n) => cmd === 'post-hold' && n === 1);
+  const e = setup({ card: lockedCard(), runAb: ab.wrap });
+  assert.equal((await tapPost(e)).status, 200);
+  assert.equal(ab.calls['post-hold'], 2, 'tried again after exit 5');
+  assert.equal(e.cardNow().post_hold?.reason, 'needs_sha');
+  assert.equal(e.cardNow().answer?.action, 'send');
+  assert.equal(e.notices().filter((t) => /board write failed/i.test(t)).length, 0);
+});
+
+test('GB-340: an approved reply whose post-hold and answer writes were both lost is restored and held for its commit by the sweep after 3 minutes, once', async () => {
+  let down = true;
+  const ab = lockedAb((cmd) => down && (cmd === 'post-hold' || cmd === 'ask'));
+  const e = setup({ card: lockedCard(), runAb: ab.wrap });
+  assert.equal((await tapPost(e)).status, 200);
+  assert.equal(ab.calls['post-hold'], 3, 'three tries');
+  assert.equal(ab.calls.ask, 3, 'three tries');
+  assert.equal(e.cardNow().post_hold, undefined);
+  assert.equal(e.cardNow().answer, undefined, 'his answer was lost, as on Dec 29');
+  assert.ok(e.notices().some((t) => t.includes('post-hold on ' + LOCKED_ID)), 'the lost hold is logged');
+  assert.ok(e.notices().some((t) => t.includes('storing his answer on ' + LOCKED_ID)), 'the lost answer is logged');
+  assert.equal(e.bot.length, 1, 'his tap woke Engineer once (needs_sha)');
+  down = false;
+  await e.sweepNotDue();
+  assert.equal(e.cardNow().answer, undefined, 'not before 3 minutes');
+  e.advance(3 * 60_000 + 1000);
+  await e.sweepNotDue();
+  const c = e.cardNow();
+  assert.equal(c.answer?.action, 'send', 'his answer is restored from the approval');
+  assert.equal(c.answer?.text, FIX_TEXT);
+  assert.equal(c.post_hold?.reason, 'needs_sha');
+  assert.equal(c.post_hold?.text, FIX_TEXT);
+  assert.equal(replyPosts(e.g).length, 0, 'never posted with an unfilled {commit}');
+  assert.equal(e.bot.length, 2, 'the bot hears it once more, as his tap would have');
+  await e.sweepNotDue(); await e.sweepNotDue();
+  assert.equal(e.bot.length, 2, 'later sweeps wake nobody');
+  assert.equal(replyPosts(e.g).length, 0);
+});
+
+test('GB-340: an approved reply that GitHub refused once and whose queued hold was lost is posted by the sweep, once', async () => {
+  let down = true;
+  const TEXT = 'Good catch, moved the check before the lock.';
+  const g = mockGh({ fail: (args) => (down && args.includes('POST') ? new GhApiError('HTTP 503 Service Unavailable', 503) : null) });
+  const ab = lockedAb((cmd) => down && (cmd === 'post-hold' || cmd === 'ask'));
+  const e = setup({ card: lockedCard({ options: [{ id: 'post', label: 'Post', post_text: TEXT }, { id: 'skip', label: "Don't post" }] }), gh: g, runAb: ab.wrap });
+  assert.equal((await tapPost(e, TEXT)).status, 200);
+  assert.equal(e.cardNow().post_hold, undefined);
+  assert.equal(e.cardNow().answer, undefined);
+  down = false;
+  e.advance(3 * 60_000 + 1000);
+  assert.equal(await e.sweepNotDue(), 1);
+  const c = e.cardNow();
+  assert.equal(c.posted?.via, 'board');
+  assert.equal(c.answer?.action, 'send');
+  assert.equal(g.comments.length, 1, 'exactly one reply on GitHub');
+  assert.equal(g.comments[0].body, TEXT);
+  await e.sweepNotDue();
+  assert.equal(g.comments.length, 1, 'never posted twice');
+});
+
+test('GB-340: the sweep leaves alone declined, thumbs-up, posted and held cards, approvals under 3 minutes old, reaction approvals, and a note since', async () => {
+  const at = (minAgo: number) => new Date(Date.parse('2026-11-26T10:00:00.000Z') - minAgo * 60_000).toISOString();
+  const cases: [string, Json, { id?: string; ago?: number }][] = [
+    ['declined', lockedCard({ answer: { answer: 'decline', answer_label: "Don't post", action: 'decline', answered_by: 'app', answered_at: at(5) } }), {}],
+    ['thumbs-up only', lockedCard({ answer: customAt('Just thumbs up', at(5)) }), {}],
+    ['posted', lockedCard({ answer: { answer: 'send', action: 'send', text: FIX_TEXT, answered_at: at(5) }, posted: { url: 'https://github.example.test/c/1', id: '1', via: 'board', text: 'x' } }), {}],
+    ['held', lockedCard({ answer: { answer: 'send', action: 'send', text: FIX_TEXT, answered_at: at(5) }, post_hold: { reason: 'returned', text: FIX_TEXT, message: 'back to the bot' } }), {}],
+    ['too young', lockedCard(), { ago: 1 }],
+    ['reaction approval', lockedCard(), { id: LOCKED_ID + ':reaction' }],
+    ['a note since', lockedCard({ pending_bot: { at: at(1), note: 'wait, change it' } }), {}],
+  ];
+  for (const [name, c, o] of cases) {
+    const g = mockGh();
+    const e = setup({ card: c, gh: g });
+    approveMessage(e.db, { cardId: o.id ?? LOCKED_ID, destination: 'github', text: o.id ? '👍' : FIX_TEXT, at: at(o.ago ?? 10) });
+    const before = JSON.stringify(e.cardNow());
+    await e.sweepNotDue(); await e.sweepNotDue();
+    assert.equal(replyPosts(g).length, 0, name);
+    assert.equal(e.bot.length, 0, name);
+    assert.equal(JSON.stringify(e.cardNow()), before, name);
+  }
 });

@@ -27,9 +27,12 @@
 // - An app that still showed a single-reply card as a review (its text has the word 'review') sent his tap as review.answer {card_id, action post|skip}
 //   instead of decision.answered; that Post posts and that Don't post declines the same way (engineer-prc-2014-4908229021 and engineer-prc-2446-4907238272,
 //   Dec 14 2026 2:01 PM ET). The sweep also finds such taps that never posted (tappedPostOf) and posts them once, approved at the tap's own time.
+// - A card write (post-hold, posted, send-error) that finds the board busy is retried (src/ab-retry.ts), and the sweep posts every reply he approved at
+//   least 3 minutes ago that is neither posted nor held (unpostedApprovals), restoring his answer from the approval when it was never stored
+//   (GB-340: engineer-prc-2745-5090545589 lost both writes to the board lock, Dec 29 2026 3:22 PM ET, and never posted).
 
 import type { DatabaseSync } from 'node:sqlite';
-import { cardKindOf, countsFor, githubDraftOf, hiddenFromEric, picksPost, threadAnswerOf, threadPostWords, threadQuestionById } from './card-lifecycle.ts';
+import { cardKindOf, countsFor, githubDraftOf, hiddenFromEric, noteOf, picksPost, threadAnswerOf, threadPostWords, threadQuestionById } from './card-lifecycle.ts';
 import { itemMessageKey } from './wake-kind.ts';
 import { classify, type GhRunner, OWNER, realGh, sameBody } from './review-auto-post.ts';
 import { cardPr, hydrateRows } from './review-rows.ts';
@@ -43,7 +46,8 @@ import { ghAuthBlocker } from './blocker-card.ts';
 import { recordActivity } from './activity.ts';
 import { NOTICE_TAIL } from './notices.ts';
 import { resolveNote, resolveReplyThread, type ResolveOutcome } from './review-threads.ts';
-import { APPROVAL_ENFORCED_AT, approvedFor, approveMessage, changedAfterApproval, hasAnyApproval, markAttempt } from './message-approval.ts';
+import { APPROVAL_ENFORCED_AT, approvedFor, approveMessage, changedAfterApproval, hasAnyApproval, markAttempt, type ApprovalRow } from './message-approval.ts';
+import { runAbRetrying } from './ab-retry.ts';
 
 type Json = Record<string, any>;
 
@@ -59,7 +63,9 @@ export type PostOutcome =
 export type GithubSendDeps = {
   db: DatabaseSync;
   /** Runs `ab` (the same runner the UI routes use); posted and send-error write the card. */
-  runAb: (args: string[], stdin?: string) => Promise<{ code: number | null }>;
+  runAb: (args: string[], stdin?: string) => Promise<{ code: number | null; timedOut?: boolean }>;
+  /** Waits between retries of a card write that found the board busy (src/ab-retry.ts); default 1 s, 3 s. */
+  abRetryDelaysMs?: readonly number[];
   gh?: GhRunner;
   /** Hands a reply GitHub refused for good back to the bot that wrote it (the routes' forward). */
   wake?: (payload: Json) => Promise<unknown>;
@@ -202,6 +208,24 @@ function postables(b: Json): Json[] {
 /** A Don't post (or a decline) on the card. */
 const declined = (a: Json | undefined): boolean => !!a && (a.action === 'decline' || a.answer === 'skip' || /don.?t post/i.test(String(a.answer_label ?? '')));
 
+/** GB-340: a reply he approved (Post) that is neither posted nor held is picked up by the sweep this long after his tap, from approvals at most UNPOSTED_WINDOW_MS old. */
+export const UNPOSTED_AFTER_MS = 3 * 60_000;
+const UNPOSTED_WINDOW_MS = 7 * 24 * 3600_000;
+
+/** His stored answer on a github_post card is a Post: Post to GitHub (action send), or an option that posts (post_text, or a label like "Fix and post the reply"), picked or typed as its label. Never a thumbs-up or a decline. */
+function postAnswer(d: Json): boolean {
+  const a = d?.answer;
+  if (!a || declined(a) || thumbsAnswer(d)) return false;
+  if (a.action === 'send' || a.answer === 'send') return true;
+  const said = String((a.answer === 'custom' ? a.custom_text ?? a.answer_label : a.answer_label) ?? '').trim().toLowerCase();
+  const opt = ((d.options ?? []) as Json[]).find((o) => (a.answer !== 'custom' && o?.id === a.answer) || String(o?.label ?? '').trim().toLowerCase() === said);
+  return !!opt && (!!opt.post_text || (/\bpost\b/i.test(String(opt.label)) && !/don.?t|\bnot\b|skip/i.test(String(opt.label))));
+}
+
+/** Anything he sent on the card after `at` (a note, a decline, another answer): his later word wins over restoring an older Post. */
+const saidAfter = (b: Json, d: Json, at: string): boolean =>
+  ((b.asks ?? []) as Json[]).some((a) => (a?.item_key === 'decision:' + d.id || String(a?.ref ?? '').startsWith(d.id + ':') || a?.reply_to === d.id) && String(a.at) > at);
+
 export function makeGithubSend(deps: GithubSendDeps) {
   const gh = deps.gh ?? realGh;
   const inflight = new Set<string>();
@@ -220,7 +244,8 @@ export function makeGithubSend(deps: GithubSendDeps) {
     const q = threadQuestionById(b, id);
     return q ? questionCard(q.key, q.entry, q.question) : undefined;
   };
-  const writeCard = (args: string[]) => deps.runAb(args).then((r) => r.code === 0, () => false);
+  // post-hold / posted / send-error: a busy board (lock, timeout) is retried, and a write still lost is logged loudly (GB-340).
+  const writeCard = (args: string[]) => runAbRetrying(deps.runAb, args, { delays: deps.abRetryDelaysMs, db: deps.db, what: `${args[0]} on ${args[1]}`, now });
 
   async function whoami(): Promise<string> {
     if (!me) me = (await gh(['api', 'user', '--jq', '.login'])).trim();
@@ -391,6 +416,56 @@ export function makeGithubSend(deps: GithubSendDeps) {
     return { ok: true, held: 'retry', card_id: card.id };
   }
 
+  // GB-340 safety net (engineer-prc-2745-5090545589, Dec 29 2026 3:22 PM ET): his Post was approved, but the post-hold write and the write that
+  // stores his answer both hit a locked board, so the card had neither post_hold (the sweep never saw it) nor an answer (it read as waiting on him).
+  const stuckLogged = new Set<string>(); // one activity line per card that cannot make progress, not one a minute
+  const sweepWoke = new Set<string>(); // the sweep wakes a card's bot at most once per process, even if its hold write keeps failing
+  const stuck = (d: Json, why: string) => {
+    if (stuckLogged.has(d.id)) return;
+    stuckLogged.add(d.id);
+    console.error(`github-post: approved reply on ${d.id} is stuck: ${why}`);
+    recordActivity(deps.db, { kind: 'post_stuck', category: 'internal', bot: 'Grok Bot', text: `Eric's approved reply on card ${d.id} has not posted: ${why}. The board keeps trying every minute. ${NOTICE_TAIL}`, source: 'script', at: now().toISOString() });
+  };
+
+  /**
+   * Every reply he approved (message_approvals destination github, approved or failed, not delivered or superseded, UNPOSTED_AFTER_MS to 7 days old; reaction approvals are not replies)
+   * whose card is on the board, not posted, not held, not declined and not re-raised since: his answer is restored from the approval when the card has
+   * none (and he said nothing on it since), then it goes through post() exactly as his tap did (posted, or held for its commit with one wake).
+   * A card whose stored answer is not a Post (a thumbs-up, a decline) is left alone. Idempotent: posted or held cards drop out.
+   */
+  async function unpostedApprovals(b: Json): Promise<number> {
+    const t = now().getTime();
+    // failed too: a GitHub error whose post-hold retry write was lost leaves the approval failed and the card with no post_hold, the same lost reply.
+    const rows = deps.db.prepare("SELECT * FROM message_approvals WHERE destination = 'github' AND status IN ('approved', 'failed') AND approved_at <= ? AND approved_at >= ? AND card_id NOT LIKE '%:reaction' ORDER BY approved_at DESC")
+      .all(new Date(t - UNPOSTED_AFTER_MS).toISOString(), new Date(t - UNPOSTED_WINDOW_MS).toISOString()) as ApprovalRow[];
+    const seen = new Set<string>();
+    let posted = 0;
+    for (const row of rows) {
+      if (seen.has(row.card_id)) continue;
+      seen.add(row.card_id);
+      const d = ((b.decisions ?? []) as Json[]).find((x) => x?.id === row.card_id);
+      if (!d || githubDraftOf(d) === null || d.posted || d.post_hold || d.send_error || d.settled || d.superseded_by || hiddenFromEric(d) || noteOf(d)) continue;
+      // With an answer stored, it must be a Post (storing it bumps updated_at, so the card's revision says nothing here). With none, the approval must be
+      // for the card as it is now (not re-raised since) and he must have said nothing on it since.
+      if (d.answer ? !postAnswer(d) : !countsFor(row.approved_at, d) || saidAfter(b, d, row.approved_at)) continue;
+      if (!d.answer) {
+        const payload = { event: 'decision.answered', decision_id: d.id, answer: 'send', answer_label: 'Post to GitHub', action: 'send', text: row.text, answered_at: row.approved_at };
+        if (!(await runAbRetrying(deps.runAb, ['ask', '-'], { stdin: JSON.stringify(payload), delays: deps.abRetryDelaysMs, what: `restoring his answer on ${d.id}` }))) {
+          stuck(d, 'his answer could not be stored on the card (ab ask failed)');
+          continue;
+        }
+      }
+      const out = await post(d.id, row.text, { wake: !sweepWoke.has(d.id) });
+      sweepWoke.add(d.id);
+      if ('url' in out) { posted++; continue; }
+      if (out.ok === null) continue; // his own tap is posting it right now
+      const after = cardOf(d.id);
+      if (out.ok === false) stuck(d, out.error);
+      else if (after && !after.posted && !after.post_hold) stuck(d, `it is ${out.held}, but the board could not record that (ab post-hold failed)`);
+    }
+    return posted;
+  }
+
   return {
     /** Whether a payload is a Post on a GitHub card the board handles, and the card's id and the text to post (his submitted text, else the draft). */
     target(p: Json): { cardId: string; text: string } | null {
@@ -451,6 +526,8 @@ export function makeGithubSend(deps: GithubSendDeps) {
       let posted = 0;
       for (const r of b ? reactionsOf(b) : []) if (await react(r)) posted++;
       for (const d of held) if ('url' in (await post(d.id, d.post_hold.text, { wake: !quiet.has(d.id) }))) posted++;
+      // Approved replies that never posted and were never held (GB-340): read the board again, since the loops above may have changed it.
+      try { const now2 = board(); if (now2) posted += await unpostedApprovals(now2); } catch (e) { console.error(`github-post: unposted-approvals sweep failed: ${errText(e)}`); }
       return posted;
     },
     /** Don't post on such a card is only saved: nobody is woken. */
