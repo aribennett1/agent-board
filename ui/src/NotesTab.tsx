@@ -308,18 +308,34 @@ function Note({
 /**
  * The Notes tab: every live note as a card (newest first) and the dismissed ones under "Dismissed (n)". A note whose body has
  * a top-level list shows one collapsible, flaggable sub-card per bullet; `items` is the board's note_items (note id -> item
- * key -> {flagged, collapsed}), shown with his unsaved clicks laid over it until the next refresh. `now` dates the posts.
+ * key -> {flagged, collapsed}), shown with his sub-card clicks laid over it until note_items agree with them. `now` dates the posts.
  * Returns the tab's view element.
  *
  * @no-example a React component with extensionless UI imports that do not load under plain node --test; covered by ui/test/notes-tab.test.tsx
  */
 export function NotesTab({ notes, items, now = new Date() }: { notes: PageNote[]; items?: NoteItemsState; now?: Date }) {
-  // What he just did here, shown before the board's next refresh; dropped when the board's notes (or item states) arrive.
+  // What he just did to a note here, shown before the board's next refresh; dropped when the board's notes arrive.
   const [local, setLocal] = useState<Record<string, Partial<PageNote>>>({});
   useEffect(() => setLocal({}), [notes]);
   const change = (id: string, patch: Partial<PageNote>) => setLocal((l) => ({ ...l, [id]: { ...l[id], ...patch } }));
+  // A sub-card click stays until the board's note_items agree with it, not just until any refresh: the poller can swap in a
+  // board it loaded before the click was saved (it waits out scrolling first), which would pop a collapsed sub-card back open.
   const [localItems, setLocalItems] = useState<NoteItemsState>({});
-  useEffect(() => setLocalItems({}), [items]);
+  useEffect(
+    () =>
+      setLocalItems((l) => {
+        const out: NoteItemsState = {};
+        for (const [id, m] of Object.entries(l)) {
+          const left = Object.entries(m).filter(([k, s]) => {
+            const saved = itemState(items, id, k);
+            return saved.flagged !== s.flagged || saved.collapsed !== s.collapsed;
+          });
+          if (left.length) out[id] = Object.fromEntries(left);
+        }
+        return out;
+      }),
+    [items],
+  );
   const changeItems = (id: string, keys: string[], patch: ItemPatch) =>
     setLocalItems((l) => {
       const note = { ...l[id] };
