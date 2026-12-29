@@ -31,6 +31,7 @@ import { DEDUPE_MS } from './failure-hook.ts';
 import { latestQaReview, qaHandoffs, type QaReview } from './item-brief.ts';
 import { HOLD_MAX_MS } from './review-push-inflight.ts';
 import { feedBaseOf, ownEditsSame, ownEditsSameOnBase } from './merge-only-cards.ts';
+import { baseNotDevReason, closeBaseGatedReadyCards, isBaseGateClosed, readyCardIdFor, readyCardIds } from './base-gate.ts';
 import { diagnosisWakeNote, duplicateOf, failureSignature, hitDiagnosis, lookupDiagnosis } from './ci-diagnosis.ts';
 
 // Work ledger: the ONE record of who owns each actionable blocker on a monitored PR until GitHub proves it gone (Eric, Dec 10 2026, t1254u §8–§12).
@@ -688,7 +689,7 @@ function recordSupersededCancels(db: DatabaseSync, ref: { repo: string; number: 
  * Reconcile one of Eric's PRs after pr-watch read it. Never throws past its caller's try. Returns what it did, for tests and the pass log:
  * dispatched, resolved, reran and escalated item ids, whether it marked a draft ready, and the ids left waiting (with GB-327, Dec 28 2026, a
  * superseded cancelled check recorded open because the rollup is red: recordSupersededCancels, only with deps.ericPr). Review requests to Eric
- * on others' PRs are reconcileReviewWork's, not this function's. A dispatched conflict or failed check names the card Engineer can raise for it
+ * on others' PRs are reconcileReviewWork's, not this function's (including its dev-only review-card gate, src/base-gate.ts). A dispatched conflict or failed check names the card Engineer can raise for it
  * (blockerCardFor / blockerCardLine: a generation after a script-closed placeholder, Engineer's own open card, or Eric's answer), and any open
  * generation Engineer re-raised as a question counts as the item's open card.
  *
@@ -1270,12 +1271,15 @@ export type ReviewWorkDeps = {
 
 export const REVIEW_INSTRUCTION = `Review requests to Eric that nothing on the board covers yet. For each PR: if you have no review at head_sha, review it now (your criteria, ab qa-record, drafted findings for his approval). If you already reviewed an earlier commit of the PR, review only the changes since that commit (git diff <your last reviewed sha>..head_sha, plus whether your earlier findings are fixed), not the whole PR again. No notice or ab say is needed: the board sees your record, drafts and card. ${NOTICE_TAIL}`;
 
-/** The board's own review-ready card for a PR QA already passed at its head: written once per head (id qa-pr-<pr>-ready-<sha7>, the stored ready-card format: an answered card is never restored, so a new head is a new card). */
-function raiseReadyCard(db: DatabaseSync, p: { number: number; url: string; title: string; sha: string }, now: Date): { id: string } | { waiting: string } {
+/** The board's own review-ready card for a PR QA already passed at its head: written once per head (id qa-pr-<pr>-ready-<sha7>, the stored ready-card format: an answered card is never restored, so a new head is a new card).
+ *  A card gated while the PR's base was not dev (`gated`, src/base-gate.ts) does not count: the fresh card takes a longer sha prefix (readyCardIdFor). */
+function raiseReadyCard(db: DatabaseSync, p: { number: number; url: string; title: string; sha: string }, now: Date, gated: (id: string) => boolean = () => false): { id: string } | { waiting: string } {
   const short = p.sha.slice(0, 9);
-  const id = `qa-pr-${p.number}-ready-${short.slice(0, 7)}`;
   // A card Eric already dealt with under the older id format must not come back under the new one.
-  if (cardEverExisted(db, `qa-${p.number}-ready-${short.slice(0, 7)}`)) return { waiting: 'eric_final_review' };
+  const legacy = `qa-${p.number}-ready-${short.slice(0, 7)}`;
+  if (cardEverExisted(db, legacy) && !gated(legacy)) return { waiting: 'eric_final_review' };
+  const id = readyCardIdFor((x) => cardEverExisted(db, x), gated, p.number, p.sha);
+  if (!id) return { waiting: 'eric_final_review' };
   // A card title is 60 visible characters at most ("#N looks ready: " plus the PR's title, cut at a word).
   const room = 60 - `#${p.number} looks ready: `.length;
   const topic = p.title.length <= room ? p.title : `${p.title.slice(0, room - 1).replace(/\s+\S*$/, '').trimEnd()}…`;
@@ -1327,11 +1331,15 @@ function pushHeldAt(db: DatabaseSync, repo: string, n: number, sha: string, now:
  * explicit PASS / FAIL handoff there (src/item-brief.ts latestQaReview, an exact-head one before a carried one). A pass raises the ready card or
  * records the ready_conditions blockers, a fail waits on the author, and a handoff with no verdict records a qa_verdict_missing blocker (never a
  * QA dispatch, card eggbot-bots-qa-dispatch). The item's detail follows the effective verdict (qa_verdict, qa_head, qa_source, qa_verdict_at),
- * rewritten only when one of them changes. Returns the items dispatched to QA and the ones resolved.
+ * rewritten only when one of them changes. Each request's `base` is the PR's current base branch (gh pr list baseRefName, so a retarget is seen on
+ * the next pass; stored as detail.base). A base other than dev gates the PR (src/base-gate.ts): no ready card and no QA dispatch, the item waits on
+ * base_not_dev:<base>, its open ready cards close as system closures and every ready card it had is listed in detail.base_gated_cards, so after a
+ * retarget to dev none of them counts as Eric's answer and a fresh card is raised (a longer sha prefix when the head is unchanged). Without `base`
+ * nothing is gated. Returns the items dispatched to QA and the ones resolved.
  *
- * @no-example writes the work ledger and cards in the board DB, and may wake QA, covered by test/work-ledger.test.ts
+ * @no-example writes the work ledger and cards in the board DB, and may wake QA, covered by test/work-ledger.test.ts and test/base-gate.test.ts
  */
-export async function reconcileReviewWork(db: DatabaseSync, repo: string, requested: { number: number; url: string; title: string; sha: string }[], now: Date, deps: ReviewWorkDeps = {}): Promise<{ dispatched: string[]; resolved: string[] }> {
+export async function reconcileReviewWork(db: DatabaseSync, repo: string, requested: { number: number; url: string; title: string; sha: string; base?: string }[], now: Date, deps: ReviewWorkDeps = {}): Promise<{ dispatched: string[]; resolved: string[] }> {
   ensureWorkLedger(db);
   const at = now.toISOString();
   const out = { dispatched: [] as string[], resolved: [] as string[] };
@@ -1347,10 +1355,24 @@ export async function reconcileReviewWork(db: DatabaseSync, repo: string, reques
     const pr = `${repo}#${p.number}`;
     const key = `pr:${repo}/${p.number}`;
     const before = getWork(db, id);
-    let w0 = observeWork(db, { id, kind: 'review_request', pr, sha: p.sha, owner: 'QA', wake_key: key, detail: { label: `review request: ${p.title}`.slice(0, 120), url: p.url } }, at);
+    // detail.base: the PR's current base from GitHub (this pass's gh pr list), read by ab raise's base gate (src/base-gate.ts reviewPrBase).
+    let w0 = observeWork(db, { id, kind: 'review_request', pr, sha: p.sha, owner: 'QA', wake_key: key, detail: { label: `review request: ${p.title}`.slice(0, 120), url: p.url, ...(p.base ? { base: p.base } : {}) } }, at);
     if (!before || before.state === 'resolved') emit({ source: 'work', kind: 'review.discovered', occurred_at: at, bot: 'QA', repo, pr: String(p.number), sha: p.sha, correlation_id: id, meta: { requested_reviewer: 'aribennett1', origin: 'review-requested search' } });
+    // Eric reviews only PRs into dev (Eric, Dec 29 2026, card qa-pr-2511-ready-9a3d50d; src/base-gate.ts). While the base is not dev every ready card
+    // the PR has is listed as gated and the open ones close as system closures (idempotent); a retarget to dev then raises a fresh card on the normal path.
+    const notDev = baseNotDevReason(p.base);
+    if (notDev) {
+      const had: string[] = Array.isArray(detailOf(w0).base_gated_cards) ? detailOf(w0).base_gated_cards : [];
+      const all = [...new Set([...had, ...readyCardIds(db, repo, p.number)])];
+      if (all.length !== had.length) w0 = setWork(db, id, { detail: JSON.stringify({ ...detailOf(w0), base_gated_cards: all }) }, 'base_gated_cards', at) ?? w0;
+      closeBaseGatedReadyCards(db, repo, p.number, p.base!, now);
+    }
     // Settled for this head: on an escalation card (open, or answered here) or taken by Eric ("I'll handle it"). Only a new head sha (observeWork) reopens it.
     if ((w0.state === 'escalated' && w0.card_id) || handledAtHead(w0)) continue;
+    // Silent but visible: no card, no QA dispatch from here (QA may still review it; review-push-watch wakes QA on pushes as before).
+    if (notDev) { setWork(db, id, { state: 'waiting', waiting_on: notDev }, 'base_not_dev', at); continue; }
+    const gatedIds = new Set<string>(Array.isArray(detailOf(w0).base_gated_cards) ? detailOf(w0).base_gated_cards : []);
+    const gated = (cid: string) => gatedIds.has(cid) || isBaseGateClosed(ds.find((d) => d.id === cid));
     const base = feedBaseOf(db, p.number) ?? 'dev';
     // The newest record first (qa_reviews rows grouped by sha come back in sha order, not time order), and "same own edits" holds when either check says
     // so: ownEditsSame merges both shas onto the current base tip, which gives nothing when the old head now conflicts with that tip (#2540 e37097c
@@ -1375,7 +1397,8 @@ export async function reconcileReviewWork(db: DatabaseSync, repo: string, reques
     // Any QA ready card for this PR at this head, in every id format QA uses (qa-<N>-ready[-<sha>], qa-pr-<N>-ready[-<sha>]; the commit from the id,
     // else the sha field). Matching only qa-<N>-ready missed QA's own qa-pr-2684-ready (commit only in its sha field): the board then tried to raise
     // qa-2684-ready-6dc45ce, which the one-ready-card rule refused on every pass (review:rows-backend/2684 stuck in ready_card_refused, Dec 22-23 2026).
-    const readyCard = ds.find((d) => { const q = qaReadyCard(d); return !!q && q.pr === String(p.number) && (!q.sha || p.sha.startsWith(q.sha) || q.sha.startsWith(p.sha)) && !d.superseded_by; });
+    // A card gated while the base was not dev is not Eric's answer to a PR into dev (gated).
+    const readyCard = ds.find((d) => { const q = qaReadyCard(d); return !!q && q.pr === String(p.number) && (!q.sha || p.sha.startsWith(q.sha) || q.sha.startsWith(p.sha)) && !d.superseded_by && !gated(String(d.id)); });
     let waiting: string | null = null;
     let card: string | null = null;
     let need: 'review' | null = null;
@@ -1389,7 +1412,7 @@ export async function reconcileReviewWork(db: DatabaseSync, repo: string, reques
       const blockers = facts === undefined ? [] : facts === null ? ['facts_unavailable'] : readyBlockers(facts, p.sha);
       if (blockers.length) waiting = `ready_conditions: ${blockers.join(', ')}`;
       else {
-        const r = raiseReadyCard(db, p, now); card = 'id' in r ? r.id : null; waiting = 'waiting' in r ? r.waiting : null;
+        const r = raiseReadyCard(db, p, now, gated); card = 'id' in r ? r.id : null; waiting = 'waiting' in r ? r.waiting : null;
         if (card) workflowRun({ name: 'ready_card_raise', outcome: 'raised', key: card, repo, pr: p.number, sha: p.sha, avoidedWakes: 1 });
       }
     }

@@ -78,7 +78,7 @@ export type NoopPr = PushPr & { reason: NoopReason; from: string | null; files?:
 export type HeldPr = PushPr & { reason: InFlightReason; qa_since: string; held_since: string; held_sha: string | null };
 type HeldRow = { sha: string; since: string; hidden: string };
 const parseIds = (s: string | undefined): string[] => { try { const v = JSON.parse(s ?? '[]'); return Array.isArray(v) ? v.map(String) : []; } catch { return []; } };
-export type PushResult = { seen: number; noop: NoopPr[]; held: HeldPr[]; closed: number[]; requested?: { number: number; url: string; title: string; sha: string }[]; review_work?: { dispatched: string[]; resolved: string[] }; woke: PushPr[]; merged: PushPr[]; reviewed: PushPr[]; retired: { number: number; state: 'merged' | 'closed' }[]; failed: number; delivered: boolean };
+export type PushResult = { seen: number; noop: NoopPr[]; held: HeldPr[]; closed: number[]; requested?: { number: number; url: string; title: string; sha: string; base?: string }[]; review_work?: { dispatched: string[]; resolved: string[] }; woke: PushPr[]; merged: PushPr[]; reviewed: PushPr[]; retired: { number: number; state: 'merged' | 'closed' }[]; failed: number; delivered: boolean };
 
 const defaultGh: Gh = (args) => ghRun(args, 'review-push-watch', args[0] === 'api' ? 'api compare' : 'pr list');
 
@@ -221,7 +221,8 @@ async function runPushPass(db: DatabaseSync | null, deps: PushDeps): Promise<Pus
   const noLabelWrite = async () => undefined;
   const writers = deps.gh ? { add: deps.addLabel ?? noLabelWrite, remove: deps.removeLabel ?? noLabelWrite } : { add: deps.addLabel, remove: deps.removeLabel };
   if (!deps.dryRun && (deps.addLabel || deps.removeLabel || !deps.gh)) await labelConflicts(db, cfg.repo, cands, writers).catch((e) => console.error(`review-push-watch: conflict labels failed: ${errText(e)}`));
-  result.requested = cands.filter((c) => c.requested).map((c) => ({ number: c.number, url: c.url, title: c.title, sha: c.sha }));
+  // base: the current base branch, so the ledger's dev-only gate (src/base-gate.ts) sees a retarget on the next pass.
+  result.requested = cands.filter((c) => c.requested).map((c) => ({ number: c.number, url: c.url, title: c.title, sha: c.sha, base: c.base }));
   // A drafted PR that merged or closed no longer asks Eric anything: its open comments and cards go (ab review-close). The next tick finds nothing left to retire.
   // Its ready and drafts cards go the same way, every head, before ab review-close settles the rows (src/ready-upkeep.ts closeEndedCards). Every PR with
   // such a card is looked up each tick, startup included, so cards left from before, or from a merge never seen, come down too.
