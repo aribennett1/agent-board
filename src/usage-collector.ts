@@ -19,6 +19,7 @@ import { reconcileBilling } from './billing-reconcile.ts';
 import { computeTurnAttribution, type AttributionSummary } from './turn-attribution.ts';
 import { recordProvenance } from './provenance.ts';
 import { collectClaudeCode } from './claude-code-usage.ts';
+import { contextAlertText, contextGuard, newMainSteps, type GuardState } from './context-guard.ts';
 
 type FetchLike = typeof fetch;
 export const COLLECTOR = 'cursor';
@@ -34,8 +35,10 @@ export type CollectorDeps = {
   raiseAuthCard?: () => boolean;
   /** botId -> agent name (default: /home/box/agent-data/agents/<id>/profile.json). */
   agentNames?: () => Map<string, string>;
-  /** false: skip the local provenance and Claude Code jobs (tests that only exercise the API endpoints). */
+  /** false: skip the local provenance, Claude Code and context-guard jobs (tests that only exercise the API endpoints). */
   localJobs?: boolean;
+  /** Reports one context-guard alert (src/context-guard.ts); returns true when it got there. Default: `ab notify` (an activity-log line, no wake). */
+  reportContext?: (text: string) => boolean;
   retry?: RetryOpts;
   env?: Record<string, string | undefined>;
 };
@@ -378,9 +381,7 @@ export const AUTH_CARD_TEXT = `Cursor usage collection stopped: the saved Cursor
  * USAGE_CARD_GROUP / USAGE_CARD_LINK), and when raise refuses the card, an `ab notify` with the scheduled-script note.
  */
 export function raiseAuthCardViaAb(): boolean {
-  const board = process.env.AGENT_BOARD_DIR || new URL('..', import.meta.url).pathname;
-  const run = (args: string[]) =>
-    spawnSync(process.execPath, ['--env-file-if-exists=.env', 'bin/ab.mjs', ...args], { cwd: board, stdio: 'ignore', timeout: 30_000, env: { ...process.env, AB_TELEMETRY_ACTOR: 'script' } }).status === 0;
+  const run = runAbAsScript;
   try {
     const day = new Date().toISOString().slice(0, 10).replace(/-/g, '');
     const card = {
@@ -701,6 +702,47 @@ export function importCsv(file: string, deps: CollectorDeps = {}): { rows: numbe
   return out;
 }
 
+/** Runs `ab <args>` from the board checkout as the scheduled script (AB_TELEMETRY_ACTOR=script); true on exit 0. */
+function runAbAsScript(args: string[]): boolean {
+  const board = process.env.AGENT_BOARD_DIR || new URL('..', import.meta.url).pathname;
+  return spawnSync(process.execPath, ['--env-file-if-exists=.env', 'bin/ab.mjs', ...args], { cwd: board, stdio: 'ignore', timeout: 30_000, env: { ...process.env, AB_TELEMETRY_ACTOR: 'script' } }).status === 0;
+}
+
+/** Default context-guard report: `ab notify` with no question and no --eric-said, which the board keeps as an activity-log line only (never a
+ * notification card, never a wake; bin/ab.mjs say/notify path (c)). */
+function reportContextViaAb(text: string): boolean {
+  try { return runAbAsScript(['notify', '--bot', 'Grok Bot', '--text', text]); } catch { return false; }
+}
+
+/** First pass with no state looks back this far, so enabling the guard does not report old history. */
+const CONTEXT_GUARD_START_MS = 2 * HOUR;
+
+/**
+ * Hourly context guard over main conversations (src/context-guard.ts): new provider steps since the stored ingestion cursor, a deterministic
+ * fold into per-conversation alert levels, one `context.compaction` event per detected compaction and one `context.alert` event plus one
+ * activity-log line per new alert level. Event uids are derived from conversation and step time, so a re-run never doubles them.
+ */
+function contextGuardJob(c: Ctx, passStart: string): Record<string, number> {
+  const st = getState(c.db, 'context_guard');
+  const names = (c.deps.agentNames ?? defaultAgentNames)();
+  const cursor = typeof st.extra.cursor === 'string' ? st.extra.cursor : iso(c.now() - CONTEXT_GUARD_START_MS);
+  const read = newMainSteps(c.db, [...names.keys()], cursor);
+  const r = contextGuard(read.steps, (st.extra.convs ?? {}) as GuardState, names);
+  let reported = 0;
+  for (const k of r.compactions)
+    emit({ source: 'collector', kind: 'context.compaction', outcome: 'detected', event_uid: `context.compaction:${k.conv}:${k.at}`, occurred_at: k.at, bot: k.bot, session_id: k.conv,
+      work_category: 'ops_maintenance', value_kind: 'measured', metrics: { from_tokens: k.from, to_tokens: k.to } });
+  for (const a of r.alerts) {
+    const ok = (c.deps.reportContext ?? reportContextViaAb)(contextAlertText(a));
+    if (ok) reported++;
+    emit({ source: 'collector', kind: 'context.alert', outcome: a.kind, event_uid: `context.alert:${a.conv}:${a.at}:${a.level}`, occurred_at: a.at, bot: a.bot, session_id: a.conv,
+      work_category: 'ops_maintenance', value_kind: 'measured', metrics: { tokens: a.tokens, level: a.level, threshold: a.threshold, next_tokens: a.next }, meta: { reported: ok } });
+  }
+  const out = { steps: read.steps.length, alerts: r.alerts.length, reported, compactions: r.compactions.length };
+  putState(c.db, 'context_guard', { last_attempt_at: passStart, last_success_at: iso(c.now()), extra: { cursor: read.cursor, convs: r.state, last: out } });
+  return out;
+}
+
 // ── storage health + retention ──────────────────────────────────────────
 const COUNT_TABLES = ['events', 'provider_quota_snapshots', 'provider_period_usage', 'provider_usage_breakdown', 'provider_usage_events', 'provider_aggregated_usage', 'provider_revisions', 'collector_runs'];
 
@@ -899,6 +941,17 @@ export async function runPass(what: { quota?: boolean; detail?: boolean; due?: b
         const msg = (e as Error)?.message?.split('\n')[0].slice(0, 200) ?? 'error';
         putState(c.db, job, { last_attempt_at: iso(now), last_error: msg });
         emit({ source: 'collector', kind: job, outcome: 'error', work_category: 'ops_maintenance', meta: { error: msg } });
+      }
+    }
+    if (what.due && due('context_guard', 3600) && c.deps.localJobs !== false) {
+      out.ran.push('context_guard');
+      try {
+        const r = contextGuardJob(c, iso(now));
+        emit({ source: 'collector', kind: 'context_guard', outcome: 'ok', work_category: 'ops_maintenance', metrics: r });
+      } catch (e) {
+        const msg = (e as Error)?.message?.split('\n')[0].slice(0, 200) ?? 'error';
+        putState(c.db, 'context_guard', { last_attempt_at: iso(now), last_error: msg });
+        emit({ source: 'collector', kind: 'context_guard', outcome: 'error', work_category: 'ops_maintenance', meta: { error: msg } });
       }
     }
     if (what.due && due('retention', 86400)) {

@@ -113,6 +113,20 @@ tokens summed over steps) and `context_tokens_peak`. NULL means not known, never
 Usage rows arrive late, so the hourly recompute over the last 3 days fills them in. Invocations that never ran `ab` have no row: report
 `activity-attribution` (51) shows their provider usage as `(no bot turn)`.
 
+## Main-session context guardrail (collector job `context_guard`; Dec 29 2026 cost audit)
+
+On Dec 23-25 the bots' main conversations ran at a mean 400K-token prompt (peak 910K), which cost $427.57 more than the same steps at
+the later 167K, and nothing noticed. `src/context-guard.ts` runs hourly in the collector (a local job: no API call, no AI) over the provider
+steps of each bot's main conversation (agent UUID) ingested since its cursor (`first_seen_at`, so late rows are seen once):
+
+- **`context.alert`** (`outcome` `over_threshold` | `growth`, `session_id` = the conversation, `metrics.tokens`, `level`, `next_tokens`,
+  `meta.reported`): once when the prompt reaches 300K, then once per further 150K. A conversation that stays at 320K reports once.
+  Each alert writes one activity-log line through `ab notify` without a question (never a notification card, never a wake).
+- **`context.compaction`** (`metrics.from_tokens`, `to_tokens`): the prompt dropped to half or less between consecutive steps (runtime
+  compaction or reset). It re-arms the alert.
+- State per conversation (level, last step, peak) and the cursor are in `collector_state` endpoint `context_guard`. The first pass
+  looks back 2 h. Event uids come from the conversation and step time, so a re-run never doubles a row.
+
 ## Billing-counter reconciliation (provider_billing_deltas, schema v11)
 
 Three things are stored apart: billing-counter snapshots (`provider_period_usage`), individual usage records
