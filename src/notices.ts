@@ -8,6 +8,7 @@ import { splitBoard } from './board-view.ts';
 import { cardPr, hydrateRows } from './review-rows.ts';
 import { cardIsAboutPr, prRefOf, type PrRef } from '../ui/src/prLink.ts';
 import { markMergeOnly } from './merge-only-cards.ts';
+import { markBaseGated } from './base-gate.ts';
 
 /**
  * Notification gate (src/notices.ts postNotice). A bot statement (ab say / ab notify) reaches Eric as a NOTIFICATION by one of two paths;
@@ -229,12 +230,13 @@ export function postNoticeOnce(db: DatabaseSync, n: NoticeIn, once: { prefix: st
 }
 
 /** The ids of the cards on Eric's Home (waiting on him) in a board document, as the UI works them out: review rows hydrated and the
- * read-time merge-only marks applied (src/merge-only-cards.ts), then splitBoard().openIds. */
+ * read-time merge-only and base-gate marks applied (src/merge-only-cards.ts, src/base-gate.ts), then splitBoard().openIds. */
 function homeOpen(db: DatabaseSync, json: string | null | undefined): { ids: Set<string>; cards: any[] } {
   if (!json) return { ids: new Set(), cards: [] };
   try {
     const b = hydrateRows(JSON.parse(json));
     try { markMergeOnly(b, db); } catch { /* no repo to check: the stored stamps decide, as before */ }
+    try { markBaseGated(b, db); } catch { /* base unreadable: nothing held */ }
     const ids = new Set([...splitBoard(b).openIds].map(String));
     return { ids, cards: (Array.isArray(b.decisions) ? b.decisions : []).filter((d: any) => d && ids.has(String(d.id))) };
   } catch { return { ids: new Set(), cards: [] }; }

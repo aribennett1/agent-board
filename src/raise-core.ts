@@ -1715,8 +1715,8 @@ export function sqlBoardIO(db: DatabaseSync, o: { onDeclined?: RaiseOpts['onDecl
       b.updated_at = (o.now?.() ?? new Date()).toISOString();
       // One record per drafted review: its Home card is folded into it and card findings are references to its rows (src/review-rows.ts).
       storeRows(b, o.onDeclined);
-      // Read-time marks (src/merge-only-cards.ts) are never stored.
-      delete b.merge_only; delete b.card_newer;
+      // Read-time marks (src/merge-only-cards.ts, src/base-gate.ts) are never stored.
+      delete b.merge_only; delete b.card_newer; delete b.base_gated;
       try {
         const prev = (db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined)?.json;
         stampAuthors(b, () => prev);

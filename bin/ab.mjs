@@ -555,7 +555,7 @@ import { clearNote, NOT_RELEVANT_REASON, githubDraftOf, threadAnswerOf, threadPo
 import { relatedForSupersede } from "../src/pr-comment-card.ts";
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
 import { markMergeOnly } from "../src/merge-only-cards.ts";
-import { reviewRepo, backfillAnswers, closeReview, declinedHit, dismissCardRows, hiddenPendingRows, hydrateRows, isDeclinedRow, clearFailedPostOnReanchor, keepsApproved, migrateCards, rowVisibility, rowVisibilityLabel } from "../src/review-rows.ts";
+import { cardPr, reviewRepo, backfillAnswers, closeReview, declinedHit, dismissCardRows, hiddenPendingRows, hydrateRows, isDeclinedRow, clearFailedPostOnReanchor, keepsApproved, migrateCards, rowVisibility, rowVisibilityLabel } from "../src/review-rows.ts";
 import { writeDecision } from "../src/review-decline.ts";
 import { adoptBot, boardOp, cliObserve, hashOf, instrumentCli, openTelemetryDb, setRefusalRule, telemetryDbPath, telemetryDisabled, withTelemetryDb } from "../src/telemetry.ts";
 import { logEvent } from "../src/ticket-events.ts";
@@ -579,7 +579,7 @@ import { turnHooks } from "../src/telemetry-turns.ts";
 import { sectionBytes, cardBlockBytes } from "../src/telemetry-exec.ts";
 import { migratePrNotes, parsePrNote, savePrNote } from "../src/pr-note.ts";
 import { afterError, allRaiseProblems, closedCardRefusal, botOfKey, wokenBotOf, callerBot, fillAuthor, groupLinkError, optionsShapeError, lintRaise, sqlBoardIO, writeLog, writeRaise, ALLOWED, BOARD_BOTS, BULK_RE, EMPTY_BOARD, ID_RE, PRIORITIES, SAY_MAX, SAY_MIN_WORDS, assistantFieldError, cardKnownIn, bulkProblems, contextParaError, detailsError, detailsText, findingNumberOf, isBlank, isPerFindingReviewCard, isPriority, isPushCard, nonBlank, PUSH_CARD_RETIRED, paragraphError, postApprovalError, priorityOf, raiseShapeError, rawTicketError, sameSha, storedQaReadyId, openQaReadyDuplicate, sanitizeSvg, splitLongParagraphs, storedChecks, visibleLen, storedProblems, svgError, titleError, words } from "../src/raise-core.ts";
-import { teammateReadyBaseRefusal } from "../src/base-gate.ts";
+import { BASE_NOT_DEV, markBaseGated, reviewCardBaseHold, teammateReadyBaseRefusal } from "../src/base-gate.ts";
 import { detailKeyOf, isItemKey, parseSayRef } from "../src/item-keys.ts";
 
 /**
@@ -854,7 +854,7 @@ function lock(dir = LOCK) {
 function load(soft) {
   const json = docGet("board");
   if (json === undefined) return { b: EMPTY_BOARD() };
-  try { const b = hydrateRows(JSON.parse(json)); try { markMergeOnly(b, sql()); } catch { /* git or feed unreadable: cards stay as stamped */ } cliObserve({ meta: { board_rev: typeof b.updated_at === "string" ? b.updated_at : null } }); return { b }; } catch (e) { return soft ? { error: "board is corrupt in " + DB_PATH } : die(2, "board is corrupt in " + DB_PATH + "; refusing to read or write it"); }
+  try { const b = hydrateRows(JSON.parse(json)); try { markMergeOnly(b, sql()); } catch { /* git or feed unreadable: cards stay as stamped */ } try { markBaseGated(b, sql()); } catch { /* base unreadable: nothing held */ } cliObserve({ meta: { board_rev: typeof b.updated_at === "string" ? b.updated_at : null } }); return { b }; } catch (e) { return soft ? { error: "board is corrupt in " + DB_PATH } : die(2, "board is corrupt in " + DB_PATH + "; refusing to read or write it"); }
 }
 // A re-raise of a draft Eric declined is dropped: say so on stderr (stdout stays the command's JSON), log it, count it.
 function declinedNotice(repo, pr, rowId, cardId = null) {
@@ -1354,7 +1354,12 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     const dry = writeRaise(boardIO(), structuredClone(d), { cmd: cmdName, dryRun: true });
     if (!dry.ok) dieRefuse(2, dry.msg, dry.rule);
   }
-  if (CHECK_ONLY) { console.log(JSON.stringify({ ok: true, check: true, id: d.id, note: "passes the raise rules; nothing written. Run the same command without --check to post." })); process.exit(0); }
+  if (CHECK_ONLY) {
+    let heldBase = null;
+    try { heldBase = reviewCardBaseHold(sql(), d); } catch { /* base unreadable: not held */ }
+    const held = heldBase ? { held: true, reason: BASE_NOT_DEV + ": the PR targets " + heldBase + ", not dev; the card is saved but held off Eric's Home until it targets dev" } : {};
+    console.log(JSON.stringify({ ok: true, check: true, id: d.id, ...held, note: "passes the raise rules; nothing written. Run the same command without --check to post." })); process.exit(0);
+  }
   await requireSameLiveDb(load(true).b);
   // Generic Planner plan card on a ticket whose intake Eric approved: no card, straight to QA (src/plan-autoroute.ts).
   if (cmdName === "raise") {
@@ -1396,6 +1401,13 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
       const g = nowCard.group, st = nb.stamps?.[g], hd = nb.heads?.[g];
       log({ op: "raise_hidden_stale", id: d.id, group: g, sha: nowCard.sha, stamp: st ?? null, head: hd ?? null });
       die(3, "written, but hidden from Eric's Home as stale: card sha " + String(nowCard.sha).slice(0, 9) + " is not the " + (st && !sameSha(nowCard.sha, st) ? "stamped SHA for " + g + " (" + String(st).slice(0, 9) + ")" : nowCard.superseded_by ? "current card (superseded_by " + nowCard.superseded_by + ")" : "PR head for " + g + " (" + String(hd).slice(0, 9) + ")") + ". Run hooks/bin/ci and `ab stamp " + g + " <sha>` for that commit, then re-raise. Do NOT tell Eric it is on the board.");
+    }
+    // A QA review-comment card for a teammate PR not targeting dev is saved but held off Home (src/base-gate.ts): no POSTED line, nothing to tell Eric.
+    if (nowCard && turn && !turn.open && turn.held && turn.why.startsWith(BASE_NOT_DEV)) {
+      log({ op: "raise_held_base_not_dev", id: d.id, why: turn.why });
+      console.error("raise: " + d.id + " saved with QA's drafts, but held off Eric's Home: " + turn.why + ". Eric's rule (Dec 29 2026): no review notifications for teammate PRs not pointing at dev. The board shows it once the PR targets dev. Do NOT tell Eric it is on the board.");
+      console.log(JSON.stringify({ ok: true, board: "live", held: true, reason: turn.why, decision_id: d.id }, null, 2));
+      process.exit(0);
     } }
   if (posted) announce(posted);
   console.log(JSON.stringify({ ok: true, board: "live", ...(posted ? { posted } : {}), ...(wrote.unreadAnswers.length ? { unread_answers: wrote.unreadAnswers } : {}), card: {
@@ -1994,7 +2006,10 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (ghEnabled() && !args.includes("--no-gh")) { unlock(); const got = ghCollect(f.b, { mine: false }); lock(); const g = load(); g.b.reviews = f.b.reviews; ghApply(g.b, got); Object.assign(f, g); }
   const u = save(f, f.b); const live = await waitServed((b) => b.updated_at === u);
   log({ op: "reviews", count: list.length, prs: list.map((d) => d.repo + "#" + d.pr), replace, live });
-  console.log(JSON.stringify({ ok: true, live, set: list.map((d) => d.repo + "#" + d.pr), total: f.b.reviews.length }));
+  // Drafts on a teammate PR not targeting dev are saved, but their card is held off Eric's Home until it does (src/base-gate.ts markBaseGated).
+  const nb = load(true).b, sent = new Set(list.map((d) => d.repo + "#" + d.pr));
+  const heldPrs = (nb.decisions ?? []).filter((x) => nb.base_gated?.[x.id] && sent.has(cardPr(x)?.repo + "#" + cardPr(x)?.pr)).map((x) => x.id);
+  console.log(JSON.stringify({ ok: true, live, set: list.map((d) => d.repo + "#" + d.pr), total: f.b.reviews.length, ...(heldPrs.length ? { held_base_not_dev: heldPrs } : {}) }));
 } else if (cmd === "gh-refresh") {
   // ab gh-refresh: the whole GitHub refresh (CI failures, change requests, Ready to approve, deleted comments).
   // Prints needs_brief: My PRs whose change requests have no up-to-date plain-words brief yet.

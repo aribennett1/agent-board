@@ -30,10 +30,26 @@ export type StaleContext = {
   merge_only?: string[];
   /** Server-computed: stamp-stale cards raised on a commit newer than the stamp. */
   card_newer?: string[];
+  /** Server-computed (src/base-gate.ts markBaseGated): open QA review-comment cards held because their teammate PR targets this base, not dev. */
+  base_gated?: Record<string, string>;
 };
 
-export function staleContext(board: Pick<Board, "stamps" | "heads"> & { merge_only?: string[]; card_newer?: string[] }): StaleContext {
-  return { stamps: board.stamps, heads: board.heads, merge_only: board.merge_only, card_newer: board.card_newer };
+/**
+ * The inputs cardStale reads from a board: its stamps and heads, plus the server's read-time marks (merge_only and card_newer from
+ * src/merge-only-cards.ts, base_gated from src/base-gate.ts). Absent marks stay undefined.
+ *
+ * @example
+ * ```ts
+ * import { cardStale, staleContext } from '../../src/ui-modules.ts'
+ * const ctx = staleContext({ stamps: {}, heads: {}, base_gated: { 'qa-pr-12-drafts': 'feature/x' } })
+ * assert.deepEqual(ctx.base_gated, { 'qa-pr-12-drafts': 'feature/x' })
+ * assert.equal(ctx.merge_only, undefined)
+ * assert.deepEqual(cardStale({ id: 'qa-pr-12-drafts' }, ctx), { stale: true, reason: 'base_not_dev: the PR targets feature/x, not dev' })
+ * assert.deepEqual(cardStale({ id: 'qa-pr-13-drafts' }, ctx), { stale: false })
+ * ```
+ */
+export function staleContext(board: Pick<Board, "stamps" | "heads"> & { merge_only?: string[]; card_newer?: string[]; base_gated?: Record<string, string> }): StaleContext {
+  return { stamps: board.stamps, heads: board.heads, merge_only: board.merge_only, card_newer: board.card_newer, base_gated: board.base_gated };
 }
 
 export function isPushCard(d: Pick<Decision, "title" | "question" | "sha"> & { id?: string; raised_by?: string | null; kind?: string | null }): boolean {
@@ -45,6 +61,9 @@ export function isPushCard(d: Pick<Decision, "title" | "question" | "sha"> & { i
 
 export function cardStale(d: Decision, ctx: StaleContext = {}): { stale: boolean; reason?: string } {
   if (d.superseded_by) return { stale: true, reason: d.stale_reason || `Superseded by ${d.superseded_by}` };
+  // A QA review-comment card for a teammate PR that does not target dev is held off Home until it does (Eric, Dec 29 2026; src/base-gate.ts).
+  const gatedBase = ctx.base_gated?.[d.id];
+  if (gatedBase) return { stale: true, reason: `base_not_dev: the PR targets ${gatedBase}, not dev` };
   // An undo-pass card names a commit that cannot be stamped until Eric says yes, so the older stamp or PR head never hides it.
   // It goes stale only when ab stamp / ab heads records a different sha (superseded_by "sha-changed", above).
   if (isUndoPassCard(d)) return { stale: false };

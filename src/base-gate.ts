@@ -5,12 +5,21 @@
 //   "base_not_dev: ..."), and every ready card it had then is listed in the item's detail.base_gated_cards. Once the PR targets dev the normal path
 //   raises a fresh card: gated cards neither count as Eric's answer nor block the id (readyCardIdFor takes a longer sha prefix, same PR and commit).
 // - bin/ab.mjs raise (so ab build --raise too): a QA ready card for such a PR is refused (teammateReadyBaseRefusal).
+// - QA's review-comment cards (qa-pr-<n>-drafts*, qa-<n>-drafts*, any QA card with post_comments; Grok Bot, Dec 29 2026) are held, never closed:
+//   markBaseGated, a read-time mark like merge_only (ab's load, the UI's board, the notice gate), lists each such card that would be open on Eric's
+//   Home in b.base_gated, so cardStale (ui/src/triage.ts) hides it and ericsTurn says held "base_not_dev: ...". The card, its findings and QA's
+//   drafts stay stored as they are; nothing is answered, posted or dropped. Once the PR targets dev the mark is gone and the same card shows once.
+//   Every creation path (ab raise, ab build --raise, ab reviews, derived qa-<pr>-drafts cards) is covered because the mark is applied at read time.
+//   The base comes from the review ledger, else review-push-watch's pr_watch_meta 'review_base:<repo>/<n>' (every teammate PR it reads, drafted
+//   ones too, even when Eric is no longer requested: recordReviewBase), else the feed.
 // QA may still review these PRs; only the notification to Eric is gated. Eric's own PRs (src/pr-authors.ts) are never gated.
 import type { DatabaseSync } from 'node:sqlite';
+import { onEricsTurn } from './board-view.ts';
 import { settleCards } from './card-write.ts';
 import { feedPrs, findFeedPr } from './feed-prs.ts';
 import { prAuthors } from './pr-authors.ts';
 import { qaReadyCard, sqlBoardIO } from './raise-core.ts';
+import { cardPr, isQaCard } from './review-rows.ts';
 import { workflowRun } from './workflow-log.ts';
 
 type Json = Record<string, any>;
@@ -123,10 +132,36 @@ export function readyCardIdFor(existed: (id: string) => boolean, gated: (id: str
   return null;
 }
 
+const isTeammate = (repo: string, author: unknown): boolean => {
+  const a = String(author ?? '').toLowerCase();
+  return !!a && !prAuthors(repo).some((x) => x.toLowerCase() === a);
+};
+const baseKey = (repo: string, n: number) => `review_base:${repo}/${n}`;
+
+/**
+ * review-push-watch, every pass: the current base and author of teammate PR repo#n (pr_watch_meta 'review_base:<repo>/<n>'), for every PR it reads,
+ * drafted PRs included even when Eric is no longer a requested reviewer, so reviewPrBase sees a retarget for those too. Blank base: nothing written.
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { recordReviewBase, reviewPrBase } from './base-gate.ts'
+ * const db = open(':memory:')
+ * recordReviewBase(db, 'rows-backend', 12, 'feature/x', 'alexmglover')
+ * assert.deepEqual(reviewPrBase(db, 'rows-backend', 12), { base: 'feature/x', teammate: true })
+ * recordReviewBase(db, 'rows-backend', 12, 'dev', 'alexmglover')
+ * assert.deepEqual(reviewPrBase(db, 'rows-backend', 12), { base: 'dev', teammate: true })
+ * ```
+ */
+export function recordReviewBase(db: DatabaseSync, repo: string, n: number, base: string, author: string): void {
+  if (!base) return;
+  db.prepare('INSERT INTO pr_watch_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(baseKey(repo, n), JSON.stringify({ base, author }));
+}
+
 /**
  * The current base of repo#n and whether it is a teammate's PR: an open review:<repo>/<n> ledger item (its detail.base, written from GitHub on every
- * review-push-watch pass; only teammate PRs asking for Eric's review have one) wins, else the feed's base and author (a teammate is an author not in
- * src/pr-authors.ts). null when neither knows the PR.
+ * review-push-watch pass; only teammate PRs asking for Eric's review have one) wins, then the base review-push-watch last read (recordReviewBase),
+ * else the feed's base and author (a teammate is an author not in src/pr-authors.ts). null when none knows the PR.
  *
  * @example
  * ```ts
@@ -144,11 +179,71 @@ export function reviewPrBase(db: DatabaseSync, repo: string, n: number): { base:
     const w = db.prepare("SELECT detail FROM work_items WHERE id = ? AND state != 'resolved'").get(`review:${repo}/${n}`) as { detail: string | null } | undefined;
     const base = w ? JSON.parse(w.detail ?? '{}').base : null;
     if (typeof base === 'string' && base) return { base, teammate: true };
-  } catch { /* no ledger: the feed decides */ }
+  } catch { /* no ledger: the watcher's record or the feed decides */ }
+  try {
+    const m = db.prepare('SELECT value FROM pr_watch_meta WHERE key = ?').get(baseKey(repo, n)) as { value: string } | undefined;
+    const v = m ? JSON.parse(m.value) : null;
+    if (typeof v?.base === 'string' && v.base) return { base: v.base, teammate: isTeammate(repo, v.author) };
+  } catch { /* unreadable: the feed decides */ }
   const p = findFeedPr(feedPrs(db).prs, repo, n);
   if (!p || typeof p.base !== 'string' || !p.base) return null;
-  const author = String(p.author ?? '').toLowerCase();
-  return { base: p.base, teammate: !!author && !prAuthors(repo).some((a) => a.toLowerCase() === author) };
+  return { base: p.base, teammate: isTeammate(repo, p.author) };
+}
+
+/** A QA review-comment card: a QA card with findings to post (qa-pr-<n>-drafts*, qa-<n>-drafts*, per-finding review cards), never a ready card. */
+const reviewCommentCard = (d: Json): boolean => isQaCard(d) && Array.isArray(d.post_comments) && !qaReadyCard(d);
+
+/**
+ * The base branch that holds QA review-comment card `d`: its PR (cardPr) is a teammate's and its current base (reviewPrBase) is not dev. null for any
+ * other card, Eric's own PRs, a dev base or an unknown PR. Says nothing about whether the card is open (markBaseGated checks that).
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { reviewCardBaseHold } from './base-gate.ts'
+ * const db = open(':memory:')
+ * db.prepare("INSERT INTO ui_feed (key, json, updated_at) VALUES ('feed', ?, 'now')").run(JSON.stringify({ others: [{ repo: 'rows-backend', number: 12, base: 'feature/x', author: 'alexmglover' }, { repo: 'rows-backend', number: 14, base: 'dev', author: 'alexmglover' }] }))
+ * const card = (n: number) => ({ id: `qa-pr-${n}-drafts`, raised_by: 'QA', group: `pr:rows-backend/${n}`, post_comments: [{ n: 1, path: 'a.php', line: 1, body: 'x' }] })
+ * assert.equal(reviewCardBaseHold(db, card(12)), 'feature/x')
+ * assert.equal(reviewCardBaseHold(db, card(14)), null)
+ * assert.equal(reviewCardBaseHold(db, { ...card(12), raised_by: 'Engineer', id: 'engineer-12' }), null)
+ * ```
+ */
+export function reviewCardBaseHold(db: DatabaseSync, d: Json): string | null {
+  if (!reviewCommentCard(d)) return null;
+  const p = cardPr(d);
+  const r = p && reviewPrBase(db, p.repo, p.pr);
+  return r && r.teammate && baseNotDevReason(r.base) ? r.base : null;
+}
+
+/**
+ * Read-time mark (never stored; sqlBoardIO save drops it): b.base_gated maps the id of every QA review-comment card that would be open on Eric's Home
+ * but whose teammate PR does not target dev to that base (reviewCardBaseHold), so cardStale hides it and ericsTurn says held. Answered, settled,
+ * superseded or otherwise closed cards are never marked. Removes a previous mark first; mutates and returns `b`.
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { markBaseGated } from './base-gate.ts'
+ * import { ericsTurn } from './board-view.ts'
+ * const db = open(':memory:')
+ * db.prepare("INSERT INTO ui_feed (key, json, updated_at) VALUES ('feed', ?, 'now')").run(JSON.stringify({ others: [{ repo: 'rows-backend', number: 12, base: 'feature/x', author: 'alexmglover' }] }))
+ * const d = { id: 'qa-pr-12-drafts', raised_by: 'QA', title: 'Review comments', question: 'Which #12 review comments should be posted inline on GitHub?', options: [], group: 'pr:rows-backend/12', created_at: '2026-12-01T00:00:00Z', post_comments: [{ n: 1, label: '#1', path: 'a.php', line: 1, body: 'x', status: 'pending' }] }
+ * const b = markBaseGated({ asks: [], details: {}, decisions: [d], stamps: {}, heads: {} }, db)
+ * assert.deepEqual(b.base_gated, { 'qa-pr-12-drafts': 'feature/x' })
+ * assert.equal(ericsTurn(d, b).open, false)
+ * ```
+ */
+export function markBaseGated(b: Json, db: DatabaseSync): Json {
+  delete b.base_gated;
+  const gated: Record<string, string> = {};
+  for (const d of Array.isArray(b.decisions) ? b.decisions : []) {
+    if (!d || d.answer || d.superseded_by || !reviewCommentCard(d)) continue;
+    const base = reviewCardBaseHold(db, d);
+    if (base && onEricsTurn(d, b)) gated[String(d.id)] = base;
+  }
+  if (Object.keys(gated).length) b.base_gated = gated;
+  return b;
 }
 
 /**

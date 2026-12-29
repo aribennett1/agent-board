@@ -27,6 +27,7 @@ import { trackActWake } from './bot-wake.ts';
 import { shadowBegin, shadowFinish, type LegacyTrace } from './disposition-log.ts';
 import { hydrateRows } from './review-rows.ts';
 import { markMergeOnly } from './merge-only-cards.ts';
+import { markBaseGated } from './base-gate.ts';
 import { deliveryLogEntry } from './deliver.ts';
 import { ghExec, readFeed, refreshFeed, type FeedDeps } from './feed.ts';
 import { makeTimelineFetcher, parsePrLink } from './pr-timeline.ts';
@@ -223,6 +224,8 @@ const storedDecisions = (db: DatabaseSync, b: Json): Json[] => [...(Array.isArra
 export function boardFeed(db: DatabaseSync, planner?: PlannerGlanceConfig, now: Date = new Date()): Json {
   const b: Json = doc(db, 'board') ?? EMPTY_BOARD();
   markMergeOnly(b, db);
+  // QA review-comment cards for teammate PRs not targeting dev are held off Home and In flight (src/base-gate.ts).
+  try { markBaseGated(b, db); } catch { /* base unreadable: nothing held */ }
   const notifications = db.prepare('SELECT id, bot, text, next_update, link, title, created_at, cleared_at FROM ui_notifications WHERE cleared_at IS NULL ORDER BY created_at DESC, id DESC').all();
   // My tickets, My PRs and Others' PRs come only from the server's own fetch (src/feed.ts), never from the ab document.
   const f = readFeed(db);
@@ -238,7 +241,7 @@ export function boardFeed(db: DatabaseSync, planner?: PlannerGlanceConfig, now: 
   const watchSynced = (db.prepare("SELECT value FROM pr_watch_meta WHERE key = 'last_sync'").get() as { value: string } | undefined)?.value ?? null;
   const feed = f ? { fetched_at: f.fetched_at, github: f.github, linear: f.linear, watch_synced_at: watchSynced } : null;
   const decisions = storedDecisions(db, b);
-  return { ...b, ...(Array.isArray(b.reviews) ? { reviews: b.reviews.map(({ card: _card, ...r }: Json) => r) } : {}), glance, feed, ...(Array.isArray(b.asks) ? { asks: asksWithStatus(db, b.asks) } : {}), decisions, project: doc(db, 'project') ?? EMPTY_PROJECT(), notifications, page_notes: listNotes(db), bot_status: botStatus(db, undefined, glance.mine), task_table: withPhpCheckRows(taskTableOf(db, { decisions, details: b.details, asks: b.asks, stamps: b.stamps, heads: b.heads }, glance, now), phpCheck, now), ...(phpCheck.jobs.length || phpCheck.history?.length ? { php_check_queue: phpCheck } : {}), ...(boxq.jobs.length ? { boxq_queue: boxq } : {}) };
+  return { ...b, ...(Array.isArray(b.reviews) ? { reviews: b.reviews.map(({ card: _card, ...r }: Json) => r) } : {}), glance, feed, ...(Array.isArray(b.asks) ? { asks: asksWithStatus(db, b.asks) } : {}), decisions, project: doc(db, 'project') ?? EMPTY_PROJECT(), notifications, page_notes: listNotes(db), bot_status: botStatus(db, undefined, glance.mine), task_table: withPhpCheckRows(taskTableOf(db, { decisions: decisions.filter((d: Json) => !b.base_gated?.[String(d?.id)]), details: b.details, asks: b.asks, stamps: b.stamps, heads: b.heads }, glance, now), phpCheck, now), ...(phpCheck.jobs.length || phpCheck.history?.length ? { php_check_queue: phpCheck } : {}), ...(boxq.jobs.length ? { boxq_queue: boxq } : {}) };
 }
 
 export { deliveryLogEntry };

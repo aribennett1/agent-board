@@ -11,6 +11,7 @@ import { liveReviewPrs, openDraftPrs } from './review-stale-drafts.ts';
 import { reconcileReviewWork, type ReviewWorkDeps } from './work-ledger.ts';
 import { draftedPrKeys, qaRecordsOf } from './feed.ts';
 import { ownEditsSame, ownEditsSameOnBase } from './merge-only-cards.ts';
+import { recordReviewBase } from './base-gate.ts';
 import { autoPassMergeOnly, type MergePassFn } from './merge-pass.ts';
 import { closeEndedCards, closeStaleReadyCards, endedCardPrs } from './ready-upkeep.ts';
 import { labelConflicts, type AddLabel, type RemoveLabel } from './conflict-label.ts';
@@ -223,6 +224,9 @@ async function runPushPass(db: DatabaseSync | null, deps: PushDeps): Promise<Pus
   if (!deps.dryRun && (deps.addLabel || deps.removeLabel || !deps.gh)) await labelConflicts(db, cfg.repo, cands, writers).catch((e) => console.error(`review-push-watch: conflict labels failed: ${errText(e)}`));
   // base: the current base branch, so the ledger's dev-only gate (src/base-gate.ts) sees a retarget on the next pass.
   result.requested = cands.filter((c) => c.requested).map((c) => ({ number: c.number, url: c.url, title: c.title, sha: c.sha, base: c.base }));
+  // Every teammate PR read here, drafted ones too even when Eric is no longer requested: its current base, so QA's review-comment cards are held
+  // while it does not target dev and shown once it does (src/base-gate.ts markBaseGated). A dry run writes nothing.
+  if (db && !deps.dryRun) for (const c of cands) { try { recordReviewBase(db, repoName, c.number, c.base, c.author); } catch { /* the next pass records it */ } }
   // A drafted PR that merged or closed no longer asks Eric anything: its open comments and cards go (ab review-close). The next tick finds nothing left to retire.
   // Its ready and drafts cards go the same way, every head, before ab review-close settles the rows (src/ready-upkeep.ts closeEndedCards). Every PR with
   // such a card is looked up each tick, startup included, so cards left from before, or from a merge never seen, come down too.

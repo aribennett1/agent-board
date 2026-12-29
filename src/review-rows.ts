@@ -276,11 +276,12 @@ function rowOnTurn(v: Vis, r: Json, c: Json, held = holders(v.b, r, String(c.id)
   return findingOnEricsTurn(c) && !held.some((d) => tappedOn(v, d, String(c.id)));
 }
 
-export type RowVisibility = { state: 'settled' } | { state: 'visible'; card: string } | { state: 'held'; card: string } | { state: 'hidden'; card: string | null; why: string };
+export type RowVisibility = { state: 'settled' } | { state: 'visible'; card: string } | { state: 'held'; card: string; why?: string } | { state: 'hidden'; card: string | null; why: string };
 
 /**
  * Where a drafted-review row stands for Eric: settled (not on his turn: posted, skipped, answered, code changed, his note parked),
- * visible (on his turn on a card he can see), held (its card has his note, the bot's turn), or hidden (on his turn, but its card
+ * visible (on his turn on a card he can see), held (its card has his note, the bot's turn, or is held with `why` base_not_dev while its teammate PR
+ * does not target dev: src/base-gate.ts), or hidden (on his turn, but its card
  * is not on Home: answered, settled, stale or superseded, or no card at all). One rule (ericsTurn) for ab reviews, the post-write
  * check and the notice card-id check. Call on a hydrated board. `v` is a per-call cache; leave it out.
  *
@@ -305,7 +306,7 @@ export function rowVisibility(b: Json, r: Json, c: Json, v: Vis = vis(b)): RowVi
   for (const d of held) {
     const t = turnOf(v, d);
     if (t.open) return { state: 'visible', card: String(d.id) };
-    if (t.held) return { state: 'held', card: String(d.id) };
+    if (t.held) return { state: 'held', card: String(d.id), ...(!t.open && t.why.startsWith('base_not_dev') ? { why: t.why } : {}) };
   }
   const d = held[0];
   if (!d) return { state: 'hidden', card: null, why: 'no card holds it' };
@@ -321,13 +322,14 @@ export function rowVisibility(b: Json, r: Json, c: Json, v: Vis = vis(b)): RowVi
  * import { rowVisibilityLabel } from './review-rows.ts'
  * assert.equal(rowVisibilityLabel({ state: 'visible', card: 'qa-5-drafts' }), 'visible to Eric on qa-5-drafts')
  * assert.equal(rowVisibilityLabel({ state: 'held', card: 'qa-5-drafts' }), 'with the bot: his note on qa-5-drafts')
+ * assert.equal(rowVisibilityLabel({ state: 'held', card: 'qa-5-drafts', why: 'base_not_dev: the PR targets feature/x, not dev' }), 'held, NOT visible to Eric on qa-5-drafts (base_not_dev: the PR targets feature/x, not dev)')
  * assert.equal(rowVisibilityLabel({ state: 'hidden', card: null, why: 'no card holds it' }), 'pending, NOT visible to Eric (no card holds it)')
  * assert.equal(rowVisibilityLabel({ state: 'settled' }), '')
  * ```
  */
 export function rowVisibilityLabel(v: RowVisibility): string {
   if (v.state === 'visible') return `visible to Eric on ${v.card}`;
-  if (v.state === 'held') return `with the bot: his note on ${v.card}`;
+  if (v.state === 'held') return v.why ? `held, NOT visible to Eric on ${v.card} (${v.why})` : `with the bot: his note on ${v.card}`;
   if (v.state === 'hidden') return `pending, NOT visible to Eric (${v.card ? `card ${v.card} ${v.why}` : v.why})`;
   return '';
 }

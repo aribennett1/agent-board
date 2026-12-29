@@ -67,6 +67,13 @@ export type EricsTurn = { open: true } | { open: false; held: boolean; why: stri
 /** ericsTurn for a card already run through settledCard (splitBoard settles every card once). */
 function turnOfSettled(c: Json, b: Json): EricsTurn {
   if ((needsYou([c], {}, staleContext(b)) as Json[]).length) return { open: true };
+  // Held while its teammate PR does not target dev (src/base-gate.ts markBaseGated): still open work, never shown, never closed.
+  const gatedBase = b.base_gated?.[String(c.id)];
+  if (gatedBase) {
+    const { base_gated: _mark, ...rest } = b;
+    const t = turnOfSettled(c, rest);
+    return t.open ? { open: false, held: true, why: `base_not_dev: the PR targets ${gatedBase}, not dev; held until it targets dev` } : t;
+  }
   const stale = cardStale(c, staleContext(b));
   if (isStatement(c)) return { open: false, held: false, why: 'a statement (needs no answer)' };
   if (stale.stale) return { open: false, held: false, why: `stale: ${stale.reason}` };
@@ -80,7 +87,8 @@ function turnOfSettled(c: Json, b: Json): EricsTurn {
  * THE test of "waiting on Eric and visible to him" for one card on board `b` (asks, stamps, heads): the same chain Home uses
  * (withSettled, needsYou, isActionable: isCleared, findingOnEricsTurn, cardStale). bin/ab.mjs, ab reviews, the review card
  * reuse rule, the In flight table and the notice card-id check all ask this, so none of them can drift from Home.
- * Closed reasons (`why`): a statement, stale: <reason>, answered, every finding answered, his note is with the bot (held: true), cleared.
+ * Closed reasons (`why`): a statement, stale: <reason>, answered, every finding answered, his note is with the bot (held: true), cleared, and
+ * base_not_dev: ... (held: true) for a card b.base_gated holds (src/base-gate.ts markBaseGated).
  *
  * @example
  * ```ts
@@ -90,6 +98,8 @@ function turnOfSettled(c: Json, b: Json): EricsTurn {
  * assert.deepEqual(ericsTurn(d, b), { open: true })
  * assert.deepEqual(ericsTurn({ ...d, answer: { answer: 'yes' } }, b), { open: false, held: false, why: 'answered' })
  * assert.deepEqual(ericsTurn({ ...d, pending_bot: { at: '2026-12-02T00:00:00Z', note: 'why?' } }, b), { open: false, held: true, why: 'his note is with the bot' })
+ * assert.equal(ericsTurn(d, { ...b, base_gated: { 'engineer-merge-it': 'feature/x' } }).open, false)
+ * assert.equal(ericsTurn({ ...d, answer: { answer: 'yes' } }, { ...b, base_gated: { 'engineer-merge-it': 'feature/x' } }).why, 'answered')
  * ```
  */
 export const ericsTurn = (d: Json, b: Json): EricsTurn => turnOfSettled(settledCard(d, arr(b.asks)), b);
