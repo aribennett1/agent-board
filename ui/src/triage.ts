@@ -26,7 +26,7 @@ export function sameSha(a?: string, b?: string): boolean {
 export type StaleContext = {
   stamps?: Record<string, string>;
   heads?: Record<string, string>;
-  /** Server-computed (src/merge-only-cards.ts): stamp-stale review/decision cards whose PR's own edits are the same at the card's sha and the PR head, and that still have something open for Eric. */
+  /** Server-computed (src/merge-only-cards.ts markMergeOnly): stamp-stale open cards passed only by merge-only commits since their carried_sha or sha (the same rule the stored carry uses), one per comment. */
   merge_only?: string[];
   /** Server-computed: stamp-stale cards raised on a commit newer than the stamp. */
   card_newer?: string[];
@@ -71,7 +71,8 @@ export function cardStale(d: Decision, ctx: StaleContext = {}): { stale: boolean
   if (d.sha && key && ctx.stamps?.[key] && !sameSha(d.sha, ctx.stamps[key])) {
     // Only merges moved the PR since the card was raised, and the card still has something open for Eric: it stays visible.
     if (ctx.merge_only?.includes(d.id) && !isPushCard(d)) return { stale: false };
-    // Carried by `ab carry-cards` after a push that moved the stamp without settling the card (src/carry-cards.ts): visible while
+    // Carried by `ab carry-cards` after a push that moved the stamp without settling the card (src/carry-cards.ts), or by the merge-only
+    // carry at ab stamp / feed refresh / ab gh-refresh (src/merge-only-cards.ts carryMergeOnly): visible while
     // carried_sha is the current stamp. A later stamp that moves past it hides the card again.
     if (d.carried_sha && sameSha(d.carried_sha, ctx.stamps[key]) && !isPushCard(d)) return { stale: false };
     const stamp = ctx.stamps[key].slice(0, 9);

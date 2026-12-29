@@ -214,7 +214,8 @@ export type Decision = {
   unblocks?: number;
   // Stamped SHA this card is about (push OKs). Stale when it no longer matches board.stamps / board.heads.
   sha?: string;
-  // Set by `ab carry-cards`: the stamped SHA an open engineer-prc review card was carried to after the stamp moved. Not stale while it matches the stamp.
+  // Set by `ab carry-cards` (an open engineer-prc review card) or the merge-only carry (src/merge-only-cards.ts, any open card passed only by
+  // merge-only commits): the stamped SHA the card was carried to after the stamp moved. Not stale while it matches the stamp.
   carried_sha?: string;
   carried_from?: string;
   carried_at?: string;

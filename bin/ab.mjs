@@ -554,7 +554,7 @@ import { healAnswers, recordResponse } from "../src/answered.ts";
 import { clearNote, NOT_RELEVANT_REASON, githubDraftOf, threadAnswerOf, threadPostWords, threadQuestionById, isRevise, isStatement, reaskItem, retireAnswerAsks, reviseAskId, carryItem, reopenForEric, replyStatusError, sentOutReplyError } from "../src/card-lifecycle.ts";
 import { relatedForSupersede } from "../src/pr-comment-card.ts";
 import { carryPendingBot, findingNumber, healNotes } from "../src/finding-notes.ts";
-import { markMergeOnly } from "../src/merge-only-cards.ts";
+import { carryMergeOnly, markMergeOnly } from "../src/merge-only-cards.ts";
 import { cardPr, reviewRepo, backfillAnswers, closeReview, declinedHit, dismissCardRows, hiddenPendingRows, hydrateRows, isDeclinedRow, clearFailedPostOnReanchor, keepsApproved, migrateCards, rowVisibility, rowVisibilityLabel } from "../src/review-rows.ts";
 import { writeDecision } from "../src/review-decline.ts";
 import { adoptBot, boardOp, cliObserve, hashOf, instrumentCli, openTelemetryDb, setRefusalRule, telemetryDbPath, telemetryDisabled, withTelemetryDb } from "../src/telemetry.ts";
@@ -2016,8 +2016,12 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (!ghEnabled()) die(2, "gh-refresh: gh is disabled (AB_NO_GH or AB_NO_SERVER)");
   const got = ghCollect(load().b);
   lock(); const f = load(); const gh = ghApply(f.b, got);
+  // Cards hidden only because merge-only commits moved the stamp come back (src/merge-only-cards.ts carryMergeOnly).
+  let mo = { carried: [], duplicates: [] };
+  try { mo = carryMergeOnly(f.b, sql()); } catch { /* git unreadable: nothing carried */ }
   const u = save(f, f.b); const live = await waitServed((b) => b.updated_at === u);
   log({ op: "gh-refresh", ci: gh.ci.length, changes: gh.changes.length, errors: gh.errors.length });
+  if (mo.carried.length || mo.duplicates.length) log({ op: "merge-only-carry", by: "script", source: "gh-refresh", carried: mo.carried.map((c) => c.id), carried_to: mo.carried.map((c) => c.id + "@" + String(c.to).slice(0, 9)), duplicates: mo.duplicates });
   console.log(JSON.stringify({ ok: true, live, ...gh }));
 } else if (cmd === "review-status") {
   // ab review-status <repo>#<pr> <comment-id> <pending|posted|skipped> [--url <posted comment>] [--note "why"]
@@ -2726,9 +2730,13 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
       superseded.push(prev.id);
     }
   }
+  // ab stamp (and so ab push-card): open cards the new stamp passed only by merge-only commits keep showing (src/merge-only-cards.ts carryMergeOnly).
+  let mo = { carried: [], duplicates: [] };
+  if (cmd === "stamp") { try { mo = carryMergeOnly(f.b, sql()); } catch { /* git unreadable: nothing carried */ } }
   const u = save(f, f.b); const live = await waitServed((b) => b.updated_at === u);
   log({ op: cmd, group, sha });
-  console.log(JSON.stringify({ ok: true, live, group, sha, store: key, ...(superseded.length ? { superseded } : {}) }));
+  if (mo.carried.length || mo.duplicates.length) log({ op: "merge-only-carry", by: "script", source: "stamp", carried: mo.carried.map((c) => c.id), carried_to: mo.carried.map((c) => c.id + "@" + String(c.to).slice(0, 9)), duplicates: mo.duplicates });
+  console.log(JSON.stringify({ ok: true, live, group, sha, store: key, ...(superseded.length ? { superseded } : {}), ...(mo.carried.length ? { merge_only_carried: mo.carried.map((c) => c.id) } : {}) }));
 } else if (cmd === "drop-bulk-options") {
   // ab drop-bulk-options: one-off cleanup for the t103u rule. Removes bulk-accept options from every card (unless it is
   // the answer already given) and strips "(pick)" from option labels on cards and thread questions. Idempotent.

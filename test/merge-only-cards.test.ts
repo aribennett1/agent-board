@@ -56,7 +56,7 @@ function setup(decisions: Json[], stamps: Record<string, string>) {
 
 test('a card stays visible when only merges moved the PR, even when the base later made the same change', () => {
   const c = card('engineer-prc-1-open', 1, pr1Card, { post_comments: [{ n: 1, label: '#1 x', body: 'Fixed.', url: link(1) + '#discussion_r111' }] });
-  const { db, b } = setup([c], { '#1': devSame });
+  const { db, b } = setup([c], { '#1': pr1Head });
   // The plain diff against the merge-base loses the shared change once the base made it too; merged onto the base tip it does not.
   const plain = (sha: string) => g('diff', g('merge-base', 'dev', sha), sha);
   assert.notEqual(plain(pr1Card), plain(pr1Head));

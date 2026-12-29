@@ -16,11 +16,9 @@ const clip = (s: unknown, n: number) => {
   return t.length <= n ? t : `${t.slice(0, n - 1).trimEnd()}…`;
 };
 
-/** The GitHub id in a comment or review URL: `r123` for a review (#pullrequestreview-123), `123` for a line comment (#discussion_r123) or a PR comment (#issuecomment-123). Null for anything else. */
-export function commentIdOf(url: unknown): string | null {
-  const s = String(url ?? '');
-  return /#pullrequestreview-(\d+)/.exec(s) ? `r${/#pullrequestreview-(\d+)/.exec(s)![1]}` : /#(?:discussion_r|issuecomment-)(\d+)/.exec(s)?.[1] ?? null;
-}
+// commentIdOf, PRC_ID and cardCommentId live in src/comment-ids.ts (pure, so src/merge-only-cards.ts can use them without an import cycle).
+import { commentIdOf, cardCommentId, PRC_ID } from './comment-ids.ts';
+export { commentIdOf, PRC_ID, cardCommentId } from './comment-ids.ts';
 
 /** The placeholder card id for a comment on PR number n. */
 export const placeholderId = (n: number, commentId: string): string => `engineer-prc-${n}-${commentId}`;
@@ -50,22 +48,6 @@ export function cardNamesComment(d: Json, url: string, commentId: string, n: num
 
 export type CommentRef = { repo: string; number: number; prLink: string; author: string; url: string; snippet: string; path: string | null; line: number | null; review: boolean };
 
-export const PRC_ID = /^engineer-prc-(\d+)-((?:r)?\d+)(?:-\d+)?$/i;
-
-/** The GitHub comment id a card is about, from its placeholder id, answers_comment URL, or a comment URL in its own text. */
-export function cardCommentId(d: Json): string | null {
-  const fromId = PRC_ID.exec(String(d?.id ?? ''));
-  if (fromId) return fromId[2];
-  const fromAnswer = commentIdOf(d?.answers_comment?.url);
-  if (fromAnswer) return fromAnswer;
-  const text = [d?.card_ref, d?.context, d?.question, d?.title].filter((x) => typeof x === 'string').join('\n');
-  const urls = text.match(/https?:\/\/github\.com\/[^\s)]+/gi) ?? [];
-  for (const u of urls) {
-    const id = commentIdOf(u);
-    if (id) return id;
-  }
-  return null;
-}
 
 /** The PR a card is about, from its id, group, card_ref, glance, or answers_comment. */
 export function cardPrRef(d: Json): { repo?: string; number: number } | null {

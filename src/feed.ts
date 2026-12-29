@@ -469,6 +469,10 @@ export async function refreshFeed(db: DatabaseSync, deps: FeedDeps = {}): Promis
   db.prepare('INSERT INTO ui_feed (key, json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at')
     .run('feed', JSON.stringify(feed), iso);
   feedTransitions(prev, feed, iso, Date.now() - startedAt, feed.github.ok);
+  // Cards hidden only because merge-only commits moved their stamp come back (stored carry, src/merge-only-carry.ts). Imported lazily: that
+  // module writes through src/raise-core.ts, and the feed module stays out of raise-core's static import graph (no cycle).
+  try { (await import('./merge-only-carry.ts')).carryMergeOnlyCards(db, { now, source: 'feed' }); }
+  catch (e) { void reportFailure(db, { kind: 'feed', ref: 'merge-only-carry', error: e }); }
   return feed;
 }
 
