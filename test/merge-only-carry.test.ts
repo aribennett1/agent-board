@@ -3,13 +3,14 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { open } from '../src/db.ts';
 import { abEnv } from './helpers.ts';
 import { clearMergeOnlyCache, markMergeOnly, mergeOnlyMove, ownEditsSame } from '../src/merge-only-cards.ts';
 import { carryMergeOnlyCards } from '../src/merge-only-carry.ts';
 import { refreshFeed } from '../src/feed.ts';
+import { runPushCard, type Exec } from '../src/push-card.ts';
 import { cardStale } from '../src/ui-modules.ts';
 
 // GB-336: open cards passed only by merge-only commits keep showing, stored as carried_sha (src/merge-only-cards.ts, src/merge-only-carry.ts).
@@ -64,17 +65,30 @@ function shape2797() {
   return { ...r, X, Y };
 }
 
-test('#2797: a reply card stamped at X stays visible after ab stamp at a dev merge Y, even though X now conflicts with the dev tip', () => {
+test('#2797: a reply card stamped at X stays visible after push-card at a dev merge Y, even though X now conflicts with the dev tip', () => {
   const r = shape2797();
   clearMergeOnlyCache();
   assert.equal(ownEditsSame('dev', r.X, r.Y, r.dir), false, 'merging onto the dev tip cannot tell: X conflicts with it');
   assert.equal(mergeOnlyMove('dev', r.X.slice(0, 9), r.Y, r.dir), true, 'the merge actually made kept the PR own diff');
   const id = 'engineer-prc-2797-5079997249-reply';
-  const db = boardDb({ decisions: [reply(id, 2797, r.X.slice(0, 9)), reply('engineer-pr-2797-push', 2797, r.X, '1', { title: 'Push #2797', question: 'Push #2797?', post_comments: [] })], stamps: { '#2797': r.X } },
+  const db = boardDb({ decisions: [reply(id, 2797, r.X.slice(0, 9), '5079997249'), reply('engineer-pr-2797-push', 2797, r.X, '1', { title: 'Push #2797', question: 'Push #2797?', post_comments: [] })], stamps: { '#2797': r.X } },
     [{ repo: 'rows-backend', number: 2797, head_sha: r.X, base: 'dev' }]);
-  const res = ab(db, r.dir, 'stamp', '#2797', r.Y);
-  assert.equal(res.code, 0, res.out);
-  assert.deepEqual(JSON.parse(res.out.trim().split('\n').pop()!).merge_only_carried, [id]);
+  // The real push-card path: git and the isolated ab stamp run for real; only ci and the authorization check are stubbed.
+  const env = { ...abEnv(), AGENT_BOARD_DB: db, AB_NO_SERVER: '1', AB_FILE: '', ROWS_BACKEND_DIR: r.dir };
+  const calls: string[][] = [];
+  let stampOut = '';
+  const exec: Exec = (cmd, args, o) => {
+    calls.push([cmd, ...args]);
+    if (cmd === 'fake-ci') return { status: 0, stdout: '', stderr: '' };
+    if (args[1] === 'auth') return { status: 0, stdout: JSON.stringify({ authorization: { id: 'auth-test', scope: 's', source_kind: 'plan', source_id: 'p' } }) + '\n', stderr: '' };
+    const p = spawnSync(cmd, args, { cwd: o?.cwd, env: o?.env, encoding: 'utf8' });
+    if (args[1] === 'stamp') stampOut = p.stdout;
+    return { status: p.status, stdout: p.stdout, stderr: p.stderr };
+  };
+  const pushed = runPushCard({ bot: 'Engineer', pr: 2797, worktree: r.dir }, exec, { ab: [process.execPath, 'bin/ab.mjs'], ci: 'fake-ci', env });
+  assert.equal(pushed.ok, true, JSON.stringify(pushed));
+  assert.deepEqual(calls.find((c) => c[2] === 'stamp'), [process.execPath, 'bin/ab.mjs', 'stamp', '#2797', r.Y], 'push-card stamped the merge Y');
+  assert.deepEqual(JSON.parse(stampOut.trim().split('\n').pop()!).merge_only_carried, [id]);
   const b = readBoard(db);
   const c = card(b, id);
   assert.equal(c.sha, r.X.slice(0, 9), 'the commit the card was about stays on record');
@@ -122,7 +136,7 @@ test('stacked parent merges and repeated merges carry; a merge of another branch
   r.g('checkout', '-q', 'dev'); r.put({ 'd.txt': 'dev\n' }, 'dev moves'); r.publish('dev');
   r.g('checkout', '-q', 'pr'); const Y2 = r.merge('dev');
   const id = 'engineer-prc-40-700-reply';
-  const path = boardDb({ decisions: [reply(id, 40, X)], stamps: { '#40': Y1 } }, [{ repo: 'rows-backend', number: 40, head_sha: X, base: 'feat/parent' }]);
+  const path = boardDb({ decisions: [reply(id, 40, X, '700')], stamps: { '#40': Y1 } }, [{ repo: 'rows-backend', number: 40, head_sha: X, base: 'feat/parent' }]);
   const db = open(path);
   clearMergeOnlyCache();
   assert.deepEqual(carryMergeOnlyCards(db, { repo: r.dir }).carried.map((c) => c.id), [id]);
@@ -154,7 +168,7 @@ test('the feed refresh brings back an already-hidden card, idempotently; unknown
   const newer = 'engineer-prc-2798-557-reply';
   const path = boardDb({
     decisions: [
-      reply(hidden, 2797, r.X),
+      reply(hidden, 2797, r.X, '5080137125'),
       reply(answered, 2797, r.X, '555', { answer: { answer: 'ok', answered_at: '2026-12-28T11:00:00.000Z' } }),
       reply(unknown, 2797, 'f'.repeat(40), '556'),
       // Raised on the merge Y while the stamp still lags at X (both commits live in the same repo; the group is another PR).

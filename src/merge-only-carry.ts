@@ -14,8 +14,8 @@ const lastDuplicates = new Map<string, string>();
 
 /**
  * Carries the open cards hidden only by merge-only moves (mergeOnlyPlan) to their group's stamp, in one board transaction: the plan is made on a
- * snapshot outside it (git can take a while), then applied to a fresh load, so a card changed in between is left alone and nothing is written when
- * nothing changed. Logs {op: 'merge-only-carry', carried, duplicates} to ui_log when it carried a card or the duplicate skips changed. No wake-ups.
+ * snapshot outside it (git can take a while; the answers are cached), then made again on the fresh load inside it and that plan applied, so a card
+ * changed or raised in between is honoured and nothing is written when nothing changed. Logs {op: 'merge-only-carry', carried, duplicates} to ui_log when it carried a card or the duplicate skips changed. No wake-ups.
  *
  * @example
  * ```ts
@@ -30,12 +30,15 @@ export function carryMergeOnlyCards(db: DatabaseSync, o: { repo?: string; now?: 
   const io = sqlBoardIO(db, { now: () => now });
   const snap = io.load();
   if (!('b' in snap) || !snap.b) return { carried: [], duplicates: [] };
-  const plan = mergeOnlyPlan(snap.b, db, o.repo ?? (process.env.ROWS_BACKEND_DIR || DEFAULT_REPO_DIR));
+  const repo = o.repo ?? (process.env.ROWS_BACKEND_DIR || DEFAULT_REPO_DIR);
+  let plan = mergeOnlyPlan(snap.b, db, repo);
   let carried: Json[] = [];
   if (plan.carry.length) {
     io.tx(() => {
       const l = io.load();
       if (!('b' in l) || !l.b) return { ok: false };
+      // Re-plan on the fresh board (git answers are cached, so this is quick): a card raised since the snapshot can cover a planned one.
+      plan = mergeOnlyPlan(l.b, db, repo);
       carried = applyMergeOnlyPlan(l.b, plan, now);
       if (!carried.length) return { ok: false };
       io.save(l.b);
