@@ -157,47 +157,71 @@ test('ab say dedupe (card eggbot-bots-say-dedupe): a bot\'s repeat line on the s
   } finally { db.close(); }
 });
 
-// Engineer closes one dev-merge push twice, on the conflict blocker and on the Claude Code completion item (Dec 28-29 2026).
+// Engineer closes one dev-merge push twice, on the conflict blocker and on the Claude Code completion item (Dec 28-29 2026). Exact activity texts.
 const BLK_2024 = 'blk:rows-backend/2024:conflict:05038cef0000000000000000000000000000000:conflict';
+const BLK_2750 = 'blk:rows-backend/2750:conflict:0cf9128b00000000000000000000000000000000:conflict';
 const BLK_2361 = 'blk:rows-backend/2361:conflict:8f00033000000000000000000000000000000000:conflict';
-const TXT_4584 = 'Pushed 6f1ef9438f to [#2024](https://github.com/ROWSHR/rows-backend/pull/2024): merged dev under the standing conflict OK. CI running.';
-const TXT_4428 = 'Merged origin/dev into #2361 (b63068f0), resolved the LunchbreakPolicy.php conflict by keeping both duration casts.';
-const TXT_4429 = 'Resolved dev merge conflict in LunchbreakPolicy.php on #2361 and pushed b63068f0; CI running.';
+const TXT_4584 = "Pushed 6f1ef9438f to [#2024](https://github.com/ROWSHR/rows-backend/pull/2024): merged dev under the standing conflict OK. The only conflict was a test import line; kept dev's EmploymentType import. Pint, PHPStan and the affected tests passed.";
+const TXT_4587 = "Pushed 886e78a46a0ff5d9c71455ca2f76e4d341173668 to [#2750](https://github.com/ROWSHR/rows-backend/pull/2750): merged dev under the standing conflict OK. AccrualBank.php took dev's version, which adds the same closesAt and companyTimezone helpers the PR had. Targeted tests, Pint and PHPStan passed.";
+const TXT_4590 = '[#2750](https://github.com/ROWSHR/rows-backend/pull/2750) CI is green at 886e78a after the dev merge.';
+const TXT_4428 = 'Merged origin/dev into [#2361](https://github.com/ROWSHR/rows-backend/pull/2361) (b63068f0), resolved the LunchbreakPolicy.php conflict under standing OK, local CI passed, pushed and watching CI.';
+const TXT_4439 = 'CI is green on [#2361](https://github.com/ROWSHR/rows-backend/pull/2361) at b63068f after the dev merge.';
+const TXT_4470 = 'Resolved [#2361](https://github.com/ROWSHR/rows-backend/pull/2361) dev merge conflict in LunchDeductionService.php, local CI passed, pushed 71fd66ebef, and started ci-wait.';
 const sayAt = (db: ReturnType<typeof open>, ref: string, text: string, at: string) =>
   postNotice(db, { bot: 'Engineer', text, link: ref, itemKey: ref, kind: 'bot.statement', dedupe: true, at });
 const statements = (db: ReturnType<typeof open>) => (db.prepare("SELECT item_key, text FROM activity_log WHERE kind = 'bot.statement' ORDER BY id").all() as any[]).map((r) => ({ ...r }));
+const isDup = (r: ReturnType<typeof postNotice>, first: ReturnType<typeof postNotice>) => {
+  assert.equal(r.channel === 'activity' && r.reason, 'duplicate');
+  assert.equal(r.channel === 'activity' && r.duplicate_of, first.channel === 'activity' ? first.activity_id : -1);
+};
+const wakeAt = (db: ReturnType<typeof open>, key: string, pr: string, at: string) =>
+  db.prepare("INSERT OR REPLACE INTO wake_targets (key, kind, bot, item_key, pr, label, ask_ids, woken_at, retries, state, updated_at) VALUES (?, 'pr', 'Engineer', ?, ?, 'x', '[]', ?, 0, 'waiting', ?)").run('w:' + key, key, pr, at, at);
 
-test('ab say push dedupe: #2024 identical pair under blk: and claude: refs keeps only the first', () => {
+test('ab say push dedupe: #2024 4584/4585 and #2750 4587/4588 keep only the first; the 4590 CI-green line is kept', () => {
   const db = fresh();
   try {
     withAsks(db, []);
-    const first = sayAt(db, BLK_2024, TXT_4584, '2026-12-29T14:41:33.000Z');
-    const again = sayAt(db, 'claude:85d06e3e-0000-4000-8000-000000000000', TXT_4584, '2026-12-29T14:41:35.000Z');
-    assert.equal(again.channel === 'activity' && again.reason, 'duplicate');
-    assert.equal(again.channel === 'activity' && again.duplicate_of, first.channel === 'activity' ? first.activity_id : -1);
-    assert.deepEqual(statements(db).map((r) => r.item_key), [BLK_2024]);
-    // Another PR's push (#2750) a moment later is its own line.
-    sayAt(db, 'blk:rows-backend/2750:conflict:0cf9128b:conflict', 'Pushed 1234abcd to [#2750](https://github.com/ROWSHR/rows-backend/pull/2750): merged dev under the standing conflict OK.', '2026-12-29T14:41:40.000Z');
-    assert.equal(statements(db).length, 2);
+    const a = sayAt(db, BLK_2024, TXT_4584, '2026-12-29T14:41:33.000Z');
+    isDup(sayAt(db, 'claude:85d06e3e-0000-4000-8000-000000000000', TXT_4584, '2026-12-29T14:41:35.000Z'), a);
+    const b = sayAt(db, BLK_2750, TXT_4587, '2026-12-29T14:44:10.000Z');
+    isDup(sayAt(db, 'claude:1b2c3d4e-0000-4000-8000-000000000000', TXT_4587, '2026-12-29T14:44:13.000Z'), b);
+    assert.deepEqual(statements(db).map((r) => r.item_key), [BLK_2024, BLK_2750], "another PR's push is its own line");
+    sayAt(db, 'ci:rows-backend#2750', TXT_4590, '2026-12-29T14:46:00.000Z');
+    assert.equal(statements(db).length, 3, 'the CI-green line is kept');
   } finally { db.close(); }
 });
 
-test('ab say push dedupe: the #2361 differently worded pair is one push; a CI-green line after it, another sha or a later time are kept', () => {
+test('ab say push dedupe: both #2361 pairs (4428, 4470) keep only the first; the 4439 CI-green line, another sha and a later time are kept', () => {
   const db = fresh();
   try {
     withAsks(db, []);
-    sayAt(db, 'claude:e230d587-0000-4000-8000-000000000000', TXT_4428, '2026-12-28T15:10:00.000Z');
-    const dup = sayAt(db, BLK_2361, TXT_4429, '2026-12-28T15:10:20.000Z');
-    assert.equal(dup.channel === 'activity' && dup.reason, 'duplicate');
+    const a = sayAt(db, 'claude:e230d587-0000-4000-8000-000000000000', TXT_4428, '2026-12-28T15:10:00.000Z');
+    isDup(sayAt(db, BLK_2361, TXT_4428, '2026-12-28T15:10:03.000Z'), a);
     assert.equal(statements(db).length, 1);
-    sayAt(db, BLK_2361, 'CI is green on #2361 after the dev merge (b63068f0).', '2026-12-28T15:12:00.000Z');
+    sayAt(db, 'ci:rows-backend#2361', TXT_4439, '2026-12-28T15:12:00.000Z');
     assert.equal(statements(db).length, 2, 'the CI-green line is kept');
-    sayAt(db, 'claude:other-0000', 'Merged origin/dev into #2361 again and pushed c0ffee12.', '2026-12-28T15:13:00.000Z');
-    assert.equal(statements(db).length, 3, 'a push of another sha is kept');
-    sayAt(db, 'claude:later-0000', TXT_4429, '2026-12-28T15:20:00.000Z');
-    assert.equal(statements(db).length, 4, 'after the window it is kept');
+    sayAt(db, 'claude:c1-green-0000', 'CI is green on [#2361] at b63068f after the dev merge I pushed (b63068f0).', '2026-12-28T15:12:30.000Z');
+    assert.equal(statements(db).length, 3, 'a CI-result line is kept even when it mentions the merge and the push');
+    const b = sayAt(db, BLK_2361, TXT_4470, '2026-12-28T15:13:00.000Z');
+    assert.equal(statements(db).length, 4, 'a push of another sha (71fd66ebef) is kept');
+    isDup(sayAt(db, 'claude:f00dbabe-0000-4000-8000-000000000000', TXT_4470, '2026-12-28T15:13:02.000Z'), b);
+    sayAt(db, 'claude:later-0000', TXT_4470, '2026-12-28T15:20:00.000Z');
+    assert.equal(statements(db).length, 5, 'after the window it is kept');
     sayAt(db, 'claude:x-0000', 'Reviewed the LunchbreakPolicy.php change on #2361, nothing to add.', '2026-12-28T15:20:30.000Z');
-    assert.equal(statements(db).length, 5, 'an unrelated line is kept');
+    assert.equal(statements(db).length, 6, 'an unrelated line is kept');
+  } finally { db.close(); }
+});
+
+test('ab say push dedupe: a wake on the PR before the first line, or a re-wake between the two, does not keep the repeat', () => {
+  const db = fresh();
+  try {
+    withAsks(db, []);
+    wakeAt(db, BLK_2361, 'rows-backend#2361', '2026-12-28T15:08:00.000Z');
+    wakeAt(db, 'claude:e230d587-0000-4000-8000-000000000000', 'rows-backend#2361', '2026-12-28T15:09:58.000Z');
+    const a = sayAt(db, BLK_2361, TXT_4470, '2026-12-28T15:10:00.000Z');
+    wakeAt(db, BLK_2361, 'rows-backend#2361', '2026-12-28T15:10:01.000Z');
+    isDup(sayAt(db, 'claude:e230d587-0000-4000-8000-000000000000', TXT_4470, '2026-12-28T15:10:03.000Z'), a);
+    assert.equal(statements(db).length, 1);
   } finally { db.close(); }
 });
 
@@ -207,7 +231,7 @@ test('ab say push dedupe: with no sha in one text, the same PR and recorded head
     withAsks(db, []);
     const feed = (sha: string) => db.prepare("INSERT OR REPLACE INTO ui_feed (key, json, updated_at) VALUES ('feed', ?, 'T')").run(JSON.stringify({ mine: [{ repo_full: 'ROWSHR/rows-backend', number: 2361, head_sha: sha }] }));
     feed('b63068f0' + '0'.repeat(32));
-    sayAt(db, BLK_2361, TXT_4429, '2026-12-28T15:10:00.000Z');
+    sayAt(db, BLK_2361, TXT_4428, '2026-12-28T15:10:00.000Z');
     const dup = sayAt(db, 'claude:e230d587-0000', 'Merged dev into https://github.com/ROWSHR/rows-backend/pull/2361, pushed and watching CI.', '2026-12-28T15:10:10.000Z');
     assert.equal(dup.channel === 'activity' && dup.reason, 'duplicate');
     feed('d'.repeat(40));

@@ -193,11 +193,13 @@ function repeatedStatement(db: DatabaseSync, s: { bot: string; itemKey: string |
 
 // Engineer closes a dev-merge push twice, once on the conflict blocker (blk:...:conflict) and once on the Claude Code completion (claude:<id>),
 // seconds apart: #2024 activities 4584/4585 (same text), #2361 4428/4429 (different wording). Only a statement about a dev merge or conflict
-// resolution that names a push counts; "CI is green ... after the dev merge" is a later, different statement.
+// resolution that names a push counts. A CI-result statement ("[#2750] CI is green at 886e78a after the dev merge.", activity 4590; "CI is green on
+// [#2361] at b63068f", 4439) is a later, different statement. A push statement that adds "Pint, PHPStan and the affected tests passed" (4584) or
+// "local CI passed, pushed" (4428, 4470) is still a push statement, so only a text that leads with the CI outcome is excluded.
 const PUSH_MERGE = /\bmerg(?:e|ed|ing)\b|\bconflicts?\b/i;
 const PUSHED = /\bpush(?:ed|ing)?\b/i;
-const CI_GREEN = /\b(?:ci|checks?|tests?)\b[^.;\n]{0,40}\b(?:green|pass(?:es|ed|ing)?)\b|\ball green\b/i;
-const isPushNotice = (t: string): boolean => PUSH_MERGE.test(t) && (PUSHED.test(t) || !!pushedSha(t)) && !CI_GREEN.test(t);
+const CI_RESULT = /^\s*(?:\[[^\]]*\](?:\([^)]*\))?[\s:,-]*)?(?:(?:the\s+)?(?:ci|checks?|all checks)\b[^.;\n]{0,30}?\b(?:green|red|pass(?:es|ed|ing)?|fail(?:s|ed|ing)?)\b|all green\b|pr\s+\S+\s+(?:ci\s+)?is\s+(?:green|red)\b)/i;
+const isPushNotice = (t: string): boolean => PUSH_MERGE.test(t) && (PUSHED.test(t) || !!pushedSha(t)) && !CI_RESULT.test(t);
 /** The commit a push statement names: the sha right after "pushed", else one in parentheses ("into #2361 (b63068f0)"), else null. */
 function pushedSha(t: string): string | null {
   const m = /\bpushed\s+`?([0-9a-f]{7,40})\b/i.exec(t) ?? /\(`?([0-9a-f]{7,40})`?\)/i.exec(t);
@@ -208,8 +210,10 @@ const sameSha = (a: string, b: string): boolean => a.startsWith(b) || b.startsWi
 
 /**
  * The id of this bot's earlier line, from the last SAY_DEDUPE_MS, about the same dev-merge / conflict push on the same PR (by number when one
- * side has no repo), or null. Both texts must be push statements (merge or conflict, a push, not a CI-green line); the same push is the same
- * pushed sha (prefix match), or, when either text names none, the same recorded head. A wake on the PR since the first line keeps the new one.
+ * side has no repo), or null. Both texts must be push statements (merge or conflict, a push, not a CI-result line); the same push is the same
+ * pushed sha (prefix match), or, when either text names none, the same recorded head. Unlike repeatedStatement, a wake does not keep the new
+ * line: the wakes behind both says (conflict, Claude Code completion) came before the first one, a re-wake retry can bump woken_at in the
+ * seconds between them, and a second report of the same pushed commit carries no new fact either way.
  */
 function repeatedPush(db: DatabaseSync, s: { bot: string; itemKey: string | null; pr: string | null; head: string | null; text: string; at: string }): number | null {
   if (!isPushNotice(s.text)) return null;
@@ -226,10 +230,7 @@ function repeatedPush(db: DatabaseSync, s: { bot: string; itemKey: string | null
     const rSha = pushedSha(t);
     const head = s.head ?? (r.pr ? feedHeadOf(db, `ROWSHR/${r.pr.split('#')[0]}`, Number(num)) : null);
     const same = sha && rSha ? sameSha(sha, rSha) : !!head && !!r.head && sameSha(head.toLowerCase(), r.head.toLowerCase());
-    if (!same) continue;
-    const pr = s.pr ?? r.pr;
-    const woken = db.prepare('SELECT 1 FROM wake_targets WHERE lower(bot) = lower(?) AND (item_key = ? OR pr = ?) AND woken_at > ? LIMIT 1').get(s.bot, s.itemKey ?? '', pr ?? '', r.at);
-    return woken ? null : r.id;
+    if (same) return r.id;
   }
   return null;
 }

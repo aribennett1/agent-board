@@ -303,8 +303,8 @@ test('a prc:rows-backend#2361:<id> waiting close is recognized', async () => {
 // Dec 29 2026, #2361 (bot_wake_log 3448): Engineer had closed Cally's (zedatrix) repeat notes 5075184728 and 5075184736 with `ab say`
 // (activities 4402/4403, head 8f00033, CHANGES_REQUESTED). At head 71fd66e she posted six more repeats worded as "is ethan's call, not ours ...
 // this thread stays open until he rules on it": two as replies in those parked threads, four in sibling threads. All six woke Engineer.
-// Replayed on board rows directly. The sibling threads' paths are not known here, so they sit on other files (the PR-wide rule must cover
-// them either way); 5080921527 is its quoted text without the elided parts.
+// Replayed on board rows directly, on the comments' real paths (all six are on the two migration files); 5080921527 is its quoted text
+// without the elided parts. A seventh, synthetic repeat on app/Models/Employee.php checks that the PR-wide rule covers another file too.
 const M1 = 'database/migrations/2026_12_19_120000_store_policy_and_setting_durations_in_seconds.php';
 const M2 = 'database/migrations/2026_12_19_120100_store_person_standard_hours_in_seconds.php';
 const HEAD_OLD = '8f00033';
@@ -342,14 +342,19 @@ test("isRepeatWaitingSnippet: \"is ethan's call, not ours ... stays open until h
 test('#2361 replay: the six Dec 29 repeats at head 71fd66e are all suppressed by the 4402/4403 waiting closes', () => {
   const { check } = replay2361();
   const six: [string, string, string, string[]][] = [
-    ['5080921527', THANKS, 'app/Models/StandardHours.php', ['5057487185', '5080921527']],
-    ['5080931782', SAME_AS, 'app/Models/StandardHours.php', ['5057487192', '5080931782']],
-    ['5080932529', SAME_AS, 'app/Policies/LunchbreakPolicy.php', ['5064621817', '5080932529']],
-    ['5080933116', SAME_AS, 'app/Policies/LunchbreakPolicy.php', ['5064621822', '5080933116']],
+    ['5080921527', THANKS, M1, ['5057487185', '5080921527']],
+    ['5080931782', SAME_AS, M2, ['5057487192', '5080931782']],
+    ['5080932529', SAME_AS, M1, ['5064621817', '5080932529']],
+    ['5080933116', SAME_AS, M2, ['5064621822', '5080933116']],
     ['5080933690', SAME_AS, M1, ['5075184728', '5080933690']],
     ['5080935611', SAME_AS, M2, ['5075184736', '5080935611']],
   ];
   for (const [id, body, path, thread] of six) assert.equal(check(body, path, thread), 'thread_waiting', id);
+});
+
+test('#2361 replay: the same repeat on a file with no waiting close (app/Models/Employee.php) is suppressed by the PR-wide rule', () => {
+  const { check } = replay2361();
+  assert.equal(check(SAME_AS, 'app/Models/Employee.php', ['5090000010']), 'thread_waiting');
 });
 
 test('#2361 replay: new findings, a different waited-on person and Ethan himself still wake', () => {
@@ -357,6 +362,6 @@ test('#2361 replay: new findings, a different waited-on person and Ethan himself
   assert.equal(check(NEW_5081003680, M1, ['5081003680']), null, '5081003680 in a fresh thread');
   assert.equal(check(NEW_5081003680, M1, ['5075184728', '5081003680']), null, '5081003680 in a parked thread after the head moved');
   assert.equal(check('the new seeder writes minutes into standard_hours_seconds.', 'database/seeders/HoursSeeder.php', ['5090000001']), null, 'a new finding on another file');
-  assert.equal(check("dropping the column here is zach's call, not ours. so this thread stays open until he rules on it", 'app/Models/StandardHours.php', ['5090000002']), null, 'a repeat waiting on someone else');
+  assert.equal(check("dropping the column here is zach's call, not ours. so this thread stays open until he rules on it", 'app/Models/Employee.php', ['5090000002']), null, 'a repeat waiting on someone else');
   assert.equal(check('Ruling: drop the old columns in a follow-up deploy.', M1, ['5075184728', '5090000003'], 'ethan'), null, 'Ethan ruling');
 });
