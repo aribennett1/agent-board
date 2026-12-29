@@ -28,7 +28,7 @@ const thread = (comments: Json[], o: Json = {}) => ({ isResolved: false, isOutda
 const prOf = (threads: Json[]) => ({ reviewThreads: { nodes: threads } });
 
 const board = (db: Db): Json[] => { const r = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json | undefined; return r ? JSON.parse(r.json).decisions ?? [] : []; };
-const card = (db: Db, id: string) => board(db).find((d) => d.id === id);
+const card = (db: Db, id: string): Json => { const d = board(db).find((x) => x.id === id); assert.ok(d, `card ${id} is on the board`); return d; };
 const putBoard = (db: Db, decisions: Json[]) => db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, ?) ON CONFLICT(key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at")
   .run(JSON.stringify({ decisions }), new Date().toISOString() + Math.random());
 /** The pr_watch_seen row pr-watch stored when it woke Engineer about the comment (sent long before this pass). */
@@ -36,7 +36,7 @@ const seen = (db: Db, n: number, id: string, author: string, o: { sentAt?: strin
   db.prepare("INSERT INTO pr_watch_seen (pr, kind, ext_id, author, url, snippet, first_seen, sent_at, delivery, detail) VALUES (?, 'review_comment', ?, ?, ?, 'x', '2026-12-20T00:00:00.000Z', ?, 'sent', ?)")
     .run(`rows-backend#${n}`, cUrl(n, id), author, cUrl(n, id), o.sentAt === undefined ? '2026-12-26T18:00:00.000Z' : o.sentAt, JSON.stringify({ body: true, ...(o.detail ?? {}) }));
 /** Engineer's handling placeholder, as ensurePlaceholder writes it. */
-const placeholder = (n: number, id: string, o: Json = {}) => ({ id: `engineer-prc-${n}-${id}`, kind: 'statement', raised_by: 'Engineer', group: `rows-backend#${n}`, card_ref: prUrl(n),
+const placeholder = (n: number, id: string, o: Json = {}): Json => ({ id: `engineer-prc-${n}-${id}`, kind: 'statement', raised_by: 'Engineer', group: `rows-backend#${n}`, card_ref: prUrl(n),
   title: `New comment from zedatrix on #${n}`, context: `zedatrix wrote:\n\n"x"\n\n[the comment on GitHub](${cUrl(n, id)})`, question: `Engineer is handling a new note on #${n}. Nothing is needed from you yet.`, ...o });
 
 test('#2361: an unanswered statement placeholder for an unresolved Cally thread is reopened as an open Home card, once; the console names it', () => {
