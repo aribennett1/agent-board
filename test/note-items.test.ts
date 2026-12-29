@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { itemKey, itemState, splitNoteBody, type NotePart } from '../ui/src/noteItems.ts';
+import { itemKey, itemState, noteItemId, noteSpans, replaceNoteItem, splitNoteBody, type NotePart } from '../ui/src/noteItems.ts';
 
 // Splitting a Notes-tab note into sub-cards (GB-335) and the stable item key its flag/collapse state is saved under.
 // Fixtures are synthetic, shaped like the weekly pods prep notes: no real ticket, person or PR data.
@@ -69,6 +69,64 @@ test('header: the bold title when the first line starts with one (the rest goes 
   const [a, b] = items(splitNoteBody('- **Title:** rest of line\n  - sub\n- plain `code` line'));
   assert.deepEqual([a.header, a.body], ['**Title:**', 'rest of line\n- sub']);
   assert.deepEqual([b.header, b.body], ['plain `code` line', '']);
+});
+
+// Per-bullet ids and per-bullet editing (GB-335 follow-up, Eric Dec 29 2026).
+
+const join = (body: string) => noteSpans(body).map((s) => s.src + s.sep).join('');
+
+test('noteSpans is lossless: joining every span gives the body back byte for byte', () => {
+  const bodies = [
+    PODS,
+    `${PODS}\n\nTrailing.\n`,
+    'Intro\r\n\r\n- a\r\n  - b\r\n\r\n\r\n- c\r\nAfter\n\n# H\n',
+    '- One\n  ```\n- not an item\n  ```\n- Two\n\nTrailing paragraph.\n\n## Heading',
+    '\n\n- leading blanks\n   \n\t\n- trailing spaces   \n',
+    'Just text, no list.',
+    '',
+  ];
+  for (const body of bodies) assert.equal(join(body), body, JSON.stringify(body));
+});
+
+test('an item span holds the marker line and nested lines only; blank lines after it are its separator', () => {
+  const spans = noteSpans(PODS);
+  assert.deepEqual(spans.map((s) => s.kind), ['text', 'item', 'item']);
+  assert.equal(spans[1].src, PODS.split('\n').slice(2, 6).join('\n'));
+  assert.equal(spans[1].sep, '\n');
+  const gap = noteSpans('- a\n  x\n\n\n- b');
+  assert.deepEqual([gap[0].src, gap[0].sep], ['- a\n  x', '\n\n\n']);
+  // splitNoteBody's item source is the same text, and its keys are the spans' keys.
+  assert.deepEqual(items(splitNoteBody(PODS)).map((i) => [i.key, i.source]), spans.filter((s) => s.kind === 'item').map((s) => [s.key, s.src]));
+});
+
+test('replacing one bullet leaves every other byte of the body as it was', () => {
+  const body = `${PODS}\n\nClosing paragraph.\n\n- **Third**\n  - Links: ROWS-1`;
+  for (const it of items(splitNoteBody(body))) {
+    assert.equal(replaceNoteItem(body, it.key, it.source)!.body, body, 'the same text back is the same body');
+    const r = replaceNoteItem(body, it.key, '- **Replaced**\n  - new line')!;
+    const at = body.indexOf(it.source);
+    assert.equal(r.body, body.slice(0, at) + '- **Replaced**\n  - new line' + body.slice(at + it.source.length));
+    assert.equal(join(r.body), r.body);
+  }
+});
+
+test('replaceNoteItem: trims the edit, restores a lost marker, refuses blank text or an unknown key, reports the new key', () => {
+  const body = '1. **A**\n   - Links: ROWS-1\n2. **B**';
+  assert.equal(replaceNoteItem(body, 'ROWS-1', '\n\n**A2**\n   - Links: ROWS-1  \n\n')!.body, '1. **A2**\n   - Links: ROWS-1\n2. **B**');
+  assert.equal(replaceNoteItem(body, 'ROWS-1', '   - A3')!.body, '1. - A3\n2. **B**', 'an indented line is not top level: the marker goes back');
+  assert.equal(replaceNoteItem(body, 'ROWS-1', ' \n\t'), null);
+  assert.equal(replaceNoteItem(body, 'nope', '- x'), null);
+  assert.equal(replaceNoteItem(body, 'ROWS-1', '1. **A**\n   - Links: ROWS-7')!.key, 'ROWS-7');
+  const hashKey = items(splitNoteBody(body))[1].key;
+  assert.equal(replaceNoteItem(body, hashKey, '2. **B**\n   more')!.key, hashKey, 'same header, same hash key');
+});
+
+test('noteItemId: note id and item key, unique within a note, stable across re-posts', () => {
+  const ids = items(splitNoteBody(PODS)).map((i) => noteItemId('grok-pods-2026-12-29-employees', i.key));
+  assert.deepEqual(ids, ['grok-pods-2026-12-29-employees ROWS-9810', 'grok-pods-2026-12-29-employees ROWS-9229']);
+  const dupes = items(splitNoteBody('- **A**\n- **A**\n- **A**')).map((i) => noteItemId('n', i.key));
+  assert.equal(new Set(dupes).size, 3);
+  assert.deepEqual(items(splitNoteBody(PODS.replace('one paying company', 'a single paying company'))).map((i) => noteItemId('n', i.key)), items(splitNoteBody(PODS)).map((i) => noteItemId('n', i.key)));
 });
 
 test('itemState defaults to expanded, not flagged', () => {

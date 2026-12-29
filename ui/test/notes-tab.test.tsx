@@ -116,8 +116,11 @@ describe("NotesTab", () => {
     expect(screen.getByText("No notes.")).toBeTruthy();
   });
 
+  // A note without a top-level list keeps the whole-note Edit (one with bullets is edited per bullet, below).
+  const plainNote = (id: string) => note(id, { body: "First topic: waiting on the vendor.", bot_body: "First topic: waiting on the vendor." });
+
   it("Edit then Save sends his text and marks the note edited; Cancel changes nothing", async () => {
-    render(<NotesTab notes={[note("grok-a")]} now={now} />);
+    render(<NotesTab notes={[plainNote("grok-a")]} now={now} />);
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     const box = screen.getByLabelText("Edit note Prep notes grok-a") as HTMLTextAreaElement;
     expect(box.value).toContain("First topic");
@@ -133,7 +136,7 @@ describe("NotesTab", () => {
 
   it("a failed Save keeps his text in the box and says so", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 500 })));
-    render(<NotesTab notes={[note("grok-a")]} now={now} />);
+    render(<NotesTab notes={[plainNote("grok-a")]} now={now} />);
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     fireEvent.change(screen.getByLabelText("Edit note Prep notes grok-a"), { target: { value: "- Mine." } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
@@ -150,7 +153,8 @@ describe("NotesTab", () => {
     fireEvent.click(within(gone).getByRole("button", { name: "Restore" }));
     await waitFor(() => expect(screen.queryByText(/Dismissed \(/)).toBeNull());
     expect(calls[1]).toEqual({ url: "/__ab/notes/restore", body: { id: "grok-a" } });
-    expect(screen.getByRole("button", { name: "Edit" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Dismiss" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Edit First topic: waiting on the vendor." })).toBeTruthy();
   });
 
   it("an edited note whose bot posted again shows his text and offers the bot's newer version", async () => {
@@ -265,10 +269,122 @@ describe("NotesTab sub-cards (GB-335)", () => {
     expect(subcards()[0].classList.contains("flagged")).toBe(false);
   });
 
-  it("edit mode shows the raw text, not sub-cards", () => {
+});
+
+describe("NotesTab per-bullet ids and edit (GB-335 follow-up)", () => {
+  const PODS = [
+    "Updated Dec 29. Two tickets.",
+    "",
+    "- **Hourly pay rule**",
+    "  - Related: [ROWS-9506](https://x/9506).",
+    "  - Links: [ROWS-9810](https://x/9810) · [PR #1](https://x/pr/1)",
+    "",
+    "- **Withholding dates**",
+    "  - Still open.",
+    "  - Links: [ROWS-9229](https://x/9229)",
+    "",
+    "Closing paragraph.",
+  ].join("\n");
+  const FIRST = PODS.split("\n").slice(2, 5).join("\n");
+  const pods = (extra: Partial<PageNote> = {}) => note("grok-pods", { body: PODS, bot_body: PODS, ...extra });
+  const subcards = () => [...document.querySelectorAll<HTMLElement>(".note-item")];
+  const idOf = (el: Element) => el.querySelector<HTMLElement>(".note-item-head .card-id")?.dataset.cardId;
+  const head = () => document.querySelector<HTMLElement>('[data-note-id="grok-pods"] .card-shell-head')!;
+  let writeText: ReturnType<typeof vi.fn>;
+  beforeEach(() => {
+    writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+  });
+  afterEach(() => Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true }));
+
+  it("each sub-card shows its own copyable id (note id + item key); the note header keeps the note's id", () => {
     render(<NotesTab notes={[pods()]} now={now} />);
-    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
-    expect(subcards()).toHaveLength(0);
-    expect((screen.getByLabelText("Edit note Prep notes grok-pods") as HTMLTextAreaElement).value).toBe(PODS);
+    const ids = subcards().map(idOf);
+    expect(ids).toEqual(["grok-pods ROWS-9810", "grok-pods ROWS-9229"]);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect([...head().querySelectorAll<HTMLElement>(".card-id")].map((e) => e.dataset.cardId)).toEqual(["grok-pods"]);
+    // The same CardIdCopy markup: id text and copy button.
+    const first = subcards()[0];
+    expect(first.querySelector(".card-id-text")?.textContent).toBe("grok-pods ROWS-9810");
+    expect(within(first).getByRole("button", { name: "Copy card ID grok-pods ROWS-9810" })).toBeTruthy();
+  });
+
+  it("clicking the id or its copy button copies it and never collapses the sub-card", async () => {
+    render(<NotesTab notes={[pods()]} now={now} />);
+    const [first] = subcards();
+    fireEvent.click(first.querySelector(".card-id-text")!);
+    fireEvent.click(within(first).getByRole("button", { name: "Copy card ID grok-pods ROWS-9810" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("grok-pods ROWS-9810"));
+    expect(first.classList.contains("collapsed")).toBe(false);
+    expect(first.querySelector(".note-item-body")).not.toBeNull();
+    expect(calls).toHaveLength(0);
+  });
+
+  it("a note with sub-cards has no whole-note Edit (Dismiss stays); a note without a list keeps it", () => {
+    render(<NotesTab notes={[pods(), note("grok-plain", { body: "Just text.", bot_body: "Just text." })]} now={now} />);
+    const podsHead = head();
+    expect(within(podsHead).queryByRole("button", { name: "Edit" })).toBeNull();
+    expect(within(podsHead).getByRole("button", { name: "Dismiss" })).toBeTruthy();
+    const plainHead = document.querySelector<HTMLElement>('[data-note-id="grok-plain"] .card-shell-head')!;
+    expect(within(plainHead).getByRole("button", { name: "Edit" })).toBeTruthy();
+    expect(subcards().map((c) => within(c).getAllByRole("button", { name: /^Edit / }).length)).toEqual([1, 1]);
+  });
+
+  it("a bullet's Edit opens an editor on that bullet only, prefilled with its markdown; Cancel discards", () => {
+    render(<NotesTab notes={[pods()]} now={now} />);
+    const [first, second] = subcards();
+    fireEvent.click(within(first).getByRole("button", { name: "Edit Hourly pay rule" }));
+    const box = screen.getByLabelText("Edit bullet Hourly pay rule") as HTMLTextAreaElement;
+    expect(box.value).toBe(FIRST);
+    expect(first.contains(box)).toBe(true);
+    expect(document.querySelectorAll("textarea")).toHaveLength(1);
+    expect(second.querySelector(".note-item-body")).not.toBeNull();
+    expect(first.classList.contains("collapsed")).toBe(false); // the Edit click did not fold it
+    fireEvent.change(box, { target: { value: "- **Changed**" } });
+    fireEvent.click(within(first).getByRole("button", { name: "Cancel" }));
+    expect(document.querySelector("textarea")).toBeNull();
+    expect(calls).toHaveLength(0);
+    expect(first.querySelector(".note-item-title")?.textContent).toBe("Hourly pay rule");
+  });
+
+  it("Save replaces only that bullet; the rest of the body is byte for byte the same", async () => {
+    render(<NotesTab notes={[pods()]} now={now} />);
+    fireEvent.click(within(subcards()[0]).getByRole("button", { name: "Edit Hourly pay rule" }));
+    const mine = "- **Hourly pay rule, revised**\n  - Mine now.\n  - Links: [ROWS-9810](https://x/9810)";
+    fireEvent.change(screen.getByLabelText("Edit bullet Hourly pay rule"), { target: { value: `${mine}\n\n` } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.getByText("Edited by you")).toBeTruthy());
+    expect(calls).toEqual([{ url: "/__ab/notes/edit", body: { id: "grok-pods", body: PODS.replace(FIRST, mine) } }]);
+    expect(subcards().map((c) => c.querySelector(".note-item-title")!.textContent)).toEqual(["Hourly pay rule, revised", "Withholding dates"]);
+    expect(document.querySelector("textarea")).toBeNull();
+  });
+
+  it("a blank bullet cannot be saved; a lost marker is put back", async () => {
+    render(<NotesTab notes={[pods()]} now={now} />);
+    fireEvent.click(within(subcards()[1]).getByRole("button", { name: "Edit Withholding dates" }));
+    const box = screen.getByLabelText("Edit bullet Withholding dates");
+    fireEvent.change(box, { target: { value: "   \n" } });
+    expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(box, { target: { value: "**Withholding dates**\n  - Closed.\n  - Links: [ROWS-9229](https://x/9229)" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0].body.body).toBe(PODS.replace("  - Still open.", "  - Closed."));
+  });
+
+  it("an edit that moves the bullet to a new key carries its flag and collapse over; unchanged keys keep theirs", async () => {
+    const items = { "grok-pods": { "ROWS-9229": { flagged: true, collapsed: false }, "ROWS-9810": { flagged: true, collapsed: true } } };
+    render(<NotesTab notes={[pods()]} items={items} now={now} />);
+    fireEvent.click(within(subcards()[1]).getByRole("button", { name: "Edit Withholding dates" }));
+    const edited = "- **Withholding dates**\n  - Still open.\n  - Links: [ROWS-9300](https://x/9300)";
+    fireEvent.change(screen.getByLabelText("Edit bullet Withholding dates"), { target: { value: edited } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[0].url).toBe("/__ab/notes/edit");
+    expect(calls[1]).toEqual({ url: "/__ab/notes/item", body: { id: "grok-pods", key: "ROWS-9300", flagged: true, collapsed: false } });
+    const [a, b] = subcards();
+    expect([a.dataset.itemKey, b.dataset.itemKey]).toEqual(["ROWS-9810", "ROWS-9300"]);
+    expect(a.classList.contains("collapsed")).toBe(true);
+    expect(b.classList.contains("flagged")).toBe(true);
+    expect(idOf(b)).toBe("grok-pods ROWS-9300");
   });
 });

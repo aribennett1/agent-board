@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import type { PageNote } from "./data/types";
 import { activeNotes } from "./pageNote";
-import { itemState, splitNoteBody, type NoteItem, type NoteItemState, type NoteItemsState } from "./noteItems";
+import { itemState, noteItemId, replaceNoteItem, splitNoteBody, type NoteItem, type NoteItemState, type NoteItemsState, type NotePart } from "./noteItems";
+import { CardIdCopy } from "./CardIdCopy";
 import { CardShell } from "./CardShell";
 import { CollapseChevron } from "./collapse";
 import { DraftEditor } from "./DraftEditor";
@@ -17,6 +18,9 @@ import { botPillClass, isBoardBot } from "./raisedBy";
 // the bot's newer version is offered under it ("Use <bot>'s version") instead of replacing his text.
 // A body with a top-level list reads as sub-cards, one per bullet (noteItems.ts): each collapses and can be flagged important.
 // That state is saved on the server (POST /__ab/notes/item, ui_page_note_items) and comes back as the board's note_items.
+// Each sub-card shows its own copyable id ("<note id> <item key>") and its own Edit, which edits just that bullet's markdown and
+// saves the whole body through the same note edit (Eric, Dec 29 2026). Such a note has no whole-note Edit; a note without a
+// top-level list keeps it.
 
 export const NOTES_PATH = "/__ab/notes";
 
@@ -36,16 +40,21 @@ const pill = (bot: string) => (isBoardBot(bot) ? <span className={botPillClass(b
 
 const plain = (md: string) => md.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/\*\*|__|`/g, "").trim();
 
-// One bullet of a note as a sub-card: the header row (chevron, title, flag) folds the body; the flag never does.
-function NoteItemCard({ noteId, item, state, onSet }: { noteId: string; item: NoteItem; state: NoteItemState; onSet: (keys: string[], patch: ItemPatch) => void }) {
+// What a sub-card's editor needs from its note: which bullet is open, and how to save or close it.
+type ItemEdit = { open: string | null; busy: boolean; error: string | null; canEdit: boolean; onOpen: (key: string) => void; onSave: (item: NoteItem, text: string) => void; onClose: () => void };
+
+// One bullet of a note as a sub-card: the header row (chevron, title, id, Edit, flag) folds the body; the id, Edit and flag never do.
+// Edit swaps the body for an editor on just this bullet's markdown.
+function NoteItemCard({ noteId, item, state, onSet, edit }: { noteId: string; item: NoteItem; state: NoteItemState; onSet: (keys: string[], patch: ItemPatch) => void; edit: ItemEdit }) {
   const { flagged, collapsed } = state;
   const toggle = () => onSet([item.key], { collapsed: !collapsed });
+  const editing = edit.open === item.key;
   return (
     <section className={`note-item${flagged ? " flagged" : ""}${collapsed ? " collapsed" : ""}`} data-item-key={item.key}>
       <div
         className="note-item-head"
         onClick={(e) => {
-          // The chevron and the flag handle their own clicks; a link in the title opens the link.
+          // The chevron, Edit and the flag handle their own clicks (the id stops its own); a link in the title opens the link.
           if (!(e.target as Element).closest("button, a")) toggle();
         }}
       >
@@ -53,6 +62,12 @@ function NoteItemCard({ noteId, item, state, onSet }: { noteId: string; item: No
         <span className="note-item-title">
           <RichText text={item.header} k={`ni-${noteId}-${item.key}`} className="md md-frag" />
         </span>
+        <CardIdCopy id={noteItemId(noteId, item.key)} />
+        {edit.canEdit && !editing && (
+          <button type="button" className="btn small" disabled={edit.busy} aria-label={`Edit ${plain(item.header)}`} onClick={() => edit.onOpen(item.key)}>
+            Edit
+          </button>
+        )}
         <button
           type="button"
           className={`note-flag${flagged ? " on" : ""}`}
@@ -69,15 +84,32 @@ function NoteItemCard({ noteId, item, state, onSet }: { noteId: string; item: No
           </svg>
         </button>
       </div>
-      {!collapsed && item.body && <Markdown text={item.body} className="md note-body note-item-body" />}
+      {editing ? (
+        <div className="note-item-edit">
+          <DraftEditor
+            id={`note-item-edit-${noteId}-${item.key}`}
+            draft={item.source}
+            label="Bullet text (markdown)"
+            ariaLabel={`Edit bullet ${plain(item.header)}`}
+            sendLabel="Save"
+            declineLabel="Cancel"
+            rows={Math.min(14, Math.max(4, item.source.split("\n").length + 1))}
+            busy={edit.busy}
+            error={edit.error}
+            onSend={(text) => edit.onSave(item, text)}
+            onDecline={edit.onClose}
+          />
+        </div>
+      ) : (
+        !collapsed && item.body && <Markdown text={item.body} className="md note-body note-item-body" />
+      )}
     </section>
   );
 }
 
 // A note's body: as today when it has no top-level list; otherwise text runs as markdown and each bullet as a sub-card,
 // with quiet Expand all / Collapse all at the top.
-function NoteBody({ note, items, onSet }: { note: PageNote; items: NoteItemsState | undefined; onSet: (keys: string[], patch: ItemPatch) => void }) {
-  const parts = useMemo(() => splitNoteBody(note.body), [note.body]);
+function NoteBody({ note, parts, items, onSet, edit }: { note: PageNote; parts: NotePart[]; items: NoteItemsState | undefined; onSet: (keys: string[], patch: ItemPatch) => void; edit: ItemEdit }) {
   const keys = parts.flatMap((p) => (p.kind === "item" ? [p.item.key] : []));
   if (keys.length === 0) return <Markdown text={note.body} className="md note-body" />;
   const states = keys.map((k) => itemState(items, note.id, k));
@@ -95,7 +127,7 @@ function NoteBody({ note, items, onSet }: { note: PageNote; items: NoteItemsStat
         p.kind === "text" ? (
           <Markdown key={`t${i}`} text={p.text} className="md note-body" />
         ) : (
-          <NoteItemCard key={p.item.key} noteId={note.id} item={p.item} state={itemState(items, note.id, p.item.key)} onSet={onSet} />
+          <NoteItemCard key={p.item.key} noteId={note.id} item={p.item} state={itemState(items, note.id, p.item.key)} onSet={onSet} edit={edit} />
         ),
       )}
     </div>
@@ -116,22 +148,65 @@ function Note({
   onItems: (id: string, keys: string[], patch: ItemPatch) => void;
 }) {
   const [editing, setEditing] = useState(false);
+  // The bullet whose editor is open (its item key), if any.
+  const [editingItem, setEditingItem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const dismissed = note.cleared_at !== null;
   const newer = note.edited_at !== null && note.bot_body !== note.body;
+  const parts = useMemo(() => splitNoteBody(note.body), [note.body]);
+  // A note with bullets is edited one bullet at a time; the whole-note Edit is only for a note without any.
+  const hasItems = parts.some((p) => p.kind === "item");
 
-  // One request, then the screen follows at once (the board's next refresh sends the same state).
-  const run = async (action: Action, body: Record<string, string>, patch: Partial<PageNote>, fail: string) => {
+  // One request, then the screen follows at once (the board's next refresh sends the same state). True when it saved.
+  const run = async (action: Action, body: Record<string, string>, patch: Partial<PageNote>, fail: string): Promise<boolean> => {
     setBusy(true);
     setError(null);
     const ok = await send(action, { id: note.id, ...body });
     setBusy(false);
-    if (!ok) return setError(fail);
+    if (!ok) {
+      setError(fail);
+      return false;
+    }
     onChange(note.id, patch);
     setEditing(false);
+    setEditingItem(null);
+    return true;
   };
   const at = new Date().toISOString();
+  const saveBody = (text: string) => run("edit", { body: text }, { body: text, edited_at: text.trim() === note.bot_body ? null : at }, "Could not save. Your text is still here; try again.");
+
+  // One bullet's Save: the note body as shown with only that bullet's text swapped, through the same note edit. A blank bullet is
+  // refused here (Cancel keeps it); a first line that lost its "- " gets the bullet's marker back (replaceNoteItem). When the edit
+  // moved the bullet to a new key (its Links-line ticket changed), its flag and collapse state follow it.
+  const saveItem = async (item: NoteItem, text: string) => {
+    const next = replaceNoteItem(note.body, item.key, text);
+    if (!next) return setError("A bullet can't be blank. Cancel keeps it as it was.");
+    if (next.body === note.body) {
+      setEditingItem(null);
+      setError(null);
+      return;
+    }
+    const was = itemState(items, note.id, item.key);
+    if (!(await saveBody(next.body)) || next.key === item.key || (!was.flagged && !was.collapsed)) return;
+    onItems(note.id, [next.key], was);
+    if (!(await send("item", { id: note.id, key: next.key, ...was }))) setError("Saved, but could not keep that bullet's flag or collapse.");
+  };
+  const itemEdit: ItemEdit = {
+    open: editingItem,
+    busy,
+    error,
+    canEdit: !dismissed && !editing,
+    onOpen: (key) => {
+      setEditingItem(key);
+      setError(null);
+    },
+    onSave: (item, text) => void saveItem(item, text),
+    onClose: () => {
+      setEditingItem(null);
+      setError(null);
+    },
+  };
 
   // A sub-card's flag or collapse: on screen at once, then saved; put back if the save fails. Never a turn, never wakes anyone.
   const setItems = async (keys: string[], patch: ItemPatch) => {
@@ -143,7 +218,8 @@ function Note({
     setError("Could not save that change. Try again.");
   };
 
-  // Edit and Dismiss sit in the header row, so a long note never needs a scroll to reach them.
+  // Edit and Dismiss sit in the header row, so a long note never needs a scroll to reach them. A note with bullets has no
+  // whole-note Edit: each bullet has its own.
   const actions = editing ? null : (
     <span className="note-actions">
       {dismissed ? (
@@ -152,9 +228,11 @@ function Note({
         </button>
       ) : (
         <>
-          <button type="button" className="btn small" disabled={busy} onClick={() => setEditing(true)}>
-            Edit
-          </button>
+          {!hasItems && (
+            <button type="button" className="btn small" disabled={busy} onClick={() => setEditing(true)}>
+              Edit
+            </button>
+          )}
           <button type="button" className="btn small ghost" disabled={busy} onClick={() => void run("dismiss", {}, { cleared_at: at }, "Could not dismiss the note.")}>
             Dismiss
           </button>
@@ -196,7 +274,7 @@ function Note({
           rows={14}
           busy={busy}
           error={error}
-          onSend={(text) => void run("edit", { body: text }, { body: text, edited_at: text.trim() === note.bot_body ? null : at }, "Could not save. Your text is still here; try again.")}
+          onSend={(text) => void saveBody(text)}
           onDecline={() => {
             setEditing(false);
             setError(null);
@@ -204,7 +282,7 @@ function Note({
         />
       ) : (
         <>
-          <NoteBody note={note} items={items} onSet={(keys, patch) => void setItems(keys, patch)} />
+          <NoteBody note={note} parts={parts} items={items} onSet={(keys, patch) => void setItems(keys, patch)} edit={itemEdit} />
           {newer && (
             <details className="note-newer">
               <summary>
@@ -216,7 +294,7 @@ function Note({
               </button>
             </details>
           )}
-          {error && (
+          {error && !editingItem && (
             <p className="draft-error" role="alert">
               {error}
             </p>
