@@ -29,12 +29,15 @@
 //   Dec 14 2026 2:01 PM ET). The sweep also finds such taps that never posted (tappedPostOf) and posts them once, approved at the tap's own time.
 // - A card write (post-hold, posted, send-error) that finds the board busy is retried (src/ab-retry.ts), and the sweep posts every reply he approved at
 //   least 3 minutes ago that is neither posted nor held (unpostedApprovals), restoring his answer from the approval when it was never stored
-//   (GB-340: engineer-prc-2745-5090545589 lost both writes to the board lock, Dec 29 2026 3:22 PM ET, and never posted).
+//   (GB-340: engineer-prc-2745-5090545589 lost both writes to the board lock, Dec 29 2026 3:22 PM ET, and never posted). That sweep also adopts his
+//   reply posted by hand when it differs only by a longer or shorter abbreviation of the same commit sha (sameBodyModuloSha; Engineer posted it as
+//   comment 5091082305 with "Fixed in e2f8c351d7." at 4:00 PM ET), and never posts into a thread he already replied in after approving with other text:
+//   it writes one activity line per card saying the reply needs a look instead.
 
 import type { DatabaseSync } from 'node:sqlite';
 import { cardKindOf, countsFor, githubDraftOf, hiddenFromEric, noteOf, picksPost, threadAnswerOf, threadPostWords, threadQuestionById } from './card-lifecycle.ts';
 import { itemMessageKey } from './wake-kind.ts';
-import { classify, type GhRunner, OWNER, realGh, sameBody } from './review-auto-post.ts';
+import { classify, type GhRunner, normalizeBody, OWNER, realGh, sameBody } from './review-auto-post.ts';
 import { cardPr, hydrateRows } from './review-rows.ts';
 import { errText } from './gh.ts';
 import { holdMessage, onPrBranch, resolveFix } from './fix-claim.ts';
@@ -58,7 +61,34 @@ export type PostOutcome =
   | { ok: true; id: string; url: string; text: string; adopted: boolean; duplicate: boolean; card_id: string; resolve?: ResolveOutcome }
   | { ok: true; held: 'needs_sha' | 'not_on_branch' | 'retry' | 'returned'; card_id: string }
   | { ok: false; error: string }
-  | { ok: null; skipped: 'inflight' };
+  | { ok: null; skipped: 'inflight' }
+  /** Sweep only: Eric already replied in that thread after his approval with other text, so nothing is posted (the reply may be on GitHub already). */
+  | { ok: null; skipped: 'replied_by_hand'; url: string; card_id: string };
+
+/** A commit sha as written in a reply: 7 to 40 hex characters standing alone. */
+const SHA_RUN = /\b[0-9a-f]{7,40}\b/gi;
+
+/**
+ * The same comment text, ignoring whitespace, except that a commit sha may be written as a different-length abbreviation of the same commit
+ * (one a prefix of the other, both at least 7 hex characters). Engineer's hand-posted "Fixed in e2f8c351d7." is the board's "Fixed in e2f8c35."
+ * (engineer-prc-2745-5090545589, comment 5091082305, Dec 29 2026 4:00 PM ET). Takes the two bodies; returns whether they are the same reply.
+ *
+ * @example
+ * ```ts
+ * import { sameBodyModuloSha } from './github-post.ts'
+ * assert.equal(sameBodyModuloSha('Fixed in e2f8c351d7.\n', 'Fixed  in e2f8c35.'), true)
+ * assert.equal(sameBodyModuloSha('Fixed in e2f8c351d7.', 'Fixed in e2f8c36.'), false)
+ * assert.equal(sameBodyModuloSha('Fixed in e2f8c3.', 'Fixed in e2f8c35.'), false)
+ * ```
+ */
+export function sameBodyModuloSha(a: unknown, b: unknown): boolean {
+  const x = normalizeBody(a), y = normalizeBody(b);
+  if (x === y) return true;
+  const xs = x.match(SHA_RUN) ?? [], ys = y.match(SHA_RUN) ?? [];
+  if (!xs.length || xs.length !== ys.length) return false;
+  if (x.split(SHA_RUN).join('\u0000') !== y.split(SHA_RUN).join('\u0000')) return false;
+  return xs.every((s, i) => { const p = s.toLowerCase(), q = ys[i].toLowerCase(); return p.startsWith(q) || q.startsWith(p); });
+}
 
 export type GithubSendDeps = {
   db: DatabaseSync;
@@ -226,6 +256,13 @@ function postAnswer(d: Json): boolean {
 const saidAfter = (b: Json, d: Json, at: string): boolean =>
   ((b.asks ?? []) as Json[]).some((a) => (a?.item_key === 'decision:' + d.id || String(a?.ref ?? '').startsWith(d.id + ':') || a?.reply_to === d.id) && String(a.at) > at);
 
+/**
+ * The board's GitHub poster for github_post cards and thread questions with post_text, built on `deps` (db, ab runner, gh, wake, clock).
+ * Returns { target, post, sweep, declinesQuietly }: target reads a Post payload into { cardId, text }; post(cardId, text, { wake, sweep }) posts or adopts
+ * once and returns a PostOutcome (posted, held, refused, or skipped: 'inflight' for a concurrent tap, 'replied_by_hand' with the url of his own later
+ * reply when the unposted-approvals sweep finds the thread already answered with other text); sweep() is the 60 s retry/catch-up pass and returns how many posted.
+ * @no-example needs a board database, an ab runner and a gh runner; exercised end to end in test/github-post.test.ts
+ */
 export function makeGithubSend(deps: GithubSendDeps) {
   const gh = deps.gh ?? realGh;
   const inflight = new Set<string>();
@@ -274,7 +311,7 @@ export function makeGithubSend(deps: GithubSendDeps) {
   }
 
   /** Posts the answer's text for a Post on a github_post card. Never throws. */
-  async function post(cardId: string, text: string, o: { wake?: boolean } = {}): Promise<PostOutcome> {
+  async function post(cardId: string, text: string, o: { wake?: boolean; sweep?: boolean } = {}): Promise<PostOutcome> {
     if (inflight.has(cardId)) return { ok: null, skipped: 'inflight' };
     inflight.add(cardId);
     try {
@@ -313,7 +350,16 @@ export function makeGithubSend(deps: GithubSendDeps) {
         const list = dest.replyTo ? `${base}/pulls/${dest.pr}/comments?per_page=100` : `${base}/issues/${dest.pr}/comments?per_page=100`;
         const listed = flatten(await gh(['api', '--paginate', '--slurp', list]));
         const threads = dest.replyTo ? threadIds(listed, dest.replyTo) : [];
-        const existing = listed.find((x) => x.user?.login === login && sameBody(x.body, body) && (!dest.replyTo || threads.includes(String(x.in_reply_to_id))));
+        const mine = listed.filter((x) => x.user?.login === login && (!dest.replyTo || threads.includes(String(x.in_reply_to_id))));
+        let existing = mine.find((x) => sameBody(x.body, body));
+        // The unposted-approvals sweep (GB-340) also adopts his reply posted by hand with a longer or shorter sha, and never adds a second reply of his
+        // to a thread he already answered after approving: that one may be the approved reply reworded, so it is left for a look.
+        if (!existing && o.sweep) {
+          existing = mine.find((x) => sameBodyModuloSha(x.body, body));
+          const since = Date.parse(appr.approved_at);
+          const later = !existing && dest.replyTo ? mine.find((x) => !(Date.parse(String(x.created_at ?? '')) < since)) : undefined;
+          if (later) return { ok: null, skipped: 'replied_by_hand', url: String(later.html_url ?? ''), card_id: cardId };
+        }
         let id: string, url: string, adopted = false;
         if (existing) {
           id = String(existing.id); url = String(existing.html_url); adopted = true;
@@ -432,6 +478,8 @@ export function makeGithubSend(deps: GithubSendDeps) {
    * whose card is on the board, not posted, not held, not declined and not re-raised since: his answer is restored from the approval when the card has
    * none (and he said nothing on it since), then it goes through post() exactly as his tap did (posted, or held for its commit with one wake).
    * A card whose stored answer is not a Post (a thumbs-up, a decline) is left alone. Idempotent: posted or held cards drop out.
+   * His reply already in the thread that matches but for a sha abbreviation is adopted (recorded posted, approval delivered); any other reply of his
+   * in that thread since the approval means nothing is posted and one activity line per card asks for a look.
    */
   async function unpostedApprovals(b: Json): Promise<number> {
     const t = now().getTime();
@@ -455,8 +503,15 @@ export function makeGithubSend(deps: GithubSendDeps) {
           continue;
         }
       }
-      const out = await post(d.id, row.text, { wake: !sweepWoke.has(d.id) });
+      const out = await post(d.id, row.text, { wake: !sweepWoke.has(d.id), sweep: true });
       sweepWoke.add(d.id);
+      if (out.ok === null && out.skipped === 'replied_by_hand') {
+        if (!stuckLogged.has(d.id)) {
+          stuckLogged.add(d.id);
+          recordActivity(deps.db, { kind: 'post_stuck', category: 'internal', bot: 'Grok Bot', text: `Eric's approved reply on card ${d.id} was not posted: he already replied in that thread after approving it, with different text, so the approved reply may already be on GitHub and needs a look. ${NOTICE_TAIL}`, source: 'script', ...(out.url ? { data: { link: out.url } } : {}), at: now().toISOString() });
+        }
+        continue;
+      }
       if ('url' in out) { posted++; continue; }
       if (out.ok === null) continue; // his own tap is posting it right now
       const after = cardOf(d.id);

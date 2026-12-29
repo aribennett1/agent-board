@@ -685,3 +685,53 @@ test('GB-340: the sweep leaves alone declined, thumbs-up, posted and held cards,
     assert.equal(JSON.stringify(e.cardNow()), before, name);
   }
 });
+
+// GB-340 follow-up: Engineer posted the approved reply on engineer-prc-2745-5090545589 by hand (comment 5091082305, Dec 29 2026 4:00 PM ET) as
+// "Fixed in e2f8c351d7.\n", while the board fills {commit} from fix_sha e2f8c351d7 as "Fixed in e2f8c35.". The sweep adopts it and posts nothing.
+const HAND_SHA = 'e2f8c351d7';
+function handGh(existing: Json[]) {
+  const g = mockGh({ existing });
+  const gh: GhRunner = async (args, input) => {
+    if (args[1] === 'repos/ROWSHR/rows-backend/pulls/2745') return JSON.stringify({ state: 'open', head: { sha: 'h'.repeat(40) } });
+    if (args[1]?.includes('/compare/')) return JSON.stringify({ status: 'ahead' });
+    return g.gh(args, input);
+  };
+  return { ...g, gh };
+}
+const sweepAt = (minAgo: number) => new Date(Date.parse('2026-11-26T10:00:00.000Z') - minAgo * 60_000).toISOString();
+
+test('GB-340: the sweep adopts his reply posted by hand with a longer commit sha, records it posted and the approval delivered, and posts nothing', async () => {
+  const g = handGh([{ id: 5091082305, html_url: 'https://github.com/ROWSHR/rows-backend/pull/2745#discussion_r5091082305', user: { login: 'eric-login' }, in_reply_to_id: 5090545589,
+    created_at: sweepAt(5), body: 'Good catch, the check now runs before the payroll lock. Fixed in e2f8c351d7.\n' }]);
+  const e = setup({ card: lockedCard({ fix_sha: HAND_SHA }), gh: g });
+  approveMessage(e.db, { cardId: LOCKED_ID, destination: 'github', text: FIX_TEXT, at: sweepAt(10) });
+  await e.sweepNotDue(); await e.sweepNotDue();
+  assert.equal(g.posts().length, 0, 'no POST');
+  const c = e.cardNow();
+  assert.equal(c.posted?.via, 'board');
+  assert.equal(c.posted?.id, '5091082305');
+  assert.equal(c.posted?.url, 'https://github.com/ROWSHR/rows-backend/pull/2745#discussion_r5091082305');
+  const row = e.db.prepare('SELECT status, delivered_url FROM message_approvals WHERE card_id = ?').get(LOCKED_ID) as Json;
+  assert.equal(row.status, 'delivered');
+  assert.equal(row.delivered_url, c.posted.url);
+});
+
+test('GB-340: the sweep posts nothing into a thread he already replied in after approving with other text, and logs it once', async () => {
+  const g = handGh([{ id: 5091082399, html_url: 'https://github.com/ROWSHR/rows-backend/pull/2745#discussion_r5091082399', user: { login: 'eric-login' }, in_reply_to_id: 5090545589,
+    created_at: sweepAt(5), body: 'Moved it before the lock in e2f8c351d7, thanks!' }]);
+  const e = setup({ card: lockedCard({ fix_sha: HAND_SHA }), gh: g });
+  approveMessage(e.db, { cardId: LOCKED_ID, destination: 'github', text: FIX_TEXT, at: sweepAt(10) });
+  await e.sweepNotDue(); await e.sweepNotDue(); await e.sweepNotDue();
+  assert.equal(g.posts().length, 0, 'no POST');
+  assert.equal(e.cardNow().posted, undefined);
+  const lines = e.notices().filter((t) => t.includes(LOCKED_ID) && /may already be on GitHub/.test(t));
+  assert.equal(lines.length, 1, 'one activity line');
+});
+
+test('sameBodyModuloSha: only a prefix abbreviation of at least 7 hex of the same commit, with the rest identical modulo whitespace', async () => {
+  const { sameBodyModuloSha } = await import('../src/github-post.ts');
+  assert.ok(sameBodyModuloSha('Fixed in e2f8c351d7.\n', 'Fixed  in e2f8c35.'));
+  assert.ok(!sameBodyModuloSha('Fixed in e2f8c351d7.', 'Fixed in e2f8c36.'));
+  assert.ok(!sameBodyModuloSha('Fixed in e2f8c351d7.', 'Done in e2f8c35.'));
+  assert.ok(!sameBodyModuloSha('Fixed in e2f8c3.', 'Fixed in e2f8c35.'), 'under 7 hex is not a sha');
+});
