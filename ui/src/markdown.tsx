@@ -4,7 +4,7 @@ import { looksLikeCodeText, promoteBareCode } from "./bareCode";
 import type { ReactNode } from "react";
 
 // A small Markdown renderer for plans and review comments: headings, paragraphs, lists, block quotes, tables,
-// fenced code, rules, and inline code, bold, italic and links. Builds React elements only (no HTML injection).
+// fenced code, rules, and inline code, bold, italic, strikethrough and links. Builds React elements only (no HTML injection).
 
 const SAFE_URL = /^(https?:\/\/|mailto:)/i;
 
@@ -31,12 +31,17 @@ export function RichText({ text, k = "t", className = "md md-frag" }: { text: st
   return <>{inline(text, k)}</>;
 }
 
-// Inline: `code`, **bold**, *italic* / _italic_, ++underline++ or <u>underline</u>, ==highlight==, [text](url) and
-// bare http(s) URLs.
+/**
+ * Inline markdown to React nodes: `code`, **bold**, *italic* / _italic_, ++underline++ or <u>underline</u>, ==highlight==,
+ * ~~strikethrough~~ (GFM, shown as <del>), [text](url) and bare http(s) URLs. Every block surface (Markdown, RichText) uses it.
+ * Strikethrough needs exactly two tildes on each side, no space just inside them and no backslash before either pair, so
+ * ~5, ~/foo, a lone or unmatched ~~, \~~ and tildes inside `code` stay literal text.
+ * @no-example returns React elements and the UI's extensionless imports do not load under plain node --test; covered by ui/test/markdown.test.tsx
+ */
 export function inline(text: string | null | undefined, key = "i"): ReactNode[] {
   if (typeof text !== "string" || !text) return [];
   const out: ReactNode[] = [];
-  const re = /(`+)([\s\S]+?)\1|\+\+([^+]+?)\+\+|<u>([\s\S]+?)<\/u>|==([^=]+?)==|\*\*([^*]+?)\*\*|__([^_]+?)__|\[([^\]]+)\]\(([^)\s]+)\)|(?<![\w*])\*(?!\s)([^*]+?)\*(?!\w)|(?<![\w_])_(?!\s)([^_]+?)_(?!\w)|(https?:\/\/[^\s)<]+[^\s)<.,;:!?'"])/g;
+  const re = /(`+)([\s\S]+?)\1|\+\+([^+]+?)\+\+|<u>([\s\S]+?)<\/u>|==([^=]+?)==|\*\*([^*]+?)\*\*|__([^_]+?)__|\[([^\]]+)\]\(([^)\s]+)\)|(?<![\w*])\*(?!\s)([^*]+?)\*(?!\w)|(?<![\w_])_(?!\s)([^_]+?)_(?!\w)|(https?:\/\/[^\s)<]+[^\s)<.,;:!?'"])|(?<![~\\])~~(?![~\s])((?:[^~`]|~(?!~)|`[^`]*`)+?)(?<![~\s\\])~~(?!~)/g;
   let last = 0;
   let n = 0;
   for (const m of text.matchAll(re)) {
@@ -64,6 +69,7 @@ export function inline(text: string | null | undefined, key = "i"): ReactNode[] 
           {m[12]}
         </a>,
       );
+    else if (m[13] !== undefined) out.push(<del key={k}>{inline(m[13], k)}</del>);
     last = at + m[0].length;
   }
   if (last < text.length) out.push(text.slice(last));
