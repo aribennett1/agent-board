@@ -179,3 +179,64 @@ describe("tables in card text", () => {
     expect(container.querySelectorAll("table.md-table td")).toHaveLength(2);
   });
 });
+
+// GB-335 follow-up, Dec 29 2026: Eric's per-bullet Notes edit used GFM ~~strikethrough~~ and showed literal tildes.
+describe("GFM strikethrough", () => {
+  const html = (text: string) => render(<p>{inline(text)}</p>).container.querySelector("p")!;
+  const dels = (el: Element) => [...el.querySelectorAll("del")].map((d) => d.textContent);
+
+  it("strikes at the start and in the middle of a line", () => {
+    const start = html("~~gone~~ then kept");
+    expect(dels(start)).toEqual(["gone"]);
+    expect(start.textContent).toBe("gone then kept");
+    const mid = html("keep ~~drop this~~ and keep");
+    expect(dels(mid)).toEqual(["drop this"]);
+    expect(mid.textContent).toBe("keep drop this and keep");
+    expect(dels(html("a ~~one~~ b ~~two~~ c"))).toEqual(["one", "two"]);
+  });
+
+  it("strikes inside bold and inside link text", () => {
+    const bold = html("**~~old title~~ new title**");
+    expect(bold.querySelector("strong > del")!.textContent).toBe("old title");
+    expect(bold.querySelector("strong")!.textContent).toBe("old title new title");
+    const link = html("[~~ROWS-1~~ ROWS-2](https://x/2)");
+    const a = link.querySelector("a.card-link")!;
+    expect(a.getAttribute("href")).toBe("https://x/2");
+    expect(a.querySelector("del")!.textContent).toBe("ROWS-1");
+  });
+
+  it("keeps bold, italic, links and code nested inside a strikethrough", () => {
+    const el = html("~~**bold** and *it* and [link](https://x/l) and `a~b` and https://x/bare~~");
+    const del = el.querySelector("del")!;
+    expect(del.querySelector("strong")!.textContent).toBe("bold");
+    expect(del.querySelector("em")!.textContent).toBe("it");
+    expect(del.querySelector('a[href="https://x/l"]')!.textContent).toBe("link");
+    expect(del.querySelector("code")!.textContent).toBe("a~b");
+    expect(del.querySelector('a[href="https://x/bare"]')).not.toBeNull();
+    expect(el.textContent).not.toContain("~~");
+  });
+
+  it("leaves literal tildes alone: inline code, ~5, ~/foo, unmatched ~~ and escaped \\~~", () => {
+    const code = html("run `git log ~~x~~` now");
+    expect(code.querySelector("del")).toBeNull();
+    expect(code.querySelector("code")!.textContent).toBe("git log ~~x~~");
+    for (const text of ["about ~5 minutes", "edit ~/foo/bar.txt", "cost ~5 to ~10", "an unmatched ~~ pair", "~~ spaced ~~", "\\~~text~~"]) {
+      const el = html(text);
+      expect(el.querySelector("del"), text).toBeNull();
+      expect(el.textContent, text).toBe(text);
+    }
+  });
+
+  it("leaves tildes in a fenced code block literal", () => {
+    const { container } = render(<Markdown text={"Before ~~struck~~\n\n```\necho ~~not struck~~ ~/foo\n```"} />);
+    expect(dels(container)).toEqual(["struck"]);
+    const pre = container.querySelector("pre")!;
+    expect(pre.querySelector("del")).toBeNull();
+    expect(pre.textContent).toContain("echo ~~not struck~~ ~/foo");
+  });
+
+  it("renders in a Markdown list item and RichText", () => {
+    expect(dels(render(<Markdown text={"- ~~done~~ item\n- open item"} />).container)).toEqual(["done"]);
+    expect(dels(render(<RichText text={"Was ~~Friday~~ Monday."} />).container)).toEqual(["Friday"]);
+  });
+});

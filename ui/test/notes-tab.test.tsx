@@ -388,3 +388,30 @@ describe("NotesTab per-bullet ids and edit (GB-335 follow-up)", () => {
     expect(idOf(b)).toBe("grok-pods ROWS-9300");
   });
 });
+
+// Eric, Dec 29 2026: his per-bullet edit struck a resolved item with GFM ~~...~~ and Notes showed the literal tildes.
+describe("NotesTab strikethrough (GB-335 follow-up)", () => {
+  const STRUCK =
+    'Product to confirm that a manager removing a shift with reason "Call out" counts as a call-out on Home. The ticket says it doesn\'t; I\'ll update the ticket once confirmed.';
+  const ERIC = "- **Still open:** ~~" + STRUCK + "~~ Nothing";
+
+  it("renders Eric's struck bullet as <del> with the bold label and trailing text intact, no literal tildes", () => {
+    render(<NotesTab notes={[note("grok-strike", { body: ERIC, bot_body: ERIC })]} now={now} />);
+    const card = document.querySelector<HTMLElement>('[data-note-id="grok-strike"]')!;
+    expect([...card.querySelectorAll("del")].map((d) => d.textContent)).toEqual([STRUCK]);
+    // The single bullet is a sub-card: its bold label is the title and the rest is the body.
+    const item = card.querySelector<HTMLElement>(".note-item")!;
+    expect(item.querySelector(".note-item-title")!.textContent).toBe("Still open:");
+    expect(item.querySelector(".note-item-body")!.textContent!.trim()).toBe(STRUCK + " Nothing");
+    expect(item.querySelector(".note-item-body del")!.textContent).toBe(STRUCK);
+    expect(card.textContent).not.toContain("~~");
+  });
+
+  it("renders strikethrough inside a sub-card body", () => {
+    const body = "- **Pay rule**\n  - ~~Waiting on vendor~~ Vendor replied.\n  - Links: [ROWS-1](https://x/1)";
+    render(<NotesTab notes={[note("grok-sub", { body, bot_body: body })]} now={now} />);
+    const item = document.querySelector<HTMLElement>(".note-item")!;
+    expect(item.querySelector(".note-item-body del")!.textContent).toBe("Waiting on vendor");
+    expect(item.textContent).not.toContain("~~");
+  });
+});
