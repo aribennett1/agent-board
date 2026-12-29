@@ -79,6 +79,21 @@ test('ab brief: the PR, its open threads (long text cut with a pointer), its car
   assert.equal(run(db, ['brief', 'widgets#9001', '--bot', 'Engineer']).stdout, out, 'deterministic');
 });
 
+// Cost audit Dec 29 2026 §8: subagents ran ab with no bot and their parent turn was a time guess. The brief now ends with the export line
+// that gives the subagent AGENT_BOT and the spawning turn's run id; the versioned one-line repeat still works because the line is outside it.
+test('ab brief: ends with the SUBAGENT ENV line naming the bot and the calling turn; an unchanged repeat is one line plus that line', () => {
+  const db = tmpBoard();
+  const env = abEnv({ AGENT_BOARD_DB: db, AB_NO_SERVER: '1', ROWS_BACKEND_DIR: '/nonexistent/repo', CURSOR_REQUEST_ID: 'req-parent-1', CURSOR_CONVERSATION_ID: 'conv-main-1' });
+  const first = spawnSync('node', [AB, 'brief', '9001', '--bot', 'Engineer'], { env, encoding: 'utf8' });
+  assert.equal(first.status, 0, first.stderr);
+  const lines = first.stdout.trimEnd().split('\n');
+  assert.equal(lines.at(-1), 'SUBAGENT ENV (a subagent started from this brief runs it once, first): export AGENT_BOT=Engineer AB_PARENT_INVOCATION_ID=req-parent-1');
+  assert.match(first.stdout, /^BRIEF widgets#9001 for Engineer/);
+  const again = spawnSync('node', [AB, 'brief', '9001', '--bot', 'Engineer'], { env: { ...env, CURSOR_REQUEST_ID: 'req-parent-2' }, encoding: 'utf8' }).stdout.trimEnd().split('\n');
+  assert.equal(again.length, 2, 'the versioned repeat line plus the env line: ' + again.join(' | '));
+  assert.match(again[1], /AB_PARENT_INVOCATION_ID=req-parent-2$/);
+});
+
 test('ab handoff: stores the note with the head sha and the next brief shows it; a note over the cap is refused (exit 2)', () => {
   const db = tmpBoard();
   const ok = run(db, ['handoff', '9001', '--bot', 'Engineer'], 'Capped the width in Widget.php; reply card engineer-prc-9001-1 waits on Eric.\n');

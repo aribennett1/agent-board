@@ -7,7 +7,10 @@
 //   - concurrency: overlapping turns, same-target overlaps and the earlier turn a duplicate repeats;
 //   - cost: provider cents, steps, tokens and duration (bot_turn_costs), Claude Code's own estimate and video job time.
 // Subagent turns (conversation id sand-subagent-*) point at the parent bot turn that spawned them (parent_turn_id / root_turn_id),
-// so reports roll detached work up to the turn and deliverable that asked for it. Re-running a window rewrites only rows whose
+// so reports roll detached work up to the turn and deliverable that asked for it. The parent is confirmed (trigger_attribution 'exact',
+// mechanism subagent_spawn:confirmed) when the subagent's ab calls carry parent_invocation_id (AB_PARENT_INVOCATION_ID from its brief's
+// SUBAGENT ENV line) naming a known turn, in any session (a fresh routine run spawns subagents too); otherwise it is the time heuristic
+// ('correlated'). A turn that spawned subagents is never no_op: its outcome is administrative / delegation (orchestration overhead). Re-running a window rewrites only rows whose
 // values changed (row_sha), so the hourly export re-emits a row only when it changed.
 //
 // Why the old turn.started outcome said 'unprompted' for most spend: it looked only at board wake_outbox rows completed since the
@@ -17,7 +20,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 
-export const RULES_VERSION = 2;
+export const RULES_VERSION = 3; // 3: confirmed parentage (parent_invocation_id), delegation outcome basis
 export const TRIGGER_WINDOW_MS = 60 * 60_000;  // a delivery can start a main-session turn up to 60 min later
 export const TRIGGER_RACE_MS = 60_000;         // or be logged up to 60 s after that turn's first ab call (webhook round trip)
 export const CONTINUATION_MS = 5 * 60_000;     // a main-session turn this soon after the same session's previous turn continues it
@@ -200,19 +203,35 @@ export function deliverable(bot: string, f: TurnFacts, category: WorkCategory): 
   return { key, kind };
 }
 
-/** Outcome, first match wins: made something > checked something > repeated an earlier turn > waited > looked into a target > bookkeeping or
- * untargeted board reads > nothing. */
-export function outcomeOf(f: TurnFacts, o: { repeatOf: number | null; repeatKind?: string | null; changedInTurn: number; triggerSource: TriggerSource }): { outcome: Outcome; basis: string } {
+/**
+ * Outcome, first match wins: made something > checked something > delegated to subagents that made or checked something > repeated an earlier
+ * turn > waited > looked into a target > bookkeeping or untargeted board reads > delegated (children made nothing) > nothing.
+ * `delegated` counts the turn's subagents (confirmed, or correlated and started while it ran) and `delegatedArtifacts` what they made; a
+ * parent that delegated is orchestration overhead (administrative / delegation), never no_op (cost audit Dec 29: parent 8603 coalesced 46
+ * answers and spawned 12 subagents with 19 commits, yet counted as an avoidable no_op).
+ *
+ * @example
+ * ```ts
+ * import { outcomeOf, emptyFacts } from './turn-attribution.ts'
+ * const o = { repeatOf: null, changedInTurn: 0, triggerSource: 'human' as const }
+ * assert.deepEqual(outcomeOf(emptyFacts(), o), { outcome: 'no_op', basis: 'nothing_observed' })
+ * assert.deepEqual(outcomeOf(emptyFacts(), { ...o, delegated: 12, delegatedArtifacts: 27 }), { outcome: 'administrative', basis: 'delegation_productive' })
+ * assert.deepEqual(outcomeOf(emptyFacts(), { ...o, delegated: 1, delegatedArtifacts: 0 }), { outcome: 'administrative', basis: 'delegation' })
+ * ```
+ */
+export function outcomeOf(f: TurnFacts, o: { repeatOf: number | null; repeatKind?: string | null; changedInTurn: number; triggerSource: TriggerSource; delegated?: number; delegatedArtifacts?: number }): { outcome: Outcome; basis: string } {
   const A = f.artifacts;
   if (A.commits || A.pushes || A.claude_files_changed || A.videos || A.plans || A.slack_drafts || A.builds && f.writes)
     return { outcome: 'implementation', basis: A.commits || A.pushes ? 'commit' : A.claude_files_changed ? 'claude_code' : A.videos ? 'video' : A.plans ? 'plan' : A.slack_drafts ? 'slack_draft' : 'build' };
   if (A.reviews || A.review_drafts || A.php_checks) return { outcome: 'verification', basis: A.reviews || A.review_drafts ? 'review' : 'php_check' };
+  if (o.delegated && o.delegatedArtifacts) return { outcome: 'administrative', basis: 'delegation_productive' };
   if (o.repeatOf != null) return { outcome: 'duplicate', basis: o.repeatKind ?? 'repeat_of_turn' };
   if (f.identicalRepeats && !A.cards_raised && !A.replies) return { outcome: 'duplicate', basis: 'identical_card_repeat' };
   if (A.ci_waits) return { outcome: 'waiting', basis: 'ci_wait' };
   if (o.triggerSource === 'scheduler' && !o.changedInTurn && !A.cards_raised && !A.replies) return { outcome: 'waiting', basis: 'reminder_no_change' };
   if (A.claude_runs || f.reads && (f.tickets.size || f.prs.size || f.cards.size)) return { outcome: 'investigation', basis: A.claude_runs ? 'claude_code' : 'target_reads' };
   if (A.cards_raised || A.replies || A.completions || f.bookkeeping || f.writes) return { outcome: 'administrative', basis: A.cards_raised ? 'card' : A.replies ? 'reply' : 'bookkeeping' };
+  if (o.delegated) return { outcome: 'administrative', basis: 'delegation' };
   if (f.reads) return { outcome: 'administrative', basis: 'board_reads_no_target' };
   return { outcome: 'no_op', basis: f.metaReads ? 'help_or_rules_only' : 'nothing_observed' };
 }
@@ -243,11 +262,12 @@ export function computeTurnAttribution(db: DatabaseSync, opts: { since: string; 
 
   // Facts per (bot, run id) from every event that carries the run id.
   const facts = new Map<string, TurnFacts>();
+  const parentInv = new Map<string, string>(); // (bot, run id) -> the spawning turn's run id its own ab calls name (confirmed parentage)
   const key = (bot: string, inv: string) => bot + '|' + inv;
   const invs = new Set(turns.map((t) => t.invocation_id));
   const botsOfInv = new Map<string, string[]>();
   for (const t of turns) botsOfInv.set(t.invocation_id, [...(botsOfInv.get(t.invocation_id) ?? []), t.bot]);
-  for (const e of db.prepare(`SELECT source, kind, outcome, bot, invocation_id, ticket, pr, repo, metrics, meta FROM events
+  for (const e of db.prepare(`SELECT source, kind, outcome, bot, invocation_id, parent_invocation_id, ticket, pr, repo, metrics, meta FROM events
       WHERE occurred_at >= ? AND occurred_at < ? AND invocation_id IS NOT NULL AND kind != 'turn.started' AND NOT (source = 'subprocess' AND kind = 'gh')`).iterate(lo, hi) as Iterable<Json>) {
     if (!invs.has(e.invocation_id)) continue;
     const bots = botsOfInv.get(e.invocation_id) ?? [];
@@ -257,6 +277,8 @@ export function computeTurnAttribution(db: DatabaseSync, opts: { since: string; 
     const f = facts.get(k) ?? emptyFacts();
     addEvent(f, { source: e.source, kind: e.kind, outcome: e.outcome, ticket: e.ticket, pr: e.pr, repo: e.repo, metrics: parse(e.metrics), meta: parse(e.meta) }, bot);
     facts.set(k, f);
+    // Only the bot's own ab calls name a spawner (the Claude launcher's rows carry the launching turn as parent, not a spawner).
+    if (e.source === 'ab_cli' && e.parent_invocation_id && e.parent_invocation_id !== e.invocation_id && !parentInv.has(k)) parentInv.set(k, e.parent_invocation_id);
   }
 
   // Claude Code runs carry no run id: they join the turn whose dispatch event named the same launch_id.
@@ -304,6 +326,7 @@ export function computeTurnAttribution(db: DatabaseSync, opts: { since: string; 
   const used = new Set<string>();
   const lastMainEnd = new Map<string, number>();
   const mainTurns = new Map<string, Out[]>(); // per bot, main-session turns in start order
+  const byInv = new Map<string, Out>();        // run id -> its earliest turn (any bot, any session): confirmed parents
   for (const t of turns) {
     const f = facts.get(key(t.bot, t.invocation_id)) ?? emptyFacts();
     const sk = sessionKind(t.session_id, t.bot, owners);
@@ -311,8 +334,14 @@ export function computeTurnAttribution(db: DatabaseSync, opts: { since: string; 
     const end = Math.max(ms(t.last_seen_at), ms(t.last_step_at) || 0, start);
     let trig: Out['trig'] = { source: 'unknown', mechanism: 'unobserved', ref: null, at: null, attribution: 'unknown', coalesced: 0 };
     let parent: number | null = null;
-    if (sk === 'subagent') {
-      // Parent: the same bot's latest main-session turn that started before this one (within SUBAGENT_PARENT_MS).
+    const named = parentInv.get(key(t.bot, t.invocation_id));
+    const confirmed = named ? byInv.get(named) : undefined;
+    if (confirmed && confirmed.start <= start) {
+      // Confirmed: the subagent's own ab calls name the spawning turn's run id (the SUBAGENT ENV line of the brief it started from).
+      parent = confirmed.t.id;
+      trig = { source: 'agent', mechanism: 'subagent_spawn:confirmed', ref: 'turn:' + parent, at: confirmed.start, attribution: 'exact', coalesced: 0 };
+    } else if (sk === 'subagent') {
+      // Correlated: the same bot's latest main-session turn that started before this one (within SUBAGENT_PARENT_MS).
       const mains = mainTurns.get(t.bot) ?? [];
       for (let i = mains.length - 1; i >= 0; i--) { const m = mains[i]; if (start - m.start > SUBAGENT_PARENT_MS) break; if (m.start <= start) { parent = m.t.id; break; } }
       trig = { source: 'agent', mechanism: parent != null ? 'subagent_spawn' : 'subagent_spawn:no_parent_seen', ref: parent != null ? 'turn:' + parent : null, at: null, attribution: parent != null ? 'correlated' : 'unknown', coalesced: 0 };
@@ -337,6 +366,7 @@ export function computeTurnAttribution(db: DatabaseSync, opts: { since: string; 
       cat: { category: 'other', basis: '' }, del: { key: null, kind: null }, inherited: 0, repeatOf: null, repeatKind: null, ov: { any: 0, sameBot: 0, sameTarget: 0 } };
     if (parent != null) { const p = byId.get(parent); if (p) { o.root = p.root; o.depth = p.depth + 1; } }
     if (sk === 'main') mainTurns.set(t.bot, [...(mainTurns.get(t.bot) ?? []), o]);
+    if (!byInv.has(t.invocation_id)) byInv.set(t.invocation_id, o);
     out.push(o); byId.set(t.id, o);
   }
   // A main turn right after its own subagents finished is their completion callback, not an unknown trigger.
@@ -377,7 +407,19 @@ export function computeTurnAttribution(db: DatabaseSync, opts: { since: string; 
       }
     }
   }
-  for (const o of out) o.outcome = outcomeOf(o.f, { repeatOf: o.repeatOf, repeatKind: o.repeatKind, changedInTurn: o.t.changed_in_turn, triggerSource: o.trig.source });
+  // Delegation: the subagents a turn spawned. A confirmed child always counts; a correlated one only when it started while the parent ran
+  // (TRIGGER_RACE_MS after its last step: the spawning step can be its last). The 6 h correlation alone does not show who spawned it, and
+  // routine runs look like subagents too (Dec 29: Planner main 8620 ended 20:08; the 20:12 routine run and its subagent were not its).
+  const kids = new Map<number, { n: number; artifacts: number }>();
+  for (const o of out) {
+    const p = o.parent != null ? byId.get(o.parent) : undefined;
+    if (!p || (o.trig.attribution !== 'exact' && o.start > p.end + TRIGGER_RACE_MS)) continue;
+    const k = kids.get(p.t.id) ?? { n: 0, artifacts: 0 };
+    k.n++; k.artifacts += artifactTotal(o.f);
+    kids.set(p.t.id, k);
+  }
+  for (const o of out) o.outcome = outcomeOf(o.f, { repeatOf: o.repeatOf, repeatKind: o.repeatKind, changedInTurn: o.t.changed_in_turn, triggerSource: o.trig.source,
+    delegated: kids.get(o.t.id)?.n ?? 0, delegatedArtifacts: kids.get(o.t.id)?.artifacts ?? 0 });
   // Root trigger: what started the tree.
   const rootOf = (o: Out) => byId.get(o.root) ?? o;
 

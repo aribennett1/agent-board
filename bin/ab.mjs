@@ -2612,7 +2612,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   }
 } else if ((cmd === "brief" && (args.includes("--bot") || (args[0] !== undefined && !args[0].trim().startsWith("{")))) || cmd === "handoff") {
   // ab brief <item> --bot B / ab handoff <item> --bot B < note (src/item-brief.ts): one fresh session per work item.
-  const { parseBriefItem, briefKey, itemArg, renderBrief, seenOf, handoffNoteError, saveHandoff, lastBotMessage, fallbackHandoffNote, qaHandoffs } = await import("../src/item-brief.ts");
+  const { parseBriefItem, briefKey, itemArg, renderBrief, seenOf, handoffNoteError, saveHandoff, lastBotMessage, fallbackHandoffNote, qaHandoffs, subagentEnvLine } = await import("../src/item-brief.ts");
   const { gatherBrief, clipCardText, feedPrs, findFeedPr } = await import("../src/item-brief-facts.ts");
   const bot = flag(args, "--bot") ?? process.env.AGENT_BOT;
   const usage = "usage: ab " + cmd + " <PR number | repo#N | card id> --bot <" + [...BOARD_BOTS].join("|") + ">" + (cmd === "handoff" ? ' --note "what was done, what is left"' : "");
@@ -2666,8 +2666,10 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     // Versioned (src/context-reads.ts versionedRead): the same brief again in this session is one line; --since <version> prints only what changed.
     const r = versionedRead(sql(), { key: botMemoKey(bot) + "|" + briefKey(item), what: "ab brief " + itemArg(item) + " --bot " + (/\s/.test(bot) ? JSON.stringify(bot) : bot), text,
       fresh: args.includes("--fresh"), since: flag(args, "--since") ?? null, session: sessionOf(), bot });
-    cliObserve({ meta: { item: briefKey(item), kind: item.kind, read_mode: r.mode, version: r.version }, metrics: { returned_bytes: Buffer.byteLength(r.out), full_bytes: Buffer.byteLength(text) } });
-    console.log(r.out);
+    // Telemetry identity for the subagent started from this brief (subagentEnvLine): outside the versioned text, so it never defeats the one-line repeat.
+    const out = r.out + "\n" + subagentEnvLine(bot, process.env);
+    cliObserve({ meta: { item: briefKey(item), kind: item.kind, read_mode: r.mode, version: r.version }, metrics: { returned_bytes: Buffer.byteLength(out), full_bytes: Buffer.byteLength(text) } });
+    console.log(out);
   }
 } else if (cmd === "brief") {
   const brief = parseInput(args[0] && args[0].trim().startsWith("{") ? args[0] : fs.readFileSync(0, "utf8"));

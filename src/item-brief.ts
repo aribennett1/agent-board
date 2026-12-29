@@ -86,6 +86,26 @@ const botArg = (bot: string): string => (/^[\w-]+$/.test(bot) ? bot : JSON.strin
 export const briefCommand = (item: string, bot: string): string => 'ab brief ' + item + ' --bot ' + botArg(bot);
 export const handoffCommand = (item: string, bot: string): string => 'ab handoff ' + item + ' --bot ' + botArg(bot) + ' --note "what was done, what is left"';
 
+/**
+ * The one line `ab brief` prints after the brief so the subagent started from it carries telemetry identity (cost audit Dec 29 2026: 224 of
+ * about 420 subagent conversations ran `ab` with no bot, and every subagent's parent was a time guess). The subagent exports it once:
+ * AGENT_BOT gives its `ab` calls a bot (and so a turn), AB_PARENT_INVOCATION_ID names the turn that ran the brief (src/telemetry.ts
+ * fromEnv), which turn attribution records as confirmed parentage. Printed outside the versioned brief text, so an unchanged brief still
+ * collapses to one line. Without a run id (not a bot runtime) only AGENT_BOT is exported. Values are shell-quoted when they need it.
+ *
+ * @example
+ * ```ts
+ * import { subagentEnvLine } from './item-brief.ts'
+ * assert.equal(subagentEnvLine('Planner', { CURSOR_REQUEST_ID: '3fe65acc-9d85' }), 'SUBAGENT ENV (a subagent started from this brief runs it once, first): export AGENT_BOT=Planner AB_PARENT_INVOCATION_ID=3fe65acc-9d85')
+ * assert.equal(subagentEnvLine('Grok Bot', {}), "SUBAGENT ENV (a subagent started from this brief runs it once, first): export AGENT_BOT='Grok Bot'")
+ * ```
+ */
+export function subagentEnvLine(bot: string, env: Record<string, string | undefined>): string {
+  const q = (v: string) => (/^[\w.:-]+$/.test(v) ? v : "'" + v.replace(/'/g, "'\\''") + "'");
+  const inv = env.CURSOR_REQUEST_ID?.trim();
+  return 'SUBAGENT ENV (a subagent started from this brief runs it once, first): export AGENT_BOT=' + q(bot) + (inv ? ' AB_PARENT_INVOCATION_ID=' + q(inv) : '');
+}
+
 /** The one line an act wake adds after its items: start fresh from the brief, leave a note when done. */
 export const FRESH_SESSION_LINE = 'Fresh session per item: start a fresh subagent for each item with only the output of its brief command below as context (not this chat), and when it is done have it run ab handoff <item> --bot <you> --note "what was done, what is left" (or the note on stdin).';
 

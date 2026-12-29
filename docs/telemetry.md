@@ -142,9 +142,17 @@ A recompute rewrites only rows whose values changed (`row_sha`), so the hourly e
   video | php_check`) > outside events (`webhook`, `github:*`, `slack:reply`, `board_wake:<task>`, `board_event:*`) > board timers
   (`scheduler`, `board_reminder:*`). No delivery: within 5 min of the same session's previous turn -> `native_grokbot`
   `session_continuation`; within 5 min of the bot's own subagent finishing -> `native_grokbot` `subagent_completion`; else `unknown`
-  `no_board_delivery:chat_or_peer_message` (direct chat and SendToAgent leave no record on the box). Subagent turns are `agent`
-  `subagent_spawn`, linked to the same bot's latest main-session turn that started before them (within 6 h; correlated):
-  `parent_turn_id`, `root_turn_id`, and `root_trigger_*` = what started the tree. `legacy_trigger` keeps the old turn.started outcome.
+  `no_board_delivery:chat_or_peer_message` (direct chat and SendToAgent leave no record on the box).
+- **Parentage** (`parent_turn_id`, `root_turn_id`, `root_trigger_*` = what started the tree; rules v3, Dec 29 2026 cost audit):
+  - *Confirmed* (`trigger_mechanism = subagent_spawn:confirmed`, `trigger_attribution = exact`): the subagent's own `ab` calls carry
+    `parent_invocation_id`, the run id of the turn that ran `ab brief`. The brief ends with a `SUBAGENT ENV` line
+    (`export AGENT_BOT=<bot> AB_PARENT_INVOCATION_ID=<run id>`, `src/item-brief.ts` subagentEnvLine) that the subagent exports once;
+    `fromEnv` (`src/telemetry.ts`) records it on every later call, and drops a value equal to the call's own run id. The parent can be in
+    any session: a fresh routine run that spawns a subagent is its parent (Dec 29: Planner routine run 8618 spawned 8619).
+  - *Correlated* (`subagent_spawn`, `correlated`): otherwise a `sand-subagent-*` turn links to the same bot's latest main-session turn
+    that started before it (within 6 h). This is a time guess: on Dec 29 QA 8503's "tree" held 51 turns over 4 h for that reason.
+  - *None* (`subagent_spawn:no_parent_seen`, `unknown`). Report on the split with `trigger_attribution` of subagent turns.
+  - `legacy_trigger` keeps the old turn.started outcome.
 - **Why the old outcome said "unprompted".** turn.started counted only board `wake_outbox` rows completed since the bot's previous
   turn in any session. Subagents never have one; card answers, item messages, worker results, Slack replies and reminders are
   delivered without an outbox row; and the outbox row can complete after the bot's first ab call. In practice almost every turn was
@@ -156,12 +164,15 @@ A recompute rewrites only rows whose values changed (`row_sha`), so the hourly e
   agent-board for most bots, so it is not used.) `deliverable_key` = top ticket, else PR, else `card:<id>`; a subagent with none
   inherits its parent's (`refs_inherited`). `deliverable_kind`: plan, pr, review, video, ticket, card, board_change.
 - **Outcome**, first match wins: `implementation` (commits, pushes, Claude Code file changes, built videos, Planner plan/intake
-  cards, Slack drafts, a build that wrote) > `verification` (QA records or findings, review drafts, php-check jobs) > `duplicate`
+  cards, Slack drafts, a build that wrote) > `verification` (QA records or findings, review drafts, php-check jobs) > `administrative`
+  basis `delegation_productive` (its subagents made or checked something) > `duplicate`
   (artifact-free, and an earlier turn of the same bot from another tree on the same deliverable was running at the same time
   `concurrent_same_deliverable`, or had the same root trigger mechanism within 60 min with nothing changed `repeat_same_trigger`;
   also cards that were identical repeats) > `waiting` (CI waits; a reminder turn that changed nothing) > `investigation` (reads on a
-  target, Claude Code runs without changes) > `administrative` (cards, replies, completions, handoffs and other bookkeeping, board
-  reads with no target) > `no_op` (help, rules or schema only, or nothing observed). `spend_class` (view turn_spend, reports):
+  target, Claude Code runs without changes) > `administrative` (cards, replies, completions, handoffs and other bookkeeping; basis
+  `delegation` when it spawned subagents that made nothing; board reads with no target) > `no_op` (help, rules or schema only, or
+  nothing observed). A turn's subagents count as its delegation when the link is confirmed, or correlated and the subagent started
+  while the turn ran (or within 60 s of its last step, which can be the spawning one). Delegation is orchestration overhead, never avoidable spend. `spend_class` (view turn_spend, reports):
   no_op + duplicate = avoidable, waiting = likely_avoidable, administrative = overhead, the rest = productive. "Unchanged state"
   (`changed_in_turn = 0`) is kept as a column, not an outcome: a turn that changed no board / PR-head / CI state can still commit,
   review or make a video.
@@ -427,7 +438,8 @@ Every call is a POST of JSON to `https://api2.cursor.sh/aiserver.v1.DashboardSer
   - *What is available:* lesson commits and the repeated-misses table.
 - **PR head SHA and merged-vs-closed.** The feed query has neither, so pushes are inferred from size changes and closures are `closed_or_merged`. The GitHub query was not changed.
 - **Exact provider ↔ work join.**
-  - `provider_usage_events.conversation_id` would join to `events.session_id` (CURSOR_CONVERSATION_ID), but no CLI event has carried that env yet, so the join currently matches 0 rows. Report 04 then shows only `correlated` (`ab` call within 5 minutes before) or `unknown`.
+  - `provider_usage_events.conversation_id` joins exactly to `events.session_id` (CURSOR_CONVERSATION_ID); turn costs (`src/turn-costs.ts`) are built on it. The Dec 29 2026 cost audit reproduced the day's $470.81 of turn cost to the cent from that join. What stays temporal is which turn of a conversation a step belongs to (the 10-min lead / 2-min tail rules).
+  - Conversations that never run `ab` with a bot (no `AGENT_BOT`, no `--bot`) carry no bot: 11% of Dec 29 spend. The brief's `SUBAGENT ENV` line gives subagents started from a brief their bot and parent.
   - Per-bot attribution exists only in the breakdown (ppm per bot per day). Usage events have no bot id.
 
 ### Runtime metadata (`/home/box/agent-data/agents/*/store.db`, opened read-only)
