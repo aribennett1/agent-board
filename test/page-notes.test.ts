@@ -10,7 +10,7 @@ import { boardFeed } from '../src/ui-routes.ts';
 import { boardVersion } from '../src/version.ts';
 import { liveView, boardDeltas } from '../src/board-view.ts';
 import { needsYou } from '../src/ui-modules.ts';
-import { dismissNote, editNote, listNotes, noteError, postNote, restoreNote, useBotVersion } from '../src/page-notes.ts';
+import { dismissNote, editNote, listNoteItems, listNotes, noteError, postNote, restoreNote, setNoteItems, useBotVersion } from '../src/page-notes.ts';
 import { abEnv, env } from './helpers.ts';
 
 // Notes (ab note, the Notes tab): general notes with an edit-versus-re-post rule, dismiss with a tombstone, and a CLI that matches ab say's style.
@@ -157,6 +157,72 @@ test('POST /__ab/notes/<action>: edit, reset, dismiss and restore change the not
   assert.equal((await e.post('/__ab/notes/nope', { id })).status, 404);
   assert.equal((await e.post('/__ab/notes/edit', 'not json')).status, 400);
   assert.equal(e.sent.length, 0);
+});
+
+// ---- sub-cards (GB-335): Eric's flag and collapse state per note item, in ui_page_note_items
+
+const PODS = 'Intro line.\n\n- **Pay rule**\n  - Noah linked ROWS-7506.\n  - Links: [ROWS-6810](https://x/6810) · [PR #1](https://x/pr/1)\n- **Tax rule**\n  - Links: [ROWS-7000](https://x/7000)';
+
+test('POST /__ab/notes/item saves flag and collapse state, never touches the note, never wakes a bot, never a turn', async () => {
+  const e = setup();
+  postNote(e.db, note({ body: PODS }), T1);
+  const id = 'grok-prep-demo';
+  const before = listNotes(e.db)[0];
+  const v = boardVersion(e.db);
+  assert.equal((await e.post('/__ab/notes/item', { id, key: 'ROWS-6810', flagged: true })).status, 200);
+  assert.equal((await e.post('/__ab/notes/item', { id, keys: ['ROWS-6810', 'ROWS-7000'], collapsed: true })).status, 200);
+  assert.deepEqual(listNoteItems(e.db), { [id]: { 'ROWS-6810': { flagged: true, collapsed: true }, 'ROWS-7000': { flagged: false, collapsed: true } } });
+  assert.notEqual(boardVersion(e.db), v, 'another device picks the change up on its next refresh');
+  // Expand all: back to the default, so only the flagged item keeps a row.
+  assert.equal((await e.post('/__ab/notes/item', { id, keys: ['ROWS-6810', 'ROWS-7000'], collapsed: false })).status, 200);
+  assert.deepEqual(listNoteItems(e.db), { [id]: { 'ROWS-6810': { flagged: true, collapsed: false } } });
+  const after = listNotes(e.db)[0];
+  assert.deepEqual([after.posted_at, after.edited_at, after.body], [before.posted_at, before.edited_at, before.body]);
+  const full = boardFeed(e.db);
+  assert.deepEqual(full.note_items, { [id]: { 'ROWS-6810': { flagged: true, collapsed: false } } });
+  assert.deepEqual(liveView(full).note_items, full.note_items);
+  assert.deepEqual(needsYou(full.decisions, {}, {}), []);
+  assert.equal(e.sent.length, 0);
+});
+
+test('POST /__ab/notes/item validates: 400 for bad shapes, 404 for no such note, 415 for non-JSON', async () => {
+  const e = setup();
+  postNote(e.db, note({ body: PODS }), T1);
+  const id = 'grok-prep-demo';
+  for (const bad of [
+    { id, key: 'ROWS-1' },
+    { id, key: 'ROWS-1', flagged: 'yes' },
+    { id, key: 'ROWS-1', collapsed: 1 },
+    { id, key: '', flagged: true },
+    { id, key: 'x'.repeat(121), flagged: true },
+    { id, keys: [], collapsed: true },
+    { id, keys: ['a', 2], collapsed: true },
+    { key: 'ROWS-1', flagged: true },
+  ]) assert.equal((await e.post('/__ab/notes/item', bad)).status, 400, JSON.stringify(bad));
+  assert.equal((await e.post('/__ab/notes/item', 'not json')).status, 400);
+  assert.equal((await e.post('/__ab/notes/item', { id: 'grok-nope', key: 'ROWS-1', flagged: true })).status, 404);
+  const r = await e.app.request('/__ab/notes/item', { method: 'POST', body: '{}', headers: { 'Content-Type': 'text/plain' } });
+  assert.equal(r.status, 415);
+  assert.deepEqual(listNoteItems(e.db), {});
+});
+
+test('item state survives a re-post of the same note id, an edit, a dismiss and a restore', () => {
+  const e = setup();
+  const id = 'grok-prep-demo';
+  postNote(e.db, note({ body: PODS }), T1);
+  setNoteItems(e.db, id, ['ROWS-6810'], { flagged: true }, T1);
+  setNoteItems(e.db, id, ['ROWS-7000'], { collapsed: true }, T1);
+  const want = { [id]: { 'ROWS-6810': { flagged: true, collapsed: false }, 'ROWS-7000': { flagged: false, collapsed: true } } };
+  // The weekly redo: new text, items reordered, the keys (each item's Links-line ticket) still match.
+  assert.equal(postNote(e.db, note({ body: PODS.replace('Pay rule', 'Pay rule (updated)') }), T2).status, 'updated');
+  assert.deepEqual(listNoteItems(e.db), want);
+  editNote(e.db, id, '- Mine.', T2);
+  assert.deepEqual(listNoteItems(e.db), want);
+  dismissNote(e.db, id, T3);
+  assert.deepEqual(listNoteItems(e.db), want);
+  assert.equal(setNoteItems(e.db, id, ['ROWS-6810'], { flagged: false }, T3), true, 'a dismissed note still takes item state');
+  restoreNote(e.db, id, T3);
+  assert.deepEqual(listNoteItems(e.db), { [id]: { 'ROWS-7000': { flagged: false, collapsed: true } } });
 });
 
 // ---- the ab CLI (a temp DB, telemetry off, never the live board)

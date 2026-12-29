@@ -107,7 +107,8 @@ describe("NotesTab", () => {
     expect(card.querySelector(".bot-pill")?.textContent).toBe("Grok Bot");
     expect(card.textContent).toContain("Prep notes grok-a");
     expect(card.querySelector("time")?.textContent).toBe("7:00 AM ET");
-    expect([...card.querySelectorAll(".note-body li")].map((li) => li.textContent)).toEqual(["First topic: waiting on the vendor.", "Second topic: done."]);
+    // Each top-level bullet is its own sub-card (GB-335).
+    expect([...card.querySelectorAll(".note-item-title")].map((t) => t.textContent)).toEqual(["First topic: waiting on the vendor.", "Second topic: done."]);
   });
 
   it("says so when there are no notes", () => {
@@ -127,7 +128,7 @@ describe("NotesTab", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(screen.getByText("Edited by you")).toBeTruthy());
     expect(calls).toEqual([{ url: "/__ab/notes/edit", body: { id: "grok-a", body: "- My own line." } }]);
-    expect(document.querySelector(".note-body")?.textContent).toBe("My own line.");
+    expect(document.querySelector(".note-item-title")?.textContent).toBe("My own line.");
   });
 
   it("a failed Save keeps his text in the box and says so", async () => {
@@ -156,18 +157,118 @@ describe("NotesTab", () => {
     const edited = note("grok-a", { body: "- His text.", edited_at: "2026-12-08T13:00:00.000Z", bot_body: "- The bot's newer text.", posted_at: "2026-12-08T15:00:00.000Z" });
     render(<NotesTab notes={[edited]} now={now} />);
     expect(screen.getByText("Edited by you")).toBeTruthy();
-    expect(document.querySelector(".note-body")?.textContent).toBe("His text.");
+    expect(document.querySelector(".note-item-title")?.textContent).toBe("His text.");
     const newer = document.querySelector<HTMLElement>(".note-newer")!;
     expect(newer.textContent).toContain("Grok Bot posted a newer version");
     fireEvent.click(within(newer).getByRole("button", { name: "Use Grok Bot's version" }));
     await waitFor(() => expect(screen.queryByText("Edited by you")).toBeNull());
     expect(calls).toEqual([{ url: "/__ab/notes/reset", body: { id: "grok-a" } }]);
-    expect(document.querySelector(".note-body")?.textContent).toBe("The bot's newer text.");
+    expect(document.querySelector(".note-item-title")?.textContent).toBe("The bot's newer text.");
     expect(document.querySelector(".note-newer")).toBeNull();
   });
 
   it("a note he has not edited has no newer-version block", () => {
     render(<NotesTab notes={[note("grok-a")]} now={now} />);
     expect(document.querySelector(".note-newer")).toBeNull();
+  });
+});
+
+describe("NotesTab sub-cards (GB-335)", () => {
+  const PODS = [
+    "Updated Dec 29. Two tickets.",
+    "",
+    "- **Hourly pay rule**",
+    "  - Related: [ROWS-9506](https://x/9506).",
+    "  - Links: [ROWS-9810](https://x/9810) · [PR #1](https://x/pr/1)",
+    "- **Withholding dates**",
+    "  - Still open.",
+    "  - Links: [ROWS-9229](https://x/9229)",
+    "",
+    "Closing paragraph.",
+  ].join("\n");
+  const pods = (extra: Partial<PageNote> = {}) => note("grok-pods", { body: PODS, bot_body: PODS, ...extra });
+  const subcards = () => [...document.querySelectorAll<HTMLElement>(".note-item")];
+
+  it("splits the body into one sub-card per bullet with its nested content inside, intro above and trailing text below", () => {
+    render(<NotesTab notes={[pods()]} now={now} />);
+    const body = document.querySelector<HTMLElement>(".note-items")!;
+    const cards = subcards();
+    expect(cards.map((c) => c.dataset.itemKey)).toEqual(["ROWS-9810", "ROWS-9229"]);
+    expect(cards.map((c) => c.querySelector(".note-item-title")!.textContent)).toEqual(["Hourly pay rule", "Withholding dates"]);
+    expect(cards[0].querySelectorAll(".note-item-body li")).toHaveLength(2);
+    expect(cards[0].querySelector(".note-item-body")!.textContent).toContain("Related:");
+    expect(cards[1].textContent).toContain("Still open.");
+    expect(cards[0].textContent).not.toContain("Still open.");
+    const kids = [...body.children];
+    const intro = kids.findIndex((k) => k.textContent?.includes("Updated Dec 29"));
+    const outro = kids.findIndex((k) => k.textContent?.includes("Closing paragraph."));
+    expect(intro).toBeGreaterThan(-1);
+    expect(intro).toBeLessThan(kids.indexOf(cards[0]));
+    expect(outro).toBeGreaterThan(kids.indexOf(cards[1]));
+  });
+
+  it("a note without a top-level list renders as before: no sub-cards, no Expand all", () => {
+    render(<NotesTab notes={[note("grok-a", { body: "Just a paragraph.\n\n  - indented only", bot_body: "x" })]} now={now} />);
+    expect(subcards()).toHaveLength(0);
+    expect(screen.queryByRole("button", { name: "Expand all" })).toBeNull();
+    expect(document.querySelector(".note-body")?.textContent).toContain("Just a paragraph.");
+  });
+
+  it("clicking the header collapses the sub-card and saves it; the flag button toggles important without collapsing", async () => {
+    render(<NotesTab notes={[pods()]} now={now} />);
+    const [first] = subcards();
+    const chevron = within(first).getByRole("button", { name: "Collapse Hourly pay rule" });
+    expect(chevron.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(first.querySelector(".note-item-title")!);
+    await waitFor(() => expect(first.querySelector(".note-item-body")).toBeNull());
+    expect(first.classList.contains("collapsed")).toBe(true);
+    expect(calls).toEqual([{ url: "/__ab/notes/item", body: { id: "grok-pods", key: "ROWS-9810", collapsed: true } }]);
+    // The chevron button alone toggles once (not twice via the header).
+    fireEvent.click(within(first).getByRole("button", { name: "Expand Hourly pay rule" }));
+    await waitFor(() => expect(first.querySelector(".note-item-body")).not.toBeNull());
+    expect(calls).toHaveLength(2);
+
+    const flag = within(first).getByRole("button", { name: "Mark important" });
+    expect(flag.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(flag);
+    await waitFor(() => expect(first.classList.contains("flagged")).toBe(true));
+    expect(first.querySelector(".note-item-body")).not.toBeNull();
+    expect(within(first).getByRole("button", { name: "Unmark important" }).getAttribute("aria-pressed")).toBe("true");
+    expect(calls[2]).toEqual({ url: "/__ab/notes/item", body: { id: "grok-pods", key: "ROWS-9810", flagged: true } });
+    expect(subcards()[1].classList.contains("flagged")).toBe(false);
+  });
+
+  it("renders saved state from the board on load (flagged accent, collapsed body)", () => {
+    render(<NotesTab notes={[pods()]} items={{ "grok-pods": { "ROWS-9229": { flagged: true, collapsed: true } } }} now={now} />);
+    const [a, b] = subcards();
+    expect(a.classList.contains("flagged")).toBe(false);
+    expect(b.classList.contains("flagged")).toBe(true);
+    expect(b.querySelector(".note-item-body")).toBeNull();
+    expect(a.querySelector(".note-item-body")).not.toBeNull();
+  });
+
+  it("Collapse all / Expand all send every item key at once", async () => {
+    render(<NotesTab notes={[pods()]} now={now} />);
+    expect((screen.getByRole("button", { name: "Expand all" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Collapse all" }));
+    await waitFor(() => expect(document.querySelectorAll(".note-item-body")).toHaveLength(0));
+    expect(calls).toEqual([{ url: "/__ab/notes/item", body: { id: "grok-pods", keys: ["ROWS-9810", "ROWS-9229"], collapsed: true } }]);
+    fireEvent.click(screen.getByRole("button", { name: "Expand all" }));
+    await waitFor(() => expect(document.querySelectorAll(".note-item-body")).toHaveLength(2));
+  });
+
+  it("a failed save puts the flag back and says so", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 500 })));
+    render(<NotesTab notes={[pods()]} now={now} />);
+    fireEvent.click(within(subcards()[0]).getByRole("button", { name: "Mark important" }));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/Could not save/));
+    expect(subcards()[0].classList.contains("flagged")).toBe(false);
+  });
+
+  it("edit mode shows the raw text, not sub-cards", () => {
+    render(<NotesTab notes={[pods()]} now={now} />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    expect(subcards()).toHaveLength(0);
+    expect((screen.getByLabelText("Edit note Prep notes grok-pods") as HTMLTextAreaElement).value).toBe(PODS);
   });
 });
