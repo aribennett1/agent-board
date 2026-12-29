@@ -28,7 +28,11 @@ function board(decisions: Json[] = []): Db {
   return db;
 }
 const cards = (db: Db) => JSON.parse((db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json).json).decisions as Json[];
-const card = (db: Db, id: string) => cards(db).find((d) => d.id === id);
+const card = (db: Db, id: string): Json => {
+  const found = cards(db).find((d) => d.id === id);
+  assert.ok(found, `card ${id} is on the board`);
+  return found;
+};
 const openReady = (db: Db) => cards(db).filter((d) => d.id.startsWith(`qa-pr-${N}-ready`) && !d.answer && !d.superseded_by);
 const req = (base: string | undefined, sha = HEAD) => [{ number: N, url: URL_, title: 'ROWS-6958: BE: Block timecard approval until hours are confirmed', sha, ...(base !== undefined ? { base } : {}) }];
 const deps = (sent: Json[] = []) => ({ send: async (p: Json) => (sent.push(p), true), grokSend: async (p: Json) => (sent.push(p), true), lastCall: () => null,
