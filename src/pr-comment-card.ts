@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { cardEverExisted, settleCards, writeCard, type NewCard } from './card-write.ts';
 import { NOTICE_TAIL } from './bot-wake.ts';
-import { PARA_MAX } from './raise-core.ts';
+import { PARA_MAX, sqlBoardIO } from './raise-core.ts';
 import { isHomeQuestion, isPrCommentPlaceholder, isStatement, sentOut } from './card-lifecycle.ts';
 
 // One PR comment (or review) on one of Eric's PRs, as the board names it: the id of the comment on GitHub, the key of its wake item, the id of
@@ -266,9 +266,137 @@ const BLOCKER_TITLE: Record<string, string> = {
   stuck_draft: 'A draft is stuck',
 };
 
-/** Creates the placeholder card for a new blocker, once (an existing id is left as it is). Returns the id. */
+/** The generations of one blocker's placeholder: the base id, then `<base>-2`, `<base>-3`, ... (a blocker that came back after its card was closed). */
+const isGeneration = (base: string, id: unknown): boolean => typeof id === 'string' && (id === base || (id.startsWith(base + '-') && /^\d+$/.test(id.slice(base.length + 1))));
+const genNo = (base: string, id: string): number => (id === base ? 1 : Number(id.slice(base.length + 1)));
+
+/**
+ * Closed by a script (pr-watch's "Cleared" / "superseded by"), not by Eric: answered_by 'script'. A chat, voice, app answer or a dismissal is his.
+ *
+ * @example
+ * ```ts
+ * import { scriptClosed } from './pr-comment-card.ts'
+ * assert.equal(scriptClosed({ id: 'a', answer: { answer: 'script', answered_by: 'script' } }), true)
+ * assert.equal(scriptClosed({ id: 'a', answer: { answer: 'custom', answered_by: 'chat' } }), false)
+ * assert.equal(scriptClosed({ id: 'a' }), false)
+ * ```
+ */
+export const scriptClosed = (d: Json): boolean => !!d?.answer && d.answer.answered_by === 'script' && !sentOut(d);
+
+/** The card as last stored: live on the board, else its archived copy. */
+function storedCard(db: DatabaseSync, id: string): Json | undefined {
+  const live = loadDecisions(db).find((d) => d.id === id);
+  if (live) return live;
+  const row = db.prepare('SELECT json FROM archive_cards WHERE card_id = ?').get(id) as { json: string } | undefined;
+  try { return row ? JSON.parse(row.json) : undefined; } catch { return undefined; }
+}
+
+/** Engineer's own card about this blocker on this PR and head, raised under another id (engineer-pr-2446-merge-future-terminations, Dec 29 2026).
+ *  Only a conflict (a dev merge) or a failed check that names the same check counts; comment, review, ready, Slack and statement cards never do. */
+function namesBlocker(d: Json, b: BlockerRef): boolean {
+  if (typeof d?.id !== 'string' || !/^engineer-/.test(d.id) || /-prc-/.test(d.id) || isStatement(d) || d.kind === 'slack_draft' || d.kind === 'review') return false;
+  if (d.answers_comment || Array.isArray(d.post_comments) || !samePr(cardPrRef(d), { repo: b.repo, number: b.number })) return false;
+  const text = [d.id, d.title, d.context, d.question].filter((x) => typeof x === 'string').join('\n');
+  const sha7 = short(b.sha).toLowerCase();
+  const atHead = typeof d.sha === 'string' && /^[0-9a-f]{7,40}$/i.test(d.sha) ? d.sha.slice(0, 7).toLowerCase() === sha7 : text.toLowerCase().includes(sha7);
+  if (!atHead) return false;
+  if (b.kind === 'conflict') return /\bmerge conflicts?\b|\bconflict(?:s|ing)?\b|\bmerg(?:e|es|ed|ing)\b[^.\n]{0,20}\b(?:dev|main|master|base)\b|\bdev[ -]merge\b/i.test(text);
+  if (b.kind === 'failed_check') {
+    const check = b.ext_id.split(':').pop() ?? '';
+    return !!check && text.toLowerCase().includes(check.toLowerCase()) && /\b(?:check|fail(?:s|ed|ing|ure)?|ci)\b/i.test(text);
+  }
+  return false;
+}
+
+/** Where a blocker lives on the board: `open` (a usable placeholder generation, or Engineer's own open card when placeholder is false),
+ *  `answered` (Eric decided on a card about it: never re-asked), `cleared` (Eric took its card down), or `new` (the id to write). */
+export type BlockerCard = { id: string; state: 'open' | 'new' | 'answered' | 'cleared'; placeholder: boolean; label?: string };
+
+/**
+ * Which card a blocker on this head uses, read-only (pr-watch's dry run and real run both name it). An open generation of its placeholder wins,
+ * then Engineer's own open card about it (namesBlocker), then a card Eric answered (any generation or Engineer's card: his answer covers the
+ * blocker coming back), then one he cleared. Generations the script closed (closeBlockerPlaceholder, supersedeOlderBlockerPlaceholders) are
+ * skipped: `ab raise` refuses an answered id, so the blocker gets the next unused `<base>-<n>`. Root cause of GB-330: the closed base id was handed back.
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { blockerCardFor } from './pr-comment-card.ts'
+ * const db = open(':memory:')
+ * const b = { repo: 'rows-backend', number: 7, prLink: 'https://github.com/ROWSHR/rows-backend/pull/7', kind: 'conflict', ext_id: 'abcdef1:conflict', sha: 'abcdef1', text: 't', url: '' }
+ * assert.deepEqual(blockerCardFor(db, b), { id: 'engineer-prc-7-blk-conflict-abcdef1', state: 'new', placeholder: true })
+ * const closed = { id: 'engineer-prc-7-blk-conflict-abcdef1', kind: 'statement', answer: { answer: 'script', answered_by: 'script' } }
+ * db.prepare("INSERT INTO ui_doc (key, json, updated_at) VALUES ('board', ?, 'now')").run(JSON.stringify({ decisions: [closed] }))
+ * assert.equal(blockerCardFor(db, b).id, 'engineer-prc-7-blk-conflict-abcdef1-2')
+ * ```
+ */
+export function blockerCardFor(db: DatabaseSync, b: BlockerRef): BlockerCard {
+  const base = blockerPlaceholderId(b);
+  const live = loadDecisions(db);
+  const gens = live.filter((d) => isGeneration(base, d.id)).sort((x, y) => genNo(base, y.id) - genNo(base, x.id));
+  const openGen = gens.find(cardStillOpen);
+  if (openGen) return { id: openGen.id, state: 'open', placeholder: true };
+  const byId = new Map(live.map((d) => [d.id, d]));
+  const into = gens.map((d) => d.superseded_by && byId.get(d.superseded_by)).find((d) => d && cardStillOpen(d));
+  const own = into ? [into] : live.filter((d) => namesBlocker(d, b));
+  const openOwn = own.find(cardStillOpen);
+  if (openOwn) return { id: openOwn.id, state: 'open', placeholder: false };
+  const io = sqlBoardIO(db);
+  const past = [...gens, ...own];
+  // Generations no longer on the board (archived or cleared) still count: ids are handed out in order, so the first never-used one ends the list.
+  for (let i = 1; ; i++) {
+    const id = i === 1 ? base : `${base}-${i}`;
+    if (byId.has(id)) continue;
+    if (!cardEverExisted(db, id)) break;
+    past.push(storedCard(db, id) ?? { id });
+  }
+  const his = past.find((d) => (d.answer && !scriptClosed(d)) || sentOut(d) || (io.archived(d.id) && !d.answer));
+  if (his) return { id: his.id, state: 'answered', placeholder: isGeneration(base, his.id), ...(his.answer?.answer_label ? { label: String(his.answer.answer_label) } : {}) };
+  const cleared = past.find((d) => io.isCleared(d.id));
+  if (cleared) return { id: cleared.id, state: 'cleared', placeholder: true };
+  for (let i = 1; ; i++) {
+    const id = i === 1 ? base : `${base}-${i}`;
+    if (!cardEverExisted(db, id)) return { id, state: 'new', placeholder: true };
+  }
+}
+
+/**
+ * The wake item's card line for a blocker (after `->`): the card Engineer re-raises, or why it raises none.
+ *
+ * @example
+ * ```ts
+ * import { blockerCardLine } from './pr-comment-card.ts'
+ * assert.equal(blockerCardLine({ id: 'engineer-prc-7-blk-conflict-abcdef1-2', state: 'new', placeholder: true }), 'card engineer-prc-7-blk-conflict-abcdef1-2 (re-raise this id)')
+ * assert.match(blockerCardLine({ id: 'engineer-pr-7-merge', state: 'answered', placeholder: false, label: 'Keep it failing' }), /^Eric already answered card engineer-pr-7-merge \("Keep it failing"\)/)
+ * ```
+ */
+export function blockerCardLine(c: BlockerCard): string {
+  if (c.state === 'answered') return `Eric already answered card ${c.id}${c.label ? ` ("${clip(c.label, 80)}")` : ''}, which covers this blocker: apply that answer, do not raise a new card or re-raise ${c.id}; report with ab reply ${c.id} "text" --status <working|done>`;
+  if (c.state === 'cleared') return `Eric took card ${c.id} down: do not raise a card for this blocker; report with ab say`;
+  if (!c.placeholder) return `your open card ${c.id} already covers this blocker: keep using it (ab reply ${c.id} "text" --status <working|done>, or re-raise ${c.id} keeping its question); do not raise a new card`;
+  return `card ${c.id} (re-raise this id)`;
+}
+
+/**
+ * Creates the placeholder card for a blocker, once: only when blockerCardFor says `new` (an open generation, Engineer's own open card, or a card
+ * Eric answered or cleared is left as it is, and nothing is written). A placeholder the script closed gets the next generation id. Returns the id
+ * blockerCardFor names.
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { ensureBlockerPlaceholder, liveDecisions } from './pr-comment-card.ts'
+ * const db = open(':memory:')
+ * const b = { repo: 'rows-backend', number: 7, prLink: 'https://github.com/ROWSHR/rows-backend/pull/7', kind: 'conflict', ext_id: 'abcdef1:conflict', sha: 'abcdef1', text: 'merge conflicts with dev', url: '' }
+ * assert.equal(ensureBlockerPlaceholder(db, b, new Date('2026-12-29T14:00:00Z')), 'engineer-prc-7-blk-conflict-abcdef1')
+ * assert.equal(ensureBlockerPlaceholder(db, b, new Date('2026-12-29T14:05:00Z')), 'engineer-prc-7-blk-conflict-abcdef1')
+ * assert.equal(liveDecisions(db).length, 1)
+ * ```
+ */
 export function ensureBlockerPlaceholder(db: DatabaseSync, b: BlockerRef, now: Date): string {
-  const cardId = blockerPlaceholderId(b);
+  const at = blockerCardFor(db, b);
+  if (at.state !== 'new') return at.id;
+  const cardId = at.id;
   const what = BLOCKER_TITLE[b.kind] ?? 'A merge blocker';
   // The blocker text is one long sentence (a resolved_unfixed snippet with three file paths ran 299-300 chars), so the board can't
   // split it at a sentence end: clipping at 300 got every such placeholder refused long_paragraph (pr-watch, Dec 9 2026). Clip to PARA_MAX.
@@ -296,9 +424,25 @@ const QUEUED_LINE = 'Queued for Engineer, not sent yet: Engineer replaces this c
 const handlingQuestion = (n: number | string) => `Engineer is handling a merge blocker on #${n}. Nothing is needed from you yet.`;
 const queuedQuestion = (n: number | string) => `A merge blocker on #${n} is queued for Engineer, not sent yet. Nothing is needed from you yet.`;
 
-/** Rewords an untouched blocker placeholder: queued while its ledger item has no dispatched_at, handling once it has. A card Engineer re-raised is left alone. */
+/**
+ * Rewords an untouched blocker placeholder: queued while its ledger item has no dispatched_at, handling once it has. A card Engineer re-raised is left alone.
+ * `cardId` is the base id; the newest open generation (`<base>-<n>`) is the one reworded. Returns true when it rewrote the card.
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { ensureBlockerPlaceholder, liveDecisions, setBlockerPlaceholderQueued } from './pr-comment-card.ts'
+ * const db = open(':memory:')
+ * const b = { repo: 'rows-backend', number: 7, prLink: 'https://github.com/ROWSHR/rows-backend/pull/7', kind: 'conflict', ext_id: 'abcdef1:conflict', sha: 'abcdef1', text: 'merge conflicts with dev', url: '' }
+ * const id = ensureBlockerPlaceholder(db, b, new Date('2026-12-29T14:00:00Z'))
+ * assert.equal(setBlockerPlaceholderQueued(db, id, false, new Date('2026-12-29T14:01:00Z')), true)
+ * assert.match(liveDecisions(db)[0].question, /^Engineer is handling/)
+ * ```
+ */
 export function setBlockerPlaceholderQueued(db: DatabaseSync, cardId: string, queued: boolean, now: Date): boolean {
-  const d = loadDecisions(db).find((x) => x.id === cardId);
+  // Callers name the base id: the newest open generation (<base>-<n>, a blocker that came back) is the card to reword.
+  const d = loadDecisions(db).filter((x) => isGeneration(cardId, x.id) && cardStillOpen(x)).sort((x, y) => genNo(cardId, y.id) - genNo(cardId, x.id))[0]
+    ?? loadDecisions(db).find((x) => x.id === cardId);
   if (!d || !isStatement(d) || d.answer || d.superseded_by || typeof d.context !== 'string') return false;
   const n = /-prc-(\d+)-/.exec(cardId)?.[1] ?? '';
   const [fromLine, toLine, fromQ, toQ] = queued ? [HANDLING_LINE, QUEUED_LINE, handlingQuestion(n), queuedQuestion(n)] : [QUEUED_LINE, HANDLING_LINE, queuedQuestion(n), handlingQuestion(n)];
@@ -308,21 +452,47 @@ export function setBlockerPlaceholderQueued(db: DatabaseSync, cardId: string, qu
   return writeCard(db, next as NewCard, now, { replace: true }).ok;
 }
 
-/** The blocker is gone: close its placeholder card if it is still the untouched handling placeholder (a re-raised card is Engineer's and stays). */
+/**
+ * The blocker is gone: close its placeholder cards (the base id and any later generation `<base>-<n>`) that are still the untouched handling
+ * placeholder (a re-raised card is Engineer's and stays; a card Eric answered is never touched). The close is a script answer (answered_by
+ * 'script'), so the blocker coming back gets the next generation (blockerCardFor). Returns true when it closed one.
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { closeBlockerPlaceholder, ensureBlockerPlaceholder, liveDecisions } from './pr-comment-card.ts'
+ * const db = open(':memory:')
+ * const b = { repo: 'rows-backend', number: 7, prLink: 'https://github.com/ROWSHR/rows-backend/pull/7', kind: 'conflict', ext_id: 'abcdef1:conflict', sha: 'abcdef1', text: 'merge conflicts with dev', url: '' }
+ * const id = ensureBlockerPlaceholder(db, b, new Date('2026-12-29T14:00:00Z'))
+ * assert.equal(closeBlockerPlaceholder(db, id, new Date('2026-12-29T14:05:00Z')), true)
+ * assert.equal(liveDecisions(db)[0].answer.answered_by, 'script')
+ * ```
+ */
 export function closeBlockerPlaceholder(db: DatabaseSync, cardId: string, now: Date): boolean {
-  const d = loadDecisions(db).find((x) => x.id === cardId);
-  if (!d || !isStatement(d) || d.answer || d.superseded_by) return false;
-  return settleCards(db, [cardId], { answer: 'Cleared: this blocker is gone.' }, now).length > 0;
+  const ids = loadDecisions(db).filter((d) => isGeneration(cardId, d.id) && isStatement(d) && !d.answer && !d.superseded_by).map((d) => d.id as string);
+  if (!ids.length) return false;
+  return settleCards(db, ids, { answer: 'Cleared: this blocker is gone.' }, now).length > 0;
 }
 
 /**
  * The PR's head moved: close its untouched placeholders of this blocker kind for older heads (not the current head's, never one Engineer
  * re-raised or Eric answered), noting the new head. Returns the closed ids. Engineer used to close these by hand: 79 "older head X is
- * superseded" statements on Dec 14 2026 between 12:09 and 2:05 PM ET.
+ * superseded" statements on Dec 14 2026 between 12:09 and 2:05 PM ET. Every generation of the current head's card (`<id>-<n>`) is kept too.
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { ensureBlockerPlaceholder, supersedeOlderBlockerPlaceholders } from './pr-comment-card.ts'
+ * const db = open(':memory:')
+ * const b = (sha: string) => ({ repo: 'rows-backend', number: 7, prLink: 'https://github.com/ROWSHR/rows-backend/pull/7', kind: 'missing_approvals', ext_id: sha + ':missing_approvals', sha, text: '0/1 approvals', url: '' })
+ * ensureBlockerPlaceholder(db, b('aaaaaaa'), new Date('2026-12-29T14:00:00Z'))
+ * ensureBlockerPlaceholder(db, b('bbbbbbb'), new Date('2026-12-29T14:01:00Z'))
+ * assert.deepEqual(supersedeOlderBlockerPlaceholders(db, 7, 'missing_approvals', 'bbbbbbb', new Date('2026-12-29T14:02:00Z')), ['engineer-prc-7-blk-missing-approvals-aaaaaaa'])
+ * ```
  */
 export function supersedeOlderBlockerPlaceholders(db: DatabaseSync, number: number, kind: string, headSha: string, now: Date): string[] {
   const prefix = blockerPlaceholderPrefix(number, kind);
   const current = blockerPlaceholderId({ number, kind, ext_id: headSha + ':' + kind, sha: headSha });
-  const old = loadDecisions(db).filter((d) => typeof d.id === 'string' && d.id.startsWith(prefix) && d.id !== current && isStatement(d) && !d.answer && !d.superseded_by).map((d) => d.id as string);
+  const old = loadDecisions(db).filter((d) => typeof d.id === 'string' && d.id.startsWith(prefix) && !isGeneration(current, d.id) && isStatement(d) && !d.answer && !d.superseded_by).map((d) => d.id as string);
   return old.length ? settleCards(db, old, { answer: 'Not needed: superseded by ' + short(headSha) + '.' }, now) : [];
 }

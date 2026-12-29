@@ -578,7 +578,7 @@ import { importQaFindings, parseQaEscape, parseQaFinding, parseQaRecord, parseQa
 import { turnHooks } from "../src/telemetry-turns.ts";
 import { sectionBytes, cardBlockBytes } from "../src/telemetry-exec.ts";
 import { migratePrNotes, parsePrNote, savePrNote } from "../src/pr-note.ts";
-import { afterError, allRaiseProblems, botOfKey, wokenBotOf, callerBot, fillAuthor, groupLinkError, optionsShapeError, lintRaise, sqlBoardIO, writeLog, writeRaise, ALLOWED, BOARD_BOTS, BULK_RE, EMPTY_BOARD, ID_RE, PRIORITIES, SAY_MAX, SAY_MIN_WORDS, assistantFieldError, cardKnownIn, bulkProblems, contextParaError, detailsError, detailsText, findingNumberOf, isBlank, isPerFindingReviewCard, isPriority, isPushCard, nonBlank, PUSH_CARD_RETIRED, paragraphError, postApprovalError, priorityOf, raiseShapeError, rawTicketError, sameSha, storedQaReadyId, openQaReadyDuplicate, sanitizeSvg, splitLongParagraphs, storedChecks, visibleLen, storedProblems, svgError, titleError, words } from "../src/raise-core.ts";
+import { afterError, allRaiseProblems, closedCardRefusal, botOfKey, wokenBotOf, callerBot, fillAuthor, groupLinkError, optionsShapeError, lintRaise, sqlBoardIO, writeLog, writeRaise, ALLOWED, BOARD_BOTS, BULK_RE, EMPTY_BOARD, ID_RE, PRIORITIES, SAY_MAX, SAY_MIN_WORDS, assistantFieldError, cardKnownIn, bulkProblems, contextParaError, detailsError, detailsText, findingNumberOf, isBlank, isPerFindingReviewCard, isPriority, isPushCard, nonBlank, PUSH_CARD_RETIRED, paragraphError, postApprovalError, priorityOf, raiseShapeError, rawTicketError, sameSha, storedQaReadyId, openQaReadyDuplicate, sanitizeSvg, splitLongParagraphs, storedChecks, visibleLen, storedProblems, svgError, titleError, words } from "../src/raise-core.ts";
 import { detailKeyOf, isItemKey, parseSayRef } from "../src/item-keys.ts";
 
 /**
@@ -1313,6 +1313,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (typeof d.id === "string") { try { const f = boardIO().load(); if ("b" in f) d.id = storedQaReadyId(f.b, d.id); } catch { /* writeRaise decides */ } }
   try { raiseDraft = structuredClone(d); } catch { raiseDraft = null; }
   refuseIdenticalResubmit(cmdName, raisedByFlag, d);
+  // A closed card (Eric answered, cleared, archived, sent, or the script closed it) is refused before any field rule, with what to do instead (GB-330).
+  if (typeof d.id === "string" && d.id.trim()) { const closed = closedCardRefusal(boardIO(), { ...d, id: d.id.trim() }); if (closed) dieRefuse(closed.code, closed.msg, closed.rule); }
   refuseDuplicateQaReady(d);
   refuseDuplicateQuestion(cmdName, raisedByFlag, d);
   refuseRepeatOk(cmdName, d);
@@ -3081,6 +3083,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   refuseIdenticalResubmit("build", bot, { kind, prose, pr: prS ?? null, ticket: ticket ?? null, topic: topic ?? null, id: idFlag ?? null, raise: doRaise });
   const built = buildCard(kind, prose, { bot, pr: prS ? Number(prS.replace("#", "")) : undefined, repo, ticket, topic, sha, priority, id: idFlag, hunks });
   if (typeof built.card?.id === "string" && built.card.id) builtCardId = built.card.id;   // refusal wakes debounce per card id (src/refusal-debounce.ts)
+  // --raise on a closed card: say so (and what to do instead) before the builder's formatting errors, like ab raise does (GB-330).
+  if (doRaise && builtCardId) { const closed = closedCardRefusal(boardIO(), built.card); if (closed) { refusalErrors = [raiseError(closed.rule, closed.msg)]; die(closed.code, closed.msg, closed.rule); } }
   if (!built.ok) bail(built.errors);
   refuseRepeatOk("build", built.card);
   if (CHECK_ONLY && !doRaise) { console.log(JSON.stringify({ ok: true, check: true, id: built.card?.id ?? null, card: built.card, note: "passes the build and raise rules; nothing written. Run the same command without --check to build." }, null, 2)); process.exit(0); }

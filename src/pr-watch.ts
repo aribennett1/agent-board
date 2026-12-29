@@ -4,7 +4,7 @@ import { lifecycle } from './telemetry-flow.ts';
 import { fileURLToPath } from 'node:url';
 import type { DeliverOpts } from './deliver.ts';
 import { etTime, forgetWakeState, makeBotSend, NOTICE_TAIL, SHA_FREE_KINDS, wakeBot, wakeSubject, withWake, type WakeEntry } from './bot-wake.ts';
-import { blockerPlaceholderId, closeBlockerPlaceholder, supersedeOlderBlockerPlaceholders, commentCovered, commentIdOf, commentKey, ensureBlockerPlaceholder, ensurePlaceholder, firstFindingCard, repeatFindingRef, namesComment, placeholderIdFor } from './pr-comment-card.ts';
+import { blockerCardFor, blockerCardLine, blockerPlaceholderId, closeBlockerPlaceholder, supersedeOlderBlockerPlaceholders, commentCovered, commentIdOf, commentKey, ensureBlockerPlaceholder, ensurePlaceholder, firstFindingCard, repeatFindingRef, namesComment, placeholderIdFor } from './pr-comment-card.ts';
 import { commentHasProof, commentProofAfter, endTarget, type WakeTargetRow } from './rewake.ts';
 import { recordCompletion } from './completion.ts';
 import { tx } from './board.ts';
@@ -843,10 +843,13 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
         const hang = r.kind === 'failed_check' ? (db.prepare("SELECT json_extract(detail, '$.hang') AS hang FROM work_items WHERE pr = ? AND kind = 'failed_check' AND json_extract(detail, '$.check') = ?").get(r.pr, d.check ?? r.snippet) as { hang: string | null } | undefined)?.hang : null;
         if (hang) bref.text = `${bref.text} (cancelled by the job timeout, a hang; ${String(hang).slice(0, 1500)})`;
         const hangNote = (hang ? ` (cancelled by the job timeout, a hang; ${String(hang).slice(0, 300).replace(/\s+/g, ' ')})` : '') + (r.kind === 'failed_check' ? checkDiagnosisNote(db, r.pr, d.check ?? r.snippet, now) : '');
-        const cardId = deps.dryRun ? blockerPlaceholderId(bref) : ensureBlockerPlaceholder(db, bref, now);
+        // The card Engineer can actually raise: a placeholder the script closed is never handed back (ab raise refuses an answered id, GB-330);
+        // blockerCardFor is read-only, so a dry run names the same card the real run writes.
+        if (!deps.dryRun) ensureBlockerPlaceholder(db, bref, now);
+        const cardLine = blockerCardLine(blockerCardFor(db, bref));
         const key = r.kind === 'failed_check' ? checkItemKey(repo, num, d.check ?? r.snippet) : blockerItemKey(r.pr, r.kind, r.ext_id);
         // A review-gate blocker's state is its text (which approvals are missing), not the head: bot-wake's SHA_FREE_KINDS dedups it across pushes.
-        return { ...base, key, kind: r.kind === 'failed_check' ? 'check' : r.kind, ...(SHA_FREE_KINDS.has(r.kind) ? { state: r.snippet.replace(GATE_STALE_NOTE, '') } : {}), ref: `${r.pr} ${what} at ${at7}${hangNote} -> card ${cardId} (re-raise this id)`, label: `#${num} ${what}`.trim(), link: r.kind === 'failed_check' ? (d.run ?? r.url ?? null) : base.link };
+        return { ...base, key, kind: r.kind === 'failed_check' ? 'check' : r.kind, ...(SHA_FREE_KINDS.has(r.kind) ? { state: r.snippet.replace(GATE_STALE_NOTE, '') } : {}), ref: `${r.pr} ${what} at ${at7}${hangNote} -> ${cardLine}`, label: `#${num} ${what}`.trim(), link: r.kind === 'failed_check' ? (d.run ?? r.url ?? null) : base.link };
       }
       const id = commentIdOf(r.url) ?? `x${createHash('sha256').update(r.ext_id).digest('hex').slice(0, 10)}`;
       const noun = r.kind === 'review' ? 'review' : 'comment';

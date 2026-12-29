@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { fixReplyError } from './fix-claim.ts';
 import { cardStale } from './ui-modules.ts';
 import { cardNamesComment, PRC_ID } from './pr-comment-card.ts';
-import { githubDraftOf, isPrCommentPlaceholder, isUndoPassCard, reraise, retireAnswerAsks, TERMINAL_TAIL, UNDO_PASS_YES } from './card-lifecycle.ts';
+import { clearedByNote, githubDraftOf, isPrCommentPlaceholder, isUndoPassCard, reraise, retireAnswerAsks, sentOut, sentOutReason, TERMINAL_TAIL, UNDO_PASS_YES } from './card-lifecycle.ts';
 import { applyCodeFences } from './code-fences.ts';
 import { contextInBodyError, missingContextError } from './comment-context.ts';
 import { carryDeclined, declinedForPr } from './declined.ts';
@@ -1483,6 +1483,53 @@ export function openQaReadyDuplicate(cards: Json[], id: string, sha?: unknown): 
 }
 
 /**
+ * The refusal for raising an id whose card is closed for good, or null: cleared by Eric, answered and archived, sent out, or answered with a final
+ * answer. `ab raise` and `ab build --raise` (with or without --check) run it before any field rule, so a bot learns the card is closed, and what to do
+ * instead, before it fixes formatting on a card it can never raise (GB-330: Engineer re-raised engineer-prc-2446-blk-conflict-ff1ff19, Dec 29 2026).
+ * A card the script closed (answered_by 'script', e.g. a blocker placeholder pr-watch cleared) names its open next generation (`<id>-<n>`) when there
+ * is one; a card Eric answered (app, chat or voice, a dismissal) says he did, with his answer. A card his note cleared is left to writeRaise
+ * (it reopens when the ask changed). Exit 4, terminal for this id.
+ *
+ * @example
+ * ```ts
+ * import { closedCardRefusal } from './raise-core.ts'
+ * const io = { load: () => ({ b: { decisions: [
+ *   { id: 'engineer-prc-7-blk-conflict-abcdef1', answer: { answer: 'script', answer_label: 'Cleared: this blocker is gone.', answered_by: 'script' } },
+ *   { id: 'engineer-prc-7-blk-conflict-abcdef1-2', kind: 'statement' },
+ *   { id: 'engineer-pr-7-merge', answer: { answer: 'keep', answer_label: 'Keep it failing', answered_by: 'chat' } },
+ * ] } }), isCleared: () => false, archived: () => false } as any
+ * assert.match(closedCardRefusal(io, { id: 'engineer-prc-7-blk-conflict-abcdef1' })!.msg, /raise engineer-prc-7-blk-conflict-abcdef1-2 instead/)
+ * assert.match(closedCardRefusal(io, { id: 'engineer-pr-7-merge' })!.msg, /Eric answered it \(chat\): "Keep it failing"/)
+ * assert.equal(closedCardRefusal(io, { id: 'engineer-new' }), null)
+ * ```
+ */
+export function closedCardRefusal(io: Pick<BoardIO, 'load' | 'isCleared' | 'archived'>, d: Json): Fail | null {
+  const id = String(d?.id ?? '');
+  if (!id) return null;
+  const f = io.load();
+  const list: Json[] = 'b' in f && Array.isArray(f.b.decisions) ? f.b.decisions : [];
+  const prev = list.find((x) => x?.id === id);
+  if (!prev) {
+    if (io.isCleared(id)) return refuse('cleared', 'refusing: ' + id + ' was cleared before. ' + clearedTail(d), 4);
+    if (io.archived(id)) return refuse('archived', 'refusing: ' + id + ' was answered and archived. ' + TERMINAL_TAIL, 4);
+    return null;
+  }
+  if (sentOut(prev)) return refuse('already_sent', 'refusing: ' + id + ' ' + sentOutReason(prev), 4);
+  if (!prev.answer || clearedByNote(prev)) return null;
+  const label = String(prev.answer.answer_label ?? prev.answer.answer ?? '').slice(0, 160);
+  if (prev.answer.answered_by === 'script') {
+    const gen = (x: Json) => typeof x?.id === 'string' && x.id.startsWith(id + '-') && /^\d+$/.test(x.id.slice(id.length + 1));
+    const next = list.filter((x) => gen(x) && !x.answer && !x.superseded_by && !sentOut(x)).sort((a, b) => Number(b.id.slice(id.length + 1)) - Number(a.id.slice(id.length + 1)))[0];
+    return refuse('answered', 'refusing: ' + id + ' is closed: the script closed it ("' + label + '"), not Eric, and a closed id is never raised again. '
+      + (next ? 'This blocker\'s open card is ' + next.id + ': raise ' + next.id + ' instead (same content, that id).'
+        : 'If the blocker came back, the latest pr-watch wake names the card to raise (ab context --bot Engineer); if it is gone, there is nothing to raise.')
+      + ' Terminal for ' + id + ' (exit 4): do not retry this id.', 4);
+  }
+  return refuse('answered', 'refusing: ' + id + ' is already answered; never restore an answered decision. Eric answered it (' + String(prev.answer.answered_by ?? 'app') + '): "' + label
+    + '". Apply his answer; do not ask him again under another id. ' + TERMINAL_TAIL, 4);
+}
+
+/**
  * The board part of a raise, atomic (see the header): refuses a cleared or archived id, applies the shared reraise() lifecycle, the shape rules that
  * need the stored card (author, group, link kept on a re-raise), stamps created_at / updated_at / reraised_at and stores the board. d must have
  * passed lintRaise. Returns the stored card, or the refusal with the exit code `ab` gives it (board untouched).
@@ -1516,7 +1563,7 @@ export function writeRaise(io: BoardIO, d: Json, o: RaiseOpts): RaiseOk | Fail {
     // The shared card lifecycle decides: a final answer is never restored; a card his note cleared comes back fresh when
     // the ask changed (his old answer asks stay as history under a retired id); an unchanged re-raise keeps his note parked.
     const again = reraise(k >= 0 ? b.decisions[k] : undefined, d);
-    if (!again.ok) return refuse(again.rule, 'refusing: ' + d.id + ' ' + again.reason, 4);
+    if (!again.ok) return (again.rule === 'answered' && closedCardRefusal(io, d)) || refuse(again.rule, 'refusing: ' + d.id + ' ' + again.reason, 4);
     // His answer the bot has not read yet must survive the reopen: it is returned (unread_answers) and stays NEW in ab context.
     let unreadAnswers: RaiseOk['unreadAnswers'] = [];
     if (again.reopened) {

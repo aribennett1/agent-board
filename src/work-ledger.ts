@@ -10,7 +10,7 @@ import { onWorkTransition, ciChecks } from './telemetry-flow.ts';
 import { lastAbCallAt, lastAbCallForPr, BUSY_WINDOW_MS } from './bot-activity.ts';
 import { wakeBot, NOTICE_TAIL, etTime, type WakeEntry } from './bot-wake.ts';
 import { checkItemKey, itemKey as makeItemKey } from './item-keys.ts';
-import { blockerPlaceholderId, setBlockerPlaceholderQueued } from './pr-comment-card.ts';
+import { blockerCardFor, blockerCardLine, blockerPlaceholderId, setBlockerPlaceholderQueued } from './pr-comment-card.ts';
 import { cardsOnPr } from './ticket-pr-link.ts';
 import { prIdentity } from './ui-modules.ts';
 import { cardEverExisted, openCardIds, settleCards, writeCard } from './card-write.ts';
@@ -688,7 +688,9 @@ function recordSupersededCancels(db: DatabaseSync, ref: { repo: string; number: 
  * Reconcile one of Eric's PRs after pr-watch read it. Never throws past its caller's try. Returns what it did, for tests and the pass log:
  * dispatched, resolved, reran and escalated item ids, whether it marked a draft ready, and the ids left waiting (with GB-327, Dec 28 2026, a
  * superseded cancelled check recorded open because the rollup is red: recordSupersededCancels, only with deps.ericPr). Review requests to Eric
- * on others' PRs are reconcileReviewWork's, not this function's.
+ * on others' PRs are reconcileReviewWork's, not this function's. A dispatched conflict or failed check names the card Engineer can raise for it
+ * (blockerCardFor / blockerCardLine: a generation after a script-closed placeholder, Engineer's own open card, or Eric's answer), and any open
+ * generation Engineer re-raised as a question counts as the item's open card.
  *
  * @example
  * ```ts
@@ -744,6 +746,15 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
   // 1. Observe.
   type Plan = { w: WorkItem; entry: WakeEntry; pending?: { pr: string; kind: string; ext_id: string }; placeholder?: string; waitingOn?: string | null };
   const plans: Plan[] = [];
+  // A conflict or failed check names the card Engineer can raise for it, like pr-watch's item line: never a placeholder the script closed
+  // (ab raise refuses it, GB-330), Engineer's own open card when it has one, or Eric's answer when he already decided.
+  const withCardLine = (p: Plan): WakeEntry => {
+    const sha = p.entry.sha, pend = p.pending;
+    if (!p.placeholder || !pend || !sha) return p.entry;
+    const [repo, n] = pend.pr.split('#');
+    const ext_id = pend.kind === 'failed_check' ? `${sha}:failed_check:${pend.ext_id.slice(pend.ext_id.indexOf(':') + 1)}` : pend.ext_id;
+    return { ...p.entry, ref: `${p.entry.ref} -> ${blockerCardLine(blockerCardFor(db, { repo, number: Number(n), prLink: '', kind: pend.kind, ext_id, sha, text: '', url: '' }))}` };
+  };
   const checkPlans: Plan[] = [];
   const jobs = deps.jobs ?? defaultJobs;
   const n = String(ref.number);
@@ -1094,7 +1105,8 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
       lastItemCall: deps.lastItemCall ? deps.lastItemCall(w.owner ?? 'Engineer', ref.repo, ref.number) : deps.lastCall ? deps.lastCall(w.owner ?? 'Engineer') : lastAbCallForPr(w.owner ?? 'Engineer', ref.repo, ref.number),
       claudeRunning: (deps.claudeRunning ?? claudeRunningFor)(ref.number),
       waitingOn: checkRunningNow ? 'ci_running' : null,
-      cardOpen: (!!p.placeholder && openQuestion(ds, p.placeholder)) || !!ownerCardAtHead(ds, w),
+      // Any generation of the placeholder (<id>-<n>, a blocker back after its card was closed) that Engineer re-raised as a question counts.
+      cardOpen: (!!p.placeholder && ds.some((d) => typeof d.id === 'string' && (d.id === p.placeholder || new RegExp(`^${p.placeholder}-\\d+$`).test(d.id)) && openQuestion(ds, d.id))) || !!ownerCardAtHead(ds, w),
       attempts, nextTryAt: w.next_try_at ? Date.parse(w.next_try_at) : leaseUntil !== null ? leaseUntil + REDISPATCH_BACKOFF_MS[0] : null,
       ...(w.kind === 'failed_check' ? { unsentSince: t.unsentSince } : {}),
     };
@@ -1118,7 +1130,7 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
     setWork(db, w.id, { state: dec.state, waiting_on: dec.waiting_on }, dec.reason, at);
     if (attempts !== w.attempts) setWork(db, w.id, { attempts }, 'counted_watch_wake', at);
     if (dec.action === 'escalate') exhausted.push(getWork(db, w.id)!);
-    else if (dec.action === 'dispatch' && !quiet) due.push({ w: getWork(db, w.id)!, entry: p.entry, reason: dec.reason, ...(p.pending ? { pending: p.pending } : {}) });
+    else if (dec.action === 'dispatch' && !quiet) due.push({ w: getWork(db, w.id)!, entry: withCardLine(p), reason: dec.reason, ...(p.pending ? { pending: p.pending } : {}) });
     else if (dec.waiting_on) out.waiting.push(w.id);
   }
   if (deps.deferDispatch) {
