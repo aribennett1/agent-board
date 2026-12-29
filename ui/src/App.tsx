@@ -37,6 +37,7 @@ import { Conversation } from "./Conversation";
 import { Badge } from "./Badge";
 import { Notifications } from "./Notifications";
 import { NotesTab } from "./NotesTab";
+import { activeNotes } from "./pageNote";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { MyPrs, MyTickets, PlannerTickets } from "./LiveLists";
 import { counts as feedCounts, plannerCount, type FeedPr, type FeedTicket } from "./liveLists";
@@ -1040,8 +1041,8 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
     { id: "home", label: "Home", count: openQs, urgent: openQs > 0 },
     { id: "mine", label: "My PRs", count: live.mineNeeds },
     { id: "planner", label: "Planner", count: planner.needs, urgent: planner.you > 0 },
-    // Notes are never your turn: no count, so no badge.
-    { id: "notes", label: "Notes" },
+    // Live notes, the same list the Notes tab shows. Never urgent, and never Eric's turn or on the favicon (turnItems skip notes).
+    { id: "notes", label: "Notes", count: activeNotes(board.page_notes ?? []).length },
     ...(project ? [{ id: "project" as const, label: projectLabel ?? "Project" }] : []),
   ];
 

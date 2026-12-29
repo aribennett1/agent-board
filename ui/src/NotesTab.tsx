@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { PageNote } from "./data/types";
+import { activeNotes } from "./pageNote";
 import { CardShell } from "./CardShell";
 import { DraftEditor } from "./DraftEditor";
 import { ErrorBoundary } from "./ErrorBoundary";
@@ -8,7 +9,8 @@ import { noticeTime } from "./Notifications";
 import { botPillClass, isBoardBot } from "./raisedBy";
 
 // The Notes tab (nav, under Planner): general notes the bots post with `ab note` (src/page-notes.ts), one card each with its
-// markdown body. A note is not a card to answer: it is never "your turn", never in a badge or on the favicon, and nobody is woken.
+// markdown body. A note is not a card to answer: it is never "your turn", never on the favicon, and nobody is woken. The nav shows
+// a plain count of live notes (activeNotes, the same list this tab shows).
 // Eric can edit a note's body (Save), dismiss it, and restore a dismissed one. His edit stays when the bot posts the note again:
 // the bot's newer version is offered under it ("Use <bot>'s version") instead of replacing his text.
 
@@ -136,7 +138,7 @@ export function NotesTab({ notes, now = new Date() }: { notes: PageNote[]; now?:
   useEffect(() => setLocal({}), [notes]);
   const change = (id: string, patch: Partial<PageNote>) => setLocal((l) => ({ ...l, [id]: { ...l[id], ...patch } }));
   const all = notes.map((n) => ({ ...n, ...local[n.id] }));
-  const live = all.filter((n) => n.cleared_at === null);
+  const live = activeNotes(all);
   const gone = all.filter((n) => n.cleared_at !== null);
   const card = (n: PageNote) => (
     <ErrorBoundary key={n.id} name={`note:${n.id}`}>

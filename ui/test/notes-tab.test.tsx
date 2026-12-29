@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Board } from "../src/data/types";
 import type { PageNote } from "../src/pageNote";
@@ -54,8 +54,9 @@ describe("Notes tab: a note is never your turn", () => {
     window.location.hash = "";
   });
 
-  it("adds a Notes tab under Planner with no badge; notes leave the title and favicon alone", async () => {
-    const board: Board = { updated_at: "2026-12-08T17:00:00.000Z", decisions: [], glance: { waiting: [], tickets: [] }, page_notes: [note("grok-a"), note("grok-b")] };
+  it("adds a Notes tab under Planner counting live notes only; notes leave Home, the title and favicon alone", async () => {
+    const page_notes = [note("grok-a"), note("grok-b"), note("grok-gone", { cleared_at: "2026-12-08T15:00:00.000Z" })];
+    const board: Board = { updated_at: "2026-12-08T17:00:00.000Z", decisions: [], glance: { waiting: [], tickets: [] }, page_notes };
     vi.resetModules();
     vi.doMock("../src/data/board", () => ({ board }));
     window.location.hash = "#notes";
@@ -66,13 +67,36 @@ describe("Notes tab: a note is never your turn", () => {
     expect(views.indexOf("notes")).toBe(views.indexOf("planner") + 1);
     const tab = nav.querySelector<HTMLElement>('[data-view="notes"]')!;
     expect(tab.getAttribute("aria-current")).toBe("page");
-    expect(tab.querySelector(".badge")).toBeNull();
+    // The same nav-count pill My PRs and Planner use; the dismissed note is not counted, and it is never urgent.
+    const pill = tab.querySelector<HTMLElement>(".badge.nav-count")!;
+    expect(pill.textContent).toBe("2");
+    expect(pill.classList.contains("urgent")).toBe(false);
     // Home's "your turn" count and the favicon read cards only.
     expect(nav.querySelector('[data-view="home"] .badge')).toBeNull();
     expect(document.title).toBe(badgeTitle.base);
     expect(document.querySelector("link[rel='icon']")?.getAttribute("href")).toBe(badgeTitle.baseIcon);
     expect(screen.getByRole("heading", { name: "Notes" })).toBeTruthy();
-    expect(document.querySelectorAll("[data-note-id]")).toHaveLength(2);
+    expect(document.querySelectorAll(".note-card:not(.dismissed)")).toHaveLength(2);
+  });
+
+  it("shows the count from any tab and follows notes added, dismissed and cleared", async () => {
+    const board: Board = { updated_at: "2026-12-08T17:00:00.000Z", decisions: [], glance: { waiting: [], tickets: [] }, page_notes: [note("grok-a")] };
+    vi.resetModules();
+    vi.doMock("../src/data/board", () => ({ board }));
+    window.location.hash = "#home";
+    const { default: Tabs } = await import("../src/Tabs");
+    const live = await import("../src/useLiveBoard");
+    render(<Tabs />);
+    const count = () => screen.getByRole("navigation", { name: "Views" }).querySelector('[data-view="notes"] .nav-count')?.textContent ?? null;
+    expect(count()).toBe("1");
+    act(() => live.pushBoard({ ...board, page_notes: [note("grok-a"), note("grok-b"), note("grok-c")] }));
+    expect(count()).toBe("3");
+    act(() => live.pushBoard({ ...board, page_notes: [note("grok-a"), note("grok-b", { cleared_at: "2026-12-08T17:05:00.000Z" }), note("grok-c")] }));
+    expect(count()).toBe("2");
+    act(() => live.pushBoard({ ...board, page_notes: [note("grok-a", { cleared_at: "2026-12-08T17:06:00.000Z" }), note("grok-c", { cleared_at: "2026-12-08T17:06:00.000Z" })] }));
+    expect(count()).toBeNull(); // zero live notes: no pill, like the other tabs
+    expect(document.title).toBe(badgeTitle.base);
+    expect(document.querySelector("link[rel='icon']")?.getAttribute("href")).toBe(badgeTitle.baseIcon);
   });
 });
 
