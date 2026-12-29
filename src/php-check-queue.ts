@@ -96,6 +96,28 @@ type Finished = { id: number; branch: string; status: string; summary: string | 
 /**
  * Per branch, the failed jobs in a row since its last pass, among jobs created in the last 4 hours (a pass resets the streak; a cancelled job
  * neither counts nor resets), with the latest failure's one line. Only branches with at least one failure appear. Never throws.
+ * (Timeouts on one branch for the work ledger: phpCheckTimeout below.)
+ *
+ * @example
+ * ```ts
+ * import { DatabaseSync } from 'node:sqlite'
+ * import { mkdtempSync } from 'node:fs'
+ * import { tmpdir } from 'node:os'
+ * import { join } from 'node:path'
+ * import { readFailureStreaks } from './php-check-queue.ts'
+ * const path = join(mkdtempSync(join(tmpdir(), 'phpq-')), 'queue.db')
+ * const q = new DatabaseSync(path)
+ * q.exec('CREATE TABLE jobs (id INTEGER PRIMARY KEY, branch TEXT, status TEXT, summary TEXT, log_path TEXT, created_at TEXT)')
+ * const add = q.prepare('INSERT INTO jobs (id, branch, status, summary, created_at) VALUES (?, ?, ?, ?, ?)')
+ * add.run(1, 'ericb/a', 'passed', null, '2026-12-29T15:00:00Z')
+ * add.run(2, 'ericb/a', 'failed', 'tests: failed (2 files, exit 1)', '2026-12-29T15:10:00Z')
+ * add.run(3, 'ericb/a', 'failed', 'FAILED: tests: timed out (194 files) [base origin/dev abc]', '2026-12-29T15:20:00Z')
+ * add.run(4, 'ericb/b', 'passed', null, '2026-12-29T15:20:00Z')
+ * q.close()
+ * const s = readFailureStreaks(path, new Date('2026-12-29T16:00:00Z'))
+ * assert.deepEqual(s.get('ericb/a'), { fails: 2, last_failure: 'tests: timed out (194 files)' })
+ * assert.equal(s.has('ericb/b'), false)
+ * ```
  */
 export function readFailureStreaks(dbPath: string = phpCheckDbPath(), now: Date = new Date()): Map<string, { fails: number; last_failure: string | null }> {
   const out = new Map<string, { fails: number; last_failure: string | null }>();
@@ -163,6 +185,44 @@ export function phpCheckActiveBranches(dbPath: string = phpCheckDbPath()): Set<s
     const db = new DatabaseSync(dbPath, { readOnly: true });
     try { return new Set((db.prepare("SELECT DISTINCT branch FROM jobs WHERE status IN ('queued', 'running')").all() as { branch: string }[]).map((r) => String(r.branch))); } finally { db.close(); }
   } catch { return new Set(); }
+}
+
+/** A php-check job that ran out of time (result_class 'timeout' or exit 124). */
+export type PhpCheckTimeout = { job: number; at: string; summary: string | null; origin: string | null };
+
+/**
+ * The latest php-check job on `branch` that timed out (result_class 'timeout' or exit_code 124) and finished after `since` (ISO), any origin
+ * (the pre-commit hook's jobs have bot 'hook' and wake nobody, so the work ledger records these itself, GB-337). Read-only; null when there is
+ * none, or the queue (or its result_class / exit_code / finished_at columns) cannot be read.
+ *
+ * @example
+ * ```ts
+ * import { DatabaseSync } from 'node:sqlite'
+ * import { mkdtempSync } from 'node:fs'
+ * import { tmpdir } from 'node:os'
+ * import { join } from 'node:path'
+ * import { phpCheckTimeout } from './php-check-queue.ts'
+ * const path = join(mkdtempSync(join(tmpdir(), 'phpq-')), 'queue.db')
+ * const q = new DatabaseSync(path)
+ * q.exec('CREATE TABLE jobs (id INTEGER PRIMARY KEY, branch TEXT, status TEXT, exit_code INTEGER, summary TEXT, result_class TEXT, origin TEXT, finished_at TEXT)')
+ * q.prepare('INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(2586, 'ericb/x', 'failed', 124, 'tests: timed out (194 files)', 'timeout', 'pre_commit', '2026-12-29T15:40:00Z')
+ * q.prepare('INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(2587, 'ericb/x', 'failed', 124, 'tests: timed out (194 files)', null, 'pre_commit', '2026-12-29T15:46:00Z')
+ * q.close()
+ * assert.deepEqual(phpCheckTimeout('ericb/x', '2026-12-29T00:00:00Z', path), { job: 2587, at: '2026-12-29T15:46:00Z', summary: 'tests: timed out (194 files)', origin: 'pre_commit' })
+ * assert.equal(phpCheckTimeout('ericb/x', '2026-12-29T16:00:00Z', path), null)
+ * assert.equal(phpCheckTimeout('ericb/other', '2026-12-29T00:00:00Z', path), null)
+ * ```
+ */
+export function phpCheckTimeout(branch: string, since: string, dbPath: string = phpCheckDbPath()): PhpCheckTimeout | null {
+  try {
+    if (!branch || !existsSync(dbPath)) return null;
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const r = db.prepare("SELECT id, finished_at, summary, origin FROM jobs WHERE branch = ? AND (result_class = 'timeout' OR exit_code = 124) AND finished_at > ? ORDER BY finished_at DESC, id DESC LIMIT 1")
+        .get(branch, since) as { id: number; finished_at: string; summary: string | null; origin: string | null } | undefined;
+      return r ? { job: Number(r.id), at: String(r.finished_at), summary: typeof r.summary === 'string' ? r.summary : null, origin: typeof r.origin === 'string' ? r.origin : null } : null;
+    } finally { db.close(); }
+  } catch { return null; }
 }
 
 /** What identifies a row: a PR number, a branch, a ticket key. */

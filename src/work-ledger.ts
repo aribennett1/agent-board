@@ -14,6 +14,8 @@ import { blockerCardFor, blockerCardLine, blockerPlaceholderId, setBlockerPlaceh
 import { cardsOnPr } from './ticket-pr-link.ts';
 import { prIdentity } from './ui-modules.ts';
 import { cardEverExisted, openCardIds, settleCards, writeCard } from './card-write.ts';
+import { postCommentsDone } from './card-lifecycle.ts';
+import { boxPauses, type PauseWindow } from './box-pause.ts';
 import { qaReadyCard } from './raise-core.ts';
 import { readyBlockers } from './ready-upkeep.ts';
 import { workflowRun } from './workflow-log.ts';
@@ -23,7 +25,7 @@ import { baseWithTip, isConflicting } from './pr-blockers.ts';
 import { errText, ghRun, ghWrite, invalidateGhReads } from './gh.ts';
 import { defaultJobs, JOB_MAX_MS, type Job, type JobRunner } from './work-jobs.ts';
 import { addNotReadyLabel, afterReady, removeNotReadyLabel, requestTierReviewers } from './pr-ready-steps.ts';
-import { phpCheckActiveBranches } from './php-check-queue.ts';
+import { phpCheckActiveBranches, phpCheckTimeout, type PhpCheckTimeout } from './php-check-queue.ts';
 import { endTarget, makeRewakeSend, tellBotNoCard } from './rewake.ts';
 import { handsOffReason, noteNotReady, notReadyLabelOf, NOT_READY_LABEL_NAME } from './not-ready.ts';
 import { readGithubWrites, syncNotReadyAccess } from './github-writes.ts';
@@ -241,15 +243,32 @@ export function decideWork(f: ExecFacts): Decision {
 /** What the item looks like (kind, head, its detail minus timestamps and this ledger's bookkeeping): equal hashes mean no new information. */
 export function workStateHash(w: Pick<WorkItem, 'kind' | 'sha' | 'detail'>): string {
   const d = detailOf(w);
-  const keep = Object.keys(d).filter((k) => !/_at$/.test(k) && !['dispatch_state', 'outcome_for', 'handled_sha'].includes(k)).sort();
+  const keep = Object.keys(d).filter((k) => !/_at$/.test(k) && !['dispatch_state', 'outcome_for', 'handled_sha', 'stall'].includes(k)).sort();
   return createHash('sha256').update(JSON.stringify([w.kind, w.sha, keep.map((k) => [k, d[k]])])).digest('hex').slice(0, 16);
 }
 
-/** True when an open item of this PR needs a fresh read now (its lease or backoff ran out), so pr-watch reads it even if GitHub shows no change. */
+/**
+ * True when an open item of this PR needs a fresh read now (its lease or backoff ran out), so pr-watch reads it even if GitHub shows no change.
+ * Also when an owned conflict, failed check or base-behind item (any of blocked, working, assigned, waiting) has no stall record at its head yet
+ * or its next stall check is due (detail.stall.due_at, GB-337): a blocked item would otherwise never be read again while GitHub is quiet.
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { observeWork, setWork, workDue } from './work-ledger.ts'
+ * const db = open(':memory:')
+ * const at = '2026-12-29T12:00:00.000Z'
+ * const w = observeWork(db, { id: 'conflict:widgets/9', kind: 'conflict', pr: 'widgets#9', sha: 'f'.repeat(40), owner: 'Engineer' }, at)
+ * setWork(db, w.id, { state: 'blocked', waiting_on: 'eric_card', detail: JSON.stringify({ stall: { head: w.sha, due_at: '2026-12-29T13:15:00.000Z' } }) }, 'test', at)
+ * assert.equal(workDue(db, 'widgets#9', new Date('2026-12-29T13:00:00Z')), false)
+ * assert.equal(workDue(db, 'widgets#9', new Date('2026-12-29T13:15:00Z')), true)
+ * ```
+ */
 export function workDue(db: DatabaseSync, pr: string, now: Date): boolean {
   const t = now.getTime();
-  return openWork(db, { pr }).some((w) => !['escalated', 'blocked'].includes(w.state) && w.waiting_on !== 'eric'
-    && ((w.lease_until && Date.parse(w.lease_until) <= t) || (w.next_try_at && Date.parse(w.next_try_at) <= t) || w.state === 'unassigned' || SCRIPT_WAITS.has(w.waiting_on ?? '')));
+  return openWork(db, { pr }).some((w) => (!['escalated', 'blocked'].includes(w.state) && w.waiting_on !== 'eric'
+    && ((w.lease_until && Date.parse(w.lease_until) <= t) || (w.next_try_at && Date.parse(w.next_try_at) <= t) || w.state === 'unassigned' || SCRIPT_WAITS.has(w.waiting_on ?? '')))
+    || stallDue(w, t));
 }
 
 /** Open items with no owner doing anything, no legit wait and no card: what the invariant forbids. Read-only. */
@@ -331,7 +350,8 @@ function targetFacts(db: DatabaseSync, wakeKey: string | null, pendingRow: { pr:
 function boardDecisions(db: DatabaseSync): Json[] {
   try { const r = db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as { json: string } | undefined; return r ? (JSON.parse(r.json).decisions ?? []) : []; } catch { return []; }
 }
-const openQuestion = (ds: Json[], id: string) => ds.some((d) => d.id === id && d.kind !== 'statement' && !d.answer && !d.superseded_by && !d.settled);
+// A reply card whose post_comments were all posted or skipped is finished with no top-level answer (postCommentsDone): not open (rows-backend#2446, GB-337).
+const openQuestion = (ds: Json[], id: string) => ds.some((d) => d.id === id && d.kind !== 'statement' && !d.answer && !d.superseded_by && !d.settled && !postCommentsDone(d));
 /** An open question card the item's owner raised on its PR at its head sha (a card with no sha, or another one, is not about this head): the owner already put the item to Eric. */
 const ownerCardAtHead = (ds: Json[], w: Pick<WorkItem, 'pr' | 'owner' | 'sha'>): Json | undefined => {
   const head = w.sha ?? '';
@@ -412,14 +432,32 @@ const ESCALATION_PREFIX = 'grok-work-escalation-';
  * the stuck and silent bot alerts (rewake.ts tellBotNoCard), at most once per set of items per 2 hours (the failure hook's DEDUPE_MS). The items are
  * marked escalated with the old card id as their marker, so they are not escalated again until their head sha changes. An item Eric took at its
  * current head ("I'll handle it"), or one already escalated, is never escalated again (Eric, Dec 11 2026: "You already asked me about this").
+ * `lead` replaces "after <MAX_DISPATCHES> tries" in the text (a stalled blocker, GB-337, was not tried that many times). Returns the escalation id,
+ * or null when nothing was left to escalate.
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { escalateWork, getWork, observeWork } from './work-ledger.ts'
+ * const db = open(':memory:')
+ * const now = new Date('2026-12-29T18:00:00Z')
+ * const w = observeWork(db, { id: 'conflict:widgets/9', kind: 'conflict', pr: 'widgets#9', sha: 'f'.repeat(40), owner: 'Engineer' }, now.toISOString())
+ * return escalateWork(db, 'Engineer', [w], now, 'merge conflict on #9 unresolved on GitHub for 3 h', async () => true, 'while it stalled').then((id) => {
+ *   assert.match(String(id), /^grok-work-escalation-engineer-/)
+ *   assert.equal(getWork(db, w.id)?.state, 'escalated')
+ *   const line = db.prepare("SELECT text FROM activity_log WHERE kind = 'wake.work_escalation'").get() as { text: string }
+ *   assert.match(line.text, /could not clear 1 PR blocker while it stalled \(merge conflict on #9 unresolved on GitHub for 3 h\)/)
+ *   return escalateWork(db, 'Engineer', [getWork(db, w.id)!], now, 'again')
+ * }).then((again) => assert.equal(again, null))
+ * ```
  */
-export async function escalateWork(db: DatabaseSync, owner: string, all0: WorkItem[], now: Date, why: string, grokSend?: GrokSend): Promise<string | null> {
+export async function escalateWork(db: DatabaseSync, owner: string, all0: WorkItem[], now: Date, why: string, grokSend?: GrokSend, lead?: string): Promise<string | null> {
   const items = all0.filter((w) => !handledAtHead(w) && !(w.state === 'escalated' && w.card_id));
   if (!items.length) return null;
   const id = ESCALATION_PREFIX + slug(owner) + '-' + createHash('sha256').update(items.map((w) => w.id + '@' + (w.sha ?? '')).sort().join('\n')).digest('hex').slice(0, 10);
   const prs = [...new Set(items.map((w) => w.pr))];
   const lines = items.map((w) => { const d = detailOf(w); return w.pr + ' ' + (d.label ?? w.kind) + (w.sha ? ' at ' + w.sha.slice(0, 7) : '') + ': ' + w.state.replace(/_/g, ' ') + ' after ' + w.attempts + ' dispatch' + (w.attempts === 1 ? '' : 'es'); });
-  const what = owner + ' could not clear ' + items.length + ' PR blocker' + (items.length === 1 ? '' : 's') + ' after ' + MAX_DISPATCHES + ' tries (' + why + '): ' + lines.join('; ') + '.';
+  const what = owner + ' could not clear ' + items.length + ' PR blocker' + (items.length === 1 ? '' : 's') + ' ' + (lead ?? 'after ' + MAX_DISPATCHES + ' tries') + ' (' + why + '): ' + lines.join('; ') + '.';
   await tellBotNoCard(db, grokSender(db, grokSend), {
     kind: ESCALATION_KIND, key: id, bot: 'Grok Bot', category: 'recovery', itemKey: items.length === 1 ? items[0].wake_key : null, withinMs: DEDUPE_MS,
     text: (what + ' Eric gets no card about this; the items stay escalated until a new commit. ' + NOTICE_TAIL).slice(0, 800),
@@ -449,10 +487,174 @@ export function applyEscalationAnswers(db: DatabaseSync, at: string): void {
   }
 }
 
+// ── stalled blockers (GB-337) ───────────────────────────────────────────
+// rows-backend#2446, Dec 28-29 2026: a conflict sat blocked for days on a finished reply card, and on Dec 29 Engineer merged locally, the
+// pre-commit hook's php-check timed out (jobs 2586, 2587, exit 124) and nothing was pushed. Nobody was told. Deterministic, no LLM:
+// a conflict, failed check or base-behind blocker a bot owns that sees no push for STALLED_BLOCKER_MS (clock below) wakes its owner once as
+// stuck; still no push STALLED_BLOCKER_MS after that wake goes to escalateWork (activity log and Grok Bot, never Eric's Home: Eric, Dec 16 2026).
+
+/**
+ * How long an owned blocker may go without a push before its owner is woken as stuck, and again before it is escalated (env AB_STALLED_BLOCKER_MS, ms).
+ *
+ * @example
+ * ```ts
+ * import { STALLED_BLOCKER_MS } from './work-ledger.ts'
+ * const prev = process.env.AB_STALLED_BLOCKER_MS
+ * delete process.env.AB_STALLED_BLOCKER_MS
+ * assert.equal(STALLED_BLOCKER_MS(), 75 * 60_000)
+ * process.env.AB_STALLED_BLOCKER_MS = '600000'
+ * assert.equal(STALLED_BLOCKER_MS(), 600_000)
+ * if (prev === undefined) delete process.env.AB_STALLED_BLOCKER_MS; else process.env.AB_STALLED_BLOCKER_MS = prev
+ * ```
+ */
+export const STALLED_BLOCKER_MS = (): number => { const v = Number(process.env.AB_STALLED_BLOCKER_MS); return Number.isFinite(v) && v > 0 ? v : 75 * 60_000; };
+/** A queued or running php-check job or Claude run on the branch pauses the clock (work in progress), at most this long per clock start: a hung job never hides a stall. */
+const STALL_WORK_PAUSE_CAP_MS = 60 * 60_000;
+/** While the clock is paused, pr-watch re-reads the PR this often to look again. */
+const STALL_RECHECK_MS = 15 * 60_000;
+const STALL_KINDS = new Set<WorkKind>(['conflict', 'failed_check', 'base_behind']);
+/** The states the stall clock watches; unassigned, finished_unhandled and failed_to_start are the redispatch loop's, which ends in its own escalation. */
+const STALL_STATES = new Set<WorkState>(['blocked', 'working', 'assigned', 'waiting']);
+
+const stallWatched = (w: WorkItem): boolean => STALL_KINDS.has(w.kind) && STALL_STATES.has(w.state) && w.owner !== 'script' && w.owner !== 'Eric' && !handledAtHead(w);
+
+/** pr-watch must read this PR now: a watched item has no stall record yet, or its next stall check (detail.stall.due_at) is here. */
+function stallDue(w: WorkItem, t: number): boolean {
+  if (!stallWatched(w)) return false;
+  const s = detailOf(w).stall;
+  if (!s || s.head !== w.sha) return true;
+  return !!s.due_at && Date.parse(s.due_at) <= t;
+}
+
+/** When the item's current episode began: its latest detected / reopened / new_head transition (the last head change the ledger saw), else first_seen_at. */
+function episodeStart(db: DatabaseSync, w: WorkItem): string {
+  const r = db.prepare("SELECT max(at) AS at FROM work_transitions WHERE item_id = ? AND reason IN ('detected', 'reopened', 'new_head')").get(w.id) as { at: string | null } | undefined;
+  return r?.at ?? w.first_seen_at;
+}
+
+/** Milliseconds of [from, to] inside box pauses (src/box-pause.ts): nothing runs then, bots included. */
+const pausedWithin = (pauses: PauseWindow[], from: number, to: number): number =>
+  pauses.reduce((s, p) => s + Math.max(0, Math.min(to, p.end) - Math.max(from, p.start)), 0);
+
+/** A real open question on this PR at this head, by anyone (a finished reply card is not one, postCommentsDone): Eric has the next move. */
+const ericQuestionAtHead = (ds: Json[], w: Pick<WorkItem, 'pr' | 'sha'>): boolean => {
+  const head = w.sha ?? '';
+  const id = prIdentity(w.pr);
+  return !!head && !!id && cardsOnPr(ds, id).some((d) => openQuestion(ds, d.id) && !!d.sha && (head.startsWith(d.sha) || d.sha.startsWith(head)));
+};
+
+const LABEL_OF: Record<string, string> = { conflict: 'merge conflict', failed_check: 'failed check', base_behind: 'base behind' };
+const hoursSince = (from: string, t: number): string => { const h = (t - Date.parse(from)) / 3_600_000; return h < 1 ? `${Math.max(1, Math.round(h * 60))} min` : `${Math.round(h * 10) / 10} h`; };
+const timeoutLine = (lt: Json | undefined): string => lt?.at ? `local ${String(lt.origin ?? 'php-check').replace(/_/g, '-')} check timed out at ${etTime(new Date(lt.at))} (php-check job ${lt.job}${lt.summary ? `: ${lt.summary}` : ''})` : '';
+
+/**
+ * A php-check job on the PR's branch that timed out since the item's episode began (the pre-commit hook's jobs have bot 'hook' and wake nobody):
+ * recorded as detail.local_check_timeout, with one work_transitions row (reason local_check_timeout) the first time each job is seen.
+ */
+function recordLocalTimeout(db: DatabaseSync, w: WorkItem, branch: string, deps: PrWorkDeps, at: string): WorkItem {
+  if (!branch) return w;
+  const hit = (deps.localCheckTimeout ?? phpCheckTimeout)(branch, episodeStart(db, w));
+  const d = detailOf(w);
+  if (!hit || d.local_check_timeout?.job === hit.job) return w;
+  const next = setWork(db, w.id, { detail: JSON.stringify({ ...d, local_check_timeout: hit }) }, 'local_check_timeout', at) ?? w;
+  const evidence = `php-check job ${hit.job} on ${branch} (${hit.origin ?? 'origin unknown'}) timed out at ${hit.at}${hit.summary ? `: ${hit.summary}` : ''}`;
+  db.prepare('INSERT INTO work_transitions (item_id, at, from_state, to_state, owner, waiting_on, reason, evidence, sha) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .run(w.id, at, w.state, w.state, w.owner, w.waiting_on, 'local_check_timeout', evidence, w.sha);
+  telemetry(next, 'local_check_timeout', { from: w.state, fromWaiting: w.waiting_on, reason: 'local_check_timeout', evidence, at });
+  return next;
+}
+
+const STALL_INSTRUCTION = `A PR blocker you own has had no push for a while and looks stuck. Finish it and push (under its standing OK), or, if it needs Eric's judgment, re-raise its card as a question. If a local check timed out, rerun it or split the commit; do not leave a local merge or commit unpushed. If nothing is pushed the board escalates it to Grok Bot. ${NOTICE_TAIL}`;
+
+/**
+ * The stall clock of one PR's owned blockers, after the ledger's pass. The clock starts at the later of the owner's last pickup (dispatch, wake,
+ * assignment, the stage-1 stuck wake) and the item's last head change (else its episode's start), and does not run while Eric has the move (an
+ * open question at the head) or during box pauses; a php-check job or Claude run on the branch pauses it for at most STALL_WORK_PAUSE_CAP_MS.
+ * Pauses are accounted pass by pass in detail.stall. Stage 1: one wake to the owner (state stall:<head>:1). Stage 2: escalateWork. A new head
+ * starts over. Returns the escalated item ids.
+ */
+async function stallStep(db: DatabaseSync, c: { pr: string; number: number; sha: string | null; branch: string }, ds: Json[], now: Date, deps: PrWorkDeps): Promise<string[]> {
+  const at = now.toISOString(), t = now.getTime(), limit = STALLED_BLOCKER_MS();
+  let pauses: PauseWindow[] = [];
+  try { pauses = boxPauses(db, now); } catch { /* no activity log: wall clock */ }
+  let busy: boolean | null = null;
+  const working = () => busy ??= (!!c.branch && (deps.phpCheckBranches ?? (() => phpCheckActiveBranches()))().has(c.branch)) || (deps.claudeRunning ?? claudeRunningFor)(c.number);
+  const wakes: { w: WorkItem; line: string }[] = [];
+  const escalations: { w: WorkItem; why: string }[] = [];
+  for (const w0 of openWork(db, { pr: c.pr })) {
+    if (!STALL_KINDS.has(w0.kind)) continue;
+    const w = recordLocalTimeout(db, w0, c.branch, deps, at);
+    if (!stallWatched(w)) continue;
+    const d = detailOf(w);
+    const prev: Json = d.stall?.head === w.sha ? d.stall : {};
+    const stage = Number(prev.stage ?? 0);
+    if (stage >= 2) continue;
+    const headAt = Date.parse(episodeStart(db, w));
+    const picks = [w.dispatched_at, w.assigned_at, prev.woke_at].map((x) => (x ? Date.parse(x) : NaN)).concat(targetFacts(db, w.wake_key, null, t).lastWoken ?? NaN).filter((x) => !Number.isNaN(x));
+    const startMs = Math.max(headAt, ...picks);
+    const start = new Date(startMs).toISOString();
+    const fresh = prev.start !== start;
+    let paused = fresh ? 0 : Number(prev.paused_ms ?? 0);
+    let workPaused = fresh ? 0 : Number(prev.work_paused_ms ?? 0);
+    const last = fresh ? startMs : Math.max(startMs, Date.parse(prev.last_at ?? start));
+    const delta = Math.max(0, t - last - pausedWithin(pauses, last, t));
+    const why = ericQuestionAtHead(ds, w) ? 'eric_question' : working() && workPaused < STALL_WORK_PAUSE_CAP_MS ? 'work_in_progress' : null;
+    if (why === 'eric_question') paused += delta;
+    else if (why === 'work_in_progress') { const add = Math.min(delta, STALL_WORK_PAUSE_CAP_MS - workPaused); workPaused += add; paused += add; }
+    const elapsed = Math.max(0, t - startMs - pausedWithin(pauses, startMs, t) - paused);
+    const next: Json = { ...prev, head: w.sha, stage, start, paused_ms: paused, work_paused_ms: workPaused, last_at: at, paused: why,
+      due_at: new Date(why ? t + STALL_RECHECK_MS : t + Math.max(0, limit - elapsed)).toISOString() };
+    const label = `${LABEL_OF[w.kind] ?? w.kind}${d.check ? ` "${d.check}"` : ''} on #${c.number}`;
+    const lt = timeoutLine(d.local_check_timeout);
+    if (!why && elapsed >= limit && !deps.dryRun && !deps.seedPass) {
+      if (stage === 0) {
+        Object.assign(next, { stage: 1, at, since: start });
+        wakes.push({ w, line: `${c.pr} ${label} at ${(w.sha ?? '').slice(0, 7)} is stuck: nothing pushed since ${etTime(new Date(start))} (${hoursSince(start, t)})${lt ? `; ${lt}` : ''}. ${prLink(c.pr)}` });
+      } else {
+        Object.assign(next, { stage: 2, escalated_at: at, due_at: null });
+        escalations.push({ w, why: `${label} unresolved on GitHub for ${hoursSince(prev.since ?? start, t)}; ${w.owner} was re-woken as stuck at ${etTime(new Date(prev.at ?? start))} and nothing was pushed${lt ? `; ${lt}` : ''}` });
+      }
+    }
+    setWork(db, w.id, { detail: JSON.stringify({ ...detailOf(getWork(db, w.id) ?? w), stall: next }) }, 'stall_clock', at);
+  }
+  if (wakes.length) {
+    const owner = wakes[0].w.owner ?? 'Engineer';
+    let ok = false;
+    if (deps.send) {
+      const text = wakes.map((x) => x.line).join('\n');
+      try {
+        ok = await wakeBot({ db, kind: 'act', bot: owner.toLowerCase(), send: deps.send, task: 'work-ledger', at, refs: wakes.map((x) => x.w.id),
+          items: wakes.map(({ w, line }) => ({ key: w.wake_key ?? w.id, kind: w.kind === 'failed_check' ? 'check' : w.kind, ref: line, label: `#${c.number} stuck ${LABEL_OF[w.kind] ?? w.kind}`, pr: c.pr, sha: w.sha, link: prLink(c.pr), state: `stall:${w.sha ?? ''}:1` })),
+          payload: { event: 'work.stalled', to_bot: owner, stuck: true, text, instruction: STALL_INSTRUCTION, read_more: `ab context --bot ${owner}` },
+          okLine: `work-ledger: woke ${owner} as stuck on ${wakes.map((x) => x.w.id).join(', ')}`, failLine: `work-ledger: ${owner}'s webhook did not accept the stuck wake for ${wakes.map((x) => x.w.id).join(', ')}` });
+      } catch (e) { console.error(`work-ledger: stuck wake for ${wakes.map((x) => x.w.id).join(', ')} failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`); }
+    }
+    // Recorded whether or not the webhook took it: one stuck wake per head; an owner who cannot be reached is escalated on the same clock.
+    for (const { w, line } of wakes) {
+      const cur = getWork(db, w.id)!;
+      const s = detailOf(cur).stall;
+      setWork(db, w.id, { detail: JSON.stringify({ ...detailOf(cur), stall: { ...s, woke_at: at, delivered: ok, due_at: new Date(t + limit).toISOString() } }) }, 'stall_clock', at);
+      db.prepare('INSERT INTO work_transitions (item_id, at, from_state, to_state, owner, waiting_on, reason, evidence, sha) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(w.id, at, cur.state, cur.state, cur.owner, cur.waiting_on, ok ? 'stalled_woken' : 'stalled_wake_refused', line.slice(0, 500), cur.sha);
+      emit({ source: 'wake', kind: 'work.stalled', occurred_at: at, outcome: ok ? 'delivered' : 'refused', bot: owner, repo: c.pr.split('#')[0], pr: String(c.number), sha: w.sha, correlation_id: w.id, meta: { item: w.id, stage: 1, since: s?.since ?? null } });
+    }
+  }
+  const out: string[] = [];
+  for (const { w, why } of escalations) {
+    const cur = getWork(db, w.id)!;
+    const id = await escalateWork(db, cur.owner ?? 'Engineer', [cur], now, why, deps.grokSend, 'after a stuck wake, with nothing pushed');
+    if (id) out.push(w.id);
+    emit({ source: 'automation', kind: 'op.stall_escalation', occurred_at: at, outcome: id ? 'escalated' : 'skipped', repo: c.pr.split('#')[0], pr: String(c.number), sha: w.sha, correlation_id: w.id, meta: { item: w.id, why } });
+  }
+  return out;
+}
+
 // ── one PR of Eric's (pr-watch) ─────────────────────────────────────────
 export type PrWorkDeps = {
   /** Branches with a php-check job queued or running (default: the box's queue). */
   phpCheckBranches?: () => Set<string>;
+  /** The latest php-check job on a branch that timed out after an ISO time (default: the box's queue, src/php-check-queue.ts phpCheckTimeout). */
+  localCheckTimeout?: (branch: string, since: string) => PhpCheckTimeout | null;
   send?: WorkSend;
   /** Where a CI infrastructure escalation wakes Grok Bot (default: Grok Bot's own board webhook, as the re-wakes and the failure hook use). */
   grokSend?: (payload: Record<string, any>) => Promise<boolean>;
@@ -691,7 +893,9 @@ function recordSupersededCancels(db: DatabaseSync, ref: { repo: string; number: 
  * superseded cancelled check recorded open because the rollup is red: recordSupersededCancels, only with deps.ericPr). Review requests to Eric
  * on others' PRs are reconcileReviewWork's, not this function's (including its dev-only review-card gate, src/base-gate.ts). A dispatched conflict or failed check names the card Engineer can raise for it
  * (blockerCardFor / blockerCardLine: a generation after a script-closed placeholder, Engineer's own open card, or Eric's answer), and any open
- * generation Engineer re-raised as a question counts as the item's open card.
+ * generation Engineer re-raised as a question counts as the item's open card; a reply card whose post_comments are all posted or skipped does not
+ * (rows-backend#2446). Last, the stall step (GB-337): a php-check timeout on the branch is recorded on its conflict / failed check / base-behind
+ * items (detail.local_check_timeout), and an owned blocker with no push for STALLED_BLOCKER_MS wakes its owner once as stuck, then is escalated.
  *
  * @example
  * ```ts
@@ -1148,6 +1352,8 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
       if (id) out.escalated.push(...list.map((w) => w.id));
     }
     out.escalated.push(...await escalateInfra(db, now, deps.grokSend));
+    // Owned blockers with no push for too long: a stuck wake, then Grok Bot (GB-337). Also records local php-check timeouts on the items.
+    out.escalated.push(...await stallStep(db, { pr, number: ref.number, sha, branch }, boardDecisions(db), now, deps));
   }
   return out;
 }

@@ -339,6 +339,23 @@ export const turnKey = (uid: string, rev?: string): string => (rev ? `${uid}@${r
 const doneItem = (x: Json) => x.status === 'posted' || x.status === 'skipped';
 
 /**
+ * A reply card whose drafted GitHub comments (post_comments) are all posted or skipped is finished, even with no top-level answer: Eric answered
+ * on the comment rows and the board sent them (the same rule src/rewake.ts isClosed uses for a ":all" ask). False for a card with no post_comments.
+ * rows-backend#2446: engineer-prc-2446-5050320855-reply, posted Dec 24 2026, kept the conflict "waiting on Eric's card" until Dec 29.
+ *
+ * @example
+ * ```ts
+ * import { postCommentsDone } from './card-lifecycle.ts'
+ * assert.equal(postCommentsDone({ id: 'r', post_comments: [{ status: 'posted' }, { status: 'skipped' }] }), true)
+ * assert.equal(postCommentsDone({ id: 'r', post_comments: [{ status: 'posted' }, { status: 'draft' }] }), false)
+ * assert.equal(postCommentsDone({ id: 'q', question: 'Keep it?' }), false)
+ * assert.equal(postCommentsDone({ id: 'r', post_comments: [] }), false)
+ * ```
+ */
+export const postCommentsDone = (d: Json | null | undefined): boolean =>
+  Array.isArray(d?.post_comments) && d.post_comments.length > 0 && d.post_comments.every((c: Json) => !!c && doneItem(c));
+
+/**
  * Parks his note on a card or a finding: pending_bot {at, note}. Skips answered or finished things, blank notes, notes
  * older than the thing's latest re-ask, and notes older than one already parked. True when it changed the thing.
  */
