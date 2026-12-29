@@ -15,14 +15,17 @@ const USAGE = `usage: board <command>
   tick [--drift <json file>]
   drift <json file>
   report [--since ISO]
-  dev-merge --repo <path> [--base <branch>] [--gh-author <login,...>] [--only <branch>] [--worktree-root <dir>] [--push-cmd <cmd>] [--dry-run]
-            each open PR merges origin/<its base> and pushes (no CI/stamps); stacks root to leaf;
+  dev-merge --repo <path> --only <branch> [--probe] [--base <branch>] [--gh-author <login,...>] [--worktree-root <dir>] [--push-cmd <cmd>]
+  dev-merge --repo <path> --dry-run [--only <branch>] [--gh-author <login,...>]
+            conflict probe for ONE open PR: merges origin/<its base> into it and pushes nothing (--probe is implied);
+            exit 10 conflict, 11 clean (merge undone, nothing pushed), 0 already up to date, 1 anything else;
+            without --only it refuses: no bulk merge into several PRs (Eric, Dec 29 2026 5:11 PM ET);
             authors default to Eric plus the PRs he took over (src/pr-authors.json);
-            {base} in --push-cmd is that base; --dry-run prints the order and merge source only
+            --dry-run prints the stack order and merge source only (read-only, --only optional)
 env: AGENT_BOARD_DB (default ./agent-board.db), AGENT_BOT (default for --bot),
      AGENT_BOARD_BASE (default main), AGENT_BOARD_GH_AUTHOR (comma-separated; default src/pr-authors.json)`;
 
-const BOOL = new Set(['new-cycle', 'dry-run']);
+const BOOL = new Set(['new-cycle', 'dry-run', 'probe']);
 const pos: string[] = [];
 const flags: Record<string, string> = {};
 const argv = process.argv.slice(2);
@@ -101,6 +104,12 @@ try {
     }
     case 'dev-merge': {
       const repo = need(flags.repo, '--repo');
+      // --only: one branch's conflict probe (dev-merge-loop.sh --merge-one, the work ledger's conflict step). Every real run is
+      // per-PR and never pushes a clean merge (Eric, Dec 29 2026 5:11 PM ET): dev goes into a branch only for a real conflict or
+      // within a push made for another reason. No mode merges dev into several PRs at once; only --dry-run may list them all.
+      const only = flags.only;
+      if (flags.probe && !only) fail('--probe needs --only <branch>');
+      if (!only && !flags['dry-run']) fail('dev-merge refuses to run without --only <branch>: there is no bulk merge into several PRs; nothing merged or pushed');
       // Whose open PRs: --gh-author / AGENT_BOARD_GH_AUTHOR (comma-separated), else Eric plus the
       // PRs he took over (pr-authors.json, the same list the PR watch uses). Read-only.
       const listed = (flags['gh-author'] ?? process.env.AGENT_BOARD_GH_AUTHOR)?.split(',').map((a) => a.trim()).filter(Boolean);
@@ -108,9 +117,7 @@ try {
       const authors = listed?.length ? listed : prAuthors(slug.split('/')[1]);
       // Each PR merges its own base (dev for a root PR, the parent branch for a stacked one).
       const all = await openPrs(slug, authors);
-      // --only: one branch's ordinary merge attempt (dev-merge-loop.sh --merge-one, the work ledger's conflict step).
       // No Engineer wake: the ledger reads the exit code (10 = conflict) and dispatches Engineer with --resolve itself.
-      const only = flags.only;
       if (only && !all.some((p) => p.headRefName === only)) fail(`--only ${only}: no open PR by ${authors.join(', ')} has that branch`);
       // A PR labeled Not Ready For Tests gets no merge and no push (Eric, Dec 16 2026 11:18 AM ET): it is left out and a skip line says so.
       const held = (only ? all.filter((p) => p.headRefName === only) : all).filter((p) => p.notReady);
@@ -127,14 +134,15 @@ try {
       }
       const { results, wake } = devMerge(db, {
         ...run, branches, bases, repo, base: flags.base ?? process.env.AGENT_BOARD_BASE, worktreeRoot: flags['worktree-root'],
-        pushCmd: flags['push-cmd'], wake: !only,
+        pushCmd: flags['push-cmd'], wake: false, probe: true,
       });
       for (const r of results) {
+        if (r.status === 'clean') { console.log(`${r.branch}: clean (no conflict), nothing merged or pushed${r.worktree ? ` (worktree left at ${r.worktree})` : ''}`); continue; }
         const detail = r.sha ?? r.files?.join(', ') ?? r.check ?? r.output?.split('\n').at(-1) ?? '';
         console.log(`${r.branch}: ${r.status} ${detail}${r.worktree ? ` (worktree left at ${r.worktree})` : ''}`);
       }
       console.log(`${new Date().toISOString()} ${results.length} branch(es), ${wake ? `engineer wake #${wake.id}` : 'no wake'}`);
-      if (only) process.exitCode = devMergeExit(results[0]?.status);
+      process.exitCode = devMergeExit(results[0]?.status);
       break;
     }
     default:

@@ -10,7 +10,7 @@ export type ActionItem = { key: string; pr?: string | null; state?: string | nul
 
 /** work_items.waiting_on values where someone or something else has to move first. Script work the board does itself counts: no bot can act on it. */
 const EXTERNAL_WAITS = new Set(['review_tier', 'eric', 'eric_card', 'ci_running', 'infra_rerun', 'infra_escalation', 'quiet_hours', 'github_ready_pending',
-  'merge_queued', 'merge_attempt', 'merge_pushed', 'pint_queued', 'pint_fix', 'pint_fix_pushed', 'php_check']);
+  'merge_queued', 'merge_attempt', 'merge_pushed', 'merge_no_conflict', 'pint_queued', 'pint_fix', 'pint_fix_pushed', 'php_check']);
 /** Keys whose condition dies with the PR (a comment on a merged PR may still want an answer, so comment keys are not here). */
 const PR_STATE_KEY = /^(chk|blk):/;
 

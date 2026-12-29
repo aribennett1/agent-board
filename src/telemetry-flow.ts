@@ -66,7 +66,7 @@ export function phaseOf(state: string, waitingOn: string | null | undefined): Ph
   const W = (reason: WaitReason): Phase => ({ phase: 'waiting', reason, detail: w ?? state });
   if (state === 'resolved') return { phase: 'resolved', reason: null, detail: null };
   if (w) {
-    if (['ci_running', 'infra_rerun', 'github_ready_pending', 'pint_fix_pushed', 'merge_pushed'].includes(w)) return W('waiting_ci');
+    if (['ci_running', 'infra_rerun', 'github_ready_pending', 'pint_fix_pushed', 'merge_pushed', 'merge_no_conflict'].includes(w)) return W('waiting_ci');
     if (['eric_card', 'eric', 'infra_escalation'].includes(w)) return W('waiting_user_input');
     if (['retry_backoff', 'behind_throttle', 'merge_failed'].includes(w)) return W('retry_backoff');
     if (w === 'owner_cooldown') return W('waiting_engineer_availability');

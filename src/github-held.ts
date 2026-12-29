@@ -17,7 +17,7 @@ import { wakeBot } from './bot-wake.ts';
 //   post  a Post Eric tapped (reply card, review comment): counted here; the card itself waits in its post_hold (src/post-retry.ts HELD_NEXT_AT) and
 //         the 60 s post sweep posts it once writes are on. A reply that says "in the PR description" waits until no description edit is still held.
 //   push  a branch of Eric's open PRs whose worktree has commits origin lacks. No queue needed: the branch is the held item. Once writes are on, the
-//         owning bot (Engineer) gets one wake per branch, at most PUSH_AT_ONCE branches out at a time, to merge the base in with dev-merge-loop.sh and push.
+//         owning bot (Engineer) gets one wake per branch, at most PUSH_AT_ONCE branches out at a time, to push with hooks/bin/push (which merges the base in within the same push).
 // The chip ("GitHub writes paused · N held") counts the rows not yet out (src/github-writes.ts heldCount).
 
 export const PUSH_AT_ONCE = 3;
@@ -181,7 +181,7 @@ export function alertUnactedPushes(db: DatabaseSync, rows: HeldRow[], deps: Pick
     recordActivity(db, { kind: PUSH_UNACTED_KIND, category: 'internal', bot: 'Grok Bot', source: 'script', pr: r.pr, at: now.toISOString(),
       text: 'Released push sat unacted for ' + minutes + ' min: ' + branch + (r.pr ? ' (' + r.pr + ')' : '') + ' still has unpushed commits.', data: { row: r.id, release: mark } });
     (deps.alertPush ?? ((x: HeldRow) => void reportFailure(db, { kind: 'push.unacted', ref: x.key.slice('push:'.length), now,
-      error: 'released push sat unacted over 30 minutes: ' + (x.pr ?? x.key) + ' still has unpushed commits; Engineer was woken to merge the base with dev-merge-loop.sh and push',
+      error: 'released push sat unacted over 30 minutes: ' + (x.pr ?? x.key) + ' still has unpushed commits; Engineer was woken to push it with hooks/bin/push',
       detail: x.label })))(r, minutes);
     out.push(r);
   }
@@ -191,7 +191,11 @@ export function alertUnactedPushes(db: DatabaseSync, rows: HeldRow[], deps: Pick
 let lastOn: boolean | null = null;
 let running = false;
 
-/** One pass: off = keep the held pushes current; on = let everything out, each item on its own. Safe to run any time (one pass at a time). */
+/**
+ * One pass: off = keep the held pushes current; on = let everything out, each item on its own. Safe to run any time (one pass at a time).
+ * A released push wakes Engineer (wakePushRelease) to push with hooks/bin/push, which merges the PR's base in within the same push.
+ * @no-example reads the GitHub writes switch file, lists branches and replays held gh writes; covered by test/github-held-open-writes.test.ts
+ */
 export async function githubHeldTick(db: DatabaseSync, deps: HeldDeps, now = new Date()): Promise<{ on: boolean; sent: number; failed: number; woke: number }> {
   const out = { on: readGithubWrites(deps.file).on, sent: 0, failed: 0, woke: 0 };
   if (running) return out;
@@ -270,8 +274,8 @@ export const resetGithubHeldState = () => { lastOn = null; running = false; };
 export async function wakePushRelease(db: DatabaseSync, send: (p: Record<string, any>) => Promise<boolean>, b: BranchInfo, n: number, release?: string, now = new Date()): Promise<boolean> {
   const key = 'pr:' + b.pr.replace('#', '/'), link = 'https://github.com/ROWSHR/' + b.pr.replace('#', '/pull/');
   const mark = release ?? b.branch + '@' + n;
-  const what = 'GitHub writes are open for this PR (the switch is on, or it is an exception). Push your held branch ' + b.branch + ' (' + b.pr + ', ' + n + ' unpushed commit' + (n === 1 ? '' : 's') + '): merge origin/' + b.base +
-    ' in first, only with /workspace/eric-skills/ops/dev-merge-loop.sh --merge-one ' + b.branch + ' (or --resolve on a conflict), then push with hooks/bin/push.';
+  const what = 'GitHub writes are open for this PR (the switch is on, or it is an exception). Push your held branch ' + b.branch + ' (' + b.pr + ', ' + n + ' unpushed commit' + (n === 1 ? '' : 's') + ') with hooks/bin/push, which merges origin/' + b.base +
+    ' in within the same push. On a conflict, resolve it with /workspace/eric-skills/ops/dev-merge-loop.sh --resolve ' + b.branch + '.';
   const at = now.toISOString();
   const sent = await wakeBot<Record<string, any>>({
     db, send, kind: 'act', track: false, task: 'github-held-push', bot: 'engineer', at,

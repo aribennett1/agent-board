@@ -278,6 +278,7 @@ export function scriptWaitText(w: { kind: string; waiting_on: string | null; det
   if (on === 'ci_running') return w.kind === 'infra_check' || w.kind === 'failed_check' ? `CI to finish before the board reruns ${check}` : 'CI to finish before the board merges the base branch';
   if (on === 'merge_queued') return "the board's merge of the base branch, queued";
   if (on === 'behind_throttle') return "the board's merge of the base branch, waiting its turn";
+  if (on === 'merge_no_conflict') return 'GitHub to stop showing a conflict: the base merges in cleanly (nothing merged or pushed)';
   if (on.startsWith('prereq:')) return 'the board to mark it ready once its checks, reviews and QA pass';
   return `the board's script${on ? ` (${on.replace(/_/g, ' ')})` : ''}`;
 }

@@ -293,7 +293,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   startPoller('review-auto-post', async () => { reconcilePosts(db); await app.autoPost.sweep(); await app.githubSend.sweep(); await app.slackSend?.retryFailed(); }, 60_000);
   // The held queue behind the GitHub writes switch (src/github-held.ts): while off it keeps the held pushes current; once Eric turns writes on,
   // held board writes are replayed (each on its own, with backoff), held Posts go out through the post sweeps right away, and Engineer gets one
-  // wake per branch with unpushed commits, 3 branches at a time, to merge the base in with dev-merge-loop.sh and push.
+  // wake per branch with unpushed commits, 3 branches at a time, to push with hooks/bin/push (which merges the base in within the same push).
   {
     let branchCache: { at: number; v: BranchInfo[] } | null = null;
     const listBranches = async (): Promise<BranchInfo[]> => {

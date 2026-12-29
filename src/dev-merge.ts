@@ -11,7 +11,8 @@ import { addNote, addTask, deliver, expireStaleOpenWakes, getTask, setState, tx,
 /** args 'shell' = run cmd through sh (push wrapper). */
 export type Runner = (cmd: string, args: string[] | 'shell', cwd: string) => { code: number; out: string };
 export type SdmEntry = { result: string; reason: string };
-export type Status = 'pushed' | 'up_to_date' | 'conflict' | 'check_failed' | 'push_failed' | 'skipped' | 'error';
+/** 'clean': a probe merged without a conflict, then undid the merge; nothing pushed. */
+export type Status = 'pushed' | 'up_to_date' | 'clean' | 'conflict' | 'check_failed' | 'push_failed' | 'skipped' | 'error';
 export type Result = { branch: string; base?: string; status: Status; sha?: string; files?: string[]; check?: string; output?: string; worktree?: string; sdm?: SdmEntry };
 
 export const TASK = 'dev-merge';
@@ -143,7 +144,8 @@ const withBase = (cmd: string, base: string) => cmd.replaceAll('{base}', base);
  * Merge each PR's own base, origin/<base>, into its branch (in the existing bot worktree
  * if one has it checked out and is clean at origin; otherwise a temp worktree, detached at
  * origin/<branch> when the bot's copy has unpushed or uncommitted work). On a conflict,
- * abort and report. Otherwise push (no force, no Pint/PHPStan/tests/CI/stamps).
+ * abort and report. Otherwise push (no force, no Pint/PHPStan/tests/CI/stamps), unless `probe` is set:
+ * then a clean merge commit is undone (the same reset as an unpushed merge) and reported 'clean', nothing pushed.
  * Stacked PRs run root to leaf. When a branch is not cleanly up to date or pushed,
  * every branch stacked on it is skipped.
  * @no-example runs git (merge, push) on real worktrees and writes notes and a wake to the board DB, covered by test/dev-merge.test.ts
@@ -167,6 +169,8 @@ export function devMerge(
     run?: Runner;
     /** false: record nothing and wake nobody (one-branch attempt; the caller owns the result). Default true. */
     wake?: boolean;
+    /** Conflict probe (Eric, Dec 29 2026 5:11 PM ET): never push; a clean merge is undone and reported 'clean'. */
+    probe?: boolean;
   },
 ): { results: Result[]; wake: Wake | null } {
   const run = o.run ?? spawnRun;
@@ -190,7 +194,7 @@ export function devMerge(
     if (!SAFE_BRANCH.test(branch)) return { branch, base, status: 'error', output: 'unsafe branch name' };
     if (!SAFE_BRANCH.test(base)) return { branch, base, status: 'error', output: `unsafe base branch "${base}"` };
     const up = parent ? done.get(parent) : undefined;
-    if (up && up.status !== 'pushed' && up.status !== 'up_to_date') {
+    if (up && up.status !== 'pushed' && up.status !== 'up_to_date' && up.status !== 'clean') {
       return { branch, base, status: 'skipped', output: `parent ${parent} was not updated (${up.status})` };
     }
     const wt = join(root, branch.replace(/[^\w.-]/g, '-'));
@@ -266,6 +270,8 @@ export function devMerge(
       git(['reset', '--hard', before], wt);
       return res;
     };
+    // Probe: report no conflict and push nothing; dev goes in only with a push made for another reason.
+    if (o.probe) return undo({ status: 'clean', sha: before, output: 'clean (no conflict), nothing merged or pushed' });
     const hooks = o.hooksDir ?? join(resolve(wt, git(['rev-parse', '--git-common-dir'], wt)), 'eric-hooks', 'bin');
     // A detached temp worktree (the bot's copy has local work) names the branch in the refspec.
     const pushLine = o.pushCmd ?? `'${join(hooks, 'push')}' --scheduled-dev-merge ${detached ? `origin HEAD:refs/heads/${branch}` : '-u origin HEAD'}`;
@@ -287,19 +293,21 @@ export function devMerge(
 }
 
 /**
- * Exit code of a one-branch attempt: 0 merged and pushed or up to date, 10 conflict, 1 anything else (including no result).
+ * Exit code of a one-branch attempt: 0 merged and pushed or up to date, 10 conflict, 11 clean probe (no conflict,
+ * nothing merged or pushed), 1 anything else (including no result).
  *
  * @example
  * ```ts
  * import { devMergeExit } from './dev-merge.ts'
- * assert.deepEqual(['pushed', 'up_to_date', 'conflict', 'push_failed', undefined].map(devMergeExit), [0, 0, 10, 1, 1])
+ * assert.deepEqual(['pushed', 'up_to_date', 'conflict', 'clean', 'push_failed', undefined].map(devMergeExit), [0, 0, 10, 11, 1, 1])
  * ```
  */
-export const devMergeExit = (s: Status | undefined): number => (s === 'pushed' || s === 'up_to_date' ? 0 : s === 'conflict' ? 10 : 1);
+export const devMergeExit = (s: Status | undefined): number => (s === 'pushed' || s === 'up_to_date' ? 0 : s === 'conflict' ? 10 : s === 'clean' ? 11 : 1);
 
 const BODY: Record<Status, (r: Result, base: string) => string> = {
   pushed: () => '',
   up_to_date: () => '',
+  clean: () => '',
   conflict: (r, base) => `conflict merging origin/${base}, nothing pushed.\nfiles: ${r.files?.join(', ') || '(none listed)'}${r.output ? `\n${r.output}` : ''}`,
   check_failed: (r, base) => `check ${r.check} failed after merging origin/${base}, nothing pushed.\n${r.output}`,
   push_failed: (r) => `push failed.\n${r.output}`,
@@ -309,7 +317,7 @@ const BODY: Record<Status, (r: Result, base: string) => string> = {
 
 /** One note per problem and at most one engineer wake, in one transaction. */
 function report(db: DatabaseSync, results: Result[], o: Clock & { send: Sender }, base: string): Wake | null {
-  const problems = results.filter((r) => r.status !== 'pushed' && r.status !== 'up_to_date');
+  const problems = results.filter((r) => r.status !== 'pushed' && r.status !== 'up_to_date' && r.status !== 'clean');
   if (!problems.length) return null;
   const wake = tx(db, (): Wake | null => {
     if (!getTask(db, TASK)) addTask(db, { id: TASK, title: 'Merge base branch into open PR branches', state: 'building' }, o);

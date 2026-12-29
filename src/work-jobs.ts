@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-// Background script runs for the work ledger (ops/pint-fix, dev-merge-loop.sh --merge-one): they take minutes (clone setup, mini-CI, the
+// Background script runs for the work ledger (ops/pint-fix, dev-merge-loop.sh --merge-one, a conflict probe that never pushes a clean merge): they take minutes (clone setup, mini-CI, the
 // box queue), so a pr-watch pass only starts one and reads its exit code on a later pass. One directory per run: out (stdout+stderr), rc.
 export const WORK_JOBS_DIR = () => process.env.AB_WORK_JOBS_DIR || '/workspace/agent-board-data/work-jobs';
 /** A run with no exit code after this long is treated as lost (box restarted mid-run). */

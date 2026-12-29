@@ -1,10 +1,12 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { devMerge, openPrs, repoSlug, stackOrder, type GhRead } from '../src/dev-merge.ts';
+import { devMerge, devMergeExit, openPrs, repoSlug, stackOrder, type GhRead } from '../src/dev-merge.ts';
+import { open } from '../src/db.ts';
+import { wakePushRelease } from '../src/github-held.ts';
 import { AUTHOR, TAKEN_OVER_AUTHORS, TAKEN_OVER_REPO, prAuthors } from '../src/pr-authors.ts';
 import * as prWatch from '../src/pr-watch.ts';
 import { abEnv, env } from './helpers.ts';
@@ -475,4 +477,118 @@ test('openPrs marks a PR labeled Not Ready For Tests, in any case and with the e
   ]);
   const prs = await openPrs('ROWSHR/rows-backend', ['aribennett1'], gh);
   assert.deepEqual(prs.map((p) => [p.headRefName, p.notReady]), [['a', false], ['b', true], ['c', false]]);
+});
+
+// --- Eric's standing rules, Dec 29 2026 5:11 PM ET: dev goes into a branch only for a real conflict or within a push made for
+// another reason, and nothing merges dev into several PRs at once. dev-merge needs --only and never pushes a clean merge.
+
+const probe = (f: ReturnType<typeof fixture>, branches: string[], extra: { bases?: Record<string, string> } = {}) =>
+  devMerge(f.db, { ...f.run, branches, repo: f.repo, worktreeRoot: join(f.dir, 'wt'), hooksDir: f.hooksDir, base: 'dev', wake: false, probe: true, ...extra });
+
+test('probe on a clean branch that is behind: merge undone, nothing pushed, branch left where it was, exit 11, no note or wake', () => {
+  const f = fixture();
+  const tip = git(f.repo, 'rev-parse', 'origin/clean');
+  const { results, wake } = probe(f, ['clean']);
+  assert.equal(results[0].status, 'clean');
+  assert.equal(devMergeExit(results[0].status), 11);
+  assert.deepEqual(f.log(), [], 'no push');
+  assert.equal(git(f.repo, 'rev-parse', 'clean'), tip, 'local branch at the old tip, no merge commit');
+  assert.equal(git(f.repo, 'rev-parse', 'origin/clean'), tip);
+  assert.equal(git(join(f.dir, 'origin.git'), 'rev-parse', 'clean'), tip, 'origin untouched');
+  assert.equal(existsSync(join(f.dir, 'wt', 'clean')), false, 'temp worktree removed');
+  assert.equal(wake, null);
+  assert.equal(f.notes().length, 0);
+});
+
+test('probe in a bot worktree that is clean at origin: worktree back at its tip and clean, nothing pushed', () => {
+  const f = fixture();
+  const wt = inUseWorktree(f);
+  const tip = git(wt, 'rev-parse', 'HEAD');
+  const { results } = probe(f, ['clean']);
+  assert.equal(results[0].status, 'clean');
+  assert.equal(git(wt, 'rev-parse', 'HEAD'), tip);
+  assert.equal(git(wt, 'status', '--porcelain'), '');
+  assert.deepEqual(f.log(), []);
+});
+
+test('probe on a conflict: conflict, exit 10, tip unchanged; already up to date: exit 0; neither pushes', () => {
+  const f = fixture();
+  const tip = git(f.repo, 'rev-parse', 'origin/conflict');
+  const c = probe(f, ['conflict']).results[0];
+  assert.equal(c.status, 'conflict');
+  assert.deepEqual(c.files, ['shared.txt']);
+  assert.equal(devMergeExit(c.status), 10);
+  assert.equal(git(f.repo, 'rev-parse', 'conflict'), tip);
+  const u = probe(f, ['current']).results[0];
+  assert.equal(u.status, 'up_to_date');
+  assert.equal(devMergeExit(u.status), 0);
+  assert.deepEqual(f.log(), []);
+});
+
+/** bin/board.ts against the local fixture: fake gh lists `prs`; a git wrapper reports a GitHub origin and runs real git otherwise. */
+function boardCli(f: ReturnType<typeof fixture>, prs: { headRefName: string; baseRefName: string }[]) {
+  const bin = join(f.dir, 'bin');
+  mkdirSync(bin, { recursive: true });
+  const ghLog = join(f.dir, 'gh.log');
+  writeFileSync(join(bin, 'gh'), `#!/bin/sh\necho "$*" >> '${ghLog}'\necho '${JSON.stringify(prs)}'\n`);
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\nif [ "$1" = remote ] && [ "$2" = get-url ]; then echo git@github.com:ROWSHR/rows-backend.git; exit 0; fi\nPATH='${process.env.PATH}' exec git "$@"\n`);
+  chmodSync(join(bin, 'gh'), 0o755);
+  chmodSync(join(bin, 'git'), 0o755);
+  const pushLog = join(f.dir, 'push.log');
+  const board = (...args: string[]) => spawnSync(process.execPath, [join(import.meta.dirname, '..', 'bin', 'board.ts'), 'dev-merge', '--repo', f.repo, ...args], {
+    encoding: 'utf8', env: abEnv({ PATH: `${bin}:${process.env.PATH}`, AGENT_BOARD_DB: join(f.dir, 'b.db'), AGENT_BOARD_GH_AUTHOR: 'aribennett1', AGENT_BOARD_BASE: 'dev' }),
+  });
+  return {
+    board, ghCalls: () => (existsSync(ghLog) ? readFileSync(ghLog, 'utf8').trim().split('\n') : []),
+    pushes: () => (existsSync(pushLog) ? readFileSync(pushLog, 'utf8').trim().split('\n') : []),
+    opts: ['--worktree-root', join(f.dir, 'wt'), '--push-cmd', `echo push >> '${pushLog}'`],
+  };
+}
+
+test('board.ts dev-merge without --only refuses (exit 2), lists no PRs and merges nothing; --probe needs --only', () => {
+  const f = fixture();
+  const c = boardCli(f, [{ headRefName: 'clean', baseRefName: 'dev' }, { headRefName: 'stack-a', baseRefName: 'dev' }]);
+  const tips = ['clean', 'stack-a'].map((b) => git(join(f.dir, 'origin.git'), 'rev-parse', b));
+  const r = c.board(...c.opts);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /refuses to run without --only <branch>: there is no bulk merge into several PRs; nothing merged or pushed/);
+  assert.equal(c.board('--probe', ...c.opts).status, 2);
+  assert.match(c.board('--probe', ...c.opts).stderr, /--probe needs --only <branch>/);
+  assert.deepEqual(c.ghCalls(), [], 'refused before listing PRs');
+  assert.deepEqual(c.pushes(), []);
+  assert.equal(existsSync(join(f.dir, 'wt')), false);
+  assert.deepEqual(['clean', 'stack-a'].map((b) => git(join(f.dir, 'origin.git'), 'rev-parse', b)), tips);
+  // --dry-run stays read-only without --only
+  const dry = c.board('--dry-run');
+  assert.equal(dry.status, 0);
+  assert.match(dry.stdout, /1\tclean\tdev\torigin\/dev\n2\tstack-a\tdev\torigin\/dev/);
+});
+
+test('board.ts dev-merge --only on a clean behind branch is a probe: exit 11, prints clean, pushes nothing; conflict exits 10', () => {
+  const f = fixture();
+  const c = boardCli(f, [{ headRefName: 'clean', baseRefName: 'dev' }, { headRefName: 'conflict', baseRefName: 'dev' }, { headRefName: 'current', baseRefName: 'dev' }]);
+  const tip = git(join(f.dir, 'origin.git'), 'rev-parse', 'clean');
+  for (const extra of [[], ['--probe']]) {
+    const r = c.board('--only', 'clean', ...extra, ...c.opts);
+    assert.equal(r.status, 11, r.stderr);
+    assert.match(r.stdout, /^clean: clean \(no conflict\), nothing merged or pushed$/m);
+    assert.equal(git(f.repo, 'rev-parse', 'clean'), tip);
+  }
+  assert.equal(git(join(f.dir, 'origin.git'), 'rev-parse', 'clean'), tip);
+  const k = c.board('--only', 'conflict', ...c.opts);
+  assert.equal(k.status, 10, k.stderr);
+  assert.match(k.stdout, /conflict: conflict shared\.txt/);
+  assert.equal(c.board('--only', 'current', ...c.opts).status, 0);
+  assert.deepEqual(c.pushes(), []);
+  assert.equal(f.notes().length, 0);
+});
+
+test('the push-release wake says push with hooks/bin/push (which merges the base in) and --resolve on a conflict, never --merge-one', async () => {
+  const db = open(':memory:');
+  const sent: any[] = [];
+  await wakePushRelease(db, async (p) => (sent.push(p), true), { branch: 'ericb/ROWS-1-x', pr: 'rows-backend#2519', base: 'dev', notReady: false }, 2, 'r1');
+  const text = JSON.stringify(sent);
+  assert.match(text, /with hooks\/bin\/push, which merges origin\/dev in within the same push/);
+  assert.match(text, /dev-merge-loop\.sh --resolve ericb\/ROWS-1-x/);
+  assert.doesNotMatch(text, /--merge-one/);
 });

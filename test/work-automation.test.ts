@@ -134,7 +134,7 @@ test('gap 2: a conflict runs dev-merge-loop.sh --merge-one; a clean push resolve
   const data = { 70: prData(70), 71: prData(71) };
   const e = setup([{ number: 70 }, { number: 71 }], data, { jobs: f.jobs, lastCall: () => undefined, claudeRunning: () => false });
   await e.run(0);
-  data[70] = prData(70, { mergeable: 'CONFLICTING' });
+  data[70] = prData(70, { mergeable: 'CONFLICTING', behind: 2 });
   await e.run(5 * MIN);
   assert.deepEqual(f.started.map((s) => s.args), [['--merge-one', 'ericb/pr-70']]);
   assert.match(f.started[0].cmd, /dev-merge-loop\.sh$/);
@@ -148,7 +148,7 @@ test('gap 2: a conflict runs dev-merge-loop.sh --merge-one; a clean push resolve
   assert.equal(getWork(e.db, 'conflict:rows-backend/70')!.state, 'resolved');
   assert.equal(e.sent.length, 0);
 
-  data[71] = prData(71, { mergeable: 'CONFLICTING' });
+  data[71] = prData(71, { mergeable: 'CONFLICTING', behind: 2 });
   await e.run(20 * MIN);
   f.results.merge = { rc: 10, out: 'ericb/pr-71: conflict app/X.php' };
   await e.run(31 * MIN);
@@ -157,6 +157,35 @@ test('gap 2: a conflict runs dev-merge-loop.sh --merge-one; a clean push resolve
   assert.equal(getWork(e.db, 'conflict:rows-backend/71')!.owner, 'Engineer');
   await e.run(45 * MIN);
   assert.equal(f.started.length, 2, 'no second attempt at the same head');
+});
+
+test('merge-one exit 11 (no conflict, nothing pushed): concluded without waking Engineer, waits on GitHub, never retried at that head, resolves from GitHub', async () => {
+  const f = fakeJobs();
+  const data = { 75: prData(75) };
+  const e = setup([{ number: 75 }], data, { jobs: f.jobs, lastCall: () => undefined, claudeRunning: () => false });
+  await e.run(0);
+  data[75] = prData(75, { mergeable: 'CONFLICTING', behind: 2 });
+  await e.run(5 * MIN);
+  assert.deepEqual(f.started.map((s) => s.args), [['--merge-one', 'ericb/pr-75']]);
+  f.results.merge = { rc: 11, out: 'ericb/pr-75: clean (no conflict), nothing merged or pushed' };
+  await e.run(10 * MIN);
+  let w = getWork(e.db, 'conflict:rows-backend/75')!;
+  assert.equal(w.owner, 'script');
+  assert.equal(w.state, 'waiting');
+  assert.equal(w.waiting_on, 'merge_no_conflict');
+  assert.equal(JSON.parse(w.detail!).merge_concluded.rc, 11);
+  // GitHub still shows the conflict at the same head, well past the push-settle window: no retry, no wake
+  await e.run(10 * MIN + PUSH_SETTLE_MS + 5 * MIN);
+  await e.run(10 * MIN + 3 * PUSH_SETTLE_MS);
+  assert.equal(f.started.length, 1, 'no second merge-one at the same head');
+  assert.equal(e.sent.length, 0, 'exit 11 never wakes Engineer');
+  w = getWork(e.db, 'conflict:rows-backend/75')!;
+  assert.equal(w.owner, 'script');
+  assert.equal(w.waiting_on, 'merge_no_conflict');
+  data[75] = prData(75);
+  await e.run(10 * MIN + 3 * PUSH_SETTLE_MS + 5 * MIN);
+  assert.equal(getWork(e.db, 'conflict:rows-backend/75')!.state, 'resolved');
+  assert.equal(e.sent.length, 0);
 });
 
 test('behind base is FYI only (Eric, Dec 18 2026 9:20 AM ET): the board never merges dev in just because a PR is behind, and wakes nobody', async () => {
@@ -253,10 +282,11 @@ test('afterReady and requestTierReviewers use gh pr merge --auto --squash, the l
 });
 
 import { devMergeExit } from '../src/dev-merge.ts';
-test('dev-merge --only exit codes: 0 pushed or up to date, 10 conflict, 1 anything else', () => {
+test('dev-merge --only exit codes: 0 pushed or up to date, 10 conflict, 11 clean probe, 1 anything else', () => {
   assert.equal(devMergeExit('pushed'), 0);
   assert.equal(devMergeExit('up_to_date'), 0);
   assert.equal(devMergeExit('conflict'), 10);
+  assert.equal(devMergeExit('clean'), 11);
   for (const s of ['check_failed', 'push_failed', 'skipped', 'error', undefined] as const) assert.equal(devMergeExit(s), 1);
 });
 
@@ -265,8 +295,8 @@ test('one script run box-wide: a second conflict waits (merge_queued) until the 
   const data = { 73: prData(73), 74: prData(74) };
   const e = setup([{ number: 73 }, { number: 74 }], data, { jobs: f.jobs });
   await e.run(0);
-  data[73] = prData(73, { mergeable: 'CONFLICTING' });
-  data[74] = prData(74, { mergeable: 'CONFLICTING' });
+  data[73] = prData(73, { mergeable: 'CONFLICTING', behind: 2 });
+  data[74] = prData(74, { mergeable: 'CONFLICTING', behind: 2 });
   await e.run(5 * MIN);
   assert.equal(f.started.length, 1);
   assert.equal(getWork(e.db, 'conflict:rows-backend/74')!.waiting_on, 'merge_queued');

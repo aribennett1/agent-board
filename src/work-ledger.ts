@@ -56,7 +56,8 @@ import { diagnosisWakeNote, duplicateOf, failureSignature, hitDiagnosis, lookupD
 //      script turns on auto-merge, adds the ready label and, once the review gate labels the tier, requests that many reviewers (src/pr-ready-steps.ts).
 //   7. Deterministic repairs on Eric's own PRs before any AI (Eric's spec t1254u, Track B gaps 1-2): a head whose only failures are Pint runs
 //      eric-skills ops/pint-fix (Pint on the changed files, mini-CI, standing pint OK, normal push); a conflict runs
-//      one ordinary merge through dev-merge-loop.sh --merge-one. Both run in the background (src/work-jobs.ts) and are verified on GitHub; Engineer
+//      one conflict probe through dev-merge-loop.sh --merge-one (it never pushes a clean merge: exit 11 = no conflict, nothing pushed, which
+//      waits on GitHub and wakes nobody). Both run in the background (src/work-jobs.ts) and are verified on GitHub; Engineer
 //      is woken only when the script fails, Pint still fails at the pushed head, or the merge has a real conflict (then with --resolve <branch>).
 // Every transition is a work_transitions row and a telemetry event (source 'work'); script operations are 'automation' events (telemetry J).
 
@@ -96,12 +97,10 @@ export const DEV_MERGE_CMD = () => process.env.AB_DEV_MERGE_CMD || '/workspace/e
 export const PUSH_SETTLE_MS = 30 * 60_000;
 /** Merge attempts per head that came back busy (box queue, run lock) before Engineer gets it. */
 export const MAX_MERGE_BUSY = 3;
-/** At most one scripted base merge per PR in this window for a head that is merely behind (a conflict is never throttled). */
-export const BEHIND_MERGE_MIN_MS = () => Number(process.env.AB_BEHIND_MERGE_MIN_MS ?? 24 * 3_600_000);
 /** After the board marks a draft ready, how long to wait for the review gate's review-tier label before carding it. */
 export const READY_TIER_WAIT_MS = 2 * 3_600_000;
 /** Waits that a script resolves: pr-watch re-reads the PR every pass while one is open. */
-const SCRIPT_WAITS = new Set(['ci_running', 'infra_rerun', 'pint_fix', 'pint_fix_pushed', 'merge_attempt', 'merge_pushed', 'merge_busy', 'merge_queued', 'pint_queued', 'review_tier', 'ready_steps']);
+const SCRIPT_WAITS = new Set(['ci_running', 'infra_rerun', 'pint_fix', 'pint_fix_pushed', 'merge_attempt', 'merge_pushed', 'merge_no_conflict', 'merge_busy', 'merge_queued', 'pint_queued', 'review_tier', 'ready_steps']);
 
 export type WorkItem = {
   id: string; kind: WorkKind; pr: string; sha: string | null; owner: Owner | null; state: WorkState; waiting_on: string | null;
@@ -896,6 +895,9 @@ function recordSupersededCancels(db: DatabaseSync, ref: { repo: string; number: 
  * generation Engineer re-raised as a question counts as the item's open card; a reply card whose post_comments are all posted or skipped does not
  * (rows-backend#2446). Last, the stall step (GB-337): a php-check timeout on the branch is recorded on its conflict / failed check / base-behind
  * items (detail.local_check_timeout), and an owned blocker with no push for STALLED_BLOCKER_MS wakes its owner once as stuck, then is escalated.
+ * A conflict on Eric's own PR first runs the dev-merge-loop.sh --merge-one probe, which never pushes a clean merge (Eric, Dec 29 2026 5:11 PM ET):
+ * exit 10 dispatches Engineer with --resolve; exit 11 (no conflict, nothing pushed) leaves the item script-owned, waiting on merge_no_conflict,
+ * not dispatched and not retried at that head, until GitHub stops showing the conflict.
  *
  * @example
  * ```ts
@@ -1111,19 +1113,25 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
   }
   plans.push(...checkPlans.filter((p) => !scripted.has(p.w.id)).map((p) => ({ ...p, w: getWork(db, p.w.id)! })));
 
-  // One ordinary merge through dev-merge-loop.sh --merge-one (a conflict only; a head merely behind its base is never merged, Eric Dec 18 2026 9:20 AM ET). 'script' = the script owns it now,
+  // One conflict probe through dev-merge-loop.sh --merge-one (a conflict only; a head merely behind its base is never merged, Eric Dec 18 2026 9:20 AM ET;
+  // the probe never pushes a clean merge, Eric Dec 29 2026 5:11 PM ET). 'script' = the script owns it now,
   // 'engineer' = a real conflict or a failed run (Engineer resolves with --resolve), 'wait' = nothing to do yet.
-  const mergeStep = (id: string, o: { throttle: boolean }): { to: 'script' | 'engineer' | 'wait'; why?: string } => {
+  // Exit 11 = no conflict, nothing merged or pushed: concluded for this head, script-owned and waiting on GitHub (merge_no_conflict),
+  // never retried for the same head and never woken to Engineer; the item resolves when GitHub stops showing the conflict.
+  const mergeStep = (id: string): { to: 'script' | 'engineer' | 'wait'; why?: string } => {
     const d = detailOf(getWork(db, id)!);
     if (!deps.own || !sha || !branch) return { to: 'engineer' };
-    if (d.merge_concluded?.sha === sha && d.merge_concluded.rc !== 0) {
-      if (o.throttle && d.merge_concluded.rc !== 10) { setWork(db, id, { owner: 'script', state: 'waiting', waiting_on: 'merge_failed' }, 'merge_failed', at); return { to: 'wait' }; }
-      return { to: 'engineer', why: d.merge_concluded.why };
-    }
+    const noConflict = () => {
+      const w = getWork(db, id)!;
+      if (w.owner !== 'script' || w.state !== 'waiting' || w.waiting_on !== 'merge_no_conflict') setWork(db, id, { owner: 'script', state: 'waiting', waiting_on: 'merge_no_conflict' }, 'merge_no_conflict', at);
+      return { to: 'wait' as const };
+    };
+    if (d.merge_concluded?.sha === sha && d.merge_concluded.rc === 11) return noConflict();
+    if (d.merge_concluded?.sha === sha && d.merge_concluded.rc !== 0) return { to: 'engineer', why: d.merge_concluded.why };
     const r = jobResult(d.merge_job);
     const conclude = (rc: number, why: string, to: 'engineer' | 'wait') => {
-      patchDetail(id, { merge_concluded: { sha, rc, why, at }, last_merge_at: at }, to === 'engineer' ? { owner: 'Engineer' } : { owner: 'script', state: 'waiting', waiting_on: 'merge_failed' }, 'merge_concluded');
-      automationOp({ op: 'merge_attempt', item: id, pr, sha, startedAt: Date.parse(d.merge_job?.started_at ?? at), outcome: rc === 10 ? 'conflict' : 'failed', ai: false, escalated: to === 'engineer' ? 'Engineer' : null, meta: { rc, why } });
+      patchDetail(id, { merge_concluded: { sha, rc, why, at }, last_merge_at: at }, to === 'engineer' ? { owner: 'Engineer' } : { owner: 'script', state: 'waiting', waiting_on: rc === 11 ? 'merge_no_conflict' : 'merge_failed' }, 'merge_concluded');
+      automationOp({ op: 'merge_attempt', item: id, pr, sha, startedAt: Date.parse(d.merge_job?.started_at ?? at), outcome: rc === 10 ? 'conflict' : rc === 11 ? 'no_conflict' : 'failed', ai: false, escalated: to === 'engineer' ? 'Engineer' : null, meta: { rc, why } });
       return { to, why };
     };
     if (r === 'running') { setWork(db, id, { owner: 'script', state: 'waiting', waiting_on: 'merge_attempt' }, 'merge_running', at); return { to: 'script' }; }
@@ -1136,24 +1144,20 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
         return { to: 'script' };
       }
       if (r.rc === 10) return conclude(10, 'real merge conflict', 'engineer');
+      if (r.rc === 11) return conclude(11, 'no conflict: the base merges in cleanly, nothing merged or pushed', 'wait');
       if (r.rc === 75 || r.rc === 3) {
         const busy = (d.merge_busy ?? 0) + 1;
-        if (busy > MAX_MERGE_BUSY) return conclude(r.rc, 'the box stayed busy', o.throttle ? 'wait' : 'engineer');
+        if (busy > MAX_MERGE_BUSY) return conclude(r.rc, 'the box stayed busy', 'engineer');
         patchDetail(id, { merge_job: null, merge_busy: busy }, { owner: 'script', state: 'waiting', waiting_on: r.rc === 3 ? 'quiet_hours' : 'merge_busy' }, 'merge_busy');
         return { to: 'script' };
       }
-      return conclude(r.rc, `dev-merge-loop.sh --merge-one exit ${r.rc}: ${r.out.trim().split('\n').at(-1)?.slice(0, 160) ?? ''}`, o.throttle ? 'wait' : 'engineer');
+      return conclude(r.rc, `dev-merge-loop.sh --merge-one exit ${r.rc}: ${r.out.trim().split('\n').at(-1)?.slice(0, 160) ?? ''}`, 'engineer');
     }
-    if (r === 'lost') return conclude(1, 'the merge run never finished', o.throttle ? 'wait' : 'engineer');
+    if (r === 'lost') return conclude(1, 'the merge run never finished', 'engineer');
     if (quiet) { setWork(db, id, { owner: 'script', state: 'waiting', waiting_on: 'quiet_hours' }, 'merge_quiet', at); return { to: 'script' }; }
-    if (o.throttle && d.last_merge_at && now.getTime() - Date.parse(d.last_merge_at) < BEHIND_MERGE_MIN_MS()) { setWork(db, id, { owner: 'script', state: 'waiting', waiting_on: 'behind_throttle' }, 'behind_throttle', at); return { to: 'wait' }; }
-    if (o.throttle && ci.running.length) { setWork(db, id, { owner: 'script', state: 'waiting', waiting_on: 'ci_running' }, 'behind_wait_ci', at); return { to: 'wait' }; }
     if (otherRunning('merge_attempt', 'merge_job', [id])) { setWork(db, id, { owner: 'script', state: 'waiting', waiting_on: 'merge_queued' }, 'merge_queued', at); return { to: 'script' }; }
     const job = jobs.start('merge', pr, DEV_MERGE_CMD(), ['--merge-one', branch], at, sha);
-    if (!job) {
-      if (o.throttle) setWork(db, id, { owner: 'script', state: 'waiting', waiting_on: 'merge_unavailable' }, 'merge_unavailable', at);
-      return { to: o.throttle ? 'wait' : 'engineer' };
-    }
+    if (!job) return { to: 'engineer' };
     patchDetail(id, { merge_job: job, merge_done_at: null, merge_busy: d.merge_job?.sha === sha ? d.merge_busy ?? 0 : 0 }, { owner: 'script', state: 'waiting', waiting_on: 'merge_attempt' }, 'merge_started');
     automationOp({ op: 'merge_attempt_start', item: id, pr, sha, startedAt: Date.parse(at), outcome: 'started', ai: false, meta: { branch, base: data?.baseRefName ?? null } });
     return { to: 'script' };
@@ -1164,7 +1168,7 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
     const extId = `${sha}:conflict`;
     const key = blkKey(pr, 'conflict', extId);
     observeWork(db, { id, kind: 'conflict', pr, sha, owner: 'Engineer', wake_key: key, detail: { label: `merge conflict with ${data?.baseRefName ?? 'its base'}`, base: data?.baseRefName ?? null } }, at);
-    const step = ericHas(id) ? { to: 'engineer' as const } : mergeStep(id, { throttle: false });
+    const step = ericHas(id) ? { to: 'engineer' as const } : mergeStep(id);
     if (step.to === 'engineer') {
       const w = getWork(db, id)!;
       const tried = step.why ? ` (the board's ordinary merge stopped: ${step.why})` : '';
