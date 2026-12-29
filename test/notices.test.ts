@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { open } from '../src/db.ts';
+import { abEnv } from './helpers.ts';
 import { clearNotices, postNotice, postNoticeOnce } from '../src/notices.ts';
 
 const fresh = () => open(join(mkdtempSync(join(tmpdir(), 'ab-notices-')), 'board.db'));
@@ -152,5 +154,82 @@ test('ab say dedupe (card eggbot-bots-say-dedupe): a bot\'s repeat line on the s
     assert.equal(lines(), 6, 'a wake on the item since the first line: the new line is its proof and is kept');
     const plain = postNotice(db, { bot: 'Engineer', text: 'Fixed the failing tests on #2513 (c975d77).', link: KEY, itemKey: KEY, kind: 'bot.statement', at: '2026-12-16T14:26:10.000Z' });
     assert.equal(plain.channel === 'activity' && plain.duplicate_of, undefined, 'only ab say opts in');
+  } finally { db.close(); }
+});
+
+// Engineer closes one dev-merge push twice, on the conflict blocker and on the Claude Code completion item (Dec 28-29 2026).
+const BLK_2024 = 'blk:rows-backend/2024:conflict:05038cef0000000000000000000000000000000:conflict';
+const BLK_2361 = 'blk:rows-backend/2361:conflict:8f00033000000000000000000000000000000000:conflict';
+const TXT_4584 = 'Pushed 6f1ef9438f to [#2024](https://github.com/ROWSHR/rows-backend/pull/2024): merged dev under the standing conflict OK. CI running.';
+const TXT_4428 = 'Merged origin/dev into #2361 (b63068f0), resolved the LunchbreakPolicy.php conflict by keeping both duration casts.';
+const TXT_4429 = 'Resolved dev merge conflict in LunchbreakPolicy.php on #2361 and pushed b63068f0; CI running.';
+const sayAt = (db: ReturnType<typeof open>, ref: string, text: string, at: string) =>
+  postNotice(db, { bot: 'Engineer', text, link: ref, itemKey: ref, kind: 'bot.statement', dedupe: true, at });
+const statements = (db: ReturnType<typeof open>) => (db.prepare("SELECT item_key, text FROM activity_log WHERE kind = 'bot.statement' ORDER BY id").all() as any[]).map((r) => ({ ...r }));
+
+test('ab say push dedupe: #2024 identical pair under blk: and claude: refs keeps only the first', () => {
+  const db = fresh();
+  try {
+    withAsks(db, []);
+    const first = sayAt(db, BLK_2024, TXT_4584, '2026-12-29T14:41:33.000Z');
+    const again = sayAt(db, 'claude:85d06e3e-0000-4000-8000-000000000000', TXT_4584, '2026-12-29T14:41:35.000Z');
+    assert.equal(again.channel === 'activity' && again.reason, 'duplicate');
+    assert.equal(again.channel === 'activity' && again.duplicate_of, first.channel === 'activity' ? first.activity_id : -1);
+    assert.deepEqual(statements(db).map((r) => r.item_key), [BLK_2024]);
+    // Another PR's push (#2750) a moment later is its own line.
+    sayAt(db, 'blk:rows-backend/2750:conflict:0cf9128b:conflict', 'Pushed 1234abcd to [#2750](https://github.com/ROWSHR/rows-backend/pull/2750): merged dev under the standing conflict OK.', '2026-12-29T14:41:40.000Z');
+    assert.equal(statements(db).length, 2);
+  } finally { db.close(); }
+});
+
+test('ab say push dedupe: the #2361 differently worded pair is one push; a CI-green line after it, another sha or a later time are kept', () => {
+  const db = fresh();
+  try {
+    withAsks(db, []);
+    sayAt(db, 'claude:e230d587-0000-4000-8000-000000000000', TXT_4428, '2026-12-28T15:10:00.000Z');
+    const dup = sayAt(db, BLK_2361, TXT_4429, '2026-12-28T15:10:20.000Z');
+    assert.equal(dup.channel === 'activity' && dup.reason, 'duplicate');
+    assert.equal(statements(db).length, 1);
+    sayAt(db, BLK_2361, 'CI is green on #2361 after the dev merge (b63068f0).', '2026-12-28T15:12:00.000Z');
+    assert.equal(statements(db).length, 2, 'the CI-green line is kept');
+    sayAt(db, 'claude:other-0000', 'Merged origin/dev into #2361 again and pushed c0ffee12.', '2026-12-28T15:13:00.000Z');
+    assert.equal(statements(db).length, 3, 'a push of another sha is kept');
+    sayAt(db, 'claude:later-0000', TXT_4429, '2026-12-28T15:20:00.000Z');
+    assert.equal(statements(db).length, 4, 'after the window it is kept');
+    sayAt(db, 'claude:x-0000', 'Reviewed the LunchbreakPolicy.php change on #2361, nothing to add.', '2026-12-28T15:20:30.000Z');
+    assert.equal(statements(db).length, 5, 'an unrelated line is kept');
+  } finally { db.close(); }
+});
+
+test('ab say push dedupe: with no sha in one text, the same PR and recorded head is the same push; another head is not', () => {
+  const db = fresh();
+  try {
+    withAsks(db, []);
+    const feed = (sha: string) => db.prepare("INSERT OR REPLACE INTO ui_feed (key, json, updated_at) VALUES ('feed', ?, 'T')").run(JSON.stringify({ mine: [{ repo_full: 'ROWSHR/rows-backend', number: 2361, head_sha: sha }] }));
+    feed('b63068f0' + '0'.repeat(32));
+    sayAt(db, BLK_2361, TXT_4429, '2026-12-28T15:10:00.000Z');
+    const dup = sayAt(db, 'claude:e230d587-0000', 'Merged dev into https://github.com/ROWSHR/rows-backend/pull/2361, pushed and watching CI.', '2026-12-28T15:10:10.000Z');
+    assert.equal(dup.channel === 'activity' && dup.reason, 'duplicate');
+    feed('d'.repeat(40));
+    sayAt(db, 'claude:e230d587-0001', 'Merged dev into https://github.com/ROWSHR/rows-backend/pull/2361, pushed and watching CI.', '2026-12-28T15:11:00.000Z');
+    assert.equal(statements(db).length, 2, 'a new head is a new push');
+  } finally { db.close(); }
+});
+
+test('ab say: a push line deduped under another ref still records the completion for its own --ref', () => {
+  const dbPath = join(mkdtempSync(join(tmpdir(), 'ab-notices-cli-')), 'board.db');
+  const db = open(dbPath);
+  try {
+    const say = (ref: string) => {
+      const r = spawnSync(process.execPath, ['bin/ab.mjs', 'say', '--bot', 'Engineer', '--ref', ref, '--text', TXT_4584], { env: { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1', AB_FILE: '' }, encoding: 'utf8' });
+      assert.equal(r.status, 0, r.stderr + r.stdout);
+      return JSON.parse(r.stdout);
+    };
+    say(BLK_2024);
+    const out = say('claude:85d06e3e-0000-4000-8000-000000000000');
+    assert.equal(out.deduped, true);
+    const done = (db.prepare("SELECT item_key FROM completion_records WHERE outcome = 'done' ORDER BY id").all() as any[]).map((r) => r.item_key);
+    assert.deepEqual(done, [BLK_2024, 'claude:85d06e3e-0000-4000-8000-000000000000']);
+    assert.equal((db.prepare("SELECT count(*) AS n FROM activity_log WHERE kind = 'bot.statement'").get() as any).n, 1);
   } finally { db.close(); }
 });

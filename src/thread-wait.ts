@@ -48,21 +48,64 @@ const REPEAT_NOTE = [
   /\b(?:confirmed|looks good|verified|re-?checked)\b[^.\n]{0,40}?\bat `?[0-9a-f]{7,40}\b/i,
   /\bstatus note\b/i,
 ];
+// Cally's Dec 29 #2361 notes word the same wait as a ruling owed by someone else: "is ethan's call, not ours", "is ethan's, not ours",
+// "until he rules on it", "keeping this thread open until ...", "this thread stays open until ...". These count only when the comment brings
+// no new technical argument (NEW_ARGUMENT), so "dropping them in the same deploy breaks those requests" (5081003680) is still new.
+const RULING_NOTE = [
+  /\b[a-z][\w-]*'s(?: call)?,? not (?:ours|mine)\b/i,
+  /\b(?:is|it's|that's|stays?|remains?) [a-z][\w-]*'s call\b/i,
+  /\buntil (?:he|she|they|[a-z][\w-]*) rules?\b/i,
+  /\b(?:keep(?:s|ing)?|leav(?:e|es|ing)) (?:this|the) thread open until\b/i,
+  /\bthread (?:stays|remains|is staying) open until\b/i,
+];
+const NEW_ARGUMENT = /\b(?:break|breaks|broke|broken|fail|fails|failed|failing|because|crash\w*|errors?|exceptions?|regress\w*|bugs?|wrong|missing|leaks?|race)\b/i;
+const norm = (s: unknown): string => String(s ?? '').replace(/[‘’]/g, "'");
 
 /**
  * True when a comment is only a repeat waiting or status note ("waiting on Ethan's ruling", "still holds", "confirmed at abc1234",
- * "status note"), not new feedback.
+ * "status note", or "is ethan's call, not ours ... this thread stays open until he rules on it" with no new technical argument), not new feedback.
  *
  * @example
  * ```ts
  * import { isRepeatWaitingSnippet } from './thread-wait.ts'
  * assert.equal(isRepeatWaitingSnippet("Status note: still waiting on Ethan's ruling."), true)
  * assert.equal(isRepeatWaitingSnippet('Looks good at 1a2b3c4d, nothing else.'), true)
+ * assert.equal(isRepeatWaitingSnippet("dropping the old column is ethan's call, not ours. so this thread stays open until he rules on it"), true)
+ * assert.equal(isRepeatWaitingSnippet('this thread stays open until ethan rules, because the drop breaks old code mid-deploy'), false)
  * assert.equal(isRepeatWaitingSnippet('This drops the tenant scope on line 40.'), false)
  * ```
  */
 export function isRepeatWaitingSnippet(snippet: string): boolean {
-  return REPEAT_NOTE.some((re) => re.test(String(snippet ?? '')));
+  const t = norm(snippet);
+  return REPEAT_NOTE.some((re) => re.test(t)) || (RULING_NOTE.some((re) => re.test(t)) && !NEW_ARGUMENT.test(t));
+}
+
+const NAMED = [
+  /\bwaiting (?:on|for) ([a-z][\w-]*)/gi,
+  /\b([a-z][\w-]*)'s (?:ruling|call|decision|answer|sign-?off|go-?ahead)\b/gi,
+  /\b([a-z][\w-]*)'s,? not (?:ours|mine)\b/gi,
+  /\buntil ([a-z][\w-]*) (?:rules?|decides?|answers?|responds?|signs? off)\b/gi,
+];
+const NOT_A_NAME = new Set(['he', 'she', 'they', 'him', 'her', 'them', 'his', 'hers', 'their', 'it', 'its', 'the', 'a', 'an', 'this', 'that', 'our', 'ours',
+  'your', 'yours', 'my', 'mine', 'me', 'us', 'you', 'i', 'we', 'someone', 'somebody', 'one']);
+
+/**
+ * The people a waiting note or close says the wait is on ("waiting on Ethan's ruling", "is ethan's call", "until ethan rules"), lower-cased;
+ * pronouns and "the ..." are left out.
+ *
+ * @example
+ * ```ts
+ * import { waitedOnNames } from './thread-wait.ts'
+ * assert.deepEqual(waitedOnNames("Repeat Cally note, still waiting on Ethan's ruling, no action yet."), ['ethan'])
+ * assert.deepEqual(waitedOnNames("it's zach's call, not ours. stays open until he rules on it"), ['zach'])
+ * assert.deepEqual(waitedOnNames('waiting on the ruling'), [])
+ * ```
+ */
+export function waitedOnNames(text: string): string[] {
+  const t = norm(text);
+  const out = new Set<string>();
+  for (const re of NAMED) for (const m of t.matchAll(re)) { const n = m[1].toLowerCase(); if (!NOT_A_NAME.has(n)) out.add(n); }
+  return [...out];
 }
 
 const WAITING_CLOSE = [
@@ -204,7 +247,7 @@ function activityHeadOf(db: DatabaseSync, activityId: unknown): string | null {
 
 export type ThreadEvent = { author: string; snippet: string; path: string | null; thread_comment_ids?: string[] };
 export type ThreadWaitCtx = { headSha?: string | null; reviewerState?: string | null };
-type Wait = { item_key: string; pr: string | null; until: string[]; comment_id: string | null; author: string | null; path: string | null; sha: string | null; reviewer_state: string | null };
+type Wait = { item_key: string; pr: string | null; until: string[]; comment_id: string | null; author: string | null; path: string | null; sha: string | null; reviewer_state: string | null; names: string[] };
 type CRow = { id: number; item_key: string; outcome: string; sha: string | null; evidence: string; created_at: string };
 
 /** The board text of an `ab say` completion (its evidence.activity_id), or null when the activity row is gone. */
@@ -221,14 +264,17 @@ function sayText(db: DatabaseSync, evidence: Record<string, unknown>): string | 
  */
 function waitOf(db: DatabaseSync, r: CRow): Wait | null {
   let w: Record<string, unknown>;
-  if (r.outcome === 'waiting') w = parse(r.evidence);
+  let closeText = '';
+  if (r.outcome === 'waiting') { w = parse(r.evidence); closeText = String(w.note ?? ''); }
   else if (r.outcome === 'done' && commentRef(r.item_key)) {
     const ev = parse(r.evidence);
     const text = sayText(db, ev);
     if (text == null || !isWaitingCloseText(text)) return null;
+    closeText = text;
     w = waitEvidence(db, r.item_key, { sha: r.sha, asOf: r.created_at, activityId: ev.activity_id });
   } else return null;
-  return { item_key: r.item_key, pr: str(w.pr), until: parseUntil(str(w.until)), comment_id: str(w.comment_id), author: str(w.author), path: str(w.path), sha: str(w.sha), reviewer_state: str(w.reviewer_state) };
+  const names = waitedOnNames(`${closeText}\n${String(w.snippet ?? '')}`);
+  return { item_key: r.item_key, pr: str(w.pr), until: parseUntil(str(w.until)), comment_id: str(w.comment_id), author: str(w.author), path: str(w.path), sha: str(w.sha), reviewer_state: str(w.reviewer_state), names };
 }
 
 /** The wait of every item on PR `prKey` whose latest completion is a waiting close, newest first. A later completion that is not one ends it. */
@@ -247,22 +293,30 @@ function activeWaits(db: DatabaseSync, prKey: string): Wait[] {
   return out;
 }
 
-/** The newest active wait on this PR that matches the event's thread, or its author and file for a repeat note. */
+/**
+ * The newest active wait on this PR that matches the event's thread, or its author and file for a repeat note; failing those, for a repeat
+ * note, the newest wait on any thread or file of the PR by the same author about the same waited-on person (both name one and it is the same,
+ * or either names none). Cally's Dec 29 #2361 repeats came as fresh replies in sibling threads (bot_wake_log 3448).
+ */
 function matchingWait(db: DatabaseSync, prKey: string, e: ThreadEvent): Wait | null {
   const ids = new Set((e.thread_comment_ids ?? []).map(String));
   const repeat = isRepeatWaitingSnippet(e.snippet);
-  for (const w of activeWaits(db, prKey)) {
+  const waits = activeWaits(db, prKey);
+  const sameAuthor = (w: Wait) => !!w.author && w.author.toLowerCase() === e.author.toLowerCase();
+  for (const w of waits) {
     const sameThread = !!w.comment_id && ids.has(w.comment_id);
-    const sameFileRepeat = repeat && !!w.author && !!w.path && w.author.toLowerCase() === e.author.toLowerCase() && w.path === e.path;
+    const sameFileRepeat = repeat && sameAuthor(w) && !!w.path && w.path === e.path;
     if (sameThread || sameFileRepeat) return w;
   }
-  return null;
+  if (!repeat) return null;
+  const names = waitedOnNames(e.snippet);
+  return waits.find((w) => sameAuthor(w) && (!names.length || !w.names.length || names.some((n) => w.names.includes(n)))) ?? null;
 }
 
 /**
  * Why a new review comment on PR `prKey` should not wake Engineer because Engineer already closed its thread as waiting (`ab done --outcome
  * waiting [--until ...]`, or an `ab say` close whose text isWaitingCloseText, until "change"), or null when it should wake. A waiting record matches when its comment is in the event's review thread, or the
- * event is a repeat waiting note by the same author on the same file. It then wakes only once its `until` condition holds:
+ * event is a repeat waiting note by the same author on the same file (or anywhere on the PR, about the same waited-on person). It then wakes only once its `until` condition holds:
  * `reply_from:<login>` that login (or another non-bot person with a real comment) writes, ignoring head pushes; otherwise a different author;
  * `change` / `reviewer_state` the reviewer's state moved; `head_change` a new head; `change` a new head with a real comment; `non_repeat` a real comment.
  *

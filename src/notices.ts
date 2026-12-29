@@ -36,7 +36,7 @@ export type NoticeIn = {
   category?: ActivityCategory;
   /** Eric authorized this notification from outside the board (--eric-said "..."): it becomes a notification even without an eligible ask (Eric, Dec 23 2026). */
   ericSaid?: string | null;
-  /** A bot's own status line (ab say): a repeat of its line on the same item and head within SAY_DEDUPE_MS is dropped (repeatedStatement). */
+  /** A bot's own status line (ab say): a repeat of its line on the same item and head within SAY_DEDUPE_MS is dropped (repeatedStatement), and so is a second line about the same dev-merge push on the same PR (repeatedPush). */
   dedupe?: boolean;
 };
 
@@ -140,7 +140,8 @@ function askFor(db: DatabaseSync, n: Pick<NoticeIn, 'bot' | 'answers' | 'link' |
 /**
  * The one runtime writer of ui_notifications. Paths (see the gate docblock at the top of this file): (a) an eligible ask -> notification with its
  * origin row; (b) no eligible ask but ericSaid -> notification without an origin row; (c) otherwise -> activity log. Callers validate and own any transaction.
- * In path (c) with n.dedupe (and no n.answers), a statement repeatedStatement matches (this bot, same item / PR / feed head) writes nothing and returns
+ * In path (c) with n.dedupe (and no n.answers), a statement repeatedStatement matches (this bot, same item / PR / feed head), or repeatedPush
+ * matches (this bot, same PR, the same dev-merge / conflict push under another ref), writes nothing and returns
  * reason "duplicate" with duplicate_of. A notification's PR link is stored resolved to the PR's open card. Emits notify / attention telemetry.
  * @no-example writes ui_notifications or activity_log and emits telemetry, covered by test/notices.test.ts
  */
@@ -159,7 +160,7 @@ export function postNotice(db: DatabaseSync, n: NoticeIn): NoticeOut {
     const itemKey = n.itemKey ?? (link && !/^https?:/.test(link) ? link : null);
     const pr = prOfRef(itemKey, link, n.text);
     const head = n.dedupe && pr ? feedHeadOf(db, `ROWSHR/${pr.split('#')[0]}`, Number(pr.split('#')[1])) : null;
-    const first = n.dedupe && !n.answers ? repeatedStatement(db, { bot: n.bot, itemKey, pr, head, at: created_at }) : null;
+    const first = n.dedupe && !n.answers ? repeatedStatement(db, { bot: n.bot, itemKey, pr, head, at: created_at }) ?? repeatedPush(db, { bot: n.bot, itemKey, pr, head, text: n.text, at: created_at }) : null;
     if (first !== null) return { channel: 'activity', id: null, activity_id: first, created_at, reason: 'duplicate', duplicate_of: first };
     const activity_id = recordActivity(db, { kind: n.kind ?? 'bot.statement', category: n.category, bot: n.bot, itemKey, text: n.text, data: { ...(link ? { link } : {}), ...(n.title ? { title: n.title } : {}), ...(n.next_update ? { next_update: n.next_update } : {}), ...(head ? { head } : {}) }, at: created_at, suppressed: e.reason });
     return { channel: 'activity', id: null, activity_id, created_at, reason: e.reason };
@@ -188,6 +189,49 @@ function repeatedStatement(db: DatabaseSync, s: { bot: string; itemKey: string |
   if (!row) return null;
   const woken = db.prepare('SELECT 1 FROM wake_targets WHERE lower(bot) = lower(?) AND (item_key = ? OR pr = ?) AND woken_at > ? LIMIT 1').get(s.bot, s.itemKey ?? '', s.pr ?? '', row.at);
   return woken ? null : row.id;
+}
+
+// Engineer closes a dev-merge push twice, once on the conflict blocker (blk:...:conflict) and once on the Claude Code completion (claude:<id>),
+// seconds apart: #2024 activities 4584/4585 (same text), #2361 4428/4429 (different wording). Only a statement about a dev merge or conflict
+// resolution that names a push counts; "CI is green ... after the dev merge" is a later, different statement.
+const PUSH_MERGE = /\bmerg(?:e|ed|ing)\b|\bconflicts?\b/i;
+const PUSHED = /\bpush(?:ed|ing)?\b/i;
+const CI_GREEN = /\b(?:ci|checks?|tests?)\b[^.;\n]{0,40}\b(?:green|pass(?:es|ed|ing)?)\b|\ball green\b/i;
+const isPushNotice = (t: string): boolean => PUSH_MERGE.test(t) && (PUSHED.test(t) || !!pushedSha(t)) && !CI_GREEN.test(t);
+/** The commit a push statement names: the sha right after "pushed", else one in parentheses ("into #2361 (b63068f0)"), else null. */
+function pushedSha(t: string): string | null {
+  const m = /\bpushed\s+`?([0-9a-f]{7,40})\b/i.exec(t) ?? /\(`?([0-9a-f]{7,40})`?\)/i.exec(t);
+  return m ? m[1].toLowerCase() : null;
+}
+const prNumberOf = (pr: string | null, text: string): string | null => (pr ? pr.split('#')[1] : null) ?? /#(\d{2,6})\b/.exec(text)?.[1] ?? null;
+const sameSha = (a: string, b: string): boolean => a.startsWith(b) || b.startsWith(a);
+
+/**
+ * The id of this bot's earlier line, from the last SAY_DEDUPE_MS, about the same dev-merge / conflict push on the same PR (by number when one
+ * side has no repo), or null. Both texts must be push statements (merge or conflict, a push, not a CI-green line); the same push is the same
+ * pushed sha (prefix match), or, when either text names none, the same recorded head. A wake on the PR since the first line keeps the new one.
+ */
+function repeatedPush(db: DatabaseSync, s: { bot: string; itemKey: string | null; pr: string | null; head: string | null; text: string; at: string }): number | null {
+  if (!isPushNotice(s.text)) return null;
+  const num = prNumberOf(s.pr, s.text);
+  if (!num) return null;
+  const sha = pushedSha(s.text);
+  const since = new Date(Date.parse(s.at) - SAY_DEDUPE_MS).toISOString();
+  const rows = db.prepare(`SELECT id, at, pr, text, json_extract(data, '$.head') AS head FROM activity_log WHERE kind = 'bot.statement' AND source = 'bot' AND bot = ? AND at >= ? AND at <= ? ORDER BY id`)
+    .all(s.bot, since, s.at) as { id: number; at: string; pr: string | null; text: string | null; head: string | null }[];
+  for (const r of rows) {
+    const t = String(r.text ?? '');
+    if (!isPushNotice(t) || prNumberOf(r.pr, t) !== num) continue;
+    if (s.pr && r.pr && s.pr.toLowerCase() !== r.pr.toLowerCase()) continue;
+    const rSha = pushedSha(t);
+    const head = s.head ?? (r.pr ? feedHeadOf(db, `ROWSHR/${r.pr.split('#')[0]}`, Number(num)) : null);
+    const same = sha && rSha ? sameSha(sha, rSha) : !!head && !!r.head && sameSha(head.toLowerCase(), r.head.toLowerCase());
+    if (!same) continue;
+    const pr = s.pr ?? r.pr;
+    const woken = db.prepare('SELECT 1 FROM wake_targets WHERE lower(bot) = lower(?) AND (item_key = ? OR pr = ?) AND woken_at > ? LIMIT 1').get(s.bot, s.itemKey ?? '', pr ?? '', r.at);
+    return woken ? null : r.id;
+  }
+  return null;
 }
 
 /** Sets cleared_at = at on uncleared ui_notifications rows: every one for "all", else the given id(s); null is a no-op. Records the dismissal (individual or bulk). */

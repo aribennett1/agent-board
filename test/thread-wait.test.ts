@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { open } from '../src/db.ts';
 import { ABSORB_MS, runPrWatch, eventsOf, type PrWatchPayload } from '../src/pr-watch.ts';
-import { isRepeatWaitingSnippet, isValidUntil, isWaitingCloseText, parseUntil, reviewerStateOf } from '../src/thread-wait.ts';
+import { isRepeatWaitingSnippet, isValidUntil, isWaitingCloseText, parseUntil, reviewerStateOf, suppressedByThreadWait, waitedOnNames } from '../src/thread-wait.ts';
+import { recordCompletion } from '../src/completion.ts';
 import { abEnv } from './helpers.ts';
 
 // Cally's repeat "waiting on Ethan's ruling" notes on #2361 woke Engineer once per comment after Engineer had closed the thread as waiting.
@@ -129,14 +130,16 @@ test('repeat same-thread notes by the same author are suppressed (wait_suppresse
   assert.equal(e.delivery(101), 'wait_suppressed');
 });
 
-test('a repeat waiting note in a new thread on the same file, at a new head, is suppressed; one on another file is not', async () => {
+test('a repeat waiting note in a new thread at a new head is suppressed on the same file and, about the same person, on another file; one waiting on someone else wakes', async () => {
   const e = setup();
   await e.start();
   const again = c(300, 'cally', "Still waiting on Ethan's ruling at the new head.");
   const other = c(301, 'cally', 'Still waiting on Ethan here too.');
-  const woke = await e.pass(pr([thread([FIRST]), thread([again]), thread([other], 'app/Other.php')], { sha: SHA2, reviews: [review(1, 'cally', 'CHANGES_REQUESTED')] }));
+  const zach = c(302, 'cally', 'Still waiting on Zach here.');
+  const woke = await e.pass(pr([thread([FIRST]), thread([again]), thread([other], 'app/Other.php'), thread([zach], 'app/Other.php')], { sha: SHA2, reviews: [review(1, 'cally', 'CHANGES_REQUESTED')] }));
   assert.equal(e.delivery(300), 'wait_suppressed');
-  assert.deepEqual(e.urls(woke), [other.url]);
+  assert.equal(e.delivery(301), 'wait_suppressed');
+  assert.deepEqual(e.urls(woke), [zach.url]);
 });
 
 test('a different author (Ethan) in the thread wakes', async () => {
@@ -295,4 +298,65 @@ test('a prc:rows-backend#2361:<id> waiting close is recognized', async () => {
   assert.equal(e.delivery(114), 'wait_suppressed');
   const fresh = c(115, 'cally', 'The new commit breaks the rounding test.');
   assert.deepEqual(e.urls(await e.pass(pr([thread([CALLY_NOTE, again, fresh])], { sha: SHA2, reviews: [CR(1)] }))), [fresh.url], 'the sha came from the slash-form wake target');
+});
+
+// Dec 29 2026, #2361 (bot_wake_log 3448): Engineer had closed Cally's (zedatrix) repeat notes 5075184728 and 5075184736 with `ab say`
+// (activities 4402/4403, head 8f00033, CHANGES_REQUESTED). At head 71fd66e she posted six more repeats worded as "is ethan's call, not ours ...
+// this thread stays open until he rules on it": two as replies in those parked threads, four in sibling threads. All six woke Engineer.
+// Replayed on board rows directly. The sibling threads' paths are not known here, so they sit on other files (the PR-wide rule must cover
+// them either way); 5080921527 is its quoted text without the elided parts.
+const M1 = 'database/migrations/2026_12_19_120000_store_policy_and_setting_durations_in_seconds.php';
+const M2 = 'database/migrations/2026_12_19_120100_store_person_standard_hours_in_seconds.php';
+const HEAD_OLD = '8f00033';
+const HEAD_NEW = '71fd66e';
+const SAME_AS = "same as my other reply.. the ticket comment helps, but dropping the old column in the same deploy is ethan's call, not ours. so this thread stays open until he rules on it. nothing else on this check changed";
+const THANKS = "thanks eric.. the call to drop the old hours column in the same deploy is ethan's, not ours. so i'm keeping this thread open until he rules on it.";
+const NEW_5081003680 = "i hear you, and the rounding is fine.. the issue is timing. while the deploy rolls out, old code is still reading the hours columns, so dropping them in the same deploy breaks those requests, and down() can't undo requests that already failed. this clears if the drop moves to a follow up migration in a later deploy, or if ethan rules on it, and he has the question rn";
+
+function replay2361() {
+  const db = open(':memory:');
+  const pr2361 = 'rows-backend#2361';
+  const disc = (id: string) => `${URL}#discussion_r${id}`;
+  const seen = db.prepare("INSERT INTO pr_watch_seen (pr, kind, ext_id, author, url, snippet, first_seen, sent_at, delivery, detail) VALUES (?, ?, ?, 'zedatrix', ?, ?, ?, ?, 'sent', ?)");
+  seen.run(pr2361, 'review', `${URL}#pullrequestreview-1`, `${URL}#pullrequestreview-1`, 'CHANGES_REQUESTED', '2026-12-28T14:00:00.000Z', '2026-12-28T14:00:00.000Z', JSON.stringify({ state: 'CHANGES_REQUESTED', created_at: '2026-12-28T14:00:00Z' }));
+  seen.run(pr2361, 'review_comment', disc('5075184728'), disc('5075184728'), "still waiting on ethan's ruling on dropping the old columns in this deploy", '2026-12-28T14:40:00.000Z', '2026-12-28T14:40:00.000Z', JSON.stringify({ path: M1, line: 98 }));
+  seen.run(pr2361, 'review_comment', disc('5075184736'), disc('5075184736'), "still waiting on ethan's ruling on dropping the old hours column in this deploy", '2026-12-28T14:40:00.000Z', '2026-12-28T14:40:00.000Z', JSON.stringify({ path: M2, line: 45 }));
+  const act = db.prepare("INSERT INTO activity_log (id, at, bot, kind, category, item_key, pr, text, template, data, source) VALUES (?, ?, 'Engineer', 'say', 'say', ?, '2361', ?, 'say', ?, 'bot/say')");
+  act.run(4402, '2026-12-28T14:54:00.000Z', 'prc:rows-backend/2361:5075184728', "Repeat Cally note on the policy durations migration:98, still waiting on Ethan's ruling, no action yet.", JSON.stringify({ head: HEAD_OLD }));
+  act.run(4403, '2026-12-28T14:54:10.000Z', 'prc:rows-backend/2361:5075184736', "Repeat Cally note on the standard hours migration:45, still waiting on Ethan's ruling, no action yet.", JSON.stringify({ head: HEAD_OLD }));
+  recordCompletion(db, { itemKey: 'prc:rows-backend/2361:5075184728', bot: 'Engineer', outcome: 'done', sha: HEAD_OLD, evidence: { activity_id: 4402 }, at: '2026-12-28T14:54:00.000Z' });
+  recordCompletion(db, { itemKey: 'prc:rows-backend/2361:5075184736', bot: 'Engineer', outcome: 'done', sha: HEAD_OLD, evidence: { activity_id: 4403 }, at: '2026-12-28T14:54:10.000Z' });
+  const check = (snippet: string, path: string, thread: string[], author = 'zedatrix') =>
+    suppressedByThreadWait(db, pr2361, { author, snippet, path, thread_comment_ids: thread }, { headSha: HEAD_NEW, reviewerState: 'CHANGES_REQUESTED' });
+  return { db, check };
+}
+
+test("isRepeatWaitingSnippet: \"is ethan's call, not ours ... stays open until he rules\" repeats count; a new technical argument does not", () => {
+  for (const s of [SAME_AS, THANKS, "it's ethan's call. keeping this thread open until ethan rules."]) assert.equal(isRepeatWaitingSnippet(s), true, s);
+  for (const s of [NEW_5081003680, "this thread stays open until he rules, because down() can't restore the dropped column", 'the call to drop it is fine with me']) assert.equal(isRepeatWaitingSnippet(s), false, s);
+  assert.deepEqual(waitedOnNames(SAME_AS), ['ethan']);
+  assert.deepEqual(waitedOnNames(THANKS), ['ethan']);
+  assert.deepEqual(waitedOnNames("Repeat Cally note, still waiting on Ethan's ruling, no action yet."), ['ethan']);
+});
+
+test('#2361 replay: the six Dec 29 repeats at head 71fd66e are all suppressed by the 4402/4403 waiting closes', () => {
+  const { check } = replay2361();
+  const six: [string, string, string, string[]][] = [
+    ['5080921527', THANKS, 'app/Models/StandardHours.php', ['5057487185', '5080921527']],
+    ['5080931782', SAME_AS, 'app/Models/StandardHours.php', ['5057487192', '5080931782']],
+    ['5080932529', SAME_AS, 'app/Policies/LunchbreakPolicy.php', ['5064621817', '5080932529']],
+    ['5080933116', SAME_AS, 'app/Policies/LunchbreakPolicy.php', ['5064621822', '5080933116']],
+    ['5080933690', SAME_AS, M1, ['5075184728', '5080933690']],
+    ['5080935611', SAME_AS, M2, ['5075184736', '5080935611']],
+  ];
+  for (const [id, body, path, thread] of six) assert.equal(check(body, path, thread), 'thread_waiting', id);
+});
+
+test('#2361 replay: new findings, a different waited-on person and Ethan himself still wake', () => {
+  const { check } = replay2361();
+  assert.equal(check(NEW_5081003680, M1, ['5081003680']), null, '5081003680 in a fresh thread');
+  assert.equal(check(NEW_5081003680, M1, ['5075184728', '5081003680']), null, '5081003680 in a parked thread after the head moved');
+  assert.equal(check('the new seeder writes minutes into standard_hours_seconds.', 'database/seeders/HoursSeeder.php', ['5090000001']), null, 'a new finding on another file');
+  assert.equal(check("dropping the column here is zach's call, not ours. so this thread stays open until he rules on it", 'app/Models/StandardHours.php', ['5090000002']), null, 'a repeat waiting on someone else');
+  assert.equal(check('Ruling: drop the old columns in a follow-up deploy.', M1, ['5075184728', '5090000003'], 'ethan'), null, 'Ethan ruling');
 });
