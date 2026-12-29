@@ -269,6 +269,91 @@ describe("NotesTab sub-cards (GB-335)", () => {
     expect(subcards()[0].classList.contains("flagged")).toBe(false);
   });
 
+  // The poller can swap in a board it loaded before a click was saved, so a refresh may carry note_items from before the
+  // click. Each refresh is a new note_items object, as a real board swap is.
+  describe("a sub-card click survives a stale refresh", () => {
+    const KEY = "ROWS-9810";
+    const state = (collapsed: boolean) => ({ "grok-pods": { [KEY]: { flagged: false, collapsed } } });
+    const first = () => subcards()[0];
+    const isCollapsed = () => {
+      const c = first();
+      const shut = c.classList.contains("collapsed");
+      expect(c.querySelector(".note-item-body") === null).toBe(shut);
+      return shut;
+    };
+
+    it("a collapse stays collapsed through a stale board, the saved board and later refreshes; then follows the server again", async () => {
+      const notes = [pods()];
+      const { rerender } = render(<NotesTab notes={notes} items={state(false)} now={now} />);
+      fireEvent.click(first().querySelector(".note-item-title")!);
+      await waitFor(() => expect(calls).toHaveLength(1));
+      expect(calls[0]).toEqual({ url: "/__ab/notes/item", body: { id: "grok-pods", key: KEY, collapsed: true } });
+      expect(isCollapsed()).toBe(true);
+      // Stale boards loaded before the save: the old explicit state, and no saved state at all.
+      rerender(<NotesTab notes={notes} items={state(false)} now={now} />);
+      expect(isCollapsed()).toBe(true);
+      rerender(<NotesTab notes={notes} items={{}} now={now} />);
+      expect(isCollapsed()).toBe(true);
+      rerender(<NotesTab notes={[pods()]} items={undefined} now={now} />);
+      expect(isCollapsed()).toBe(true);
+      // The saved state arrives, then more refreshes (new notes too) carrying it.
+      rerender(<NotesTab notes={notes} items={state(true)} now={now} />);
+      expect(isCollapsed()).toBe(true);
+      for (let i = 0; i < 3; i++) {
+        rerender(<NotesTab notes={[pods()]} items={state(true)} now={now} />);
+        expect(isCollapsed()).toBe(true);
+      }
+      // Once the server agreed, the click is no longer laid over it: a later change (say, from another tab) shows.
+      rerender(<NotesTab notes={notes} items={state(false)} now={now} />);
+      expect(isCollapsed()).toBe(false);
+      expect(calls).toHaveLength(1); // refreshes never save anything
+    });
+
+    it("an expand stays expanded through a stale collapsed board, then the saved board and later refreshes", async () => {
+      const notes = [pods()];
+      const { rerender } = render(<NotesTab notes={notes} items={state(true)} now={now} />);
+      expect(isCollapsed()).toBe(true);
+      fireEvent.click(within(first()).getByRole("button", { name: "Expand Hourly pay rule" }));
+      await waitFor(() => expect(calls).toHaveLength(1));
+      expect(calls[0]).toEqual({ url: "/__ab/notes/item", body: { id: "grok-pods", key: KEY, collapsed: false } });
+      expect(isCollapsed()).toBe(false);
+      rerender(<NotesTab notes={notes} items={state(true)} now={now} />);
+      expect(isCollapsed()).toBe(false);
+      rerender(<NotesTab notes={notes} items={state(false)} now={now} />);
+      expect(isCollapsed()).toBe(false);
+      for (let i = 0; i < 3; i++) {
+        rerender(<NotesTab notes={[pods()]} items={state(false)} now={now} />);
+        expect(isCollapsed()).toBe(false);
+      }
+      expect(calls).toHaveLength(1);
+    });
+
+    it("a reload renders the saved collapsed state, and expanding then collapsing again survive stale refreshes", async () => {
+      const notes = [pods()];
+      const { unmount } = render(<NotesTab notes={notes} items={state(false)} now={now} />);
+      fireEvent.click(first().querySelector(".note-item-title")!);
+      await waitFor(() => expect(calls).toHaveLength(1));
+      unmount();
+      // A fresh mount (page reload) has no local clicks: it shows only what was saved.
+      const { rerender } = render(<NotesTab notes={notes} items={state(true)} now={now} />);
+      expect(isCollapsed()).toBe(true);
+      rerender(<NotesTab notes={[pods()]} items={state(true)} now={now} />);
+      expect(isCollapsed()).toBe(true);
+      fireEvent.click(within(first()).getByRole("button", { name: "Expand Hourly pay rule" }));
+      await waitFor(() => expect(calls).toHaveLength(2));
+      rerender(<NotesTab notes={notes} items={state(true)} now={now} />); // stale: from before the expand
+      expect(isCollapsed()).toBe(false);
+      rerender(<NotesTab notes={notes} items={state(false)} now={now} />);
+      expect(isCollapsed()).toBe(false);
+      fireEvent.click(first().querySelector(".note-item-title")!);
+      await waitFor(() => expect(calls).toHaveLength(3));
+      rerender(<NotesTab notes={notes} items={state(false)} now={now} />); // stale: from before the second collapse
+      expect(isCollapsed()).toBe(true);
+      rerender(<NotesTab notes={notes} items={state(true)} now={now} />);
+      expect(isCollapsed()).toBe(true);
+      expect(calls.map((c) => c.body.collapsed)).toEqual([true, false, true]);
+    });
+  });
 });
 
 describe("NotesTab per-bullet ids and edit (GB-335 follow-up)", () => {
