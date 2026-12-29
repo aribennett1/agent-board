@@ -1,0 +1,272 @@
+{
+ "claude_code": {
+  "blocked_launches": 17,
+  "launching_turns": 57,
+  "launching_turns_bot_usd": 95.05,
+  "launching_turns_claude_usd": 72.07,
+  "runs": 102,
+  "runs_by_outcome": {
+   "claude_failed": 1,
+   "dead": 2,
+   "ok": 99
+  },
+  "usd_estimate": 131.24
+ },
+ "context": {
+  "alert_events": {},
+  "main_compaction_drops": 16,
+  "main_prompt_max": 264148,
+  "main_prompt_mean": 167584,
+  "main_prompt_p90": 239864,
+  "main_steps": 1882,
+  "main_steps_over_300k": 0,
+  "main_usd_over_300k": 0.0
+ },
+ "discovery": {
+  "ab_calls": 3163,
+  "after_first_in_conversation": 481,
+  "bot_conversations": 185,
+  "brief_calls": 229,
+  "by_shape": {
+   "ab.--help": 31,
+   "ab.activity --help": 6,
+   "ab.auth --help": 1,
+   "ab.build --help": 32,
+   "ab.carry-cards --help": 2,
+   "ab.ci-diagnosis --help": 5,
+   "ab.clear --help": 6,
+   "ab.context --help": 2,
+   "ab.decisions --help": 1,
+   "ab.done --help": 3,
+   "ab.fix-sha --help": 9,
+   "ab.handoff --help": 14,
+   "ab.help": 49,
+   "ab.help --full": 25,
+   "ab.help <topic>": 145,
+   "ab.idea --help": 8,
+   "ab.pr-status --help": 4,
+   "ab.push-card --help": 7,
+   "ab.qa-finding --help": 2,
+   "ab.qa-record --help": 5,
+   "ab.raise --help": 8,
+   "ab.read --help": 1,
+   "ab.reply --help": 6,
+   "ab.review-status --help": 7,
+   "ab.reviews --help": 16,
+   "ab.rules": 26,
+   "ab.rules --full": 57,
+   "ab.say --help": 19,
+   "ab.schema": 5,
+   "ab.schema --full": 27,
+   "ab.schema <topic>": 63,
+   "ab.stamp --help": 5
+  },
+  "calls": 597,
+  "carried_context_usd": 17.03,
+  "issuing_step_usd": 22.05,
+  "per_conversation": 3.23,
+  "returned_kb": 3083.5,
+  "subagent_conversations": 180
+ },
+ "duplicates": {
+  "by_kind": {
+   "concurrent_same_deliverable": 3,
+   "repeat_same_trigger": 11
+  },
+  "claim_and_route_outcomes": {
+   "fresh": 3
+  },
+  "overlap_same_target_turns": 69,
+  "turns": 14,
+  "usd": 15.75
+ },
+ "label": "baseline Dec 29 2026 ET 00:00-17:51 (attribution rules v3 recompute on a snapshot)",
+ "parentage": {
+  "correlated": {
+   "artifacts": 5572,
+   "steps": 6614,
+   "turns": 225,
+   "usd": 357.29
+  },
+  "none": {
+   "artifacts": 37,
+   "steps": 1750,
+   "turns": 40,
+   "usd": 82.87
+  },
+  "subagent_turns": 265
+ },
+ "pilot": {},
+ "provider": {
+  "billing_counter_days_in_window": 0,
+  "billing_counter_usd": 0.0,
+  "mean_prompt_per_step": 100199,
+  "steps": 12441,
+  "tokens": {
+   "cache_read": 1212411585,
+   "cache_write": 5200876,
+   "input": 28960086,
+   "output": 4268444
+  },
+  "usd": 699.5,
+  "usd_by_token_class_fitted": {
+   "cache_read": 606.21,
+   "cache_write": 10.4,
+   "input": 57.92,
+   "output": 25.61
+  },
+  "usd_by_usage_type": {
+   "included": 8.76,
+   "on-demand": 690.74
+  }
+ },
+ "schema": 1,
+ "since": "2026-12-29T05:00:00Z",
+ "turns": {
+  "by_outcome": {
+   "administrative": {
+    "artifacts": 26,
+    "steps": 1675,
+    "turns": 106,
+    "usd": 109.08
+   },
+   "duplicate": {
+    "artifacts": 0,
+    "steps": 305,
+    "turns": 14,
+    "usd": 15.75
+   },
+   "implementation": {
+    "artifacts": 7542,
+    "steps": 3371,
+    "turns": 109,
+    "usd": 202.35
+   },
+   "investigation": {
+    "artifacts": 85,
+    "steps": 2455,
+    "turns": 102,
+    "usd": 118.83
+   },
+   "no_op": {
+    "artifacts": 0,
+    "steps": 93,
+    "turns": 6,
+    "usd": 6.53
+   },
+   "verification": {
+    "artifacts": 162,
+    "steps": 1714,
+    "turns": 38,
+    "usd": 101.39
+   },
+   "waiting": {
+    "artifacts": 0,
+    "steps": 28,
+    "turns": 2,
+    "usd": 2.1
+   }
+  },
+  "by_role": {
+   "main_direct": {
+    "artifacts": 2189,
+    "steps": 651,
+    "turns": 59,
+    "usd": 59.82
+   },
+   "main_parent": {
+    "artifacts": 17,
+    "steps": 626,
+    "turns": 53,
+    "usd": 56.06
+   },
+   "subagent": {
+    "artifacts": 5572,
+    "steps": 6614,
+    "turns": 225,
+    "usd": 357.29
+   },
+   "subagent_noparent": {
+    "artifacts": 37,
+    "steps": 1750,
+    "turns": 40,
+    "usd": 82.87
+   }
+  },
+  "by_spend_class": {
+   "avoidable": {
+    "artifacts": 0,
+    "steps": 398,
+    "turns": 20,
+    "usd": 22.29
+   },
+   "likely_avoidable": {
+    "artifacts": 0,
+    "steps": 28,
+    "turns": 2,
+    "usd": 2.1
+   },
+   "overhead": {
+    "artifacts": 26,
+    "steps": 1675,
+    "turns": 106,
+    "usd": 109.08
+   },
+   "productive": {
+    "artifacts": 7789,
+    "steps": 7540,
+    "turns": 249,
+    "usd": 422.57
+   }
+  },
+  "main_session_usd": 115.89,
+  "parent_orchestration_usd": 56.06,
+  "rules_versions": [
+   3
+  ],
+  "steps": 9641,
+  "turns": 377,
+  "usd": 556.04
+ },
+ "unattributed": {
+  "in_window_turn": {
+   "steps": 9641,
+   "usd": 556.04
+  },
+  "later_turn": {
+   "steps": 19,
+   "usd": 0.97
+  },
+  "no_ab_conversation": {
+   "steps": 1877,
+   "usd": 72.43
+  },
+  "session_unassigned": {
+   "steps": 904,
+   "usd": 70.06
+  },
+  "share_not_in_a_turn": 0.204
+ },
+ "until": "2026-12-29T22:51:00Z",
+ "work": {
+  "cards_raised": 150,
+  "commits": 516,
+  "completed_items": 43,
+  "handoffs": 197,
+  "outputs": 615,
+  "plans": 3,
+  "pushes": 54,
+  "qa_approvals": 21,
+  "qa_change_requests": 13,
+  "qa_findings": 45,
+  "qa_findings_dropped": 30,
+  "qa_findings_kept": 15,
+  "qa_reviews": 36,
+  "replies": 59,
+  "steps_per_completed_item": 289.3,
+  "turn_usd_per_completed_item": 12.93,
+  "usd_per_completed_item": 16.27,
+  "usd_per_output": 1.14,
+  "videos": 6
+ }
+}
