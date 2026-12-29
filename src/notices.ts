@@ -200,9 +200,12 @@ const PUSH_MERGE = /\bmerg(?:e|ed|ing)\b|\bconflicts?\b/i;
 const PUSHED = /\bpush(?:ed|ing)?\b/i;
 const CI_RESULT = /^\s*(?:\[[^\]]*\](?:\([^)]*\))?[\s:,-]*)?(?:(?:the\s+)?(?:ci|checks?|all checks)\b[^.;\n]{0,30}?\b(?:green|red|pass(?:es|ed|ing)?|fail(?:s|ed|ing)?)\b|all green\b|pr\s+\S+\s+(?:ci\s+)?is\s+(?:green|red)\b)/i;
 const isPushNotice = (t: string): boolean => PUSH_MERGE.test(t) && (PUSHED.test(t) || !!pushedSha(t)) && !CI_RESULT.test(t);
-/** The commit a push statement names: the sha right after "pushed", else one in parentheses ("into #2361 (b63068f0)"), else null. */
+// "Resolved [#2361](...) dev merge conflict at 71fd66ebef under standing OK." (activity 4471) names the resulting commit without "pushed": a sha
+// later in the same sentence as "resolved ... conflict" (a "." inside a URL or file name does not end the sentence).
+const RESOLVED_CONFLICT_SHA = /\bresolv(?:ed|ing)\b(?:[^.\n]|\.(?=\S))*?\bconflicts?\b(?:[^.\n]|\.(?=\S))*?`?\b(?=[a-f]*\d)([0-9a-f]{7,40})\b/i;
+/** The commit a push statement names: the sha right after "pushed", else one in parentheses ("into #2361 (b63068f0)"), else one after "resolved ... conflict" in the same sentence, else null. */
 function pushedSha(t: string): string | null {
-  const m = /\bpushed\s+`?([0-9a-f]{7,40})\b/i.exec(t) ?? /\(`?([0-9a-f]{7,40})`?\)/i.exec(t);
+  const m = /\bpushed\s+`?([0-9a-f]{7,40})\b/i.exec(t) ?? /\(`?([0-9a-f]{7,40})`?\)/i.exec(t) ?? RESOLVED_CONFLICT_SHA.exec(t);
   return m ? m[1].toLowerCase() : null;
 }
 const prNumberOf = (pr: string | null, text: string): string | null => (pr ? pr.split('#')[1] : null) ?? /#(\d{2,6})\b/.exec(text)?.[1] ?? null;

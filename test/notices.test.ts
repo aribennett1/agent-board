@@ -212,6 +212,22 @@ test('ab say push dedupe: both #2361 pairs (4428, 4470) keep only the first; the
   } finally { db.close(); }
 });
 
+test('ab say push dedupe: #2361 4470/4471 (3:58 PM ET Dec 28), where 4471 names the commit as "conflict at <sha>" without "pushed", keeps only the first', () => {
+  const db = fresh();
+  try {
+    withAsks(db, []);
+    const TXT_4471 = 'Resolved [#2361](https://github.com/ROWSHR/rows-backend/pull/2361) dev merge conflict at 71fd66ebef under standing OK.';
+    const a = sayAt(db, 'claude:1457ff8e-0000-4000-8000-000000000000', TXT_4470, '2026-12-28T20:58:15.000Z');
+    isDup(sayAt(db, 'blk:rows-backend/2361:conflict:5a059bb000000000000000000000000000000000:conflict', TXT_4471, '2026-12-28T20:58:18.000Z'), a);
+    assert.equal(statements(db).length, 1);
+    sayAt(db, 'claude:other-0000', 'Resolved [#2361](https://github.com/ROWSHR/rows-backend/pull/2361) dev merge conflict at 0a1b2c3d4e under standing OK.', '2026-12-28T20:58:30.000Z');
+    assert.equal(statements(db).length, 2, 'a resolved conflict at another sha is kept');
+    sayAt(db, 'claude:noted-0000', 'Resolved the [#2361](https://github.com/ROWSHR/rows-backend/pull/2361) conflict question with Eric; nothing merged yet.', '2026-12-28T20:58:40.000Z');
+    sayAt(db, 'ci:rows-backend#2361', 'CI is green on [#2361](https://github.com/ROWSHR/rows-backend/pull/2361) at 71fd66e after the resolved dev merge conflict.', '2026-12-28T20:59:00.000Z');
+    assert.equal(statements(db).length, 4, 'a conflict line naming no commit and a CI-result line are kept');
+  } finally { db.close(); }
+});
+
 test('ab say push dedupe: a wake on the PR before the first line, or a re-wake between the two, does not keep the repeat', () => {
   const db = fresh();
   try {
