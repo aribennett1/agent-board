@@ -774,18 +774,20 @@ export type PassResult = { ran: string[]; results: RunResult[]; skipped?: string
 /** How far back each hourly pass recomputes per-turn costs: provider rows can arrive hours late (lookback and sweeps). */
 export const TURN_COST_DAYS = 3;
 
-/** Per-turn cost from rows already stored (no API call). The summary goes to collector_state endpoint 'turn_costs'. */
-function turnCosts(c: Ctx, w: { since: string; until: string }): TurnCostSummary | null {
+/** Per-turn cost from rows already stored (no API call). The summary goes to collector_state endpoint 'turn_costs'. `passStart` is the
+ * pass's start stamp: `due()` measures the next pass from it, so a slow API phase earlier in this pass cannot push the next hourly run
+ * past its slot (Dec 29 21:50 UTC skip: 3594.7 s since a mid-pass stamp, against a 3595 s threshold). */
+function turnCosts(c: Ctx, w: { since: string; until: string }, passStart: string): TurnCostSummary | null {
   const now = iso(c.now());
   try {
     const sum = computeTurnCosts(c.db, { ...w, agentNames: (c.deps.agentNames ?? defaultAgentNames)(), now: c.now });
-    putState(c.db, 'turn_costs', { last_attempt_at: now, last_success_at: now, coverage_start: w.since, coverage_end: w.until, extra: { last: sum } });
+    putState(c.db, 'turn_costs', { last_attempt_at: passStart, last_success_at: now, coverage_start: w.since, coverage_end: w.until, extra: { last: sum } });
     emit({ source: 'collector', kind: 'turn_costs', outcome: 'ok', work_category: 'ops_maintenance', value_kind: 'inferred',
       metrics: { turns: sum.turns, costed_turns: sum.costed_turns, steps: sum.steps, steps_assigned: sum.steps_assigned, session_cents: sum.session_cents, assigned_cents: sum.assigned_cents } });
     return sum;
   } catch (e) {
     const msg = (e as Error)?.message?.split('\n')[0].slice(0, 200) ?? 'error';
-    putState(c.db, 'turn_costs', { last_attempt_at: now, last_error: msg });
+    putState(c.db, 'turn_costs', { last_attempt_at: passStart, last_error: msg });
     emit({ source: 'collector', kind: 'turn_costs', outcome: 'error', work_category: 'ops_maintenance', meta: { error: msg } });
     return null;
   }
@@ -793,16 +795,16 @@ function turnCosts(c: Ctx, w: { since: string; until: string }): TurnCostSummary
 
 /** Trigger, work, outcome, artifacts and concurrency per turn (turn_attribution), from rows already stored: runs after turn costs over
  * the same window, so each row carries that pass's cost. The summary goes to collector_state endpoint 'turn_attribution'. */
-function turnAttribution(c: Ctx, w: { since: string; until: string }): AttributionSummary | null {
+function turnAttribution(c: Ctx, w: { since: string; until: string }, passStart: string): AttributionSummary | null {
   const now = iso(c.now());
   try {
     const sum = computeTurnAttribution(c.db, { ...w, owners: (c.deps.agentNames ?? defaultAgentNames)(), now: c.now });
-    putState(c.db, 'turn_attribution', { last_attempt_at: now, last_success_at: now, coverage_start: w.since, coverage_end: w.until, extra: { last: sum } });
+    putState(c.db, 'turn_attribution', { last_attempt_at: passStart, last_success_at: now, coverage_start: w.since, coverage_end: w.until, extra: { last: sum } });
     emit({ source: 'collector', kind: 'turn_attribution', outcome: 'ok', work_category: 'ops_maintenance', value_kind: 'inferred', metrics: { turns: sum.turns, written: sum.written } });
     return sum;
   } catch (e) {
     const msg = (e as Error)?.message?.split('\n')[0].slice(0, 200) ?? 'error';
-    putState(c.db, 'turn_attribution', { last_attempt_at: now, last_error: msg });
+    putState(c.db, 'turn_attribution', { last_attempt_at: passStart, last_error: msg });
     emit({ source: 'collector', kind: 'turn_attribution', outcome: 'error', work_category: 'ops_maintenance', meta: { error: msg } });
     return null;
   }
@@ -876,27 +878,26 @@ export async function runPass(what: { quota?: boolean; detail?: boolean; due?: b
     if (what.turnCosts || (what.due && due('turn_costs', 3600))) {
       out.ran.push('turn_costs');
       const w = what.turnCosts ?? { since: iso(now - TURN_COST_DAYS * DAY), until: iso(now) };
-      const sum = turnCosts(c, w);
+      const sum = turnCosts(c, w, iso(now));
       if (sum) out.turnCosts = sum;
-      const attr = turnAttribution(c, w);
+      const attr = turnAttribution(c, w, iso(now));
       if (attr) out.turnAttribution = attr;
     }
     // Local only: after new snapshots or (possibly late) records, recompare the billing counter with the records.
     if (doQuota || doDetail || what.backfillDays) {
       try { reconcileBilling(c.db, now); } catch (e) { emit({ source: 'collector', kind: 'billing_reconcile', outcome: 'error', work_category: 'ops_maintenance', meta: { error: (e as Error)?.message?.split('\n')[0].slice(0, 200) } }); }
     }
-    // Local-only jobs (no API call): config provenance and Claude Code usage metadata, hourly.
+    // Local-only jobs (no API call): config provenance and Claude Code usage metadata, hourly. Scheduled from the pass start (see turnCosts).
     for (const [job, run] of [['provenance', () => recordProvenance(c.db)], ['claude_code', () => collectClaudeCode(c.db)]] as const) {
       if (!(what.due && due(job, 3600)) || c.deps.localJobs === false) continue;
       out.ran.push(job);
-      const at = iso(c.now());
       try {
         const r = run();
-        putState(c.db, job, { last_attempt_at: at, last_success_at: at, extra: { last: r } });
+        putState(c.db, job, { last_attempt_at: iso(now), last_success_at: iso(c.now()), extra: { last: r } });
         emit({ source: 'collector', kind: job, outcome: 'ok', work_category: 'ops_maintenance', metrics: r as Record<string, number> });
       } catch (e) {
         const msg = (e as Error)?.message?.split('\n')[0].slice(0, 200) ?? 'error';
-        putState(c.db, job, { last_attempt_at: at, last_error: msg });
+        putState(c.db, job, { last_attempt_at: iso(now), last_error: msg });
         emit({ source: 'collector', kind: job, outcome: 'error', work_category: 'ops_maintenance', meta: { error: msg } });
       }
     }
