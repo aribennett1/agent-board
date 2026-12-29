@@ -10,11 +10,14 @@ import { DEFAULT_REPO_DIR } from './live-work.ts';
 import { checkMergePass } from './merge-pass.ts';
 import { ticketOfBranch } from './php-check-queue.ts';
 import { gateOf } from './review-gate.ts';
+import { latestQaReview, type HandoffNote } from './item-brief.ts';
 import { workflowRun } from './workflow-log.ts';
 
 type Json = Record<string, any>;
 export type PrepPr = { repo_full: string; number: number; title: string | null; branch: string | null; base: string | null; head_sha: string | null };
-export type PrepDeps = { read?: () => Promise<Json | null>; body?: () => Promise<string | null>; records?: () => { sha: string; verdict?: string | null; at?: string }[]; repoDir?: string; lastHead?: string | null };
+export type PrepDeps = { read?: () => Promise<Json | null>; body?: () => Promise<string | null>; records?: () => { sha: string; verdict?: string | null; at?: string }[]; repoDir?: string; lastHead?: string | null;
+  /** QA's handoff notes on the PR (item-brief qaHandoffs): a handoff counts as a review alongside the qa-records. */
+  handoffs?: () => Pick<HandoffNote, 'bot' | 'note' | 'head_sha' | 'at'>[] };
 
 const one = (s: unknown, max: number) => { const t = String(s ?? '').replace(/<!--[\s\S]*?-->/g, ' ').replace(/\s+/g, ' ').trim(); return t.length > max ? t.slice(0, max - 1) + '…' : t; };
 
@@ -34,7 +37,8 @@ export function deltaStat(dir: string, base: string, last: string, head: string)
 }
 
 /**
- * The REVIEW PREP lines of QA's brief for one PR, from a live GitHub read: current head vs the feed's, QA's last reviewed head, the diff
+ * The REVIEW PREP lines of QA's brief for one PR, from a live GitHub read: current head vs the feed's, QA's last reviewed head (its newest
+ * qa-record or handoff, with the verdict stated at that head, src/item-brief.ts latestQaReview), the diff
  * stat of the PR's own files since then and the merge-only check, checks, mergeable / draft / review decision, the review-gate approvals,
  * open threads (location and author only, never comment text), and the ticket with the PR description. [] when the PR has no head or base.
  * deps replaces the GitHub reads, QA records and repo dir (tests). Logs a qa_review_prep workflow run.
@@ -53,10 +57,13 @@ export async function qaReviewPrep(pr: PrepPr, deps: PrepDeps = {}): Promise<str
   ]);
   const now = String(live?.headRefOid ?? head);
   const records = (deps.records ?? (() => qaRecordsOf(full, pr.number)))().filter((r) => r.sha).sort((a, b) => String(a.at ?? '').localeCompare(String(b.at ?? '')));
-  const last = records.at(-1);
-  const lastHead = last?.sha ?? deps.lastHead ?? null;
+  // QA's most recent review from its qa-records and its handoffs together (a teammate re-review is often only a handoff): its head, and the
+  // verdict at that head only when one was stated there (#2780 on Dec 28 2026 showed 1406afaa5 after QA's PASS handoff at 2216bc152).
+  const last = latestQaReview(records, deps.handoffs?.() ?? []);
+  const lastHead = last?.head ?? deps.lastHead ?? null;
+  const said = !last ? '' : last.verdict === null ? ' (handed off, no PASS/FAIL stated)' : last.source === 'qa-record' ? ' (' + (last.verdict === 'pass' ? 'approve' : 'request_changes') + ')' : ' (' + last.verdict.toUpperCase() + ' in handoff)';
   const out = ['REVIEW PREP (live read; head ' + now.slice(0, 9) + (now !== head ? ', newer than the feed\'s ' + head.slice(0, 9) : '') + ')'];
-  out.push('Last reviewed head: ' + (lastHead ? lastHead.slice(0, 9) + (last?.verdict ? ' (' + last.verdict + ')' : '') : 'none: first review, read the whole PR'));
+  out.push('Last reviewed head: ' + (lastHead ? lastHead.slice(0, 9) + said : 'none: first review, read the whole PR'));
   if (lastHead && !now.startsWith(lastHead)) {
     out.push('Delta since then (PR files only):', ...deltaStat(dir, base, lastHead, now));
     const m = checkMergePass({ repo: full, pr: pr.number, base, head: now }, { repoDir: dir, records: () => records });

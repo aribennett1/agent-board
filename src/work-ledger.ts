@@ -28,7 +28,7 @@ import { endTarget, makeRewakeSend, tellBotNoCard } from './rewake.ts';
 import { handsOffReason, noteNotReady, notReadyLabelOf, NOT_READY_LABEL_NAME } from './not-ready.ts';
 import { readGithubWrites, syncNotReadyAccess } from './github-writes.ts';
 import { DEDUPE_MS } from './failure-hook.ts';
-import { handedOffAt } from './item-brief.ts';
+import { latestQaReview, qaHandoffs, type QaReview } from './item-brief.ts';
 import { HOLD_MAX_MS } from './review-push-inflight.ts';
 import { feedBaseOf, ownEditsSame, ownEditsSameOnBase } from './merge-only-cards.ts';
 import { diagnosisWakeNote, duplicateOf, failureSignature, hitDiagnosis, lookupDiagnosis } from './ci-diagnosis.ts';
@@ -687,7 +687,8 @@ function recordSupersededCancels(db: DatabaseSync, ref: { repo: string; number: 
 /**
  * Reconcile one of Eric's PRs after pr-watch read it. Never throws past its caller's try. Returns what it did, for tests and the pass log:
  * dispatched, resolved, reran and escalated item ids, whether it marked a draft ready, and the ids left waiting (with GB-327, Dec 28 2026, a
- * superseded cancelled check recorded open because the rollup is red: recordSupersededCancels, only with deps.ericPr).
+ * superseded cancelled check recorded open because the rollup is red: recordSupersededCancels, only with deps.ericPr). Review requests to Eric
+ * on others' PRs are reconcileReviewWork's, not this function's.
  *
  * @example
  * ```ts
@@ -1309,6 +1310,15 @@ function pushHeldAt(db: DatabaseSync, repo: string, n: number, sha: string, now:
   } catch { return false; }
 }
 
+/**
+ * One pass over the review requests to Eric (review-push-watch runs it every pass). QA's effective verdict at each head is its newest qa-record or
+ * explicit PASS / FAIL handoff there (src/item-brief.ts latestQaReview, an exact-head one before a carried one). A pass raises the ready card or
+ * records the ready_conditions blockers, a fail waits on the author, and a handoff with no verdict records a qa_verdict_missing blocker (never a
+ * QA dispatch, card eggbot-bots-qa-dispatch). The item's detail follows the effective verdict (qa_verdict, qa_head, qa_source, qa_verdict_at),
+ * rewritten only when one of them changes. Returns the items dispatched to QA and the ones resolved.
+ *
+ * @no-example writes the work ledger and cards in the board DB, and may wake QA, covered by test/work-ledger.test.ts
+ */
 export async function reconcileReviewWork(db: DatabaseSync, repo: string, requested: { number: number; url: string; title: string; sha: string }[], now: Date, deps: ReviewWorkDeps = {}): Promise<{ dispatched: string[]; resolved: string[] }> {
   ensureWorkLedger(db);
   const at = now.toISOString();
@@ -1342,7 +1352,14 @@ export async function reconcileReviewWork(db: DatabaseSync, repo: string, reques
       w0 = getWork(db, id)!;
       emit({ source: 'work', kind: 'review.verification_reused', occurred_at: at, bot: 'QA', repo, pr: String(p.number), sha: p.sha, correlation_id: id, meta: { from_sha: carriedFrom, reason: 'own_edits_unchanged' } });
     }
-    const verdict = rec.length ? rec[rec.length - 1].verdict : null;
+    // QA's verdict at this head: its newest qa-record or explicit PASS / FAIL handoff (latestQaReview), else one carried from an older head with the
+    // same own edits. A teammate re-review QA handed off with "PASS, 0 findings" and no qa-record sat in qa_reviewed_at_head with no card (#2780 at
+    // 2216bc1, Dec 28 2026 4:17 PM ET, until QA recorded at 9:20 PM ET).
+    const atHead = latestQaReview(carriedFrom ? [] : rec, qaHandoffs(db, [pr, key]), p.sha);
+    const last = rec.at(-1);
+    const eff: QaReview | null = atHead?.verdict ? atHead
+      : carriedFrom && last ? { head: carriedFrom, verdict: last.verdict === 'approve' ? 'pass' : last.verdict ? 'fail' : null, source: 'qa-record', at: String((last as Json).at ?? '') } : null;
+    const verdict = eff?.verdict === 'pass' ? 'approve' : eff?.verdict === 'fail' ? 'request_changes' : null;
     // Any QA ready card for this PR at this head, in every id format QA uses (qa-<N>-ready[-<sha>], qa-pr-<N>-ready[-<sha>]; the commit from the id,
     // else the sha field). Matching only qa-<N>-ready missed QA's own qa-pr-2684-ready (commit only in its sha field): the board then tried to raise
     // qa-2684-ready-6dc45ce, which the one-ready-card rule refused on every pass (review:rows-backend/2684 stuck in ready_card_refused, Dec 22-23 2026).
@@ -1367,20 +1384,23 @@ export async function reconcileReviewWork(db: DatabaseSync, repo: string, reques
     else if (verdict) waiting = 'author_addressing';
     // QA already handed off a review at this head without a qa-record (a re-review, Dec 16 2026 5:51 PM ET: #2161 at c30680d, #1764 at 87c5fa1 escalated
     // as "failed to start after 3 dispatches"): nothing to send and nothing to escalate until a new push (Eric, Dec 17 2026, card eggbot-bots-qa-dispatch).
-    else if (handedOffAt(db, 'QA', [pr, key], p.sha)) waiting = 'qa_reviewed_at_head';
+    // The handoff states no PASS / FAIL, so the blocker says what would clear it; every review-push-watch pass reads the handoffs and records again.
+    else if (atHead) waiting = `qa_verdict_missing: QA handed off at ${p.sha.slice(0, 7)} without a PASS/FAIL verdict; QA needs to run ab qa-record --pass|--fail (rechecked on every review-push-watch pass)`;
     // review-push-watch is holding this head until QA's running review of the PR ends; it wakes QA once then (pushHeldAt).
     else if (pushHeldAt(db, repo, p.number, p.sha, now)) waiting = 'review_push_held';
     else need = 'review';
-    if (verdict && !detailOf(w0).qa_at) {
-      setWork(db, id, { detail: JSON.stringify({ ...detailOf(w0), qa_at: at, qa_verdict: verdict }) }, 'qa_recorded', at);
-      emit({ source: 'work', kind: 'review.qa_recorded', occurred_at: at, bot: 'QA', repo, pr: String(p.number), sha: p.sha, correlation_id: id, metrics: { since_discovery_ms: Date.parse(at) - Date.parse(w0.first_seen_at) }, meta: { verdict } });
+    // The verdict the item shows follows the effective one: a new verdict, head, source or review time rewrites it (once; unrelated fields kept).
+    const d0 = detailOf(getWork(db, id)!);
+    if (eff && verdict && (d0.qa_verdict !== verdict || d0.qa_head !== eff.head || d0.qa_source !== eff.source || d0.qa_verdict_at !== (eff.at || null))) {
+      setWork(db, id, { detail: JSON.stringify({ ...d0, qa_at: at, qa_verdict: verdict, qa_head: eff.head, qa_source: eff.source, qa_verdict_at: eff.at || null }) }, 'qa_recorded', at);
+      emit({ source: 'work', kind: 'review.qa_recorded', occurred_at: at, bot: 'QA', repo, pr: String(p.number), sha: p.sha, correlation_id: id, metrics: { since_discovery_ms: Date.parse(at) - Date.parse(w0.first_seen_at) }, meta: { verdict, head: eff.head, source: eff.source } });
     }
     if (card && !detailOf(getWork(db, id)!).card_at) {
       setWork(db, id, { detail: JSON.stringify({ ...detailOf(getWork(db, id)!), card_at: at }) }, 'ready_card', at);
       emit({ source: 'work', kind: 'review.human_card', occurred_at: at, bot: 'QA', repo, pr: String(p.number), sha: p.sha, correlation_id: id, metrics: { since_qa_ms: detailOf(getWork(db, id)!).qa_at ? Date.parse(at) - Date.parse(detailOf(getWork(db, id)!).qa_at) : null }, meta: { card } });
     }
     if (card) { setWork(db, id, { state: 'blocked', waiting_on: waiting ?? 'eric_card', card_id: card }, 'human_review_card', at); continue; }
-    if (waiting) { setWork(db, id, { state: 'waiting', waiting_on: waiting }, waiting, at); continue; }
+    if (waiting) { setWork(db, id, { state: 'waiting', waiting_on: waiting }, waiting.split(':')[0], at); continue; }
     const w = getWork(db, id)!;
     const t = targetFacts(db, key, null, now.getTime());
     // A push-watch wake for this same head counts as a dispatch of this review (see pushWatchWokeAt).

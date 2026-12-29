@@ -204,6 +204,130 @@ export function handedOffAt(db: DatabaseSync, bot: string, keys: string[], sha: 
   return rows.some((r) => r.head_sha.length >= 7 && (sha.startsWith(r.head_sha) || r.head_sha.startsWith(sha)));
 }
 
+// ---- QA's verdict in a handoff note (Dec 28 2026: #2780 sat with no card after "Delta re-review 1406afaa5..2216bc152: PASS, 0 findings.") ----
+
+export type QaVerdict = 'pass' | 'fail';
+const sameSha = (a: string, b: string): boolean => a.length >= 7 && b.length >= 7 && (a.startsWith(b) || b.startsWith(a));
+/** Words that make a verdict incidental, negated or conditional when they come before it in its sentence ("previous review was PASS", "would PASS"). */
+const HEDGE_BEFORE = /\b(?:not|never|no longer|previous(?:ly)?|prev|earlier|last|would|if|unless|once|until|whether|expect(?:ed)?|should|could|might|may)\b|n't\b/i;
+const HEDGE_AFTER = /^\s*(?:if|once|when|unless|until|pending|assuming|provided)\b/i;
+const VERDICT_RES: RegExp[] = [
+  /(?:^|[:;]\s*|\b[Vv]erdict:?\s+)(PASS|FAIL)(?:ED)?\b/g, // "...: PASS, 0 findings", "PASS at <sha>", "Verdict: FAIL"
+  /\b[Rr]e-?view\s+(PASS|FAIL)(?:ED)?\s+at\b/g, // "Delta re-review PASS at <sha>", "First review FAIL at <sha>"
+  /^(?:QA\s+)?(passed|failed)\s+[0-9a-f]{7,40}\b/g, // "QA passed 201dbe9294"
+  /^(?:[A-Z][\w-]*\s+)?(?:[Rr]e-?)?[Rr]eview(?:ed)?\s+(?:of\s+)?(?:[\w#-]+\s+){0,4}?[0-9a-f]{7,40}\s+(passed|failed)(?=,|$)/g, // "First review of 5bb2d8a15a passed, no findings"
+];
+
+/** One sentence's verdict: undefined when it states none, null when it is ambiguous (a question, a hedge, both verdicts, another head). */
+function sentenceVerdict(raw: string, head: string | null | undefined): QaVerdict | null | undefined {
+  const s = raw.replace(/\([^()]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+  const found = new Set<QaVerdict>();
+  for (const re of VERDICT_RES) {
+    for (const m of s.matchAll(re)) {
+      const v: QaVerdict = /^pass/i.test(m[1]) ? 'pass' : 'fail';
+      const end = (m.index ?? 0) + m[0].length;
+      if (HEDGE_BEFORE.test(s.slice(0, m.index ?? 0)) || HEDGE_AFTER.test(s.slice(end))) return null;
+      found.add(v);
+    }
+  }
+  if (!found.size) return undefined;
+  if (found.size > 1 || s.includes('?')) return null;
+  if (head) {
+    const named = [...raw.matchAll(/\bat\s+([0-9a-f]{7,40})\b|\.\.([0-9a-f]{7,40})\b|^(?:QA\s+)?(?:passed|failed)\s+([0-9a-f]{7,40})\b|\b([0-9a-f]{7,40})\s+(?:passed|failed)\b/g)].map((m) => m[1] ?? m[2] ?? m[3] ?? m[4]);
+    if (named.some((x) => !sameSha(x, head))) return null;
+  }
+  return [...found][0];
+}
+
+/**
+ * The PASS / FAIL verdict QA states in the opening of a handoff note, or null. Deterministic and conservative: only the first sentence, or a
+ * second one that starts with "Verdict" / PASS / FAIL, is read (parentheses dropped), and only in the forms QA writes ("<review> <range>: PASS, 0
+ * findings", "PASS at <sha>", "Verdict: FAIL", "QA passed <sha>", "<review> of <sha> passed,"). A question, a hedge before it (not, previous,
+ * would, if...), a condition after it (if, pending...), both verdicts, a sha other than head, or an auto-filled note gives null.
+ *
+ * @example
+ * ```ts
+ * import { handoffVerdict } from './item-brief.ts'
+ * assert.equal(handoffVerdict('Delta re-review 1406afaa5..2216bc152: PASS, 0 findings. Teammate PR: no qa-record.', '2216bc152c06975b'), 'pass')
+ * assert.equal(handoffVerdict('QA passed 201dbe9294 (delta from 07f2da35a), no findings.'), 'pass')
+ * assert.equal(handoffVerdict('First review at 4efc24a21: FAIL. Drafts on qa-pr-2780-review.'), 'fail')
+ * assert.equal(handoffVerdict('Delta 0a7de0d..dbcc802: 28 commits, no merge. PASS, 0 findings.'), 'pass')
+ * assert.equal(handoffVerdict('Delta re-review 1406afaa5..2216bc152: PASS, 0 findings.', 'abcdef1234'), null) // another head
+ * assert.equal(handoffVerdict('Revert check GUARDED; 16 tests passed.'), null)
+ * assert.equal(handoffVerdict('Delta re-review at abc1234: previous review was PASS.'), null)
+ * assert.equal(handoffVerdict('Re-review: PASS?'), null)
+ * assert.equal(handoffVerdict('Re-review: PASS if CI goes green.'), null)
+ * assert.equal(handoffVerdict('Re-review at abc1234: did not pass.'), null)
+ * ```
+ */
+export function handoffVerdict(note: string, head?: string | null): QaVerdict | null {
+  const text = String(note ?? '').replace(/\s+/g, ' ').trim();
+  if (!text || text.startsWith('(auto')) return null;
+  const [first = '', second = ''] = text.split(/(?<!\.)\.(?:\s+|$)/);
+  const a = sentenceVerdict(first, head);
+  if (a === null) return null;
+  const b = /^(?:[Vv]erdict\b|PASS\b|FAIL\b)/.test(second) ? sentenceVerdict(second, head) : undefined;
+  if (b === null || (a && b && a !== b)) return null;
+  return a ?? b ?? null;
+}
+
+/** QA's latest review of one head: from a qa-record or a handoff note; verdict null when QA handed off there without a PASS / FAIL. */
+export type QaReview = { head: string; verdict: QaVerdict | null; source: 'qa-record' | 'handoff'; at: string };
+
+/**
+ * QA's latest review at `head` (any head when not given: the head of its newest qa-record or handoff). Among the reviews at that head the newest
+ * one with a verdict wins (a later follow-up note with no verdict does not erase it; a later FAIL beats an earlier PASS, a later handoff beats an
+ * older qa-record and the other way round); with no verdict there, the newest handoff (verdict null). A qa-record verdict approve is a pass,
+ * any other a fail. Only QA's handoffs count. Null when QA never reviewed that head.
+ *
+ * @example
+ * ```ts
+ * import { latestQaReview } from './item-brief.ts'
+ * const recs = [{ sha: '1406afaa5', verdict: 'request_changes', at: '2026-12-28T16:21:00Z' }]
+ * const notes = [
+ *   { bot: 'QA', note: 'Delta re-review 1406afaa5..2216bc152: PASS, 0 findings.', head_sha: '2216bc152c06', at: '2026-12-28T21:17:00Z' },
+ *   { bot: 'QA', note: 'Raised ready card for Eric.', head_sha: '2216bc152c06', at: '2026-12-28T21:30:00Z' },
+ * ]
+ * assert.deepEqual(latestQaReview(recs, notes, '2216bc152c06975b'), { head: '2216bc152c06', verdict: 'pass', source: 'handoff', at: '2026-12-28T21:17:00Z' })
+ * assert.equal(latestQaReview(recs, notes)!.head, '2216bc152c06') // newest review overall
+ * assert.equal(latestQaReview(recs, [], '2216bc152c06975b'), null)
+ * assert.equal(latestQaReview([], [{ bot: 'QA', note: 'Looked again.', head_sha: '2216bc152c06', at: 't' }], '2216bc152')!.verdict, null)
+ * ```
+ */
+export function latestQaReview(records: { sha: string; verdict?: string | null; at?: string | null }[], handoffs: Pick<HandoffNote, 'bot' | 'note' | 'head_sha' | 'at'>[], head?: string | null): QaReview | null {
+  const ev: QaReview[] = [
+    ...records.filter((r) => r.sha).map((r): QaReview => ({ head: r.sha, verdict: r.verdict === 'approve' ? 'pass' : r.verdict ? 'fail' : null, source: 'qa-record', at: String(r.at ?? '') })),
+    ...handoffs.filter((h) => String(h.bot).toLowerCase() === 'qa' && h.head_sha && h.head_sha.length >= 7)
+      .map((h): QaReview => ({ head: h.head_sha!, verdict: handoffVerdict(h.note, h.head_sha), source: 'handoff', at: h.at })),
+  ].sort((x, y) => (x.at < y.at ? -1 : x.at > y.at ? 1 : 0));
+  const at = head ?? ev.at(-1)?.head;
+  if (!at) return null;
+  const here = ev.filter((e) => sameSha(e.head, at));
+  return [...here].reverse().find((e) => e.verdict) ?? here.at(-1) ?? null;
+}
+
+/**
+ * Every handoff note QA left on these keys (the bot matched case-insensitively), oldest first: latestQaReview's input. [] when there are none.
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { qaHandoffs } from './item-brief.ts'
+ * const db = open(':memory:')
+ * const add = (bot: string, note: string, at: string) => db.prepare('INSERT INTO handoff_notes (item, bot, note, head_sha, at) VALUES (?, ?, ?, ?, ?)').run('rows-backend#7', bot, note, 'abc1234', at)
+ * add('QA', 'Re-review at abc1234: PASS, 0 findings.', '2026-12-28T10:00:00Z')
+ * add('Engineer', 'Pushed abc1234.', '2026-12-28T09:00:00Z')
+ * assert.deepEqual(qaHandoffs(db, ['rows-backend#7']).map((n) => n.note), ['Re-review at abc1234: PASS, 0 findings.'])
+ * assert.deepEqual(qaHandoffs(db, []), [])
+ * ```
+ */
+export function qaHandoffs(db: DatabaseSync, keys: string[]): HandoffNote[] {
+  if (!keys.length) return [];
+  try {
+    return db.prepare("SELECT id, item, bot, note, head_sha, at FROM handoff_notes WHERE lower(bot) = 'qa' AND item IN (" + keys.map(() => '?').join(', ') + ') ORDER BY at, id').all(...keys) as HandoffNote[];
+  } catch { return []; }
+}
+
 // ---- What changed since the bot's last handoff, and what to do now (Eric, Dec 22 2026: decision-ready context, nothing repeated) ----
 
 /** What one brief held, in fingerprints: stored with a handoff note, compared by the next brief. */
@@ -261,7 +385,82 @@ function changesSince(f: BriefFacts): string[] {
   return out.length ? out : ['nothing the board records has changed'];
 }
 
-/** The next required operation, first match. It reads only recorded facts, so it never tells a bot to drop local work it has not finished. */
+const WAIT_WORDS: Record<string, string> = {
+  eric_approve_comments: "Eric approving QA's drafted comments",
+  eric_final_review: 'Eric looking the PR over himself (he answered the ready card)',
+  eric_card: "Eric's answer on the card",
+  eric: 'Eric (he took it: "I\'ll handle it")',
+  author_addressing: "the author addressing QA's findings (QA reviews again on the next push)",
+  review_push_held: "review-push-watch, holding this head until QA's running review of the PR ends",
+  owner_cooldown: "QA's dispatch cooldown",
+  ready_card_refused: "the board's ready card, which was refused (see the server log)",
+  qa_reviewed_at_head: 'nothing: QA handed off at this head',
+};
+
+/**
+ * A work-ledger waiting_on in plain words: the codes reconcileReviewWork and friends store, with the stored reason kept ("ready_conditions: a, b",
+ * "qa_verdict_missing: <reason>"). Unknown codes print with spaces for underscores. Null for none.
+ *
+ * @example
+ * ```ts
+ * import { ledgerWaitText } from './item-brief.ts'
+ * assert.equal(ledgerWaitText('eric_card', 'qa-pr-7-ready-abc1234'), "Eric's answer on card qa-pr-7-ready-abc1234")
+ * assert.equal(ledgerWaitText('ready_conditions: checks_running, open_threads'), 'ready conditions at this head: checks running, open threads (rechecked on every review-push-watch pass)')
+ * assert.equal(ledgerWaitText('qa_verdict_missing: QA handed off without a verdict'), 'QA handed off without a verdict')
+ * assert.equal(ledgerWaitText('author_addressing'), "the author addressing QA's findings (QA reviews again on the next push)")
+ * assert.equal(ledgerWaitText(null), null)
+ * ```
+ */
+export function ledgerWaitText(waiting: string | null | undefined, card?: string | null): string | null {
+  const w = String(waiting ?? '').trim();
+  if (!w) return null;
+  const i = w.indexOf(':');
+  const code = i < 0 ? w : w.slice(0, i).trim(), rest = i < 0 ? '' : w.slice(i + 1).trim();
+  if (code === 'eric_card' && card) return "Eric's answer on card " + card;
+  if (code === 'ready_conditions') return 'ready conditions at this head: ' + rest.replace(/_/g, ' ') + ' (rechecked on every review-push-watch pass)';
+  if (rest && !WAIT_WORDS[code]) return rest;
+  return WAIT_WORDS[code] ?? w.replace(/_/g, ' ');
+}
+
+/** QA's next operation on a PR: from its latest review at the head (a qa-record or a handoff, f.qa), else whether its last handoff saw this head. */
+function qaNext(f: BriefFacts, pr: BriefPr, s: Seen | undefined, waitingCard: BriefCard | undefined): string {
+  const head = pr.head_sha ?? '?', q = f.qa ?? null;
+  const sawHead = !!s && s.head === pr.head_sha;
+  if (q?.verdict === 'pass') {
+    const done = 'no new review needed: you passed head ' + short(head) + ' (' + (q.source === 'handoff' ? 'handoff' : 'qa-record') + ' ' + etStamp(q.at) + ')';
+    const threads = sawHead ? fresh(pr.unresolved.map(threadFp), s!.threads).length : 0;
+    if (threads) return done + '; read the ' + threads + ' review thread(s) new since your handoff';
+    if (waitingCard) return done + "; waiting on Eric's answer on card " + waitingCard.id;
+    const review = f.ledger.find((w) => w.kind === 'review_request' && w.state !== 'resolved');
+    const why = ledgerWaitText(review?.waiting_on);
+    return done + (why ? '; waiting on ' + why : ': hand off');
+  }
+  if (q && !q.verdict) return 'record your verdict at head ' + short(head) + ': ab qa-record --pass|--fail (you handed off here without a PASS/FAIL)';
+  const failed = q?.verdict === 'fail' ? ' (your latest verdict at this head is FAIL)' : '';
+  // A FAIL or no review at this head: as before, review the head unless the last handoff already saw it.
+  return sawHead ? 'nothing new at this head since your handoff' + failed + ': hand off' : 'review head ' + short(head) + failed;
+}
+
+/**
+ * The next required operation, first match. It reads only recorded facts, so it never tells a bot to drop local work it has not finished.
+ * Eric's parked note and an answer since the handoff come first. For QA it reads f.qa, its latest review at the head (a qa-record or a handoff,
+ * even one stored without what it saw): a pass there needs no new review and says what is left; a handoff without a verdict asks for the
+ * qa-record; a FAIL or no review asks to review the head unless the last handoff already saw it.
+ *
+ * @example
+ * ```ts
+ * import { nextOperation } from './item-brief.ts'
+ * const pr = { repo: 'rows-backend', repo_full: null, number: 2526, title: 't', link: null, branch: null, base: 'dev', head_sha: '4823271f8aa', head_committed_at: null,
+ *   state: 'ready', ci: 'passing', checks: null, requested: ['aribennett1'], approved_by: [], changes_requested_by: [], additions: null, deletions: null, files_count: null, unresolved_count: 0, unresolved: [] }
+ * const f = { item: { kind: 'pr', repo: 'rows-backend', number: 2526 }, bot: 'QA', card_text: null, pr, pr_missing: null, wait: null, status_note: null, files: null, notes: [], feed_at: null,
+ *   cards: [], ledger: [{ id: 'review:rows-backend/2526', kind: 'review_request', state: 'waiting', owner: 'QA', waiting_on: 'ready_conditions: checks_running', attempts: 0 }] }
+ * assert.equal(nextOperation(f), 'review head 4823271f8')
+ * const passed = nextOperation({ ...f, qa: { head: '4823271f8', verdict: 'pass', source: 'handoff', at: '2026-12-28T15:00:00Z' } })
+ * assert.match(passed, /^no new review needed: you passed head 4823271f8 \(handoff Dec 28 10:00 AM ET\); waiting on ready conditions at this head: checks running/)
+ * assert.equal(nextOperation({ ...f, qa: { head: '4823271f8', verdict: 'fail', source: 'qa-record', at: 't' } }), 'review head 4823271f8 (your latest verdict at this head is FAIL)')
+ * assert.match(nextOperation({ ...f, qa: { head: '4823271f8', verdict: null, source: 'handoff', at: 't' } }), /^record your verdict at head 4823271f8: ab qa-record/)
+ * ```
+ */
 export function nextOperation(f: BriefFacts): string {
   const pr = f.pr, s = f.since?.seen, open = f.cards.filter((c) => c.open);
   const parked = open.find((c) => c.parked);
@@ -270,7 +469,7 @@ export function nextOperation(f: BriefFacts): string {
   if (answered) return "act on Eric's answer on card " + answered.id + ' ("' + clipText(answered.answer!.label, 80) + '")';
   const waitingCard = open.find((c) => !c.parked);
   if (!pr) return f.pr_missing ? 'check the PR state (gh pr view), then hand off' : waitingCard ? 'nothing to do until Eric answers card ' + waitingCard.id : 'no open blocker recorded: finish any local work the handoff note names, then hand off';
-  if (f.bot === 'QA') return !s || s.head !== pr.head_sha ? 'review head ' + (pr.head_sha ?? '?').slice(0, 9) : 'nothing new at this head since your handoff: hand off';
+  if (f.bot === 'QA') return qaNext(f, pr, s, waitingCard);
   const unresolvedWork = f.ledger.filter((w) => w.state !== 'resolved');
   if (unresolvedWork.some((w) => w.kind === 'conflict')) return 'resolve the merge conflict: /workspace/eric-skills/ops/dev-merge-loop.sh --resolve ' + (pr.branch ?? '<branch>');
   const failing = failingOf(f);
@@ -315,6 +514,8 @@ export type BriefFacts = {
   prep?: string[];
   /** This bot's last handoff that recorded what it saw (null: everything prints in full). */
   since?: SinceHandoff | null;
+  /** QA's latest review at the PR's head, from a qa-record or a QA handoff (latestQaReview); null or absent when QA has none there. */
+  qa?: QaReview | null;
 };
 
 const ZONE = 'America/New_York';

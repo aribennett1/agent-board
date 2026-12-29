@@ -350,7 +350,8 @@ test('review coverage: a QA handoff at the head (a re-review with no qa-record) 
   for (let i = 0; i < 8; i++) await reconcileReviewWork(db, 'rows-backend', req, at(i * 60 * MIN), deps);
   assert.equal(sent.length, 0, 'QA already reviewed this head: nothing sent, nobody escalated');
   const w = getWork(db, 'review:rows-backend/72')!;
-  assert.deepEqual([w.state, w.waiting_on], ['waiting', 'qa_reviewed_at_head']);
+  assert.equal(w.state, 'waiting');
+  assert.match(w.waiting_on!, /^qa_verdict_missing: QA handed off at ccccccc without a PASS\/FAIL verdict; QA needs to run ab qa-record --pass\|--fail \(rechecked on every review-push-watch pass\)$/);
   assert.equal((db.prepare("SELECT COUNT(*) AS n FROM activity_log WHERE kind = 'wake.work_escalation'").get() as Json).n, 0);
   const r = await reconcileReviewWork(db, 'rows-backend', [{ ...req[0], sha: 'd'.repeat(40) }], at(9 * 60 * MIN), deps);
   assert.deepEqual(r.dispatched, ['review:rows-backend/72'], 'a new push gets a new review request');

@@ -2581,7 +2581,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   }
 } else if ((cmd === "brief" && (args.includes("--bot") || (args[0] !== undefined && !args[0].trim().startsWith("{")))) || cmd === "handoff") {
   // ab brief <item> --bot B / ab handoff <item> --bot B < note (src/item-brief.ts): one fresh session per work item.
-  const { parseBriefItem, briefKey, itemArg, renderBrief, seenOf, handoffNoteError, saveHandoff, lastBotMessage, fallbackHandoffNote } = await import("../src/item-brief.ts");
+  const { parseBriefItem, briefKey, itemArg, renderBrief, seenOf, handoffNoteError, saveHandoff, lastBotMessage, fallbackHandoffNote, qaHandoffs } = await import("../src/item-brief.ts");
   const { gatherBrief, clipCardText, feedPrs, findFeedPr } = await import("../src/item-brief-facts.ts");
   const bot = flag(args, "--bot") ?? process.env.AGENT_BOT;
   const usage = "usage: ab " + cmd + " <PR number | repo#N | card id> --bot <" + [...BOARD_BOTS].join("|") + ">" + (cmd === "handoff" ? ' --note "what was done, what is left"' : "");
@@ -2629,7 +2629,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     const { isTestRun } = await import("../src/test-run.ts");
     if (bot === "QA" && facts.pr && !isTestRun()) {
       const { qaReviewPrep } = await import("../src/qa-review-prep.ts");
-      facts.prep = await qaReviewPrep({ repo_full: facts.pr.repo_full ?? facts.pr.repo, number: facts.pr.number, title: facts.pr.title, branch: facts.pr.branch, base: facts.pr.base, head_sha: facts.pr.head_sha }, { lastHead: facts.since?.seen.head ?? null }).catch((e) => ["REVIEW PREP unavailable: " + String(e?.message ?? e).split("\n")[0]]);
+      facts.prep = await qaReviewPrep({ repo_full: facts.pr.repo_full ?? facts.pr.repo, number: facts.pr.number, title: facts.pr.title, branch: facts.pr.branch, base: facts.pr.base, head_sha: facts.pr.head_sha }, { lastHead: facts.since?.seen.head ?? null, handoffs: () => qaHandoffs(sql(), [facts.pr.repo.toLowerCase() + "#" + facts.pr.number]) }).catch((e) => ["REVIEW PREP unavailable: " + String(e?.message ?? e).split("\n")[0]]);
     }
     const text = renderBrief(facts, { full: args.includes("--full") });
     // Versioned (src/context-reads.ts versionedRead): the same brief again in this session is one line; --since <version> prints only what changed.
