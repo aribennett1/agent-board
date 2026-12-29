@@ -16,8 +16,9 @@ import { DEFAULT_REPO_DIR } from './live-work.ts';
 // "Merge-only": every first-parent commit from the card's commit (carried_sha, else sha) to the stamp is a two-parent merge whose second parent is
 // on origin/dev or origin/<the PR's base> (a stacked PR's parent), and each merge kept the PR's own diff: git merge-tree of its two parents gives
 // exactly its tree (checked against the base actually merged, so a later dev commit or a conflict with today's dev tip does not matter), or the
-// PR's own lines before (merge-base..first parent) equal those after (second parent..merge), or ownEditsSame (the #2035 case: the base made the
-// same change the PR made, so the PR's diff against its merge-base loses those lines; #2035 at c91195d06 vs head 2b97b6d8f).
+// PR's own lines before (merge-base..first parent) equal those after (second parent..merge), or, like ownEditsSame, the first parent and the merge
+// give the same own lines when each is merged onto the tip of the branch that was merged in (the #2035 case: the base made the same change the PR
+// made, so the PR's diff against its merge-base loses those lines; #2035 at c91195d06 vs head 2b97b6d8f).
 
 type Json = Record<string, any>;
 
@@ -223,14 +224,19 @@ function feedPrs(db: DatabaseSync): Map<number, PrRef> {
 
 const tipOf = (repo: string, branch: string): string | null => resolve(repo, 'refs/remotes/origin/' + branch) ?? resolve(repo, branch);
 
-/** One first-parent merge m (parents p1, p2) kept the PR's own diff: see the header for the three ways it can show that. */
-function mergeKeptOwn(repo: string, base: string, m: string, p1: string, p2: string): boolean {
+/**
+ * One first-parent merge m (parents p1, p2) kept the PR's own diff: see the header for the three ways it can show that. `tip` is the tip of the
+ * branch p2 came from (dev or the stack parent): the #2035 check merges p1 and m onto that branch, not onto the PR's base, so a dev merge into a
+ * stacked PR that dropped a dev change still shows as a change.
+ */
+function mergeKeptOwn(repo: string, tip: string, m: string, p1: string, p2: string): boolean {
   const clean = cleanMerge(repo, p1, p2);
   if (clean && clean === git(repo, ['rev-parse', '--verify', '--quiet', m + '^{tree}'])?.trim()) return true;
   const mb = mergeBase(repo, p1, p2);
   const before = mb ? diffSig(repo, mb, p1) : null, after = diffSig(repo, p2, m);
   if (before !== null && before === after) return true;
-  return ownEditsSame(base, p1, m, repo);
+  const a = ownLines(repo, tip, p1), z = ownLines(repo, tip, m);
+  return a !== null && a === z;
 }
 
 /**
@@ -274,7 +280,8 @@ export function mergeOnlyMove(base: string, from: string, to: string, repo: stri
   let ok = rows.length > 0 && rows[rows.length - 1][1] === a;
   for (const r of ok ? rows : []) {
     // Two parents, the second on dev or the base branch: a merge of the base, not an own commit or someone else's branch.
-    if (r.length !== 3 || !tips.some((t) => isAncestor(repo, r[2], t) === true) || !mergeKeptOwn(repo, base, r[0], r[1], r[2])) { ok = false; break; }
+    const tip = r.length === 3 ? tips.find((t) => isAncestor(repo, r[2], t) === true) : undefined;
+    if (!tip || !mergeKeptOwn(repo, tip, r[0], r[1], r[2])) { ok = false; break; }
   }
   cache.set(key, ok ? 'y' : 'n');
   return ok;
