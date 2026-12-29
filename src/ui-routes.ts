@@ -2,7 +2,7 @@ import { clearNotices } from './notices.ts';
 import { approveMessage } from './message-approval.ts';
 import { attentionEvent } from './attention-telemetry.ts';
 import { listActivity } from './activity.ts';
-import { dismissNote, editNote, listNotes, restoreNote, useBotVersion } from './page-notes.ts';
+import { dismissNote, editNote, listNoteItems, listNotes, noteItemsError, restoreNote, setNoteItems, useBotVersion } from './page-notes.ts';
 import { botStatus } from './bot-status.ts';
 import { taskTableOf } from './task-table.ts';
 import { readPhpCheckQueue, withPhpCheckPrs, withPhpCheckRows } from './php-check-queue.ts';
@@ -220,7 +220,23 @@ function asksWithStatus(db: DatabaseSync, asks: Json[]): Json[] {
 /** Every card the board holds: the ab-written ones and those derived from task notes. */
 const storedDecisions = (db: DatabaseSync, b: Json): Json[] => [...(Array.isArray(b.decisions) ? b.decisions : []), ...derivedDecisions(db)];
 
-/** The board the UI renders: the ab-written document plus derived task decisions and the project tab. */
+/**
+ * The board the UI renders: the ab-written document plus derived task decisions and the project tab, the Notes tab's notes
+ * (page_notes) and their saved sub-card flag/collapse state (note_items: note id -> item key -> {flagged, collapsed}).
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { boardFeed } from './ui-routes.ts'
+ * import { postNote, setNoteItems } from './page-notes.ts'
+ * const db = open(':memory:')
+ * postNote(db, { id: 'grok-prep', bot: 'Grok Bot', title: 'Prep', body: '- One\n  - Links: ROWS-1' }, '2026-12-01T00:00:00Z')
+ * setNoteItems(db, 'grok-prep', ['ROWS-1'], { flagged: true }, '2026-12-01T01:00:00Z')
+ * const b = boardFeed(db)
+ * assert.deepEqual(b.page_notes.map((n) => n.id), ['grok-prep'])
+ * assert.deepEqual(b.note_items, { 'grok-prep': { 'ROWS-1': { flagged: true, collapsed: false } } })
+ * ```
+ */
 export function boardFeed(db: DatabaseSync, planner?: PlannerGlanceConfig, now: Date = new Date()): Json {
   const b: Json = doc(db, 'board') ?? EMPTY_BOARD();
   markMergeOnly(b, db);
@@ -241,7 +257,7 @@ export function boardFeed(db: DatabaseSync, planner?: PlannerGlanceConfig, now: 
   const watchSynced = (db.prepare("SELECT value FROM pr_watch_meta WHERE key = 'last_sync'").get() as { value: string } | undefined)?.value ?? null;
   const feed = f ? { fetched_at: f.fetched_at, github: f.github, linear: f.linear, watch_synced_at: watchSynced } : null;
   const decisions = storedDecisions(db, b);
-  return { ...b, ...(Array.isArray(b.reviews) ? { reviews: b.reviews.map(({ card: _card, ...r }: Json) => r) } : {}), glance, feed, ...(Array.isArray(b.asks) ? { asks: asksWithStatus(db, b.asks) } : {}), decisions, project: doc(db, 'project') ?? EMPTY_PROJECT(), notifications, page_notes: listNotes(db), bot_status: botStatus(db, undefined, glance.mine), task_table: withPhpCheckRows(taskTableOf(db, { decisions: decisions.filter((d: Json) => !b.base_gated?.[String(d?.id)]), details: b.details, asks: b.asks, stamps: b.stamps, heads: b.heads }, glance, now), phpCheck, now), ...(phpCheck.jobs.length || phpCheck.history?.length ? { php_check_queue: phpCheck } : {}), ...(boxq.jobs.length ? { boxq_queue: boxq } : {}) };
+  return { ...b, ...(Array.isArray(b.reviews) ? { reviews: b.reviews.map(({ card: _card, ...r }: Json) => r) } : {}), glance, feed, ...(Array.isArray(b.asks) ? { asks: asksWithStatus(db, b.asks) } : {}), decisions, project: doc(db, 'project') ?? EMPTY_PROJECT(), notifications, page_notes: listNotes(db), note_items: listNoteItems(db),bot_status: botStatus(db, undefined, glance.mine), task_table: withPhpCheckRows(taskTableOf(db, { decisions: decisions.filter((d: Json) => !b.base_gated?.[String(d?.id)]), details: b.details, asks: b.asks, stamps: b.stamps, heads: b.heads }, glance, now), phpCheck, now), ...(phpCheck.jobs.length || phpCheck.history?.length ? { php_check_queue: phpCheck } : {}), ...(boxq.jobs.length ? { boxq_queue: boxq } : {}) };
 }
 
 export { deliveryLogEntry };
@@ -557,6 +573,22 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     dismiss: (id, _b, at) => dismissNote(db, id, at, NOT_RELEVANT_REASON),
     restore: (id, _b, at) => restoreNote(db, id, at),
   };
+  // A sub-card's flag (important or not) and collapse state: {id, key, flagged?, collapsed?}, or {id, keys: [...], collapsed} for
+  // Expand all / Collapse all. Saved in ui_page_note_items only: the note's posted_at / edited_at stay, it is never a turn, and
+  // like the routes below it never forwards to the wake webhook. 404 when the note does not exist. Registered before /:action.
+  app.post('/__ab/notes/item', async (c) => {
+    const fail = (code: number) => c.json({ ok: false }, code as 200);
+    if (!jsonOnly(c.req.header('Content-Type'))) return fail(415);
+    let b: Json;
+    try {
+      b = JSON.parse(await c.req.raw.text());
+    } catch {
+      return fail(400);
+    }
+    if (!b || typeof b !== 'object' || Array.isArray(b) || noteItemsError(b)) return fail(400);
+    const keys: string[] = b.keys ?? [b.key];
+    return setNoteItems(db, b.id, keys, { flagged: b.flagged, collapsed: b.collapsed }, clock.now().toISOString()) ? c.json({ ok: true }, 200) : fail(404);
+  });
   app.post('/__ab/notes/:action', async (c) => {
     const fail = (code: number) => c.json({ ok: false }, code as 200);
     const act = NOTE_ACTIONS[c.req.param('action')];

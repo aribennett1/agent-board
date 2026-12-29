@@ -1,5 +1,6 @@
 import type { BoardBot } from "../raisedBy";
 import type { PageNote } from "../pageNote";
+import type { NoteItemsState } from "../noteItems";
 import type { HandedItem, LiveRunInfo, LiveWork } from "../liveWork";
 import type { PhpCheckChip, PhpCheckQueue } from "../phpCheck";
 import type { BoxqQueue } from "../boxq";
@@ -442,6 +443,8 @@ export type Board = {
   notifications?: BoardNotification[];
   // General notes on the Notes tab (ab note). Not cards: never your turn, never in a badge or the favicon. Dismissed ones carry cleared_at (the latest few, for Restore).
   page_notes?: PageNote[];
+  // Eric's flag / collapse state for each note's sub-cards (one per top-level bullet), note id -> item key. Only non-default items. Optional so older payloads still load.
+  note_items?: NoteItemsState;
   // One in-flight line per board bot (src/bot-status.ts). Optional so older payloads still load.
   bot_status?: BotStatus[];
   // The pinned bot task table on Home (src/task-table.ts), derived on read. Optional so older payloads still load.

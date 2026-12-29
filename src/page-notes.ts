@@ -2,8 +2,9 @@ import type { DatabaseSync } from 'node:sqlite';
 import { BOARD_BOTS, ID_RE, prefixesFor, BOT_ID_PREFIX } from './raise-core.ts';
 import { noticeTitleError } from './first-sentence.ts';
 import type { PageNote } from '../ui/src/pageNote.ts';
+import { NOTE_ITEM_KEY_MAX, type NoteItemsState } from '../ui/src/noteItems.ts';
 
-export type { PageNote };
+export type { PageNote, NoteItemsState };
 
 // General notes (the Notes tab, `ab note`): a bot posts or replaces one by id; Eric edits its body or dismisses it in the UI.
 // Not a card, so nothing here is ever "your turn", in a badge or on the favicon. The table is ui_page_notes (schema.sql);
@@ -136,6 +137,98 @@ export function restoreNote(db: DatabaseSync, id: string, at: string): boolean {
   db.prepare('UPDATE ui_page_notes SET cleared_at = NULL WHERE id = ?').run(id);
   tomb(db, id, { restored: at, at });
   return true;
+}
+
+export type NoteItemPatch = { flagged?: boolean; collapsed?: boolean };
+
+/**
+ * The first thing wrong with a sub-card state write {id, key | keys, flagged?, collapsed?} from the Notes tab, or null.
+ * One key or a non-empty list (up to 500, for Expand all / Collapse all), each a non-blank string of at most NOTE_ITEM_KEY_MAX
+ * chars, and at least one of flagged / collapsed, each a boolean when given.
+ *
+ * @example
+ * ```ts
+ * import { noteItemsError } from './page-notes.ts'
+ * assert.equal(noteItemsError({ id: 'grok-x', key: 'ROWS-1', flagged: true }), null)
+ * assert.equal(noteItemsError({ id: 'grok-x', keys: ['ROWS-1', 'h1a'], collapsed: true }), null)
+ * assert.equal(noteItemsError({ id: 'grok-x', key: 'ROWS-1' }), 'flagged or collapsed is required')
+ * assert.equal(noteItemsError({ id: 'grok-x', key: 'ROWS-1', flagged: 'yes' }), 'flagged must be a boolean')
+ * assert.equal(noteItemsError({ id: 'grok-x', key: 'x'.repeat(121), collapsed: true }), 'each key must be a non-blank string of at most 120 chars')
+ * assert.equal(noteItemsError({ key: 'ROWS-1', collapsed: true }), 'id is required')
+ * ```
+ */
+export function noteItemsError(b: Record<string, unknown>): string | null {
+  if (typeof b.id !== 'string' || !b.id) return 'id is required';
+  const keys = b.keys !== undefined ? b.keys : b.key !== undefined ? [b.key] : null;
+  if (!Array.isArray(keys) || keys.length === 0 || keys.length > 500) return 'key or keys (1-500) is required';
+  if (!keys.every((k) => typeof k === 'string' && k.trim() !== '' && k.length <= NOTE_ITEM_KEY_MAX)) return `each key must be a non-blank string of at most ${NOTE_ITEM_KEY_MAX} chars`;
+  if (b.flagged === undefined && b.collapsed === undefined) return 'flagged or collapsed is required';
+  for (const f of ['flagged', 'collapsed'] as const) if (b[f] !== undefined && typeof b[f] !== 'boolean') return `${f} must be a boolean`;
+  return null;
+}
+
+/**
+ * Saves Eric's flag and/or collapse state for some sub-cards of a note (live or dismissed), keyed by item key. Only rows that
+ * differ from the default (expanded, not flagged) are kept. Never touches the note itself (posted_at, edited_at, body), and
+ * nothing here is a turn or wakes a bot. False when there is no such note. Does not validate: run noteItemsError first.
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { listNoteItems, postNote, setNoteItems } from './page-notes.ts'
+ * const db = open(':memory:')
+ * postNote(db, { id: 'grok-prep', bot: 'Grok Bot', title: 'Prep', body: '- One\n- Two' }, '2026-12-01T00:00:00Z')
+ * assert.equal(setNoteItems(db, 'grok-prep', ['ROWS-1'], { flagged: true }, '2026-12-01T01:00:00Z'), true)
+ * assert.equal(setNoteItems(db, 'grok-prep', ['ROWS-1', 'ROWS-2'], { collapsed: true }, '2026-12-01T01:00:00Z'), true)
+ * assert.deepEqual(listNoteItems(db), { 'grok-prep': { 'ROWS-1': { flagged: true, collapsed: true }, 'ROWS-2': { flagged: false, collapsed: true } } })
+ * setNoteItems(db, 'grok-prep', ['ROWS-2'], { collapsed: false }, '2026-12-01T02:00:00Z') // back to the default: not stored
+ * assert.deepEqual(Object.keys(listNoteItems(db)['grok-prep']), ['ROWS-1'])
+ * assert.equal(setNoteItems(db, 'grok-missing', ['ROWS-1'], { flagged: true }, '2026-12-01T01:00:00Z'), false)
+ * ```
+ */
+export function setNoteItems(db: DatabaseSync, id: string, keys: string[], patch: NoteItemPatch, at: string): boolean {
+  if (!get(db, id)) return false;
+  const f = patch.flagged === undefined ? null : patch.flagged ? 1 : 0;
+  const c = patch.collapsed === undefined ? null : patch.collapsed ? 1 : 0;
+  const up = db.prepare(`INSERT INTO ui_page_note_items (note_id, item_key, flagged, collapsed, updated_at) VALUES (?, ?, COALESCE(?, 0), COALESCE(?, 0), ?)
+    ON CONFLICT (note_id, item_key) DO UPDATE SET flagged = COALESCE(?, flagged), collapsed = COALESCE(?, collapsed), updated_at = excluded.updated_at`);
+  const drop = db.prepare('DELETE FROM ui_page_note_items WHERE note_id = ? AND item_key = ? AND flagged = 0 AND collapsed = 0');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const k of new Set(keys)) {
+      up.run(id, k, f, c, at, f, c);
+      drop.run(id, k);
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+  return true;
+}
+
+/**
+ * Every saved sub-card state, as note id -> item key -> {flagged, collapsed}, for the board payload (note_items). Kept for
+ * dismissed notes and across re-posts: an item whose key still matches picks its state back up.
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { listNoteItems, postNote, setNoteItems } from './page-notes.ts'
+ * const db = open(':memory:')
+ * assert.deepEqual(listNoteItems(db), {})
+ * const n = { id: 'grok-prep', bot: 'Grok Bot', title: 'Prep', body: '- One\n  - Links: ROWS-1' }
+ * postNote(db, n, '2026-12-01T00:00:00Z')
+ * setNoteItems(db, 'grok-prep', ['ROWS-1'], { flagged: true }, '2026-12-01T01:00:00Z')
+ * postNote(db, { ...n, body: '- One, updated\n  - Links: ROWS-1' }, '2026-12-08T00:00:00Z')
+ * assert.deepEqual(listNoteItems(db), { 'grok-prep': { 'ROWS-1': { flagged: true, collapsed: false } } })
+ * ```
+ */
+export function listNoteItems(db: DatabaseSync): NoteItemsState {
+  const out: NoteItemsState = {};
+  const rows = db.prepare('SELECT note_id, item_key, flagged, collapsed FROM ui_page_note_items ORDER BY note_id, item_key').all() as { note_id: string; item_key: string; flagged: number; collapsed: number }[];
+  for (const r of rows) (out[r.note_id] ??= {})[r.item_key] = { flagged: r.flagged === 1, collapsed: r.collapsed === 1 };
+  return out;
 }
 
 /** What the board sends: every live note, newest post first, then the last few dismissed ones (for Restore). */

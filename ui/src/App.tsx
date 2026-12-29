@@ -1224,7 +1224,7 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
         {/* My tickets is hidden for now. Re-enable: add it back to the nav and BOARD_VIEWS, and set LINEAR_FEED_ENABLED. */}
         {view === "tickets" && <MyTickets items={(board.glance.tickets ?? []) as unknown as FeedTicket[]} meta={board.feed ?? undefined} />}
         {view === "planner" && <PlannerTickets items={board.glance.planner ?? []} linear={board.glance.planner_linear} note={{ onSend: sendPlannerNote, latest, webhookConfigured }} />}
-        {view === "notes" && <NotesTab notes={board.page_notes ?? []} />}
+        {view === "notes" && <NotesTab notes={board.page_notes ?? []} items={board.note_items} />}
         {view === "mine" && <MyPrs items={(board.glance.mine ?? []) as unknown as FeedPr[]} meta={board.feed ?? undefined} />}
         {view === "project" && <div className="view">{project}</div>}
         {footer}

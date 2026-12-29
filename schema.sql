@@ -197,6 +197,18 @@ CREATE TABLE IF NOT EXISTS ui_page_notes (
   cleared_at TEXT
 );
 
+-- Eric's flag (important or not) and collapse state for each sub-card of a note on the Notes tab (one per top-level bullet; the
+-- item key rule is splitNoteBody in ui/src/noteItems.ts). Only rows that differ from the default (expanded, not flagged) are kept.
+-- Never deleted on re-post, edit or dismiss, so an item whose key still matches keeps its state. Not a card: never your turn.
+CREATE TABLE IF NOT EXISTS ui_page_note_items (
+  note_id TEXT NOT NULL,
+  item_key TEXT NOT NULL,
+  flagged INTEGER NOT NULL DEFAULT 0,
+  collapsed INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (note_id, item_key)
+);
+
 -- Tickets and PRs for My tickets, My PRs and Others' PRs: fetched by the board server itself (src/feed.ts), never written by a bot.
 CREATE TABLE IF NOT EXISTS ui_feed (
   key TEXT PRIMARY KEY,

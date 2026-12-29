@@ -3466,8 +3466,9 @@ a.live-title:hover { text-decoration: underline; }
 .topic-explain .msg-who { margin: 0 0 4px; font-size: 12px; font-weight: 700; color: var(--muted); }
 .card-title .bot-pill { margin-right: 6px; vertical-align: middle; }
 
-/* Collapse chevron: every board card (CardShell) and review finding */
-.collapse-chevron {
+/* Collapse chevron: every board card (CardShell) and review finding. The Notes sub-card flag is the same icon button. */
+.collapse-chevron,
+.note-flag {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -3481,7 +3482,8 @@ a.live-title:hover { text-decoration: underline; }
   cursor: pointer;
   flex: none;
 }
-.collapse-chevron:hover { background: var(--low-bg); color: inherit; }
+.collapse-chevron:hover,
+.note-flag:hover { background: var(--low-bg); color: inherit; }
 .collapse-chevron svg { transition: transform 0.12s ease; }
 .collapse-chevron.collapsed svg { transform: rotate(-90deg); }
 /* CardShell: one header row (chevron, bot pill, title, group/label, chips); collapsed, the card is just that row. */
@@ -3877,6 +3879,16 @@ table.tasks .nudge-box .composer-actions { display: flex; align-items: center; g
 .note-newer { border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; font-size: 13.5px; }
 .note-newer summary { cursor: pointer; color: var(--muted); }
 .note-newer .btn { margin-top: 8px; }
+/* Sub-cards: one per top-level bullet of a note (ui/src/noteItems.ts). Flagged ones get the warn accent. */
+.note-items { display: flex; flex-direction: column; gap: 8px; }
+.note-items-tools { display: flex; gap: 6px; justify-content: flex-end; }
+.note-items-tools .btn { font-size: 12px; padding: 2px 8px; color: var(--muted); }
+.note-item { border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); }
+.note-item.flagged { border-color: var(--warn-line); box-shadow: inset 3px 0 0 var(--warn-line); }
+.note-item-head { display: flex; align-items: center; gap: 6px; padding: 6px 8px; cursor: pointer; }
+.note-item-title { flex: 1; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.note-item-body { padding: 0 12px 10px 38px; }
+.note-flag.on { color: var(--warn-text); }
 .note-dismissed { margin-top: 18px; }
 .note-dismissed > summary { cursor: pointer; color: var(--muted); font-size: 14px; margin-bottom: 10px; }
 
