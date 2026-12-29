@@ -17,10 +17,13 @@
 // - A thread question with post_text (a bot's ab reply --question on a PR comment item) is the same thing: his Post on it ('Answer to "<q>": Post')
 //   goes through this same path under the question's id, and ab posted/post-hold/send-error/fix-sha write the question. Engineer's Post on
 //   prc:rows-backend/2365:4865303493 (Dec 10 2026 4:35 PM ET) was only forwarded as a message and never posted.
-// - A thumbs-up with no text (his answer "Thumbs up only" on a github_post card with no post_text, or a note "Just thumbs up the message" listed in
+// - A thumbs-up (his answer "Thumbs up only" on a github_post card with no post_text, or a note "Just thumbs up the message" listed in
 //   REACTION_TAPS) is a +1 reaction on that review comment (POST pulls/comments/{id}/reactions through the same gh runner), from the 60 s sweep. It is
 //   approved by his own answer (one approval per card, text 👍), adopts a +1 of his already on the comment, and resolves the thread under the same rule
 //   as a reply (his own PR, resolve not false). rows-backend#2104 r4919057877 and #2328 r4918955649, Dec 14 2026 2:48 PM ET.
+//   From Dec 29 2026 3 PM ET it also covers a card that has a draft reply, a custom answer that is only a thumbs-up ("Just thumbs up", 👍, +1; never
+//   "thumbs up but ..."), and such an answer to a thread question on a PR comment item; that custom text is never posted as a reply
+//   (engineer-prc-2745-5090556215, Dec 29 2026 3:22 PM ET).
 // - An app that still showed a single-reply card as a review (its text has the word 'review') sent his tap as review.answer {card_id, action post|skip}
 //   instead of decision.answered; that Post posts and that Don't post declines the same way (engineer-prc-2014-4908229021 and engineer-prc-2446-4907238272,
 //   Dec 14 2026 2:01 PM ET). The sweep also finds such taps that never posted (tappedPostOf) and posts them once, approved at the tap's own time.
@@ -115,12 +118,42 @@ function tappedPostOf(b: Json, d: Json): { at: string } | null {
 /** His words that ask for a thumbs-up and nothing else ("Thumbs up only", "Just thumbs up the message", 👍). */
 const THUMBS = /thumbs?[- ]?up|👍/i;
 
+/** An option label that means thumbs up (not a skip or a don't). */
+const thumbsOption = (label: unknown): boolean => THUMBS.test(String(label ?? '')) && !/skip|don.?t/i.test(String(label));
+
+/**
+ * Typed words that are a thumbs-up and nothing else: "thumbs up", "Just thumbs up", "thumbs up only", "just a thumbs up", 👍 (any skin tone), "+1", "just +1".
+ * Case-insensitive; surrounding whitespace and trailing punctuation are ignored. Anything more ("thumbs up but change X", "no thumbs up") is not.
+ */
+const thumbsOnly = (text: unknown): boolean =>
+  /^(?:(?:just|only)\s+)?(?:an?\s+)?(?:👍[\u{1F3FB}-\u{1F3FF}]?|\+1|thumbs?[- ]?up)(?:\s+only)?$/iu.test(String(text ?? '').trim().replace(/[\s.!?,;:]+$/u, ''));
+
+/**
+ * Thumbs-ups only counted from here on: a typed one (custom text, a thread answer) or an option on a card that also has a draft reply. Older such answers
+ * (e.g. a Dec 16 2026 custom answer) are never newly reacted to; a no-draft card's thumbs-up option counts whenever it was given. engineer-prc-2745-5090556215
+ * ("Just thumbs up", Dec 29 2026 3:22 PM ET) added no +1.
+ */
+const TYPED_THUMBS_FROM = Date.parse('2026-12-29T20:00:00Z');
+const fromCutoff = (at: unknown): boolean => Date.parse(String(at ?? '')) >= TYPED_THUMBS_FROM;
+
 /** Notes (not option answers) where he said just a thumbs-up: the card, and the ask (board.asks) that holds his words. Checked against that ask's text. */
 export const REACTION_TAPS: readonly { card: string; ask: string }[] = [{ card: 'engineer-prc-2328-4918955649', ask: 'engineer-prc-2328-4918955649:1:note:2026-12-14T19:43:42.001Z' }];
 
 export type Reaction = { card: Json; repo: string; pr: number; commentId: string; at: string };
 
-/** Every thumbs-up he asked for: an answered github_post card with no text whose chosen option says thumbs up, and each REACTION_TAPS note on a review finding. */
+/** A card's answer that is a thumbs-up: his chosen option says thumbs up, or (answer 'custom') his typed text is only a thumbs-up. */
+function thumbsAnswer(d: Json): boolean {
+  const a = d?.answer;
+  if (!a) return false;
+  if (a.answer === 'custom') return thumbsOnly(String(a.custom_text ?? '').trim() || a.answer_label);
+  return thumbsOption((d.options ?? []).find((o: Json) => o?.id === a.answer || o?.label === a.answer_label)?.label);
+}
+
+/**
+ * Every thumbs-up he asked for on a review comment (answers_comment.url ending #discussion_r<id>): an answered github_post card whose chosen option says thumbs up
+ * or whose custom text is only a thumbs-up, a thread question on a PR comment item whose recorded answer is one, and each REACTION_TAPS note on a review finding.
+ * Only a no-draft card's option counts at any time; the rest count from TYPED_THUMBS_FROM.
+ */
 function reactionsOf(b: Json): Reaction[] {
   const out: Reaction[] = [];
   const add = (card: Json, url: unknown, at: unknown) => {
@@ -128,8 +161,22 @@ function reactionsOf(b: Json): Reaction[] {
     if (commentId && where && typeof at === 'string') out.push({ card, ...where, commentId, at });
   };
   for (const d of b.decisions ?? []) {
-    const a = d?.answer, opt = (d?.options ?? []).find((o: Json) => o?.id === a?.answer || o?.label === a?.answer_label);
-    if (a && cardKindOf(d) === 'github_post' && githubDraftOf(d) === null && THUMBS.test(String(opt?.label ?? '')) && !/skip|don.?t/i.test(String(opt?.label))) add(d, d.answers_comment?.url, a.answered_at);
+    const a = d?.answer;
+    if (!a || cardKindOf(d) !== 'github_post' || !thumbsAnswer(d)) continue;
+    const always = a.answer !== 'custom' && githubDraftOf(d) === null; // today's case: a no-draft card's thumbs-up option
+    if (always || fromCutoff(a.answered_at)) add(d, d.answers_comment?.url, a.answered_at);
+  }
+  // A thread question on a PR comment item (prc:<repo>/<pr>:<comment>) that answers a review comment: his recorded answer (ask reply_to the question) is a thumbs-up.
+  for (const [key, det] of Object.entries((b.details ?? {}) as Record<string, Json>)) {
+    if (!key.startsWith('prc:')) continue;
+    for (const t of Array.isArray(det?.thread) ? det.thread : []) {
+      const q = t?.question;
+      if (!q?.id || q.superseded_by || !/#discussion_r\d+/.test(String(q.answers_comment?.url ?? ''))) continue;
+      const ans = ((b.asks ?? []) as Json[]).filter((x) => x?.reply_to === q.id && typeof x.text === 'string').sort((x, y) => String(x.at).localeCompare(String(y.at))).pop();
+      const words = ans ? threadPostWords(ans.text).words : '';
+      const picked = (q.options ?? []).find((o: Json) => String(o?.label ?? '').trim().toLowerCase() === words.toLowerCase());
+      if (ans && fromCutoff(ans.at) && (thumbsOnly(words) || thumbsOption(picked?.label))) add(questionCard(key, t, q), q.answers_comment.url, ans.at);
+    }
   }
   for (const t of REACTION_TAPS) {
     const d = (b.decisions ?? []).find((x: Json) => x?.id === t.card), ask = (b.asks ?? []).find((x: Json) => x?.id === t.ask);
@@ -362,6 +409,8 @@ export function makeGithubSend(deps: GithubSendDeps) {
       const card = cardOf(id);
       const draft = card ? githubDraftOf(card) : null;
       if (!card || draft === null) return null;
+      // Typed words that only mean 👍 are the +1 reaction (the sweep's reactionsOf), never a reply posted in their place.
+      if (!String(p.text ?? '').trim() && thumbsOnly(p.custom_text)) return null;
       return { cardId: card.id, text: String(p.text ?? p.custom_text ?? '').trim() || draft };
     },
     post,

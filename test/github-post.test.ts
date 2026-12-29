@@ -506,3 +506,72 @@ test("Don't post from the thread question post block posts nothing", async () =>
   assert.equal((await e.answer("Don't post")).status, 200);
   assert.equal(e.g.posts().length, 0);
 });
+
+// engineer-prc-2745-5090556215 (Dec 29 2026 3:22 PM ET): "Just thumbs up" typed on a card with a draft reply added no +1. A typed thumbs-up is the reaction, never a reply.
+const draftThumbsCard = (answer?: Json) => ({
+  id: 'engineer-prc-2745-5090556215', title: 'Cally on the payroll check', raised_by: 'Engineer', group: 'pr:rows-backend/2745', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2745',
+  question: 'Reply to Cally?', created_at: '2026-12-29T19:50:00.000Z',
+  answers_comment: { author: 'cally', pr: 2745, url: 'https://github.com/ROWSHR/rows-backend/pull/2745#discussion_r5090556215', body: 'nice' },
+  options: [{ id: 'post', label: 'Post', post_text: 'Thanks, done.' }, { id: 'skip', label: "Don't post" }],
+  ...(answer ? { answer } : {}),
+});
+const customAt = (text: string, at = '2026-12-29T20:22:59.000Z') => ({ answer: 'custom', answer_label: text, custom_text: text, answered_by: 'app', answered_at: at });
+const reactionPosts = (g: ReturnType<typeof reactGh>) => g.posts().map((p) => [p.args.find((a) => a.startsWith('repos/')), p.input]);
+const R2745 = [['repos/ROWSHR/rows-backend/pulls/comments/5090556215/reactions', '{"content":"+1"}']];
+
+test('#2745: custom "Just thumbs up" on a card with a draft reply adds exactly one +1 to that review comment and posts no reply', async () => {
+  const g = reactGh();
+  const e = setup({ card: draftThumbsCard(), gh: g as any });
+  // Through the webhook, as his app sends it: nothing is posted as a reply.
+  assert.equal((await e.send({ decision_id: 'engineer-prc-2745-5090556215', answer: 'custom', answer_label: 'Just thumbs up', custom_text: 'Just thumbs up', answered_at: '2026-12-29T20:22:59.000Z' })).status, 200);
+  assert.equal(g.posts().length, 0, 'the custom text is not posted');
+  assert.equal(e.cardNow().answer?.answer, 'custom');
+  await e.sweepNotDue(); await e.sweepNotDue();
+  assert.deepEqual(reactionPosts(g), R2745);
+  assert.equal(e.cardNow().posted, undefined);
+});
+
+test('custom 👍, 👍🏻 and "+1" react; text that says more, or an answer before Dec 29 2026 3 PM ET, does not', async () => {
+  for (const text of ['👍', '👍🏻', '+1', ' just +1. ', 'Thumbs up only!', 'just a thumbs up']) {
+    const g = reactGh();
+    await setup({ card: draftThumbsCard(customAt(text)), gh: g as any }).sweepNotDue();
+    assert.deepEqual(reactionPosts(g), R2745, text);
+  }
+  for (const text of ["Nope, thumbs up as a reaction, don't post it like that", 'thumbs up but change X', "don't thumbs up", 'no thumbs up', 'Post it']) {
+    const g = reactGh();
+    await setup({ card: draftThumbsCard(customAt(text)), gh: g as any }).sweepNotDue();
+    assert.equal(g.posts().length, 0, text);
+  }
+  const old = reactGh();
+  await setup({ card: draftThumbsCard(customAt('Just thumbs up', '2026-12-16T15:00:00.000Z')), gh: old as any }).sweepNotDue();
+  assert.equal(old.calls.length, 0, 'an old custom answer is never newly reacted to');
+});
+
+test('a thumbs-up option on a card with a draft reacts from the cutoff on; his own +1 already there is not posted again', async () => {
+  const opts = [{ id: 'post', label: 'Post', post_text: 'Thanks, done.' }, { id: 'up', label: 'Thumbs up' }, { id: 'skip', label: "Don't post" }];
+  const g = reactGh();
+  await setup({ card: { ...draftThumbsCard({ answer: 'up', answer_label: 'Thumbs up', answered_by: 'app', answered_at: '2026-12-29T20:30:00.000Z' }), options: opts }, gh: g as any }).sweepNotDue();
+  assert.deepEqual(reactionPosts(g), R2745);
+  const old = reactGh();
+  await setup({ card: { ...draftThumbsCard({ answer: 'up', answer_label: 'Thumbs up', answered_by: 'app', answered_at: '2026-12-16T15:00:00.000Z' }), options: opts }, gh: old as any }).sweepNotDue();
+  assert.equal(old.calls.length, 0);
+  const mine = reactGh({ mine: true });
+  const e = setup({ card: draftThumbsCard(customAt('Just thumbs up')), gh: mine as any });
+  await e.sweepNotDue(); await e.sweepNotDue();
+  assert.equal(mine.posts().length, 0, 'his +1 already on the comment is adopted');
+  assert.equal(mine.calls.filter((c) => c.args.includes('--slurp')).length, 1, 'adopted once, then the approval is delivered');
+});
+
+test('a thread question on a PR comment item answered "Just thumbs up" adds the +1 and posts no reply', async () => {
+  const g = reactGh();
+  const e = setupQ({ gh: g as any });
+  const ask = { id: 'post-the-pushback-q1:a', at: '2026-12-29T20:40:00.000Z', item_key: QKEY, kind: 'answer', reply_to: 'post-the-pushback-q1', text: 'Just thumbs up' };
+  e.write({ ...e.stored(), asks: [ask] });
+  await e.sweepNotDue(); await e.sweepNotDue();
+  assert.deepEqual(reactionPosts(g), [['repos/ROWSHR/rows-backend/pulls/comments/5551/reactions', '{"content":"+1"}']]);
+  const old = reactGh();
+  const o = setupQ({ gh: old as any });
+  o.write({ ...o.stored(), asks: [{ ...ask, at: '2026-12-20T10:00:00.000Z' }] });
+  await o.sweepNotDue();
+  assert.equal(old.posts().length, 0);
+});
