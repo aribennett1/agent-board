@@ -4,7 +4,7 @@ import { lifecycle } from './telemetry-flow.ts';
 import { fileURLToPath } from 'node:url';
 import type { DeliverOpts } from './deliver.ts';
 import { etTime, forgetWakeState, makeBotSend, NOTICE_TAIL, SHA_FREE_KINDS, wakeBot, wakeSubject, withWake, type WakeEntry } from './bot-wake.ts';
-import { blockerCardFor, blockerCardLine, blockerPlaceholderId, closeBlockerPlaceholder, supersedeOlderBlockerPlaceholders, commentCovered, commentIdOf, commentKey, ensureBlockerPlaceholder, ensurePlaceholder, firstFindingCard, repeatFindingRef, namesComment, placeholderIdFor } from './pr-comment-card.ts';
+import { blockerCardFor, blockerCardLine, blockerPlaceholderId, closeBlockerPlaceholder, supersedeOlderBlockerPlaceholders, commentCovered, commentIdOf, commentKey, closeCommentPlaceholder, ensureBlockerPlaceholder, ensurePlaceholder, firstFindingCard, repeatFindingRef, namesComment, placeholderIdFor } from './pr-comment-card.ts';
 import { commentHasProof, commentProofAfter, endTarget, type WakeTargetRow } from './rewake.ts';
 import { recordCompletion } from './completion.ts';
 import { tx } from './board.ts';
@@ -64,8 +64,9 @@ const reviewsOf = (pr: Json): ReviewLike[] => (pr?.reviews?.nodes ?? []).map((r:
 //   proof for that comment; a failed check only when that same check is passing. A new commit is never itself completion (it only gives this pass fresh data).
 //   src/rewake.ts sends an item still without proof after its wait to a card for Eric (no re-wakes); src/bot-wake.ts never re-sends an item with nothing new.
 // - A comment or review that needs action (not an approval) and has a body also gets a placeholder card owned by Engineer, created in the same pass
-//   (engineer-prc-<pr>-<comment id>, src/pr-comment-card.ts); the item line tells Engineer to re-raise that id. An APPROVED review, with or without
-//   text, is an FYI wake only: no must-act item and no placeholder. Each pass also unions a paginated REST list of review comments, reviews and
+//   (engineer-prc-<pr>-<comment id>, src/pr-comment-card.ts); the item line tells Engineer to re-raise that id. A review summary that needs nothing
+//   (summaryNotNeeded: APPROVED, or an empty or header-only body such as Cally's "Changes requested at <sha>" or Bugbot's wrapper) is closed by the
+//   board itself as not_needed (delivery 'summary_not_needed'): no wake, no FYI row, no placeholder (Eric, Dec 30 2026). Each pass also unions a paginated REST list of review comments, reviews and
 //   issue comments (deps.listAllComments / ghAllComments) so a GraphQL page limit or a poller gap cannot drop a comment.
 // - Uncovered human comments: a review comment or PR comment by a person (not Bugbot, not a review summary) that is stored as sent or seeded, is unresolved, has no later reply
 //   by Eric's account or an ignored one and no `ab say` naming it, and has no OPEN Home card naming it (a handling placeholder, a closed, answered or archived card does not count)
@@ -77,7 +78,7 @@ const reviewsOf = (pr: Json): ReviewLike[] => (pr?.reviews?.nodes ?? []).map((r:
 // - Each pass also reads the PR's review comments, reviews and issue comments through the paginated REST API (read-only) and adds what GraphQL's page limits dropped; a failed REST read is logged and skipped.
 // - The first time a check is seen failing, Eric also gets a board notification (one per PR per poll, Grok Bot) in the same transaction as its pr_watch_seen row,
 //   so it never repeats and does not depend on the wake being sent, absorbed or failing. Seeded backlog and --dry-run post nothing.
-// - FYI rows (approvals) never wake alone: they ride an act wake as `fyi` groups plus an "FYI (no action required)" block in `text`, with no item, placeholder or tracking,
+// - FYI rows (base-behind blockers; approvals no longer get here, summaryNotNeeded closes them) never wake alone: they ride an act wake as `fyi` groups plus an "FYI (no action required)" block in `text`, with no item, placeholder or tracking,
 //   and are marked sent with it. With only FYI rows pending nothing is sent and they wait for the next act wake.
 // - A cheap change gate (makePrGate) probes each PR's pulls / check-runs / status endpoints with ETags (a 304 costs no rate limit); a PR with no change
 //   is not read at all, except for a full read every FULL_READ_EVERY_MS. The first (seeding) pass, an injected prData and any probe failure read in full.
@@ -233,7 +234,116 @@ export type Found = {
   repeat_of?: string;
   /** Review comments only: the comment ids (`5056998759` of `#discussion_r5056998759`) of every comment in the same review thread (src/thread-wait.ts). */
   thread_comment_ids?: string[];
+  /** Reviews only: the whole body as GitHub returned it (snippet is clipped), for summaryNotNeeded. Not stored. */
+  full_body?: string;
 };
+
+// ---------- review summaries that need nothing (card eggbot-bots-wasted-wakes-summaries-devmerge, Eric, Dec 30 2026 10:21 AM ET) ----------
+// Over one day Engineer was woken ~20 times for review summaries and each ended "summary needs no card or post": Cally's header-only
+// CHANGES_REQUESTED (#2754 r6554366657, #2027 r6554193066, ...), an empty-bodied CHANGES_REQUESTED (#2027 r6558259615, Alex Bucur), a Bugbot
+// wrapper whose inline comments came through the REST backstop (#2027 r6561714794) and Cally's APPROVED (#2754 r6555027098). Their substance is the
+// inline comments, which are items of their own. Such a summary is closed by the board itself: not_needed completion, no pending row, no placeholder.
+// A summary with any text of its own beyond those headers (#2027 r6500477546 "- R15: email approve returns raw 422 JSON ...", #2027 r6560175128
+// "Please address both of @abucurows's open comments ...") still wakes as before.
+
+/** Text that carries nothing beyond "this is a review": Cally's header and signature, Bugbot's wrapper, fix buttons and footnotes. Order matters (sup blocks first). */
+const SUMMARY_BOILERPLATE: RegExp[] = [
+  /<!--[\s\S]*?-->/g, // <!-- BUGBOT_REVIEW -->, <!-- BUGBOT_FIX_ALL -->, footnote markers
+  /<sup>(?:(?!<\/sup>)[\s\S])*?Bugbot(?:(?!<\/sup>)[\s\S])*?<\/sup>/gi, // "Bugbot Autofix is OFF ...", "Reviewed by [Cursor Bugbot](...) for commit ..."
+  /<[^>]*>/g, // the fix buttons' <a><picture><img></a> (their alt text is an attribute)
+  /&[a-z]+;|&#\d+;/gi,
+  /\*\*Cally QA:\*\*\s*(?:Changes requested|Approved|Commented|Reviewed)\s+at\s+`?[0-9a-f]{7,40}`?\.?/gi,
+  /[—–-]+\s*Cally,\s+Ethan['’]s QA bot\.?/gi,
+  /Cursor Bugbot has reviewed your changes(?:\s+using\s+[\w-]+\s+effort)?\s+and\s+found\s+(?:\d+|no|one|two|three|four|five)\s+(?:new\s+)?potential\s+issues?\.?/gi,
+  /Reviewed by \[Cursor Bugbot\]\([^)\s]*\)(?:\s+for commit\s+[0-9a-f]{7,40})?\.?(?:\s*Configure \[here\]\([^)\s]*\)\.?)?/gi,
+  /Bugbot Autofix is (?:OFF|ON)\.[^\n<]*?(?:\[Cursor dashboard\]\([^)\s]*\)\.?)?/gi,
+  /Stale Bugbot comment from a previous run\.?/gi,
+];
+
+/**
+ * True when a review body says nothing of its own: empty, or only the headers, signatures, buttons and footnotes in SUMMARY_BOILERPLATE.
+ * Works on the raw body and on a whitespace-collapsed copy (a stored snippet). Anything left that has a letter or digit is a point: false.
+ *
+ * @example
+ * ```ts
+ * import { headerOnlyReviewBody } from './pr-watch.ts'
+ * assert.equal(headerOnlyReviewBody(''), true)
+ * assert.equal(headerOnlyReviewBody("**Cally QA:** Changes requested at `187fc03`\n\n— Cally, Ethan's QA bot"), true)
+ * assert.equal(headerOnlyReviewBody('<!-- BUGBOT_REVIEW -->\nCursor Bugbot has reviewed your changes using high effort and found 2 potential issues.'), true)
+ * assert.equal(headerOnlyReviewBody("**Cally QA:** Changes requested at `a3968e4`\n\n- R15: email approve returns raw 422 JSON\n\n— Cally, Ethan's QA bot"), false)
+ * assert.equal(headerOnlyReviewBody('Please address both open comments before this merges.'), false)
+ * ```
+ */
+export function headerOnlyReviewBody(body: string | null | undefined): boolean {
+  let t = String(body ?? '');
+  for (const re of SUMMARY_BOILERPLATE) t = t.replace(re, ' ');
+  return !/[\p{L}\p{N}]/u.test(t);
+}
+
+export type SummaryNotNeeded = 'approved' | 'empty_body' | 'header_only';
+
+/**
+ * Why a review summary needs nothing from Engineer, or null to wake as before (also whenever its body is unknown, e.g. a clipped snippet).
+ * (b) APPROVED; (a) an empty or header-only body (headerOnlyReviewBody). Rule (c) of the card (every inline comment of the review has its own
+ * item AND the body is header-only) is contained in (a), so it adds nothing and is not a separate check: a body with real text always wakes.
+ *
+ * @example
+ * ```ts
+ * import { summaryNotNeeded } from './pr-watch.ts'
+ * assert.equal(summaryNotNeeded({ kind: 'review', state: 'APPROVED', full_body: 'Looks good, one nit.' }), 'approved')
+ * assert.equal(summaryNotNeeded({ kind: 'review', state: 'CHANGES_REQUESTED', full_body: '' }), 'empty_body')
+ * assert.equal(summaryNotNeeded({ kind: 'review', state: 'CHANGES_REQUESTED', full_body: "**Cally QA:** Changes requested at `5589ace`\n\n— Cally, Ethan's QA bot" }), 'header_only')
+ * assert.equal(summaryNotNeeded({ kind: 'review', state: 'COMMENTED', full_body: 'Please address the open comments.' }), null)
+ * assert.equal(summaryNotNeeded({ kind: 'review', state: 'CHANGES_REQUESTED' }), null) // body unknown: wake
+ * assert.equal(summaryNotNeeded({ kind: 'review_comment', state: 'APPROVED', full_body: '' }), null)
+ * ```
+ */
+export function summaryNotNeeded(f: { kind: string; state?: string | null; full_body?: string | null }): SummaryNotNeeded | null {
+  if (f.kind !== 'review') return null;
+  if (f.state === 'APPROVED') return 'approved';
+  if (typeof f.full_body !== 'string') return null;
+  if (!f.full_body.trim()) return 'empty_body';
+  return headerOnlyReviewBody(f.full_body) ? 'header_only' : null;
+}
+
+/** The same decision for a stored pending row (an earlier pass): its body is the snippet after "STATE: ", known only when the snippet was not clipped. */
+function storedSummaryNotNeeded(r: { kind: string; snippet: string; detail: string | null }): SummaryNotNeeded | null {
+  if (r.kind !== 'review') return null;
+  let d: Json = {};
+  try { d = r.detail ? JSON.parse(r.detail) : {}; } catch { return null; }
+  const state = typeof d.state === 'string' ? d.state : /^(APPROVED|CHANGES_REQUESTED|COMMENTED|DISMISSED)\b/.exec(r.snippet)?.[1];
+  if (!state) return null;
+  if (state === 'APPROVED') return 'approved';
+  if (d.body === false) return 'empty_body';
+  const prefix = `${state}: `;
+  if (!r.snippet.startsWith(prefix) || r.snippet.endsWith('…') || r.snippet.length >= SNIPPET) return null;
+  return summaryNotNeeded({ kind: 'review', state, full_body: r.snippet.slice(prefix.length) });
+}
+
+const SUMMARY_WHY: Record<SummaryNotNeeded, string> = {
+  approved: 'an approval: nothing to act on',
+  empty_body: 'no text of its own: its inline comments are items of their own',
+  header_only: 'only the reviewer header, wrapper or footnotes: its inline comments are items of their own',
+};
+
+/**
+ * Closes one review summary the board decided needs nothing: the pr_watch_seen row is marked sent with delivery 'summary_not_needed' (never sent,
+ * resent or retried), a not_needed completion is recorded on prc:<repo>/<pr>:r<id> so reminders and re-wakes never fire, and an untouched
+ * placeholder made for it before this rule is closed. Callers own the transaction.
+ */
+function closeSummary(db: DatabaseSync, row: { pr: string; kind: string; ext_id: string; url: string | null }, why: SummaryNotNeeded, at: string, now: Date, dryRun = false): void {
+  db.prepare("UPDATE pr_watch_seen SET sent_at = ?, delivery = 'summary_not_needed' WHERE pr = ? AND kind = ? AND ext_id = ? AND (sent_at IS NULL OR delivery = 'summary_not_needed')").run(at, row.pr, row.kind, row.ext_id);
+  if (dryRun) return;
+  const [repo, num] = [row.pr.split('#')[0], Number(row.pr.split('#')[1])];
+  const id = commentIdOf(row.url ?? row.ext_id);
+  if (!id) return;
+  const itemKey = commentKey(repo, num, id);
+  recordCompletion(db, { itemKey, bot: 'Engineer', outcome: 'not_needed', source: 'script', evidence: { reason: `summary_not_needed: ${why}`, url: row.url ?? row.ext_id }, at });
+  const t = db.prepare("SELECT key, kind, bot, item_key, label, link, ask_ids, notification_id FROM wake_targets WHERE item_key = ? AND state = 'waiting'").get(itemKey) as Pick<WakeTargetRow, 'key' | 'kind' | 'bot' | 'item_key' | 'label' | 'link' | 'ask_ids' | 'notification_id'> | undefined;
+  if (t) endTarget(db, t, 'closed', at);
+  closeCommentPlaceholder(db, num, id, `Not needed: this review summary is ${SUMMARY_WHY[why]}.`, now);
+  console.log(`pr-watch: ${row.pr} review ${id} closed by the board (${why}); Engineer not woken`);
+}
 
 /** Everything on one PR that could be an event, before the ignore list and the seen check. */
 export function eventsOf(pr: Json): Found[] {
@@ -257,7 +367,7 @@ export function eventsOf(pr: Json): Found[] {
     const body = clip(r.body);
     // A plain COMMENTED review with no text only wraps its line comments, which count on their own.
     if (!body && !['APPROVED', 'CHANGES_REQUESTED'].includes(r.state)) continue;
-    out.push({ ...base, kind: 'review', ext_id: String(r.url), author: r.author?.login ?? 'unknown', url: String(r.url), snippet: body ? `${r.state}: ${body}`.slice(0, SNIPPET) : String(r.state), body: !!body, state: r.state ? String(r.state) : undefined, created_at: r.submittedAt ? String(r.submittedAt) : undefined });
+    out.push({ ...base, kind: 'review', ext_id: String(r.url), author: r.author?.login ?? 'unknown', url: String(r.url), snippet: body ? `${r.state}: ${body}`.slice(0, SNIPPET) : String(r.state), body: !!body, full_body: String(r.body ?? ''), state: r.state ? String(r.state) : undefined, created_at: r.submittedAt ? String(r.submittedAt) : undefined });
   }
   for (const c of pr?.comments?.nodes ?? []) {
     if (!c?.url || isIssueBot(c.author?.login, c.author?.__typename)) continue;
@@ -334,7 +444,7 @@ async function ghAllComments(repo: string, n: number): Promise<Found[]> {
     reviewBodies.set(String(r.html_url), String(r.body ?? ''));
     const body = clip(r.body);
     if (!body && !['APPROVED', 'CHANGES_REQUESTED'].includes(r.state)) continue;
-    out.push({ ...base, kind: 'review', ext_id: String(r.html_url), author: r.user?.login ?? 'unknown', url: String(r.html_url), snippet: body ? `${r.state}: ${body}`.slice(0, SNIPPET) : String(r.state), body: !!body, state: r.state ? String(r.state) : undefined, created_at: (r.submitted_at ?? r.created_at) ? String(r.submitted_at ?? r.created_at) : undefined });
+    out.push({ ...base, kind: 'review', ext_id: String(r.html_url), author: r.user?.login ?? 'unknown', url: String(r.html_url), snippet: body ? `${r.state}: ${body}`.slice(0, SNIPPET) : String(r.state), body: !!body, full_body: String(r.body ?? ''), state: r.state ? String(r.state) : undefined, created_at: (r.submitted_at ?? r.created_at) ? String(r.submitted_at ?? r.created_at) : undefined });
   }
   for (const c of await list(`issues/${n}/comments`)) {
     if (!c?.html_url || isIssueBot(c.user?.login, c.user?.type)) continue;
@@ -670,6 +780,15 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
         if (!prior?.sent_at) f.repeat_of = repeatOfFinding(db, ref.number, f, found) ?? undefined;
         const waitReason = waitReasons.get(f) ?? reviewWaitReason(f);
         const detail = detailOf(f);
+        // A new review summary that needs nothing (summaryNotNeeded: approved, empty or header-only) is closed by the board: never pending, sent or carded.
+        // Seeded backlog stays seeded. Decided from this pass's full body; anything unsure wakes as before.
+        const notNeeded = !quiet && !prior ? summaryNotNeeded(f) : null;
+        if (notNeeded) {
+          const r0 = db.prepare("INSERT OR IGNORE INTO pr_watch_seen (pr, kind, ext_id, author, url, snippet, first_seen, sent_at, delivery, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'summary_not_needed', ?)")
+            .run(key, f.kind, f.ext_id, f.author, f.url, f.snippet, at, at, detail);
+          if (r0.changes) closeSummary(db, { pr: key, kind: f.kind, ext_id: f.ext_id, url: f.url }, notNeeded, at, now, !!deps.dryRun);
+          continue;
+        }
         const item = (state: PlanItem['state']) => {
           if (state === 'new' || state === 'resent' || state === 'retry' || f.kind === 'failed_check' || f.bugbot) result.items.push({ pr: key, draft, kind: f.kind, state, where: where(f), url: f.url });
         };
@@ -701,10 +820,16 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
           row.sent_at = null;
           if (hasBlockerCard(f.kind) && !deps.dryRun) ensureBlockerPlaceholder(db, blockerRef(ref.repo, ref.number, info.get(key)!.link, f), now);
         }
+        // A summary still pending from before summaryNotNeeded existed (or from a failed send) is closed now, before dispatch, instead of being sent.
+        const pendingNotNeeded = !row.sent_at ? summaryNotNeeded(f) : null;
+        if (pendingNotNeeded) {
+          closeSummary(db, { pr: key, kind: f.kind, ext_id: f.ext_id, url: f.url }, pendingNotNeeded, at, now, !!deps.dryRun);
+          continue;
+        }
         if (!row.sent_at) {
           db.prepare('UPDATE pr_watch_seen SET detail = ? WHERE pr = ? AND kind = ? AND ext_id = ?').run(detail, key, f.kind, f.ext_id);
           item('retry');
-        } else if (row.delivery !== 'wait_suppressed' && ((row.delivery === 'seeded' && f.open) || (f.body && (f.kind === 'review_comment' || f.kind === 'issue_comment') && !isBugbot(f.author) && (row.delivery === 'seeded' || row.sent_at <= rewakeBefore) && !commentCovered(db, f.url, ref.number, () => commentHandled(db, data, f, found, ignore))))) {
+        } else if (row.delivery !== 'wait_suppressed' && row.delivery !== 'summary_not_needed' && ((row.delivery === 'seeded' && f.open) || (f.body && (f.kind === 'review_comment' || f.kind === 'issue_comment') && !isBugbot(f.author) && (row.delivery === 'seeded' || row.sent_at <= rewakeBefore) && !commentCovered(db, f.url, ref.number, () => commentHandled(db, data, f, found, ignore))))) {
           // Uncovered human comments, seeded or sent: the first-pass seed buried real feedback, and pre-placeholder 'sent' rows never got a card.
           // Only thread and PR comments by people count: a review's substance is its inline comments, and Bugbot stays on the open-thread path above. An open Home card naming the comment, or proof it was handled (commentHandled), leaves it alone;
           // an unanswered one that was sent is re-woken at most once per UNCOVERED_REWAKE_MS (a seeded one never was sent).
@@ -774,7 +899,14 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
   type Row = { pr: string; kind: Kind; ext_id: string; author: string; url: string | null; snippet: string; detail: string | null };
   // Revalidate before dispatch: an event on a PR that is no longer in the open list (closed or merged) is never sent.
   const openPrs = new Set(prs.map((r) => `${r.repo}#${r.number}`));
-  const allPending = db.prepare('SELECT pr, kind, ext_id, author, url, snippet, detail FROM pr_watch_seen WHERE sent_at IS NULL ORDER BY first_seen, rowid').all() as Row[];
+  let allPending = db.prepare('SELECT pr, kind, ext_id, author, url, snippet, detail FROM pr_watch_seen WHERE sent_at IS NULL ORDER BY first_seen, rowid').all() as Row[];
+  // Pending review summaries on PRs this pass did not read in full (the change gate skipped them): decided from the stored, unclipped snippet,
+  // and closed instead of sent. A clipped or unreadable one stays pending and wakes as before.
+  const staleSummaries = allPending.map((r) => ({ r, why: openPrs.has(r.pr) ? storedSummaryNotNeeded(r) : null })).filter((x): x is { r: Row; why: SummaryNotNeeded } => !!x.why);
+  if (staleSummaries.length) {
+    tx(db, () => { for (const { r, why } of staleSummaries) closeSummary(db, r, why, at, now, !!deps.dryRun); });
+    allPending = allPending.filter((r) => !staleSummaries.some((x) => x.r === r));
+  }
   const pending = allPending.filter((r) => openPrs.has(r.pr) && !isNotReady(db, r.pr)); // a labeled PR's rows wait, unsent, until the label is gone
   result.cancelled = allPending.filter((r) => !openPrs.has(r.pr)).length;
   // Only a trustworthy list (not empty, not truncated at MAX_PRS) is allowed to retire rows for good, so a gh glitch never loses events.

@@ -1,0 +1,260 @@
+[
+ {
+  "pr": 2027,
+  "id": 6500477546,
+  "author": "zedatrix",
+  "state": "CHANGES_REQUESTED",
+  "submitted_at": "2026-12-24T19:47:44Z",
+  "commit_id": "a3968e4f04614023c1c9baf1d334471cf0763abe",
+  "body": "**Cally QA:** Changes requested at `a3968e4`\n\n- R15: email approve returns raw 422 JSON when time off can't be placed (`EmployeeRequestEmailActionService.php:96`) instead of the unavailable page.. please keep this response shape backwards-compatible, or file a frontend follow-up ticket for it\n\n— Cally, Ethan's QA bot",
+  "inline": [
+   {
+    "id": 5049717907,
+    "author": "zedatrix",
+    "created_at": "2026-12-24T19:47:44Z",
+    "in_reply_to_id": null,
+    "path": "app/Services/TimeOff/TimeOffTimecardMaterializer.php",
+    "body": "approving time off now refuses with a 422 when the timecard is payroll-locked, or approved and the approver lacks payroll rights (`TimeOffTimecardMaterializer.php:170`).. before this pr the approval went through.. please keep this response shape backwards-compatible, or file a frontend follow-up ticket for it\n\n— Cally, Ethan's QA bot"
+   }
+  ]
+ },
+ {
+  "pr": 2027,
+  "id": 6554193066,
+  "author": "zedatrix",
+  "state": "CHANGES_REQUESTED",
+  "submitted_at": "2026-12-30T02:04:17Z",
+  "commit_id": "187fc036bab03e647d1f4a781e34c82138a26b80",
+  "body": "**Cally QA:** Changes requested at `187fc03`\n\n— Cally, Ethan's QA bot",
+  "inline": [
+   {
+    "id": 5093405992,
+    "author": "zedatrix",
+    "created_at": "2026-12-30T02:04:16Z",
+    "in_reply_to_id": null,
+    "path": "tests/Feature/EmployeeRequests/TimeOffCancellationTimecardTest.php",
+    "body": "new in 187fc03.. the assertions just below still expect adding a shift entry to wait on the rebuild's employee lock.. the rebuild takes the employee `for key share` (`PayPeriodService.php:445`), which doesn't conflict with the new `for no key update`, so here the add finishes while the rebuild is paused and the test fails.. it clears when this test pauses the rebuild after it locks the timecard and checks that the add waits on that timecard\n\n— Cally, Ethan's QA bot"
+   }
+  ]
+ },
+ {
+  "pr": 2027,
+  "id": 6558259615,
+  "author": "abucurows",
+  "state": "CHANGES_REQUESTED",
+  "submitted_at": "2026-12-30T09:41:04Z",
+  "commit_id": "608e8cd4b2ee78e1965b519fce33c43bd334815e",
+  "body": "",
+  "inline": [
+   {
+    "id": 5096478257,
+    "author": "abucurows",
+    "created_at": "2026-12-30T09:40:29Z",
+    "in_reply_to_id": null,
+    "path": "app/Services/PayPeriodService.php",
+    "body": "A carry-over committed after this read is missed, and deleting the upcoming periods removes its copy and paid time off. Can we read the carry-over copies again after locking the timecards?"
+   },
+   {
+    "id": 5096482471,
+    "author": "abucurows",
+    "created_at": "2026-12-30T09:40:59Z",
+    "in_reply_to_id": null,
+    "path": "app/Services/PayPeriodService.php",
+    "body": "This now locks every upcoming timecard in the company with a separate query. Can we lock them in one ordered query while keeping the same lock order?"
+   }
+  ]
+ },
+ {
+  "pr": 2027,
+  "id": 6560175128,
+  "author": "vladutdb",
+  "state": "COMMENTED",
+  "submitted_at": "2026-12-30T12:30:00Z",
+  "commit_id": "608e8cd4b2ee78e1965b519fce33c43bd334815e",
+  "body": "Please address both of @abucurows's open comments before this merges, especially the carry-over race at `app/Services/PayPeriodService.php:480`. I found nothing beyond those.",
+  "inline": []
+ },
+ {
+  "pr": 2027,
+  "id": 6561714794,
+  "author": "cursor[bot]",
+  "state": "COMMENTED",
+  "submitted_at": "2026-12-30T14:33:32Z",
+  "commit_id": "de54f510bbdbc2986cbb54e263b0942376b8b47c",
+  "body": "<!-- BUGBOT_REVIEW -->\nCursor Bugbot has reviewed your changes using high effort and found 2 potential issues.\n\n\n\n<!-- BUGBOT_FIX_ALL -->\n<a href=\"https://cursor.com/open?link=eyJ2ZXJzaW9uIjoxLCJ0eXBlIjoiQlVHQk9UX0ZJWF9BTExfSU5fQ1VSU09SIiwiZGF0YSI6eyJyZWRpc0tleSI6ImJ1Z2JvdC1tdWx0aTo3MmY0YTQ2OS02ZTVjLTRiNTQtOWE0Yi1kNjQ5MDcyMDQzYmYiLCJlbmNyeXB0aW9uS2V5IjoiZEZfRlVqdHo1TlEwQVp3RnBFQktiTGozQzRoenBsaXF2WlZ0cTZwX25xZyIsImJyYW5jaCI6ImVyaWNiL1JPV1MtNDQxMC10aW1lLW9mZi10aW1lY2FyZC1zZWdtZW50IiwicmVwb093bmVyIjoiUk9XU0hSIiwicmVwb05hbWUiOiJyb3dzLWJhY2tlbmQiLCJwcm92aWRlciI6ImdpdGh1YiJ9fQ\" target=\"_blank\" rel=\"noopener noreferrer\"><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://cursor.com/assets/images/fix-in-cursor-dark.png\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://cursor.com/assets/images/fix-in-cursor-light.png\"><img alt=\"Fix All in Cursor\" width=\"115\" height=\"28\" src=\"https://cursor.com/assets/images/fix-in-cursor-dark.png\"></picture></a>\n<!-- /BUGBOT_FIX_ALL -->\n\n<!-- BUGBOT_AUTOFIX_REVIEW_FOOTNOTE_BEGIN -->\n<sup>Bugbot Autofix is OFF. To automatically fix reported issues with cloud agents, enable autofix in the [Cursor dashboard](https://www.cursor.com/dashboard/bugbot).</sup>\n<!-- BUGBOT_AUTOFIX_REVIEW_FOOTNOTE_END -->\n\n<sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit de54f510bbdbc2986cbb54e263b0942376b8b47c. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>",
+  "inline": [
+   {
+    "id": 5099198580,
+    "author": "cursor[bot]",
+    "created_at": "2026-12-30T14:33:32Z",
+    "in_reply_to_id": null,
+    "path": "app/Services/PayPeriodService.php",
+    "body": "### Late carry-over locks timecards out of order\n\n**Medium Severity**\n\n<!-- DESCRIPTION START -->\nThe rebuild locks timecards from the first carry-over read, then re-reads copies. A carry-over that commits after that read is returned, but its kept original, or a timecard it just created, was not in the lock set. `undo()` then locks that earlier or newly created timecard while later upcoming timecards are already held, so a concurrent carry-over or cancel that locks in pay-period order can deadlock and abort the rebuild or the other request.\n<!-- DESCRIPTION END -->\n\n<!-- BUGBOT_BUG_ID: d64a2817-688a-4ada-9b62-b2d3bfadb00b -->\n\n<!-- LOCATIONS START\napp/Services/PayPeriodService.php#L483-L502\nLOCATIONS END -->\n<div><a href=\"https://cursor.com/open?link=eyJ2ZXJzaW9uIjoxLCJ0eXBlIjoiQlVHQk9UX0ZJWF9JTl9DVVJTT1IiLCJkYXRhIjp7InJlZGlzS2V5IjoiYnVnYm90OjJmZTM3MTg4LTczMTYtNGFjNi1hYzNiLWQwMzU0NzdmNWUyNyIsImVuY3J5cHRpb25LZXkiOiJlMl9PeEkwa21SbVNmQXZuN0NCSk13aHFPYm5KMzJDRmI0TUlWeFV4M3JNIiwiYnJhbmNoIjoiZXJpY2IvUk9XUy00NDEwLXRpbWUtb2ZmLXRpbWVjYXJkLXNlZ21lbnQiLCJyZXBvT3duZXIiOiJST1dTSFIiLCJyZXBvTmFtZSI6InJvd3MtYmFja2VuZCIsInByb3ZpZGVyIjoiZ2l0aHViIn19\" target=\"_blank\" rel=\"noopener noreferrer\"><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://cursor.com/assets/images/fix-in-cursor-dark.png\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://cursor.com/assets/images/fix-in-cursor-light.png\"><img alt=\"Fix in Cursor\" width=\"115\" height=\"28\" src=\"https://cursor.com/assets/images/fix-in-cursor-dark.png\"></picture></a>&nbsp;<a href=\"https://cursor.com/agents?link=eyJ2ZXJzaW9uIjoxLCJ0eXBlIjoiQlVHQk9UX0ZJWF9JTl9XRUIiLCJkYXRhIjp7InJlZGlzS2V5IjoiYnVnYm90OjJmZTM3MTg4LTczMTYtNGFjNi1hYzNiLWQwMzU0NzdmNWUyNyIsImVuY3J5cHRpb25LZXkiOiJlMl9PeEkwa21SbVNmQXZuN0NCSk13aHFPYm5KMzJDRmI0TUlWeFV4M3JNIiwiYnJhbmNoIjoiZXJpY2IvUk9XUy00NDEwLXRpbWUtb2ZmLXRpbWVjYXJkLXNlZ21lbnQiLCJyZXBvT3duZXIiOiJST1dTSFIiLCJyZXBvTmFtZSI6InJvd3MtYmFja2VuZCIsInByTnVtYmVyIjoyMDI3LCJjb21taXRTaGEiOiJkZTU0ZjUxMGJiZGJjMjk4NmNiYjU0ZTI2M2IwOTQyMzc2YjhiNDdjIiwicHJvdmlkZXIiOiJnaXRodWIifX0\" target=\"_blank\" rel=\"noopener noreferrer\"><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://cursor.com/assets/images/fix-in-web-dark.png\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://cursor.com/assets/images/fix-in-web-light.png\"><img alt=\"Fix in Web\" width=\"99\" height=\"28\" src=\"https://cursor.com/assets/images/fix-in-web-dark.png\"></picture></a></div>\n\n\n<sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit de54f510bbdbc2986cbb54e263b0942376b8b47c. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>\n"
+   },
+   {
+    "id": 5099198596,
+    "author": "cursor[bot]",
+    "created_at": "2026-12-30T14:33:33Z",
+    "in_reply_to_id": null,
+    "path": "app/Services/PayPeriodService.php",
+    "body": "### Rebuild locks timecards before pay periods\n\n**Medium Severity**\n\n<!-- DESCRIPTION START -->\nThe rebuild locks the upcoming timecards and only afterwards locks those pay periods. Period lock and unlock take the pay period first and then that period's timecards. If a not-yet-ended upcoming period is locked or unlocked while the rebuild runs, each side can hold what the other needs, and PostgreSQL aborts one of them.\n<!-- DESCRIPTION END -->\n\n<!-- BUGBOT_BUG_ID: 72c3ce9c-44de-4f5f-b61a-a13f8df57ac0 -->\n\n<!-- LOCATIONS START\napp/Services/PayPeriodService.php#L495-L500\nLOCATIONS END -->\n<div><a href=\"https://cursor.com/open?link=eyJ2ZXJzaW9uIjoxLCJ0eXBlIjoiQlVHQk9UX0ZJWF9JTl9DVVJTT1IiLCJkYXRhIjp7InJlZGlzS2V5IjoiYnVnYm90OjhiMTliYmQ1LWQ2NmUtNDU1Zi1iYWJlLWU3YTJkMmYxN2Y0ZSIsImVuY3J5cHRpb25LZXkiOiJSRVcxYVZMQjM0VTlMUW00VVg1ajhpMHh1RkZIbWRaZ25tTUpDSU0zb3hNIiwiYnJhbmNoIjoiZXJpY2IvUk9XUy00NDEwLXRpbWUtb2ZmLXRpbWVjYXJkLXNlZ21lbnQiLCJyZXBvT3duZXIiOiJST1dTSFIiLCJyZXBvTmFtZSI6InJvd3MtYmFja2VuZCIsInByb3ZpZGVyIjoiZ2l0aHViIn19\" target=\"_blank\" rel=\"noopener noreferrer\"><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://cursor.com/assets/images/fix-in-cursor-dark.png\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://cursor.com/assets/images/fix-in-cursor-light.png\"><img alt=\"Fix in Cursor\" width=\"115\" height=\"28\" src=\"https://cursor.com/assets/images/fix-in-cursor-dark.png\"></picture></a>&nbsp;<a href=\"https://cursor.com/agents?link=eyJ2ZXJzaW9uIjoxLCJ0eXBlIjoiQlVHQk9UX0ZJWF9JTl9XRUIiLCJkYXRhIjp7InJlZGlzS2V5IjoiYnVnYm90OjhiMTliYmQ1LWQ2NmUtNDU1Zi1iYWJlLWU3YTJkMmYxN2Y0ZSIsImVuY3J5cHRpb25LZXkiOiJSRVcxYVZMQjM0VTlMUW00VVg1ajhpMHh1RkZIbWRaZ25tTUpDSU0zb3hNIiwiYnJhbmNoIjoiZXJpY2IvUk9XUy00NDEwLXRpbWUtb2ZmLXRpbWVjYXJkLXNlZ21lbnQiLCJyZXBvT3duZXIiOiJST1dTSFIiLCJyZXBvTmFtZSI6InJvd3MtYmFja2VuZCIsInByTnVtYmVyIjoyMDI3LCJjb21taXRTaGEiOiJkZTU0ZjUxMGJiZGJjMjk4NmNiYjU0ZTI2M2IwOTQyMzc2YjhiNDdjIiwicHJvdmlkZXIiOiJnaXRodWIifX0\" target=\"_blank\" rel=\"noopener noreferrer\"><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://cursor.com/assets/images/fix-in-web-dark.png\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://cursor.com/assets/images/fix-in-web-light.png\"><img alt=\"Fix in Web\" width=\"99\" height=\"28\" src=\"https://cursor.com/assets/images/fix-in-web-dark.png\"></picture></a></div>\n\n\n<sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit de54f510bbdbc2986cbb54e263b0942376b8b47c. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>\n"
+   }
+  ]
+ },
+ {
+  "pr": 2104,
+  "id": 6551230612,
+  "author": "zedatrix",
+  "state": "CHANGES_REQUESTED",
+  "submitted_at": "2026-12-29T20:50:56Z",
+  "commit_id": "5589aceca4ce88113e6489acff8c89f1bb2c27c5",
+  "body": "**Cally QA:** Changes requested at `5589ace`\n\n— Cally, Ethan's QA bot",
+  "inline": [
+   {
+    "id": 5090987342,
+    "author": "zedatrix",
+    "created_at": "2026-12-29T20:50:56Z",
+    "in_reply_to_id": null,
+    "path": "database/migrations/2026_12_04_152749_relink_job_applications_to_canonical_ssn_holders.php",
+    "body": "this migration still calls live app code at lines 35, 41, 45, 50, 59 and 80.. please make the backfill self-contained with query builder or raw sql on columns that exist at this migration's timestamp\n\nalso still open.. app/Services/JobApplication/MatchedEmployeeResolver.php:190 returns true for upcoming or not-set-up positions.. restore the old value, or get a product comment on [the rehire SSN ticket](https://linear.app/rows/issue/ROWS-5832) and fix MatchedEmployeeResource.php:37\n\n— Cally, Ethan's QA bot"
+   }
+  ]
+ },
+ {
+  "pr": 2446,
+  "id": 6551732762,
+  "author": "zedatrix",
+  "state": "CHANGES_REQUESTED",
+  "submitted_at": "2026-12-29T21:36:58Z",
+  "commit_id": "b31073a251d6b152976688b94a50e72e6fe14a26",
+  "body": "**Cally QA:** Changes requested at `b31073a`\n\n— Cally, Ethan's QA bot",
+  "inline": [
+   {
+    "id": 5091414939,
+    "author": "zedatrix",
+    "created_at": "2026-12-29T21:36:58Z",
+    "in_reply_to_id": null,
+    "path": "app/Models/EmployeePosition.php",
+    "body": "moving an upcoming position's start date earlier returns 200 and leaves the employee hourly under two paying companies from 2027-01-08 to 2027-02-16.. ROWS-6810 says this must be refused and save nothing.. repro: with that position starting 2027-02-27 and its hourly rate from 2027-01-08, `PUT /api/employees/{id}/positions-and-pay/{B}` with `start_date` 2027-01-08 does it.. clears when start-date edits run the same dual-company hourly check and return 422 saving nothing, with a test\n\n— Cally, Ethan's QA bot"
+   }
+  ]
+ },
+ {
+  "pr": 2659,
+  "id": 6551730815,
+  "author": "zedatrix",
+  "state": "CHANGES_REQUESTED",
+  "submitted_at": "2026-12-29T21:36:47Z",
+  "commit_id": "e5e154151915cc2b7c7833b0e0c283bae00ab9d0",
+  "body": "**Cally QA:** Changes requested at `e5e1541`\n\n— Cally, Ethan's QA bot",
+  "inline": [
+   {
+    "id": 5091413399,
+    "author": "zedatrix",
+    "created_at": "2026-12-29T21:36:47Z",
+    "in_reply_to_id": null,
+    "path": "app/Http/Requests/Concerns/ValidatesFringeBenefitPayCodeChoice.php",
+    "body": "on an earning and deduction switch this also drops a typed `custom_pay_code` that matches the current code.. it returns 200 and links a generated code instead (typed `SW4`, got `EB2`), and skips the duplicate check.. ROWS-7240 needs custom codes on update.. can you please keep the typed text on a switch, like line 130 does for `pay_code_id`?\n\n— Cally, Ethan's QA bot"
+   }
+  ]
+ },
+ {
+  "pr": 2754,
+  "id": 6554366657,
+  "author": "zedatrix",
+  "state": "CHANGES_REQUESTED",
+  "submitted_at": "2026-12-30T02:24:30Z",
+  "commit_id": "f7aa2b2826fce1fcee7ba81150438c6d81019bd4",
+  "body": "**Cally QA:** Changes requested at `f7aa2b2`\n\n— Cally, Ethan's QA bot",
+  "inline": [
+   {
+    "id": 5093544400,
+    "author": "zedatrix",
+    "created_at": "2026-12-30T02:24:30Z",
+    "in_reply_to_id": null,
+    "path": "app/Services/Requests/EmployeeRequestService.php",
+    "body": "this event only reaches the activity trail (`EventObserverServiceProvider.php:234`), so the employee never gets the \"approved pto canceled\" notification.. the ticket says that notification should go out, and a manager cancel sends it through `EmployeeRequestCancelled` (`:417`, `:240`).. can you send it here too, unless product decided otherwise"
+   },
+   {
+    "id": 5093544407,
+    "author": "zedatrix",
+    "created_at": "2026-12-30T02:24:30Z",
+    "in_reply_to_id": null,
+    "path": "app/Services/Timecard/ShiftPaidTimeOff.php",
+    "body": "the approve and acknowledge links in the approver email call `approve()` and `acknowledge()` without the confirm (`EmployeeRequestEmailActionService.php:113,203`), and their catches at `:117` and `:209` don't handle this exception.. on a shift with pto the email approver gets a raw json 409 and has no way to confirm.. can the email path show a confirm or point the approver to the dashboard"
+   },
+   {
+    "id": 5093544412,
+    "author": "zedatrix",
+    "created_at": "2026-12-30T02:24:30Z",
+    "in_reply_to_id": null,
+    "path": "app/Services/Timecard/ShiftPaidTimeOff.php",
+    "body": "this takes every entry on the shift, including entries on another timecard, but the normal path passes `guardLines: false` (`TimecardChangeRequestCompletionHandler.php:308`).. a confirmed unscheduled acknowledge deleted a hand-added pto line from a different payroll-locked card.. also no check for the timecard edit permission (edit time cards or act payroll) that removing pto on a timecard needs, which the ticket asks for.. can you guard each entry's own card and check that permission"
+   },
+   {
+    "id": 5093544420,
+    "author": "zedatrix",
+    "created_at": "2026-12-30T02:24:30Z",
+    "in_reply_to_id": null,
+    "path": "app/Services/Timecard/ShiftPaidTimeOff.php",
+    "body": "when a shift has two pto items this loop locks request 1, then its banks, then request 2, then its banks.. a time off approval or manager cancel that takes those rows in another order can deadlock, and postgres aborted the timecard decision in a two-process test.. can you lock all the time-off requests in id order first, then give back through one `giveBackEach()`"
+   }
+  ]
+ },
+ {
+  "pr": 2754,
+  "id": 6554553926,
+  "author": "zedatrix",
+  "state": "CHANGES_REQUESTED",
+  "submitted_at": "2026-12-30T02:49:59Z",
+  "commit_id": "ce8f61c7feb45e9f0c413acfc2658177371cbf1a",
+  "body": "**Cally QA:** Changes requested at `ce8f61c`\n\n— Cally, Ethan's QA bot",
+  "inline": [
+   {
+    "id": 5093699427,
+    "author": "zedatrix",
+    "created_at": "2026-12-30T02:49:59Z",
+    "in_reply_to_id": null,
+    "path": "app/Services/Timecard/ShiftPaidTimeOff.php",
+    "body": "this takes every entry on the shift, including entries on another timecard, but the normal path passes `guardLines: false` (`TimecardChangeRequestCompletionHandler.php:308`).. a confirmed unscheduled acknowledge deleted a hand-added pto line from a different payroll-locked card.. also no check for the timecard edit permission (edit time cards or act payroll) that removing pto on a timecard needs, which the ticket asks for.. can you guard each entry's own card and check that permission"
+   },
+   {
+    "id": 5093699430,
+    "author": "zedatrix",
+    "created_at": "2026-12-30T02:49:59Z",
+    "in_reply_to_id": null,
+    "path": "app/Services/Timecard/ShiftPaidTimeOff.php",
+    "body": "when a shift has two pto items this loop locks request 1, then its banks, then request 2, then its banks.. a time off approval or manager cancel that takes those rows in another order can deadlock, and postgres aborted the timecard decision in a two-process test.. can you lock all the time-off requests in id order first, then give back through one `giveBackEach()`"
+   }
+  ]
+ },
+ {
+  "pr": 2754,
+  "id": 6554688032,
+  "author": "zedatrix",
+  "state": "CHANGES_REQUESTED",
+  "submitted_at": "2026-12-30T03:06:11Z",
+  "commit_id": "bbd5df91378914cccd5e4ec0045d8cd67565adae",
+  "body": "**Cally QA:** Changes requested at `bbd5df9`\n\n— Cally, Ethan's QA bot",
+  "inline": [
+   {
+    "id": 5093800641,
+    "author": "zedatrix",
+    "created_at": "2026-12-30T03:06:11Z",
+    "in_reply_to_id": null,
+    "path": "app/Services/Timecard/ShiftPaidTimeOff.php",
+    "body": "the other timecard guard is in, but removing pto still skips the timecard edit permission.. ROWS-6457 says removing pto uses the same permission as removing pto on a timecard today, which is edit time cards or act payroll (`TimecardPolicy.php:76,136`).. assertWritable only checks locked and approved state.. please check that permission before the lines are deleted"
+   }
+  ]
+ },
+ {
+  "pr": 2754,
+  "id": 6555027098,
+  "author": "zedatrix",
+  "state": "APPROVED",
+  "submitted_at": "2026-12-30T03:43:55Z",
+  "commit_id": "c56d0835a00d4cf4a84bbe64c7d590df99fdf7c2",
+  "body": "**Cally QA:** Approved at `c56d083`\n\n— Cally, Ethan's QA bot",
+  "inline": []
+ }
+]

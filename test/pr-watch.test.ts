@@ -101,9 +101,10 @@ test('review comments, reviews and failed or errored checks count; passing check
     'failed_check:ci', 'failed_check:ci', 'failed_check:ci', 'review:cursor', 'review_comment:abucurows', 'review_comment:unknown',
   ]);
   assert.deepEqual(evs.filter((x) => x.kind === 'failed_check').map((x) => x.snippet).sort(), ['boot: timed_out', 'legacy: error', 'unit: failure']);
-  assert.equal(e.sent.length, 1, 'an empty approval is an FYI that rides the act wake, not its own wake');
-  assert.equal(act.fyi![0].events.find((x) => x.snippet === 'APPROVED')?.author, 'abucurows');
-  assert.ok(act.text.includes('FYI (no action required):'));
+  assert.equal(e.sent.length, 1, 'an approval never gets its own wake');
+  // An approval is closed by the board itself (summaryNotNeeded, Dec 30 2026): no FYI row either.
+  assert.equal(act.fyi, undefined);
+  assert.equal((e.db.prepare('SELECT delivery FROM pr_watch_seen WHERE ext_id = ?').get(`${URL}#pullrequestreview-2`) as Json).delivery, 'summary_not_needed');
 });
 
 test('AB_PRWATCH_IGNORE and the ignore dep add logins that never wake Engineer', async () => {
@@ -456,9 +457,9 @@ test('a failed check and a body-less approval are not reopened as must-act after
   await e.run(0);
   e.set(pr({ checks: [check('Tests', 'FAILURE')], reviews: [{ author: { login: 'teammate' }, state: 'APPROVED', body: '', url: `${URL}#pullrequestreview-8` }] }));
   await e.run(5 * MIN);
-  assert.equal(e.sent.length, 1, 'one act wake for the check; the approval rides along as FYI');
+  assert.equal(e.sent.length, 1, 'one act wake for the check; the approval is closed by the board (summaryNotNeeded)');
   assert.equal((e.sent[0] as any).wake, 'act');
-  assert.equal(e.sent[0].fyi?.length, 1);
+  assert.equal(e.sent[0].fyi, undefined);
   const cards = JSON.parse((e.db.prepare("SELECT json FROM ui_doc WHERE key = 'board'").get() as Json)?.json ?? '{"decisions":[]}').decisions ?? [];
   assert.equal(cards.some((d: Json) => String(d.id).includes('r8')), false);
   await e.run(5 * MIN + ABSORB_MS + MIN);
@@ -496,19 +497,20 @@ test('per-PR absorb: a woken PR holds its new events, another PR goes out at onc
 
 const approval = { author: { login: 'teammate' }, state: 'APPROVED', body: '', url: `${URL}#pullrequestreview-8` };
 
-test('FYI alone sends nothing and stays pending; with an act event it rides one wake and is marked sent', async () => {
+test('an approval alone sends nothing and is closed by the board (not_needed, never pending); a later act event wakes without it', async () => {
   const e = setup();
   await e.run(0);
   e.set(pr({ reviews: [approval] }));
   const r = await e.run(MIN);
-  assert.deepEqual([e.sent.length, r.woke, r.pending], [0, false, 1]);
+  assert.deepEqual([e.sent.length, r.woke, r.pending], [0, false, 0]);
+  assert.equal((e.db.prepare("SELECT outcome FROM completion_records WHERE item_key = 'prc:rows-backend/2014:r8'").get() as Json).outcome, 'not_needed');
   e.set(pr({ reviews: [approval], checks: [check('Tests', 'FAILURE')] }));
   await e.run(2 * MIN);
   assert.equal(e.sent.length, 1);
   const p = e.sent[0];
-  assert.equal(p.fyi?.length, 1);
+  assert.equal(p.fyi, undefined);
   assert.equal(p.prs[0].events.length, 1);
-  assert.match(p.text, /FYI \(no action required\):\n.*review by teammate/);
+  assert.doesNotMatch(p.text, /FYI \(no action required\)/);
   assert.deepEqual((p as any).items.map((i: Json) => i.kind), ['check']);
   assert.equal((e.db.prepare('SELECT count(*) AS n FROM pr_watch_seen WHERE sent_at IS NULL').get() as Json).n, 0);
   assert.equal((e.db.prepare("SELECT count(*) AS n FROM wake_targets WHERE wake_kind = 'fyi'").get() as Json).n, 0);

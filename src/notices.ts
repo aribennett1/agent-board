@@ -9,6 +9,7 @@ import { cardPr, hydrateRows } from './review-rows.ts';
 import { cardIsAboutPr, prRefOf, type PrRef } from '../ui/src/prLink.ts';
 import { markMergeOnly } from './merge-only-cards.ts';
 import { markBaseGated } from './base-gate.ts';
+import { repeatFail } from './qa-repeat-fail.ts';
 
 /**
  * Notification gate (src/notices.ts postNotice). A bot statement (ab say / ab notify) reaches Eric as a NOTIFICATION by one of two paths;
@@ -142,11 +143,23 @@ function askFor(db: DatabaseSync, n: Pick<NoticeIn, 'bot' | 'answers' | 'link' |
  * origin row; (b) no eligible ask but ericSaid -> notification without an origin row; (c) otherwise -> activity log. Callers validate and own any transaction.
  * In path (c) with n.dedupe (and no n.answers), a statement repeatedStatement matches (this bot, same item / PR / feed head), or repeatedPush
  * matches (this bot, same PR, the same dev-merge / conflict push under another ref), writes nothing and returns
- * reason "duplicate" with duplicate_of. A notification's PR link is stored resolved to the PR's open card. Emits notify / attention telemetry.
+ * reason "duplicate" with duplicate_of. Before any path, with n.dedupe (and no answers or ericSaid), a QA FAIL re-review repeating QA's previous FAIL
+ * on the PR (src/qa-repeat-fail.ts: same pending drafts, no new finding) writes one qa.repeat_fail_suppressed activity row and returns reason
+ * "repeat_fail" with duplicate_of. A notification's PR link is stored resolved to the PR's open card. Emits notify / attention telemetry.
  * @no-example writes ui_notifications or activity_log and emits telemetry, covered by test/notices.test.ts
  */
 export function postNotice(db: DatabaseSync, n: NoticeIn): NoticeOut {
   const created_at = n.at ?? new Date().toISOString();
+  // A QA FAIL re-review that repeats its previous FAIL on the PR (same pending drafts, no new finding; src/qa-repeat-fail.ts) is dropped on every path:
+  // one activity row records the suppression, nothing reaches Eric. A line Eric asked for (--answers, --eric-said) is never checked.
+  const statedKey = n.itemKey ?? (n.link && !/^https?:/.test(n.link) ? n.link : null);
+  const qaFail = n.dedupe && !n.answers && !n.ericSaid?.trim() ? repeatFail(db, { bot: n.bot, pr: prOfRef(statedKey, n.link, n.text), text: n.text }) : null;
+  if (qaFail?.repeatOf != null) {
+    const activity_id = recordActivity(db, { kind: 'qa.repeat_fail_suppressed', category: 'qa_review', bot: n.bot, itemKey: statedKey, pr: prOfRef(statedKey, n.link, n.text), text: n.text,
+      data: { duplicate_of: qaFail.repeatOf, qa_fail_drafts: qaFail.snapshot, ...(n.link ? { link: n.link } : {}) }, at: created_at, suppressed: 'repeat_fail' });
+    return { channel: 'activity', id: null, activity_id, created_at, reason: 'repeat_fail', duplicate_of: qaFail.repeatOf };
+  }
+  const failData = qaFail ? { qa_fail_drafts: qaFail.snapshot } : {};
   const e = eligibleAsk(db, { ...n, at: created_at });
   // The gate and the activity row see the link as given; a notification stores a PR ref resolved to its open card, so the feed links the card.
   const link = 'reason' in e && !n.ericSaid?.trim() ? n.link ?? null : resolveNoticeLink(db, n.link);
@@ -162,10 +175,12 @@ export function postNotice(db: DatabaseSync, n: NoticeIn): NoticeOut {
     const head = n.dedupe && pr ? feedHeadOf(db, `ROWSHR/${pr.split('#')[0]}`, Number(pr.split('#')[1])) : null;
     const first = n.dedupe && !n.answers ? repeatedStatement(db, { bot: n.bot, itemKey, pr, head, at: created_at }) ?? repeatedPush(db, { bot: n.bot, itemKey, pr, head, text: n.text, at: created_at }) : null;
     if (first !== null) return { channel: 'activity', id: null, activity_id: first, created_at, reason: 'duplicate', duplicate_of: first };
-    const activity_id = recordActivity(db, { kind: n.kind ?? 'bot.statement', category: n.category, bot: n.bot, itemKey, text: n.text, data: { ...(link ? { link } : {}), ...(n.title ? { title: n.title } : {}), ...(n.next_update ? { next_update: n.next_update } : {}), ...(head ? { head } : {}) }, at: created_at, suppressed: e.reason });
+    const activity_id = recordActivity(db, { kind: n.kind ?? 'bot.statement', category: n.category, bot: n.bot, itemKey, text: n.text, data: { ...(link ? { link } : {}), ...(n.title ? { title: n.title } : {}), ...(n.next_update ? { next_update: n.next_update } : {}), ...(head ? { head } : {}), ...failData }, at: created_at, suppressed: e.reason });
     return { channel: 'activity', id: null, activity_id, created_at, reason: e.reason };
   }
   const id = Number(db.prepare('INSERT INTO ui_notifications (bot, text, next_update, link, title, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(n.bot, n.text, n.next_update ?? null, link, n.title ?? null, created_at).lastInsertRowid);
+  // A FAIL statement that became a notification keeps its drafts snapshot too, so a later repeat of it is recognized.
+  if (qaFail) recordActivity(db, { kind: 'qa.fail_statement', category: 'qa_review', bot: n.bot, itemKey: statedKey, pr: prOfRef(statedKey, n.link, n.text), data: { notification_id: id, ...failData }, at: created_at });
   db.prepare('INSERT INTO notification_origins (notification_id, ask_id, item_key, category, created_at) VALUES (?, ?, ?, ?, ?)').run(id, e.ask.id, e.ask.item_key, 'answer', created_at);
   notifyEvent(db, { id, bot: n.bot, text: n.text, link, created_at });
   attentionEvent('notice.delivered', { bot: n.bot, refs: [e.ask.item_key, link], at: created_at, uid: `notice:${id}:delivered`, meta: { notification_id: id, ask_id: e.ask.id, item_key: e.ask.item_key, category: 'answer', ask_age_ms: Date.parse(created_at) - Date.parse(e.ask.at) }, metrics: { text_chars: n.text.length } });

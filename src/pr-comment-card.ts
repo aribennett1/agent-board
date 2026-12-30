@@ -457,6 +457,28 @@ export function closeBlockerPlaceholder(db: DatabaseSync, cardId: string, now: D
 }
 
 /**
+ * Closes the untouched handling placeholder(s) of one comment or review (engineer-prc-<pr>-<id> and its `-2`, `-3` generations) that the
+ * board settled itself, e.g. a review summary with nothing to act on (src/pr-watch.ts summaryNotNeeded). A card Engineer re-raised or Eric
+ * answered is never one of them. Returns the closed ids.
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { closeCommentPlaceholder, ensurePlaceholder, liveDecisions } from './pr-comment-card.ts'
+ * const db = open(':memory:')
+ * const url = 'https://github.com/ROWSHR/rows-backend/pull/7#pullrequestreview-11'
+ * ensurePlaceholder(db, { repo: 'rows-backend', number: 7, prLink: 'https://github.com/ROWSHR/rows-backend/pull/7', author: 'zedatrix', url, snippet: 'CHANGES_REQUESTED: header only', path: null, line: null, review: true }, new Date('2026-12-30T14:00:00Z'))
+ * assert.deepEqual(closeCommentPlaceholder(db, 7, 'r11', 'Not needed: the review summary has nothing beyond its inline comments.', new Date('2026-12-30T14:01:00Z')), ['engineer-prc-7-r11'])
+ * assert.equal(liveDecisions(db)[0].answer.answered_by, 'script')
+ * ```
+ */
+export function closeCommentPlaceholder(db: DatabaseSync, number: number, commentId: string, note: string, now: Date): string[] {
+  const base = placeholderId(number, commentId);
+  const ids = loadDecisions(db).filter((d) => isGeneration(base, d.id) && isPrCommentPlaceholder(d) && !d.answer && !d.superseded_by).map((d) => d.id as string);
+  return ids.length ? settleCards(db, ids, { answer: note }, now) : [];
+}
+
+/**
  * The PR's head moved: close its untouched placeholders of this blocker kind for older heads (not the current head's, never one Engineer
  * re-raised or Eric answered), noting the new head. Returns the closed ids. Engineer used to close these by hand: 79 "older head X is
  * superseded" statements on Dec 14 2026 between 12:09 and 2:05 PM ET. Every generation of the current head's card (`<id>-<n>`) is kept too.

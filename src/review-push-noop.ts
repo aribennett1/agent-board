@@ -15,7 +15,8 @@ import { execFileSync } from 'node:child_process';
 import { qaRecordsOf } from './feed.ts';
 import { DEFAULT_REPO_DIR } from './live-work.ts';
 
-export type NoopReason = 'qa_recorded' | 'same_tree' | 'rebase_only' | 'qa_passed_tree' | 'non_code';
+/** clean_base_merge is decided in review-push-watch (src/merge-pass.ts checkBaseMergePush: only base merges since prev, each equal to its clean merge), never here. */
+export type NoopReason = 'qa_recorded' | 'same_tree' | 'rebase_only' | 'qa_passed_tree' | 'non_code' | 'clean_base_merge';
 export type NoopInput = { repo: string; pr: number; base: string; prev: string | null; head: string };
 export type NoopResult = { reason: NoopReason; from: string | null; files?: string[] } | null;
 export type NoopFn = (p: NoopInput) => NoopResult;

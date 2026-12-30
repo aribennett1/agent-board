@@ -1,0 +1,209 @@
+[
+ {
+  "sha": "76bb29b8b5a20fa1228ebcdb1fae3382fb46a8c6",
+  "parents": [
+   "4c915ae260456580c18d2f1738ba8a306d6ee9a1",
+   "33539feb01056b02e482a49cc78c49b137d893ba"
+  ],
+  "message": "Merge dev",
+  "clean_merge_tree": "9225960b58f4cad72e7bfed33014d039b5a43388",
+  "conflicted": [
+   "app/Models/EmployeeCompany.php"
+  ],
+  "differs_from_clean_merge": [
+   "app/Models/EmployeeCompany.php"
+  ]
+ },
+ {
+  "sha": "4670e1d74e429577c95ec930442285d051214217",
+  "parents": [
+   "e1d3c5337dff48675da6d3a13aac6e99f0a8e0b0",
+   "2312973fad73e8b39968da04777407b14aae9164"
+  ],
+  "message": "Merge dev",
+  "clean_merge_tree": "2a04b19ab247e61e51facde2565d405f52bbe6a0",
+  "conflicted": [
+   "tests/Unit/Controllers/Api/TimecardEntries/PayBreakdownControllerTest.php"
+  ],
+  "differs_from_clean_merge": [
+   "app/Services/Timecard/Regular/RegularHoursLabelingService.php",
+   "app/Services/Timecard/SalariedStandardHours.php",
+   "tests/Unit/Controllers/Api/TimecardEntries/PayBreakdownControllerTest.php"
+  ]
+ },
+ {
+  "sha": "8690be0a26cf5825212fb97c7f6a4a96bc89e498",
+  "parents": [
+   "4670e1d74e429577c95ec930442285d051214217",
+   "9e467415cb225e7c2574111c6d0f9f2d77c46131"
+  ],
+  "message": "Merge dev",
+  "clean_merge_tree": "343563e6bd17689860c9b1d2915ba54193da0573",
+  "conflicted": [
+   "app/Services/AccrualBanks/ScheduledAccrualGrantService.php"
+  ],
+  "differs_from_clean_merge": [
+   "app/Services/AccrualBanks/ScheduledAccrualGrantService.php",
+   "tests/Feature/TimeAndAttendance/SalariedStandardHoursTest.php"
+  ]
+ },
+ {
+  "sha": "02b332d520a974aced3945a88d47382748783863",
+  "parents": [
+   "8690be0a26cf5825212fb97c7f6a4a96bc89e498",
+   "67319ca470a2d5aa1dc7de5e13c768454fb5e6ca"
+  ],
+  "message": "Merge dev",
+  "clean_merge_tree": "e32f5a02794b9a4c047be61c44fbb4488b07d8d6",
+  "conflicted": [
+   "app/Http/Resources/Timecards/TimecardEntryPayLineResource.php",
+   "app/Services/Timecard/DataObjects/PayBreakdownLine.php",
+   "app/Services/Timecard/PayBreakdown/TimecardEntryPayBreakdownService.php"
+  ],
+  "differs_from_clean_merge": [
+   "app/Http/Resources/Timecards/TimecardEntryPayLineResource.php",
+   "app/Services/Timecard/DataObjects/PayBreakdownLine.php",
+   "app/Services/Timecard/PayBreakdown/TimecardEntryPayBreakdownService.php",
+   "tests/Unit/Controllers/Api/TimecardEntries/PayBreakdownControllerTest.php"
+  ]
+ },
+ {
+  "sha": "9d5259fad89224271ad6924845c1ef8acc095d06",
+  "parents": [
+   "3e3f96f762976584670c201d5e1742f38bf01bff",
+   "097c5a36f6a3a1b6f4d3cfec8146b519c32b3366"
+  ],
+  "message": "Merge dev and keep salaried Regular rates hidden in its tests",
+  "clean_merge_tree": "3e493993d5b86a19d8091193e065e7706acafcad",
+  "conflicted": [],
+  "differs_from_clean_merge": [
+   "tests/Feature/Jobs/Exports/IndividualTimecardPdfLayoutTest.php",
+   "tests/Feature/Services/Timecard/MasterTimecardPayrollExportRowBuilderTest.php",
+   "tests/Feature/TimeAndAttendance/AdditionalPayDollarAmountsTest.php"
+  ]
+ },
+ {
+  "sha": "46e3542cd7473ceb2570e33a74ef9f25f2f1d1f8",
+  "parents": [
+   "9d5259fad89224271ad6924845c1ef8acc095d06",
+   "57900295f66e421e7fee6a06bebe7daeb81f2dc4"
+  ],
+  "message": "Merge dev",
+  "clean_merge_tree": "b3ae86934ec4bd13a23fb10256001c32d749d53e",
+  "conflicted": [
+   "tests/Feature/PolicyNameUniquenessTest.php"
+  ],
+  "differs_from_clean_merge": [
+   "tests/Feature/PolicyNameUniquenessTest.php",
+   "tests/Unit/Services/PolicyEligibility/PolicyAssignmentEligibilityEngineTest.php"
+  ]
+ },
+ {
+  "sha": "6d6893404d305950487bdf4b3aad698b0c470f60",
+  "parents": [
+   "46e3542cd7473ceb2570e33a74ef9f25f2f1d1f8",
+   "76fc88a9f77a510513e3219c71da309dceca6122"
+  ],
+  "message": "Merge dev",
+  "clean_merge_tree": "6f3b5e3cf2e33db7ab0bb67e19bbb23a3371bcd3",
+  "conflicted": [
+   "tests/Unit/Services/PolicyEligibility/PolicyAssignmentEligibilityEngineTest.php"
+  ],
+  "differs_from_clean_merge": [
+   "tests/Unit/Services/PolicyEligibility/PolicyAssignmentEligibilityEngineTest.php"
+  ]
+ },
+ {
+  "sha": "ecdd1130c7ad3b16cc8e228564df0913a8f54b76",
+  "parents": [
+   "f0746139efadc4204c73940d1a1408632905cb9c",
+   "fb92533f331ae60c0f68840c32162c83a75222b2"
+  ],
+  "message": "Merge alexg/rows-6917-unpaid-time-off-employee-schedule",
+  "clean_merge_tree": "fa130bd02a1c31774edfe2ddd3169b0643fdb864",
+  "conflicted": [
+   "app/Exceptions/Requests/TimeOffBankRejectedException.php",
+   "app/Http/Controllers/Api/Schedules/EmployeeScheduleController.php",
+   "app/Http/Controllers/Api/TimecardEntryController.php",
+   "app/Http/Resources/EmployeeScheduleEntryResource.php",
+   "app/Http/Resources/Timecards/TimecardEntryResource.php",
+   "app/Models/EmployeeShift.php",
+   "app/Services/Schedules/EmployeeScheduleQueryService.php",
+   "app/Services/TimeOff/CallOutRecorder.php",
+   "app/Services/TimeOff/ScheduleUnpaidTimeOffService.php",
+   "app/Services/TimeOff/TimeOffShiftOpener.php",
+   "app/Services/TimeOff/TimeOffWriteInput.php",
+   "app/Services/TimeOff/TimeOffWriter.php",
+   "app/Services/Timecard/PayBreakdown/TimecardEntryPayBreakdownService.php",
+   "docs/architecture/time-off.md",
+   "docs/feature-map.md",
+   "tests/Unit/Controllers/Api/EmployeeRequestTimeOffControllerTest.php",
+   "tests/Unit/Controllers/Api/TimecardEntryControllerTest.php",
+   "tests/Unit/Http/Resources/Timecards/TimecardEntryResourceTest.php"
+  ],
+  "differs_from_clean_merge": [
+   "app/Exceptions/Requests/TimeOffBankRejectedException.php",
+   "app/Http/Controllers/Api/EmployeeApp/TimeOffRequestController.php",
+   "app/Http/Controllers/Api/EmployeeRequestController.php",
+   "app/Http/Controllers/Api/MissingPaidTimeOffController.php",
+   "app/Http/Controllers/Api/Schedules/EmployeeScheduleController.php",
+   "app/Http/Controllers/Api/TimecardEntryController.php",
+   "app/Http/Requests/Timecard/StoreMissingPaidTimeOffRequest.php",
+   "app/Http/Resources/EmployeeScheduleEntryResource.php",
+   "app/Http/Resources/Timecards/TimecardEntryResource.php",
+   "app/Models/EmployeeShift.php",
+   "app/Models/TimeOff.php",
+   "app/Services/Requests/EmployeeRequestService.php",
+   "app/Services/Requests/TimeOffRequestSubmissionService.php",
+   "app/Services/Schedules/EmployeeScheduleQueryService.php",
+   "app/Services/TimeOff/CallOutRecorder.php",
+   "app/Services/TimeOff/MissingPaidTimeOffService.php",
+   "app/Services/TimeOff/ScheduleUnpaidTimeOffService.php",
+   "app/Services/TimeOff/ScheduledDaysTimeOffService.php",
+   "app/Services/TimeOff/TimeOffApprovalCheck.php",
+   "app/Services/TimeOff/TimeOffShiftOpener.php",
+   "app/Services/TimeOff/TimeOffTimecardMaterializer.php",
+   "app/Services/TimeOff/TimeOffWriteInput.php",
+   "app/Services/TimeOff/TimeOffWriter.php",
+   "app/Services/Timecard/PayBreakdown/TimecardEntryPayBreakdownService.php",
+   "app/Services/Timecard/TimecardEntryDetailLoader.php",
+   "docs/architecture/time-off.md",
+   "docs/feature-map.md",
+   "tests/Feature/Controllers/Api/Schedules/EmployeeScheduledDaysTimeOffControllerTest.php",
+   "tests/Feature/EmployeeApp/TimeOffRequestCancellationTest.php",
+   "tests/Feature/Services/Timecard/Resolution/CarryOverWithGeneratedPayPeriodsTest.php",
+   "tests/Unit/Controllers/Api/EmployeeRequestTimeOffControllerTest.php",
+   "tests/Unit/Controllers/Api/EmployeeTimeOffCancellationControllerTest.php",
+   "tests/Unit/Controllers/Api/Employees/AccrualBankActivityControllerTest.php",
+   "tests/Unit/Controllers/Api/TimecardEntryControllerTest.php",
+   "tests/Unit/Http/Resources/Timecards/TimecardEntryResourceTest.php",
+   "tests/Unit/Services/Requests/EmployeeRequestServiceTest.php",
+   "tests/Unit/Services/Requests/PayRateChangeRequestServiceTest.php",
+   "tests/Unit/Services/TimeOff/MissingPaidTimeOffServiceTest.php",
+   "tests/Unit/Services/TimeOff/TimeOffApprovalCheckTest.php",
+   "tests/Unit/Services/TimeOff/TimeOffApprovalServiceTest.php",
+   "tests/Unit/Services/TimeOff/TimeOffTimecardMaterializerTest.php"
+  ]
+ },
+ {
+  "sha": "6862cdae6b45fe9c8a22f754e1045a1e78edf285",
+  "parents": [
+   "6d6893404d305950487bdf4b3aad698b0c470f60"
+  ],
+  "message": "Pay the day of a primary position switch once"
+ },
+ {
+  "sha": "3e3f96f762976584670c201d5e1742f38bf01bff",
+  "parents": [
+   "02b332d520a974aced3945a88d47382748783863"
+  ],
+  "message": "Send primary position criteria in the policy name uniqueness tests"
+ },
+ {
+  "sha": "f0746139efadc4204c73940d1a1408632905cb9c",
+  "parents": [
+   "faa14aa8640e17d2758bf9c55b7d190762bc7ab2"
+  ],
+  "message": "Accept bank hours rounded to two decimals for scheduled days off"
+ }
+]

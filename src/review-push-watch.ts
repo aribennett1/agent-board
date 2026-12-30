@@ -12,7 +12,7 @@ import { reconcileReviewWork, type ReviewWorkDeps } from './work-ledger.ts';
 import { draftedPrKeys, qaRecordsOf } from './feed.ts';
 import { ownEditsSame, ownEditsSameOnBase } from './merge-only-cards.ts';
 import { recordReviewBase } from './base-gate.ts';
-import { autoPassMergeOnly, type MergePassFn } from './merge-pass.ts';
+import { autoPassMergeOnly, checkBaseMergePush, type BaseMergeFn, type MergePassFn } from './merge-pass.ts';
 import { closeEndedCards, closeStaleReadyCards, endedCardPrs } from './ready-upkeep.ts';
 import { labelConflicts, type AddLabel, type RemoveLabel } from './conflict-label.ts';
 import { noopReviewPush, type NoopFn, type NoopReason } from './review-push-noop.ts';
@@ -44,7 +44,7 @@ type Json = Record<string, any>;
 
 export const TASK = 'review-push-watch';
 export { NOTICE_TAIL };
-export const INSTRUCTION = `New commits landed on PRs you are reviewing for Eric. For each PR, review only the changes since prev_sha: read git diff prev_sha..new_sha and check whether your earlier findings on that PR are fixed; do not re-review the whole PR. Only when prev_sha is null (your first look) review the whole PR. When a PR has merge_delta, you passed merge_delta.from and only merges came since, but a merge was hand-resolved: review just those files and hunks. Then refresh your draft review. A comment listed in hidden_comments is hidden from Eric because its code changed: re-raise it at the new lines and head, or mark it addressed (ab review-status <repo>#<pr> <id> addressed --note "fixed at <sha>"). Never write to GitHub without his OK. ${NOTICE_TAIL}`;
+export const INSTRUCTION = `New commits landed on PRs you are reviewing for Eric. For each PR, review only the changes since prev_sha: read git diff prev_sha..new_sha and check whether your earlier findings on that PR are fixed; do not re-review the whole PR. Only when prev_sha is null (your first look) review the whole PR. When a PR has merge_delta, only merges of its base came since merge_delta.from (whatever your verdict there), and a merge differs from the clean merge: review just those files and hunks (do not re-review the PR or the base's changes), keep your earlier findings and verdict unless those hunks change them, and post nothing new when nothing changed. Then refresh your draft review. A comment listed in hidden_comments is hidden from Eric because its code changed: re-raise it at the new lines and head, or mark it addressed (ab review-status <repo>#<pr> <id> addressed --note "fixed at <sha>"). Never write to GitHub without his OK. ${NOTICE_TAIL}`;
 
 export type Gh = (args: string[]) => Promise<string>;
 export type PushPr = { number: number; url: string; title: string; prev_sha: string | null; new_sha: string; hidden_comments?: string[];
@@ -69,6 +69,8 @@ export type PushDeps = { gh?: Gh; hide?: Hide; retire?: Retire; send: PushSend; 
   /** True only when the PR's own edits are known to be the same at prev and new (default: ownEditsSame or ownEditsSameOnBase on the local rows-backend clone). */
   unchangedEdits?: (base: string, prev: string, next: string) => boolean;
   mergePass?: MergePassFn;
+  /** Base-merge-only push since prev, whatever QA's verdict (default: checkBaseMergePush on the local rows-backend clone). */
+  baseMerge?: BaseMergeFn;
   /** Why this push is a no-op for QA, or null to wake (default: noopReviewPush on the local rows-backend clone). */
   noop?: NoopFn;
   /** QA's latest ab call naming the PR (default: telemetry; off under an injected gh unless given). null turns the telemetry check off. */
@@ -155,6 +157,7 @@ const NOOP_WHY: Record<NoopReason, string> = {
   rebase_only: 'rebase or clean base merge only: the PR merged onto the base tip is the same tree as before',
   qa_passed_tree: 'the PR merged onto the base tip is the same tree as a head QA passed',
   non_code: 'only non-code files changed',
+  clean_base_merge: 'only merges of the base since then, each the same tree as its clean merge',
 };
 
 const HELD_WHY: Record<InFlightReason, string> = {
@@ -173,7 +176,7 @@ function noteNoop(db: DatabaseSync, repo: string, repoName: string, p: NoopPr): 
     text: `QA not woken for ${repoName}#${p.number} at ${p.new_sha.slice(0, 7)}${since}: ${NOOP_WHY[p.reason]}${files}.` });
 }
 
-const messageText = (prs: PushPr[]) => `New commits on ${prs.length} PR(s) you are reviewing:\n${prs.map((p) => `- #${p.number} ${p.title} ${p.url} (${p.prev_sha ? `${p.prev_sha.slice(0, 7)}..${p.new_sha.slice(0, 7)}` : `first look at ${p.new_sha.slice(0, 7)}`})`).join('\n')}`;
+const messageText = (prs: PushPr[]) => `New commits on ${prs.length} PR(s) you are reviewing:\n${prs.map((p) => `- #${p.number} ${p.title} ${p.url} (${p.prev_sha ? `${p.prev_sha.slice(0, 7)}..${p.new_sha.slice(0, 7)}` : `first look at ${p.new_sha.slice(0, 7)}`})${p.merge_delta ? ` base merge only: review just merge_delta (${p.merge_delta.files.length} file(s))` : ''}`).join('\n')}`;
 
 /**
  * One pass, then review coverage (src/work-ledger.ts reconcileReviewWork): every open review request to Eric has QA work, a legit wait or a card.
@@ -284,6 +287,17 @@ async function runPushPass(db: DatabaseSync | null, deps: PushDeps): Promise<Pus
       const why = pass?.status === 'recorded' ? { reason: 'qa_recorded' as const, from: c.sha } : (deps.noop ?? noopReviewPush)({ repo: cfg.repo, pr: c.number, base: c.base, prev, head: c.sha });
       if (why) { result.noop.push({ ...entry, ...why }); continue; }
     }
+    // Only merges of the base since the head QA was last handed, whatever QA's verdict there (#1942 FAIL re-reviews after "Merge dev"):
+    // each merge equal to its clean merge is a skip; one that differs in a small set tied to the merge (src/merge-pass.ts LIGHT_EXTRA_MAX)
+    // is a light wake scoped by merge_delta; larger hand edits (#2846 ecdd113), a commit of the PR's own or any doubt stay a full re-review.
+    if (prev && !entry.merge_delta && pass?.status !== 'recorded') {
+      const bm = (deps.baseMerge ?? checkBaseMergePush)({ repo: cfg.repo, pr: c.number, base: c.base, prev, head: c.sha });
+      if (bm.status === 'clean' && !hidden.length) { result.noop.push({ ...entry, reason: 'clean_base_merge', from: bm.from }); continue; }
+      if (bm.status === 'light') {
+        entry.merge_delta = { from: bm.from, files: bm.files, hunks: bm.hunks };
+        note('light', 'base_merge_delta', { repo: cfg.repo, pr: c.number, sha: c.sha, meta: { from: bm.from, merges: bm.merges, files: bm.files.slice(0, 20), conflicted: bm.conflicted.length, extra: bm.extra.slice(0, 20) } });
+      } else if (bm.status === 'full' && bm.step === 'hand_edits') note('full', 'base_merge_hand_edits', { repo: cfg.repo, pr: c.number, sha: c.sha, meta: { from: prev, reason: bm.reason } });
+    }
     if (prev && !entry.merge_delta) {
       try {
         const cmp = JSON.parse(await gh(['api', `repos/${cfg.repo}/compare/${prev}...${c.sha}`]));
@@ -337,7 +351,7 @@ async function runPushPass(db: DatabaseSync | null, deps: PushDeps): Promise<Pus
     // Shadow disposition (src/disposition-log.ts): the pushes this watcher already skipped or held, logged with woke = 0. Never changes them.
     const shadowSkip = (p: PushPr, outcome: string, noop: NoopProof | null) => shadowLegacySkip({ db, task: TASK, bot: 'qa', at, event: 'pr.review_push',
       items: [{ key: `pr:${repoName}/${p.number}`, kind: 'review_push', pr: `${repoName}#${p.number}`, sha: p.new_sha, state: p.new_sha }], extra: { noop, headSha: p.new_sha } }, outcome);
-    for (const p of result.noop) shadowSkip(p, 'noop:' + p.reason, p.reason);
+    for (const p of result.noop) shadowSkip(p, 'noop:' + p.reason, p.reason === 'clean_base_merge' ? 'rebase_only' : p.reason);
     for (const p of result.merged) shadowSkip(p, 'base_merge_only', 'rebase_only');
     for (const p of result.reviewed) shadowSkip(p, 'already_reviewed', null);
     for (const p of result.held.filter((h) => h.held_sha !== h.new_sha)) shadowSkip(p, 'held:' + p.reason, null);

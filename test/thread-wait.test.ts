@@ -24,7 +24,7 @@ const SHA2 = 'b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2';
 
 const c = (n: number, login: string, body: string) => ({ author: { login }, body, url: `${URL}#discussion_r${n}`, createdAt: new Date(T0 + n * MIN).toISOString() });
 const thread = (comments: Json[], path = FILE) => ({ path, line: 40, isResolved: false, comments: { nodes: comments } });
-const review = (n: number, login: string, state: string) => ({ author: { login }, state, body: '', url: `${URL}#pullrequestreview-${n}`, submittedAt: new Date(T0 + n * MIN).toISOString() });
+const review = (n: number, login: string, state: string, body = '') => ({ author: { login }, state, body, url: `${URL}#pullrequestreview-${n}`, submittedAt: new Date(T0 + n * MIN).toISOString() });
 const pr = (threads: Json[], o: { sha?: string; reviews?: Json[] } = {}): Json => ({
   url: URL, headRefOid: o.sha ?? SHA1, baseRefName: 'dev', headRefName: 'ericb/ROWS-1-x',
   reviewThreads: { nodes: threads }, reviews: { nodes: o.reviews ?? [] }, comments: { nodes: [] },
@@ -194,7 +194,8 @@ test('a later non-waiting completion on the item ends the wait', async () => {
 // Engineer closes these comments with `ab say`, not `ab done --outcome waiting` (#2361: activities 4263-4268, 4342/4343, 4402/4403).
 const CALLY_NOTE = c(100, 'cally', "waiting on ethan's ruling.. this still drops the old hours column");
 const SAY_4263 = "Cally repeats her point and says she is waiting on Ethan's ruling. Eric already answered it, and the ROWS-6543 ticket now records his call. No new card until Ethan responds.";
-const CR = (n: number) => review(n, 'cally', 'CHANGES_REQUESTED');
+// With a point of its own in the body: an empty or header-only one is closed by the board before any wait rule (test/review-summary-not-needed.test.ts).
+const CR = (n: number) => review(n, 'cally', 'CHANGES_REQUESTED', 'The rounding in the overtime split still needs a look before this merges.');
 const reviewUrl = (n: number) => `${URL}#pullrequestreview-${n}`;
 
 test('isWaitingCloseText: repeat, status-note, waiting and no-card closes count; fixes and CI notes do not', () => {
