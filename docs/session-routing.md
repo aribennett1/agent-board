@@ -87,6 +87,24 @@ throws. A failure is logged (`session-route: ... sent legacy`) and recorded as t
   event), never retried in a loop.
 - **Late callbacks** route by job id or work item to the session active now (`routeCallback`), never to a retired session id.
 
+## Work claims from `ab brief` (Dec 29 2026 cost audit, proposal 3)
+
+Every fresh run starts from `ab brief <item> --bot <B>`, so the brief is where the board sees a second run of one bot start one item.
+`src/work-claim.ts` records a claim as a job `brief:<conversation>|<run id>|<state>` on the role's task session for the canonical work
+item (`claimSession` anchors it). The job is kept out of `task_sessions.active_jobs`, so routing, rotation and checkpoints read nothing
+new. `<state>` hashes what the brief showed (`seenOf`: head, threads, cards and answers, failing checks, approvals, change requests).
+A claim ends on `ab handoff` by the role on the item, or after `AB_SESSION_RUN_TTL_MIN`.
+
+| Caller | Same bot, live claim by another conversation, same state | Brief | `meta.claim` on the `ab.brief` event |
+|---|---|---|---|
+| this conversation already claimed it, or its `AB_PARENT_INVOCATION_ID` is the claiming run (its delegate) | | normal | `already_mine` |
+| a main session, or a subagent naming a different parent (a separate tree) | yes | first line `ACTIVE RUN: ...`, then the brief | `held_by_other` |
+| a subagent with no parent id (may be the delegate) | yes | normal | `held_by_other_unconfirmed` |
+| anyone, no live claim at this state (or the state changed) | no | normal; this run's claim is recorded | `claimed` |
+
+Nothing is refused, other bots (independent QA) never see the claim, and a state change starts a new claim, so re-evaluation after a
+meaningful change goes ahead. `scripts/cost-audit/cost_metrics.py` reports the outcomes under `duplicates.brief_claims`.
+
 ## The context packet
 
 Deterministic (same input, same bytes): no clock, sorted lists, fixed section order. Only this item's data, from the same read-only

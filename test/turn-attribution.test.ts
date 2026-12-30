@@ -160,6 +160,25 @@ test('delegation: a parent whose subagents made things is administrative / deleg
   assert.equal((db.prepare("SELECT spend_class FROM turn_spend WHERE turn_id = ?").get(parent) as any).spend_class, 'overhead');
 });
 
+test('repeat_same_trigger needs a real nudge: two parentless routine runs or two worker results on one PR are not repeats; two pr-watch wakes are', () => {
+  const pr = (bot: string, sess: string, inv: string, min: number) => ev({ source: 'ab_cli', kind: 'ab.context', outcome: 'ok', bot, session: sess, inv, min, pr: 'rows-backend#45' });
+  const g1 = turn('Grok Bot', 'sand-subagent-g1', '<inv-g1>', 0, 2); pr('Grok Bot', 'sand-subagent-g1', '<inv-g1>', 0.5);
+  const g2 = turn('Grok Bot', 'sand-subagent-g2', '<inv-g2>', 9, 11); pr('Grok Bot', 'sand-subagent-g2', '<inv-g2>', 9.5);
+  ev({ source: 'webhook', kind: 'deliver.claude_code.result', outcome: 'delivered', bot: 'Engineer', min: 99.5 });
+  const w1 = turn('Engineer', '<eng-main>', '<inv-w1>', 100, 101); pr('Engineer', '<eng-main>', '<inv-w1>', 100.5);
+  ev({ source: 'webhook', kind: 'deliver.claude_code.result', outcome: 'delivered', bot: 'Engineer', min: 119.5 });
+  const w2 = turn('Engineer', '<eng-main>', '<inv-w2>', 120, 121); pr('Engineer', '<eng-main>', '<inv-w2>', 120.5);
+  ev({ source: 'flow', kind: 'wake.delivered', outcome: 'delivered', bot: 'QA', min: 199.5, meta: { task: 'pr-watch' } });
+  const p1 = turn('QA', '<qa-main>', '<inv-p1>', 200, 201); pr('QA', '<qa-main>', '<inv-p1>', 200.5);
+  ev({ source: 'flow', kind: 'wake.delivered', outcome: 'delivered', bot: 'QA', min: 219.5, meta: { task: 'pr-watch' } });
+  const p2 = turn('QA', '<qa-main>', '<inv-p2>', 220, 221); pr('QA', '<qa-main>', '<inv-p2>', 220.5);
+  run();
+  assert.equal(row(g2).duplicate_of_turn_id, null, 'parentless routine runs have no nudge identity');
+  assert.equal(row(w2).duplicate_of_turn_id, null, 'each worker result is its own event');
+  assert.deepEqual([row(p2).outcome, row(p2).outcome_basis, row(p2).duplicate_of_turn_id], ['duplicate', 'repeat_same_trigger', p1]);
+  assert.equal(row(g1).outcome, 'investigation'); assert.equal(row(w1).outcome, 'investigation');
+});
+
 test('no delivery: a quick follow-up in the same session is a continuation, else unknown (chat or peer message); subagent completion', () => {
   const a = turn('Engineer', '<eng-main>', '<inv-a>', 100, 101);
   const b = turn('Engineer', '<eng-main>', '<inv-b>', 103, 104);

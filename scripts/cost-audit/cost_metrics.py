@@ -14,7 +14,7 @@ snapshot_recompute.mjs). What it reports (all money in USD):
   context       main-session prompt per step (mean, p90, max), steps over 300K and their spend, compaction drops (>50%), context alerts
   turns         turn spend by role (parent orchestration = main turns that spawned subagents), outcome, spend class, steps
   parentage     subagent turns by parent link: confirmed / correlated / none
-  duplicates    duplicate-outcome turns and spend; duplicate-claim refusals (work.claim events, if any)
+  duplicates    duplicate-outcome turns and spend; brief work-claim outcomes (held_by_other = a second run told); session routes
   discovery     help / rules / schema calls, per bot conversation, after the conversation's first, issuing-step and carried-context spend
   claude_code   Claude Code runs and their own cost estimate (a separate provider, never added to bot spend); bot spend of launching turns
   work          outputs (commits, pushes, QA reviews, videos, plans), completed work items, cost and steps per completed item / output
@@ -126,12 +126,14 @@ def measure(db, since, until, label=None):
 
     # duplicates
     dup = [r for r in rows if r['outcome'] == 'duplicate']
-    claims = q("select coalesce(outcome,''), count(*) from events where kind in ('work.claim','session.route') and occurred_at >= ? and occurred_at < ? group by 1", since, until)
+    claims = q("select json_extract(meta,'$.claim'), count(*) from events where source='ab_cli' and kind='ab.brief' and json_extract(meta,'$.claim') is not null "
+               "and occurred_at >= ? and occurred_at < ? group by 1", since, until)
+    routes = q("select coalesce(outcome,''), count(*) from events where kind='session.route' and occurred_at >= ? and occurred_at < ? group by 1", since, until)
     out['duplicates'] = {
         'turns': len(dup), 'usd': round(sum(r['cost_cents'] for r in dup) / 100, 2),
         'by_kind': dict(Counter(r['outcome_basis'] for r in dup)),
         'overlap_same_target_turns': sum(1 for r in rows if r['overlap_same_target']),
-        'claim_and_route_outcomes': {k: n for k, n in claims},
+        'brief_claims': {k: n for k, n in claims}, 'session_routes': {k: n for k, n in routes},
     }
 
     # discovery

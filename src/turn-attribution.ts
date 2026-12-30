@@ -20,7 +20,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 
-export const RULES_VERSION = 3; // 3: confirmed parentage (parent_invocation_id), delegation outcome basis
+export const RULES_VERSION = 3; // 3: confirmed parentage (parent_invocation_id), delegation outcome basis, repeat_same_trigger only for board wakes / timers
 export const TRIGGER_WINDOW_MS = 60 * 60_000;  // a delivery can start a main-session turn up to 60 min later
 export const TRIGGER_RACE_MS = 60_000;         // or be logged up to 60 s after that turn's first ab call (webhook round trip)
 export const CONTINUATION_MS = 5 * 60_000;     // a main-session turn this soon after the same session's previous turn continues it
@@ -402,7 +402,11 @@ export function computeTurnAttribution(db: DatabaseSync, opts: { since: string; 
       if (a.repeatOf == null && a.del.key && b.t.bot === a.t.bot && b.del.key === a.del.key && b.start < a.start && artifactTotal(a.f) === 0) {
         const ra = byId.get(a.root) ?? a, rb = byId.get(b.root) ?? b;
         const concurrent = b.end > a.start;
-        const sameNudge = a.start - b.start <= REPEAT_MS && !a.t.changed_in_turn && ra.trig.source !== 'human' && ra.trig.mechanism === rb.trig.mechanism;
+        // A repeated nudge needs a nudge: a board wake or timer of the same mechanism. Not a root with no trigger identity (a parentless
+        // routine run, a session continuation, an unknown start) and not a worker result, where each result is its own event (Dec 29:
+        // Grok Bot 8698 "repeated" 8690 on #2745, but they handled two different Claude launches).
+        const nudge = (ra.trig.source === 'webhook' || ra.trig.source === 'scheduler') && !ra.trig.mechanism.startsWith('worker_result:');
+        const sameNudge = nudge && a.start - b.start <= REPEAT_MS && !a.t.changed_in_turn && ra.trig.mechanism === rb.trig.mechanism;
         if (concurrent || sameNudge) { a.repeatOf = b.t.id; a.repeatKind = concurrent ? 'concurrent_same_deliverable' : 'repeat_same_trigger'; }
       }
     }

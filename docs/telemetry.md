@@ -181,7 +181,7 @@ A recompute rewrites only rows whose values changed (`row_sha`), so the hourly e
   cards, Slack drafts, a build that wrote) > `verification` (QA records or findings, review drafts, php-check jobs) > `administrative`
   basis `delegation_productive` (its subagents made or checked something) > `duplicate`
   (artifact-free, and an earlier turn of the same bot from another tree on the same deliverable was running at the same time
-  `concurrent_same_deliverable`, or had the same root trigger mechanism within 60 min with nothing changed `repeat_same_trigger`;
+  `concurrent_same_deliverable`, or had the same root trigger mechanism within 60 min with nothing changed `repeat_same_trigger`, which counts only board wakes and timers (`webhook` / `scheduler` roots other than worker results: each Claude, video or php-check result is its own event, and a parentless routine run or a session continuation has no nudge identity);
   also cards that were identical repeats) > `waiting` (CI waits; a reminder turn that changed nothing) > `investigation` (reads on a
   target, Claude Code runs without changes) > `administrative` (cards, replies, completions, handoffs and other bookkeeping; basis
   `delegation` when it spawned subagents that made nothing; board reads with no target) > `no_op` (help, rules or schema only, or

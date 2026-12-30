@@ -69,16 +69,16 @@
   "subagent_conversations": 180
  },
  "duplicates": {
+  "brief_claims": {},
   "by_kind": {
-   "concurrent_same_deliverable": 3,
-   "repeat_same_trigger": 11
-  },
-  "claim_and_route_outcomes": {
-   "fresh": 3
+   "concurrent_same_deliverable": 3
   },
   "overlap_same_target_turns": 69,
-  "turns": 14,
-  "usd": 15.75
+  "session_routes": {
+   "fresh": 3
+  },
+  "turns": 3,
+  "usd": 4.55
  },
  "label": "baseline Dec 29 2026 ET 00:00-17:51 (attribution rules v3 recompute on a snapshot)",
  "parentage": {
@@ -126,15 +126,15 @@
   "by_outcome": {
    "administrative": {
     "artifacts": 26,
-    "steps": 1675,
-    "turns": 106,
-    "usd": 109.08
+    "steps": 1695,
+    "turns": 110,
+    "usd": 110.69
    },
    "duplicate": {
     "artifacts": 0,
-    "steps": 305,
-    "turns": 14,
-    "usd": 15.75
+    "steps": 64,
+    "turns": 3,
+    "usd": 4.55
    },
    "implementation": {
     "artifacts": 7542,
@@ -144,15 +144,15 @@
    },
    "investigation": {
     "artifacts": 85,
-    "steps": 2455,
-    "turns": 102,
-    "usd": 118.83
+    "steps": 2627,
+    "turns": 106,
+    "usd": 126.08
    },
    "no_op": {
     "artifacts": 0,
-    "steps": 93,
-    "turns": 6,
-    "usd": 6.53
+    "steps": 142,
+    "turns": 9,
+    "usd": 8.88
    },
    "verification": {
     "artifacts": 162,
@@ -196,9 +196,9 @@
   "by_spend_class": {
    "avoidable": {
     "artifacts": 0,
-    "steps": 398,
-    "turns": 20,
-    "usd": 22.29
+    "steps": 206,
+    "turns": 12,
+    "usd": 13.43
    },
    "likely_avoidable": {
     "artifacts": 0,
@@ -208,15 +208,15 @@
    },
    "overhead": {
     "artifacts": 26,
-    "steps": 1675,
-    "turns": 106,
-    "usd": 109.08
+    "steps": 1695,
+    "turns": 110,
+    "usd": 110.69
    },
    "productive": {
     "artifacts": 7789,
-    "steps": 7540,
-    "turns": 249,
-    "usd": 422.57
+    "steps": 7712,
+    "turns": 253,
+    "usd": 429.82
    }
   },
   "main_session_usd": 115.89,

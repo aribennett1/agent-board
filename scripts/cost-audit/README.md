@@ -59,6 +59,7 @@ Ported unchanged in logic; defaults are the audit's windows. `--snap` reads the 
 | `failed_launches.py` | refused Claude launches |
 | `tree_breakdown.py` | roles, triggers, human roots vs inherited |
 | `parent_routing.py` | parent orchestration and its counterfactual |
+| `duplicates.py` | duplicate turns, the turn each repeats, both roots' triggers and session kinds (where a claim would act) |
 | `daily_trends.py` | per-day before/after metrics |
 | `discovery_trend.py` | CLI lookups per main / subagent conversation per day, `--full` share, decoded `help` / `schema` topics, and the command run next after a lookup (Dec 29 finding: per-conversation rise since Dec 26, not a mix shift) |
 | `proposals.py` | the audit's savings arithmetic (P1 to P4) |

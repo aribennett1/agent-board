@@ -2671,9 +2671,23 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
     // Versioned (src/context-reads.ts versionedRead): the same brief again in this session is one line; --since <version> prints only what changed.
     const r = versionedRead(sql(), { key: botMemoKey(bot) + "|" + briefKey(item), what: "ab brief " + itemArg(item) + " --bot " + (/\s/.test(bot) ? JSON.stringify(bot) : bot), text,
       fresh: args.includes("--fresh"), since: flag(args, "--since") ?? null, session: sessionOf(), bot });
+    // Work claim (src/work-claim.ts): another run of this bot already working this item at the same state is named first. Never breaks the brief.
+    let claimed = null, held = null;
+    try {
+      const { noteBriefClaim, claimLine, stateVersion } = await import("../src/work-claim.ts");
+      const { canonicalWorkItem } = await import("../src/session-item.ts");
+      const { routingConfig } = await import("../src/session-route.ts");
+      const workItem = item.kind === "pr" ? item.repo.toLowerCase() + "#" + item.number : canonicalWorkItem("decision:" + item.id, card);
+      if (workItem) {
+        claimed = noteBriefClaim(sql(), { role: bot, workItem, keys: [briefKey(item), ...(facts.pr ? [facts.pr.repo.toLowerCase() + "#" + facts.pr.number] : [])], holder: sessionOf(),
+          run: process.env.CURSOR_REQUEST_ID?.trim() || null, parent: process.env.AB_PARENT_INVOCATION_ID?.trim() || null, state: stateVersion(seenOf(facts)), at: new Date().toISOString(), ttlMs: routingConfig().runTtlMs });
+        held = claimLine(claimed, bot);
+      }
+    } catch { /* claims are advisory */ }
     // Telemetry identity for the subagent started from this brief (subagentEnvLine): outside the versioned text, so it never defeats the one-line repeat.
-    const out = r.out + "\n" + subagentEnvLine(bot, process.env);
-    cliObserve({ meta: { item: briefKey(item), kind: item.kind, read_mode: r.mode, version: r.version }, metrics: { returned_bytes: Buffer.byteLength(out), full_bytes: Buffer.byteLength(text) } });
+    const out = (held ? held + "\n" : "") + r.out + "\n" + subagentEnvLine(bot, process.env);
+    cliObserve({ meta: { item: briefKey(item), kind: item.kind, read_mode: r.mode, version: r.version, ...(claimed ? { claim: claimed.outcome, claim_work_item: claimed.work_item, claim_held_by_at: claimed.held_by?.added_at ?? null } : {}) },
+      metrics: { returned_bytes: Buffer.byteLength(out), full_bytes: Buffer.byteLength(text) } });
     console.log(out);
   }
 } else if (cmd === "brief") {
