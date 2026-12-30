@@ -6,7 +6,8 @@
 //
 // Usage: node scripts/cost-audit/snapshot_recompute.mjs <sinceISO> [untilISO] [--reuse]
 // Env: TELEMETRY_DB (source, default /workspace/agent-board-data/telemetry.db), COST_AUDIT_SCRATCH (default scripts/cost-audit/.scratch),
-// --reuse (or REUSE_SNAPSHOT=1) recomputes an existing snapshot instead of copying again. Then pass --snap to the Python scripts (costlib.connect).
+// --reuse (or REUSE_SNAPSHOT=1) recomputes an existing snapshot instead of copying again. Then the Python scripts read the copy (costlib.connect).
+// Flags of other commands: --snap
 import { DatabaseSync, backup } from 'node:sqlite';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
