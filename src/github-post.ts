@@ -42,6 +42,7 @@ import { cardPr, hydrateRows } from './review-rows.ts';
 import { errText } from './gh.ts';
 import { holdMessage, onPrBranch, resolveFix } from './fix-claim.ts';
 import { threadIds } from './reply-target.ts';
+import { commentIdOf, prcThreadOf } from './comment-ids.ts';
 import { backoffMs, HELD_NEXT_AT, isDue, nextTryAt, postErrorKind, retryAfterHintMs } from './post-retry.ts';
 import { isHeldError, writesOpenFor } from './github-writes.ts';
 import { waitsOnDescription } from './github-held.ts';
@@ -117,7 +118,22 @@ const flatten = (text: string): Json[] => {
   return (Array.isArray(v) ? v.flat() : []).filter((x) => x && typeof x === 'object');
 };
 
-/** Where the card's comment goes: repo (without owner), PR number, and the review comment it replies to (if it is a thread reply). */
+/**
+ * Where the card's comment goes: repo (without owner), PR number, and the review comment it replies to (if it is a thread reply). The thread is
+ * answers_comment.url's `#discussion_r<id>`; when that URL names no comment (or there is no answers_comment), a prc card id
+ * (`engineer-prc-<pr>-<comment>`, `qa-prc-...`, src/comment-ids.ts prcThreadOf) names it, so the reply goes in the thread and never top-level
+ * (#2024 and #2903 replies posted top-level, Dec 30 2026). A URL naming a top-level comment or review keeps the post top-level.
+ * Message approvals (src/message-approval.ts approvedFor) match on card id and text, not on this destination, so the fallback needs no re-approval.
+ *
+ * @example
+ * ```ts
+ * import { destinationOf } from './github-post.ts'
+ * const ref = 'https://github.com/ROWSHR/rows-backend/pull/2845'
+ * assert.deepEqual(destinationOf({ id: 'engineer-prc-2845-5102681160', card_ref: ref }), { repo: 'rows-backend', pr: 2845, replyTo: '5102681160' })
+ * assert.deepEqual(destinationOf({ id: 'x', card_ref: ref }), { repo: 'rows-backend', pr: 2845, replyTo: null })
+ * assert.equal(destinationOf({ id: 'engineer-prc-2845-1', card_ref: ref, answers_comment: { pr: 2845, url: ref + '#discussion_r7' } }).replyTo, '7')
+ * ```
+ */
 export function destinationOf(card: Json): { repo: string; pr: number; replyTo: string | null } | null {
   const a = card.answers_comment ?? {};
   const where = cardPr(card);
@@ -125,7 +141,8 @@ export function destinationOf(card: Json): { repo: string; pr: number; replyTo: 
   const pr = Number.isInteger(Number(a.pr)) && Number(a.pr) > 0 ? Number(a.pr) : where?.pr;
   if (!repo || !pr) return null;
   const reply = /#discussion_r(\d+)/.exec(String(a.url ?? ''))?.[1] ?? null;
-  return { repo, pr, replyTo: reply };
+  const prc = !reply && !commentIdOf(a.url) ? prcThreadOf(card) : null;
+  return { repo, pr, replyTo: reply ?? (prc && prc.pr === pr ? prc.commentId : null) };
 }
 
 /** The destination a message approval is recorded under (src/message-approval.ts): the PR, and the thread when it is a reply. */

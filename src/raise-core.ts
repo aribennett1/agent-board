@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { fixReplyError } from './fix-claim.ts';
 import { cardStale } from './ui-modules.ts';
 import { cardNamesComment, PRC_ID } from './pr-comment-card.ts';
+import { prcThreadOf } from './comment-ids.ts';
 import { clearedByNote, githubDraftOf, isPrCommentPlaceholder, isUndoPassCard, reraise, retireAnswerAsks, sentOut, sentOutReason, TERMINAL_TAIL, UNDO_PASS_YES } from './card-lifecycle.ts';
 import { applyCodeFences } from './code-fences.ts';
 import { contextInBodyError, missingContextError } from './comment-context.ts';
@@ -677,18 +678,31 @@ export function glanceError(g: any, d: any = {}) {
   if (g.done !== undefined && (!Array.isArray(g.done) || g.done.some((x: any) => isBlank(x)))) return "glance.done must be an array of non-blank strings";
   return null;
 }
-export function answersCommentError(c: any) {
+/**
+ * The answers_comment shape error, or null. `d` is the card: an answers_comment whose url is the thread the card's prc id names
+ * (src/comment-ids.ts prcThreadOf, as inferPrcAnswersComment fills it) needs no author or body, since the id already pins the thread.
+ *
+ * @example
+ * ```ts
+ * import { answersCommentError } from './raise-core.ts'
+ * const url = 'https://github.com/ROWSHR/rows-backend/pull/12#discussion_r34'
+ * assert.equal(answersCommentError({ pr: 12, url }, { id: 'engineer-prc-12-34', group: 'rows-backend#12' }), null)
+ * assert.equal(answersCommentError({ pr: 12, url }, { id: 'engineer-x' }), 'answers_comment.author is required')
+ * ```
+ */
+export function answersCommentError(c: any, d?: any) {
   if (!c || typeof c !== "object" || Array.isArray(c)) return "answers_comment must be an object {author, pr, path?, line?, severity?, url, body, resolve?}";
   for (const k of Object.keys(c)) if (!["author", "pr", "repo", "path", "line", "severity", "url", "body", "resolve"].includes(k)) return "answers_comment has unknown key " + k;
   if (c.resolve !== undefined && typeof c.resolve !== "boolean") return "answers_comment.resolve must be true or false (false keeps the thread open when the reply asks the reviewer a question)";
-  if (isBlank(c.author)) return "answers_comment.author is required";
+  const pinned = d != null && typeof c.url === "string" && prcThreadOf(d)?.url === c.url && c.pr === prcThreadOf(d)?.pr;
+  if (!pinned && isBlank(c.author)) return "answers_comment.author is required";
   if (!Number.isInteger(c.pr) || c.pr <= 0) return "answers_comment.pr must be a positive PR number";
   if (c.repo !== undefined && isBlank(c.repo)) return "answers_comment.repo must be non-blank when set";
   if (c.path !== undefined && isBlank(c.path)) return "answers_comment.path must be non-blank when set";
   if (c.line !== undefined && c.line !== null && (!Number.isInteger(c.line) || c.line <= 0)) return "answers_comment.line must be a positive integer or null";
   if (c.severity !== undefined && isBlank(c.severity)) return "answers_comment.severity must be non-blank when set";
   if (typeof c.url !== "string" || !/^https?:\/\//.test(c.url)) return "answers_comment.url must be an http(s) URL";
-  if (isBlank(c.body)) return "answers_comment.body is required (the comment text being answered)";
+  if (!pinned && isBlank(c.body)) return "answers_comment.body is required (the comment text being answered)";
   return null;
 }
 export const RAW_TICKET_RE = /^#{1,3}\s+[A-Z]+-\d+:|^\s*-\s*\*\*Ticket:\*\*|^\s*\*\*Priority:\*\*|^\s*\*\*Labels:\*\*|^\s*#{1,3}\s+Description\b/m;
@@ -807,6 +821,30 @@ function prcAnswersHint(d: any) {
     ",\"path\":\"<file>\",\"line\":<line>,\"url\":\"" + url + "\",\"body\":\"<their comment>\"} and put your reply in options:[{id:\"post\",label:\"Post\",post_text:\"<exact reply>\"}]";
 }
 /**
+ * Fills a missing answers_comment on a prc card that posts to GitHub (post_text, or an option's post_text): {pr, url} of the thread its id
+ * names (src/comment-ids.ts prcThreadOf, the same reading src/github-post.ts destinationOf uses). Returns a refusal when the id names a thread
+ * but the repo is unknown (no card_ref or group for that PR), so the card never posts top-level by mistake (Engineer's #2024 and #2903 replies,
+ * Dec 30 2026). A card naming the comment as a top-level comment or review, a statement, or a card that posts nothing is left alone. Mutates d.
+ *
+ * @example
+ * ```ts
+ * import { inferPrcAnswersComment } from './raise-core.ts'
+ * const d: any = { id: 'engineer-prc-2845-5102681160', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2845', options: [{ id: 'post', label: 'Post', post_text: 'Done.' }] }
+ * assert.equal(inferPrcAnswersComment(d), null)
+ * assert.deepEqual(d.answers_comment, { pr: 2845, url: 'https://github.com/ROWSHR/rows-backend/pull/2845#discussion_r5102681160' })
+ * assert.match(inferPrcAnswersComment({ id: 'qa-prc-12-34', post_text: 'Done.' }), /answers review comment 34 on #12/)
+ * ```
+ */
+export function inferPrcAnswersComment(d: any): string | null {
+  if (d.answers_comment !== undefined || d.kind === 'statement') return null;
+  const posts = d.post_text !== undefined || (Array.isArray(d.options) && d.options.some((o: any) => typeof o?.post_text === 'string'));
+  const t = posts ? prcThreadOf(d) : null;
+  if (!t) return null;
+  if (!t.url) return "a prc card that posts must reply in its thread, and the builder can't tell the repo: set card_ref to the PR or add answers_comment" + prcAnswersHint(d);
+  d.answers_comment = { pr: t.pr, url: t.url };
+  return null;
+}
+/**
  * The GitHub-post field error of a card, or null. Checks answers_comment, post_comments, post_text and already_decided shapes and the
  * per-finding review rules; then a card whose question or options ask to post, reply, approve or 👍 on GitHub must carry answers_comment
  * plus post_text (or post_comments, or an option with post_text). Slack drafts, Planner cards and bot-setup cards with no PR are exempt.
@@ -824,7 +862,7 @@ export function postApprovalError(d: any) {
   // "reply" or "comment" there is not a post ask (planner-rows-6233-ncs-rates refused for post_approval_fields, Dec 15 2026 8:53 AM ET).
   if (raisedByFromId(d.id) === 'Planner') return null;
   if (d.answers_comment !== undefined) {
-    const e = answersCommentError(d.answers_comment);
+    const e = answersCommentError(d.answers_comment, d);
     if (e) return e;
   }
   if (d.post_comments !== undefined) {
@@ -1291,6 +1329,7 @@ export function allRaiseProblems(input: any): [string, string][] {
     if (typeof d.context === 'string') d.context = splitLongParagraphs(d.context);
     if (Array.isArray(d.details)) d.details = splitLongDetails(d.details);
     splitProseFields(d);
+    add("post_approval_fields", inferPrcAnswersComment(d));
     for (const [r, e] of raiseChecks(d)) add(r as string, e);
     if (d.section !== "assistant") { add("no_after", afterError(d.what_happens_after)); add("bad_options", optionsShapeError(d)); }
     const gl = groupLinkError(d); if (gl) add(gl.rule, gl.msg);
@@ -1365,6 +1404,8 @@ export function lintRaise(d: Json, cmd: string, opts: { statement?: boolean } = 
   // A script statement (a placeholder, a notice) is not a decision for Eric: quoted review text may mention a ticket or a timeline word.
   // A PR number given as "1838" or "#1838" is the PR number (Engineer raise refused, Dec 2 2026 10:15 AM ET).
   if (d.answers_comment && typeof d.answers_comment === 'object' && typeof d.answers_comment.pr === 'string' && /^#?\d+$/.test(d.answers_comment.pr.trim())) d.answers_comment.pr = Number(d.answers_comment.pr.trim().replace('#', ''));
+  const prcErr = inferPrcAnswersComment(d);
+  if (prcErr) return refuse('post_approval_fields', prcErr);
   const checks = raiseChecks(d).filter(([rule]) => !(statement && (rule === 'missing_diagram' || rule === 'raw_ticket_text')));
   // Name a missing what_happens_after in the same refusal, so one retry fixes everything (Engineer needed 4 tries, Dec 2 2026 10:15 AM ET).
   const after = statement ? null : afterError(d.what_happens_after);

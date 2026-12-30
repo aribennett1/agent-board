@@ -374,6 +374,16 @@ test('a Post tapped as a review finding on a single-reply card posts the reply i
   assert.equal(e.g.posts().length, 1, 'a second tap does not repost');
 });
 
+test('a prc card with no answers_comment, approved before the fix, posts into its thread under the approval it already has (Dec 30 2026)', async () => {
+  const e = setup({ card: replyCard({ answers_comment: undefined, group: '#2446' }) });
+  approveMessage(open(e.dbPath), { cardId: 'engineer-prc-2446-4907238272', destination: 'github', text: REPLY, at: '2026-12-30T20:00:00.000Z' });
+  assert.equal((await e.sendRaw(reviewAnswer('post'))).status, 200);
+  assert.equal(e.g.posts().length, 1);
+  assert.ok(e.g.posts()[0].args.includes('repos/ROWSHR/rows-backend/pulls/2446/comments/4907238272/replies'), e.g.posts()[0].args.join(' '));
+  assert.ok(!e.g.posts().some((p) => p.args.some((a) => a.includes('/issues/'))), 'nothing top-level');
+  assert.deepEqual(approvals(e.dbPath, 'engineer-prc-2446-4907238272').map((a) => [a.approved_at, a.status]), [['2026-12-30T20:00:00.000Z', 'delivered']]);
+});
+
 test("a Don't post tapped as a review finding on a single-reply card posts nothing and wakes nobody", async () => {
   const e = setup({ card: replyCard() });
   assert.equal((await e.sendRaw(reviewAnswer('skip'))).status, 200);
