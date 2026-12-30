@@ -1113,9 +1113,11 @@ function printOnce(what, text) {
   process.stdout.write(r.out.endsWith("\n") ? r.out : r.out + "\n");
 }
 // --help / -h / "ab help [cmd]" prints the usage from this file's header and exits 0: asking for help is never a refusal (no notice, no wake).
+// The help header (this file's leading // comment block): what ab help prints, and where ab brief takes each command's synopsis from.
+function helpHead() { const head = []; for (const l of fs.readFileSync(new URL(import.meta.url), "utf8").split("\n").slice(1)) { if (!l.startsWith("//")) break; head.push(l.replace(/^\/\/ ?/, "")); } return head; }
 if (cmd === "help" || cmd === "--help" || cmd === "-h" || args.includes("--help") || args.includes("-h")) {
   const want = cmd === "help" || cmd === "--help" || cmd === "-h" ? (args.find((a) => !a.startsWith("-")) ?? "") : cmd;
-  const head = []; for (const l of fs.readFileSync(new URL(import.meta.url), "utf8").split("\n").slice(1)) { if (!l.startsWith("//")) break; head.push(l.replace(/^\/\/ ?/, "")); }
+  const head = helpHead();
   // Short by default (src/short-output.ts): one command's section (from this header, else its ab rules section), else the one-line index; --full prints the whole header.
   const full = args.includes(FULL_FLAG);
   let out = null;
@@ -2662,7 +2664,10 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
       const { qaReviewPrep } = await import("../src/qa-review-prep.ts");
       facts.prep = await qaReviewPrep({ repo_full: facts.pr.repo_full ?? facts.pr.repo, number: facts.pr.number, title: facts.pr.title, branch: facts.pr.branch, base: facts.pr.base, head_sha: facts.pr.head_sha }, { lastHead: facts.since?.seen.head ?? null, handoffs: () => qaHandoffs(sql(), [facts.pr.repo.toLowerCase() + "#" + facts.pr.number]) }).catch((e) => ["REVIEW PREP unavailable: " + String(e?.message ?? e).split("\n")[0]]);
     }
-    const text = renderBrief(facts, { full: args.includes("--full") });
+    // USAGE: each named command's synopsis from the help header (src/short-output.ts helpSynopsis), so the subagent needs no ab help lookup.
+    const { helpSynopsis } = await import("../src/short-output.ts");
+    const head = helpHead();
+    const text = renderBrief(facts, { full: args.includes("--full"), usage: (c) => helpSynopsis(head, c) });
     // Versioned (src/context-reads.ts versionedRead): the same brief again in this session is one line; --since <version> prints only what changed.
     const r = versionedRead(sql(), { key: botMemoKey(bot) + "|" + briefKey(item), what: "ab brief " + itemArg(item) + " --bot " + (/\s/.test(bot) ? JSON.stringify(bot) : bot), text,
       fresh: args.includes("--fresh"), since: flag(args, "--since") ?? null, session: sessionOf(), bot });

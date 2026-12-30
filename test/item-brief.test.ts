@@ -94,6 +94,31 @@ test('ab brief: ends with the SUBAGENT ENV line naming the bot and the calling t
   assert.match(again[1], /AB_PARENT_INVOCATION_ID=req-parent-2$/);
 });
 
+// Cost audit Dec 29 2026 §5: fresh subagents looked up help 3.1 times per conversation (1.0-1.3 before Dec 26), mostly the flags of the
+// commands the brief already names, and followed "--full prints everything" to 15-71 KB outputs. The brief now carries each named
+// command's synopsis from the help header (one source), and the short forms name ab help <cmd> before --full.
+test('ab brief: USAGE gives the synopsis of every command COMMANDS names, from the help header; QA gets qa-record and qa-finding; the block stays small', () => {
+  const db = tmpBoard();
+  const eng = run(db, ['brief', '9001', '--bot', 'Engineer']).stdout;
+  const usage = eng.slice(eng.indexOf('USAGE (flags of the commands above; ab help <cmd> prints one command in full)'));
+  assert.ok(usage.startsWith('USAGE'), 'has a USAGE block');
+  const block = usage.slice(0, usage.indexOf('\n\n'));
+  assert.match(block, /\n  ab handoff <item> --bot <name> --note "what was done, what is left"/);
+  assert.match(block, /\n  ab say --bot <Planner\|QA\|Engineer\|dr eggbot\|Grok Bot> --text "\.\.\."/);
+  assert.match(block, /\n  ab push-card\|ready-push --bot <name> --pr N/);
+  assert.match(block, /\n  ab build <undo-pass\|decision\|review\|slack> --bot <name>/);
+  assert.match(eng, /ab ci-diagnosis ci:widgets\/9001:<check> --verdict code\|not_ours\|flaky/, 'CI is failing on this PR');
+  assert.ok(Buffer.byteLength(block) < 1600, 'the USAGE block is about 1 KB, not a help dump: ' + Buffer.byteLength(block));
+  const qa = run(db, ['brief', '9001', '--bot', 'QA']).stdout;
+  assert.match(qa, /ab qa-record --bot QA --pass\|--fail widgets#9001 a{40}/);
+  assert.match(qa, /ab qa-finding --bot QA < finding\.json/);
+  assert.match(qa, /USAGE[^\n]*\n(?:  [^\n]*\n)*  ab qa-finding --bot QA '<json>'/);
+  assert.doesNotMatch(qa, /ci-diagnosis/, 'not Engineer');
+  const help = run(db, ['help']).stdout;
+  assert.match(help, /^ab commands \(one line each\)\. ab help <cmd> prints one command in full; ab help --full prints all of them \(about 70 KB\)/);
+  assert.match(run(db, ['rules']).stdout, /\(Short form\. ab help <cmd> prints the rules of one command; ab rules --full prints every rule; every later step re-reads/);
+});
+
 test('ab handoff: stores the note with the head sha and the next brief shows it; a note over the cap is refused (exit 2)', () => {
   const db = tmpBoard();
   const ok = run(db, ['handoff', '9001', '--bot', 'Engineer'], 'Capped the width in Widget.php; reply card engineer-prc-9001-1 waits on Eric.\n');

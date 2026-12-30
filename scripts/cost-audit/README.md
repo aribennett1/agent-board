@@ -60,6 +60,7 @@ Ported unchanged in logic; defaults are the audit's windows. `--snap` reads the 
 | `tree_breakdown.py` | roles, triggers, human roots vs inherited |
 | `parent_routing.py` | parent orchestration and its counterfactual |
 | `daily_trends.py` | per-day before/after metrics |
+| `discovery_trend.py` | CLI lookups per main / subagent conversation per day, `--full` share, decoded `help` / `schema` topics, and the command run next after a lookup (Dec 29 finding: per-conversation rise since Dec 26, not a mix shift) |
 | `proposals.py` | the audit's savings arithmetic (P1 to P4) |
 | `my_cost.py` | a Claude Code session's estimated cost from its messages (`--cwd`; needs numpy) |
 | `agents.py` | agent id to name (reads the runtime profiles) |

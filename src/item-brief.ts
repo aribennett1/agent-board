@@ -554,10 +554,12 @@ export function clipText(t: unknown, max: number, pointer?: string): string {
 const short = (sha: string | null | undefined) => (sha ? sha.slice(0, 9) : '?');
 const list = (xs: string[]) => (xs.length ? xs.join(', ') : '-');
 
-/** The commands a bot most likely needs for this item. */
+/** The commands a bot most likely needs for this item (cost audit Dec 29 2026: what fresh subagents looked up next after a help call was
+ * context, build, say, qa-record, reply, qa-finding, push-card and ci-diagnosis, so those are here when the item calls for them). */
 function commandsFor(f: BriefFacts): string[] {
   const arg = itemArg(f.item), b = botArg(f.bot), pr = f.pr;
   const out = [handoffCommand(arg, f.bot) + '   (when done; ' + HANDOFF_MAX + ' chars max)'];
+  out.push('ab say --bot ' + b + ' --text "..." --ref ' + (f.item.kind === 'card' ? f.item.id : arg) + '   (a statement that needs no answer)');
   if (f.item.kind === 'card') out.push('ab context --bot ' + b + ' --card ' + f.item.id + '   (the card in full)', 'ab reply ' + f.item.id + ' "..." --status <working|done|waiting:eric>');
   if (pr) {
     out.push('ab work --pr ' + pr.repo + '#' + pr.number, 'ab decisions --pr ' + pr.number + '   (what Eric already decided)');
@@ -565,9 +567,11 @@ function commandsFor(f: BriefFacts): string[] {
     out.push('gh pr view ' + pr.number + ' --repo ' + (pr.repo_full ?? pr.repo) + ' --comments   (full comment text)');
     if (f.bot === 'Engineer') {
       if (pr.branch) out.push('php-check ' + pr.branch + ' --bot Engineer');
+      if (failingOf(f).length) out.push('ab ci-diagnosis ci:' + pr.repo + '/' + pr.number + ':<check> --verdict code|not_ours|flaky --summary "<one line>" --bot Engineer   (record what a failing check is)');
       out.push('ab push-card --bot Engineer --pr ' + pr.number + ' --worktree <path>', 'ab build decision --bot Engineer --pr ' + pr.number + ' --raise < prose.json');
     }
-    if (f.bot === 'QA' && pr.head_sha) out.push('ab qa-record --bot QA --pass|--fail ' + pr.repo + '#' + pr.number + ' ' + pr.head_sha + ' [--note "..."]');
+    if (f.bot === 'QA' && pr.head_sha) out.push('ab qa-record --bot QA --pass|--fail ' + pr.repo + '#' + pr.number + ' ' + pr.head_sha + ' [--note "..."]',
+      'ab qa-finding --bot QA < finding.json   (one finding event; its fields: ab help qa-finding)');
   }
   return out;
 }
@@ -602,8 +606,36 @@ export function skillsFor(f: BriefFacts): string[] {
 }
 
 /**
+ * The USAGE lines under COMMANDS: for each distinct `ab <cmd>` the COMMANDS section names, in order, its synopsis from `usage` (the help
+ * header line ab help <cmd> starts with), so a fresh subagent has every flag it needs without a lookup. Commands with no synopsis are
+ * left out; no usage function prints nothing.
+ *
+ * @example
+ * ```ts
+ * import { usageLines } from './item-brief.ts'
+ * const usage = (c: string) => ({ handoff: 'ab handoff <item> --bot B --note "..."', say: 'ab say --bot B --text "..."' } as Record<string, string>)[c] ?? null
+ * assert.deepEqual(usageLines(['ab handoff x --bot QA', 'ab say --bot QA --text "..."', 'gh pr view 1', 'ab handoff y', 'ab nope'], usage),
+ *   ['USAGE (flags of the commands above; ab help <cmd> prints one command in full)', '  ab handoff <item> --bot B --note "..."', '  ab say --bot B --text "..."'])
+ * assert.deepEqual(usageLines(['ab handoff x'], undefined), [])
+ * ```
+ */
+export function usageLines(commands: string[], usage: ((cmd: string) => string | null) | undefined): string[] {
+  if (!usage) return [];
+  const seen = new Set<string>(), out: string[] = [];
+  for (const c of commands) {
+    const m = /^ab ([a-z][\w-]*)/.exec(c.trim());
+    if (!m || seen.has(m[1])) continue;
+    seen.add(m[1]);
+    const u = usage(m[1]);
+    if (u) out.push('  ' + u);
+  }
+  return out.length ? ['USAGE (flags of the commands above; ab help <cmd> prints one command in full)', ...out] : [];
+}
+
+/**
  * The brief as text: deterministic for the same facts, at most BRIEF_MAX_CHARS. Starts "BRIEF <item> for <bot>", then "NEXT: <nextOperation>".
- * Threads and cards unchanged since the bot's last handoff (f.since) print as one line each; `full` prints them in full again.
+ * Threads and cards unchanged since the bot's last handoff (f.since) print as one line each; `full` prints them in full again. `usage`
+ * (cmd -> its help synopsis) adds the USAGE block under COMMANDS (usageLines).
  *
  * @example
  * ```ts
@@ -616,7 +648,7 @@ export function skillsFor(f: BriefFacts): string[] {
  * assert.ok(lines.includes('HANDOFF NOTES (newest first)'))
  * ```
  */
-export function renderBrief(f: BriefFacts, o: { full?: boolean } = {}): string {
+export function renderBrief(f: BriefFacts, o: { full?: boolean; usage?: (cmd: string) => string | null } = {}): string {
   const arg = itemArg(f.item), L: string[] = [];
   // Text the bot had at its last handoff prints as one line; ab brief --full prints it all again.
   const had = o.full ? null : f.since?.seen ?? null;
@@ -666,7 +698,10 @@ export function renderBrief(f: BriefFacts, o: { full?: boolean } = {}): string {
   for (const n of f.notes) L.push('  - ' + etStamp(n.at) + ' ' + n.bot + (n.head_sha ? ' at ' + short(n.head_sha) : '') + (n.item !== briefKey(f.item) ? ' (on ' + n.item + ')' : '') + ':', ...n.note.split('\n').map((x) => '    ' + x));
   const skills = skillsFor(f);
   if (skills.length) L.push('', 'SKILLS (load these; any other only when the work turns out to need it): ' + skills.join(', '));
-  L.push('', 'COMMANDS', ...commandsFor(f).map((c) => '  ' + c));
+  const commands = commandsFor(f);
+  L.push('', 'COMMANDS', ...commands.map((c) => '  ' + c));
+  const usage = usageLines(commands, o.usage);
+  if (usage.length) L.push('', ...usage);
   L.push('', ...cardContract());
   if (pr) {
     const head = 'FILES CHANGED (' + (pr.files_count ?? f.files?.length ?? '?') + (pr.additions != null ? ', +' + pr.additions + '/-' + (pr.deletions ?? 0) : '') + ')';
