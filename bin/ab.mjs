@@ -2447,7 +2447,22 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   }
   const u = save(f, f.b); const live = await waitServed((b) => b.updated_at === u);
   log({ op: "reply", key, at, reopened, image: entry.image, video: entry.video, question: entry.question?.id }, { text: entry.text });
-  console.log(JSON.stringify({ ok: true, live, key, at, ...(reopened ? { reopened: true } : {}), replies: all[key].thread.length, image: entry.image, video: entry.video, question: entry.question?.id }));
+  // QA passing a Planner plan Eric approved wakes Engineer, however the plan reached QA (src/plan-qa-pass.ts; ROWS-6972, Dec 29 2026).
+  let engineer;
+  if (replyBot === "QA" && !entry.question) {
+    const { qaPassCheck, routeQaPassToEngineer } = await import("../src/plan-qa-pass.ts");
+    const qc = qaPassCheck(sql(), { bot: replyBot, key, status, text: entry.text });
+    if (qc.route) {
+      const woke = await routeQaPassToEngineer(sql(), qc, { at });
+      engineer = { woken: woke, ticket: qc.ticket };
+      log({ op: "plan_qa_pass", key, ticket: qc.ticket, auth: qc.auth_id, woke });
+      console.error("reply: QA passed the " + qc.ticket + " plan, so Engineer was woken to build it (wake " + (woke ? "delivered" : "not delivered") + "). Do not wake Engineer by hand.");
+    } else if (/^decision:planner-rows-/i.test(key) && /not approved|already woken/.test(qc.why)) {
+      engineer = { woken: false, why: qc.why };
+      console.error("reply: Engineer not woken: " + qc.why);
+    }
+  }
+  console.log(JSON.stringify({ ok: true, live, key, at, ...(reopened ? { reopened: true } : {}), replies: all[key].thread.length, image: entry.image, video: entry.video, question: entry.question?.id, ...(engineer ? { engineer } : {}) }));
   }
 } else if (cmd === "show" || cmd === "thread") {
   const id = args.find((a) => !a.startsWith("--"));
