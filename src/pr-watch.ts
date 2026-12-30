@@ -1111,7 +1111,34 @@ export function syncWatchdog(db: DatabaseSync, now: Date, frozen?: FreezeClock, 
   return true;
 }
 
-/** Runs inside the server; overlapping runs are skipped. Adaptive (nextPrWatchDelay) unless everyMs is given, which means a fixed interval. Returns a stop function. */
+/** Delay before the pass after one the box was frozen during. */
+export const AFTER_FREEZE_MS = 1_000;
+/**
+ * The delay before pr-watch's next pass: AFTER_FREEZE_MS when the box was frozen during the pass that just ended, else normal(). The PRs that
+ * pass read before the freeze were read with stale data (rows-backend#2897, Dec 30 2026: the box was suspended from 12:45 to 1:53 PM ET in the
+ * middle of a pass, the `test` rerun went green meanwhile, and the ledger kept ci_running until a pass after the resume read the PR again).
+ *
+ * @example
+ * ```ts
+ * import { delayAfterPass, freezeClock, AFTER_FREEZE_MS } from './pr-watch.ts'
+ * const t0 = Date.parse('2026-12-30T17:44:42Z')
+ * const calm = freezeClock(t0)
+ * calm.tick(t0 + 5_000)
+ * assert.equal(delayAfterPass(calm, t0, t0 + 10_000, () => 60_000), 60_000)
+ * const slept = freezeClock(t0)
+ * assert.equal(delayAfterPass(slept, t0, t0 + 4_121_693, () => 60_000), AFTER_FREEZE_MS)
+ * ```
+ */
+export function delayAfterPass(clock: FreezeClock, passStartMs: number, nowMs: number, normal: () => number): number {
+  clock.tick(nowMs);
+  return clock.frozenSince(passStartMs) > 0 ? AFTER_FREEZE_MS : normal();
+}
+
+/**
+ * Runs inside the server; overlapping runs are skipped. Adaptive (nextPrWatchDelay) unless everyMs is given, which means a fixed interval; when
+ * adaptive, a pass the box was frozen during is followed at once by another (delayAfterPass). Returns a stop function.
+ * @no-example starts real timers and a poller inside the server; delayAfterPass and nextPrWatchDelay carry the examples
+ */
 export function startPrWatchTimer(db: DatabaseSync, send: PrWatchSend, deps: PrWatchDeps = {}, now: () => Date = () => new Date(), everyMs?: number): () => void {
   const how = everyMs ? `every ${Math.round(everyMs / 60_000)} min` : `adaptive (${PR_WATCH_ACTIVE_MS / 60_000} min with active work, ${PR_WATCH_IDLE_MS / 60_000} min idle, ${PR_WATCH_SLOW_MS / 60_000} min when the rate limit is low)`;
   console.log(`pr-watch timer on: ${how}, reads GitHub only, wakes Engineer on new comments, reviews and failed checks`);
@@ -1119,8 +1146,10 @@ export function startPrWatchTimer(db: DatabaseSync, send: PrWatchSend, deps: PrW
   const clock = freezeClock(now().getTime());
   const beat = setInterval(() => clock.tick(now().getTime()), FREEZE_TICK_MS);
   beat.unref?.();
-  const tick = async () => { const start = now(); try { return await runPrWatch(db, start, send, deps); } finally { syncWatchdog(db, now(), clock, start); } };
-  const stop = everyMs ? startPoller('pr-watch', tick, everyMs) : startAdaptivePoller('pr-watch', tick, () => nextPrWatchDelay(db, now()));
+  let passStart = now().getTime();
+  const tick = async () => { const start = now(); passStart = start.getTime(); try { return await runPrWatch(db, start, send, deps); } finally { syncWatchdog(db, now(), clock, start); } };
+  const next = () => delayAfterPass(clock, passStart, now().getTime(), () => nextPrWatchDelay(db, now()));
+  const stop = everyMs ? startPoller('pr-watch', tick, everyMs) : startAdaptivePoller('pr-watch', tick, next);
   return () => { clearInterval(beat); stop(); };
 }
 

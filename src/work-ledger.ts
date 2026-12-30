@@ -20,9 +20,9 @@ import { boxPauses, type PauseWindow } from './box-pause.ts';
 import { qaReadyCard } from './raise-core.ts';
 import { readyBlockers } from './ready-upkeep.ts';
 import { workflowRun } from './workflow-log.ts';
-import { ciState, CI_HOLD_CAP_MS, classifyFailure, contextsOf, failureFingerprint, knownHang, isActivelyRunning, isCancelled, isPassed, isRunning, runIdOf, supersededCancel } from './ci-checks.ts';
+import { checkNamed, ciState, CI_HOLD_CAP_MS, classifyFailure, contextsOf, failureFingerprint, knownHang, isActivelyRunning, isCancelled, isPassed, isRunning, rerunReplaced, runIdOf, supersededCancel } from './ci-checks.ts';
 import { DEFAULT_BRANCHES } from './my-pr-status.ts';
-import { baseWithTip, isConflicting } from './pr-blockers.ts';
+import { baseWithTip, draftHeld, isConflicting } from './pr-blockers.ts';
 import { errText, ghRun, ghWrite, invalidateGhReads } from './gh.ts';
 import { defaultJobs, JOB_MAX_MS, type Job, type JobRunner } from './work-jobs.ts';
 import { addNotReadyLabel, afterReady, removeNotReadyLabel, requestTierReviewers } from './pr-ready-steps.ts';
@@ -101,7 +101,8 @@ export const MAX_MERGE_BUSY = 3;
 /** After the board marks a draft ready, how long to wait for the review gate's review-tier label before carding it. */
 export const READY_TIER_WAIT_MS = 2 * 3_600_000;
 /** Waits that a script resolves: pr-watch re-reads the PR every pass while one is open. */
-const SCRIPT_WAITS = new Set(['ci_running', 'infra_rerun', 'pint_fix', 'pint_fix_pushed', 'merge_attempt', 'merge_pushed', 'merge_no_conflict', 'merge_busy', 'merge_queued', 'pint_queued', 'review_tier', 'ready_steps']);
+/** ready_due: a draft whose prerequisites all cleared outside a pr-watch pass (settleStaleChecks); the next pass marks it ready. */
+const SCRIPT_WAITS = new Set(['ci_running', 'infra_rerun', 'pint_fix', 'pint_fix_pushed', 'merge_attempt', 'merge_pushed', 'merge_no_conflict', 'merge_busy', 'merge_queued', 'pint_queued', 'review_tier', 'ready_steps', 'ready_due']);
 
 export type WorkItem = {
   id: string; kind: WorkKind; pr: string; sha: string | null; owner: Owner | null; state: WorkState; waiting_on: string | null;
@@ -812,6 +813,106 @@ export function draftPrerequisites(data: Json, qa: { sha: string; verdict: strin
   return out;
 }
 
+/** draftPrerequisites for one PR with the ledger's deps: QA's records, the hold, and verification reuse across base merges (ownEditsSame). */
+function draftPrereqsOf(ref: { repo: string; number: number }, data: Json, deps: Pick<PrWorkDeps, 'qaRecords' | 'heldDraft' | 'sameEdits'>): string[] {
+  return draftPrerequisites(data, (deps.qaRecords ?? (() => []))(`ROWSHR/${ref.repo}`, ref.number), !!deps.heldDraft,
+    (old) => (deps.sameEdits ?? ((b, o, n) => ownEditsSame(b, o, n)))(String(data?.baseRefName ?? ''), old, String(data?.headRefOid ?? '')));
+}
+
+/**
+ * Settles one failed_check / infra_check item that GitHub no longer reports as failing at the head, from the newest attempt of its check
+ * (checkNamed, never a first attempt a rerun replaced): still running is a ci_running wait; passed or gone resolves it, and an infra rerun or
+ * Pint fix the script owned is recorded as verified. reconcilePrWork step 2 and settleStaleChecks (ab gh-refresh) both settle through here.
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { getWork, observeWork, setWork, settleCheckItem } from './work-ledger.ts'
+ * const db = open(':memory:'), sha = 'f'.repeat(40), at = '2026-12-30T18:00:00.000Z'
+ * observeWork(db, { id: 'ci:widgets/9:test', kind: 'infra_check', pr: 'widgets#9', sha, owner: 'script', detail: { check: 'test' } }, at)
+ * const w = setWork(db, 'ci:widgets/9:test', { state: 'waiting', waiting_on: 'ci_running' }, 'check_running', at)!
+ * const job = (conclusion: string | null, job: number) => ({ __typename: 'CheckRun', name: 'test', status: conclusion ? 'COMPLETED' : 'IN_PROGRESS', conclusion, startedAt: `2026-12-30T17:0${job}:00Z`, detailsUrl: `https://github.com/ROWSHR/widgets/actions/runs/7/job/${job}` })
+ * assert.equal(settleCheckItem(db, w, [job('FAILURE', 1), job(null, 2)], sha, at), 'running')
+ * assert.equal(settleCheckItem(db, w, [job('FAILURE', 1), job('SUCCESS', 2)], sha, at), 'resolved')
+ * assert.equal(getWork(db, 'ci:widgets/9:test')!.evidence, 'github: "test" passed at fffffff')
+ * ```
+ */
+export function settleCheckItem(db: DatabaseSync, w: WorkItem, contexts: Json[], sha: string | null, at: string): 'running' | 'resolved' {
+  const d = detailOf(w);
+  const c = checkNamed(contexts, String(d.check ?? ''));
+  if (c && isRunning(c)) { setWork(db, w.id, { state: 'waiting', waiting_on: 'ci_running' }, 'check_running', at); return 'running'; }
+  resolveWork(db, w.id, c && isPassed(c) ? `github: "${d.check}" passed at ${(sha ?? '').slice(0, 7)}` : `github: "${d.check}" is no longer reported at ${(sha ?? '').slice(0, 7)}`, at);
+  if (w.state === 'waiting' && w.waiting_on === 'infra_rerun') automationOp({ op: 'ci_rerun_verified', item: w.id, pr: w.pr, sha, startedAt: Date.parse(d.rerun_at ?? at), outcome: 'ok', ai: false, verified: true });
+  if (d.pint_pushed_sha && w.owner === 'script') automationOp({ op: 'pint_fix_verified', item: w.id, pr: w.pr, sha, startedAt: Date.parse(d.pint_done_at ?? at), outcome: c && isPassed(c) ? 'ok' : 'gone', ai: false, verified: true });
+  return 'resolved';
+}
+
+export type StaleCheckDeps = {
+  /** The same full PR read pr-watch uses (bin/gh-enrich.mjs prDataAsync). */
+  read: (repo: string, n: number) => Promise<Json | null>;
+  /** QA's records of a PR (src/feed.ts qaRecordsOf). */
+  qaRecords: NonNullable<PrWorkDeps['qaRecords']>;
+  /** Eric's hold on a draft (src/pr-blockers.ts draftHeld). */
+  held?: (db: DatabaseSync, data: Json, repo: string, n: number) => boolean;
+  sameEdits?: PrWorkDeps['sameEdits'];
+};
+
+/**
+ * ab gh-refresh's ledger step (Eric via QA, Dec 30 2026, board idea 113): every check item still waiting on its CI (ci_running, infra_rerun)
+ * is re-read from GitHub now instead of on pr-watch's next pass. A check whose newest attempt finished green (or is gone) at the same head
+ * resolves through settleCheckItem, the code pr-watch uses; one still running stays; one failing again, or a new head, is left to pr-watch's
+ * rerun and escalation path. Then the PR's draft item, when it waits on prerequisites at that head, is re-evaluated (draftPrerequisites):
+ * the remaining ones are recorded, and none left is ready_due, a script wait that makes pr-watch's next pass read the PR and mark it ready.
+ * GitHub is only read here; nothing is marked ready, rerun or woken.
+ * Eric's draft rows-backend#2897: QA passed ffa5990 at 12:00 PM ET; the box was suspended from 12:45 to 1:53 PM ET while the `test` rerun
+ * went green, and the `ab gh-refresh` at 1:55 PM changed nothing in the ledger, which still said ci_running / prereq:checks_running.
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { getWork, observeWork, setWork, settleStaleChecks } from './work-ledger.ts'
+ * const db = open(':memory:'), sha = 'f'.repeat(40), at = '2026-12-30T17:32:49.000Z'
+ * observeWork(db, { id: 'ci:widgets/9:test', kind: 'infra_check', pr: 'widgets#9', sha, owner: 'script', detail: { check: 'test' } }, at)
+ * setWork(db, 'ci:widgets/9:test', { state: 'waiting', waiting_on: 'ci_running' }, 'check_running', at)
+ * observeWork(db, { id: 'draft:widgets/9', kind: 'draft', pr: 'widgets#9', sha, owner: 'script' }, at)
+ * setWork(db, 'draft:widgets/9', { state: 'waiting', waiting_on: 'prereq:checks_running' }, 'draft_prerequisites', at)
+ * const job = (conclusion: string, job: number) => ({ __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclusion, startedAt: `2026-12-30T17:0${job}:00Z`, detailsUrl: `https://github.com/ROWSHR/widgets/actions/runs/7/job/${job}` })
+ * const data = { headRefOid: sha, isDraft: true, baseRefName: 'dev', commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [job('FAILURE', 1), job('SUCCESS', 2)] } } } }] } }
+ * return settleStaleChecks(db, new Date('2026-12-30T18:53:31Z'), { read: async () => data, qaRecords: () => [{ sha, verdict: 'approve' }], held: () => false }).then((r) => {
+ *   assert.deepEqual(r.resolved, ['ci:widgets/9:test'])
+ *   assert.deepEqual(r.drafts, [{ id: 'draft:widgets/9', prerequisites: [] }])
+ *   assert.equal(getWork(db, 'draft:widgets/9')!.waiting_on, 'ready_due')
+ * })
+ * ```
+ */
+export async function settleStaleChecks(db: DatabaseSync, now: Date, deps: StaleCheckDeps): Promise<{ prs: string[]; resolved: string[]; running: string[]; drafts: { id: string; prerequisites: string[] }[]; errors: string[] }> {
+  const at = now.toISOString();
+  const out = { prs: [] as string[], resolved: [] as string[], running: [] as string[], drafts: [] as { id: string; prerequisites: string[] }[], errors: [] as string[] };
+  const stale = openWork(db).filter((w) => (w.kind === 'failed_check' || w.kind === 'infra_check') && w.state === 'waiting' && (w.waiting_on === 'ci_running' || w.waiting_on === 'infra_rerun'));
+  for (const [pr, items] of groupBy(stale, (w) => w.pr)) {
+    const [repo, num] = pr.split('#');
+    const n = Number(num);
+    let data: Json | null;
+    try { data = await deps.read(repo, n); } catch (e) { out.errors.push(`${pr}: ${errText(e)}`); continue; }
+    if (!data) { out.errors.push(`${pr}: unreadable`); continue; }
+    out.prs.push(pr);
+    const sha = String(data.headRefOid ?? '') || null;
+    const contexts = contextsOf(data);
+    const failing = new Set(ciState(data).failed.map((f) => f.name));
+    for (const w of items) {
+      if (!sha || w.sha !== sha || failing.has(String(detailOf(w).check ?? ''))) continue;
+      (settleCheckItem(db, w, contexts, sha, at) === 'running' ? out.running : out.resolved).push(w.id);
+    }
+    const draft = getWork(db, `draft:${repo}/${n}`);
+    if (!data.isDraft || !draft || draft.state === 'resolved' || draft.sha !== sha || !String(draft.waiting_on ?? '').startsWith('prereq:')) continue;
+    const prereq = draftPrereqsOf({ repo, number: n }, data, { qaRecords: deps.qaRecords, sameEdits: deps.sameEdits, heldDraft: (deps.held ?? draftHeld)(db, data, repo, n) });
+    setWork(db, draft.id, { state: 'waiting', waiting_on: prereq.length ? `prereq:${prereq.join(',')}` : 'ready_due', detail: JSON.stringify({ ...detailOf(draft), prerequisites: prereq }) },
+      prereq.length ? 'draft_prerequisites' : 'draft_ready_due', at);
+    out.drafts.push({ id: draft.id, prerequisites: prereq });
+  }
+  return out;
+}
+
 const LABEL_RETRY_MS = 30 * 60_000;
 /**
  * Puts "Not Ready For Tests 🚧" on a PR not based on dev, or lifts it from one based on dev (src/not-ready.ts handsOffReason). While GitHub writes are paused
@@ -919,6 +1020,8 @@ function recordSupersededCancels(db: DatabaseSync, ref: { repo: string; number: 
  * A conflict on Eric's own PR first runs the dev-merge-loop.sh --merge-one probe, which never pushes a clean merge (Eric, Dec 29 2026 5:11 PM ET):
  * exit 10 dispatches Engineer with --resolve; exit 11 (no conflict, nothing pushed) leaves the item script-owned, waiting on merge_no_conflict,
  * not dispatched and not retried at that head, until GitHub stops showing the conflict.
+ * Checks are read at their newest attempt (src/ci-checks.ts latestAttempts): a rerun's first attempt that failed or was cancelled is no failure,
+ * and a check item no longer failing settles through settleCheckItem, the same code ab gh-refresh uses (settleStaleChecks, board idea 113).
  *
  * @example
  * ```ts
@@ -965,7 +1068,7 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
   const ci = ciState(data);
   const contexts = contextsOf(data);
   ciChecks(pr, sha, contexts); // flow telemetry: ci_begins / ci_completes once per check and sha; never throws
-  const byName = (name: string) => contexts.find((c) => (c?.__typename === 'StatusContext' ? c.context : c?.name) === name);
+  const byName = (name: string) => checkNamed(contexts, name); // the newest attempt: a rerun's, not the first one that failed
   const present = new Set<string>();
   applyEscalationAnswers(db, at);
   const ds = boardDecisions(db);
@@ -1214,8 +1317,7 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
   if (data?.isDraft) {
     const id = `draft:${ref.repo}/${ref.number}`;
     present.add(id);
-    const prereq = draftPrerequisites(data, (deps.qaRecords ?? (() => []))(`ROWSHR/${ref.repo}`, ref.number), !!deps.heldDraft,
-      (old) => (deps.sameEdits ?? ((b, o, n) => ownEditsSame(b, o, n)))(String(data?.baseRefName ?? ''), old, String(data?.headRefOid ?? '')));
+    const prereq = draftPrereqsOf(ref, data, deps);
     observeWork(db, { id, kind: 'draft', pr, sha, owner: 'script', detail: { label: 'draft', prerequisites: prereq } }, at);
     if (prereq.length) { setWork(db, id, { state: 'waiting', waiting_on: `prereq:${prereq.join(',')}` }, 'draft_prerequisites', at); out.waiting.push(id); }
     else if (!quiet && deps.own) {
@@ -1265,7 +1367,8 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
   if (deps.ericPr === true && !quiet) {
     const started = (x: Json) => Date.parse(x?.startedAt ?? '') || 0;
     for (const c of contexts) {
-      if (!isCancelled(c) || !supersededCancel(c, contexts)) continue;
+      // A cancelled attempt that a rerun of its own run replaced is not the run's result any more (rerunReplaced): rerunning that run again is wasted CI.
+      if (!isCancelled(c) || !supersededCancel(c, contexts) || rerunReplaced(c, contexts)) continue;
       const twinPassed = contexts.some((o) => o !== c && o?.__typename === 'CheckRun' && o.name === c.name && started(o) > started(c) && isPassed(o));
       const runId = runIdOf(String(c.detailsUrl ?? ''));
       if (!twinPassed || !runId) continue;
@@ -1290,11 +1393,7 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
     if (present.has(w.id) || w.kind === 'review_request' || w.kind === 'ready_setup') continue;
     const d = detailOf(w);
     if (w.kind === 'failed_check' || w.kind === 'infra_check') {
-      const c = byName(d.check);
-      if (c && isRunning(c)) { setWork(db, w.id, { state: 'waiting', waiting_on: 'ci_running' }, 'check_running', at); continue; }
-      resolveWork(db, w.id, c && isPassed(c) ? `github: "${d.check}" passed at ${(sha ?? '').slice(0, 7)}` : `github: "${d.check}" is no longer reported at ${(sha ?? '').slice(0, 7)}`, at);
-      if (w.state === 'waiting' && w.waiting_on === 'infra_rerun') automationOp({ op: 'ci_rerun_verified', item: w.id, pr, sha, startedAt: Date.parse(d.rerun_at ?? at), outcome: 'ok', ai: false, verified: true });
-      if (d.pint_pushed_sha && w.owner === 'script') automationOp({ op: 'pint_fix_verified', item: w.id, pr, sha, startedAt: Date.parse(d.pint_done_at ?? at), outcome: c && isPassed(c) ? 'ok' : 'gone', ai: false, verified: true });
+      if (settleCheckItem(db, w, contexts, sha, at) === 'running') continue;
     } else if (w.kind === 'conflict' || w.kind === 'base_behind') {
       // UNKNOWN is GitHub not done computing: no change, so the item neither resolves nor re-opens (and re-dispatches) on the next CONFLICTING.
       const contained = data?.baseRef?.compare?.behindBy === 0;

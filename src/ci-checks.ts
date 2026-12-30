@@ -45,13 +45,6 @@ export const isFailed = (c: Json): boolean => (c?.__typename === 'StatusContext'
 export const isCancelled = (c: Json): boolean => c?.__typename === 'CheckRun' && c.status === 'COMPLETED' && c.conclusion === 'CANCELLED';
 
 /**
- * The checks at the head that count as failed. contextsOf reads only the head commit, so a run a newer push cancelled is never here.
- * A CANCELLED check is a fail-fast sibling while a real failure exists at the head (left out: the real one is the item); with none it is
- * a failure of its own (a job that hit its timeout-minutes, a runner cancel), which classifyFailure calls infra and the ledger reruns.
- * rows-backend#2361 (Eric, Engineer chat t768u, Dec 13 2026 11:23 AM ET: "We should be dealing with canceled tests"): Flaky Test Check
- * (Run 8) hit the 30-minute timeout and ended CANCELLED next to 14 green checks; leaving CANCELLED out stuck the PR in checks_missing.
- */
-/**
  * A CANCELLED check replaced by a newer run of the same check on the same head, where that newer run passed or is still running, is not a
  * failure (rows-backend#2122, Dec 15 2026: job 152628643794 `test` was cancelled about 4 minutes in, a newer run passed `test` at e295ef7,
  * and the board still filed it as infra_check waiting on infra_escalation).
@@ -63,14 +56,96 @@ export function supersededCancel(c: Json, cs: Json[]): boolean {
     && (isPassed(o) || (o.status !== 'COMPLETED')));
 }
 
-export function failedAtHead(cs: Json[]): Json[] {
+/**
+ * A check run that a rerun replaced: another attempt of the same check in the same Actions run (same run id in detailsUrl; a rerun keeps the run
+ * id and gives the job a new id) started later. GitHub's rollup can list both attempts, and only the newest one counts, never the first. Two
+ * same-named checks from different runs (two workflows, or a newer push) are left alone; supersededCancel covers a newer run.
+ * Eric's draft rows-backend#2897 (Dec 30 2026, board idea 113): `test` timed out, the board reran run 52795815844, and the rerun passed.
+ *
+ * @example
+ * ```ts
+ * import { failedAtHead, latestAttempts, rerunReplaced } from './ci-checks.ts'
+ * const job = (conclusion: string | null, job: number, startedAt: string) => ({ __typename: 'CheckRun', name: 'test', status: conclusion ? 'COMPLETED' : 'IN_PROGRESS', conclusion, startedAt, detailsUrl: `https://github.com/ROWSHR/rows-backend/actions/runs/52795815844/job/${job}` })
+ * const first = job('FAILURE', 1, '2026-12-30T17:00:00Z'), rerun = job('SUCCESS', 2, '2026-12-30T17:29:40Z')
+ * assert.equal(rerunReplaced(first, [first, rerun]), true)
+ * assert.deepEqual(latestAttempts([first, rerun]), [rerun])
+ * assert.equal(failedAtHead([first, rerun]).length, 0)
+ * const other = { ...first, detailsUrl: 'https://github.com/ROWSHR/rows-backend/actions/runs/1/job/3' }
+ * assert.equal(rerunReplaced(other, [other, rerun]), false)
+ * ```
+ */
+export function rerunReplaced(c: Json, cs: Json[]): boolean {
+  if (c?.__typename !== 'CheckRun') return false;
+  const run = runIdOf(String(c.detailsUrl ?? ''));
+  if (!run) return false;
+  const started = (x: Json) => Date.parse(x?.startedAt ?? '') || 0;
+  return cs.some((o) => o !== c && o?.__typename === 'CheckRun' && nameOf(o) === nameOf(c) && runIdOf(String(o.detailsUrl ?? '')) === run && started(o) > started(c));
+}
+/**
+ * The checks at the head without the attempts a rerun replaced (rerunReplaced): each check's newest attempt.
+ *
+ * @example
+ * ```ts
+ * import { latestAttempts } from './ci-checks.ts'
+ * const job = (name: string, conclusion: string, run: number, job: number) => ({ __typename: 'CheckRun', name, status: 'COMPLETED', conclusion, startedAt: `2026-12-30T17:0${job}:00Z`, detailsUrl: `https://github.com/ROWSHR/rows-backend/actions/runs/${run}/job/${job}` })
+ * const cs = [job('test', 'CANCELLED', 7, 1), job('lint', 'SUCCESS', 8, 2), job('test', 'SUCCESS', 7, 3)]
+ * assert.deepEqual(latestAttempts(cs).map((c) => c.name + ':' + c.conclusion), ['lint:SUCCESS', 'test:SUCCESS'])
+ * ```
+ */
+export const latestAttempts = (cs: Json[]): Json[] => cs.filter((c) => !rerunReplaced(c, cs));
+/**
+ * The newest attempt of one check at the head (a CheckRun name or a StatusContext context), or undefined when it is not reported.
+ *
+ * @example
+ * ```ts
+ * import { checkNamed } from './ci-checks.ts'
+ * const url = (job: number) => `https://github.com/ROWSHR/rows-backend/actions/runs/52795815844/job/${job}`
+ * const cs = [{ __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclusion: 'FAILURE', startedAt: '2026-12-30T17:00:00Z', detailsUrl: url(1) },
+ *   { __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclusion: 'SUCCESS', startedAt: '2026-12-30T17:29:40Z', detailsUrl: url(2) }]
+ * assert.equal(checkNamed(cs, 'test')?.conclusion, 'SUCCESS')
+ * assert.equal(checkNamed(cs, 'lint'), undefined)
+ * ```
+ */
+export const checkNamed = (cs: Json[], name: string): Json | undefined => latestAttempts(cs).find((c) => nameOf(c) === name);
+
+/**
+ * The checks at the head that count as failed. contextsOf reads only the head commit, so a run a newer push cancelled is never here.
+ * A CANCELLED check is a fail-fast sibling while a real failure exists at the head (left out: the real one is the item); with none it is
+ * a failure of its own (a job that hit its timeout-minutes, a runner cancel), which classifyFailure calls infra and the ledger reruns.
+ * rows-backend#2361 (Eric, Engineer chat t768u, Dec 13 2026 11:23 AM ET: "We should be dealing with canceled tests"): Flaky Test Check
+ * (Run 8) hit the 30-minute timeout and ended CANCELLED next to 14 green checks; leaving CANCELLED out stuck the PR in checks_missing.
+ * Only each check's newest attempt is read (latestAttempts): a first attempt that failed before its rerun passed is no failure.
+ *
+ * @example
+ * ```ts
+ * import { failedAtHead } from './ci-checks.ts'
+ * const run = (name: string, conclusion: string, job: number) => ({ __typename: 'CheckRun', name, status: 'COMPLETED', conclusion, startedAt: `2026-12-30T17:0${job}:00Z`, detailsUrl: `https://github.com/ROWSHR/rows-backend/actions/runs/7/job/${job}` })
+ * assert.deepEqual(failedAtHead([run('test', 'FAILURE', 1), run('lint', 'CANCELLED', 2)]).map((c) => c.name), ['test'])
+ * assert.deepEqual(failedAtHead([run('lint', 'CANCELLED', 2)]).map((c) => c.name), ['lint'])
+ * assert.deepEqual(failedAtHead([run('test', 'FAILURE', 1), run('test', 'SUCCESS', 3)]), [])
+ * ```
+ */
+export function failedAtHead(all: Json[]): Json[] {
+  const cs = latestAttempts(all);
   const real = cs.filter(isFailed);
   return real.length ? real : cs.filter((c) => isCancelled(c) && !supersededCancel(c, cs));
 }
 
-/** The CI picture at the head: every check that is not a human gate. */
+/**
+ * The CI picture at the head: every check that is not a human gate, each at its newest attempt (latestAttempts).
+ *
+ * @example
+ * ```ts
+ * import { ciState } from './ci-checks.ts'
+ * const run = (conclusion: string | null, job: number) => ({ __typename: 'CheckRun', name: 'test', status: conclusion ? 'COMPLETED' : 'IN_PROGRESS', conclusion, startedAt: `2026-12-30T17:0${job}:00Z`, detailsUrl: `https://github.com/ROWSHR/rows-backend/actions/runs/7/job/${job}` })
+ * const data = (...nodes: object[]) => ({ commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes } } } }] } })
+ * assert.deepEqual(ciState(data(run('FAILURE', 1), run(null, 2))).running, ['test'])
+ * assert.equal(ciState(data(run('FAILURE', 1), run(null, 2))).failed.length, 0)
+ * assert.equal(ciState(data(run('FAILURE', 1), run('SUCCESS', 2))).green, true)
+ * ```
+ */
 export function ciState(data: Json, gates = HUMAN_GATES()): { failed: { name: string; conclusion: string; url: string }[]; running: string[]; /** running without the queued ones: the checks that can hold a failure (isActivelyRunning) */ active: string[]; queuedOnly: boolean; green: boolean; total: number } {
-  const cs = contextsOf(data).filter((c) => !isHumanGate(c, gates));
+  const cs = latestAttempts(contextsOf(data).filter((c) => !isHumanGate(c, gates)));
   const failed = failedAtHead(cs).map((c) => ({ name: nameOf(c), conclusion: String(c.conclusion ?? c.state ?? ''), url: String(c.detailsUrl ?? c.targetUrl ?? '') }));
   const running = cs.filter(isRunning).map(nameOf);
   const queuedOnly = running.length > 0 && cs.filter(isRunning).every(isQueued);

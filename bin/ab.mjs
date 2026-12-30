@@ -245,8 +245,12 @@
 //   ab gh-refresh                                   the whole GitHub refresh through gh (read-only on GitHub): CI failure reports and change-request
 //                                                      facts on My PRs, Ready to approve on others' PRs that ask for Eric's review, and posted review comments
 //                                                      deleted on GitHub (marked skipped). Writes the results on the board.
-//                                                      -> {"ok","live","needs_brief","approvals","ci","changes","comments","errors"}; needs_brief lists My PRs
-//                                                      whose change requests have no up-to-date plain-words brief. Exit 2 when gh is off (AB_NO_GH or AB_NO_SERVER).
+//                                                      Also re-reads every work-ledger check item still waiting on CI (ci_running, infra_rerun): one
+//                                                      whose newest attempt is green at the same head resolves, and its draft's prerequisites are
+//                                                      re-evaluated (none left: ready_due, so pr-watch's next pass marks it ready). src/work-ledger.ts settleStaleChecks.
+//                                                      -> {"ok","live","needs_brief","approvals","ci","changes","comments","errors","work"}; needs_brief lists My PRs
+//                                                      whose change requests have no up-to-date plain-words brief. work is {"prs","resolved","running","drafts","errors"}.
+//                                                      Exit 2 when gh is off (AB_NO_GH or AB_NO_SERVER).
 //   ab review-status <repo>#<pr> <comment-id> <pending|posted|skipped> [--url <posted comment>] [--note "why"]
 //                                                      [--answer-to-question "text"] [--body "revised will-post text"] [--context "text"]
 //                                                      --body follows the reviews rule above; --context replaces the board-only story.
@@ -2024,9 +2028,17 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   let mo = { carried: [], duplicates: [] };
   try { mo = carryMergeOnly(f.b, sql()); } catch { /* git unreadable: nothing carried */ }
   const u = save(f, f.b); const live = await waitServed((b) => b.updated_at === u);
-  log({ op: "gh-refresh", ci: gh.ci.length, changes: gh.changes.length, errors: gh.errors.length });
+  unlock();
+  // Check items still waiting on CI: a rerun that went green since pr-watch's last pass clears now, and its draft is re-evaluated (board idea 113).
+  const { settleStaleChecks } = await import("../src/work-ledger.ts");
+  const { prDataAsync } = await import("./gh-enrich.mjs");
+  const { qaRecordsOf } = await import("../src/feed.ts");
+  let work;
+  try { work = await settleStaleChecks(sql(), new Date(), { read: (repo, n) => prDataAsync(repo, n, "ROWSHR"), qaRecords: qaRecordsOf }); }
+  catch (e) { work = { prs: [], resolved: [], running: [], drafts: [], errors: [String(e?.message ?? e).split("\n")[0].slice(0, 200)] }; }
+  log({ op: "gh-refresh", ci: gh.ci.length, changes: gh.changes.length, errors: gh.errors.length, work_resolved: work.resolved, work_drafts: work.drafts });
   if (mo.carried.length || mo.duplicates.length) log({ op: "merge-only-carry", by: "script", source: "gh-refresh", carried: mo.carried.map((c) => c.id), carried_to: mo.carried.map((c) => c.id + "@" + String(c.to).slice(0, 9)), duplicates: mo.duplicates });
-  console.log(JSON.stringify({ ok: true, live, ...gh }));
+  console.log(JSON.stringify({ ok: true, live, ...gh, work }));
 } else if (cmd === "review-status") {
   // ab review-status <repo>#<pr> <comment-id> <pending|posted|skipped> [--url <posted comment>] [--note "why"]
   //   [--answer-to-question "text"] [--body "revised will-post text"]
