@@ -19,7 +19,7 @@ snapshot_recompute.mjs). What it reports (all money in USD):
   claude_code   Claude Code runs and their own cost estimate (a separate provider, never added to bot spend); bot spend of launching turns
   work          outputs (commits, pushes, QA reviews, videos, plans), completed work items, cost and steps per completed item / output
   unattributed  spend no turn carries (window_split): no bot identity, unassigned bot-session steps
-  pilot         Phase 2 dispatcher runs (claude_dispatch events) if any
+  pilot         Phase 2 Claude dispatch pilot (claude_dispatch.pilot events, AB_CLAUDE_DISPATCH): launches by outcome, their Claude runs, cost, commits
 """
 import json
 import os
@@ -199,8 +199,16 @@ def measure(db, since, until, label=None):
     out['unattributed']['share_not_in_a_turn'] = round(sum(v[1] for k, v in split.items() if k in ('no_ab_conversation', 'session_unassigned')) / max(usd * 100, 1e-9), 3) if usd else 0
 
     # Phase 2 pilot (deterministic Claude dispatch, docs/cost-opt-2026-12-29.md)
-    pilot = q("select coalesce(outcome,''), count(*), sum(coalesce(json_extract(metrics,'$.cost_usd'),0)) from events where kind = 'claude_dispatch.pilot' and occurred_at >= ? and occurred_at < ? group by 1", since, until)
-    out['pilot'] = {k: {'events': n, 'claude_usd': round(c, 2)} for k, n, c in pilot}
+    pilot = q("select coalesce(outcome,''), json_extract(meta,'$.launch_id') from events where kind = 'claude_dispatch.pilot' and occurred_at >= ? and occurred_at < ?", since, until)
+    runs = {lid: (o, c, cm) for lid, o, c, cm in q("select json_extract(meta,'$.launch_id'), outcome, coalesce(json_extract(metrics,'$.cost_usd'),0), coalesce(json_extract(meta,'$.child_commits'),0) "
+                                                    "from events where kind='claude_code.run' and occurred_at >= ?", since)}
+    by = defaultdict(lambda: {'launches': 0, 'claude_runs_seen': 0, 'claude_usd': 0.0, 'commits': 0})
+    for outcome, lid in pilot:
+        b = by[outcome]
+        b['launches'] += 1
+        if lid in runs:
+            b['claude_runs_seen'] += 1; b['claude_usd'] = round(b['claude_usd'] + (runs[lid][1] or 0), 2); b['commits'] += int(runs[lid][2] or 0)
+    out['pilot'] = dict(by)
     return out
 
 

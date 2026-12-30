@@ -60,6 +60,8 @@ Ported unchanged in logic; defaults are the audit's windows. `--snap` reads the 
 | `tree_breakdown.py` | roles, triggers, human roots vs inherited |
 | `parent_routing.py` | parent orchestration and its counterfactual |
 | `duplicates.py` | duplicate turns, the turn each repeats, both roots' triggers and session kinds (where a claim would act) |
+| `claude_orchestration.py` | Grok cost of turns that launched Claude Code, by bot and root trigger, against Claude's own estimate (Phase 2 selection) |
+| `claude_runs.py` | Claude launches by launcher, `--then` follow-up and task kind (from the run records), joined to the launching turn's Grok cost |
 | `daily_trends.py` | per-day before/after metrics |
 | `discovery_trend.py` | CLI lookups per main / subagent conversation per day, `--full` share, decoded `help` / `schema` topics, and the command run next after a lookup (Dec 29 finding: per-conversation rise since Dec 26, not a mix shift) |
 | `proposals.py` | the audit's savings arithmetic (P1 to P4) |

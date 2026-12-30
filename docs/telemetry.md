@@ -127,6 +127,15 @@ steps of each bot's main conversation (agent UUID) ingested since its cursor (`f
 - State per conversation (level, last step, peak) and the cursor are in `collector_state` endpoint `context_guard`. The first pass
   looks back 2 h. Event uids come from the conversation and step time, so a re-run never doubles a row.
 
+## Claude dispatch pilot (`claude_dispatch.pilot`; Dec 29 2026 cost audit, Phase 2)
+
+With `AB_CLAUDE_DISPATCH=on` (off by default), the work ledger's dispatch step hands Engineer's eligible failed checks (code failure, category
+phpstan / coverage / test, first dispatch at the head, Eric's own branch naming a ROWS ticket, a clean worktree on it) straight to
+`claude-launch --then standing-push:<kind>` (`src/claude-dispatch.ts`). One `automation` event per attempt, kind `claude_dispatch.pilot`:
+`outcome` started | queued | refused | error, `correlation_id` = the work item, `meta.launch_id` (joins `claude_code.run`), `kind`,
+`category`, `check`, `reason`, `exit`; plus `op.claude_dispatch` (automationOp) for each launched item. A refusal or error wakes Engineer in
+the same pass. `scripts/cost-audit/cost_metrics.py` reports it under `pilot`.
+
 ## Billing-counter reconciliation (provider_billing_deltas, schema v11)
 
 Three things are stored apart: billing-counter snapshots (`provider_period_usage`), individual usage records
