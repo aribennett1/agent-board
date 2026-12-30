@@ -71,15 +71,18 @@ export function eligible(p: Json, bot: string | null | undefined, cfg: RoutingCo
 }
 
 /**
- * The one instruction line a fresh-routed payload carries.
+ * The one instruction line a fresh-routed payload carries. This run already is the fresh, item-scoped session the bot rules ask for, so it
+ * does the work itself: cost audit Dec 29 2026, every Planner routed run (8618, and the ROWS-6704 runs) started a second fresh subagent
+ * from its brief and waited for it (8619: $9.80, 164 steps, 10 help lookups, against $2.05 for the run), a second cold start for one event.
  * @example
  * ```ts
  * import { sessionInstruction } from './session-route.ts'
  * assert.match(sessionInstruction('decision:planner-a', 'Planner'), /ab handoff planner-a --bot Planner/)
+ * assert.match(sessionInstruction('decision:planner-a', 'Planner'), /This run is already the fresh session for this item: do the work here; do not start another subagent for it\./)
  * ```
  */
 export function sessionInstruction(workItem: string, role: string): string {
-  return `Session routing: do this one event from context_packet in this run, for ${workItem} only. Do not WakeParent for it. When done, leave \`ab handoff ${itemArgOf(workItem)} --bot ${/^[\w-]+$/.test(role) ? role : JSON.stringify(role)}\`. Fetch more (ab brief / ab context) only as needed.`;
+  return `Session routing: do this one event from context_packet in this run, for ${workItem} only. This run is already the fresh session for this item: do the work here; do not start another subagent for it. Do not WakeParent for it. When done, leave \`ab handoff ${itemArgOf(workItem)} --bot ${/^[\w-]+$/.test(role) ? role : JSON.stringify(role)}\`. Fetch more (ab brief / ab context) only as needed.`;
 }
 
 export type RouteDeps = {

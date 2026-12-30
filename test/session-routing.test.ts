@@ -114,7 +114,7 @@ test('fresh: Planner\'s bot.rewake gets session_route, session, an item-scoped p
   for (const [k, v] of Object.entries(legacy)) assert.deepEqual(body[k], v, 'legacy field ' + k);
   assert.equal(body.session_route, 'fresh');
   assert.deepEqual(body.session, { scope: 'Planner|decision:' + PLAN.id + '|g1', generation: 1 });
-  assert.match(body.session_instruction, /^Session routing: do this one event from context_packet in this run, for decision:planner-rows-77-plan only\. Do not WakeParent for it\. When done, leave `ab handoff planner-rows-77-plan --bot Planner`\./);
+  assert.match(body.session_instruction, /^Session routing: do this one event from context_packet in this run, for decision:planner-rows-77-plan only\. This run is already the fresh session for this item: do the work here; do not start another subagent for it\. Do not WakeParent for it\. When done, leave `ab handoff planner-rows-77-plan --bot Planner`\./);
   assert.match(body.context_packet, /^CONTEXT PACKET v1 for Planner: decision:planner-rows-77-plan/);
   assert.match(body.context_packet, /ticket: ROWS-77/);
   assert.doesNotMatch(body.context_packet, /SHOULD NEVER LEAK|OTHER ITEM NOTE|planner-rows-99|planner-secret/);
