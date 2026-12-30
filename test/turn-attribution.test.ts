@@ -29,10 +29,10 @@ function turn(bot: string, session: string, inv: string, startMin: number, endMi
   ev({ source: 'ab_cli', kind: 'turn.started', bot, session, inv, min: startMin, outcome: o.legacy ?? 'unprompted', uid: `turn:${bot}:${inv}` });
   return id;
 }
-function ev(e: { source: string; kind: string; min: number; bot?: string | null; session?: string | null; inv?: string | null; outcome?: string | null; pr?: string | null; ticket?: string | null; meta?: object; metrics?: object; uid?: string }) {
-  db.prepare(`INSERT INTO events (event_uid, occurred_at, source, kind, outcome, bot, session_id, invocation_id, pr, ticket, meta, metrics)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(e.uid ?? `<ev-${++n}>`, at(e.min), e.source, e.kind, e.outcome ?? null, e.bot ?? null, e.session ?? null,
-    e.inv ?? null, e.pr ?? null, e.ticket ?? null, e.meta ? JSON.stringify(e.meta) : null, e.metrics ? JSON.stringify(e.metrics) : null);
+function ev(e: { source: string; kind: string; min: number; bot?: string | null; session?: string | null; inv?: string | null; outcome?: string | null; pr?: string | null; ticket?: string | null; meta?: object; metrics?: object; uid?: string; parent?: string }) {
+  db.prepare(`INSERT INTO events (event_uid, occurred_at, source, kind, outcome, bot, session_id, invocation_id, pr, ticket, meta, metrics, parent_invocation_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(e.uid ?? `<ev-${++n}>`, at(e.min), e.source, e.kind, e.outcome ?? null, e.bot ?? null, e.session ?? null,
+    e.inv ?? null, e.pr ?? null, e.ticket ?? null, e.meta ? JSON.stringify(e.meta) : null, e.metrics ? JSON.stringify(e.metrics) : null, e.parent ?? null);
 }
 const row = (id: number) => db.prepare('SELECT * FROM turn_attribution WHERE turn_id = ?').get(id) as any;
 const run = () => computeTurnAttribution(db, { since: SINCE, until: UNTIL, owners, now: () => T0 + 700 * 60_000 });
@@ -120,6 +120,65 @@ test('subagents: linked to the parent turn, charged to its root trigger, inherit
   assert.equal(tree.videos, 1);
 });
 
+// Cost audit Dec 29 2026: Planner's fresh routine run (8618) spawned subagent 8619 and waited for it, but the time heuristic charged both
+// to main turn 8590; and Engineer main 8603 spawned 12 committing subagents yet counted as an avoidable no_op.
+test('confirmed parentage: a subagent naming its spawner links to it (exact), even a routine run, not the latest main turn', () => {
+  const main = turn('Planner', '<plan-main>', '<inv-main>', 0, 2);
+  const routine = turn('Planner', 'sand-subagent-routine', '<inv-r>', 30, 45);
+  ev({ source: 'ab_cli', kind: 'ab.brief', outcome: 'ok', bot: 'Planner', session: 'sand-subagent-routine', inv: '<inv-r>', min: 30.1, meta: { args_shape: ['planner-rows-7-intake', '--bot', 'Planner'] } });
+  const nested = turn('Planner', 'sand-subagent-nested', '<inv-n>', 31, 44, { cents: 90 });
+  ev({ source: 'ab_cli', kind: 'ab.context', outcome: 'ok', bot: 'Planner', session: 'sand-subagent-nested', inv: '<inv-n>', min: 31.1, parent: '<inv-r>' });
+  const selfNamed = turn('Planner', 'sand-subagent-self', '<inv-x>', 50, 51);
+  ev({ source: 'ab_cli', kind: 'ab.help', outcome: 'ok', bot: 'Planner', session: 'sand-subagent-self', inv: '<inv-x>', min: 50.1, parent: '<inv-x>' });
+  run();
+  const n1 = row(nested), r = row(routine);
+  assert.equal(n1.parent_turn_id, routine);
+  assert.equal(n1.trigger_mechanism, 'subagent_spawn:confirmed');
+  assert.equal(n1.trigger_attribution, 'exact');
+  assert.equal(n1.root_turn_id, main, 'the routine run itself is still correlated to the main turn, so the tree roots there');
+  assert.equal(n1.depth, 2);
+  assert.equal(r.trigger_attribution, 'correlated');
+  assert.equal(n1.deliverable_key, 'card:planner-rows-7-intake', 'inherits the routine run\'s deliverable');
+  assert.equal(row(selfNamed).trigger_attribution, 'correlated', 'a turn naming itself is not a confirmed child');
+});
+
+test('delegation: a parent whose subagents made things is administrative / delegation_productive, never no_op; a late correlated child does not count', () => {
+  ev({ source: 'webhook', kind: 'forward.decision.answered', outcome: 'delivered', bot: 'Engineer', min: 9.5, meta: { actor: 'human' } });
+  const parent = turn('Engineer', '<eng-main>', '<inv-p>', 10, 14);
+  const a = turn('Engineer', 'sand-subagent-a', '<inv-a>', 11, 30);
+  ev({ source: 'flow', kind: 'lifecycle.changes_committed', bot: 'Engineer', inv: '<inv-a>', min: 25, metrics: { commits: 3 } });
+  const b = turn('Engineer', 'sand-subagent-b', '<inv-b>', 12, 20);
+  ev({ source: 'ab_cli', kind: 'ab.help', outcome: 'ok', bot: 'Engineer', session: 'sand-subagent-b', inv: '<inv-b>', min: 12.5, parent: '<inv-p>' });
+  const lone = turn('Engineer', '<eng-main>', '<inv-q>', 200, 201);
+  const late = turn('Engineer', 'sand-subagent-late', '<inv-l>', 380, 381);
+  run();
+  assert.deepEqual([row(parent).outcome, row(parent).outcome_basis], ['administrative', 'delegation_productive']);
+  assert.equal(row(a).outcome, 'implementation');
+  assert.equal(row(b).trigger_attribution, 'exact');
+  assert.equal(row(late).parent_turn_id, lone, 'still correlated to the latest main turn within 6 h');
+  assert.deepEqual([row(lone).outcome, row(lone).outcome_basis], ['no_op', 'nothing_observed'], 'a child 3 h after the turn ended is not its delegation');
+  assert.equal((db.prepare("SELECT spend_class FROM turn_spend WHERE turn_id = ?").get(parent) as any).spend_class, 'overhead');
+});
+
+test('repeat_same_trigger needs a real nudge: two parentless routine runs or two worker results on one PR are not repeats; two pr-watch wakes are', () => {
+  const pr = (bot: string, sess: string, inv: string, min: number) => ev({ source: 'ab_cli', kind: 'ab.context', outcome: 'ok', bot, session: sess, inv, min, pr: 'rows-backend#45' });
+  const g1 = turn('Grok Bot', 'sand-subagent-g1', '<inv-g1>', 0, 2); pr('Grok Bot', 'sand-subagent-g1', '<inv-g1>', 0.5);
+  const g2 = turn('Grok Bot', 'sand-subagent-g2', '<inv-g2>', 9, 11); pr('Grok Bot', 'sand-subagent-g2', '<inv-g2>', 9.5);
+  ev({ source: 'webhook', kind: 'deliver.claude_code.result', outcome: 'delivered', bot: 'Engineer', min: 99.5 });
+  const w1 = turn('Engineer', '<eng-main>', '<inv-w1>', 100, 101); pr('Engineer', '<eng-main>', '<inv-w1>', 100.5);
+  ev({ source: 'webhook', kind: 'deliver.claude_code.result', outcome: 'delivered', bot: 'Engineer', min: 119.5 });
+  const w2 = turn('Engineer', '<eng-main>', '<inv-w2>', 120, 121); pr('Engineer', '<eng-main>', '<inv-w2>', 120.5);
+  ev({ source: 'flow', kind: 'wake.delivered', outcome: 'delivered', bot: 'QA', min: 199.5, meta: { task: 'pr-watch' } });
+  const p1 = turn('QA', '<qa-main>', '<inv-p1>', 200, 201); pr('QA', '<qa-main>', '<inv-p1>', 200.5);
+  ev({ source: 'flow', kind: 'wake.delivered', outcome: 'delivered', bot: 'QA', min: 219.5, meta: { task: 'pr-watch' } });
+  const p2 = turn('QA', '<qa-main>', '<inv-p2>', 220, 221); pr('QA', '<qa-main>', '<inv-p2>', 220.5);
+  run();
+  assert.equal(row(g2).duplicate_of_turn_id, null, 'parentless routine runs have no nudge identity');
+  assert.equal(row(w2).duplicate_of_turn_id, null, 'each worker result is its own event');
+  assert.deepEqual([row(p2).outcome, row(p2).outcome_basis, row(p2).duplicate_of_turn_id], ['duplicate', 'repeat_same_trigger', p1]);
+  assert.equal(row(g1).outcome, 'investigation'); assert.equal(row(w1).outcome, 'investigation');
+});
+
 test('no delivery: a quick follow-up in the same session is a continuation, else unknown (chat or peer message); subagent completion', () => {
   const a = turn('Engineer', '<eng-main>', '<inv-a>', 100, 101);
   const b = turn('Engineer', '<eng-main>', '<inv-b>', 103, 104);
@@ -189,7 +248,9 @@ test('each invocation names its wake, work item, session, activity, model and co
   assert.deepEqual([b.wake_id, b.work_item, b.activity_class, b.consumption_pool, b.effective_model_id, b.inference_steps, b.context_tokens],
     [null, null, 'unattributed', 'unattributed', null, null, null]);
   assert.deepEqual(Object.keys(JSON.parse(b.missing_attribution)).sort(), ['trigger', 'usage', 'wake_id', 'work_item']);
-  assert.ok(runReport(db, 'activity-attribution', SINCE).some((x) => x.consumption_pool === 'video_production' && x.turns === 2));
+  // v spawned sub while it ran, so v is delegation (routine_coordination) and sub stays unattributed: two rows, two turns in the pool.
+  assert.equal(row(v).outcome_basis, 'delegation');
+  assert.equal(runReport(db, 'activity-attribution', SINCE).filter((x) => x.consumption_pool === 'video_production').reduce((a, x) => a + x.turns, 0), 2);
 });
 
 test('a v10 store gains the v11 columns without losing rows', () => {

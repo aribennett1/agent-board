@@ -18,3 +18,7 @@ tailscale-state/
 
 # Telemetry store lives in /workspace/agent-board-data (never commit; *.db above also covers it)
 telemetry.db*
+
+# Cost-audit scratch: snapshot copies of telemetry.db and ad-hoc probes (scripts/cost-audit/README.md)
+scripts/cost-audit/.scratch/
+scripts/cost-audit/__pycache__/

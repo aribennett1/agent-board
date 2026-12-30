@@ -19,6 +19,7 @@ import { reconcileBilling } from './billing-reconcile.ts';
 import { computeTurnAttribution, type AttributionSummary } from './turn-attribution.ts';
 import { recordProvenance } from './provenance.ts';
 import { collectClaudeCode } from './claude-code-usage.ts';
+import { contextAlertText, contextGuard, newMainSteps, type GuardState } from './context-guard.ts';
 
 type FetchLike = typeof fetch;
 export const COLLECTOR = 'cursor';
@@ -34,8 +35,10 @@ export type CollectorDeps = {
   raiseAuthCard?: () => boolean;
   /** botId -> agent name (default: /home/box/agent-data/agents/<id>/profile.json). */
   agentNames?: () => Map<string, string>;
-  /** false: skip the local provenance and Claude Code jobs (tests that only exercise the API endpoints). */
+  /** false: skip the local provenance, Claude Code and context-guard jobs (tests that only exercise the API endpoints). */
   localJobs?: boolean;
+  /** Reports one context-guard alert (src/context-guard.ts); returns true when it got there. Default: `ab notify` (an activity-log line, no wake). */
+  reportContext?: (text: string) => boolean;
   retry?: RetryOpts;
   env?: Record<string, string | undefined>;
 };
@@ -378,9 +381,7 @@ export const AUTH_CARD_TEXT = `Cursor usage collection stopped: the saved Cursor
  * USAGE_CARD_GROUP / USAGE_CARD_LINK), and when raise refuses the card, an `ab notify` with the scheduled-script note.
  */
 export function raiseAuthCardViaAb(): boolean {
-  const board = process.env.AGENT_BOARD_DIR || new URL('..', import.meta.url).pathname;
-  const run = (args: string[]) =>
-    spawnSync(process.execPath, ['--env-file-if-exists=.env', 'bin/ab.mjs', ...args], { cwd: board, stdio: 'ignore', timeout: 30_000, env: { ...process.env, AB_TELEMETRY_ACTOR: 'script' } }).status === 0;
+  const run = runAbAsScript;
   try {
     const day = new Date().toISOString().slice(0, 10).replace(/-/g, '');
     const card = {
@@ -701,6 +702,47 @@ export function importCsv(file: string, deps: CollectorDeps = {}): { rows: numbe
   return out;
 }
 
+/** Runs `ab <args>` from the board checkout as the scheduled script (AB_TELEMETRY_ACTOR=script); true on exit 0. */
+function runAbAsScript(args: string[]): boolean {
+  const board = process.env.AGENT_BOARD_DIR || new URL('..', import.meta.url).pathname;
+  return spawnSync(process.execPath, ['--env-file-if-exists=.env', 'bin/ab.mjs', ...args], { cwd: board, stdio: 'ignore', timeout: 30_000, env: { ...process.env, AB_TELEMETRY_ACTOR: 'script' } }).status === 0;
+}
+
+/** Default context-guard report: `ab notify` with no question and no --eric-said, which the board keeps as an activity-log line only (never a
+ * notification card, never a wake; bin/ab.mjs say/notify path (c)). */
+function reportContextViaAb(text: string): boolean {
+  try { return runAbAsScript(['notify', '--bot', 'Grok Bot', '--text', text]); } catch { return false; }
+}
+
+/** First pass with no state looks back this far, so enabling the guard does not report old history. */
+const CONTEXT_GUARD_START_MS = 2 * HOUR;
+
+/**
+ * Hourly context guard over main conversations (src/context-guard.ts): new provider steps since the stored ingestion cursor, a deterministic
+ * fold into per-conversation alert levels, one `context.compaction` event per detected compaction and one `context.alert` event plus one
+ * activity-log line per new alert level. Event uids are derived from conversation and step time, so a re-run never doubles them.
+ */
+function contextGuardJob(c: Ctx, passStart: string): Record<string, number> {
+  const st = getState(c.db, 'context_guard');
+  const names = (c.deps.agentNames ?? defaultAgentNames)();
+  const cursor = typeof st.extra.cursor === 'string' ? st.extra.cursor : iso(c.now() - CONTEXT_GUARD_START_MS);
+  const read = newMainSteps(c.db, [...names.keys()], cursor);
+  const r = contextGuard(read.steps, (st.extra.convs ?? {}) as GuardState, names);
+  let reported = 0;
+  for (const k of r.compactions)
+    emit({ source: 'collector', kind: 'context.compaction', outcome: 'detected', event_uid: `context.compaction:${k.conv}:${k.at}`, occurred_at: k.at, bot: k.bot, session_id: k.conv,
+      work_category: 'ops_maintenance', value_kind: 'measured', metrics: { from_tokens: k.from, to_tokens: k.to } });
+  for (const a of r.alerts) {
+    const ok = (c.deps.reportContext ?? reportContextViaAb)(contextAlertText(a));
+    if (ok) reported++;
+    emit({ source: 'collector', kind: 'context.alert', outcome: a.kind, event_uid: `context.alert:${a.conv}:${a.at}:${a.level}`, occurred_at: a.at, bot: a.bot, session_id: a.conv,
+      work_category: 'ops_maintenance', value_kind: 'measured', metrics: { tokens: a.tokens, level: a.level, threshold: a.threshold, next_tokens: a.next }, meta: { reported: ok } });
+  }
+  const out = { steps: read.steps.length, alerts: r.alerts.length, reported, compactions: r.compactions.length };
+  putState(c.db, 'context_guard', { last_attempt_at: passStart, last_success_at: iso(c.now()), extra: { cursor: read.cursor, convs: r.state, last: out } });
+  return out;
+}
+
 // ── storage health + retention ──────────────────────────────────────────
 const COUNT_TABLES = ['events', 'provider_quota_snapshots', 'provider_period_usage', 'provider_usage_breakdown', 'provider_usage_events', 'provider_aggregated_usage', 'provider_revisions', 'collector_runs'];
 
@@ -774,18 +816,20 @@ export type PassResult = { ran: string[]; results: RunResult[]; skipped?: string
 /** How far back each hourly pass recomputes per-turn costs: provider rows can arrive hours late (lookback and sweeps). */
 export const TURN_COST_DAYS = 3;
 
-/** Per-turn cost from rows already stored (no API call). The summary goes to collector_state endpoint 'turn_costs'. */
-function turnCosts(c: Ctx, w: { since: string; until: string }): TurnCostSummary | null {
+/** Per-turn cost from rows already stored (no API call). The summary goes to collector_state endpoint 'turn_costs'. `passStart` is the
+ * pass's start stamp: `due()` measures the next pass from it, so a slow API phase earlier in this pass cannot push the next hourly run
+ * past its slot (Dec 29 21:50 UTC skip: 3594.7 s since a mid-pass stamp, against a 3595 s threshold). */
+function turnCosts(c: Ctx, w: { since: string; until: string }, passStart: string): TurnCostSummary | null {
   const now = iso(c.now());
   try {
     const sum = computeTurnCosts(c.db, { ...w, agentNames: (c.deps.agentNames ?? defaultAgentNames)(), now: c.now });
-    putState(c.db, 'turn_costs', { last_attempt_at: now, last_success_at: now, coverage_start: w.since, coverage_end: w.until, extra: { last: sum } });
+    putState(c.db, 'turn_costs', { last_attempt_at: passStart, last_success_at: now, coverage_start: w.since, coverage_end: w.until, extra: { last: sum } });
     emit({ source: 'collector', kind: 'turn_costs', outcome: 'ok', work_category: 'ops_maintenance', value_kind: 'inferred',
       metrics: { turns: sum.turns, costed_turns: sum.costed_turns, steps: sum.steps, steps_assigned: sum.steps_assigned, session_cents: sum.session_cents, assigned_cents: sum.assigned_cents } });
     return sum;
   } catch (e) {
     const msg = (e as Error)?.message?.split('\n')[0].slice(0, 200) ?? 'error';
-    putState(c.db, 'turn_costs', { last_attempt_at: now, last_error: msg });
+    putState(c.db, 'turn_costs', { last_attempt_at: passStart, last_error: msg });
     emit({ source: 'collector', kind: 'turn_costs', outcome: 'error', work_category: 'ops_maintenance', meta: { error: msg } });
     return null;
   }
@@ -793,16 +837,16 @@ function turnCosts(c: Ctx, w: { since: string; until: string }): TurnCostSummary
 
 /** Trigger, work, outcome, artifacts and concurrency per turn (turn_attribution), from rows already stored: runs after turn costs over
  * the same window, so each row carries that pass's cost. The summary goes to collector_state endpoint 'turn_attribution'. */
-function turnAttribution(c: Ctx, w: { since: string; until: string }): AttributionSummary | null {
+function turnAttribution(c: Ctx, w: { since: string; until: string }, passStart: string): AttributionSummary | null {
   const now = iso(c.now());
   try {
     const sum = computeTurnAttribution(c.db, { ...w, owners: (c.deps.agentNames ?? defaultAgentNames)(), now: c.now });
-    putState(c.db, 'turn_attribution', { last_attempt_at: now, last_success_at: now, coverage_start: w.since, coverage_end: w.until, extra: { last: sum } });
+    putState(c.db, 'turn_attribution', { last_attempt_at: passStart, last_success_at: now, coverage_start: w.since, coverage_end: w.until, extra: { last: sum } });
     emit({ source: 'collector', kind: 'turn_attribution', outcome: 'ok', work_category: 'ops_maintenance', value_kind: 'inferred', metrics: { turns: sum.turns, written: sum.written } });
     return sum;
   } catch (e) {
     const msg = (e as Error)?.message?.split('\n')[0].slice(0, 200) ?? 'error';
-    putState(c.db, 'turn_attribution', { last_attempt_at: now, last_error: msg });
+    putState(c.db, 'turn_attribution', { last_attempt_at: passStart, last_error: msg });
     emit({ source: 'collector', kind: 'turn_attribution', outcome: 'error', work_category: 'ops_maintenance', meta: { error: msg } });
     return null;
   }
@@ -876,28 +920,38 @@ export async function runPass(what: { quota?: boolean; detail?: boolean; due?: b
     if (what.turnCosts || (what.due && due('turn_costs', 3600))) {
       out.ran.push('turn_costs');
       const w = what.turnCosts ?? { since: iso(now - TURN_COST_DAYS * DAY), until: iso(now) };
-      const sum = turnCosts(c, w);
+      const sum = turnCosts(c, w, iso(now));
       if (sum) out.turnCosts = sum;
-      const attr = turnAttribution(c, w);
+      const attr = turnAttribution(c, w, iso(now));
       if (attr) out.turnAttribution = attr;
     }
     // Local only: after new snapshots or (possibly late) records, recompare the billing counter with the records.
     if (doQuota || doDetail || what.backfillDays) {
       try { reconcileBilling(c.db, now); } catch (e) { emit({ source: 'collector', kind: 'billing_reconcile', outcome: 'error', work_category: 'ops_maintenance', meta: { error: (e as Error)?.message?.split('\n')[0].slice(0, 200) } }); }
     }
-    // Local-only jobs (no API call): config provenance and Claude Code usage metadata, hourly.
+    // Local-only jobs (no API call): config provenance and Claude Code usage metadata, hourly. Scheduled from the pass start (see turnCosts).
     for (const [job, run] of [['provenance', () => recordProvenance(c.db)], ['claude_code', () => collectClaudeCode(c.db)]] as const) {
       if (!(what.due && due(job, 3600)) || c.deps.localJobs === false) continue;
       out.ran.push(job);
-      const at = iso(c.now());
       try {
         const r = run();
-        putState(c.db, job, { last_attempt_at: at, last_success_at: at, extra: { last: r } });
+        putState(c.db, job, { last_attempt_at: iso(now), last_success_at: iso(c.now()), extra: { last: r } });
         emit({ source: 'collector', kind: job, outcome: 'ok', work_category: 'ops_maintenance', metrics: r as Record<string, number> });
       } catch (e) {
         const msg = (e as Error)?.message?.split('\n')[0].slice(0, 200) ?? 'error';
-        putState(c.db, job, { last_attempt_at: at, last_error: msg });
+        putState(c.db, job, { last_attempt_at: iso(now), last_error: msg });
         emit({ source: 'collector', kind: job, outcome: 'error', work_category: 'ops_maintenance', meta: { error: msg } });
+      }
+    }
+    if (what.due && due('context_guard', 3600) && c.deps.localJobs !== false) {
+      out.ran.push('context_guard');
+      try {
+        const r = contextGuardJob(c, iso(now));
+        emit({ source: 'collector', kind: 'context_guard', outcome: 'ok', work_category: 'ops_maintenance', metrics: r });
+      } catch (e) {
+        const msg = (e as Error)?.message?.split('\n')[0].slice(0, 200) ?? 'error';
+        putState(c.db, 'context_guard', { last_attempt_at: iso(now), last_error: msg });
+        emit({ source: 'collector', kind: 'context_guard', outcome: 'error', work_category: 'ops_maintenance', meta: { error: msg } });
       }
     }
     if (what.due && due('retention', 86400)) {

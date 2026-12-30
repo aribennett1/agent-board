@@ -79,6 +79,71 @@ test('ab brief: the PR, its open threads (long text cut with a pointer), its car
   assert.equal(run(db, ['brief', 'widgets#9001', '--bot', 'Engineer']).stdout, out, 'deterministic');
 });
 
+// Cost audit Dec 29 2026 §8: subagents ran ab with no bot and their parent turn was a time guess. The brief now ends with the export line
+// that gives the subagent AGENT_BOT and the spawning turn's run id; the versioned one-line repeat still works because the line is outside it.
+test('ab brief: ends with the SUBAGENT ENV line naming the bot and the calling turn; an unchanged repeat is one line plus that line', () => {
+  const db = tmpBoard();
+  const env = abEnv({ AGENT_BOARD_DB: db, AB_NO_SERVER: '1', ROWS_BACKEND_DIR: '/nonexistent/repo', CURSOR_REQUEST_ID: 'req-parent-1', CURSOR_CONVERSATION_ID: 'conv-main-1' });
+  const first = spawnSync('node', [AB, 'brief', '9001', '--bot', 'Engineer'], { env, encoding: 'utf8' });
+  assert.equal(first.status, 0, first.stderr);
+  const lines = first.stdout.trimEnd().split('\n');
+  assert.equal(lines.at(-1), 'SUBAGENT ENV (a subagent started from this brief runs it once, first): export AGENT_BOT=Engineer AB_PARENT_INVOCATION_ID=req-parent-1');
+  assert.match(first.stdout, /^BRIEF widgets#9001 for Engineer/);
+  const again = spawnSync('node', [AB, 'brief', '9001', '--bot', 'Engineer'], { env: { ...env, CURSOR_REQUEST_ID: 'req-parent-2' }, encoding: 'utf8' }).stdout.trimEnd().split('\n');
+  assert.equal(again.length, 2, 'the versioned repeat line plus the env line: ' + again.join(' | '));
+  assert.match(again[1], /AB_PARENT_INVOCATION_ID=req-parent-2$/);
+});
+
+// Cost audit Dec 29 2026 §5: fresh subagents looked up help 3.1 times per conversation (1.0-1.3 before Dec 26), mostly the flags of the
+// commands the brief already names, and followed "--full prints everything" to 15-71 KB outputs. The brief now carries each named
+// command's synopsis from the help header (one source), and the short forms name ab help <cmd> before --full.
+test('ab brief: USAGE gives the synopsis of every command COMMANDS names, from the help header; QA gets qa-record and qa-finding; the block stays small', () => {
+  const db = tmpBoard();
+  const eng = run(db, ['brief', '9001', '--bot', 'Engineer']).stdout;
+  const usage = eng.slice(eng.indexOf('USAGE (flags of the commands above; ab help <cmd> prints one command in full)'));
+  assert.ok(usage.startsWith('USAGE'), 'has a USAGE block');
+  const block = usage.slice(0, usage.indexOf('\n\n'));
+  assert.match(block, /\n  ab handoff <item> --bot <name> --note "what was done, what is left"/);
+  assert.match(block, /\n  ab say --bot <Planner\|QA\|Engineer\|dr eggbot\|Grok Bot> --text "\.\.\."/);
+  assert.match(block, /\n  ab push-card\|ready-push --bot <name> --pr N/);
+  assert.match(block, /\n  ab build <undo-pass\|decision\|review\|slack> --bot <name>/);
+  assert.match(eng, /ab ci-diagnosis ci:widgets\/9001:<check> --verdict code\|not_ours\|flaky/, 'CI is failing on this PR');
+  assert.ok(Buffer.byteLength(block) < 1600, 'the USAGE block is about 1 KB, not a help dump: ' + Buffer.byteLength(block));
+  const qa = run(db, ['brief', '9001', '--bot', 'QA']).stdout;
+  assert.match(qa, /ab qa-record --bot QA --pass\|--fail widgets#9001 a{40}/);
+  assert.match(qa, /ab qa-finding --bot QA < finding\.json/);
+  assert.match(qa, /USAGE[^\n]*\n(?:  [^\n]*\n)*  ab qa-finding --bot QA '<json>'/);
+  assert.doesNotMatch(qa, /ci-diagnosis/, 'not Engineer');
+  const help = run(db, ['help']).stdout;
+  assert.match(help, /^ab commands \(one line each\)\. ab help <cmd> prints one command in full; ab help --full prints all of them \(about 70 KB\)/);
+  assert.match(run(db, ['rules']).stdout, /\(Short form\. ab help <cmd> prints the rules of one command; ab rules --full prints every rule; every later step re-reads/);
+});
+
+// Cost audit Dec 29 2026 proposal 3: concurrent runs of one bot on one item at the same state (QA 8422 started 18 s after QA run 8421 on
+// the same PR). The brief records a work claim; a separate tree briefing the same item at the same state is told first; the delegate of
+// the claiming run, another bot, or a changed state is not.
+test('ab brief: work claims name an active same-bot run on the same state to a separate tree only; delegates, other bots and handoffs pass', () => {
+  const db = tmpBoard();
+  const brief = (bot: string, conv: string, req: string, parent?: string) => spawnSync('node', [AB, 'brief', '9001', '--bot', bot], { encoding: 'utf8',
+    env: abEnv({ AGENT_BOARD_DB: db, AB_NO_SERVER: '1', ROWS_BACKEND_DIR: '/nonexistent/repo', CURSOR_CONVERSATION_ID: conv, CURSOR_REQUEST_ID: req, ...(parent ? { AB_PARENT_INVOCATION_ID: parent } : {}) }) }).stdout;
+  const first = brief('QA', 'sand-subagent-routine-run', 'req-r');
+  assert.match(first, /^BRIEF widgets#9001 for QA/, 'the first run claims silently');
+  assert.match(brief('QA', 'sand-subagent-delegate', 'req-d', 'req-r'), /^BRIEF /, 'its delegate (parent id = the claiming run) is not held');
+  assert.match(brief('QA', 'sand-subagent-unknown', 'req-u'), /^BRIEF /, 'a subagent with no parent id may be the delegate: telemetry only');
+  const main = brief('QA', 'qa-main-conversation', 'req-m');
+  assert.match(main, /^ACTIVE RUN: another QA run \(conversation …tine-run, briefed [^)]+\) is working widgets#9001 and nothing the board records has changed since\./);
+  assert.match(main, /\nBRIEF widgets#9001 for QA/, 'the brief still follows: nothing is refused');
+  assert.match(brief('Engineer', 'eng-main-conversation', 'req-e'), /^BRIEF /, 'another bot (independent work) never sees QA\'s claim');
+  assert.equal(run(db, ['handoff', '9001', '--bot', 'QA', '--note', 'reviewed']).status, 0);
+  assert.match(brief('QA', 'qa-main-conversation', 'req-m2'), /^BRIEF /, 'the handoff released the claim');
+  const d = open(db);
+  const jobs = d.prepare("SELECT job_id, done_at FROM task_session_jobs WHERE job_id LIKE 'brief:%' ORDER BY added_at").all() as Json[];
+  const active = d.prepare("SELECT active_jobs FROM task_sessions WHERE role = 'QA'").get() as Json;
+  d.close();
+  assert.ok(jobs[0].done_at, 'the routine run\'s claim is closed by the handoff');
+  assert.equal(active.active_jobs, '[]', 'claims stay out of active_jobs, so routing and rotation are unchanged');
+});
+
 test('ab handoff: stores the note with the head sha and the next brief shows it; a note over the cap is refused (exit 2)', () => {
   const db = tmpBoard();
   const ok = run(db, ['handoff', '9001', '--bot', 'Engineer'], 'Capped the width in Widget.php; reply card engineer-prc-9001-1 waits on Eric.\n');

@@ -16,6 +16,8 @@ export const SCHEMA_VERSION = 11; // v11 adds attribution columns (addColumns be
 export const DEFAULT_TELEMETRY_DB = '/workspace/agent-board-data/telemetry.db';
 export const ENV_CORRELATION = 'AB_TELEMETRY_CORRELATION_ID';
 export const ENV_PARENT = 'AB_TELEMETRY_PARENT';
+/** The spawning bot turn's run id (its CURSOR_REQUEST_ID), exported in a subagent's shell from the `ab brief` SUBAGENT ENV line. */
+export const ENV_PARENT_INVOCATION = 'AB_PARENT_INVOCATION_ID';
 const BUSY_MS = 250;
 const RETRY_OPEN_MS = 30_000;
 const META_MAX = 4096;
@@ -378,6 +380,8 @@ export function emit(e: TelemetryEvent): boolean {
  * Identifiers inherited from the environment, for CLI processes only (the server must not use this: its env is
  * whatever started it). CURSOR_CONVERSATION_ID / CURSOR_REQUEST_ID are set by the Grok Bot runtime for every
  * command a bot runs; AB_TELEMETRY_* are set by span({ propagateEnv }) for child processes. AGENT_BOT gives `bot` (normalized).
+ * AB_PARENT_INVOCATION_ID (exported by a subagent from its brief's SUBAGENT ENV line) gives `parent_invocation_id`: the confirmed
+ * spawning turn. It is dropped when it equals the process's own CURSOR_REQUEST_ID (a turn that ran its own brief's line).
  *
  * @example
  * ```ts
@@ -385,6 +389,8 @@ export function emit(e: TelemetryEvent): boolean {
  * assert.deepEqual(fromEnv({ AB_TELEMETRY_CORRELATION_ID: 'c1', AB_TELEMETRY_PARENT: 'p1', CURSOR_CONVERSATION_ID: 's1', CURSOR_REQUEST_ID: 'r1' }),
  *   { correlation_id: 'c1', parent_event_uid: 'p1', session_id: 's1', invocation_id: 'r1' })
  * assert.deepEqual(fromEnv({}), {})
+ * assert.deepEqual(fromEnv({ CURSOR_REQUEST_ID: 'r2', AB_PARENT_INVOCATION_ID: 'r1', AGENT_BOT: 'planner' }), { invocation_id: 'r2', parent_invocation_id: 'r1', bot: 'Planner' })
+ * assert.deepEqual(fromEnv({ CURSOR_REQUEST_ID: 'r1', AB_PARENT_INVOCATION_ID: 'r1' }), { invocation_id: 'r1' })
  * ```
  */
 export function fromEnv(env: Record<string, string | undefined> = process.env): Partial<TelemetryEvent> {
@@ -393,6 +399,8 @@ export function fromEnv(env: Record<string, string | undefined> = process.env): 
   if (env[ENV_PARENT]) out.parent_event_uid = env[ENV_PARENT];
   if (env.CURSOR_CONVERSATION_ID) out.session_id = env.CURSOR_CONVERSATION_ID;
   if (env.CURSOR_REQUEST_ID) out.invocation_id = env.CURSOR_REQUEST_ID;
+  const parent = env[ENV_PARENT_INVOCATION]?.trim();
+  if (parent && parent !== env.CURSOR_REQUEST_ID) out.parent_invocation_id = parent;
   const bot = normalizeBot(env.AGENT_BOT);
   if (bot) out.bot = bot;
   return out;

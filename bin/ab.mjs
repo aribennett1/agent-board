@@ -1113,9 +1113,11 @@ function printOnce(what, text) {
   process.stdout.write(r.out.endsWith("\n") ? r.out : r.out + "\n");
 }
 // --help / -h / "ab help [cmd]" prints the usage from this file's header and exits 0: asking for help is never a refusal (no notice, no wake).
+// The help header (this file's leading // comment block): what ab help prints, and where ab brief takes each command's synopsis from.
+function helpHead() { const head = []; for (const l of fs.readFileSync(new URL(import.meta.url), "utf8").split("\n").slice(1)) { if (!l.startsWith("//")) break; head.push(l.replace(/^\/\/ ?/, "")); } return head; }
 if (cmd === "help" || cmd === "--help" || cmd === "-h" || args.includes("--help") || args.includes("-h")) {
   const want = cmd === "help" || cmd === "--help" || cmd === "-h" ? (args.find((a) => !a.startsWith("-")) ?? "") : cmd;
-  const head = []; for (const l of fs.readFileSync(new URL(import.meta.url), "utf8").split("\n").slice(1)) { if (!l.startsWith("//")) break; head.push(l.replace(/^\/\/ ?/, "")); }
+  const head = helpHead();
   // Short by default (src/short-output.ts): one command's section (from this header, else its ab rules section), else the one-line index; --full prints the whole header.
   const full = args.includes(FULL_FLAG);
   let out = null;
@@ -2627,7 +2629,7 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   }
 } else if ((cmd === "brief" && (args.includes("--bot") || (args[0] !== undefined && !args[0].trim().startsWith("{")))) || cmd === "handoff") {
   // ab brief <item> --bot B / ab handoff <item> --bot B < note (src/item-brief.ts): one fresh session per work item.
-  const { parseBriefItem, briefKey, itemArg, renderBrief, seenOf, handoffNoteError, saveHandoff, lastBotMessage, fallbackHandoffNote, qaHandoffs } = await import("../src/item-brief.ts");
+  const { parseBriefItem, briefKey, itemArg, renderBrief, seenOf, handoffNoteError, saveHandoff, lastBotMessage, fallbackHandoffNote, qaHandoffs, subagentEnvLine } = await import("../src/item-brief.ts");
   const { gatherBrief, clipCardText, feedPrs, findFeedPr } = await import("../src/item-brief-facts.ts");
   const bot = flag(args, "--bot") ?? process.env.AGENT_BOT;
   const usage = "usage: ab " + cmd + " <PR number | repo#N | card id> --bot <" + [...BOARD_BOTS].join("|") + ">" + (cmd === "handoff" ? ' --note "what was done, what is left"' : "");
@@ -2677,12 +2679,31 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
       const { qaReviewPrep } = await import("../src/qa-review-prep.ts");
       facts.prep = await qaReviewPrep({ repo_full: facts.pr.repo_full ?? facts.pr.repo, number: facts.pr.number, title: facts.pr.title, branch: facts.pr.branch, base: facts.pr.base, head_sha: facts.pr.head_sha }, { lastHead: facts.since?.seen.head ?? null, handoffs: () => qaHandoffs(sql(), [facts.pr.repo.toLowerCase() + "#" + facts.pr.number]) }).catch((e) => ["REVIEW PREP unavailable: " + String(e?.message ?? e).split("\n")[0]]);
     }
-    const text = renderBrief(facts, { full: args.includes("--full") });
+    // USAGE: each named command's synopsis from the help header (src/short-output.ts helpSynopsis), so the subagent needs no ab help lookup.
+    const { helpSynopsis } = await import("../src/short-output.ts");
+    const head = helpHead();
+    const text = renderBrief(facts, { full: args.includes("--full"), usage: (c) => helpSynopsis(head, c) });
     // Versioned (src/context-reads.ts versionedRead): the same brief again in this session is one line; --since <version> prints only what changed.
     const r = versionedRead(sql(), { key: botMemoKey(bot) + "|" + briefKey(item), what: "ab brief " + itemArg(item) + " --bot " + (/\s/.test(bot) ? JSON.stringify(bot) : bot), text,
       fresh: args.includes("--fresh"), since: flag(args, "--since") ?? null, session: sessionOf(), bot });
-    cliObserve({ meta: { item: briefKey(item), kind: item.kind, read_mode: r.mode, version: r.version }, metrics: { returned_bytes: Buffer.byteLength(r.out), full_bytes: Buffer.byteLength(text) } });
-    console.log(r.out);
+    // Work claim (src/work-claim.ts): another run of this bot already working this item at the same state is named first. Never breaks the brief.
+    let claimed = null, held = null;
+    try {
+      const { noteBriefClaim, claimLine, stateVersion } = await import("../src/work-claim.ts");
+      const { canonicalWorkItem } = await import("../src/session-item.ts");
+      const { routingConfig } = await import("../src/session-route.ts");
+      const workItem = item.kind === "pr" ? item.repo.toLowerCase() + "#" + item.number : canonicalWorkItem("decision:" + item.id, card);
+      if (workItem) {
+        claimed = noteBriefClaim(sql(), { role: bot, workItem, keys: [briefKey(item), ...(facts.pr ? [facts.pr.repo.toLowerCase() + "#" + facts.pr.number] : [])], holder: sessionOf(),
+          run: process.env.CURSOR_REQUEST_ID?.trim() || null, parent: process.env.AB_PARENT_INVOCATION_ID?.trim() || null, state: stateVersion(seenOf(facts)), at: new Date().toISOString(), ttlMs: routingConfig().runTtlMs });
+        held = claimLine(claimed, bot);
+      }
+    } catch { /* claims are advisory */ }
+    // Telemetry identity for the subagent started from this brief (subagentEnvLine): outside the versioned text, so it never defeats the one-line repeat.
+    const out = (held ? held + "\n" : "") + r.out + "\n" + subagentEnvLine(bot, process.env);
+    cliObserve({ meta: { item: briefKey(item), kind: item.kind, read_mode: r.mode, version: r.version, ...(claimed ? { claim: claimed.outcome, claim_work_item: claimed.work_item, claim_held_by_at: claimed.held_by?.added_at ?? null } : {}) },
+      metrics: { returned_bytes: Buffer.byteLength(out), full_bytes: Buffer.byteLength(text) } });
+    console.log(out);
   }
 } else if (cmd === "brief") {
   const brief = parseInput(args[0] && args[0].trim().startsWith("{") ? args[0] : fs.readFileSync(0, "utf8"));

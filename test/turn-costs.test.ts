@@ -116,3 +116,17 @@ test('collector: the hourly due pass recomputes turn costs from stored rows with
   const r2 = await runPass({ due: true }, { db, localJobs: false, now: () => now + 60_000, agentNames: () => names, fetchImpl: (async () => { fetched++; throw new Error('x'); }) as any });
   assert.ok(!r2.ran.includes('turn_costs'), 'not due again within the hour');
 });
+
+test('collector: a slow pass does not push the next hourly turn-cost run past its slot (Dec 29 21:50 UTC skip)', async () => {
+  const start = T0 + 60 * 60_000;
+  for (const ep of ['quota', 'detail']) db.prepare("INSERT INTO collector_state (collector, endpoint, last_attempt_at) VALUES (?, ?, ?)").run(COLLECTOR, ep, new Date(start + 7200_000).toISOString());
+  // Every clock read inside the pass advances 5.3 s, like the slow API phase before turn costs on Dec 29 20:50 UTC.
+  let t = start;
+  const slow = () => { const v = t; t += 5300; return v; };
+  const r1 = await runPass({ due: true }, { db, localJobs: false, now: slow, agentNames: () => names });
+  assert.ok(r1.ran.includes('turn_costs'));
+  assert.equal(getState(db, 'turn_costs').last_attempt_at, new Date(start).toISOString(), 'stamped at the pass start');
+  assert.ok(Date.parse(getState(db, 'turn_costs').last_success_at) > start, 'success keeps the finish time');
+  const r2 = await runPass({ due: true }, { db, localJobs: false, now: () => start + 3600_000, agentNames: () => names });
+  assert.ok(r2.ran.includes('turn_costs'), 'the next pass one hour after the slow pass start still runs');
+});

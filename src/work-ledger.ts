@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { claudeDispatchPilot } from './claude-dispatch.ts';
 import { execFile } from 'node:child_process';
 import { emit } from './telemetry.ts';
 import { recordActivity } from './activity.ts';
@@ -378,12 +379,35 @@ export type Due = { w: WorkItem; entry: WakeEntry; reason: string; /** The pr-wa
  */
 const dispatchState = (w: WorkItem): string => `work:${workStateHash(w)}:${Math.min(w.attempts + 1, 2)}`;
 
-/** One wake for every due item of one owner (one PR's blockers, or one review request), deduped per item, head and attempt. */
+/** One wake for every due item of one owner (one PR's blockers, or one review request), deduped per item, head and attempt. With the Phase 2
+ * pilot on (src/claude-dispatch.ts, AB_CLAUDE_DISPATCH=on), Engineer's eligible failed checks go straight to Claude Code instead and are marked
+ * dispatched the same way; the rest wake the owner as before. */
 async function dispatch(db: DatabaseSync, due: Due[], send: WorkSend | undefined, at: string, instruction = DISPATCH_INSTRUCTION): Promise<string[]> {
   const owner = due[0]?.w.owner;
   if (!send || !owner || owner === 'script' || owner === 'Eric') return [];
   const startedAt = Date.now();
   const attemptOf = (w: WorkItem) => w.attempts + 1;
+  const markPending = (list: Due[]) => { for (const { pending } of list) if (pending) { try { db.prepare("UPDATE pr_watch_seen SET sent_at = ?, delivery = 'sent' WHERE pr = ? AND kind = ? AND ext_id = ? AND sent_at IS NULL").run(at, pending.pr, pending.kind, pending.ext_id); } catch { /* no pr-watch table: nothing to mark */ } } };
+  const assigned = (w: WorkItem, reason: string, extra: Json = {}) => {
+    const backoff = REDISPATCH_BACKOFF_MS[Math.min(attemptOf(w) - 1, REDISPATCH_BACKOFF_MS.length - 1)];
+    return { state: 'assigned', attempts: attemptOf(w), dispatched_at: at, assigned_at: w.assigned_at ?? at, lease_until: new Date(Date.parse(at) + LEASE_MS).toISOString(), next_try_at: new Date(Date.parse(at) + LEASE_MS + backoff).toISOString(), waiting_on: null,
+      detail: JSON.stringify({ ...detailOf(w), dispatch_state: workStateHash(w), dispatch_reason: reason, ...extra }) } as const;
+  };
+  if (owner === 'Engineer') {
+    const pilot = claudeDispatchPilot(db, due.map(({ w }) => ({ id: w.id, kind: w.kind, owner: w.owner, pr: w.pr, sha: w.sha, attempts: w.attempts, detail: detailOf(w) })));
+    const launched = new Map(pilot.launched.map((l) => [l.id, l]));
+    if (launched.size) {
+      const took = due.filter((d) => launched.has(d.w.id));
+      markPending(took);
+      for (const { w, reason } of took) {
+        setWork(db, w.id, assigned(w, reason, { claude_dispatch_sha: w.sha, claude_launch_id: launched.get(w.id)!.launch_id }), `claude_dispatch:${reason}`, at);
+        automationOp({ op: 'claude_dispatch', item: w.id, pr: w.pr, sha: w.sha, startedAt, outcome: launched.get(w.id)!.status, ai: true, meta: { launch_id: launched.get(w.id)!.launch_id } });
+      }
+      due = due.filter((d) => !launched.has(d.w.id));
+      if (!due.length) return took.map((d) => d.w.id);
+      return [...took.map((d) => d.w.id), ...await dispatch(db, due, send, at, instruction)];
+    }
+  }
   const text = due.map(({ w, entry, reason }) => `${entry.ref}${attemptOf(w) > 1 ? ` (dispatch ${attemptOf(w)} of ${MAX_DISPATCHES}: ${reason.replace(/_/g, ' ')})` : ''}`).join('\n');
   const payload = { event: 'work.dispatch', to_bot: owner, text, instruction, read_more: `ab context --bot ${owner}` };
   let ok = false;
@@ -391,14 +415,11 @@ async function dispatch(db: DatabaseSync, due: Due[], send: WorkSend | undefined
     ok = await wakeBot({ db, kind: 'act', bot: owner.toLowerCase(), items: due.map(({ w, entry }) => ({ ...entry, state: dispatchState(w) })), send, payload, task: 'work-ledger', at, refs: due.map((d) => d.w.id),
       okLine: `work-ledger: dispatched ${owner} on ${due.map((d) => `${d.w.id} (${d.reason}, ${attemptOf(d.w)}/${MAX_DISPATCHES})`).join(', ')}`, failLine: `work-ledger: ${owner}'s webhook did not accept ${due.map((d) => d.w.id).join(', ')}` });
   } catch (e) { console.error(`work-ledger: dispatch of ${due.map((d) => d.w.id).join(', ')} failed: ${String((e as Error)?.message ?? e).slice(0, 200)}`); }
-  if (ok) for (const { pending } of due) if (pending) { try { db.prepare("UPDATE pr_watch_seen SET sent_at = ?, delivery = 'sent' WHERE pr = ? AND kind = ? AND ext_id = ? AND sent_at IS NULL").run(at, pending.pr, pending.kind, pending.ext_id); } catch { /* no pr-watch table: nothing to mark */ } }
+  if (ok) markPending(due);
   for (const { w, reason } of due) {
     const attempt = attemptOf(w);
     const backoff = REDISPATCH_BACKOFF_MS[Math.min(attempt - 1, REDISPATCH_BACKOFF_MS.length - 1)];
-    setWork(db, w.id, ok
-      ? { state: 'assigned', attempts: attempt, dispatched_at: at, assigned_at: w.assigned_at ?? at, lease_until: new Date(Date.parse(at) + LEASE_MS).toISOString(), next_try_at: new Date(Date.parse(at) + LEASE_MS + backoff).toISOString(), waiting_on: null,
-        detail: JSON.stringify({ ...detailOf(w), dispatch_state: workStateHash(w), dispatch_reason: reason }) }
-      : { state: 'failed_to_start', attempts: attempt, next_try_at: new Date(Date.parse(at) + backoff).toISOString() }, ok ? `dispatched:${reason}` : `dispatch_refused:${reason}`, at);
+    setWork(db, w.id, ok ? assigned(w, reason) : { state: 'failed_to_start', attempts: attempt, next_try_at: new Date(Date.parse(at) + backoff).toISOString() }, ok ? `dispatched:${reason}` : `dispatch_refused:${reason}`, at);
     emit({ source: 'wake', kind: 'work.dispatch', occurred_at: at, outcome: ok ? 'delivered' : 'refused', bot: owner, pr: w.pr.split('#')[1] ?? null, repo: w.pr.split('#')[0], sha: w.sha, correlation_id: w.id, trigger: attempt > 1 ? 'retry' : 'event',
       meta: { item: w.id, reason, attempt, of: MAX_DISPATCHES, batch: due.length, state_hash: workStateHash(w), prev_state_hash: detailOf(w).dispatch_state ?? null,
         state_changed: detailOf(w).dispatch_state ? detailOf(w).dispatch_state !== workStateHash(w) : null, dedupe_key: `work:${w.sha ?? ''}:${attempt}`, lease_at_dispatch: w.lease_until, prior_state: w.state } });
