@@ -20,13 +20,15 @@ const EDITED = 'Eric rewrote this: please keep the status comment.';
 let tick = Date.now();
 const nextAt = () => new Date((tick += 1000)).toISOString();
 
-function mockGh(o: { fail?: (args: string[]) => Error | null; existing?: Json[] } = {}) {
+function mockGh(o: { fail?: (args: string[]) => Error | null; existing?: Json[]; respond?: (args: string[]) => string | undefined } = {}) {
   const calls: { args: string[]; input?: string }[] = [];
   const comments: Json[] = o.existing ?? [];
   const gh: GhRunner = async (args, input) => {
     calls.push({ args, input });
     const f = o.fail?.(args);
     if (f) throw f;
+    const said = o.respond?.(args);
+    if (said !== undefined) return said;
     if (args[0] === 'api' && args[1] === 'user') return 'eric-login\n';
     if (args.includes('--slurp')) return JSON.stringify([comments]);
     if (args.includes('POST')) {
@@ -375,7 +377,7 @@ test('a Post tapped as a review finding on a single-reply card posts the reply i
 });
 
 test('a prc card with no answers_comment, approved before the fix, posts into its thread under the approval it already has (Dec 30 2026)', async () => {
-  const e = setup({ card: replyCard({ answers_comment: undefined, group: '#2446' }) });
+  const e = setup({ card: replyCard({ answers_comment: undefined, group: '#2446' }), gh: mockGh({ existing: [{ id: 4907238272, user: { login: 'cursor' }, body: 'Security finding' }] }) });
   approveMessage(open(e.dbPath), { cardId: 'engineer-prc-2446-4907238272', destination: 'github', text: REPLY, at: '2026-12-30T20:00:00.000Z' });
   assert.equal((await e.sendRaw(reviewAnswer('post'))).status, 200);
   assert.equal(e.g.posts().length, 1);
@@ -744,4 +746,166 @@ test('sameBodyModuloSha: only a prefix abbreviation of at least 7 hex of the sam
   assert.ok(!sameBodyModuloSha('Fixed in e2f8c351d7.', 'Fixed in e2f8c36.'));
   assert.ok(!sameBodyModuloSha('Fixed in e2f8c351d7.', 'Done in e2f8c35.'));
   assert.ok(!sameBodyModuloSha('Fixed in e2f8c3.', 'Fixed in e2f8c35.'), 'under 7 hex is not a sha');
+});
+
+// Dec 30 2026 review of 5e17ea6: a prc card id is not always the comment being answered. Shapes as stored on the live board.
+const PR2446 = 'https://github.com/ROWSHR/rows-backend/pull/2446';
+const FIX_SHA = 'abc1234def5678abc1234def5678abc1234def56';
+const TEXT_2446 = 'Good catch. Fixed in {commit}: cancel now checks that the rate has not taken effect again after the employee lock, so a wait that crosses its start date returns the same validation error instead of deleting a live rate.';
+// engineer-prc-2446-5090251032 (message_approvals 734): built on thread 5090251032, its context presents Bugbot's 5102664819, no answers_comment.
+const card2446 = (extra: Json = {}): Json => ({
+  id: 'engineer-prc-2446-5090251032', title: 'Pay rate cancel skips post-lock date check', raised_by: 'Engineer', group: '#2446', card_ref: PR2446,
+  context: 'Canceling a scheduled pay rate deletes it before it takes effect, under the employee lock.\n\n**Verdict: Bugbot is right, but it\'s a narrow race.** I recommend repeating the "already in effect" check after the lock.\n\n' +
+    `[Bugbot on PositionsAndPayController.php:1846](${PR2446}#discussion_r5102664819):\n\n> \`cancelPayRate\` now waits for the employee lock, then only checks that the rate row still exists.\n>\n> If that wait crosses the rate's start date, the request still deletes a rate that is already in effect.\n\nThis needs the lock wait to cross midnight.`,
+  question: `Should canceling a scheduled pay rate on [#2446](${PR2446}) recheck that the rate hasn't started after the employee lock?`, what_happens_after: 'The reply posts.',
+  options: [{ id: 'fix', label: 'Recheck after the lock', post_text: TEXT_2446 }, { id: 'leave', label: 'Leave it' }],
+  created_at: '2026-12-30T21:00:00.000Z', updated_at: '2026-12-30T21:00:00.000Z',
+  answer: { answer: 'send', answer_label: 'Post to GitHub', answered_by: 'app', answered_at: '2026-12-30T22:18:05.132Z', action: 'send', text: TEXT_2446 },
+  post_hold: { reason: 'needs_sha', message: "Waiting on the fix commit, posts by itself once it's on the PR.", text: TEXT_2446, at: '2026-12-30T22:18:06.938Z' },
+  fix_sha: FIX_SHA,
+  ...extra,
+});
+const BOTH_THREADS = [{ id: 5090251032, user: { login: 'cursor' }, body: 'Concurrent rate cancel can falsely refuse' }, { id: 5102664819, user: { login: 'cursor' }, body: 'Pay rate cancel skips post-lock date check' }];
+// The PR head and compare calls of the fix-commit check (src/fix-claim.ts onPrBranch): the commit is on the branch.
+const onBranch = (more: (args: string[]) => string | undefined = () => undefined) => (args: string[]): string | undefined => {
+  const path = args.find((a) => a.startsWith('repos/')) ?? '';
+  if (!args.includes('POST') && /\/pulls\/\d+$/.test(path)) return JSON.stringify({ state: 'open', head: { sha: 'f'.repeat(40) } });
+  if (/\/compare\//.test(path)) return JSON.stringify({ status: 'ahead' });
+  return more(args);
+};
+const replyPaths = (g: ReturnType<typeof mockGh>) => g.posts().map((p) => p.args.find((a) => a.startsWith('repos/')));
+
+test('engineer-prc-2446-5090251032, approved with no answers_comment, posts in the thread its context answers (5102664819), not the id\'s sibling thread', async () => {
+  const g = mockGh({ existing: [...BOTH_THREADS], respond: onBranch() });
+  const e = setup({ card: card2446(), gh: g });
+  approveMessage(open(e.dbPath), { cardId: 'engineer-prc-2446-5090251032', destination: 'github', text: TEXT_2446, at: '2026-12-30T22:18:05.132Z' });
+  await e.sweep();
+  assert.deepEqual(replyPaths(g), ['repos/ROWSHR/rows-backend/pulls/2446/comments/5102664819/replies']);
+  assert.ok(!g.calls.some((c) => c.args.join(' ').includes('5090251032')), 'the sibling thread is never touched');
+  assert.equal(e.cardNow().posted.via, 'board');
+  assert.deepEqual(approvals(e.dbPath, 'engineer-prc-2446-5090251032').map((a) => a.status), ['delivered'], 'posted under approval 734, no re-approval');
+});
+
+test('a prc card that presents two other comments as answered posts nowhere and goes back to Engineer once', async () => {
+  const g = mockGh({ existing: [...BOTH_THREADS], respond: onBranch() });
+  const ctx = `[Bugbot](${PR2446}#discussion_r5102664819):\n> skips the post-lock check\n\n[Cally](${PR2446}#discussion_r5102664900):\n> also this`;
+  const e = setup({ card: card2446({ context: ctx }), gh: g });
+  approveMessage(open(e.dbPath), { cardId: 'engineer-prc-2446-5090251032', destination: 'github', text: TEXT_2446, at: '2026-12-30T22:18:05.132Z' });
+  await e.sweep();
+  await e.sweep();
+  assert.equal(g.posts().length, 0);
+  assert.equal(e.cardNow().post_hold.reason, 'returned');
+  assert.match(e.cardNow().post_hold.message, /5102664819, 5102664900.*ab answers-comment engineer-prc-2446-5090251032/);
+  assert.deepEqual(e.bot.map((b) => b.post_failed?.detail), ['unclear_destination'], 'Engineer is woken once');
+  assert.deepEqual(approvals(e.dbPath, 'engineer-prc-2446-5090251032').map((a) => a.status), ['approved']);
+});
+
+// engineer-prc-2869-8235797648 (message_approvals 739): the id is a top-level issue comment on rows-backend#2869; no answers_comment, no link to it.
+const PR2869 = 'https://github.com/ROWSHR/rows-backend/pull/2869';
+const TOP_TEXT = 'Yes, fixed in {commit}: when the employee has no primary but has an active or pending employment at the selected company, this endpoint now returns that company\'s payroll options.';
+const card2869 = (id = 'engineer-prc-2869-8235797648'): Json => ({
+  id, title: 'Payroll options with no primary', raised_by: 'Engineer', group: '#2869', card_ref: PR2869,
+  context: `[#2869](${PR2869}) lets a company admin set up a rehire whose earlier job had no position.\n\n> Testing step 2 says the admin can add a position when the earlier job had none. Could that endpoint allow it?`,
+  question: 'Allow payroll options with no primary?', what_happens_after: 'The reply posts.',
+  options: [{ id: 'fix', label: 'Allow it', post_text: TOP_TEXT }, { id: 'leave', label: 'Leave it' }],
+  created_at: '2026-12-30T21:00:00.000Z', updated_at: '2026-12-30T21:00:00.000Z',
+  answer: { answer: 'send', answer_label: 'Post to GitHub', answered_by: 'app', answered_at: '2026-12-30T22:25:23.499Z', action: 'send', text: TOP_TEXT },
+  post_hold: { reason: 'needs_sha', message: 'Waiting on the fix commit.', text: TOP_TEXT, at: '2026-12-30T22:25:24.000Z' },
+  fix_sha: FIX_SHA,
+});
+const issueComment = (id: string, found: Json | number) => (args: string[]): string | undefined => {
+  if (!args.includes(`repos/ROWSHR/rows-backend/issues/comments/${id}`)) return undefined;
+  if (typeof found === 'number') throw new GhApiError(`gh: Not Found (HTTP ${found})`, found);
+  return JSON.stringify(found);
+};
+
+test('engineer-prc-2869-8235797648: the id is not a review comment but GitHub confirms a top-level comment on #2869, so it posts top-level as before', async () => {
+  const g = mockGh({ existing: [{ id: 5000000001, user: { login: 'cursor' }, body: 'unrelated review comment' }], respond: onBranch(issueComment('8235797648', { id: 8235797648, issue_url: 'https://api.github.com/repos/ROWSHR/rows-backend/issues/2869' })) });
+  const e = setup({ card: card2869(), gh: g });
+  approveMessage(open(e.dbPath), { cardId: 'engineer-prc-2869-8235797648', destination: 'github', text: TOP_TEXT, at: '2026-12-30T22:25:23.499Z' });
+  await e.sweep();
+  assert.deepEqual(replyPaths(g), ['repos/ROWSHR/rows-backend/issues/2869/comments']);
+  assert.ok(!g.calls.some((c) => c.args.join(' ').includes('comments/8235797648/replies')), 'never a reply to a review comment that does not exist');
+  assert.deepEqual(approvals(e.dbPath, 'engineer-prc-2869-8235797648').map((a) => a.status), ['delivered']);
+});
+
+test('an inferred comment id that is neither a review comment nor a top-level comment on the PR posts nowhere and goes back to Engineer', async () => {
+  for (const found of [404, { id: 8235797999, issue_url: 'https://api.github.com/repos/ROWSHR/rows-backend/issues/1234' }] as const) {
+    const g = mockGh({ existing: [], respond: onBranch(issueComment('8235797999', found)) });
+    const e = setup({ card: card2869('engineer-prc-2869-8235797999'), gh: g });
+    approveMessage(open(e.dbPath), { cardId: 'engineer-prc-2869-8235797999', destination: 'github', text: TOP_TEXT, at: '2026-12-30T22:25:23.499Z' });
+    await e.sweep();
+    assert.equal(g.posts().length, 0, JSON.stringify(found));
+    assert.equal(e.cardNow().post_hold.reason, 'returned');
+    assert.match(e.cardNow().post_hold.message, /comment 8235797999 is neither a review comment nor a top-level comment on rows-backend#2869/);
+    assert.deepEqual(e.bot.map((b) => b.post_failed?.detail), ['unclear_destination']);
+  }
+});
+
+test('a failed top-level lookup keeps the reply queued for retry and posts nothing', async () => {
+  const g = mockGh({ existing: [], respond: onBranch(issueComment('8235797648', 502)) });
+  const e = setup({ card: card2869(), gh: g });
+  approveMessage(open(e.dbPath), { cardId: 'engineer-prc-2869-8235797648', destination: 'github', text: TOP_TEXT, at: '2026-12-30T22:25:23.499Z' });
+  await e.sweep();
+  assert.equal(g.posts().length, 0);
+  assert.equal(e.cardNow().post_hold.reason, 'retry');
+  assert.equal(e.bot.length, 0);
+});
+
+test('an explicit answers_comment thread still wins: no review-comment check, no top-level lookup', async () => {
+  const g = mockGh({ existing: [], respond: onBranch() });
+  const e = setup({ card: card2446({ answers_comment: { author: 'cursor', pr: 2446, url: `${PR2446}#discussion_r5090251032`, body: 'Concurrent rate cancel can falsely refuse' } }), gh: g });
+  approveMessage(open(e.dbPath), { cardId: 'engineer-prc-2446-5090251032', destination: 'github', text: TEXT_2446, at: '2026-12-30T22:18:05.132Z' });
+  await e.sweep();
+  assert.deepEqual(replyPaths(g), ['repos/ROWSHR/rows-backend/pulls/2446/comments/5090251032/replies']);
+  assert.ok(!g.calls.some((c) => c.args.join(' ').includes('/issues/comments/')));
+});
+
+const abRun = (dbPath: string, ...args: string[]) => spawnSync(process.execPath, ['bin/ab.mjs', ...args], { env: { ...abEnv(), AGENT_BOARD_DB: dbPath, AB_NO_SERVER: '1', AB_NO_GH: '1', AB_NO_FORWARD: '1', AB_FILE: '' }, encoding: 'utf8' });
+
+test('ab answers-comment names the thread of an answered, unposted card: keeps his answer, approval and hold, never posts, and a handed-back reply then posts there', async () => {
+  const g = mockGh({ existing: [...BOTH_THREADS], respond: onBranch() });
+  const ctx = `[Bugbot](${PR2446}#discussion_r5102664819):\n> skips the post-lock check\n\n[Cally](${PR2446}#discussion_r5102664900):\n> also this`;
+  const e = setup({ card: card2446({ context: ctx }), gh: g });
+  approveMessage(open(e.dbPath), { cardId: 'engineer-prc-2446-5090251032', destination: 'github', text: TEXT_2446, at: '2026-12-30T22:18:05.132Z' });
+  await e.sweep();
+  assert.equal(e.cardNow().post_hold.reason, 'returned');
+  const callsBefore = g.calls.length;
+
+  const bad = [
+    abRun(e.dbPath, 'answers-comment', 'engineer-prc-2446-5090251032', '--url', `${PR2446}#discussion_r5102664819`, '--bot', 'QA'),
+    abRun(e.dbPath, 'answers-comment', 'engineer-prc-2446-5090251032', '--url', 'https://github.com/ROWSHR/rows-backend/pull/2845#discussion_r5102681160', '--bot', 'Engineer'),
+    abRun(e.dbPath, 'answers-comment', 'engineer-prc-2446-5090251032', '--url', `${PR2446}`, '--bot', 'Engineer'),
+  ];
+  assert.deepEqual(bad.map((r) => r.status), [2, 2, 2], bad.map((r) => r.stderr).join('\n'));
+  assert.equal(e.cardNow().answers_comment, undefined, 'a refused correction changes nothing');
+
+  const r = abRun(e.dbPath, 'answers-comment', 'engineer-prc-2446-5090251032', '--url', `${PR2446}#discussion_r5102664819`, '--bot', 'Engineer');
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.deepEqual(out.answers_comment, { pr: 2446, url: `${PR2446}#discussion_r5102664819`, repo: 'ROWSHR/rows-backend' });
+  assert.equal(out.requeued, true);
+  const now = e.cardNow();
+  assert.equal(now.answer.action, 'send', 'his answer stays');
+  assert.equal(now.post_hold.text, TEXT_2446, 'the held text stays');
+  assert.equal(now.post_hold.reason, 'retry');
+  assert.equal(now.posted, undefined);
+  assert.equal(g.calls.length, callsBefore, 'the command itself calls nothing on GitHub');
+
+  await e.sweep();
+  assert.deepEqual(replyPaths(g), ['repos/ROWSHR/rows-backend/pulls/2446/comments/5102664819/replies']);
+  assert.deepEqual(approvals(e.dbPath, 'engineer-prc-2446-5090251032').map((a) => a.status), ['delivered'], 'the original approval, delivered; no new one');
+  assert.equal(abRun(e.dbPath, 'answers-comment', 'engineer-prc-2446-5090251032', '--url', `${PR2446}#discussion_r5102664819`, '--bot', 'Engineer').status, 4, 'a posted card cannot be re-pointed');
+});
+
+test('ab answers-comment on a card still waiting for its fix commit keeps the needs_sha hold, and takes a top-level #issuecomment URL (Grok Bot)', () => {
+  const e = setup({ card: card2869() });
+  const r = abRun(e.dbPath, 'answers-comment', 'engineer-prc-2869-8235797648', '--url', `${PR2869}#issuecomment-8235797648`, '--bot', 'Grok Bot');
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(JSON.parse(r.stdout).requeued, false);
+  assert.equal(e.cardNow().post_hold.reason, 'needs_sha');
+  assert.equal(e.cardNow().answers_comment.url, `${PR2869}#issuecomment-8235797648`);
+  const unanswered = setup({ card: card2869() });
+  const b = unanswered.stored(); delete b.decisions[0].answer; delete b.decisions[0].post_hold; unanswered.write(b);
+  assert.equal(abRun(unanswered.dbPath, 'answers-comment', 'engineer-prc-2869-8235797648', '--url', `${PR2869}#issuecomment-8235797648`, '--bot', 'Engineer').status, 4, 'an unanswered card is re-raised instead');
 });

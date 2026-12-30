@@ -108,6 +108,12 @@
 //   ab fix-sha <card-id> <sha> [--finding N]       The commit that holds the fix a reply claims; the board posts the reply by itself once it is on the PR branch.
 //                                                      Never posts anything itself. A card with several findings needs --finding N; an already posted reply or
 //                                                      settled finding exits 4, a card that is not a GitHub reply exits 2, unknown card exit 5. -> {"ok","id","fix_sha"}
+//   ab answers-comment <card-id> --url <comment URL> --bot <Grok Bot|the card's bot>
+//                                                      names the comment an answered, unposted GitHub reply answers: a review thread (…/pull/N#discussion_r<id>)
+//                                                      or a top-level PR comment (…/pull/N#issuecomment-<id>) on the card's PR. Keeps Eric's answer, his approval
+//                                                      and the hold; a reply handed back (post_hold returned, e.g. "can't tell which comment this answers")
+//                                                      is queued again and the board posts it by itself. Never posts. Bad input exit 2, posted or unanswered
+//                                                      card exit 4, unknown card exit 5. -> {"ok","id","answers_comment","requeued","post_hold"}
 //   ab post-hold <card-id> [--reason R --message M --text T [--sha S] [--attempt N --next ISO]]   Board-only outbox: a reply Eric approved, held for its
 //                                                      fix commit (--sha), queued after a GitHub error (retry: --attempt, backoff until --next), or handed back
 //                                                      (no --message clears it). R is needs_sha, not_on_branch, retry or returned; --reason and --text go with --message.
@@ -611,6 +617,7 @@ function workItemProofKey(raw) {
 import { rulesMarkdown } from "../src/bot-rules.ts";
 import { raiseError } from "../src/card-errors.ts";
 import { FIX_SHA_RE, fixReplyError } from "../src/fix-claim.ts";
+import { setAnswersComment } from "../src/answers-comment-fix.ts";
 import { hiddenCardIds } from "../src/notice-card-ids.ts";
 import { ciStatusOnly, CI_STATUS_MESSAGE } from "../src/ci-status-notice.ts";
 import { PUSH_CARD_USAGE, runPushCard } from "../src/push-card.ts";
@@ -1827,6 +1834,18 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   save(f, f.b);
   log({ op: "fix-sha", id, sha: sha.slice(0, 9) });
   console.log(JSON.stringify({ ok: true, id, fix_sha: sha.toLowerCase() }));
+} else if (cmd === "answers-comment") {
+  // ab answers-comment <card-id> --url <comment URL> --bot <Grok Bot|the card's bot>: points an approved, unposted reply at the comment it answers
+  // (src/answers-comment-fix.ts). engineer-prc-2446-5090251032 was approved with its id on a sibling thread and no supported way to correct it (Dec 30 2026).
+  const url = flag(args, "--url"), acBot = flag(args, "--bot"), id = args[0];
+  if (!id || args.length !== 1 || !nonBlank(url) || !nonBlank(acBot)) die(2, "usage: ab answers-comment <card-id> --url <comment URL: github.com/<owner>/<repo>/pull/<n>#discussion_r<id> or #issuecomment-<id>> --bot <Grok Bot|the card's bot>");
+  lock(); const f = load(); const d = postRecord(f.b, id);
+  if (!d) die(5, "no decision " + id + " on the board");
+  const r = setAnswersComment(d, url, acBot);
+  if (!r.ok) die(r.code, "answers-comment: " + r.error);
+  save(f, f.b);
+  log({ op: "answers-comment", id, url: r.answers_comment.url, bot: acBot, requeued: r.requeued });
+  console.log(JSON.stringify({ ok: true, id, answers_comment: r.answers_comment, requeued: r.requeued, post_hold: d.post_hold ? { ...d.post_hold, text: undefined } : null }));
 } else if (cmd === "restore") {
   const id = args[0];
   if (!id || args.length !== 1) die(2, "usage: ab restore <id>");
@@ -3272,5 +3291,5 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (args.includes(FULL_FLAG)) printOnce("ab rules --full", rulesMarkdown());
   else printOnce("ab rules", markdownSummary(rulesMarkdown(), "ab rules --full"));
 } else {
-  die(2, "usage: ab raise|build|schema|say|note|assistant|slack-draft|slack-posted|posted|send-error|slack-error|post-hold|fix-sha|answer|heal-answers|read|show|thread|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|review-close|review-rows|split-context|gh-refresh|detail|ticket|ticket-summaries|plan|plans|carry-cards|stamp|heads|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|help|backfill-stamps|backfill-titles|project-refresh|undo-pass|push-card|ci-diagnosis|work|continuation|ready-push|done|activity|auth|writes|brief|handoff|idea|video-built|spike-verdict|qa-record|qa-escape|qa-finding (ab help lists them; see header of " + process.argv[1] + ")");
+  die(2, "usage: ab raise|build|schema|say|note|assistant|slack-draft|slack-posted|posted|send-error|slack-error|post-hold|fix-sha|answers-comment|answer|heal-answers|read|show|thread|context|decisions|prune|notify|clear|restore|priority|glance|mypr|pr-status|reviews|review-status|review-close|review-rows|split-context|gh-refresh|detail|ticket|ticket-summaries|plan|plans|carry-cards|stamp|heads|reply|supersede|already-answered|wipe|drop-bulk-options|ask|open|check|lint|rules|help|backfill-stamps|backfill-titles|project-refresh|undo-pass|push-card|ci-diagnosis|work|continuation|ready-push|done|activity|auth|writes|brief|handoff|idea|video-built|spike-verdict|qa-record|qa-escape|qa-finding (ab help lists them; see header of " + process.argv[1] + ")");
 }

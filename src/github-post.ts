@@ -3,6 +3,8 @@
 // and no bot is woken. Modelled on src/slack-send.ts; it shares its target/post shape so src/ui-routes.ts treats both alike.
 // - Where it goes: answers_comment.url ending #discussion_r<id> is a reply in that review thread (POST pulls/{pr}/comments/{id}/replies);
 //   anything else is a PR comment (POST issues/{pr}/comments). The repo and PR come from answers_comment, else the card's PR link or group.
+//   With no thread in answers_comment, a prc card's thread is read off the card (destinationOf): checked against the PR's review comments first,
+//   posted top-level only when GitHub confirms a top-level comment with that id on the PR, and held back to its bot when unclear (ab answers-comment).
 // - Safe to repeat: a card with posted via board is never posted again; one post per card at a time (in-process lock); before every POST the
 //   thread's comments are listed and an identical one by the same user is adopted instead of posting twice.
 // - A reply that claims a fix ("Done", "Fixed in {commit}") must name a commit that is on the PR branch on GitHub (src/fix-claim.ts). With no commit
@@ -120,30 +122,40 @@ const flatten = (text: string): Json[] => {
 
 /**
  * Where the card's comment goes: repo (without owner), PR number, and the review comment it replies to (if it is a thread reply). The thread is
- * answers_comment.url's `#discussion_r<id>`; when that URL names no comment (or there is no answers_comment), a prc card id
- * (`engineer-prc-<pr>-<comment>`, `qa-prc-...`, src/comment-ids.ts prcThreadOf) names it, so the reply goes in the thread and never top-level
- * (#2024 and #2903 replies posted top-level, Dec 30 2026). A URL naming a top-level comment or review keeps the post top-level.
+ * answers_comment.url's `#discussion_r<id>`, which always wins; when that URL names no comment (or there is no answers_comment), the prc card
+ * (`engineer-prc-<pr>-<comment>`, `qa-prc-...`, src/comment-ids.ts prcThreadOf) names it: the comment its context presents as answered, else its
+ * id. So the reply goes in that thread, never top-level (#2024 and #2903 replies posted top-level, Dec 30 2026) and never in a sibling thread the
+ * id happens to name (engineer-prc-2446-5090251032 answers discussion_r5102664819). Such a guessed thread, or an answers_comment raise filled
+ * the same way (no author or body, the prcThreadOf URL), is `inferred: true`: the poster checks it is a review comment before replying, and
+ * posts top-level when it is a top-level comment on that PR (engineer-prc-2869-8235797648). `ambiguous` lists the comments when the card
+ * presents several and none is its id: replyTo is null and the poster posts nothing. A URL naming a top-level comment or review stays top-level.
  * Message approvals (src/message-approval.ts approvedFor) match on card id and text, not on this destination, so the fallback needs no re-approval.
  *
  * @example
  * ```ts
  * import { destinationOf } from './github-post.ts'
  * const ref = 'https://github.com/ROWSHR/rows-backend/pull/2845'
- * assert.deepEqual(destinationOf({ id: 'engineer-prc-2845-5102681160', card_ref: ref }), { repo: 'rows-backend', pr: 2845, replyTo: '5102681160' })
+ * assert.deepEqual(destinationOf({ id: 'engineer-prc-2845-5102681160', card_ref: ref }), { repo: 'rows-backend', pr: 2845, replyTo: '5102681160', inferred: true })
  * assert.deepEqual(destinationOf({ id: 'x', card_ref: ref }), { repo: 'rows-backend', pr: 2845, replyTo: null })
- * assert.equal(destinationOf({ id: 'engineer-prc-2845-1', card_ref: ref, answers_comment: { pr: 2845, url: ref + '#discussion_r7' } }).replyTo, '7')
+ * assert.deepEqual(destinationOf({ id: 'engineer-prc-2845-1', card_ref: ref, answers_comment: { pr: 2845, url: ref + '#discussion_r7' } }), { repo: 'rows-backend', pr: 2845, replyTo: '7' })
+ * assert.deepEqual(destinationOf({ id: 'engineer-prc-2845-1', card_ref: ref, context: `[A](${ref}#discussion_r2):\n> a\n\n[B](${ref}#discussion_r3):\n> b` }).ambiguous, ['2', '3'])
  * ```
  */
-export function destinationOf(card: Json): { repo: string; pr: number; replyTo: string | null } | null {
+export function destinationOf(card: Json): { repo: string; pr: number; replyTo: string | null; inferred?: true; ambiguous?: string[] } | null {
   const a = card.answers_comment ?? {};
   const where = cardPr(card);
   const repo = String(a.repo ?? '').replace(/^[^/]+\//, '') || where?.repo;
   const pr = Number.isInteger(Number(a.pr)) && Number(a.pr) > 0 ? Number(a.pr) : where?.pr;
   if (!repo || !pr) return null;
   const reply = /#discussion_r(\d+)/.exec(String(a.url ?? ''))?.[1] ?? null;
-  const prc = !reply && !commentIdOf(a.url) ? prcThreadOf(card) : null;
-  return { repo, pr, replyTo: reply ?? (prc && prc.pr === pr ? prc.commentId : null) };
+  const filled = !!reply && blank(a.author) && blank(a.body); // the shape raise's inferPrcAnswersComment writes
+  const prc = !commentIdOf(a.url) || filled ? prcThreadOf(card) : null;
+  if (reply) return { repo, pr, replyTo: reply, ...(filled && prc?.url === a.url ? { inferred: true as const } : {}) };
+  if (!prc || prc.pr !== pr) return { repo, pr, replyTo: null };
+  return prc.commentId === null ? { repo, pr, replyTo: null, ambiguous: prc.ambiguous } : { repo, pr, replyTo: prc.commentId, inferred: true };
 }
+
+const blank = (v: unknown): boolean => typeof v !== 'string' || v.trim() === '';
 
 /** The destination a message approval is recorded under (src/message-approval.ts): the PR, and the thread when it is a reply. */
 const destinationKey = (dest: { repo: string; pr: number; replyTo: string | null }): string => `github:${dest.repo}#${dest.pr}${dest.replyTo ? ':r' + dest.replyTo : ''}`;
@@ -327,6 +339,27 @@ export function makeGithubSend(deps: GithubSendDeps) {
     return hold('not_on_branch', fx.sha);
   }
 
+  /**
+   * Whether comment `id` is a top-level comment on PR `pr` (GET issues/comments/{id}, read-only): 'top_level' when its issue is that PR, 'elsewhere'
+   * when GitHub has no such comment (404) or it is on another issue. Any other failure throws a Fail, so the reply stays queued and is retried.
+   */
+  async function topLevelCommentOn(repo: string, pr: number, id: string): Promise<'top_level' | 'elsewhere'> {
+    let c: Json;
+    try { c = JSON.parse(await gh(['api', `repos/${OWNER}/${repo}/issues/comments/${id}`])); } catch (e) {
+      if ((e as any)?.status === 404) return 'elsewhere';
+      throw new Fail(`Could not check whether comment ${id} is a top-level comment on ${repo}#${pr}: ${errText(e)}`);
+    }
+    return new RegExp(`/issues/${pr}$`).test(String(c?.issue_url ?? '')) ? 'top_level' : 'elsewhere';
+  }
+
+  /** Holds an approved reply whose destination the card does not settle and hands it back once to the bot that wrote it; nothing is posted. */
+  async function returnUnclear(card: Json, body: string, why: string): Promise<PostOutcome> {
+    const fix = `ab answers-comment ${card.id} --url <the comment's URL> --bot ${typeof card.raised_by === 'string' ? card.raised_by : '<bot>'}`;
+    await writeCard(['post-hold', card.id, '--reason', 'returned', '--message', `Not posted: the board can't tell which comment this answers (${why}). Name it with ${fix}.`.slice(0, 300), '--text', body]);
+    if (card.post_hold?.reason !== 'returned') await wakeBot(card, body, { post_failed: { detail: 'unclear_destination', next: `Not posted because ${why}. Find the comment this reply answers and run ${fix} (a #discussion_r<id> or #issuecomment-<id> URL on the same PR). Eric's approval stays; do not re-raise or post it yourself.` } });
+    return { ok: true, held: 'returned', card_id: card.id };
+  }
+
   /** Posts the answer's text for a Post on a github_post card. Never throws. */
   async function post(cardId: string, text: string, o: { wake?: boolean; sweep?: boolean } = {}): Promise<PostOutcome> {
     if (inflight.has(cardId)) return { ok: null, skipped: 'inflight' };
@@ -338,11 +371,13 @@ export function makeGithubSend(deps: GithubSendDeps) {
       if (p?.via === 'board' && p.url) return { ok: true, id: String(p.id ?? ''), url: p.url, text: p.text ?? '', adopted: false, duplicate: true, card_id: cardId };
       let queued: string | null = card.post_hold?.text ?? null;
       try {
-        const dest = destinationOf(card);
+        let dest = destinationOf(card);
         if (!dest) throw new Fail('The card does not say which PR this goes on');
         let body = text.trim();
         if (!body) throw new Fail('The comment is blank');
         if (body.length > MAX_TEXT) throw new Fail(`The comment is ${body.length} characters; GitHub takes at most ${MAX_TEXT}`);
+        // The card presents several comments as the one it answers and none is its id: post nowhere, hand it back to its bot to name the thread.
+        if (dest.ambiguous) return await returnUnclear(card, body, `it presents comments ${dest.ambiguous.join(', ')} as the one it answers`);
         const fx = resolveFix(body, card.fix_sha);
         if (fx.needs) {
           const held = await holdUnlessOnBranch(card, dest, fx, body, o.wake !== false);
@@ -365,7 +400,15 @@ export function makeGithubSend(deps: GithubSendDeps) {
         const base = `repos/${OWNER}/${dest.repo}`;
         const login = await whoami();
         const list = dest.replyTo ? `${base}/pulls/${dest.pr}/comments?per_page=100` : `${base}/issues/${dest.pr}/comments?per_page=100`;
-        const listed = flatten(await gh(['api', '--paginate', '--slurp', list]));
+        let listed = flatten(await gh(['api', '--paginate', '--slurp', list]));
+        // A thread read off the card (destinationOf inferred) that is not one of the PR's review comments: a prc id also names top-level PR comments
+        // (engineer-prc-2869-8235797648). Posted top-level only when GitHub confirms that comment on this PR; never to a guessed place.
+        if (dest.replyTo && dest.inferred && !listed.some((x) => String(x.id) === dest!.replyTo)) {
+          const where = await topLevelCommentOn(dest.repo, dest.pr, dest.replyTo);
+          if (where === 'elsewhere') return await returnUnclear(card, body, `comment ${dest.replyTo} is neither a review comment nor a top-level comment on ${dest.repo}#${dest.pr}`);
+          dest = { repo: dest.repo, pr: dest.pr, replyTo: null };
+          listed = flatten(await gh(['api', '--paginate', '--slurp', `${base}/issues/${dest.pr}/comments?per_page=100`]));
+        }
         const threads = dest.replyTo ? threadIds(listed, dest.replyTo) : [];
         const mine = listed.filter((x) => x.user?.login === login && (!dest.replyTo || threads.includes(String(x.in_reply_to_id))));
         let existing = mine.find((x) => sameBody(x.body, body));

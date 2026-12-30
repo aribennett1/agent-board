@@ -679,8 +679,8 @@ export function glanceError(g: any, d: any = {}) {
   return null;
 }
 /**
- * The answers_comment shape error, or null. `d` is the card: an answers_comment whose url is the thread the card's prc id names
- * (src/comment-ids.ts prcThreadOf, as inferPrcAnswersComment fills it) needs no author or body, since the id already pins the thread.
+ * The answers_comment shape error, or null. `d` is the card: an answers_comment whose url is the thread a prc card answers (src/comment-ids.ts
+ * prcThreadOf: the comment its context presents, else its id; as inferPrcAnswersComment fills it) needs no author or body, since the card pins it.
  *
  * @example
  * ```ts
@@ -818,21 +818,25 @@ function prcAnswersHint(d: any) {
   const repo = /github\.com\/ROWSHR\/([^/]+)\/pull\//i.exec(String(d.card_ref ?? ""))?.[1] ?? "rows-backend";
   const url = "https://github.com/ROWSHR/" + repo + "/pull/" + m[1] + "#discussion_r" + m[2];
   return ". This card answers review comment " + m[2] + " on #" + m[1] + ", so add \"answers_comment\":{\"author\":\"<their login>\",\"pr\":" + m[1] +
-    ",\"path\":\"<file>\",\"line\":<line>,\"url\":\"" + url + "\",\"body\":\"<their comment>\"} and put your reply in options:[{id:\"post\",label:\"Post\",post_text:\"<exact reply>\"}]";
+    ",\"path\":\"<file>\",\"line\":<line>,\"url\":\"" + url + "\",\"body\":\"<their comment>\"} (a top-level PR comment's URL ends #issuecomment-" + m[2] + " instead) and put your reply in options:[{id:\"post\",label:\"Post\",post_text:\"<exact reply>\"}]";
 }
 /**
- * Fills a missing answers_comment on a prc card that posts to GitHub (post_text, or an option's post_text): {pr, url} of the thread its id
- * names (src/comment-ids.ts prcThreadOf, the same reading src/github-post.ts destinationOf uses). Returns a refusal when the id names a thread
- * but the repo is unknown (no card_ref or group for that PR), so the card never posts top-level by mistake (Engineer's #2024 and #2903 replies,
- * Dec 30 2026). A card naming the comment as a top-level comment or review, a statement, or a card that posts nothing is left alone. Mutates d.
+ * Fills a missing answers_comment on a prc card that posts to GitHub (post_text, or an option's post_text): {pr, url} of the thread it answers
+ * (src/comment-ids.ts prcThreadOf, the same reading src/github-post.ts destinationOf uses): the comment its context presents as answered, else
+ * its id. Returns a refusal when the repo is unknown (no card_ref or group for that PR), so the card never posts top-level by mistake (Engineer's
+ * #2024 and #2903 replies, Dec 30 2026), and when the context presents several comments and none is the id, so it never picks one
+ * (engineer-prc-2446-5090251032 was built on one thread and answered another). A card naming the comment as a top-level comment or review
+ * (answers_comment or a presented `#issuecomment-<id>` link: it posts top-level), a statement, or a card that posts nothing is left alone. Mutates d.
  *
  * @example
  * ```ts
  * import { inferPrcAnswersComment } from './raise-core.ts'
- * const d: any = { id: 'engineer-prc-2845-5102681160', card_ref: 'https://github.com/ROWSHR/rows-backend/pull/2845', options: [{ id: 'post', label: 'Post', post_text: 'Done.' }] }
+ * const u = 'https://github.com/ROWSHR/rows-backend/pull/2845'
+ * const d: any = { id: 'engineer-prc-2845-5102681160', card_ref: u, options: [{ id: 'post', label: 'Post', post_text: 'Done.' }] }
  * assert.equal(inferPrcAnswersComment(d), null)
- * assert.deepEqual(d.answers_comment, { pr: 2845, url: 'https://github.com/ROWSHR/rows-backend/pull/2845#discussion_r5102681160' })
+ * assert.deepEqual(d.answers_comment, { pr: 2845, url: u + '#discussion_r5102681160' })
  * assert.match(inferPrcAnswersComment({ id: 'qa-prc-12-34', post_text: 'Done.' }), /answers review comment 34 on #12/)
+ * assert.match(inferPrcAnswersComment({ id: 'engineer-prc-2845-1', card_ref: u, post_text: 'x', context: `[A](${u}#discussion_r2):\n> a\n\n[B](${u}#discussion_r3):\n> b` }), /comments 2, 3/)
  * ```
  */
 export function inferPrcAnswersComment(d: any): string | null {
@@ -840,6 +844,8 @@ export function inferPrcAnswersComment(d: any): string | null {
   const posts = d.post_text !== undefined || (Array.isArray(d.options) && d.options.some((o: any) => typeof o?.post_text === 'string'));
   const t = posts ? prcThreadOf(d) : null;
   if (!t) return null;
+  if (t.ambiguous) return "a prc card that posts must say which comment it answers, and the context presents comments " + t.ambiguous.join(", ") + " (each a link followed by a > quote), none of them the id's " + String(d.id).replace(/^.*?-prc-\d+-(\d+).*$/, "$1") +
+    ": quote only the comment being answered, or add answers_comment with its URL (#discussion_r<id> for a review thread, #issuecomment-<id> for a top-level PR comment)";
   if (!t.url) return "a prc card that posts must reply in its thread, and the builder can't tell the repo: set card_ref to the PR or add answers_comment" + prcAnswersHint(d);
   d.answers_comment = { pr: t.pr, url: t.url };
   return null;
