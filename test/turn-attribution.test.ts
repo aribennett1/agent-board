@@ -250,7 +250,7 @@ test('each invocation names its wake, work item, session, activity, model and co
   assert.deepEqual(Object.keys(JSON.parse(b.missing_attribution)).sort(), ['trigger', 'usage', 'wake_id', 'work_item']);
   // v spawned sub while it ran, so v is delegation (routine_coordination) and sub stays unattributed: two rows, two turns in the pool.
   assert.equal(row(v).outcome_basis, 'delegation');
-  assert.equal(runReport(db, 'activity-attribution', SINCE).filter((x) => x.consumption_pool === 'video_production').reduce((a, x) => a + x.turns, 0), 2);
+  assert.equal(runReport(db, 'activity-attribution', SINCE).filter((x) => x.consumption_pool === 'video_production').reduce((a, x) => a + Number(x.turns), 0), 2);
 });
 
 test('a v10 store gains the v11 columns without losing rows', () => {

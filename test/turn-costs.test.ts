@@ -126,7 +126,9 @@ test('collector: a slow pass does not push the next hourly turn-cost run past it
   const r1 = await runPass({ due: true }, { db, localJobs: false, now: slow, agentNames: () => names });
   assert.ok(r1.ran.includes('turn_costs'));
   assert.equal(getState(db, 'turn_costs').last_attempt_at, new Date(start).toISOString(), 'stamped at the pass start');
-  assert.ok(Date.parse(getState(db, 'turn_costs').last_success_at) > start, 'success keeps the finish time');
+  const lastSuccess = getState(db, 'turn_costs').last_success_at;
+  assert.ok(lastSuccess !== null, 'success time recorded');
+  assert.ok(Date.parse(lastSuccess) > start, 'success keeps the finish time');
   const r2 = await runPass({ due: true }, { db, localJobs: false, now: () => start + 3600_000, agentNames: () => names });
   assert.ok(r2.ran.includes('turn_costs'), 'the next pass one hour after the slow pass start still runs');
 });
