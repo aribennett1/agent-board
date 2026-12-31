@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { Board, Decision } from "../src/data/types";
 import {
+  asksToReplay,
+  replayAsks,
   buildPayload,
   createDelivery,
   DELIVERY_LOG_PATH,
@@ -532,5 +534,44 @@ describe("Message your assistant delivery", () => {
     for (const id of ["m-4", "m-5", "m-6", "m-7", "m-8"]) expect(kept[id]).toBeUndefined();
     expect(kept[`m-${MESSAGE_RETENTION + 4}`]).toBeDefined();
     expect(pruneMessages({ a: rec(1, "delivered") })).toStrictEqual({ a: rec(1, "delivered") });
+  });
+});
+
+// Dec 31 2026: a page load after a deploy re-sent 62 delivered notes and answers to /__ab/ask at once; 45 lost the board lock.
+describe("page-load replay of delivered history", () => {
+  const delivered = <P,>(payload: P) => ({ payload, status: "delivered" as const, attempts: 1, last_http: 200, last_at: "2026-12-01T00:00:00.000Z" });
+  const msg = (id: string, sent_at = "2026-12-01T10:00:00.000Z") => delivered({ event: "item.message", message_id: id, sent_at } as unknown as MessagePayload);
+  const ans = (id: string, answered_at = "2026-12-01T10:00:00.000Z") => delivered({ event: "decision.answered", decision_id: id, answer: "merge", answer_label: "Merge now", answered_at } as never);
+  const live = (extra: Partial<Board> = {}): Board =>
+    ({
+      decisions: [{ ...decision, id: "open" }, { ...decision, id: "done", answer: { answer: "merge", answer_label: "Merge now", answered_by: "app", answered_at: "x" } }, { ...decision, id: "missed" }],
+      asks: [{ id: "m-stored" }, { id: "done:answer" }, { id: "missed:answer" }],
+      ...extra,
+    }) as unknown as Board;
+  const ids = (bodies: string[]) => bodies.map((b) => JSON.parse(b)).map((p) => p.message_id ?? p.decision_id);
+
+  it("re-sends only what the live board is missing, and still re-sends an answer the board never put on its card", () => {
+    const sent = asksToReplay({ "m-stored": msg("m-stored"), "m-new": msg("m-new") }, { open: ans("open"), done: ans("done"), missed: ans("missed"), gone: ans("gone") }, live());
+    expect(ids(sent)).toStrictEqual(["m-new", "open", "missed"]);
+  });
+
+  it("never re-sends history from before ab wipe, or anything not delivered yet", () => {
+    const pending = { ...msg("m-pending", "2026-12-20T00:00:00.000Z"), status: "pending" as const };
+    expect(asksToReplay({ "m-old": msg("m-old"), "m-pending": pending }, { open: ans("open") }, live({ reset_at: "2026-12-15T00:00:00.000Z" }))).toStrictEqual([]);
+  });
+
+  it("sends one at a time, in order, and keeps going after a failure", async () => {
+    let inFlight = 0;
+    let most = 0;
+    const sent: string[] = [];
+    await replayAsks(["a", "b", "c"], async (b) => {
+      most = Math.max(most, ++inFlight);
+      await new Promise((r) => setTimeout(r, 2));
+      inFlight--;
+      sent.push(b);
+      if (b === "b") throw new Error("offline");
+    });
+    expect(sent).toStrictEqual(["a", "b", "c"]);
+    expect(most).toBe(1);
   });
 });

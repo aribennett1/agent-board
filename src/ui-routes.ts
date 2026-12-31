@@ -323,6 +323,15 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     try { const p = JSON.parse(body); const id = p?.decision_id ?? p?.card_id ?? p?.item_id ?? p?.id; if (isStr(id)) what = `storing his answer on ${id}`; } catch { /* ab refuses it */ }
     return runAbRetrying(runAb, ['ask', '-'], { stdin: body, delays: o.abRetryDelaysMs, db, what, now: () => clock.now() });
   };
+  // /__ab/ask is only the browser re-sending history it already delivered (ui/src/App.tsx); a new answer is stored by
+  // /__ab/webhook. One at a time, so a page load (or a tab still running an older UI, which sends everything at once)
+  // never puts dozens of `ab ask` on the board lock ahead of a real answer.
+  let replays: Promise<unknown> = Promise.resolve();
+  const replayAsk = (body: string): Promise<boolean> => {
+    const r = replays.then(() => recordAsk(body));
+    replays = r.catch(() => undefined);
+    return r;
+  };
 
   // Sends a board payload to the bot it is for (or the default hook) with the server-side URL and auth. The bot gets the
   // answer and the card it is about, not the browser's whole payload; the full payload is already recorded (recordAsk) and
@@ -823,7 +832,7 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     }
     const a = JSON.parse(raw);
     if (isStr(a?.id) && isStr(a.at) && isStr(a.text)) ericEvent(db, a, a.text, a.at, `ask:${a.id}`);
-    return c.body(null, (await recordAsk(raw)) ? 204 : 400);
+    return c.body(null, (await replayAsk(raw)) ? 204 : 400);
   });
 
   app.post('/__ab/delivery-log', async (c) => {

@@ -63,7 +63,7 @@ import {
 } from "./reviewFindings";
 import { type StatusInput } from "./itemStatus";
 import { postText } from "./entities";
-import { recordAsk } from "./delivery";
+import { asksToReplay, replayAsks } from "./delivery";
 import { markReachable, onReconnect, useOffline } from "./offline";
 import { latestFor, setSharedOutbox } from "./outbox";
 import { useOutboxItems } from "./useOutboxItems";
@@ -550,13 +550,15 @@ export default function App({ view, onSelect, project, projectLabel, focus, onFo
   const [reviewLocals, setReviewLocals] = useState<ReviewLocals>(loadReviewLocals);
 
   // When the owner last opened each item (detail key -> ISO time), so a new Assistant reply shows an unread dot.
-  // Once per load: send this browser's delivered notes and answers to the board, so Home has
-  // the owner's side from any browser (the server skips ones it already has).
+  // Once per load, after the live board lands: send this browser's delivered notes and answers the board does not show yet,
+  // one at a time, so Home has the owner's side from any browser and a card the board missed is healed (asksToReplay).
+  // ab ask also drops anything older than board.reset_at (ab wipe), so a wiped board stays empty.
+  const replayed = useRef(false);
   useEffect(() => {
-    // ab ask also drops anything older than board.reset_at (ab wipe), so a wiped board stays empty.
-    for (const r of Object.values(loadMessages(window.localStorage))) if (r.status === "delivered") recordAsk(JSON.stringify(r.payload));
-    for (const r of Object.values(loadAnswers(window.localStorage))) if (r.status === "delivered") recordAsk(JSON.stringify(r.payload));
-  }, []);
+    if (!liveReady || replayed.current) return;
+    replayed.current = true;
+    void replayAsks(asksToReplay(loadMessages(window.localStorage), loadAnswers(window.localStorage), board));
+  }, [liveReady, board]);
   const [, setSeen] = useState<Record<string, string>>(() => loadSeen());
   const markSeen = useCallback((dk: string) => {
     setSeen((x) => {

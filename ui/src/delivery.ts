@@ -25,11 +25,68 @@ export const QUEUE_KEY = "action-board:offline-queue";
 const TIMEOUT_MS = 15000;
 
 // the owner's side of the conversation is stored in the board. The dev server's webhook fallback records it; a send
-// that went straight to the webhook is recorded here through /__ab/ask. Fire and forget; never under tests.
+// that went straight to the webhook is recorded here through /__ab/ask. Never fails; never under tests.
 export const ASK_PATH = "/__ab/ask";
-export function recordAsk(body: string) {
-  if (import.meta.env.MODE === "test" || typeof fetch !== "function") return;
-  void fetch(ASK_PATH, { method: "POST", headers: { "Content-Type": "application/json" }, body }).catch(() => undefined);
+/** @no-example POSTs to the board server's /__ab/ask route; replayAsks shows the order it is called in. */
+export function recordAsk(body: string): Promise<void> {
+  if (import.meta.env.MODE === "test" || typeof fetch !== "function") return Promise.resolve();
+  return fetch(ASK_PATH, { method: "POST", headers: { "Content-Type": "application/json" }, body }).then(
+    () => undefined,
+    () => undefined,
+  );
+}
+
+/**
+ * What a page load re-sends to /__ab/ask, from this browser's delivered messages and answers: only what the live board may be
+ * missing. A message whose ask the board shows is not re-sent. An answer is re-sent only while its card is on the board and
+ * either has no answer (the board missed storing it: the re-send heals the card, GB-340) or has no stored ask. An answer on a
+ * card that left the board (done, cleared, archived) and anything from before ab wipe (board.reset_at) is not re-sent.
+ *
+ * @example
+ * ```ts
+ * import { asksToReplay } from '../../src/ui-modules.ts'
+ * const msg = (id: string) => ({ status: 'delivered', payload: { event: 'item.message', message_id: id, text: 'hi', sent_at: '2026-12-01T00:00:00Z' } })
+ * const ans = (id: string) => ({ status: 'delivered', payload: { event: 'decision.answered', decision_id: id, answer: 'a', answer_label: 'A', answered_at: '2026-12-01T00:00:00Z' } })
+ * const board = { decisions: [{ id: 'open' }, { id: 'done', answer: { answer: 'a' } }], asks: [{ id: 'm-stored' }, { id: 'done:answer' }] }
+ * const sent = asksToReplay({ 'm-stored': msg('m-stored'), 'm-new': msg('m-new') }, { open: ans('open'), done: ans('done'), gone: ans('gone') }, board)
+ * assert.deepEqual(sent.map((b: string) => JSON.parse(b)).map((p: any) => p.message_id ?? p.decision_id), ['m-new', 'open'])
+ * assert.deepEqual(asksToReplay({ m: msg('m') }, { open: ans('open') }, { ...board, reset_at: '2026-12-02T00:00:00Z' }), [])
+ * ```
+ */
+export function asksToReplay(messages: AppMessages, answers: AppAnswers, board: Board): string[] {
+  const stored = new Set((board.asks ?? []).map((a) => a.id));
+  const cards = new Map(board.decisions.map((d) => [d.id, d]));
+  const wiped = (at: unknown) => Boolean(board.reset_at) && typeof at === "string" && at <= String(board.reset_at);
+  const out: string[] = [];
+  for (const r of Object.values(messages)) {
+    const p = r?.payload;
+    if (r?.status !== "delivered" || !p?.message_id || stored.has(p.message_id) || wiped(p.sent_at)) continue;
+    out.push(JSON.stringify(p));
+  }
+  for (const r of Object.values(answers)) {
+    const p = r?.payload;
+    if (r?.status !== "delivered" || !p?.decision_id || wiped(p.answered_at)) continue;
+    const d = cards.get(p.decision_id);
+    if (!d || (d.answer && stored.has(`${d.id}:answer`))) continue;
+    out.push(JSON.stringify(p));
+  }
+  return out;
+}
+
+/**
+ * Sends each body to /__ab/ask one after another (never in parallel), so a page load cannot flood the board's write lock.
+ *
+ * @example
+ * ```ts
+ * import { replayAsks } from '../../src/ui-modules.ts'
+ * let inFlight = 0, most = 0
+ * const sent: string[] = []
+ * const send = async (b: string) => { most = Math.max(most, ++inFlight); await new Promise((r) => setTimeout(r, 2)); sent.push(b); inFlight-- }
+ * return replayAsks(['a', 'b', 'c'], send).then(() => { assert.deepEqual(sent, ['a', 'b', 'c']); assert.equal(most, 1) })
+ * ```
+ */
+export async function replayAsks(bodies: string[], send: (body: string) => Promise<void> = recordAsk): Promise<void> {
+  for (const b of bodies) await send(b).catch(() => undefined);
 }
 
 export type WebhookPayload = {

@@ -334,7 +334,9 @@
 //                                                      decision.answered, decision.clarify, decision.not_relevant, review.answer, or a ready ask) in
 //                                                      board.asks, and stores a card answer on the card in the same write (a note parks the card instead).
 //                                                      An answer on a PR or ticket card grants the authorization for that work. Same id twice: no new
-//                                                      ask ("duplicate":true). Asks from before ab wipe are ignored. -> {"ok","live","id","key","kind","settled"}
+//                                                      ask ("duplicate":true). Asks from before ab wipe ("before_reset"), already archived ("archived")
+//                                                      or older than the 1000 kept ("dropped") are not added. One that changes nothing exits 0 without
+//                                                      taking the board lock. -> {"ok","live","id","key","kind","settled"}
 //   ab qa-record --bot QA '<json>' | ab qa-record --bot QA < review.json
 //                                                      QA's per-criterion result for one review, stored in telemetry.db (table qa_reviews), not the board.
 //                                                      {"repo":"acme/app","pr":123,"sha":"<head sha reviewed, 7-40 hex>","verdict":"approve|request_changes|comment",
@@ -962,6 +964,18 @@ function askOf(p, b) {
   const a = askOfBase(p, b);
   if (a && p && BOARD_BOTS.has(p.to_bot)) a.to_bot = p.to_bot;
   return a;
+}
+// Why `ab ask` would not add ask `a` to board.asks: already there (duplicate), moved to archive_asks by the prune (archived),
+// from before ab wipe (before_reset), or older than all of the 1000 kept asks (dropped). Null when it would add it, or when
+// settled (the payload still heals the card, which needs the lock).
+function askNoop(b, a, settled) {
+  if (settled) return null;
+  const asks = Array.isArray(b.asks) ? b.asks : [];
+  if (asks.some((x) => x.id === a.id)) return "duplicate";
+  if (sql().prepare("SELECT 1 FROM archive_asks WHERE ask_id = ?").get(String(a.id))) return "archived";
+  if (b.reset_at && a.at <= b.reset_at) return "before_reset";
+  if (asks.length >= 1000 && a.at < asks[0].at) return "dropped";
+  return null;
 }
 function askOfBase(p, b) {
   if (!p || typeof p !== "object") return null;
@@ -2229,6 +2243,12 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   // Conversation view shows it from any browser. Same id twice is a no-op. The /__ab/webhook forwarder calls this.
   const raw = args[0] === undefined || args[0] === "-" ? fs.readFileSync(0, "utf8") : args[0];
   let p; try { p = JSON.parse(raw); } catch { die(2, "ask: input must be JSON"); }
+  // A page load re-sends the browser's delivered history (ui/src/App.tsx), almost all of it already stored. Answer that
+  // without the board lock: a burst of such re-sends must not hold the lock against real writes (Dec 31 2026: 45 lost to exit 5).
+  // The same checks run again under the lock below, so a write that does change something is never skipped.
+  { const peek = load(); const a = askOf(p, peek.b); if (!a || !nonBlank(a.at)) die(2, "ask: not an ask or a known webhook payload");
+    const why = askNoop(peek.b, a, recordResponse(peek.b, p).settled);
+    if (why) { console.log(JSON.stringify({ ok: true, live: false, id: a.id, [why]: true, settled: false })); process.exit(0); } }
   lock(); const f = load();
   const a = askOf(p, f.b); if (!a || !nonBlank(a.at)) die(2, "ask: not an ask or a known webhook payload");
   const asks = Array.isArray(f.b.asks) ? f.b.asks : [];
@@ -2237,12 +2257,13 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   // One shared lifecycle: a note (finding note, revise note) parks and clears the card, an answer settles it. A revise
   // note is never an answer and never a Send.
   const { noted, settled } = recordResponse(f.b, p);
-  if (asks.some((x) => x.id === a.id)) {
+  const kept = askNoop(f.b, a, false); // duplicate, archived or dropped: heal the card at most, never re-add the ask
+  if (kept && kept !== "before_reset") {
     if (settled) { save(f, f.b); log({ op: noted ? "note-pending" : "answer", id: p.decision_id, by: "app", healed: true }); }
-    console.log(JSON.stringify({ ok: true, live: false, id: a.id, duplicate: true, settled })); process.exit(0);
+    console.log(JSON.stringify({ ok: true, live: false, id: a.id, [kept]: true, settled })); process.exit(0);
   }
   // After ab wipe, a browser re-sending its old local history must not bring it back.
-  if (f.b.reset_at && a.at <= f.b.reset_at) { console.log(JSON.stringify({ ok: true, live: false, id: a.id, before_reset: true })); process.exit(0); }
+  if (kept === "before_reset") { console.log(JSON.stringify({ ok: true, live: false, id: a.id, before_reset: true })); process.exit(0); }
   if (settled && !noted) { const d = f.b.decisions.find((x) => x.id === p.decision_id); d.updated_at = new Date().toISOString(); }
   f.b.asks = [...asks, a].sort((x, y) => (x.at < y.at ? -1 : x.at > y.at ? 1 : 0)).slice(-1000);
   const u = save(f, f.b); const live = await waitServed((b) => b.updated_at === u);
