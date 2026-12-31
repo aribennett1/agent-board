@@ -36,7 +36,7 @@ import { latestQaReview, qaHandoffs, type QaReview } from './item-brief.ts';
 import { HOLD_MAX_MS } from './review-push-inflight.ts';
 import { feedBaseOf, ownEditsSame, ownEditsSameOnBase } from './merge-only-cards.ts';
 import { baseNotDevReason, closeBaseGatedReadyCards, isBaseGateClosed, readyCardIdFor, readyCardIds } from './base-gate.ts';
-import { diagnosisWakeNote, duplicateOf, failureSignature, hitDiagnosis, lookupDiagnosis } from './ci-diagnosis.ts';
+import { diagnosisWakeNote, duplicateOf, failureSignature, hitDiagnosis, itemDiagnosisKey, lookupDiagnosis, type Diagnosis } from './ci-diagnosis.ts';
 
 // Work ledger: the ONE record of who owns each actionable blocker on a monitored PR until GitHub proves it gone (Eric, Dec 10 2026, t1254u §8–§12).
 // Detectors stay where they are (src/pr-watch.ts reads Eric's PRs, src/review-push-watch.ts reads teammate PRs he is asked to review); after each PR
@@ -702,6 +702,8 @@ export type PrWorkDeps = {
   rerunRun?: (repo: string, runId: string) => Promise<boolean>;
   /** Rerun the failed jobs of one run under the standing infra OK. Resolves to whether GitHub accepted the rerun. */
   rerun?: (a: { pr: string; runId: string; branch: string; check: string; sha: string }) => Promise<boolean>;
+  /** GitHub's run_attempt of a workflow run (1 = never rerun), or null when it cannot be read (default: gh api .../actions/runs/<id>). */
+  runAttempt?: (repo: string, runId: string) => Promise<number | null>;
   /** Mark a draft ready for review. */
   markReady?: (repo: string, n: number) => Promise<boolean>;
   /** QA's recorded verdicts at shas of this PR. */
@@ -784,6 +786,19 @@ export const defaultRerun: NonNullable<PrWorkDeps['rerun']> = (a) => new Promise
     resolve(!err);
   });
 });
+/**
+ * GitHub's run_attempt for workflow run `runId` of ROWSHR/<repo> (1 = never rerun), read with gh api. Resolves to null when gh fails or the
+ * answer is not a positive integer; never throws.
+ *
+ * @no-example calls gh api against GitHub
+ */
+export const defaultRunAttempt: NonNullable<PrWorkDeps['runAttempt']> = async (repo, runId) => {
+  try {
+    const out = await ghRun(['api', `repos/ROWSHR/${repo}/actions/runs/${runId}`, '--jq', '.run_attempt'], 'work-ledger', 'api run_attempt');
+    const n = Number(String(out).trim());
+    return Number.isInteger(n) && n > 0 ? n : null;
+  } catch { return null; }
+};
 export const defaultMarkReady: NonNullable<PrWorkDeps['markReady']> = async (repo, n) => {
   try { await ghRun(['pr', 'ready', String(n), '--repo', `ROWSHR/${repo}`], 'work-ledger', 'pr ready'); return true; } catch { return false; }
 };
@@ -864,7 +879,7 @@ export type StaleCheckDeps = {
  * ab gh-refresh's ledger step (Eric via QA, Dec 30 2026, board idea 113): every check item still waiting on its CI (ci_running, infra_rerun)
  * is re-read from GitHub now instead of on pr-watch's next pass. A check whose newest attempt finished green (or is gone) at the same head
  * resolves through settleCheckItem, the code pr-watch uses; one still running stays; one failing again, or a new head, is left to pr-watch's
- * rerun and escalation path. Then the PR's draft item, when it waits on prerequisites at that head, is re-evaluated (draftPrerequisites):
+ * rerun, known-failure and escalation path. Then the PR's draft item, when it waits on prerequisites at that head, is re-evaluated (draftPrerequisites):
  * the remaining ones are recorded, and none left is ready_due, a script wait that makes pr-watch's next pass read the PR and mark it ready.
  * GitHub is only read here; nothing is marked ready, rerun, cancelled, labeled or woken (the test-run cancels and Not Ready label edits of GB-353 are
  * pr-watch's: src/not-dev-ci.ts, labelStep).
@@ -1036,6 +1051,10 @@ function recordSupersededCancels(db: DatabaseSync, ref: { repo: string; number: 
  * rawData is the PR as read; it is used through src/not-dev-ci.ts withBoardCancels. On a PR not based on dev it adds the label and (with deps.ericPr; GB-353)
  * cancels its test runs (cancelNotDevTests, deps.notDevCi); once based on dev, those cancelled runs are pending, not failures, and are rerun once (out.reran
  * "board_cancelled:<run id>").
+ * A failed check a bot diagnosed (src/ci-diagnosis.ts; by signature, or by item and head when the log named no failure line) as not_ours or
+ * flaky waits as known_failure at that head with one work.known_failure line (DE-72): not_ours on Eric's own PR first gets at most one board
+ * rerun (deps.runAttempt must say attempt 1), a flake is never rerun and goes to Engineer at most once per head, and a refused rerun is never
+ * asked again for that head (detail.rerun_refused_sha). Escalated items of the same head settle into that wait too.
  *
  * @example
  * ```ts
@@ -1122,6 +1141,67 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
   const otherRunning = (waiting: string, jobField: string, self: string[]) => !!db.prepare(`SELECT 1 FROM work_items WHERE state <> 'resolved' AND waiting_on = ? AND json_extract(detail, ?) > ? AND id NOT IN (${self.map(() => '?').join(',')}) LIMIT 1`)
     .get(waiting, `$.${jobField}.started_at`, new Date(now.getTime() - JOB_MAX_MS).toISOString(), ...self);
   const failingNow = new Set(ci.failed.map((f) => `ci:${ref.repo}/${ref.number}:${f.name}`));
+  // A failed check a bot classified as not caused by this PR (not_ours / platform) or as a known flake, at this head: script-owned, waiting on
+  // known_failure, nobody woken, one work.known_failure activity line per item and head (the rows-backend#2027 path). Only a new head, the check
+  // passing, or a later code verdict ends it (DE-72). An escalated item of the same head settles here too.
+  const waitKnownFailure = (id: string, check: string, diag: Diagnosis | null) => {
+    const cur = getWork(db, id)!;
+    const d = detailOf(cur);
+    const fresh = !!sha && d.known_failure_sha !== sha;
+    if (fresh && !quiet && diag) {
+      const why = diag.verdict === 'flaky' ? 'a known flaky test, not caused by this PR' : 'a known failure this PR did not cause';
+      recordActivity(db, { kind: 'work.known_failure', category: 'ci', bot: 'Grok Bot', source: 'script', pr,
+        text: pr + ' failed check "' + check + '" at ' + (sha ?? '').slice(0, 7) + ' is ' + why + ' (' + diag.summary + ', diagnosed by ' + diag.bot + (diag.pr ? ' on ' + diag.pr : '') + '). Nobody is woken; a new head or a changed failure checks again. ' + NOTICE_TAIL,
+        data: { pr, check, signature: diag.signature, verdict: diag.verdict, per_item: !d.signature }, at });
+    }
+    const extra = fresh && !quiet && diag ? { known_failure_sha: sha, known_failure_at: at, known_failure_verdict: diag.verdict } : {};
+    const settled = cur.owner === 'script' && cur.state === 'waiting' && cur.waiting_on === 'known_failure' && cur.kind === 'failed_check' && !cur.card_id;
+    if (!settled || Object.keys(extra).length) {
+      setWork(db, id, { kind: 'failed_check', owner: 'script', state: 'waiting', waiting_on: 'known_failure', card_id: null, lease_until: null, next_try_at: null, detail: JSON.stringify({ ...d, ...extra }) },
+        cur.state === 'escalated' ? 'known_failure_after_escalation' : 'known_failure', at);
+    }
+    out.waiting.push(id);
+  };
+  // One board rerun of a failed check per check and head through ops/ci-rerun (the standing infra OK; Eric's own PRs only, the callers check).
+  // checkAttempt: only when GitHub says the run was never rerun (run_attempt 1); a run already rerun, or an unknown attempt, is not rerun.
+  // A refusal is recorded by head (rerun_refused_sha) and never asked again for that head, whatever the diagnosis says later.
+  const rerunOnce = async (id: string, f: { name: string; url: string }, rule: string, checkAttempt: boolean): Promise<'busy' | 'rerun' | 'refused' | 'skipped'> => {
+    const w0 = getWork(db, id)!;
+    const d = detailOf(w0);
+    const runId = runIdOf(f.url);
+    if (!sha || d.rerun_sha === sha || d.rerun_refused_sha === sha) return 'skipped';
+    // Wait for CI at the head first, as a code failure is held (checkRunningNow below), and always while the check's own run still has a job
+    // started: GitHub refuses to rerun a run in progress, and a refusal would hand an infra failure to Engineer (a CANCELLED Run 8 that hit its
+    // timeout while other Flaky Test Check runs still ran, rows-backend#2361).
+    const ownRunBusy = !!runId && contexts.some((c) => isActivelyRunning(c) && runIdOf(String(c?.detailsUrl ?? c?.targetUrl ?? '')) === runId);
+    if (ownRunBusy || (ci.active.length > 0 && now.getTime() - Date.parse(w0.first_seen_at) < CI_HOLD_CAP_MS)) {
+      setWork(db, id, { owner: 'script', state: 'waiting', waiting_on: 'ci_running' }, 'infra_rerun_after_ci', at);
+      out.waiting.push(id);
+      return 'busy';
+    }
+    if (quiet || !runId) return 'skipped';
+    if (checkAttempt) {
+      const attempt = d.rerun_run === runId ? 2 : await (deps.runAttempt ?? defaultRunAttempt)(ref.repo, runId).catch(() => null);
+      if (attempt !== 1) {
+        patchDetail(id, { rerun_sha: sha, rerun_skipped: attempt === null ? 'run attempt unknown' : `run ${runId} already at attempt ${attempt}` }, {}, 'rerun_skipped_already_rerun');
+        automationOp({ op: 'ci_rerun', item: id, pr, sha, startedAt: Date.parse(at), outcome: 'skipped', ai: false, meta: { check: f.name, rule, run: runId, attempt } });
+        return 'skipped';
+      }
+    }
+    const startedAt = Date.now();
+    const ok = await (deps.rerun ?? defaultRerun)({ pr, runId, branch, check: f.name, sha });
+    automationOp({ op: 'ci_rerun', item: id, pr, sha, startedAt, outcome: ok ? 'ok' : 'refused', retries: d.reruns ?? 0, ai: false, meta: { check: f.name, rule: rule || null, fingerprint: d.fingerprint ?? null } });
+    const d1 = detailOf(getWork(db, id)!);
+    if (ok) {
+      // A platform rerun of a classified failure stays a failed_check (escalateInfra groups infra_check items by fingerprint across PRs).
+      setWork(db, id, { ...(d1.cls === 'infra' ? { kind: 'infra_check' as const } : {}), owner: 'script', state: 'waiting', waiting_on: 'infra_rerun',
+        detail: JSON.stringify({ ...d1, reruns: (d1.reruns ?? 0) + 1, rerun_at: at, rerun_run: runId, rerun_sha: sha }) }, 'infra_rerun', at);
+      out.reran.push(id);
+      return 'rerun';
+    }
+    setWork(db, id, { detail: JSON.stringify({ ...d1, rerun_sha: sha, rerun_refused_sha: sha, ...(d1.cls === 'infra' ? { cls: 'code', rule: `rerun_refused:${d1.rule ?? ''}` } : {}) }) }, 'infra_rerun_refused', at);
+    return 'refused';
+  };
   for (const f of ci.failed) {
     const id = `ci:${ref.repo}/${ref.number}:${f.name}`;
     present.add(id);
@@ -1159,50 +1239,52 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
     }
     if (ericHas(id)) continue; // Eric took it ("I'll handle it"): no rerun, no wake, until a new head
     let d = detailOf(w);
-    // A diagnosis cached for this exact failure (src/ci-diagnosis.ts): not_ours waits without waking anyone, flaky takes the infra rerun path below,
-    // code rides along on the wake. Each reuse is counted once per item and head.
-    const diag = d.cls !== 'infra' && deps.own ? lookupDiagnosis(db, d.signature, at) : null;
+    // A diagnosis recorded for this exact failure (src/ci-diagnosis.ts), by its signature, or for a failure with none (no failure line in the
+    // log) by itemDiagnosisKey(item, head). code rides along on the wake; not_ours and flaky settle into the known_failure wait below (DE-72).
+    // Each reuse is counted once per item and head.
+    const diagKey = d.signature ?? (sha ? itemDiagnosisKey(id, sha) : null);
+    const diag = d.cls !== 'infra' || d.known_failure_sha === sha ? lookupDiagnosis(db, diagKey, at) : null;
     if (diag && d.diag_hit !== sha) {
       hitDiagnosis(db, diag.signature, at);
       patchDetail(id, { diag_hit: sha, diag_verdict: diag.verdict }, {}, 'ci_diagnosis_reused');
-      automationOp({ op: 'ci_diagnosis', item: id, pr, sha, startedAt: Date.parse(at), outcome: diag.verdict, ai: false, meta: { check: f.name, signature: diag.signature, diagnosed_on: diag.pr } });
-      if (diag.verdict === 'not_ours' && !quiet) recordActivity(db, { kind: 'work.known_failure', category: 'ci', bot: 'Grok Bot', source: 'script', pr,
-        text: pr + ' failed check "' + f.name + '" at ' + (sha ?? '').slice(0, 7) + ' is a known failure this PR did not cause (' + diag.summary + ', diagnosed by ' + diag.bot + (diag.pr ? ' on ' + diag.pr : '') + '). Nobody is woken; a new head or a changed failure checks again. ' + NOTICE_TAIL,
-        data: { pr, check: f.name, signature: diag.signature, verdict: diag.verdict }, at });
+      automationOp({ op: 'ci_diagnosis', item: id, pr, sha, startedAt: Date.parse(at), outcome: diag.verdict, ai: false, meta: { check: f.name, signature: diag.signature, diagnosed_on: diag.pr, per_item: !d.signature } });
       w = getWork(db, id)!; d = detailOf(w);
     }
+    // Known failure at this head: once settled it stays settled until a new head or the check passing (or a later code verdict) ends it.
+    // Escalated items of the same head settle too: nothing acts on them again (rows-backend#2737, #2754).
+    const codeSince = diag?.verdict === 'code' && Date.parse(diag.recorded_at) > Date.parse(d.known_failure_at ?? '');
+    if (sha && d.known_failure_sha === sha && !codeSince) { waitKnownFailure(id, f.name, null); continue; }
     if (diag?.verdict === 'not_ours') {
-      setWork(db, id, { owner: 'script', state: 'waiting', waiting_on: 'known_failure' }, 'known_failure', at);
-      out.waiting.push(id);
+      // On Eric's own PR a platform failure gets one board rerun per check and head through ops/ci-rerun, only when the run was never rerun
+      // (GitHub run attempt 1). ci-rerun refuses anything that is not a platform failure; refused or failing again, it just waits.
+      if (deps.own && !quiet && sha) {
+        const r = await rerunOnce(id, f, 'not_ours:' + diag.signature, true);
+        if (r === 'busy' || r === 'rerun') continue;
+      }
+      waitKnownFailure(id, f.name, diag);
       continue;
     }
-    if (diag?.verdict === 'flaky' && d.cls !== 'infra') { patchDetail(id, { cls: 'infra', rule: 'known_flaky:' + diag.signature }, {}, 'known_flaky'); w = getWork(db, id)!; d = detailOf(w); }
+    if (diag?.verdict === 'flaky') {
+      // A known flake is never rerun (rerun-ci reruns platform failures only). Teammates' PRs: hands off. On Eric's PR Engineer handles it once
+      // per check and head (fix under the standing flaky OK, or report); recorded by a bot at this head, or once dispatched for it, it waits.
+      const recordedHere = diag.sha === sha;
+      if (!deps.own || recordedHere || (w.state === 'escalated' && w.sha === sha)) { waitKnownFailure(id, f.name, diag); continue; }
+      if (d.flaky_sha !== sha) { patchDetail(id, { flaky_sha: sha, flaky_at: at, flaky_signature: diag.signature }, {}, 'known_flaky'); w = getWork(db, id)!; d = detailOf(w); }
+    }
     if (d.cls === 'infra' && deps.own) {
-      const runId = runIdOf(f.url);
-      if ((d.reruns ?? 0) >= MAX_INFRA_RERUNS) {
+      // One rerun per check and head, whoever asked (a reopen at the same head resets reruns; rerun_sha does not), never again after a refusal
+      // at that head (the refused-rerun loop on rows-backend#2737: 66 refused ci-rerun calls, one every pass).
+      if (sha && d.rerun_refused_sha === sha) {
+        patchDetail(id, { cls: 'code', rule: String(d.rule ?? '').startsWith('rerun_refused:') ? d.rule : `rerun_refused:${d.rule ?? ''}` }, {}, 'infra_rerun_refused_before');
+        w = getWork(db, id)!; d = detailOf(w);
+      } else if ((d.reruns ?? 0) >= MAX_INFRA_RERUNS || (sha && d.rerun_sha === sha)) {
         // Failed again after its rerun: an infra problem no code change fixes. Consolidated below by fingerprint.
         setWork(db, id, { kind: 'infra_check', owner: 'script', state: 'waiting', waiting_on: 'infra_escalation' }, 'infra_rerun_failed_again', at);
         continue;
-      }
-      // Wait for CI at the head first, as a code failure is held (checkRunningNow below), and always while the check's own run still has a job
-      // started: GitHub refuses to rerun a run in progress, and a refusal would hand an infra failure to Engineer (a CANCELLED Run 8 that hit its
-      // timeout while other Flaky Test Check runs still ran, rows-backend#2361).
-      const ownRunBusy = !!runId && contexts.some((c) => isActivelyRunning(c) && runIdOf(String(c?.detailsUrl ?? c?.targetUrl ?? '')) === runId);
-      if (ownRunBusy || (ci.active.length > 0 && now.getTime() - Date.parse(w.first_seen_at) < CI_HOLD_CAP_MS)) {
-        setWork(db, id, { owner: 'script', state: 'waiting', waiting_on: 'ci_running' }, 'infra_rerun_after_ci', at);
-        out.waiting.push(id);
-        continue;
-      }
-      if (!quiet && runId) {
-        const startedAt = Date.now();
-        const ok = await (deps.rerun ?? defaultRerun)({ pr, runId, branch, check: f.name, sha: sha ?? '' });
-        automationOp({ op: 'ci_rerun', item: id, pr, sha, startedAt, outcome: ok ? 'ok' : 'refused', retries: d.reruns ?? 0, ai: false, meta: { check: f.name, rule: d.rule ?? null, fingerprint: d.fingerprint ?? null } });
-        if (ok) {
-          setWork(db, id, { kind: 'infra_check', owner: 'script', state: 'waiting', waiting_on: 'infra_rerun', detail: JSON.stringify({ ...d, reruns: (d.reruns ?? 0) + 1, rerun_at: at, rerun_run: runId }) }, 'infra_rerun', at);
-          out.reran.push(id);
-          continue;
-        }
-        setWork(db, id, { detail: JSON.stringify({ ...d, cls: 'code', rule: `rerun_refused:${d.rule ?? ''}` }) }, 'infra_rerun_refused', at);
+      } else {
+        const r = await rerunOnce(id, f, String(d.rule ?? ''), false);
+        if (r === 'busy' || r === 'rerun') continue;
+        w = getWork(db, id)!; d = detailOf(w);
       }
     }
     // The same failure on another check of this head (matrix runs): one item is worked, the rest wait on it and take over if it resolves first.
@@ -1213,7 +1295,10 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
       continue;
     }
     if (w.owner === 'script' && (w.waiting_on === 'duplicate_failure' || w.waiting_on === 'known_failure')) setWork(db, id, { owner: 'Engineer', state: 'unassigned', waiting_on: null }, 'failure_wait_over', at);
-    const diagNote = deps.own ? diagnosisWakeNote(d.signature, diag) : '';
+    const flakeNote = diag?.verdict === 'flaky' && d.flaky_sha === sha
+      ? ` A known flaky test (${diag.signature}): no rerun (rerun-ci reruns platform failures only). Fix it under the standing flaky OK or report it, then record the outcome with ab ci-diagnosis ${id} --verdict flaky|code; it is not dispatched again at this head.`
+      : '';
+    const diagNote = deps.own ? diagnosisWakeNote(d.signature ?? (diag ? diag.signature : null), diag) + flakeNote : '';
     checkPlans.push({ w: getWork(db, id)!, entry: { key, kind: 'check', ref: `${pr} failed check "${f.name}" at ${(sha ?? '').slice(0, 7)} ${f.url}${detailOf(getWork(db, id)!).hang ? ` (cancelled by the job timeout, a hang; ${String(detailOf(getWork(db, id)!).hang).slice(0, 1500)})` : ''}${diagNote}`.trim(), label: `#${ref.number} failed check "${f.name}"`, pr, sha, link: f.url || null },
       pending: { pr, kind: 'failed_check', ext_id: `${sha}:${f.name}` }, placeholder: sha ? blockerPlaceholderId({ number: ref.number, kind: 'failed_check', ext_id: `${sha}:failed_check:${f.name}`, sha }) : undefined });
   }
@@ -1462,6 +1547,12 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
     const stateNow = workStateHash(w);
     facts.unchangedSinceDispatch = !!d0.dispatch_state && d0.dispatch_state === stateNow;
     let dec = decideWork(facts);
+    // A known flake on Eric's PR is Engineer's once per check and head: once dispatched for it (by the ledger or pr-watch's own wake) and done,
+    // it waits as known_failure instead of a redispatch or an escalation (DE-72; rows-backend#2737 was dispatched again and escalated).
+    if (w.kind === 'failed_check' && d0.flaky_sha && d0.flaky_sha === w.sha && dispatchedAt !== null && dispatchedAt >= Date.parse(d0.flaky_at ?? '') && (dec.action === 'dispatch' || dec.action === 'escalate')) {
+      waitKnownFailure(w.id, String(d0.check ?? w.id), lookupDiagnosis(db, d0.flaky_signature, at) ?? { signature: String(d0.flaky_signature ?? ''), check_name: null, verdict: 'flaky', summary: 'known flaky test', pr: null, sha: null, bot: 'Engineer', recorded_at: at, expires_at: at, hits: 0, last_hit_at: null });
+      continue;
+    }
     // No dispatch on top of a pending continuation (a php-check job on the branch wakes its bot when it ends), and an owner still cooling down
     // keeps one stable waiting_on instead of flipping null <-> owner_cooldown every pass (the redispatch_unhandled churn, t1304u).
     if (dec.action === 'dispatch' && !quiet) {

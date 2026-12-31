@@ -6,9 +6,13 @@
 //     failure on another matrix job, another run or another PR = same signature. No failure lines = no signature (never a guess).
 //   - ci_diagnoses: one row per signature, written by a bot after it diagnosed the failure (ab ci-diagnosis) with a verdict:
 //       code      the PR's code causes it; the summary is attached to the next wake for the same failure, so nobody re-investigates
-//       not_ours  it fails without the PR's change (the base is red, an unrelated test): the work ledger waits instead of waking Engineer
-//       flaky     it passes on a rerun: the ledger hands it to the existing infra rerun path (one rerun per head, then the infra escalation)
-//     Rows expire (DEFAULT_TTL_DAYS), so a stale verdict never hides a real failure for long.
+//       not_ours  it fails without the PR's change (the base is red, an unrelated test, the CI platform): the work ledger waits as known_failure
+//                 instead of waking Engineer; on Eric's own PR it first asks ops/ci-rerun for one rerun per check and head when that run was
+//                 never rerun (GitHub run attempt 1); a refusal or a second failure just waits
+//       flaky     a known flaky test: never rerun (rerun-ci reruns platform failures only). On Eric's PR Engineer handles it once per check and
+//                 head (fix under the standing flaky OK, or report); recorded at that head, or after that one dispatch, it waits as known_failure
+//     Rows expire (DEFAULT_TTL_DAYS), so a stale verdict never hides a real failure for long. A failure whose log named no failure line has no
+//     signature: its diagnosis is stored under itemDiagnosisKey(item, head sha) instead, honored for that item at that head only.
 //   - duplicateOf: the same signature on several checks of one PR head (Flaky Test Check Run 1..10) is one item to work, the rest wait on it.
 // Pure apart from the table reads and writes; the work ledger (src/work-ledger.ts) decides what to do with the answers.
 import type { DatabaseSync } from 'node:sqlite';
@@ -72,6 +76,23 @@ export function failureSignature(check: string, log: string | null | undefined):
   const lines = failureLines(log);
   if (!lines.length) return null;
   return 'cf' + createHash('sha256').update(normalizeCheckName(check) + '\u0000' + lines.join('\n')).digest('hex').slice(0, 14);
+}
+
+/**
+ * The diagnosis key of a failed-check item whose log named no failure line (no signature): "cf" + 14 hex derived from the item id and its head
+ * sha, so `ab ci-diagnosis ci:<repo>/<n>:<check>` still stores what the bot found and the work ledger reads it back for that item at that sha
+ * only (DE-72, rows-backend#2754). A new head is a new key: nothing carries over to another head or another item.
+ *
+ * @example
+ * ```ts
+ * import { itemDiagnosisKey } from './ci-diagnosis.ts'
+ * const k = itemDiagnosisKey('ci:rows-backend/2754:test', '40b738fd8c5d363b090d2a2c480be809b1fe7e0e')
+ * assert.match(k, /^cf[0-9a-f]{14}$/)
+ * assert.notEqual(k, itemDiagnosisKey('ci:rows-backend/2754:test', '0000000000000000000000000000000000000000'))
+ * ```
+ */
+export function itemDiagnosisKey(itemId: string, sha: string): string {
+  return 'cf' + createHash('sha256').update('item\u0000' + itemId + '\u0000' + sha).digest('hex').slice(0, 14);
 }
 
 export const isVerdict = (v: unknown): v is Verdict => typeof v === 'string' && (VERDICTS as readonly string[]).includes(v);

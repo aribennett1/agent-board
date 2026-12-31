@@ -362,9 +362,11 @@
 //   ab ci-diagnosis <signature | ci:<repo>/<n>:<check>> --verdict code|not_ours|flaky --summary "<one line>" --bot <name> [--ttl-days N]
 //                                                      caches a CI failure diagnosis by its normalized failure fingerprint (src/ci-diagnosis.ts; a failed-check
 //                                                      wake names the signature). code: the summary rides on the next wake for the same failure; not_ours: the
-//                                                      work ledger waits without waking anyone; flaky: the ledger reruns it once per head. Expires after 3 days
-//                                                      (--ttl-days up to 14). A ci: work item that is unknown or has no signature exits 5.
-//                                                      -> {"ok","signature","verdict","expires_at","check","pr"}
+//                                                      work ledger waits as known_failure without waking anyone (on Eric's PR after at most one board rerun);
+//                                                      flaky: never rerun, Engineer is not dispatched for it again at that head. Expires after 3 days
+//                                                      (--ttl-days up to 14). A ci: work item with no signature (no failure line in its log) is stored against
+//                                                      the item and its head sha instead; an unknown item, or one with neither, exits 5.
+//                                                      -> {"ok","signature","verdict","expires_at","check","pr"[,"per_item","sha"]}
 //   ab ci-diagnosis --list                             the live diagnoses, newest first (JSON lines).
 //   ab qa-escape --bot QA '<json>' | ab qa-escape --bot QA < escape.json
 //                                                      an escape: QA approved at approved_sha and someone else found a problem later (table qa_escapes).
@@ -3246,19 +3248,21 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   console.log(JSON.stringify({ ok: true, sha, passes }));
 } else if (cmd === "ci-diagnosis") {
   // CI failure diagnoses cached by normalized failure fingerprint (src/ci-diagnosis.ts). Deterministic: the bot says what it found once.
-  const { diagnosisError, listDiagnoses, recordDiagnosis, DEFAULT_TTL_DAYS } = await import("../src/ci-diagnosis.ts");
+  const { diagnosisError, itemDiagnosisKey, listDiagnoses, recordDiagnosis, DEFAULT_TTL_DAYS } = await import("../src/ci-diagnosis.ts");
   const usage = "usage: ab ci-diagnosis <signature | ci:<repo>/<n>:<check>> --verdict code|not_ours|flaky --summary \"<one line>\" --bot <name> [--ttl-days N] | ab ci-diagnosis --list";
   if (args.includes("--list")) { for (const d of listDiagnoses(sql())) console.log(JSON.stringify(d)); process.exit(0); }
   const bot = flag(args, "--bot") ?? process.env.AGENT_BOT;
   if (!BOARD_BOTS.has(bot)) die(2, "ci-diagnosis: --bot <" + [...BOARD_BOTS].join("|") + "> is required. " + usage);
   const raw = args.find((a, i) => !a.startsWith("--") && !["--verdict", "--summary", "--bot", "--ttl-days"].includes(args[i - 1]));
   if (!raw) die(2, "ci-diagnosis: " + usage);
-  let signature = raw, item = null;
+  let signature = raw, item = null, perItem = false;
   if (raw.startsWith("ci:")) {
     item = sql().prepare("SELECT id, pr, sha, detail FROM work_items WHERE id = ?").get(raw) ?? null;
     if (!item) die(5, "ci-diagnosis: no work item " + raw + " (ab work --all lists them)");
     signature = JSON.parse(item.detail ?? "{}").signature ?? null;
-    if (!signature) die(5, "ci-diagnosis: " + raw + " has no failure signature (its log named no failure line); nothing to cache");
+    // No failure line in its log (no signature): store it against this item at its head instead (DE-72); the ledger reads it back there only.
+    if (!signature && !item.sha) die(5, "ci-diagnosis: " + raw + " has no failure signature and no head sha; nothing to key the diagnosis on");
+    if (!signature) { signature = itemDiagnosisKey(item.id, item.sha); perItem = true; }
   }
   const d = { signature, verdict: flag(args, "--verdict"), summary: flag(args, "--summary") };
   const bad = diagnosisError(d);
@@ -3267,8 +3271,8 @@ if (cmd === "raise" || cmd === "assistant" || cmd === "slack-draft") {
   if (ttl !== undefined && !(Number(ttl) > 0 && Number(ttl) <= 14)) die(2, "ci-diagnosis: --ttl-days must be a number above 0 and at most 14 (default " + DEFAULT_TTL_DAYS + ")");
   const row = item ?? sql().prepare("SELECT id, pr, sha, detail FROM work_items WHERE json_extract(detail, '$.signature') = ? ORDER BY updated_at DESC LIMIT 1").get(signature) ?? null;
   const saved = recordDiagnosis(sql(), { ...d, bot, check_name: row ? JSON.parse(row.detail ?? "{}").check ?? null : null, pr: row?.pr ?? null, sha: row?.sha ?? null, ttlDays: ttl === undefined ? undefined : Number(ttl) });
-  log({ op: "ci-diagnosis", signature, verdict: saved.verdict, bot });
-  console.log(JSON.stringify({ ok: true, signature: saved.signature, verdict: saved.verdict, expires_at: saved.expires_at, check: saved.check_name, pr: saved.pr }));
+  log({ op: "ci-diagnosis", signature, verdict: saved.verdict, bot, ...(perItem ? { per_item: item.id } : {}) });
+  console.log(JSON.stringify({ ok: true, signature: saved.signature, verdict: saved.verdict, expires_at: saved.expires_at, check: saved.check_name, pr: saved.pr, ...(perItem ? { per_item: true, sha: saved.sha } : {}) }));
 } else if (cmd === "work") {
   // The work ledger (src/work-ledger.ts): who owns each PR blocker / review request and what it waits on. Read-only.
   const { workReport } = await import("../src/work-ledger.ts");
