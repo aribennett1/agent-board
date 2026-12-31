@@ -142,8 +142,11 @@ test('ab say dedupe (card eggbot-bots-say-dedupe): a bot\'s repeat line on the s
     assert.equal(again.channel === 'activity' && again.reason, 'duplicate');
     assert.equal(lines(), 1, 'only the first line is kept');
     say(1, { bot: 'QA' });
-    say(1.5, { link: 'chk:rows-backend/2513:lint', itemKey: 'chk:rows-backend/2513:lint' });
-    assert.equal(lines(), 3, 'another bot or another item is its own line');
+    // DE-72: the same line on another failed check of the same head is one statement; a line with other content on another item is its own.
+    const otherCheck = say(1.5, { link: 'chk:rows-backend/2513:lint', itemKey: 'chk:rows-backend/2513:lint' });
+    assert.equal(otherCheck.channel === 'activity' && otherCheck.reason, 'duplicate');
+    say(1.5, { text: 'lint is red on #2513: an unused import in the new controller.', link: 'chk:rows-backend/2513:lint', itemKey: 'chk:rows-backend/2513:lint' });
+    assert.equal(lines(), 3, 'another bot or another item with its own content is its own line');
     say(6);
     assert.equal(lines(), 4, 'after the window a line is kept');
     feed('d'.repeat(40));

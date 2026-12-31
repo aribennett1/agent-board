@@ -37,7 +37,7 @@ export type NoticeIn = {
   category?: ActivityCategory;
   /** Eric authorized this notification from outside the board (--eric-said "..."): it becomes a notification even without an eligible ask (Eric, Dec 23 2026). */
   ericSaid?: string | null;
-  /** A bot's own status line (ab say): a repeat of its line on the same item and head within SAY_DEDUPE_MS is dropped (repeatedStatement), and so is a second line about the same dev-merge push on the same PR (repeatedPush). */
+  /** A bot's own status line (ab say): a repeat of its line on the same item and head within SAY_DEDUPE_MS is dropped (repeatedStatement), and so is a second line about the same dev-merge push on the same PR (repeatedPush), and the same line again on the same PR and head under another ref, or about another failed check of that head with only the check / run label changed (repeatedCheckStatement, DE-72). */
   dedupe?: boolean;
 };
 
@@ -142,8 +142,9 @@ function askFor(db: DatabaseSync, n: Pick<NoticeIn, 'bot' | 'answers' | 'link' |
  * The one runtime writer of ui_notifications. Paths (see the gate docblock at the top of this file): (a) an eligible ask -> notification with its
  * origin row; (b) no eligible ask but ericSaid -> notification without an origin row; (c) otherwise -> activity log. Callers validate and own any transaction.
  * In path (c) with n.dedupe (and no n.answers), a statement repeatedStatement matches (this bot, same item / PR / feed head), or repeatedPush
- * matches (this bot, same PR, the same dev-merge / conflict push under another ref), writes nothing and returns
- * reason "duplicate" with duplicate_of. Before any path, with n.dedupe (and no answers or ericSaid), a QA FAIL re-review repeating QA's previous FAIL
+ * matches (this bot, same PR, the same dev-merge / conflict push under another ref), or repeatedCheckStatement matches (this bot, same PR and
+ * head: an identical text under any ref, or a failed-check line equal after normalizeCheckLabels), writes nothing and returns
+ * reason "duplicate" with duplicate_of (ab say still writes its completion record for the ref). Before any path, with n.dedupe (and no answers or ericSaid), a QA FAIL re-review repeating QA's previous FAIL
  * on the PR (src/qa-repeat-fail.ts: same pending drafts, no new finding) writes one qa.repeat_fail_suppressed activity row and returns reason
  * "repeat_fail" with duplicate_of. A notification's PR link is stored resolved to the PR's open card. Emits notify / attention telemetry.
  * @no-example writes ui_notifications or activity_log and emits telemetry, covered by test/notices.test.ts
@@ -173,7 +174,8 @@ export function postNotice(db: DatabaseSync, n: NoticeIn): NoticeOut {
     const itemKey = n.itemKey ?? (link && !/^https?:/.test(link) ? link : null);
     const pr = prOfRef(itemKey, link, n.text);
     const head = n.dedupe && pr ? feedHeadOf(db, `ROWSHR/${pr.split('#')[0]}`, Number(pr.split('#')[1])) : null;
-    const first = n.dedupe && !n.answers ? repeatedStatement(db, { bot: n.bot, itemKey, pr, head, at: created_at }) ?? repeatedPush(db, { bot: n.bot, itemKey, pr, head, text: n.text, at: created_at }) : null;
+    const first = n.dedupe && !n.answers ? repeatedStatement(db, { bot: n.bot, itemKey, pr, head, at: created_at }) ?? repeatedPush(db, { bot: n.bot, itemKey, pr, head, text: n.text, at: created_at })
+      ?? repeatedCheckStatement(db, { bot: n.bot, itemKey, pr, head, text: n.text, at: created_at }) : null;
     if (first !== null) return { channel: 'activity', id: null, activity_id: first, created_at, reason: 'duplicate', duplicate_of: first };
     const activity_id = recordActivity(db, { kind: n.kind ?? 'bot.statement', category: n.category, bot: n.bot, itemKey, text: n.text, data: { ...(link ? { link } : {}), ...(n.title ? { title: n.title } : {}), ...(n.next_update ? { next_update: n.next_update } : {}), ...(head ? { head } : {}), ...failData }, at: created_at, suppressed: e.reason });
     return { channel: 'activity', id: null, activity_id, created_at, reason: e.reason };
@@ -249,6 +251,74 @@ function repeatedPush(db: DatabaseSync, s: { bot: string; itemKey: string | null
     const head = s.head ?? (r.pr ? feedHeadOf(db, `ROWSHR/${r.pr.split('#')[0]}`, Number(num)) : null);
     const same = sha && rSha ? sameSha(sha, rSha) : !!head && !!r.head && sameSha(head.toLowerCase(), r.head.toLowerCase());
     if (same) return r.id;
+  }
+  return null;
+}
+
+// DE-72: one wake carried several failed checks of one PR head and Engineer said the same thing once per check, seconds apart: rows-backend#2027
+// activities 5334-5337 (identical texts on chk:...Run 1, Run 2, Run 10, test), #2104 5284/5285 and 5288-5291 (differing only by "Run 10" / "Run 9",
+// on chk: refs and decision:...-blk-failed-check-...-run-<N>-<sha> cards), and #2104 5294/5295 (identical "Pushed 978e5ef" on claude:<id> and chk:).
+/**
+ * A ref about a failed check: chk:<repo>/<n>:<check>, ci:<repo>/<n>:<check>, a failed_check blocker key, or a decision on a failed-check blocker card.
+ *
+ * @example
+ * ```ts
+ * import { isFailedCheckRef } from './notices.ts'
+ * assert.equal(isFailedCheckRef('chk:rows-backend/2104:Flaky%20Test%20Check%20%28Run%209%29'), true)
+ * assert.equal(isFailedCheckRef('decision:engineer-prc-2104-blk-failed-check-flaky-test-check-run-9-5ae3bf1'), true)
+ * assert.equal(isFailedCheckRef('claude:0a1c8067'), false)
+ * ```
+ */
+export const isFailedCheckRef = (key: string | null | undefined): boolean =>
+  !!key && (/^(?:chk|ci):/i.test(key) || /^blk:[^:]+:failed_check:/i.test(key) || /^(?:decision:)?[\w-]*-blk-failed-check-/i.test(key));
+/** The check name a chk: / ci: ref names (decoded), else null. */
+function checkNameOf(key: string | null | undefined): string | null {
+  const m = /^(?:chk|ci):[^:]+:(.+)$/i.exec(String(key ?? ''));
+  if (!m) return null;
+  try { return decodeURIComponent(m[1]); } catch { return m[1]; }
+}
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/**
+ * A statement's text with its check and run labels taken out, so the same statement about two failed checks of one head compares equal:
+ * the given check names (from the chk: / ci: refs) become <check>, "Run 10" / "run-9" become "Run N", whitespace is collapsed.
+ *
+ * @example
+ * ```ts
+ * import { normalizeCheckLabels } from './notices.ts'
+ * assert.equal(normalizeCheckLabels('Run 10 on #2104 has 2 real failures.'), normalizeCheckLabels('Run 9 on #2104 has 2 real failures.'))
+ * assert.equal(normalizeCheckLabels('lint fails on #7.', ['lint']), normalizeCheckLabels('phpstan fails on #7.', ['phpstan']))
+ * assert.notEqual(normalizeCheckLabels('Run 9 has 2 failures.'), normalizeCheckLabels('Run 9 has 3 failures.'))
+ * ```
+ */
+export function normalizeCheckLabels(text: string, checks: (string | null | undefined)[] = []): string {
+  let t = String(text ?? '');
+  for (const c of [...new Set(checks.filter((x): x is string => !!x && x.trim().length > 0))].sort((a, b) => b.length - a.length)) {
+    t = t.replace(new RegExp('(^|[^\\w])' + escapeRe(c) + '(?![\\w])', 'gi'), '$1<check>');
+  }
+  return t.replace(/\b(run)([\s#-]*)\d+\b/gi, 'Run N').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+/**
+ * The id of this bot's earlier line, from the last SAY_DEDUPE_MS, on the same PR at the same recorded head that this line repeats, or null:
+ * the texts are identical (any refs; when the feed knows no head for either, identical texts on the same PR still match), or this line is about
+ * a failed check (isFailedCheckRef) and both texts are the same after normalizeCheckLabels. One statement covers every failed check of a PR head.
+ * As in repeatedStatement, a wake on this line's own item since the earlier line makes it that wake's proof, so it is kept (the DE-72 wake
+ * carried all the checks before the first line).
+ */
+function repeatedCheckStatement(db: DatabaseSync, s: { bot: string; itemKey: string | null; pr: string | null; head: string | null; text: string; at: string }): number | null {
+  if (!s.pr) return null;
+  const since = new Date(Date.parse(s.at) - SAY_DEDUPE_MS).toISOString();
+  const rows = db.prepare(`SELECT id, at, item_key, text, json_extract(data, '$.head') AS head FROM activity_log WHERE kind = 'bot.statement' AND source = 'bot' AND bot = ? AND lower(pr) = lower(?) AND at >= ? AND at <= ? ORDER BY id`)
+    .all(s.bot, s.pr, since, s.at) as { id: number; at: string; item_key: string | null; text: string | null; head: string | null }[];
+  const aboutCheck = isFailedCheckRef(s.itemKey);
+  const wokenSince = (at: string) => !!s.itemKey && !!db.prepare('SELECT 1 FROM wake_targets WHERE lower(bot) = lower(?) AND item_key = ? AND woken_at > ? LIMIT 1').get(s.bot, s.itemKey, at);
+  for (const r of rows) {
+    const t = String(r.text ?? '');
+    const sameHead = s.head && r.head ? sameSha(s.head.toLowerCase(), r.head.toLowerCase()) : !s.head && !r.head;
+    if (!sameHead) continue;
+    const names = [checkNameOf(s.itemKey), checkNameOf(r.item_key)];
+    const same = t.trim() === s.text.trim() || (aboutCheck && !!s.head && normalizeCheckLabels(t, names) === normalizeCheckLabels(s.text, names));
+    if (same && !wokenSince(r.at)) return r.id;
   }
   return null;
 }

@@ -53,6 +53,8 @@ import { diagnosisWakeNote, duplicateOf, failureSignature, hitDiagnosis, itemDia
 //   5. CI administration in code: an infra failure on Eric's own PR (classifyFailure, src/ci-checks.ts) is rerun once per head through
 //      eric-skills ops/ci-rerun (rerun-ci under the standing infra OK), never woken to Engineer; the same infra fingerprint on 2+ PRs, or a rerun
 //      that fails again, is ONE card per fingerprint. Checks still running are waited on silently: nobody is woken to check CI.
+//      A failed check a bot diagnosed as not_ours or flaky (src/ci-diagnosis.ts) waits as known_failure at that head (DE-72): at most one
+//      board rerun for not_ours on Eric's PR (run attempt 1 only), never one for a flake, never again after a refusal at that head.
 //   6. A draft of Eric's whose prerequisites hold (checks green, no conflict, no open review threads, QA passed this head, not stacked, not held by
 //      his choice) is marked ready (gh pr ready) by the script; otherwise its outstanding prerequisites are its waiting condition. Right after, the
 //      script turns on auto-merge, adds the ready label and, once the review gate labels the tier, requests that many reviewers (src/pr-ready-steps.ts).
@@ -879,7 +881,7 @@ export type StaleCheckDeps = {
  * ab gh-refresh's ledger step (Eric via QA, Dec 30 2026, board idea 113): every check item still waiting on its CI (ci_running, infra_rerun)
  * is re-read from GitHub now instead of on pr-watch's next pass. A check whose newest attempt finished green (or is gone) at the same head
  * resolves through settleCheckItem, the code pr-watch uses; one still running stays; one failing again, or a new head, is left to pr-watch's
- * rerun, known-failure and escalation path. Then the PR's draft item, when it waits on prerequisites at that head, is re-evaluated (draftPrerequisites):
+ * rerun, known-failure (DE-72) and escalation path. Then the PR's draft item, when it waits on prerequisites at that head, is re-evaluated (draftPrerequisites):
  * the remaining ones are recorded, and none left is ready_due, a script wait that makes pr-watch's next pass read the PR and mark it ready.
  * GitHub is only read here; nothing is marked ready, rerun, cancelled, labeled or woken (the test-run cancels and Not Ready label edits of GB-353 are
  * pr-watch's: src/not-dev-ci.ts, labelStep).
@@ -1054,7 +1056,8 @@ function recordSupersededCancels(db: DatabaseSync, ref: { repo: string; number: 
  * A failed check a bot diagnosed (src/ci-diagnosis.ts; by signature, or by item and head when the log named no failure line) as not_ours or
  * flaky waits as known_failure at that head with one work.known_failure line (DE-72): not_ours on Eric's own PR first gets at most one board
  * rerun (deps.runAttempt must say attempt 1), a flake is never rerun and goes to Engineer at most once per head, and a refused rerun is never
- * asked again for that head (detail.rerun_refused_sha). Escalated items of the same head settle into that wait too.
+ * asked again for that head (detail.rerun_refused_sha). Escalated items of the same head settle into that wait too, and an item the earlier
+ * code already left waiting on known_failure is adopted without a second activity line.
  *
  * @example
  * ```ts
@@ -1252,6 +1255,11 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
     }
     // Known failure at this head: once settled it stays settled until a new head or the check passing (or a later code verdict) ends it.
     // Escalated items of the same head settle too: nothing acts on them again (rows-backend#2737, #2754).
+    // An item the earlier code already settled as known_failure at this head (its line was written then) is adopted quietly: no second line, no rerun.
+    if (sha && !d.known_failure_sha && d.diag_hit === sha && w.owner === 'script' && w.state === 'waiting' && w.waiting_on === 'known_failure' && diag && diag.verdict !== 'code') {
+      patchDetail(id, { known_failure_sha: sha, known_failure_at: w.updated_at, known_failure_verdict: diag.verdict }, {}, 'known_failure_adopted');
+      w = getWork(db, id)!; d = detailOf(w);
+    }
     const codeSince = diag?.verdict === 'code' && Date.parse(diag.recorded_at) > Date.parse(d.known_failure_at ?? '');
     if (sha && d.known_failure_sha === sha && !codeSince) { waitKnownFailure(id, f.name, null); continue; }
     if (diag?.verdict === 'not_ours') {
@@ -1295,10 +1303,7 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
       continue;
     }
     if (w.owner === 'script' && (w.waiting_on === 'duplicate_failure' || w.waiting_on === 'known_failure')) setWork(db, id, { owner: 'Engineer', state: 'unassigned', waiting_on: null }, 'failure_wait_over', at);
-    const flakeNote = diag?.verdict === 'flaky' && d.flaky_sha === sha
-      ? ` A known flaky test (${diag.signature}): no rerun (rerun-ci reruns platform failures only). Fix it under the standing flaky OK or report it, then record the outcome with ab ci-diagnosis ${id} --verdict flaky|code; it is not dispatched again at this head.`
-      : '';
-    const diagNote = deps.own ? diagnosisWakeNote(d.signature ?? (diag ? diag.signature : null), diag) + flakeNote : '';
+    const diagNote = deps.own ? diagnosisWakeNote(d.signature ?? (diag ? diag.signature : null), diag) : '';
     checkPlans.push({ w: getWork(db, id)!, entry: { key, kind: 'check', ref: `${pr} failed check "${f.name}" at ${(sha ?? '').slice(0, 7)} ${f.url}${detailOf(getWork(db, id)!).hang ? ` (cancelled by the job timeout, a hang; ${String(detailOf(getWork(db, id)!).hang).slice(0, 1500)})` : ''}${diagNote}`.trim(), label: `#${ref.number} failed check "${f.name}"`, pr, sha, link: f.url || null },
       pending: { pr, kind: 'failed_check', ext_id: `${sha}:${f.name}` }, placeholder: sha ? blockerPlaceholderId({ number: ref.number, kind: 'failed_check', ext_id: `${sha}:failed_check:${f.name}`, sha }) : undefined });
   }

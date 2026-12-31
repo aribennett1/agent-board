@@ -180,10 +180,16 @@ export function duplicateOf(db: DatabaseSync, w: { id: string; pr: string; sha: 
   } catch { return null; }
 }
 
-/** The line a wake carries for a failure with a signature: the cached diagnosis when there is one, else how to record one. */
+/**
+ * The line a wake carries for a failure with a signature: the cached diagnosis when there is one, else how to record one. A flaky diagnosis
+ * also says the flake path (DE-72): no rerun, fix it under the standing flaky OK or report it, record the outcome, handled once per head.
+ */
 export function diagnosisWakeNote(signature: string | null | undefined, d: Diagnosis | null): string {
   if (!signature) return '';
-  if (d) return ' Known failure ' + signature + ' (' + d.verdict + ', diagnosed by ' + d.bot + (d.pr ? ' on ' + d.pr : '') + '): ' + d.summary;
+  const flake = d?.verdict === 'flaky'
+    ? ' A known flaky test: no rerun (rerun-ci reruns platform failures only). Fix it under the standing flaky OK or report it, then record the outcome with ab ci-diagnosis ' + signature + ' --verdict flaky|code; it is not dispatched again at this head.'
+    : '';
+  if (d) return ' Known failure ' + signature + ' (' + d.verdict + ', diagnosed by ' + d.bot + (d.pr ? ' on ' + d.pr : '') + '): ' + d.summary + flake;
   return ' Failure ' + signature + ': once diagnosed, record it with ab ci-diagnosis ' + signature + ' --verdict code|not_ours|flaky --summary "<cause>" so a repeat is not re-investigated.';
 }
 
