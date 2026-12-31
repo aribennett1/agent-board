@@ -53,9 +53,12 @@ const upsert = (db: DatabaseSync, r: { kind: HeldRow['kind']; key: string; pr: s
     .run(r.kind, r.key, r.pr, r.label.slice(0, 200), r.args ? JSON.stringify(r.args) : null, r.input ?? null, at, at);
 };
 
-/** A gh call gh-guard held (src/gh.ts calls this). The replay of a row (caller github-held) is not recorded again: its row is already there. */
+/** A gh call gh-guard held (src/gh.ts calls this). The replay of a row (caller github-held) is not recorded again: its row is already there.
+ * Auto-merge's own `gh pr merge` is not recorded at all: src/auto-merge.ts tries it again itself after a fresh re-check. */
 export function recordHeldGh(db: DatabaseSync, args: string[], input: string | undefined, caller: string, at = new Date().toISOString(), guardPr?: number): void {
   if (caller === 'github-held' || POST_CALLERS.has(caller)) return; // a held Post is counted from its card (refreshPosts)
+  // GB-354: auto-merge's held merge is never replayed as-is (the PR may have changed since); its next pass re-reads the PR and re-checks everything.
+  if (caller === 'auto-merge' && args[0] === 'pr' && args[1] === 'merge') return;
   if (args[0] === 'run' && args[1] === 'cancel') return; // a test-run cancel (src/not-dev-ci.ts) is stale by the time writes are on: pr-watch decides again then
   const key = 'gh:' + createHash('sha256').update(JSON.stringify([args, input ?? null])).digest('hex').slice(0, 24);
   const label = 'gh ' + args.filter((a) => !a.startsWith('If-')).slice(0, 4).join(' ');

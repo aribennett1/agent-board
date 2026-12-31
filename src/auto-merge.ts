@@ -19,8 +19,8 @@ import { defaultJobs, type Job, type JobRunner } from './work-jobs.ts';
 //      board's own gh write path, so gh-guard sees the board's call. The GitHub writes switch (writesOpenFor) is respected; already merged = done.
 //   2. detect: Eric's PRs based on dev that GitHub shows merged after the feature went live (auto_merge_meta live_since, set on the first pass so
 //      older merges are never processed), merged by the board, by Eric or by GitHub, each processed once (auto_merge_done).
-//   3. follow up: for each merged PR, every open PR of Eric's whose base was its head branch (auto_merge_base remembers each open PR's bases, pass by
-//      pass, so a PR GitHub already retargeted to dev is still found) or still is. One still on the old base is retargeted to dev (gh pr edit --base
+//   3. follow up: for each merged PR, every open PR of Eric's whose base was its head branch (auto_merge_base remembers each open PR's bases, saved
+//      at the start of each pass and again, for the PRs stacked on it, right before each merge, so a PR GitHub retargeted to dev is still found) or still is. One still on the old base is retargeted to dev (gh pr edit --base
 //      dev); one based on dev gets dev merged in through eric-skills ops/dev-merge-loop.sh --after-merge (one branch, one merge commit, pushed through
 //      hooks/bin/push, which carries it down the stack). A conflict (exit 10) or a stacked child's conflict during carry-down (exit 12) goes to
 //      Engineer with the --resolve instruction and to Eric as a notice; never dropped.
@@ -119,8 +119,14 @@ export function reviewReasons(pr: Json): string[] {
 }
 
 /**
+ * Eric's hold on a PR whose backend must wait for the frontend: GitHub's label "Waiting for Frontend </>", matched by its words. Eric, Dec 31 2026
+ * 10:10 AM ET, on #2903 (card engineer-prc-2903-5109732072): "Mark 2903 waiting on frontend with the GitHub label, turn off auto-merge". Never auto-merged.
+ */
+export const WAITING_FRONTEND_LABEL = /^waiting for frontend\b/i;
+
+/**
  * Every reason a PR (gh pr view/list --json PR_FIELDS) may not be auto-merged; empty = it qualifies. Author in `authors` (Eric's, src/pr-authors.ts),
- * OPEN, not a draft, base dev, no "Not Ready For Tests" label, mergeable MERGEABLE and mergeStateStatus CLEAN, checkReasons, reviewReasons.
+ * OPEN, not a draft, base dev, no "Not Ready For Tests" or "Waiting for Frontend" label, mergeable MERGEABLE and mergeStateStatus CLEAN, checkReasons, reviewReasons.
  * The GitHub writes switch is the caller's (it needs the board DB).
  *
  * @example
@@ -133,6 +139,7 @@ export function reviewReasons(pr: Json): string[] {
  * assert.deepEqual(mergeReasons({ ...pr, author: { login: 'someone' } }, ['aribennett1']), ['author:someone'])
  * assert.deepEqual(mergeReasons({ ...pr, isDraft: true, baseRefName: 'ericb/x', mergeStateStatus: 'BLOCKED' }, ['aribennett1']), ['draft', 'base:ericb/x', 'merge_state:BLOCKED'])
  * assert.deepEqual(mergeReasons({ ...pr, labels: [{ name: 'Not Ready For Tests 🚧' }] }, ['aribennett1']), ['not_ready_label'])
+ * assert.deepEqual(mergeReasons({ ...pr, labels: [{ name: 'Waiting for Frontend </>' }] }, ['aribennett1']), ['waiting_for_frontend_label'])
  * ```
  */
 export function mergeReasons(pr: Json, authors: readonly string[]): string[] {
@@ -143,6 +150,7 @@ export function mergeReasons(pr: Json, authors: readonly string[]): string[] {
   if (pr?.isDraft) out.push('draft');
   if (pr?.baseRefName !== DEV) out.push(`base:${pr?.baseRefName ?? 'unknown'}`);
   if (notReadyLabelOf(pr ?? {}) || ((pr?.labels ?? []) as Json[]).some((l) => NOT_READY_LABEL.test(String(l?.name ?? l ?? '')))) out.push('not_ready_label');
+  if (((pr?.labels ?? []) as Json[]).some((l) => WAITING_FRONTEND_LABEL.test(String(l?.name ?? l ?? '')))) out.push('waiting_for_frontend_label');
   if (pr?.mergeable !== 'MERGEABLE') out.push(`mergeable:${pr?.mergeable ?? 'unknown'}`);
   if (pr?.mergeStateStatus !== 'CLEAN') out.push(`merge_state:${pr?.mergeStateStatus ?? 'unknown'}`);
   out.push(...checkReasons(pr?.statusCheckRollup));
@@ -202,8 +210,8 @@ export function childrenOf(db: DatabaseSync, mergedHead: string, mergedPr: numbe
 }
 
 /**
- * Records each open PR's current base (and head) for this pass; old rows past BASE_KEEP_MS are dropped. Call it after the follow-ups of this
- * pass were found, so a base GitHub just changed is still known.
+ * Records each open PR's current base (and head) for this pass; old rows past BASE_KEEP_MS are dropped. Rows are kept per (pr, base), so a base
+ * saved before a merge is still known once GitHub retargets the PR to dev.
  * @no-example writes auto_merge_base; covered by the childrenOf example and test/auto-merge.test.ts
  */
 export function rememberBases(db: DatabaseSync, open: Json[], at: string): void {
@@ -267,7 +275,16 @@ async function listMerged(gh: NonNullable<AutoMergeDeps['gh']>, authors: string[
   return out;
 }
 
-const viewPr = (gh: NonNullable<AutoMergeDeps['gh']>, n: number) => {
+/** Open PRs (any author) based on `head`, read fresh: the children a merge of that head would move. */
+const listStackedOn = (gh: NonNullable<AutoMergeDeps['gh']>, head: string) => {
+  invalidateGhReads(`--base","${head}"`);
+  return gh(['pr', 'list', '--repo', REPO_FULL, '--base', head, '--state', 'open', '--limit', '100', '--json', 'number,headRefName,baseRefName']).then((s) => JSON.parse(s) as Json[]);
+};
+
+/** The attempt error of a merge gh-guard held (GitHub writes off); src/github-held.ts never queues it, the next pass re-checks and tries again. */
+export const HELD_WHY = 'held by the GitHub writes switch';
+
+const viewPr = (gh:NonNullable<AutoMergeDeps['gh']>, n: number) => {
   invalidateGhReads(`pr view ${n} `); // the re-check must see GitHub now, never a cached read
   return gh(['pr', 'view', String(n), '--repo', REPO_FULL, '--json', PR_FIELDS]).then((s) => JSON.parse(s) as Json);
 };
@@ -345,6 +362,9 @@ export async function autoMergeTick(db: DatabaseSync | null, deps: AutoMergeDeps
   if (!liveSince && db && !dry) { db.prepare('INSERT OR IGNORE INTO auto_merge_meta (key, value) VALUES (?, ?)').run('live_since', at); liveSince = at; log(`auto-merge: live since ${at}; earlier merges are not followed up`); }
 
   const open = await listOpen(gh, authors);
+  // Every open PR's base is saved before any merge: GitHub retargets a child to dev the moment its parent merges (delete_branch_on_merge), so a
+  // base first seen after the merge is already dev and the child would be lost (on the first pass, or a child opened since the last pass).
+  if (db && !dry) rememberBases(db, open, at);
   // 1. merge
   for (const p of open.filter((x) => x.baseRefName === DEV)) {
     const n = Number(p.number);
@@ -353,21 +373,26 @@ export async function autoMergeTick(db: DatabaseSync | null, deps: AutoMergeDeps
     out.checked.push({ number: n, title: String(p.title ?? ''), url: String(p.url ?? prLink(n)), head: String(p.headRefName ?? ''), sha: String(p.headRefOid ?? ''), base: String(p.baseRefName), reasons });
     if (reasons.length || dry || !db) continue;
     const sha = String(p.headRefOid ?? '');
-    const last = db.prepare('SELECT sha, at FROM auto_merge_attempt WHERE pr = ?').get(n) as { sha: string; at: string } | undefined;
-    if (last && last.sha === sha && now.getTime() - Date.parse(last.at) < MERGE_RETRY_MS) continue;
+    const last = db.prepare('SELECT sha, at, error FROM auto_merge_attempt WHERE pr = ?').get(n) as { sha: string; at: string; error: string | null } | undefined;
+    // A merge gh-guard held is not throttled: it was never tried, and this pass re-reads and re-checks everything below before trying again.
+    if (last && last.sha === sha && last.error !== HELD_WHY && now.getTime() - Date.parse(last.at) < MERGE_RETRY_MS) continue;
     const fresh = await viewPr(gh, n).catch((e) => { log(`auto-merge: #${n} re-read failed: ${errText(e)}`); return null; });
     if (!fresh) continue;
     const again = recheckBeforeMerge(fresh, sha, authors);
     if (again[0] === 'already_merged') { log(`auto-merge: #${n} is already merged`); continue; } // detected below like any merge
     if (!again.length && !writesOpen(n, String(fresh.headRefName))) again.push('writes_held');
     if (again.length) { log(`auto-merge: #${n} no longer qualifies at the re-check: ${again.join(', ')}`); continue; }
+    // The PRs stacked on it right now (one opened since listOpen included), saved before the merge for the same reason as above.
+    const stacked = await listStackedOn(gh, String(fresh.headRefName)).catch((e) => { log(`auto-merge: #${n} stacked-PR read failed: ${errText(e)}`); return null; });
+    if (!stacked) continue; // never merge without knowing what sits on it
+    rememberBases(db, stacked, at);
     db.prepare('INSERT INTO auto_merge_attempt (pr, sha, at, error) VALUES (?, ?, ?, NULL) ON CONFLICT(pr) DO UPDATE SET sha = excluded.sha, at = excluded.at, error = NULL').run(n, sha, at);
     try {
       await write(mergeArgs(n, sha), n);
     } catch (e) {
       const after = await viewPr(gh, n).catch(() => null);
       if (after?.state !== 'MERGED') {
-        const why = isHeldError(e) ? 'held by the GitHub writes switch' : errText(e);
+        const why = isHeldError(e) ? HELD_WHY : errText(e);
         db.prepare('UPDATE auto_merge_attempt SET error = ? WHERE pr = ?').run(why, n);
         out.failed.push({ pr: n, error: why });
         log(`auto-merge: gh pr merge #${n} at ${sha.slice(0, 12)} failed: ${why}`);

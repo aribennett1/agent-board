@@ -9,6 +9,7 @@ import {
   recheckBeforeMerge, rememberBases, retargetArgs, reviewReasons, type AutoMergeDeps, type FollowRow,
 } from '../src/auto-merge.ts';
 import type { Job, JobResult, JobRunner } from '../src/work-jobs.ts';
+import { openRows, recordHeldGh } from '../src/github-held.ts';
 
 const file = join(mkdtempSync(join(tmpdir(), 'am-')), 'github-writes.env');
 process.env.AB_GITHUB_WRITES_FILE = file;
@@ -43,7 +44,7 @@ test('each merge condition has its own rejection reason', () => {
     [{ isDraft: true }, 'draft'],
     [{ baseRefName: 'ericb/parent' }, 'base:ericb/parent'],
     [{ labels: [{ name: 'Not Ready For Tests 🚧' }] }, 'not_ready_label'],
-    [{ mergeable: 'CONFLICTING' }, 'mergeable:CONFLICTING'],
+    [{ labels: [{ name: 'Waiting for Frontend </>' }] }, 'waiting_for_frontend_label'],    [{ mergeable: 'CONFLICTING' }, 'mergeable:CONFLICTING'],
     [{ mergeable: 'UNKNOWN' }, 'mergeable:UNKNOWN'],
     [{ mergeStateStatus: 'BLOCKED' }, 'merge_state:BLOCKED'],
     [{ mergeStateStatus: 'BEHIND' }, 'merge_state:BEHIND'],
@@ -110,6 +111,10 @@ type World = { open: Record<string, any>[]; merged: Record<string, any>[]; view?
 function fakes(w: World, o: { writeFails?: (args: string[]) => Error | null; jobs?: Map<string, JobResult | 'running'> } = {}) {
   const calls = { writes: [] as string[][], views: [] as number[], started: [] as string[][], woke: [] as { f: FollowRow; branches: string[] }[], logs: [] as string[] };
   const gh: AutoMergeDeps['gh'] = async (args) => {
+    if (args[0] === 'pr' && args[1] === 'list' && args.includes('--base') && !args.includes('--author')) {
+      const base = args[args.indexOf('--base') + 1];
+      return JSON.stringify(w.open.filter((p) => p.baseRefName === base));
+    }
     if (args[0] === 'pr' && args[1] === 'list') {
       const state = args[args.indexOf('--state') + 1];
       const author = args[args.indexOf('--author') + 1];
@@ -183,6 +188,95 @@ test('a qualifying PR is re-read and squash-merged with its head pinned; the PR 
   assert.equal(g.calls.writes.length, 1);
   assert.equal(g.calls.started.length, 1);
   assert.equal((db2.prepare('SELECT count(*) AS c FROM ui_notifications').get() as { c: number }).c, 1);
+});
+
+// GitHub after a merge of `parent`: every open PR based on its head is retargeted to dev (delete_branch_on_merge) and the parent is listed merged.
+const githubMerges = (w: World, parent: Record<string, any>, at: Date) => {
+  w.open = w.open.filter((p) => p.number !== parent.number).map((p) => (p.baseRefName === parent.headRefName ? { ...p, baseRefName: 'dev' } : p));
+  w.merged = [{ number: parent.number, headRefName: parent.headRefName, baseRefName: 'dev', mergedAt: at.toISOString(), author: { login: ERIC } }];
+};
+
+test('first pass: a PR merged on the very first pass still brings its stacked child up to dev (bases saved before the merge)', async () => {
+  const db = open(':memory:');
+  const parent = pr({ number: 1, headRefName: 'ericb/a' });
+  const child = pr({ number: 2, headRefName: 'ericb/b', headRefOid: 'd'.repeat(40), baseRefName: 'ericb/a', mergeStateStatus: 'BLOCKED' });
+  const w: World = { open: [parent, child], merged: [] };
+  const g = fakes(w);
+  const write = g.deps.write!;
+  g.deps.write = async (args, n) => { const out = await write(args, n); if (args[1] === 'merge') githubMerges(w, parent, t0); return out; };
+  const r = await autoMergeTick(db, g.deps, t0);
+  assert.deepEqual(r.merged, [1]);
+  assert.deepEqual(followups(db).map((f) => [f.merged_pr, f.child_pr, f.child_branch]), [[1, 2, 'ericb/b']]);
+  assert.deepEqual(g.calls.started.map((s) => s.slice(1)), [['--after-merge', 'ericb/b', '--merged-pr', '1', '--merged-head', 'ericb/a']]);
+  g.results.set((JSON.parse(followups(db)[0].job!) as Job).dir, { rc: 0, out: 'after-merge-result: up_to_date\n' });
+  await autoMergeTick(db, g.deps, later(1));
+  const n = db.prepare('SELECT text FROM ui_notifications').all() as { text: string }[];
+  assert.equal(n.length, 1);
+  assert.doesNotMatch(n[0].text, /No PR was stacked/);
+  assert.match(n[0].text, /\[#2\]\(.*\): already up to date with dev/);
+});
+
+test('a child opened after the pass listed PRs, whose parent the board merges in that same pass, is still followed up', async () => {
+  const db = open(':memory:');
+  ensureAutoMerge(db);
+  db.prepare("INSERT INTO auto_merge_meta (key, value) VALUES ('live_since', ?)").run(later(-10).toISOString());
+  const parent = pr({ number: 1, headRefName: 'ericb/a' });
+  const child = pr({ number: 3, headRefName: 'ericb/c', baseRefName: 'ericb/a', mergeStateStatus: 'BLOCKED' });
+  const w: World = { open: [parent], merged: [] };
+  // Eric opens #3 on #1's branch between the open-PR list and the re-read
+  w.view = (n) => { if (!w.open.some((p) => p.number === 3)) w.open = [...w.open, child]; return w.open.find((p) => p.number === n)!; };
+  const g = fakes(w);
+  const write = g.deps.write!;
+  g.deps.write = async (args, n) => { const out = await write(args, n); if (args[1] === 'merge') githubMerges(w, parent, t0); return out; };
+  const r = await autoMergeTick(db, g.deps, t0);
+  assert.deepEqual(r.merged, [1]);
+  assert.deepEqual(followups(db).map((f) => [f.merged_pr, f.child_pr]), [[1, 3]]);
+  assert.equal(g.calls.started.length, 1);
+});
+
+test('a PR labeled "Waiting for Frontend </>" is never merged: at the first check, at the re-check, and in the dry run', async () => {
+  const held = pr({ number: 2903, headRefName: 'ericb/w', labels: [{ name: 'Waiting for Frontend </>' }] });
+  const dry = fakes({ open: [held], merged: [] });
+  const d = await autoMergeTick(open(':memory:'), { ...dry.deps, dryRun: true }, t0);
+  assert.match(dryRunReport(d), /#2903 ericb\/w\tqualifies: no \(waiting_for_frontend_label\)/);
+  const f = fakes({ open: [held], merged: [] });
+  await autoMergeTick(open(':memory:'), f.deps, t0);
+  assert.deepEqual(f.calls.views, []);
+  assert.deepEqual(f.calls.writes, []);
+  // labeled after the list was read: the re-check stops it
+  const g = fakes({ open: [pr({ number: 2903, headRefName: 'ericb/w' })], merged: [], view: () => held });
+  await autoMergeTick(open(':memory:'), g.deps, t0);
+  assert.deepEqual(g.calls.views, [2903]);
+  assert.deepEqual(g.calls.writes, []);
+  assert.ok(g.calls.logs.some((l) => /waiting_for_frontend_label/.test(l)));
+});
+
+test('a merge gh-guard held is not queued for replay; the next pass re-reads, re-checks and only then tries again', async () => {
+  const db = open(':memory:');
+  // the held queue keeps other callers' held writes (and auto-merge's retarget), never auto-merge's merge
+  recordHeldGh(db, mergeArgs(7, SHA), undefined, 'auto-merge');
+  recordHeldGh(db, retargetArgs(8), undefined, 'auto-merge');
+  recordHeldGh(db, mergeArgs(9, SHA), undefined, 'work-ledger');
+  assert.deepEqual(openRows(db, 'gh').map((r) => r.pr), ['rows-backend#8', 'rows-backend#9']);
+  let hold = true;
+  let fresh = pr();
+  const w: World = { open: [pr()], merged: [], view: () => fresh };
+  const g = fakes(w, { writeFails: () => (hold ? new Error('gh-guard: held \'pr merge\': GitHub writes are paused (GITHUB_WRITES=off). Nothing was written') : null) });
+  const r = await autoMergeTick(db, g.deps, t0);
+  assert.deepEqual(r.failed, [{ pr: 2682, error: 'held by the GitHub writes switch' }]);
+  assert.equal(g.calls.writes.length, 1);
+  // writes back on, but the PR changed meanwhile: the next pass re-checks and does not merge
+  hold = false;
+  fresh = pr({ reviewDecision: 'CHANGES_REQUESTED' });
+  await autoMergeTick(db, g.deps, later(1));
+  assert.equal(g.calls.writes.length, 1, g.calls.logs.join('\n'));
+  assert.ok(g.calls.logs.some((l) => /no longer qualifies at the re-check: changes_requested/.test(l)), g.calls.logs.join('\n'));
+  // and once it qualifies again it merges on the next pass (no MERGE_RETRY_MS wait after a hold)
+  fresh = pr();
+  const r3 = await autoMergeTick(db, g.deps, later(2));
+  assert.deepEqual(r3.merged, [2682]);
+  assert.equal(g.calls.writes.length, 2);
+  assert.ok(g.calls.views.length >= 4);
 });
 
 test('the re-check stops a merge when the head moved or a condition changed; nothing is written', async () => {
