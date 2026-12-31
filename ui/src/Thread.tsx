@@ -152,11 +152,11 @@ export function Thread({
                       <AlreadyDecidedBanner decided={x.t.question.already_decided} />
                       {threadQuestionHasDraft(x.t.question) ? (
                         <>
-                          <PostApprovalBlock answersComment={x.t.question.answers_comment} />
+                          <PostApprovalBlock answersComment={x.t.question.answers_comment} original={x.t.question.original_comment} />
                           <GithubDraftBlock decision={threadQuestionDraft(x.t.question)} onAnswer={(pick) => void answer(x.t, threadPostAnswer(pick))} />
                         </>
                       ) : (
-                        <PostApprovalBlock answersComment={x.t.question.answers_comment} postText={x.t.question.post_text} />
+                        <PostApprovalBlock answersComment={x.t.question.answers_comment} original={x.t.question.original_comment} postText={x.t.question.post_text} />
                       )}
                       {threadOptions(x.t.question).length > 0 && <div className="quick-actions" role="group" aria-label={x.t.question.text}>
                         {threadOptions(x.t.question).map((o) => (

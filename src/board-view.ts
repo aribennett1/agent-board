@@ -177,7 +177,7 @@ function withAlreadyDecided(d: Json, all: Json[]): Json {
 // raised it) that opens to its question. The rest (context past its lead, details, options, diagram, post text) is what
 // /__ab/decision sends when the line or the card's own page opens. Per-finding reviews and drafts are left whole: the page
 // reads their comments and posted state. A stub's lead is as long as topics.ts needs for a topic's summary.
-const STUB_DROPS = ['details', 'svg', 'video', 'answers_comment', 'post_text', 'current_text', 'recommendation', 'glance', 'slack', 'slack_posted', 'posted', 'fixes', 'draft', 'joke', 'post_hold', 'proposed_fix', 'seen'];
+const STUB_DROPS = ['details', 'svg', 'video', 'answers_comment', 'original_comment','post_text', 'current_text', 'recommendation', 'glance', 'slack', 'slack_posted', 'posted', 'fixes', 'draft', 'joke', 'post_hold', 'proposed_fix', 'seen'];
 const STUB_CONTEXT_CHARS = 400;
 const stubbable = (d: Json) => Boolean(d.answer) && !isPerFindingReview(d) && d.kind !== 'slack_draft' && d.kind !== 'undo_pass';
 function stubOf(d: Json): Json {

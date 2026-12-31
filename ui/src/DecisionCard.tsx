@@ -408,7 +408,7 @@ export function DecisionCard({
       </div>
       {isCommentEdit(decision) && (
         <PostApprovalBlock
-          answersComment={decision.answers_comment}
+          answersComment={decision.answers_comment} original={decision.original_comment}
           postText={decision.post_text}
           currentText={decision.current_text}
           postComments={decision.post_comments}
@@ -452,11 +452,11 @@ export function DecisionCard({
         <>
       {githubDraft ? (
         <>
-          <PostApprovalBlock answersComment={decision.answers_comment} />
+          <PostApprovalBlock answersComment={decision.answers_comment} original={decision.original_comment} />
           <GithubDraftBlock decision={decision} onAnswer={callAnswer} />
         </>
       ) : !isCommentEdit(decision) && (
-      <PostApprovalBlock answersComment={decision.answers_comment} postText={decision.post_text} postComments={decision.post_comments} options={decision.options} />
+      <PostApprovalBlock answersComment={decision.answers_comment} original={decision.original_comment} postText={decision.post_text} postComments={decision.post_comments} options={decision.options} />
       )}
 
       {options.length > 0 && (

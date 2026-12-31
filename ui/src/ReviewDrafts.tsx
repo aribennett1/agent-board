@@ -5,6 +5,7 @@ import type { ReviewAction } from "./delivery";
 import { clockTime, NoteBox } from "./ItemExpand";
 import { Markdown } from "./markdown";
 import { CardShell } from "./CardShell";
+import { OriginalCommentQuote } from "./PostApprovalBlock";
 import { findingOnEricsTurn, hiddenFromEric } from "./cardLifecycle";
 
 // Per-comment state in the app: an answer in flight, the last answer that went through, or a failed send.
@@ -131,6 +132,7 @@ function CommentCard({
         </>
       }
     >
+      <OriginalCommentQuote original={comment.original} />
       {comment.context?.trim() ? (
         <div className="comment-context-block">
           <span className="comment-context-label">For you, not posted</span>

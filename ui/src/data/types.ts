@@ -25,15 +25,20 @@ export type Tier = "blocking" | "quick" | "decision" | "fyi";
 
 // The GitHub comment a post/reply/approve/thumbs-up card answers, shown verbatim on the card.
 export type AnswersComment = {
-  author: string;
+  // Blank when the bot left it out; the board then fills original_comment for the page.
+  author?: string;
   pr: number;
   repo?: string;
   path?: string;
   line?: number | null;
   severity?: string;
   url: string;
-  body: string;
+  body?: string;
 };
+
+// The comment a reply answers, filled by the board for the page (src/original-comment.ts), never posted. state: the full text, a clipped
+// stored excerpt (note says why), still loading from GitHub, or not loadable (note says why; the board retries).
+export type OriginalComment = { url: string; author?: string; body?: string; state: "full" | "snippet" | "loading" | "unavailable"; note?: string };
 
 export type PostCommentDraft = {
   // Finding number on a per-comment ops review card (#1, #2, ...).
@@ -47,6 +52,8 @@ export type PostCommentDraft = {
   summary?: string;
   // The story for Eric (what the PR adds, the gap, diagrams). Shown on the board, never posted.
   context?: string;
+  // The review comment this draft replies to, as the board read it (from in_reply_to). Absent on a new comment.
+  original?: OriginalComment;
   // The only text posted on GitHub: the ask and its suggestion or code.
   body: string;
   // Set by ab review-status once the comment has been posted, or if it could not be posted.
@@ -235,6 +242,8 @@ export type Decision = {
   severity?: "high" | "medium" | "low";
   // Required when the card asks to post, reply, approve, or 👍 on GitHub.
   answers_comment?: AnswersComment;
+  // The comment the card replies to, filled by the board for the page.
+  original_comment?: OriginalComment;
   // Exact text to post on GitHub, or null when only reacting with 👍 (no text posted).
   post_text?: string | null;
   // The text already on GitHub, when this card would edit or replace that comment. Shown as a diff against post_text.
@@ -285,6 +294,8 @@ export type ReviewComment = {
   line: number | null;
   // The story for Eric (what the PR adds, the gap, diagrams). Shown on the board, never posted.
   context?: string;
+  // The review comment this row replies to, as the board read it (its card finding's in_reply_to). Absent on a new comment.
+  original?: OriginalComment;
   // The only text posted on GitHub: the ask and its suggestion or code.
   body: string;
   status: ReviewCommentStatus;
@@ -332,6 +343,7 @@ export type ReplyQuestion = {
   options: { id: string; label: string }[];
   superseded_by?: string;
   answers_comment?: AnswersComment;
+  original_comment?: OriginalComment;
   post_text?: string | null;
   current_text?: string;
   post_comments?: PostCommentDraft[];

@@ -246,7 +246,7 @@ function OpenQuestionBox({ q, a, onDone }: { q: TopicQuestion; a: Answerers; onD
       <AlreadyDecidedBanner decided={q.already_decided} />
       {githubDraft && q.decision ? (
         <>
-          <PostApprovalBlock answersComment={q.answers_comment} lede={q.decision.glance?.asking} />
+          <PostApprovalBlock answersComment={q.answers_comment} original={q.original_comment} lede={q.decision.glance?.asking} />
           <GithubDraftBlock
             decision={q.decision}
             onAnswer={(choice) => {
@@ -259,7 +259,7 @@ function OpenQuestionBox({ q, a, onDone }: { q: TopicQuestion; a: Answerers; onD
         </>
       ) : threadDraft && q.thread ? (
         <>
-          <PostApprovalBlock answersComment={q.answers_comment} />
+          <PostApprovalBlock answersComment={q.answers_comment} original={q.original_comment} />
           <GithubDraftBlock
             decision={threadQuestionDraft(q.thread)}
             onAnswer={(choice) => {
@@ -271,7 +271,7 @@ function OpenQuestionBox({ q, a, onDone }: { q: TopicQuestion; a: Answerers; onD
           />
         </>
       ) : (
-        <PostApprovalBlock answersComment={q.answers_comment} postText={q.post_text} currentText={q.current_text} postComments={q.post_comments} options={q.options} lede={q.decision?.glance?.asking} />
+        <PostApprovalBlock answersComment={q.answers_comment} original={q.original_comment} postText={q.post_text} currentText={q.current_text} postComments={q.post_comments} options={q.options} lede={q.decision?.glance?.asking} />
       )}
       {q.decision?.sha && (
         <p className="card-chips">

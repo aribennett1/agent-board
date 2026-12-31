@@ -344,6 +344,16 @@ CREATE TABLE IF NOT EXISTS pr_watch_seen (
   PRIMARY KEY (pr, kind, ext_id)
 );
 CREATE INDEX IF NOT EXISTS pr_watch_pending ON pr_watch_seen(pr) WHERE sent_at IS NULL;
+-- The comment a review-reply card answers, read from GitHub once for display (src/original-comment.ts). error/next_try_at: a failed read and when to retry.
+CREATE TABLE IF NOT EXISTS pr_comment_originals (
+  url TEXT PRIMARY KEY,
+  author TEXT,
+  body TEXT,
+  error TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_try_at TEXT,
+  updated_at TEXT NOT NULL
+);
 -- PRs the watcher has read once (their backlog is seeded), and seeded: set once every PR of the first pass was read.
 CREATE TABLE IF NOT EXISTS pr_watch_prs (
   pr TEXT PRIMARY KEY,

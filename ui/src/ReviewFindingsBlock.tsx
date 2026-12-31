@@ -46,7 +46,7 @@ import { postText } from "./entities";
 import { Markdown } from "./markdown";
 import { CollapseChevron, useCollapsed } from "./collapse";
 import { NoteBox } from "./ItemExpand";
-import { AlreadyDecidedBanner } from "./PostApprovalBlock";
+import { AlreadyDecidedBanner, OriginalCommentQuote } from "./PostApprovalBlock";
 import {
   allFindingsAnswered,
   findingAnswerLabel,
@@ -145,6 +145,7 @@ export function FindingDraft({
         </p>
       )}
       {finding.summary && <p className="post-comment-summary">{finding.summary}</p>}
+      <OriginalCommentQuote original={finding.original} />
       {finding.answer_to_question ? (
         <div className="finding-you-said-wrap">
           {youSaid ? (

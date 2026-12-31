@@ -35,6 +35,8 @@ import { makeTimelineFetcher, parsePrLink } from './pr-timeline.ts';
 import { withMyStatus } from './my-pr-inputs.ts';
 import { withTicketLinks } from './ticket-pr-link.ts';
 import { boardDeltas, decisionDetail, doneView, liveView, prDetail } from './board-view.ts';
+import { makeOriginalComments, withOriginal, withOriginals, type CommentGh } from './original-comment.ts';
+import { ghRun } from './gh.ts';
 import { claimClosesCard, closedCardNote, isRevise, NOT_RELEVANT_REASON, reviseAskId, storesAnswer } from './card-lifecycle.ts';
 import { isBoardBot, raisedByOf, type BoardBot } from '../ui/src/raisedBy.ts';
 import { randomUUID } from 'node:crypto';
@@ -45,7 +47,7 @@ import { makeAutoPost, type GhRunner } from './review-auto-post.ts';
 import { makeGithubSend } from './github-post.ts';
 import { makeSlackSend, type SlackCall } from './slack-send.ts';
 import { reportFailure } from './failure-hook.ts';
-import { wakeFetch } from './test-run.ts';
+import { isTestRun, wakeFetch } from './test-run.ts';
 import { routeSessionLazy } from './session-route-lazy.ts';
 
 // The action board UI's server side, ported from the original local board's dev-server routes (/__ab/*):
@@ -83,6 +85,8 @@ export type UiOptions = {
   envFile?: string;
   /** Override the GitHub / Linear fetchers behind the feed (tests). */
   feed?: FeedDeps;
+  /** The gh read of a comment a reply card answers (src/original-comment.ts). Tests stub it; under a test run the default reads nothing. */
+  originalGh?: CommentGh;
   /** The board's own Post of approved review drafts (src/review-auto-post.ts): the gh runner (tests mock it) and the environment read for AUTO_POST_REVIEWS. */
   autoPost?: { gh?: GhRunner; env?: Record<string, string | undefined>; netRetryMs?: number[] };
   /** The board's own Send of approved Slack drafts (src/slack-send.ts): the Slack caller (tests mock it) and the environment read for SLACK_USER_TOKEN. */
@@ -417,6 +421,9 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
   // Server-Timing says how long the feed, the slim view and the delta took, so a slow request is visible in DevTools.
   const deltas = boardDeltas();
   const fullFeed = () => ({ ...boardFeed(db, o.planner), webhook_configured: Boolean(o.webhook) });
+  // The comment each review-reply card answers, for the page only (src/original-comment.ts): ?view=all, bots and posting see the stored cards.
+  const originals = makeOriginalComments(db, { gh: o.originalGh ?? (isTestRun() ? async () => { throw new Error('no GitHub reads in tests'); } : (args) => ghRun(args, 'original-comment', 'api')) });
+  const shown = (d: Json | null) => (d ? withOriginal(d, originals.get) : d);
   const boardHeaders = (parts: string[]) => ({
     'Cache-Control': 'no-store',
     'Server-Timing': parts.join(', '),
@@ -427,7 +434,7 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
     const t1 = performance.now();
     const feed = `feed;dur=${(t1 - t0).toFixed(1)}`;
     if (c.req.query('view') === 'all') return c.json(full, 200, boardHeaders([feed, `total;dur=${(t1 - t0).toFixed(1)}`]));
-    const body = deltas(liveView(full), c.req.query('since') ?? null);
+    const body = deltas(withOriginals(liveView(full), originals, full), c.req.query('since') ?? null);
     const t2 = performance.now();
     return c.json(body, 200, boardHeaders([feed, `slim;dur=${(t2 - t1).toFixed(1)}`, `total;dur=${(t2 - t0).toFixed(1)}`]));
   });
@@ -435,11 +442,23 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
   app.get('/__ab/board/done', (c) => {
     const offset = Number(c.req.query('offset')) || 0;
     const limit = Number(c.req.query('limit')) || 20;
-    return c.json(doneView(fullFeed(), { bot: c.req.query('bot') || undefined, offset, limit }), 200, { 'Cache-Control': 'no-store' });
+    const full = fullFeed();
+    return c.json(withOriginals(doneView(full, { bot: c.req.query('bot') || undefined, offset, limit }), originals, full), 200, { 'Cache-Control': 'no-store' });
   });
-  // One card whole, which the live board leaves as a stub once it is answered, fetched when its line in a topic's history opens.
+  // One card whole, which the live board leaves as a stub once it is answered, fetched when its line in a topic's history opens. A card no
+  // longer on the board reads back as kept: archived, else as cleared (its last ui_tombstones row). Read only: it stays closed.
   app.get('/__ab/decision', (c) => {
-    const d = decisionDetail(storedDecisions(db, doc(db, 'board') ?? EMPTY_BOARD()), c.req.query('id') ?? '');
+    const id = c.req.query('id') ?? '';
+    const kept = (): Json | null => {
+      try {
+        const a = db.prepare('SELECT json FROM archive_cards WHERE card_id = ?').get(id) as { json: string } | undefined;
+        if (a) return JSON.parse(a.json);
+        const t = db.prepare('SELECT json FROM ui_tombstones WHERE card_id = ? ORDER BY id DESC LIMIT 1').get(id) as { json: string } | undefined;
+        const row = t ? JSON.parse(t.json) : null;
+        return row?.card && !row.restored ? { ...row.card, cleared: { at: row.at, reason: row.reason } } : null;
+      } catch { return null; }
+    };
+    const d = shown(decisionDetail(storedDecisions(db, doc(db, 'board') ?? EMPTY_BOARD()), id) ?? (id ? kept() : null));
     return d ? c.json(d, 200, { 'Cache-Control': 'no-store' }) : c.json({ error: 'no such card' }, 404);
   });
   // A PR row's description and open comments, which the live board leaves out until the row is opened.
@@ -466,7 +485,7 @@ export function mountUi(app: Hono, db: DatabaseSync, clock: Clock, o: UiOptions 
   app.get('/__ab/archive', (c) => {
     const limit = Math.min(500, Math.max(1, Number(c.req.query('limit')) || 100));
     const item = c.req.query('item_key');
-    const cards = (db.prepare('SELECT card_id, json, details_json, answered_at, archived_at FROM archive_cards ORDER BY archived_at DESC, card_id LIMIT ?').all(limit) as Json[]).map((r) => ({ ...JSON.parse(r.json), archived_at: r.archived_at, details: r.details_json ? JSON.parse(r.details_json) : undefined }));
+    const cards = (db.prepare('SELECT card_id, json, details_json, answered_at, archived_at FROM archive_cards ORDER BY archived_at DESC, card_id LIMIT ?').all(limit) as Json[]).map((r) => shown({ ...JSON.parse(r.json), archived_at: r.archived_at, details: r.details_json ? JSON.parse(r.details_json) : undefined }));
     const asks = (item
       ? db.prepare('SELECT json FROM archive_asks WHERE item_key = ? ORDER BY at LIMIT ?').all(item, limit)
       : db.prepare('SELECT json FROM archive_asks ORDER BY at DESC LIMIT ?').all(limit)) as Json[];

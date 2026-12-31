@@ -41,6 +41,7 @@ export type TopicQuestion = {
   fixes?: Decision["fixes"];
   svg?: string;
   answers_comment?: AnswersComment;
+  original_comment?: import("./data/types").OriginalComment;
   post_text?: string | null;
   current_text?: string;
   post_comments?: import("./data/types").PostCommentDraft[];
@@ -197,6 +198,7 @@ export function buildTopics(
         open.push({
           uid: `${e.key}#${q.id}`, rev: e.at, label, text: q.text, context: q.context ?? e.text, image: e.image, image_alt: e.image_alt, video: e.video, suggestion: q.suggestion, itemKey: e.key, kind: "thread", thread: q, raisedBy: (isBoardBot(e.bot) ? e.bot : undefined) ?? raisedByFromId(e.key),
           ...(q.answers_comment ? { answers_comment: q.answers_comment } : {}),
+          ...(q.original_comment ? { original_comment: q.original_comment } : {}),
           ...(q.post_text !== undefined ? { post_text: q.post_text } : {}),
           ...(q.current_text !== undefined ? { current_text: q.current_text } : {}),
           ...(q.already_decided ? { already_decided: q.already_decided } : {}),
@@ -248,6 +250,7 @@ export function buildTopics(
         uid: `decision:${d.id}`, rev: revisionOf(d) || undefined, text: d.question, context: d.context, itemKey: `decision:${d.id}`, kind: "decision", decision: d, raisedBy: raisedByOf(d, details),
         ...(d.section === "assistant" ? { bot: d.bot, rule: d.rule, seen: d.seen, proposed_fix: d.proposed_fix, fixes: d.fixes, svg: d.svg, video: d.video } : {}),
         ...(d.answers_comment ? { answers_comment: d.answers_comment } : {}),
+        ...(d.original_comment ? { original_comment: d.original_comment } : {}),
         ...(d.post_text !== undefined ? { post_text: d.post_text } : {}),
         ...(d.current_text !== undefined ? { current_text: d.current_text } : {}),
         ...(d.post_comments?.length ? { post_comments: d.post_comments } : {}),
