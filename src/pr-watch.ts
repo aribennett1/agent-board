@@ -19,7 +19,8 @@ import { AUTHOR, TAKEN_OVER_AUTHORS, TAKEN_OVER_REPO } from './pr-authors.ts';
 import { BLOCKER_KINDS, FYI_BLOCKERS, GATE_STALE_NOTE, githubBlockers, readySetupRecent, isBlockerKind, stuckDraftOf, type BlockerKind } from './pr-blockers.ts';
 import { checkItemKey, checkNameFromKey, itemKey as makeItemKey, unprovableKeys } from './item-keys.ts';
 import { checksRunning, CI_HOLD_CAP_MS, contextsOf, failedAtHead, isPassed } from './ci-checks.ts';
-import { flushDeferredDispatches, reconcilePrWork, workDue, type Due, type PrWorkDeps } from './work-ledger.ts';
+import { flushDeferredDispatches, openCiWake, reconcilePrWork, workDue, type Due, type PrWorkDeps } from './work-ledger.ts';
+import { DEFAULT_BRANCHES } from './my-pr-status.ts';
 import { qaRecordsOf } from './feed.ts';
 import { autoPassMergeOnly } from './merge-pass.ts';
 import { closeStaleReadyCards } from './ready-upkeep.ts';
@@ -644,9 +645,10 @@ const CHATTY = new Set<string>(['review_comment', 'issue_comment', 'review']);
 
 /**
  * What the still-open sent pr-watch wakes already carry. An event is absorbed (stays pending for the next wake) only when it is one of them:
- * the same `pr:kind:ext_id`, or (comments and reviews only) another event of a kind that wake carried on that PR. A new failed check, or any
- * other kind, on a PR that was woken for something else always gets its own act wake (rows-backend#2095: a `missing_approvals` wake used to hold
- * the failed `test` for 15 minutes). A wake recorded before event keys existed names only PRs: it still absorbs comments of that PR, nothing else.
+ * the same `pr:kind:ext_id`, or (comments and reviews only) another event of a kind that wake carried on that PR, or (failed checks) a check at a
+ * head whose CI wake Engineer is still working (openCiWake). A new failed check, or any other kind, on a PR that was woken for something else
+ * gets its own act wake (rows-backend#2095: a `missing_approvals` wake used to hold the failed `test` for 15 minutes). A wake recorded before event
+ * keys existed names only PRs: it still absorbs comments of that PR, nothing else.
  */
 function openWakeCover(db: DatabaseSync): (r: { pr: string; kind: string; ext_id: string }) => boolean {
   const prs = new Set<string>(), events = new Set<string>();
@@ -654,8 +656,28 @@ function openWakeCover(db: DatabaseSync): (r: { pr: string; kind: string; ext_id
     try { for (const x of JSON.parse(w.event_ids) as unknown[]) if (typeof x === 'string') (x.includes(':') ? events : prs).add(x); } catch { /* ignore */ }
   }
   const keys = [...events];
+  // A failed check at a head whose CI wake Engineer is still working (openCiWake: a waiting chk: target woken at that sha) joins that wake: it stays
+  // pending, and goes out in one follow-up wake once Engineer is done with the first (DE-72 follow-up, rows-backend#2446: Flaky Test Check runs failed
+  // 10:39-10:42 AM ET, NCS Tests at 10:48 AM ET, same head). A failed check at a head with no open CI wake still gets its own act wake at once.
+  const ciOpen = new Map<string, boolean>();
+  const ciWakeOpen = (r: { pr: string; ext_id: string }) => {
+    const sha = /^([0-9a-f]{7,40}):/.exec(r.ext_id)?.[1] ?? null;
+    const k = `${r.pr}@${sha}`;
+    if (!ciOpen.has(k)) ciOpen.set(k, openCiWake(db, r.pr, sha));
+    return ciOpen.get(k)!;
+  };
   return (r) => events.has(eventKeyOf(r))
+    || (r.kind === 'failed_check' && ciWakeOpen(r))
     || (CHATTY.has(r.kind) && (keys.some((k) => k.startsWith(`${r.pr}:${r.kind}:`)) || (prs.has(r.pr) && !keys.some((k) => k.startsWith(`${r.pr}:`)))));
+}
+
+/** The ledger's "no fix path" line for a known failure the board could not rerun at this head (work item detail.no_fix_path_sha, DE-72 follow-up), else ''. Same words as the ledger's own dispatch. */
+function noFixPathNote(db: DatabaseSync, pr: string, check: string, sha: string | null | undefined): string {
+  try {
+    const r = db.prepare("SELECT json_extract(detail, '$.no_fix_path_sha') AS s, json_extract(detail, '$.no_fix_path') AS why FROM work_items WHERE pr = ? AND kind = 'failed_check' AND state <> 'resolved' AND json_extract(detail, '$.check') = ?").get(pr, check) as { s: string | null; why: string | null } | undefined;
+    if (!r?.s || !sha || !(r.s.startsWith(sha) || sha.startsWith(r.s))) return '';
+    return ` No fix path yet: ${r.why}. The board keeps waking you on it, with backoff, until it is green or a fix path is recorded (a fix pushed, or its card re-raised as a question to Eric).`;
+  } catch { return ''; }
 }
 
 /** When a new failed check was first held back for running CI (pr_watch_meta, per PR and check): the cap is counted from it, since a held failure has no pr_watch_seen row yet. */
@@ -734,7 +756,10 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
     // A NEW failed check waits while other checks at this head still run (Eric, Dec 10 2026, card grok-ecost-q7: wake Engineer on the final result for the
     // current SHA), so one wake carries every failure of the run instead of one per check. A failure already recorded stays as it was.
     // Only checks that started count (a QUEUED one has no runner and never holds a failure), and never for more than CI_HOLD_CAP_MS from the first time the failure was held.
-    if (checksRunning(data)) {
+    // Not on a PR based on dev (Eric, Dec 31 2026 10:49 AM ET: "if there's a CI check, the board should be notifying engineer"): a failure there is recorded,
+    // and wakes Engineer, in the pass that first sees it. A later failure at the same head joins that head's open CI wake (openWakeCover) instead of a new wake.
+    // rows-backend#2446 at 6ec1b96: Flaky Test Check failed 10:39-10:42 AM ET while `test` ran; held, Engineer heard at 11:03.
+    if (checksRunning(data) && !DEFAULT_BRANCHES.has(String(data.baseRefName ?? ''))) {
       const known = db.prepare("SELECT 1 FROM pr_watch_seen WHERE pr = ? AND kind = 'failed_check' AND ext_id = ?");
       for (let i = found.length - 1; i >= 0; i--) {
         if (found[i].kind !== 'failed_check' || known.get(key, found[i].ext_id)) continue;
@@ -931,7 +956,9 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
   const flushFailNotices = () => {
     for (const n of failNotices.splice(0)) {
       try {
-        const sent = n.extIds.some((x) => !!db.prepare("SELECT 1 FROM pr_watch_seen WHERE pr = ? AND kind = 'failed_check' AND ext_id = ? AND delivery = 'sent'").get(n.pr, x));
+        // Sent now, or joined the head's open CI wake that Engineer is working (openWakeCover): either way Engineer is on it.
+        const sent = n.extIds.some((x) => !!db.prepare("SELECT 1 FROM pr_watch_seen WHERE pr = ? AND kind = 'failed_check' AND ext_id = ? AND delivery = 'sent'").get(n.pr, x)
+          || openCiWake(db, n.pr, /^([0-9a-f]{7,40}):/.exec(x)?.[1] ?? null));
         postNotice(db, { bot: 'Grok Bot', kind: 'ci.failed', category: 'ci', itemKey: `pr:${n.repo}/${n.number}`, text: failNotice(n.link, n.number, n.checks, now, sent), link: n.link, at });
       } catch (e) { console.error(`pr-watch: failure notice on ${n.pr} failed: ${errText(e)}`); }
     }
@@ -977,7 +1004,7 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
         // A check cancelled by its job timeout is a hang: the ledger stored the likely hung test (detail.hang), so the card carries it.
         const hang = r.kind === 'failed_check' ? (db.prepare("SELECT json_extract(detail, '$.hang') AS hang FROM work_items WHERE pr = ? AND kind = 'failed_check' AND json_extract(detail, '$.check') = ?").get(r.pr, d.check ?? r.snippet) as { hang: string | null } | undefined)?.hang : null;
         if (hang) bref.text = `${bref.text} (cancelled by the job timeout, a hang; ${String(hang).slice(0, 1500)})`;
-        const hangNote = (hang ? ` (cancelled by the job timeout, a hang; ${String(hang).slice(0, 300).replace(/\s+/g, ' ')})` : '') + (r.kind === 'failed_check' ? checkDiagnosisNote(db, r.pr, d.check ?? r.snippet, now) : '');
+        const hangNote = (hang ? ` (cancelled by the job timeout, a hang; ${String(hang).slice(0, 300).replace(/\s+/g, ' ')})` : '') + (r.kind === 'failed_check' ? checkDiagnosisNote(db, r.pr, d.check ?? r.snippet, now) + noFixPathNote(db, r.pr, d.check ?? r.snippet, bref.sha) : '');
         // The card Engineer can actually raise: a placeholder the script closed is never handed back (ab raise refuses an answered id, GB-330);
         // blockerCardFor is read-only, so a dry run names the same card the real run writes.
         if (!deps.dryRun) ensureBlockerPlaceholder(db, bref, now);

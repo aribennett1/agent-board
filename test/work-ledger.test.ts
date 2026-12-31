@@ -126,7 +126,7 @@ test('a busy owner is never woken about an unchanged item; a running check is wa
   assert.equal(decideWork({ ...base, lastCall: null, nextTryAt: T0 + MIN }).waiting_on, 'retry_backoff');
 });
 
-test('dispatches exhausted: each item is told once, as an activity line and a Grok Bot wake, never a card on Eric\'s Home; no more wakes', async () => {
+test('dispatches exhausted: a conflict is told once, as an activity line and a Grok Bot wake, never a card on Eric\'s Home; a failed check on Eric\'s PR is never escalated, it keeps being followed up', async () => {
   const data = { 32: prData(32), 33: prData(33) };
   const e = setup([{ number: 32 }, { number: 33 }], data, { lastCall: () => null });
   await e.run(0);
@@ -138,16 +138,21 @@ test('dispatches exhausted: each item is told once, as an activity line and a Gr
   assert.deepEqual(board(e.db).filter((d) => String(d.id).startsWith('grok-work-escalation-')), [], 'no card on Eric\'s Home');
   const lines = e.db.prepare("SELECT text, json_extract(data, '$.key') AS k FROM activity_log WHERE kind = ?").all(ESCALATION_KIND) as Json[];
   assert.ok(lines.every((l) => /^grok-work-escalation-engineer-/.test(l.k) && /^Engineer could not clear \d PR blockers? after 3 tries/.test(l.text)), JSON.stringify(lines));
-  for (const n of [32, 33]) assert.equal(lines.filter((l) => l.text.includes('rows-backend#' + n + ' ')).length, 1, 'rows-backend#' + n + ' is told exactly once');
+  assert.equal(lines.filter((l) => l.text.includes('rows-backend#32 ')).length, 1, 'the conflict on rows-backend#32 is told exactly once');
+  assert.equal(lines.filter((l) => l.text.includes('rows-backend#33 ')).length, 0, 'the failed check on rows-backend#33 is not escalated (DE-72 follow-up)');
   assert.equal(e.grok.length, lines.length, 'one wake to Grok Bot per line');
   assert.ok(e.grok.every((p) => p.event === 'work.escalation'));
   const told = e.grok.length;
-  const n = e.sent.length;
-  t += 120 * MIN; await e.run(t);
-  t += 180 * MIN; await e.run(t);
-  assert.equal(e.sent.length, n, 'nothing more is dispatched once escalated');
-  assert.equal(e.grok.length, told, 'Grok Bot is not told again while the items stay escalated');
-  assert.ok(openWork(e.db).every((w) => w.state === 'escalated'));
+  const checkWakes = () => e.sent.filter((p) => keysOf(p).includes('chk:rows-backend/33:test')).length;
+  const conflictWakes = () => e.sent.filter((p) => keysOf(p).some((k: string) => k.includes('rows-backend/32:conflict'))).length;
+  const [c0, k0] = [conflictWakes(), checkWakes()];
+  for (let i = 0; i < 10; i++) { e.db.prepare("UPDATE wake_targets SET state = 'gave-up'").run(); t += 60 * MIN; await e.run(t); }
+  assert.equal(conflictWakes(), c0, 'nothing more is dispatched for the escalated conflict');
+  assert.equal(e.grok.length, told, 'Grok Bot is not told again while the conflict stays escalated');
+  assert.equal(getWork(e.db, 'conflict:rows-backend/32')!.state, 'escalated');
+  assert.ok(checkWakes() > k0, 'the failed check is still handed to Engineer');
+  assert.ok(checkWakes() - k0 <= 3, 'with backoff, not every pass');
+  assert.notEqual(getWork(e.db, 'ci:rows-backend/33:test')!.state, 'escalated');
 });
 
 test('an infra failure on Eric\'s own PR is rerun by the script, never woken to Engineer; failing again on 2 PRs is one activity line and one wake to Grok Bot, no card', async () => {
@@ -358,11 +363,12 @@ test('review coverage: a QA handoff at the head (a re-review with no qa-record) 
 });
 
 test("the owner's own open card on the PR at its head puts the item to Eric: no dispatch, and an escalated item moves to that card", async () => {
-  const data = { 62: prData(62, { sha: 'bbbbbbb2', checks: [run('test', 'FAILURE')] }) };
-  const e = setup([{ number: 62 }], data, { lastCall: () => null });
-  data[62] = prData(62, { sha: 'bbbbbbb2' });
+  // A taken-over PR: a failed check on Eric's own PR is never escalated (DE-72 follow-up, test/ci-followup.test.ts), one on a teammate's still is.
+  const data = { 62: prData(62, { sha: 'bbbbbbb2', author: 'zachflower', checks: [run('test', 'FAILURE')] }) };
+  const e = setup([{ number: 62, takeover: true }], data, { lastCall: () => null });
+  data[62] = prData(62, { sha: 'bbbbbbb2', author: 'zachflower' });
   await e.run(0);
-  data[62] = prData(62, { sha: 'bbbbbbb2', checks: [run('test', 'FAILURE')] });
+  data[62] = prData(62, { sha: 'bbbbbbb2', author: 'zachflower', checks: [run('test', 'FAILURE')] });
   let t = 5 * MIN;
   await e.run(t);
   for (let i = 0; i < 12; i++) { e.db.prepare("UPDATE wake_targets SET state = 'gave-up'").run(); t += 60 * MIN; await e.run(t); }
@@ -412,10 +418,11 @@ test('UNKNOWN is no change for a real conflict: the item neither resolves nor re
 });
 
 test('an escalation card still open on Eric\'s Home from before is closed by the script; its items stay escalated (no fresh budget)', async () => {
-  const data = { 70: prData(70) };
-  const e = setup([{ number: 70 }], data, { lastCall: () => null });
+  // A taken-over PR: a failed check on Eric's own PR is never escalated (DE-72 follow-up), one on a teammate's still is.
+  const data = { 70: prData(70, { author: 'zachflower' }) };
+  const e = setup([{ number: 70, takeover: true }], data, { lastCall: () => null });
   await e.run(0);
-  data[70] = prData(70, { checks: [run('test', 'FAILURE')] });
+  data[70] = prData(70, { author: 'zachflower', checks: [run('test', 'FAILURE')] });
   let t = 5 * MIN;
   await e.run(t);
   for (let i = 0; i < 12; i++) { e.db.prepare("UPDATE wake_targets SET state = 'gave-up'").run(); t += 60 * MIN; await e.run(t); }

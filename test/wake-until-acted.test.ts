@@ -98,7 +98,8 @@ test('an fyi PR wake registers its target; no bot write in 30 minutes wakes the 
   assert.match(p.instruction, /Reminder 1 of 3.*#9027 failed check test.*ab reply or ab raise/);
   const [n] = e.notes();
   assert.equal(n.link, LINK);
-  assert.match(n.text, /^Engineer did not act 30 minutes after its last wake\. Woke it again on #9027 failed check test: reminder 1 of 3\. Next retry about 6:\d\d AM ET\./);
+  // Real elapsed time since the wake (the pass runs at 31 minutes), not the backoff interval.
+  assert.match(n.text, /^Engineer did not act 31 minutes after its last wake\. Woke it again on #9027 failed check test: reminder 1 of 3\. Next retry about 6:\d\d AM ET\./);
   assert.ok(n.text.endsWith(TAIL));
   const rows = e.db.prepare("SELECT task, bot, ok, refs FROM bot_wake_log ORDER BY id").all() as Json[];
   assert.deepEqual(rows.map((r) => [r.task, r.bot, r.ok]), [['pr-watch', 'engineer', 1], ['rewake', 'engineer', 1]]);

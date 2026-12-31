@@ -61,18 +61,27 @@ test('a new failed check on a PR an open wake named for a comment gets its own a
   assert.equal(wakesOf(e.sent).length, 3);
 });
 
-test('a second failed check (another name) on a PR whose open wake carried a failure is not absorbed either', async () => {
+test('a second failed check (another name) at the same head joins the open CI wake while Engineer works it; once Engineer is done, one follow-up wake lists it', async () => {
+  // DE-72 follow-up (Eric, Dec 31 2026): failures of one PR and head are one CI wake; a later one is merged into it, not a duplicate wake.
   const e = setup();
   await e.run(0);
   e.set(pr({ checks: [check('test', 'FAILURE')] }));
   await e.run(5 * MIN);
   e.set(pr({ checks: [check('test', 'FAILURE'), check('phpstan', 'FAILURE')] }));
-  await e.run(7 * MIN);
-  const w = wakesOf(e.sent);
-  assert.equal(w.length, 2);
-  assert.deepEqual(w[1].prs[0].events.map((x) => x.check), ['phpstan']);
-  const ids = JSON.parse((e.db.prepare('SELECT event_ids FROM wakes ORDER BY id DESC LIMIT 1').get() as Json).event_ids) as string[];
-  assert.ok(ids.includes('rows-backend#2095') && ids.some((x) => x.startsWith('rows-backend#2095:failed_check:')), JSON.stringify(ids));
+  const r = await e.run(7 * MIN);
+  assert.equal(wakesOf(e.sent).length, 1, 'merged into the open CI wake of this head');
+  assert.equal(r.pending, 1, 'phpstan waits on that wake');
+  assert.equal(getWork(e.db, 'ci:rows-backend/2095:phpstan')!.state, 'assigned', 'the ledger counts it as covered, not unowned');
+  await e.run(20 * MIN);
+  assert.equal(e.sent.length, 1, 'no ledger dispatch on top (stalled_unsent does not fire while the CI wake is open)');
+  // Engineer finished the first wake (its target closed by a board write) while phpstan still fails: one follow-up wake lists only phpstan.
+  e.db.prepare("UPDATE wake_targets SET state = 'acted'").run();
+  await e.run(22 * MIN);
+  assert.equal(e.sent.length, 2, 'one follow-up wake');
+  const items = ((e.sent[1] as Json).items ?? (e.sent[1] as Json).wake?.items ?? []) as Json[];
+  assert.deepEqual(items.map((i) => decodeURIComponent(String(i.key))), ['chk:rows-backend/2095:phpstan'], 'listing only the newly failed check');
+  await e.run(30 * MIN);
+  assert.equal(e.sent.length, 2, 'and only one');
 });
 
 test('a wake recorded before event keys existed (PR names only) still absorbs that PR\'s comments but never its failed checks', async () => {
@@ -143,18 +152,29 @@ test('rows-backend#2025: Run 5 failed, nine cancelled, `test` QUEUED: Engineer i
   assert.notEqual(item?.waiting_on, 'ci_running');
 });
 
-test('a failure held for a check that really runs is released after 20 minutes in pr-watch and in the ledger', async () => {
+test('on a PR based on dev a failure is not held while another check runs: Engineer is woken at once and the ledger does not wait on CI', async () => {
+  // Eric, Dec 31 2026 10:49 AM ET: "if there's a CI check, the board should be notifying engineer" (rows-backend#2446: held 20 minutes while `test` ran).
   const e = setup();
   await e.run(0);
   e.set(pr({ checks: [check('phpstan', 'FAILURE'), check('test', null)] }));
   await e.run(5 * MIN);
-  await e.run(5 * MIN + CI_HOLD_CAP_MS - MIN);
-  assert.equal(e.sent.length, 0, 'held while CI runs');
-  assert.equal(getWork(e.db, 'ci:rows-backend/2095:phpstan')!.waiting_on, 'ci_running');
-  await e.run(5 * MIN + CI_HOLD_CAP_MS + MIN);
-  assert.equal(wakesOf(e.sent).length, 1, 'the hung check no longer holds a known failure');
+  assert.equal(wakesOf(e.sent).length, 1, 'woken in the pass that saw the failure');
+  assert.deepEqual(wakesOf(e.sent)[0].prs[0].events.map((x) => x.check), ['phpstan']);
   assert.notEqual(getWork(e.db, 'ci:rows-backend/2095:phpstan')!.waiting_on, 'ci_running');
-  assert.equal((e.db.prepare("SELECT count(*) AS n FROM pr_watch_meta WHERE key LIKE 'ci_hold%'").get() as Json).n, 0, 'the hold marker is cleared once the failure is recorded');
+  assert.equal((e.db.prepare("SELECT count(*) AS n FROM pr_watch_meta WHERE key LIKE 'ci_hold%'").get() as Json).n, 0, 'no hold marker');
+});
+
+test('on a PR not based on dev the old hold is unchanged: a failure next to a running check is held, for at most 20 minutes', async () => {
+  const notDev = (o: Parameters<typeof pr>[0]) => ({ ...pr(o), baseRefName: 'ericb/base' });
+  const e = setup(notDev({}));
+  await e.run(0);
+  e.set(notDev({ checks: [check('phpstan', 'FAILURE'), check('test', null)] }));
+  await e.run(5 * MIN);
+  await e.run(5 * MIN + CI_HOLD_CAP_MS - MIN);
+  assert.equal((e.db.prepare("SELECT count(*) AS n FROM pr_watch_seen WHERE kind = 'failed_check'").get() as Json).n, 0, 'held while CI runs');
+  await e.run(5 * MIN + CI_HOLD_CAP_MS + MIN);
+  assert.equal((e.db.prepare("SELECT count(*) AS n FROM pr_watch_seen WHERE kind = 'failed_check'").get() as Json).n, 1, 'recorded after the cap');
+  assert.equal(e.sent.length, 0, 'a PR not based on dev is hands-off: nobody is woken (unchanged)');
 });
 
 // 5. FAILURE ranks over CANCELLED

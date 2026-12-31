@@ -89,7 +89,7 @@ test('never started: no ab call since the wake sends the reminder on time and sa
   await e.wake(T0);
   await e.run(DUE);
   assert.equal(e.sent.length, 1);
-  assert.match(lastNoticeText(e.db), /Engineer has not started a run in the 30 minutes since its last wake\./);
+  assert.match(lastNoticeText(e.db), /Engineer has not started a run in the 31 minutes since its last wake\./);
 });
 
 test('a bot that never stops calling ab still gets its reminder once the busy hold runs out', async () => {

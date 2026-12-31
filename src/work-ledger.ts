@@ -91,6 +91,58 @@ export function ownerCooling(db: DatabaseSync, owner: string, now: Date): boolea
   const r = db.prepare('SELECT max(dispatched_at) AS at FROM work_items WHERE owner = ?').get(owner) as { at: string | null } | undefined;
   return !!r?.at && now.getTime() - Date.parse(r.at) < DISPATCH_COOLDOWN_MS();
 }
+/**
+ * Waits between the follow-up wakes of a failed check on Eric's own PR after its MAX_DISPATCHES ran out (DE-72 follow-up, Eric Dec 31 2026: the board
+ * never goes silent while a check fails with no fix path): 2 h, 4 h, then every 8 h, counted from the latest wake, until the check is green, the head
+ * changes, or a fix path is recorded (a platform rerun done, the flake path handled, a card to Eric, Eric's "I'll handle it").
+ */
+export const CI_FOLLOWUP_BACKOFF_MS = [2 * 3_600_000, 4 * 3_600_000, 8 * 3_600_000];
+
+/**
+ * Engineer has an open CI wake on this PR at this head: a waiting wake target of Engineer's for one of the PR's failed checks (chk:<repo>/<n>:...)
+ * woken at `sha`. A check that fails later at the same head joins it instead of a second wake: pr-watch keeps the new row pending (openWakeCover)
+ * and the ledger counts it as covered. Once Engineer is done with that wake (its targets acted, closed or ended), the checks that failed meanwhile
+ * go out in one follow-up wake. False with no sha.
+ *
+ * @example
+ * ```ts
+ * import { open } from './db.ts'
+ * import { recordWakeTarget } from './bot-wake.ts'
+ * import { openCiWake } from './work-ledger.ts'
+ * const db = open(':memory:'), sha = 'a'.repeat(40), at = '2026-12-31T15:40:00.000Z'
+ * assert.equal(openCiWake(db, 'widgets#9', sha), false)
+ * recordWakeTarget(db, { kind: 'pr', bot: 'Engineer', item_key: 'chk:widgets/9:test', pr: 'widgets#9', label: '#9 failed check "test"', wake_kind: 'act', sha }, at)
+ * assert.equal(openCiWake(db, 'widgets#9', sha), true)
+ * assert.equal(openCiWake(db, 'widgets#9', 'b'.repeat(40)), false, 'another head')
+ * assert.equal(openCiWake(db, 'widgets#90', sha), false, 'another PR')
+ * db.prepare("UPDATE wake_targets SET state = 'acted'").run()
+ * assert.equal(openCiWake(db, 'widgets#9', sha), false, 'Engineer finished it')
+ * ```
+ */
+export function openCiWake(db: DatabaseSync, pr: string, sha: string | null): boolean {
+  return ciWakeAt(db, pr, sha).open;
+}
+
+/** Engineer's CI wake on this PR at this head (its chk: targets woken at `sha`): still open, when it was sent (latest woken_at, ms), and whether Engineer finished any of it (an acted target). */
+function ciWakeAt(db: DatabaseSync, pr: string, sha: string | null): { open: boolean; wokenAt: number | null; acted: boolean } {
+  if (!sha) return { open: false, wokenAt: null, acted: false };
+  const prefix = `chk:${pr.replace('#', '/')}:`;
+  const r = db.prepare(`SELECT MAX(CASE WHEN state = 'waiting' THEN 1 ELSE 0 END) AS open, MAX(CASE WHEN state = 'acted' THEN 1 ELSE 0 END) AS acted, MAX(woken_at) AS at
+    FROM wake_targets WHERE lower(bot) = 'engineer' AND substr(item_key, 1, ?) = ? AND branch_sha_at_wake = ?`).get(prefix.length, prefix, sha) as { open: number | null; acted: number | null; at: string | null } | undefined;
+  return { open: !!r?.open, wokenAt: r?.at ? Date.parse(r.at) : null, acted: !!r?.acted };
+}
+/**
+ * A known failure on Eric's own PR has a fix path at this head when it came with an action: the board's platform rerun was done (accepted by
+ * GitHub; rerun_done_sha, or an older row's accepted rerun) or the flake path was handled (flake_handled_sha). A diagnosis alone is not one.
+ */
+const knownFailureFixPath = (d: Json, sha: string | null): boolean =>
+  !!sha && (d.rerun_done_sha === sha || d.flake_handled_sha === sha || (d.rerun_sha === sha && !!d.rerun_run && d.rerun_refused_sha !== sha && !d.rerun_skipped));
+/** Engineer was woken about this item at this head: dispatched since the head (observeWork clears dispatched_at on a new head) or a wake target of its key at this sha. */
+function wokenAtHead(db: DatabaseSync, w: WorkItem, sha: string | null): boolean {
+  if (!sha || w.sha !== sha) return false;
+  if (w.dispatched_at) return true;
+  return !!w.wake_key && !!db.prepare('SELECT 1 FROM wake_targets WHERE item_key = ? AND branch_sha_at_wake = ? LIMIT 1').get(w.wake_key, sha);
+}
 /** Infra reruns per check per head sha. */
 export const MAX_INFRA_RERUNS = 1;
 export const CLAUDE_RUNS_DIR = () => process.env.CLAUDE_RUNS_DIR || '/workspace/agent-board-data/claude-runs';
@@ -412,7 +464,11 @@ async function dispatch(db: DatabaseSync, due: Due[], send: WorkSend | undefined
       return [...took.map((d) => d.w.id), ...await dispatch(db, due, send, at, instruction)];
     }
   }
-  const text = due.map(({ w, entry, reason }) => `${entry.ref}${attemptOf(w) > 1 ? ` (dispatch ${attemptOf(w)} of ${MAX_DISPATCHES}: ${reason.replace(/_/g, ' ')})` : ''}`).join('\n');
+  // A follow-up after the dispatch cap (ci_followup) says so: still failing, no fix path recorded, and what ends it.
+  const tryNote = (w: WorkItem, reason: string) => reason === 'ci_followup'
+    ? ` (follow-up ${detailOf(w).followup?.n ?? 1} after ${MAX_DISPATCHES} dispatches: still failing at ${(w.sha ?? '').slice(0, 7)} with no fix path recorded; fix it and push, or re-raise its card as a question to Eric. The board keeps following up until it is green)`
+    : attemptOf(w) > 1 ? ` (dispatch ${attemptOf(w)} of ${MAX_DISPATCHES}: ${reason.replace(/_/g, ' ')})` : '';
+  const text = due.map(({ w, entry, reason }) => `${entry.ref}${tryNote(w, reason)}`).join('\n');
   const payload = { event: 'work.dispatch', to_bot: owner, text, instruction, read_more: `ab context --bot ${owner}` };
   let ok = false;
   try {
@@ -666,6 +722,11 @@ async function stallStep(db: DatabaseSync, c: { pr: string; number: number; sha:
   const out: string[] = [];
   for (const { w, why } of escalations) {
     const cur = getWork(db, w.id)!;
+    // A failed check on Eric's own PR is never escalated into silence: the ledger keeps following Engineer up on it (CI_FOLLOWUP_BACKOFF_MS, DE-72 follow-up).
+    if (deps.own && cur.kind === 'failed_check') {
+      emit({ source: 'automation', kind: 'op.stall_escalation', occurred_at: at, outcome: 'ci_followup', repo: c.pr.split('#')[0], pr: String(c.number), sha: w.sha, correlation_id: w.id, meta: { item: w.id, why } });
+      continue;
+    }
     const id = await escalateWork(db, cur.owner ?? 'Engineer', [cur], now, why, deps.grokSend, 'after a stuck wake, with nothing pushed');
     if (id) out.push(w.id);
     emit({ source: 'automation', kind: 'op.stall_escalation', occurred_at: at, outcome: id ? 'escalated' : 'skipped', repo: c.pr.split('#')[0], pr: String(c.number), sha: w.sha, correlation_id: w.id, meta: { item: w.id, why } });
@@ -881,7 +942,8 @@ export type StaleCheckDeps = {
  * ab gh-refresh's ledger step (Eric via QA, Dec 30 2026, board idea 113): every check item still waiting on its CI (ci_running, infra_rerun)
  * is re-read from GitHub now instead of on pr-watch's next pass. A check whose newest attempt finished green (or is gone) at the same head
  * resolves through settleCheckItem, the code pr-watch uses; one still running stays; one failing again, or a new head, is left to pr-watch's
- * rerun, known-failure (DE-72) and escalation path. Then the PR's draft item, when it waits on prerequisites at that head, is re-evaluated (draftPrerequisites):
+ * rerun, known-failure (DE-72) and escalation path; a failed check of Eric's own PR there is followed up, never escalated (DE-72 follow-up,
+ * CI_FOLLOWUP_BACKOFF_MS). Then the PR's draft item, when it waits on prerequisites at that head, is re-evaluated (draftPrerequisites):
  * the remaining ones are recorded, and none left is ready_due, a script wait that makes pr-watch's next pass read the PR and mark it ready.
  * GitHub is only read here; nothing is marked ready, rerun, cancelled, labeled or woken (the test-run cancels and Not Ready label edits of GB-353 are
  * pr-watch's: src/not-dev-ci.ts, labelStep).
@@ -1050,14 +1112,20 @@ function recordSupersededCancels(db: DatabaseSync, ref: { repo: string; number: 
  * not dispatched and not retried at that head, until GitHub stops showing the conflict.
  * Checks are read at their newest attempt (src/ci-checks.ts latestAttempts): a rerun's first attempt that failed or was cancelled is no failure,
  * and a check item no longer failing settles through settleCheckItem, the same code ab gh-refresh uses (settleStaleChecks, board idea 113).
- * rawData is the PR as read; it is used through src/not-dev-ci.ts withBoardCancels. On a PR not based on dev it adds the label and (with deps.ericPr; GB-353)
- * cancels its test runs (cancelNotDevTests, deps.notDevCi); once based on dev, those cancelled runs are pending, not failures, and are rerun once (out.reran
- * "board_cancelled:<run id>").
  * A failed check a bot diagnosed (src/ci-diagnosis.ts; by signature, or by item and head when the log named no failure line) as not_ours or
  * flaky waits as known_failure at that head with one work.known_failure line (DE-72): not_ours on Eric's own PR first gets at most one board
  * rerun (deps.runAttempt must say attempt 1), a flake is never rerun and goes to Engineer at most once per head, and a refused rerun is never
  * asked again for that head (detail.rerun_refused_sha). Escalated items of the same head settle into that wait too, and an item the earlier
  * code already left waiting on known_failure is adopted without a second activity line.
+ * rawData is the PR as read; it is used through src/not-dev-ci.ts withBoardCancels. On a PR not based on dev it adds the label and (with deps.ericPr; GB-353)
+ * cancels its test runs (cancelNotDevTests, deps.notDevCi); once based on dev, those cancelled runs are pending, not failures, and are rerun once (out.reran
+ * "board_cancelled:<run id>").
+ * DE-72 follow-up (Eric, Dec 31 2026): on Eric's own PR that wait is silent only with a fix path (the board's rerun done, or the flake path
+ * handled); without one (rerun refused, run already rerun) Engineer has it. A failed check on a PR based on dev is never held on running CI
+ * (only the infra rerun path waits for its own run). A check that fails after Engineer's CI wake at that head joins that wake (openCiWake).
+ * A failed check on Eric's own PR is never escalated: after MAX_DISPATCHES it is followed up CI_FOLLOWUP_BACKOFF_MS apart (2 h, 4 h, then 8 h),
+ * with one work.ci_followup line per PR and head, until it is green, the head changes, or a fix path is recorded; an item an earlier pass
+ * left escalated at the head goes back to that follow-up.
  *
  * @example
  * ```ts
@@ -1109,6 +1177,10 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
   const ci = ciState(data);
   const contexts = contextsOf(data);
   ciChecks(pr, sha, contexts); // flow telemetry: ci_begins / ci_completes once per check and sha; never throws
+  // Based on dev (or another default branch): a hands-off PR returned above, so this holds for every PR of Eric's that gets here with a known base.
+  const devBased = DEFAULT_BRANCHES.has(String(data?.baseRefName ?? ''));
+  // A failed check on Eric's own PR is followed up until green or a fix path is recorded (never escalated into silence, DE-72 follow-up).
+  const ciFollowed = (w: WorkItem) => !!deps.own && w.kind === 'failed_check';
   const byName = (name: string) => checkNamed(contexts, name); // the newest attempt: a rerun's, not the first one that failed
   const present = new Set<string>();
   applyEscalationAnswers(db, at);
@@ -1198,7 +1270,7 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
     if (ok) {
       // A platform rerun of a classified failure stays a failed_check (escalateInfra groups infra_check items by fingerprint across PRs).
       setWork(db, id, { ...(d1.cls === 'infra' ? { kind: 'infra_check' as const } : {}), owner: 'script', state: 'waiting', waiting_on: 'infra_rerun',
-        detail: JSON.stringify({ ...d1, reruns: (d1.reruns ?? 0) + 1, rerun_at: at, rerun_run: runId, rerun_sha: sha }) }, 'infra_rerun', at);
+        detail: JSON.stringify({ ...d1, reruns: (d1.reruns ?? 0) + 1, rerun_at: at, rerun_run: runId, rerun_sha: sha, rerun_done_sha: sha }) }, 'infra_rerun', at);
       out.reran.push(id);
       return 'rerun';
     }
@@ -1261,25 +1333,38 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
       w = getWork(db, id)!; d = detailOf(w);
     }
     const codeSince = diag?.verdict === 'code' && Date.parse(diag.recorded_at) > Date.parse(d.known_failure_at ?? '');
-    if (sha && d.known_failure_sha === sha && !codeSince) { waitKnownFailure(id, f.name, null); continue; }
+    // On Eric's own PR a known failure is a silent wait only with a fix path at this head (knownFailureFixPath: the board's platform rerun done, or the
+    // flake path handled). Without one (the rerun refused, or the run already rerun) Engineer keeps being followed up below, with backoff (DE-72 follow-up).
+    if (sha && d.known_failure_sha === sha && !codeSince && (!deps.own || knownFailureFixPath(d, sha))) { waitKnownFailure(id, f.name, null); continue; }
     if (diag?.verdict === 'not_ours') {
       // On Eric's own PR a platform failure gets one board rerun per check and head through ops/ci-rerun, only when the run was never rerun
-      // (GitHub run attempt 1). ci-rerun refuses anything that is not a platform failure; refused or failing again, it just waits.
+      // (GitHub run attempt 1). ci-rerun refuses anything that is not a platform failure; a refusal is never asked again at this head.
       if (deps.own && !quiet && sha) {
         const r = await rerunOnce(id, f, 'not_ours:' + diag.signature, true);
         if (r === 'busy' || r === 'rerun') continue;
       }
-      waitKnownFailure(id, f.name, diag);
-      continue;
+      w = getWork(db, id)!; d = detailOf(w);
+      if (!deps.own || knownFailureFixPath(d, sha)) { waitKnownFailure(id, f.name, diag); continue; }
+      // No platform rerun was possible (refused, already rerun, or the attempt unknown): a diagnosis with no action is no fix path. Engineer has it.
+      if (sha && d.no_fix_path_sha !== sha) {
+        patchDetail(id, { no_fix_path_sha: sha, no_fix_path: d.rerun_refused_sha === sha ? 'the board\'s rerun was refused' : String(d.rerun_skipped ?? 'no rerun was possible') }, {}, 'known_failure_no_fix_path');
+        w = getWork(db, id)!; d = detailOf(w);
+      }
     }
     if (diag?.verdict === 'flaky') {
       // A known flake is never rerun (rerun-ci reruns platform failures only). Teammates' PRs: hands off. On Eric's PR Engineer handles it once
-      // per check and head (fix under the standing flaky OK, or report); recorded by a bot at this head, or once dispatched for it, it waits.
+      // per check and head (fix under the standing flaky OK, or report): once woken about it at this head and recorded flaky by a bot at this head,
+      // or once dispatched for it (step 3), the flake path is handled (flake_handled_sha) and it waits.
       const recordedHere = diag.sha === sha;
-      if (!deps.own || recordedHere || (w.state === 'escalated' && w.sha === sha)) { waitKnownFailure(id, f.name, diag); continue; }
+      if (!deps.own) { waitKnownFailure(id, f.name, diag); continue; }
+      if ((recordedHere && wokenAtHead(db, w, sha)) || (w.state === 'escalated' && w.sha === sha) || d.flake_handled_sha === sha) {
+        if (d.flake_handled_sha !== sha) patchDetail(id, { flake_handled_sha: sha }, {}, 'flake_path_handled');
+        waitKnownFailure(id, f.name, diag);
+        continue;
+      }
       if (d.flaky_sha !== sha) { patchDetail(id, { flaky_sha: sha, flaky_at: at, flaky_signature: diag.signature }, {}, 'known_flaky'); w = getWork(db, id)!; d = detailOf(w); }
     }
-    if (d.cls === 'infra' && deps.own) {
+    if (d.cls === 'infra' && deps.own && !(sha && d.no_fix_path_sha === sha)) {
       // One rerun per check and head, whoever asked (a reopen at the same head resets reruns; rerun_sha does not), never again after a refusal
       // at that head (the refused-rerun loop on rows-backend#2737: 66 refused ci-rerun calls, one every pass).
       if (sha && d.rerun_refused_sha === sha) {
@@ -1303,7 +1388,10 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
       continue;
     }
     if (w.owner === 'script' && (w.waiting_on === 'duplicate_failure' || w.waiting_on === 'known_failure')) setWork(db, id, { owner: 'Engineer', state: 'unassigned', waiting_on: null }, 'failure_wait_over', at);
-    const diagNote = deps.own ? diagnosisWakeNote(d.signature ?? (diag ? diag.signature : null), diag) : '';
+    const noFix = deps.own && sha && detailOf(getWork(db, id)!).no_fix_path_sha === sha
+      ? ` No fix path yet: ${detailOf(getWork(db, id)!).no_fix_path}. The board keeps waking you on it, with backoff, until it is green or a fix path is recorded (a fix pushed, or its card re-raised as a question to Eric).`
+      : '';
+    const diagNote = deps.own ? diagnosisWakeNote(d.signature ?? (diag ? diag.signature : null), diag) + noFix : '';
     checkPlans.push({ w: getWork(db, id)!, entry: { key, kind: 'check', ref: `${pr} failed check "${f.name}" at ${(sha ?? '').slice(0, 7)} ${f.url}${detailOf(getWork(db, id)!).hang ? ` (cancelled by the job timeout, a hang; ${String(detailOf(getWork(db, id)!).hang).slice(0, 1500)})` : ''}${diagNote}`.trim(), label: `#${ref.number} failed check "${f.name}"`, pr, sha, link: f.url || null },
       pending: { pr, kind: 'failed_check', ext_id: `${sha}:${f.name}` }, placeholder: sha ? blockerPlaceholderId({ number: ref.number, kind: 'failed_check', ext_id: `${sha}:failed_check:${f.name}`, sha }) : undefined });
   }
@@ -1519,6 +1607,8 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
   // 3. Every open item: owned, waiting, carded or dispatched.
   const exhausted: WorkItem[] = [];
   const due: Due[] = [];
+  /** Failed checks that entered the follow-up this pass: one work.ci_followup statement per PR and head, below. */
+  const followupStarted: { w: WorkItem; dueAt: number }[] = [];
   for (const p of plans) {
     const w = getWork(db, p.w.id)!;
     if (w.state === 'resolved') continue;
@@ -1529,10 +1619,31 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
       if (!openWork(db).some((x) => x.card_id === w.card_id)) settleCards(db, [w.card_id!], { by: own.id }, now);
       continue;
     }
-    if ((w.state === 'escalated' && w.card_id) || ericHas(w.id)) continue;
+    // A failed check on Eric's own PR is never left escalated while it still fails at the head (DE-72 follow-up: #2754 and #2737 sat escalated with "the
+    // items stay escalated until a new commit"): a work escalation (dispatches exhausted, or a stall) at this head goes back to the follow-up below.
+    if (ciFollowed(w) && w.state === 'escalated' && w.card_id?.startsWith(ESCALATION_PREFIX) && w.sha === sha && !ericHas(w.id)) {
+      setWork(db, w.id, { state: 'finished_unhandled', card_id: null, waiting_on: null }, 'ci_followup_after_escalation', at);
+    }
+    { const cur = getWork(db, w.id)!; if ((cur.state === 'escalated' && cur.card_id) || ericHas(w.id)) continue; }
     const t = targetFacts(db, w.wake_key, p.pending, now.getTime());
-    // Only started checks hold a failure (not QUEUED ones), and none for more than CI_HOLD_CAP_MS after the failure was first seen.
-    const checkRunningNow = w.kind === 'failed_check' && ci.active.length > 0 && now.getTime() - Date.parse(w.first_seen_at) < CI_HOLD_CAP_MS;
+    // A check that failed after Engineer's CI wake at this head joined that wake (openCiWake; pr-watch keeps it pending): covered, not a second dispatch.
+    // When that wake ended with nothing from Engineer (not finished), the joined check rides with it: it counts as woken when the wake went out, so its
+    // redispatches go in the same wake as the head's other failures, and pr-watch does not send it alone. Finished by Engineer: one follow-up wake lists it.
+    if (w.kind === 'failed_check' && !t.active && t.lastWoken === null && !w.dispatched_at) {
+      const merged = detailOf(w).merged_ci;
+      const cw = ciWakeAt(db, pr, sha);
+      if (merged?.sha === sha && merged.at) t.lastWoken = Date.parse(merged.at); // joined that wake earlier at this head (kept on the item)
+      else if (cw.open) t.active = true;
+      else if (cw.wokenAt !== null && !cw.acted && t.unsentSince !== null && t.unsentSince >= cw.wokenAt && p.pending) {
+        t.lastWoken = cw.wokenAt;
+        patchDetail(w.id, { merged_ci: { sha, at: new Date(cw.wokenAt).toISOString() } }, {}, 'merged_into_ci_wake');
+        db.prepare("UPDATE pr_watch_seen SET sent_at = ?, delivery = 'merged' WHERE pr = ? AND kind = ? AND ext_id = ? AND sent_at IS NULL").run(at, p.pending.pr, p.pending.kind, p.pending.ext_id);
+      }
+    }
+    // Only started checks hold a failure (not QUEUED ones), and none for more than CI_HOLD_CAP_MS after the failure was first seen. Never on a PR based on
+    // dev (all of Eric's PRs that reach here): a failed check there reaches Engineer as soon as it fails (Eric, Dec 31 2026 10:49 AM ET). The infra rerun
+    // path keeps its own hold (rerunOnce: GitHub refuses to rerun a run still in progress).
+    const checkRunningNow = w.kind === 'failed_check' && !devBased && ci.active.length > 0 && now.getTime() - Date.parse(w.first_seen_at) < CI_HOLD_CAP_MS;
     // A wake from pr-watch's own path counts as the first dispatch: same lease, same budget.
     const dispatchedAt = [w.dispatched_at ? Date.parse(w.dispatched_at) : null, t.lastWoken].filter((x): x is number => x !== null).reduce<number | null>((m, x) => (m === null || x > m ? x : m), null);
     const leaseUntil = Math.max(w.lease_until ? Date.parse(w.lease_until) : 0, dispatchedAt !== null ? dispatchedAt + LEASE_MS : 0) || null;
@@ -1555,8 +1666,29 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
     // A known flake on Eric's PR is Engineer's once per check and head: once dispatched for it (by the ledger or pr-watch's own wake) and done,
     // it waits as known_failure instead of a redispatch or an escalation (DE-72; rows-backend#2737 was dispatched again and escalated).
     if (w.kind === 'failed_check' && d0.flaky_sha && d0.flaky_sha === w.sha && dispatchedAt !== null && dispatchedAt >= Date.parse(d0.flaky_at ?? '') && (dec.action === 'dispatch' || dec.action === 'escalate')) {
+      patchDetail(w.id, { flake_handled_sha: w.sha }, {}, 'flake_path_handled');
       waitKnownFailure(w.id, String(d0.check ?? w.id), lookupDiagnosis(db, d0.flaky_signature, at) ?? { signature: String(d0.flaky_signature ?? ''), check_name: null, verdict: 'flaky', summary: 'known flaky test', pr: null, sha: null, bot: 'Engineer', recorded_at: at, expires_at: at, hits: 0, last_hit_at: null });
       continue;
+    }
+    // Never silent after the dispatch cap (DE-72 follow-up): a failed check on Eric's own PR that would escalate (dispatches exhausted, or unchanged
+    // after a redispatch) keeps being handed to Engineer, CI_FOLLOWUP_BACKOFF_MS apart from its latest wake, until it is green, the head changes or a
+    // fix path is recorded. One work.ci_followup activity line per PR and head (written after this loop).
+    let followupN = 0;
+    if (ciFollowed(w) && dec.action === 'escalate' && !quiet) {
+      const fu = d0.followup?.sha === w.sha ? d0.followup : null;
+      const n = Number(fu?.n ?? 0);
+      const dueAt = (dispatchedAt ?? now.getTime()) + CI_FOLLOWUP_BACKOFF_MS[Math.min(n, CI_FOLLOWUP_BACKOFF_MS.length - 1)];
+      if (!fu) {
+        followupStarted.push({ w, dueAt });
+        patchDetail(w.id, { followup: { sha: w.sha, n: 0, since: at } }, {}, 'ci_followup_started');
+      }
+      if (now.getTime() < dueAt) {
+        dec = { state: dec.state, action: 'none', waiting_on: 'ci_followup', reason: 'ci_followup_backoff' };
+        setWork(db, w.id, { next_try_at: new Date(dueAt).toISOString() }, 'ci_followup_backoff', at);
+      } else {
+        dec = { state: dec.state, action: 'dispatch', waiting_on: null, reason: 'ci_followup' };
+        followupN = n + 1;
+      }
     }
     // No dispatch on top of a pending continuation (a php-check job on the branch wakes its bot when it ends), and an owner still cooling down
     // keeps one stable waiting_on instead of flipping null <-> owner_cooldown every pass (the redispatch_unhandled churn, t1304u).
@@ -1569,13 +1701,26 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
       const ranSince = !!facts.lastCall && Date.parse(facts.lastCall) > Date.parse(w.dispatched_at);
       emit({ source: 'wake', kind: 'work.dispatch_outcome', occurred_at: at, outcome: facts.claudeRunning ? 'session_started' : ranSince ? 'ran_no_session' : 'no_session', bot: w.owner, pr: w.pr.split('#')[1] ?? null, repo: w.pr.split('#')[0], sha: w.sha, correlation_id: w.id,
         meta: { item: w.id, attempt: w.attempts, dispatched_at: w.dispatched_at, reason: d0.dispatch_reason ?? null, state_changed: d0.dispatch_state ? d0.dispatch_state !== stateNow : null } });
-      setWork(db, w.id, { detail: JSON.stringify({ ...d0, outcome_for: w.dispatched_at }) }, 'dispatch_outcome', at);
+      setWork(db, w.id, { detail: JSON.stringify({ ...detailOf(getWork(db, w.id)!), outcome_for: w.dispatched_at }) }, 'dispatch_outcome', at); // fresh: keeps this pass's follow-up record
     }
     setWork(db, w.id, { state: dec.state, waiting_on: dec.waiting_on }, dec.reason, at);
     if (attempts !== w.attempts) setWork(db, w.id, { attempts }, 'counted_watch_wake', at);
+    if (dec.action === 'dispatch' && !quiet && followupN) patchDetail(w.id, { followup: { ...(detailOf(getWork(db, w.id)!).followup ?? {}), sha: w.sha, n: followupN, at } }, {}, 'ci_followup_due');
     if (dec.action === 'escalate') exhausted.push(getWork(db, w.id)!);
     else if (dec.action === 'dispatch' && !quiet) due.push({ w: getWork(db, w.id)!, entry: withCardLine(p), reason: dec.reason, ...(p.pending ? { pending: p.pending } : {}) });
     else if (dec.waiting_on) out.waiting.push(w.id);
+  }
+  // One statement per PR and head for the failed checks that entered the follow-up (never one per check), once.
+  for (const [head, list] of groupBy(followupStarted, (x) => x.w.sha ?? '')) {
+    if (db.prepare("SELECT 1 FROM activity_log WHERE kind = 'work.ci_followup' AND pr = ? AND json_extract(data, '$.sha') = ? LIMIT 1").get(pr, head)) continue;
+    const names = list.map((x) => `"${detailOf(x.w).check ?? x.w.id}"`);
+    const owner = list[0].w.owner ?? 'Engineer';
+    const shown = names.length <= 4 ? names.join(', ') : `${names.slice(0, 4).join(', ')} and ${names.length - 4} more`;
+    const next = Math.min(...list.map((x) => x.dueAt));
+    const tries = Math.max(...list.map((x) => x.w.attempts));
+    recordActivity(db, { kind: 'work.ci_followup', category: 'ci', bot: 'Grok Bot', source: 'script', pr,
+      text: `${pr} failed check${names.length === 1 ? '' : 's'} ${shown} at ${head.slice(0, 7)} still fail${names.length === 1 ? 's' : ''} after ${tries} wake${tries === 1 ? '' : 's'} to ${owner} and no fix path is recorded. The board keeps waking ${owner} on ${names.length === 1 ? 'it' : 'them'}, next about ${etTime(new Date(next))}, then with a longer wait each time, until green or a fix path is recorded. ${NOTICE_TAIL}`,
+      data: { pr, sha: head, items: list.map((x) => x.w.id) }, at });
   }
   if (deps.deferDispatch) {
     for (const d of due) { deps.deferDispatch.push(d); if (ownerCooling(db, d.w.owner ?? 'Engineer', now)) setWork(db, d.w.id, { waiting_on: 'owner_cooldown' }, 'owner_cooldown', at); }

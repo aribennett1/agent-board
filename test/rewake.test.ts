@@ -48,7 +48,8 @@ test('no bot write 30 minutes after his answer: that bot is re-woken, he gets on
   assert.match(p.instruction, /ab reply or ab raise/);
   const n = e.notes();
   assert.equal(n.length, 1);
-  assert.match(n[0].text, /^Engineer did not act 30 minutes after its last wake\. Woke it again on Push the cap fix \(you said "Push 7d4f3f241"\): reminder 1 of 3\. Next retry about 6:\d\d AM ET\. Nothing needed from you\. \(This action was performed via scheduled script, not a bot\.\)$/);
+  // Real elapsed time since the wake (the pass runs at 31 minutes), not the 30-minute backoff interval.
+  assert.match(n[0].text, /^Engineer did not act 31 minutes after its last wake\. Woke it again on Push the cap fix \(you said "Push 7d4f3f241"\): reminder 1 of 3\. Next retry about 6:\d\d AM ET\. Nothing needed from you\. \(This action was performed via scheduled script, not a bot\.\)$/);
   assert.deepEqual(e.db.prepare("SELECT task, bot, ok, refs FROM bot_wake_log").all().map((r: any) => [r.task, r.bot, r.ok, JSON.parse(r.refs)]), [['rewake', 'engineer', 1, ['decision:engineer-pr-1838-push', 'reminder 1']]]);
   await e.run(T0 + ACT_RETRY_MS + 2 * MIN);
   const again = await runRewakes(open(':memory:'), new Date(T0), e.send); // an unrelated board does nothing

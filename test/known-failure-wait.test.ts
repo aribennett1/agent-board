@@ -1,5 +1,6 @@
-// DE-72: a failed check a bot diagnosed as not caused by the PR (not_ours / platform) or as a known flake waits as known_failure at that head:
-// no dispatch loop, no refused-rerun loop, at most one board rerun for a platform failure on Eric's own PR, none on teammates' PRs.
+// DE-72: a failed check a bot diagnosed as not caused by the PR (not_ours / platform) or as a known flake: no refused-rerun loop, at most one board
+// rerun for a platform failure on Eric's own PR, none on teammates' PRs, a flake never rerun. DE-72 follow-up (Dec 31 2026): on Eric's own PR it waits
+// silently as known_failure only with a fix path (the platform rerun done, or the flake path handled); otherwise Engineer is followed up with backoff.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync } from 'node:fs';
@@ -60,8 +61,20 @@ const itemsOf = (sent: PrWatchPayload[]) => sent.flatMap((p: Json) => (p.items ?
 const testItems = (sent: PrWatchPayload[], n: number) => itemsOf(sent).filter((i) => decodeURIComponent(String(i.key)).includes(`rows-backend/${n}:test`));
 const knownLines = (db: ReturnType<typeof open>) => (db.prepare("SELECT COUNT(*) AS n FROM activity_log WHERE kind = 'work.known_failure'").get() as { n: number }).n;
 const waitsKnown = (w: Json) => [w.owner, w.state, w.waiting_on];
+/** Passes from `from` to `to` minutes, `step` apart. Before each, the rewake pass's part is played: a ledger-owned chk: target ends 30 minutes after its wake. Returns the pass times (min) that woke Engineer on `n`'s test. */
+async function sweep(e: ReturnType<typeof setup>, n: number, from: number, to: number, step: number): Promise<number[]> {
+  const woke: number[] = [];
+  for (let ms = from; ms <= to; ms += step) {
+    e.db.prepare("UPDATE wake_targets SET state = 'gave-up' WHERE state = 'waiting' AND woken_at <= ?").run(at((ms - 30) * MIN).toISOString());
+    const before = testItems(e.sent, n).length;
+    await e.run(ms * MIN);
+    if (testItems(e.sent, n).length > before) woke.push(ms);
+  }
+  return woke;
+}
+const gaps = (xs: number[]) => xs.slice(1).map((x, i) => x - xs[i]);
 
-test('#2754 shape: ab ci-diagnosis on an item with no signature is stored against the item and head, and the ledger honors it (run already at attempt 2: no rerun)', async () => {
+test('#2754 shape: ab ci-diagnosis on an item with no signature is stored against the item and head, and the ledger honors it (run already at attempt 2: no rerun; no fix path, so Engineer keeps being followed up with backoff)', async () => {
   const dbPath = join(dir, 'board-2754.db');
   const e = setup(2754, { log: LOG_NONE, attempt: 2, rerunOk: true, dbPath });
   await e.run(0);
@@ -74,13 +87,17 @@ test('#2754 shape: ab ci-diagnosis on an item with no signature is stored agains
   assert.equal(r.status, 0, r.stderr);
   const out = JSON.parse(r.stdout.trim().split('\n').at(-1)!);
   assert.deepEqual([out.signature, out.verdict, out.per_item, out.sha], [itemDiagnosisKey(e.id, SHA), 'not_ours', true, SHA]);
-  const before = e.sent.length;
-  for (const ms of [10, 13, 45, 120, 240, 400]) await e.run(ms * MIN);
-  assert.deepEqual(waitsKnown(e.w()), ['script', 'waiting', 'known_failure']);
+  // DE-72 follow-up: "skipped because the run was already rerun" is no fix path; the item is followed up, never silent and never escalated.
+  const woke = await sweep(e, 2754, 10, 900, 5);
   assert.equal(e.reruns.length, 0, 'the run was already rerun (attempt 2): no further rerun');
   assert.deepEqual(e.attempts, ['52879040606'], 'the attempt is read once per check and head');
-  assert.equal(testItems(e.sent.slice(before), 2754).length, 0, 'Engineer is not dispatched again');
-  assert.equal(knownLines(e.db), 1, 'one work.known_failure line');
+  assert.equal(e.d().no_fix_path_sha, SHA);
+  assert.ok(woke.length >= 3, 'Engineer keeps being woken: ' + woke.join(','));
+  assert.ok(gaps(woke).every((g) => g >= 30), 'with backoff, never every pass: ' + woke.join(','));
+  assert.ok(gaps(woke).at(-1)! >= 120, 'after the dispatch cap the follow-ups are hours apart: ' + woke.join(','));
+  assert.match(String(testItems(e.sent, 2754).at(-1)!.ref), /No fix path yet: run 52879040606 already at attempt 2/);
+  assert.equal(knownLines(e.db), 0, 'no "nobody is woken" known_failure line');
+  assert.equal(e.w().owner, 'Engineer');
   assert.notEqual(e.w().state, 'escalated');
 });
 
@@ -91,10 +108,13 @@ test('#2737 shape: a flaky verdict after not_ours does not start reruns; the ref
   await e.run(0);
   e.fail(52778499101);
   await e.run(5 * MIN);
-  assert.deepEqual(waitsKnown(e.w()), ['script', 'waiting', 'known_failure']);
   assert.equal(e.reruns.length, 1, 'one platform rerun asked; ci-rerun refused it');
   assert.equal(e.d().rerun_refused_sha, SHA);
-  // Engineer re-records the same signature as flaky at this head (01:43:42Z): nothing pulls it out of the wait.
+  // A refused rerun is no fix path (DE-72 follow-up): Engineer has it, and is woken on it with the diagnosis.
+  assert.equal(e.w().owner, 'Engineer');
+  assert.equal(testItems(e.sent, 2737).length, 1);
+  assert.match(String(testItems(e.sent, 2737)[0].ref), /No fix path yet: the board's rerun was refused/);
+  // Engineer, woken at this head, re-records the same signature as flaky here (01:43:42Z): the flake path is handled, so it waits; still no rerun.
   recordDiagnosis(e.db, { signature: sig, verdict: 'flaky', summary: 'random company state sometimes has a withholding form', bot: 'Engineer', pr: 'rows-backend#2737', sha: SHA, at: at(6 * MIN).toISOString() });
   const before = e.sent.length;
   for (let ms = 8; ms < 300; ms += 3) await e.run(ms * MIN);
@@ -132,9 +152,12 @@ test('a refused infra rerun is never requested again for that check and head, wh
   for (let ms = 8; ms < 60; ms += 3) await e.run(ms * MIN);
   assert.equal(e.reruns.length, 1, 'not asked again while Engineer has it');
   recordDiagnosis(e.db, { signature: e.d().signature ?? itemDiagnosisKey(e.id, SHA), verdict: 'not_ours', summary: 'runner shutdown', bot: 'Engineer', pr: 'rows-backend#2801', sha: SHA, at: at(61 * MIN).toISOString() });
-  for (let ms = 62; ms < 200; ms += 3) await e.run(ms * MIN);
+  const woke = await sweep(e, 2801, 62, 600, 3);
   assert.equal(e.reruns.length, 1, 'a later not_ours verdict does not ask again');
-  assert.deepEqual(waitsKnown(e.w()), ['script', 'waiting', 'known_failure']);
+  // A not_ours verdict whose rerun was refused is no fix path (DE-72 follow-up): Engineer keeps it and is followed up with backoff.
+  assert.equal(e.w().owner, 'Engineer');
+  assert.notEqual(e.w().state, 'escalated');
+  assert.ok(woke.length >= 1 && gaps(woke).every((g) => g >= 30), woke.join(','));
 });
 
 test("platform diagnosis on Eric's PR: one board rerun at attempt 1; failing again it waits as known_failure, never a second rerun or a dispatch loop", async () => {
@@ -158,16 +181,18 @@ test("platform diagnosis on Eric's PR: one board rerun at attempt 1; failing aga
   assert.equal(knownLines(e.db), 1);
 });
 
-test('platform diagnosis when the run was already rerun (attempt > 1): no rerun, just known_failure; an unknown attempt is not rerun either', async () => {
+test('platform diagnosis when the run was already rerun (attempt > 1): no rerun; an unknown attempt is not rerun either; with no fix path Engineer is followed up', async () => {
   for (const attempt of [2, null]) {
     const e = setup(2803, { log: LOG_NONE, attempt, rerunOk: true });
     await e.run(0);
     e.fail(9101);
     await e.run(5 * MIN);
     recordDiagnosis(e.db, { signature: itemDiagnosisKey(e.id, SHA), verdict: 'not_ours', summary: 'platform', bot: 'Engineer', pr: 'rows-backend#2803', sha: SHA, at: at(6 * MIN).toISOString() });
-    for (let ms = 10; ms < 200; ms += 10) await e.run(ms * MIN);
+    const woke = await sweep(e, 2803, 10, 400, 10);
     assert.equal(e.reruns.length, 0, String(attempt));
-    assert.deepEqual(waitsKnown(e.w()), ['script', 'waiting', 'known_failure']);
+    assert.equal(e.w().owner, 'Engineer', String(attempt));
+    assert.match(String(e.d().no_fix_path), attempt === 2 ? /already at attempt 2/ : /run attempt unknown/);
+    assert.ok(woke.length >= 1 && gaps(woke).every((g) => g >= 30), String(attempt) + ': ' + woke.join(','));
   }
 });
 

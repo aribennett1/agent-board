@@ -96,9 +96,27 @@ test('duplicate failures: the same failure on 3 matrix runs of one head is one E
   assert.equal(getWork(e.db, ids[2])!.waiting_on, 'duplicate_failure');
 });
 
-test('a cached not_ours diagnosis: the same failure on another PR wakes nobody and writes one activity line; a code diagnosis rides on the wake', async () => {
+test('a cached not_ours diagnosis on another PR: one board rerun; done, it waits and wakes nobody (one activity line); refused, it is no fix path and Engineer gets it; a code diagnosis rides on the wake', async () => {
   const sig = failureSignature('test', LOG_A)!;
-  // ci-rerun refuses a failure that is not the platform's (here a red base): asked once for the check and head, then it just waits (DE-72).
+  // The platform rerun is accepted: a known failure with an action, so it waits as known_failure at this head (DE-72) and nobody is woken.
+  let reruns0 = 0;
+  const e0 = setup(70, { 5: LOG_A }, { rerun: async () => (reruns0++, true), runAttempt: async () => 1 });
+  recordDiagnosis(e0.db, { signature: sig, verdict: 'not_ours', summary: 'VerifyApiScriptsTest curl stub fails on dev', bot: 'Engineer', pr: 'rows-backend#2446', at: at(0).toISOString() });
+  await e0.run(0);
+  e0.data[70] = prData(70, 'bbbbbbb2', [run('test', 5)]);
+  await e0.run(5 * MIN);
+  assert.equal(getWork(e0.db, 'ci:rows-backend/70:test')!.waiting_on, 'infra_rerun');
+  e0.data[70] = prData(70, 'bbbbbbb2', [{ ...run('test', 5), detailsUrl: 'https://github.com/ROWSHR/rows-backend/actions/runs/5/job/10' }]); // attempt 2 failed the same way
+  await e0.run(30 * MIN);
+  await e0.run(60 * MIN);
+  const w0 = getWork(e0.db, 'ci:rows-backend/70:test')!;
+  assert.deepEqual([w0.owner, w0.state, w0.waiting_on], ['script', 'waiting', 'known_failure']);
+  assert.equal(reruns0, 1);
+  assert.equal(itemsOf(e0.sent).length, 0, 'Engineer is not woken');
+  assert.equal((e0.db.prepare("SELECT COUNT(*) AS n FROM activity_log WHERE kind = 'work.known_failure'").get() as { n: number }).n, 1, 'one activity line per item and head');
+
+  // ci-rerun refuses a failure that is not the platform's (here a red base): asked once for the check and head, never again. With no action the
+  // diagnosis is no fix path (DE-72 follow-up): Engineer is woken, and the wake says the diagnosis and that no fix path is recorded.
   let reruns = 0;
   const e = setup(71, { 5: LOG_A }, { rerun: async () => (reruns++, false), runAttempt: async () => 1 });
   recordDiagnosis(e.db, { signature: sig, verdict: 'not_ours', summary: 'VerifyApiScriptsTest curl stub fails on dev', bot: 'Engineer', pr: 'rows-backend#2446', at: at(0).toISOString() });
@@ -107,11 +125,10 @@ test('a cached not_ours diagnosis: the same failure on another PR wakes nobody a
   await e.run(5 * MIN);
   await e.run(40 * MIN);
   const w = getWork(e.db, 'ci:rows-backend/71:test')!;
-  assert.deepEqual([w.owner, w.state, w.waiting_on], ['script', 'waiting', 'known_failure']);
+  assert.equal(w.owner, 'Engineer');
   assert.equal(reruns, 1, 'one rerun asked, refused, never again');
-  assert.equal(itemsOf(e.sent).length, 0, 'Engineer is not woken');
-  const acts = e.db.prepare("SELECT COUNT(*) AS n FROM activity_log WHERE kind = 'work.known_failure'").get() as { n: number };
-  assert.equal(acts.n, 1, 'one activity line per item and head');
+  const refs1 = itemsOf(e.sent).map((i) => String(i.ref));
+  assert.ok(refs1.length >= 1 && refs1.every((r) => r.includes('Known failure ' + sig) && /No fix path yet: the board's rerun was refused/.test(r)), JSON.stringify(refs1));
   assert.equal(lookupDiagnosis(e.db, sig, at(41 * MIN).toISOString())!.hits, 1);
 
   const e2 = setup(72, { 6: LOG_A });

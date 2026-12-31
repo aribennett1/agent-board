@@ -18,6 +18,7 @@ import { recordActivity } from './activity.ts';
 import { allPosts } from './bot-posts.ts';
 import { reportFailure } from './failure-hook.ts';
 import { lastAbCallAt, runStateOf, type RunState } from './bot-activity.ts';
+import { withTelemetryDb } from './telemetry.ts';
 import { checkWakePickup } from './wake-pickup.ts';
 import { boxPauses, inBoxPause, type PauseWindow } from './box-pause.ts';
 import { claudeItemDone } from './claude-item.ts';
@@ -85,11 +86,48 @@ export const ledgerOwned = (itemKey: string): boolean => /^chk:/.test(itemKey) |
 /** A due reminder waits while the bot is busy (an ab call in the last 10 minutes, src/bot-activity.ts), but never longer than this past its due time. */
 export const MAX_BUSY_HOLD_MS = 90 * 60_000;
 
-/** The notice's opening line, from what the bot's ab calls say since its last wake. */
-function missLine(bot: string, mins: number, state: RunState | undefined): string {
-  if (state === 'not-started') return `${bot} has not started a run in the ${mins} minutes since its last wake.`;
+/**
+ * Real elapsed time since the item's last wake or delivery, in words ("34 seconds", "1 minute", "60 minutes"). Reminder notices say this, never the
+ * backoff interval: on Dec 31 2026 a box-pause recovery 34 s after Eric's answer reached Planner said "did not act 60 minutes after its last wake".
+ */
+function elapsedWords(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s} second${s === 1 ? '' : 's'}`;
+  const m = Math.round(s / 60);
+  return `${m} minute${m === 1 ? '' : 's'}`;
+}
+
+/** The notice's opening line, from what the bot's ab calls say since its last wake. `elapsed` is the real time since that wake (elapsedWords). */
+function missLine(bot: string, elapsed: string, state: RunState | undefined): string {
+  if (state === 'not-started') return `${bot} has not started a run in the ${elapsed} since its last wake.`;
   if (state === 'quiet' || state === 'busy') return `${bot} ran after its last wake but did not act on the item.`;
-  return `${bot} did not act ${mins} minutes after its last wake.`;
+  return `${bot} did not act ${elapsed} after its last wake.`;
+}
+
+/**
+ * When the item was last woken or delivered (ms): the target's woken_at, or a later recorded delivery of Eric's answer for it
+ * (ui_ask_delivered.delivered_at for its ask ids, ask_rewakes.woken_at for its asks or item). Stamps at or after `now` are the
+ * reminder being sent in this very pass (runRewakes writes ask_rewakes.woken_at just before it), not a past wake.
+ */
+function lastWakeMs(db: DatabaseSync, t: Target, now: Date): number {
+  let ms = Date.parse(t.woken_at);
+  for (const at of answerDeliveries(db, t, now)) ms = Math.max(ms, Date.parse(at));
+  return Number.isNaN(ms) ? now.getTime() : ms;
+}
+
+/** Recorded deliveries of Eric's answers for this target before `now` (ISO): ui_ask_delivered for its ask ids, ask_rewakes.woken_at for its ask ids or bot + item. */
+function answerDeliveries(db: DatabaseSync, t: Pick<Target, 'kind' | 'bot' | 'item_key' | 'ask_ids'>, now: Date): string[] {
+  if (t.kind !== 'ask') return [];
+  let ids: string[] = [];
+  try { ids = JSON.parse(String(t.ask_ids ?? '[]')); } catch { /* none */ }
+  const out: string[] = [];
+  if (ids.length) {
+    const marks = ids.map(() => '?').join(', ');
+    for (const r of db.prepare(`SELECT delivered_at AS at FROM ui_ask_delivered WHERE ask_id IN (${marks})`).all(...ids) as { at: string | null }[]) if (r.at) out.push(r.at);
+    for (const r of db.prepare(`SELECT woken_at AS at FROM ask_rewakes WHERE ask_id IN (${marks})`).all(...ids) as { at: string | null }[]) if (r.at) out.push(r.at);
+  }
+  for (const r of db.prepare('SELECT woken_at AS at FROM ask_rewakes WHERE lower(bot) = ? AND item_key = ?').all(t.bot.toLowerCase(), t.item_key) as { at: string | null }[]) if (r.at) out.push(r.at);
+  return out.filter((at) => Date.parse(at) < now.getTime());
 }
 const TEXT_CLIP = 600;
 
@@ -308,10 +346,15 @@ function since(db: DatabaseSync, now: Date): string {
 const final = (db: DatabaseSync, id: string, bot: string, key: string, state: string, at: string) =>
   (rewakeEvent(state, { askId: id, bot, itemKey: key, at }), db).prepare('INSERT INTO ask_rewakes (ask_id, bot, item_key, state, attempts, updated_at) VALUES (?, ?, ?, ?, 0, ?) ON CONFLICT(ask_id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at').run(id, bot, key, state, at);
 
-/** The script's own notice (shown under Grok Bot, never counted as a bot write: every one ends with NOTICE_TAIL). */
-const notify = (db: DatabaseSync, text: string, link: string | null, at: string) => {
-  return postNotice(db, { bot: 'Grok Bot', kind: 'wake.reminder', category: 'recovery', text: clip(text, 800), link, at }).id;
+/** The script's own notice (shown under Grok Bot, never counted as a bot write: every one ends with NOTICE_TAIL). A box-pause recovery re-wake is kind wake.recovery. */
+const notify = (db: DatabaseSync, text: string, link: string | null, at: string, recovery = false) => {
+  return postNotice(db, { bot: 'Grok Bot', kind: recovery ? 'wake.recovery' : 'wake.reminder', category: 'recovery', text: clip(text, 800), link, at }).id;
 };
+
+/** How a reminder was sent: an ordinary due reminder, or a box-pause recovery re-wake (labeled as one in the notice, the payload and the log refs). */
+type SendOpts = { recovery?: boolean };
+const RECOVERY_REF = 'box-pause recovery';
+const RECOVERY_LEAD = 'Box-pause recovery re-wake (the box was paused; this is not an ordinary reminder): ';
 
 export function rewakePayload(bot: BoardBot, item: string, key: string, link: string | null, asks: Json[], reminder = 1): RewakePayload {
   return {
@@ -404,9 +447,9 @@ function commentHandled(db: DatabaseSync, b: Json, t: Target): boolean {
 }
 
 /** Sends reminder `n` for one or more due targets of the same bot as a single webhook. */
-async function attemptMany(db: DatabaseSync, b: Json, now: Date, send: RewakeSend, group: { t: Target; n: number }[], state?: RunState): Promise<boolean> {
+async function attemptMany(db: DatabaseSync, b: Json, now: Date, send: RewakeSend, group: { t: Target; n: number }[], state?: RunState, o: SendOpts = {}): Promise<boolean> {
   if (!group.length) return false;
-  if (group.length === 1) return attempt(db, b, now, send, group[0].t, group[0].n, state);
+  if (group.length === 1) return attempt(db, b, now, send, group[0].t, group[0].n, state, o);
   const at = now.toISOString();
   const bot = group[0].t.bot;
   const items = group.map((g) => itemOfTarget(g.t));
@@ -427,20 +470,26 @@ async function attemptMany(db: DatabaseSync, b: Json, now: Date, send: RewakeSen
   const payload = allAsk
     ? rewakePayload(bot, what, group[0].t.item_key, group[0].t.link, asks, n)
     : botRewakePayload(bot, what, group[0].t.item_key, group[0].t.link, n);
+  if (o.recovery) payload.instruction = RECOVERY_LEAD + payload.instruction;
   const kind: WakeKind = payload.event === 'ask.rewake' || group.some((g) => g.t.wake_kind === 'act') ? 'act' : group[0].t.wake_kind;
-  const refs = [...new Set(group.map((g) => (g.t.kind === 'pr' ? g.t.pr! : g.t.item_key))), `reminder ${n}`];
+  const refs = [...new Set(group.map((g) => (g.t.kind === 'pr' ? g.t.pr! : g.t.item_key))), `reminder ${n}`, ...(o.recovery ? [RECOVERY_REF] : [])];
+  const what2 = o.recovery ? 'recovery re-wake' : 'reminder';
   const ok = await wakeBot<RewakePayload | BotRewakePayload>({
     db, send, kind, items, track: false, payload, task: 'rewake', bot: bot.toLowerCase(), at, refs,
-    okLine: `rewake: woke ${bot} again on ${group.length} items (reminder ${n} of ${maxRetries()})`,
-    failLine: `rewake: ${bot}'s webhook did not accept reminder ${n} of ${maxRetries()} on ${group.length} items`,
+    okLine: `rewake: woke ${bot} again on ${group.length} items (${o.recovery ? 'box-pause recovery, ' : ''}reminder ${n} of ${maxRetries()})`,
+    failLine: `rewake: ${bot}'s webhook did not accept ${what2} ${n} of ${maxRetries()} on ${group.length} items`,
   });
   const every = Math.min(...group.map((g) => backoffMs(g.t.wake_kind, g.n)));
   const next = group.some((g) => g.n < maxRetries()) ? `Next retry about ${etTime(new Date(now.getTime() + every))}.` : 'Last try.';
-  const mins = Math.round(every / 60_000);
+  // Real time since the most recent wake or delivery of any of these items, never the backoff interval.
+  const elapsed = elapsedWords(Math.min(...group.map((g) => now.getTime() - lastWakeMs(db, g.t, now))));
+  const miss = missLine(bot, elapsed, state).replace('the item', 'these items');
   const text = ok
-    ? `${missLine(bot, mins, state).replace('the item', 'these items')} Woke it again on ${group.length} items: ${what}${count}. ${next} Nothing needed from you. ${NOTICE_TAIL}`
-    : `${bot}'s webhook did not accept the reminder on ${group.length} items: ${what}${count}. ${next} Nothing needed from you. ${NOTICE_TAIL}`;
-  const noteId = notify(db, text, noticeLink, at);
+    ? (o.recovery
+      ? `Box-pause recovery re-wake: ${miss} The box was paused, so the board woke it again on ${group.length} items: ${what}${count}. ${next} Nothing needed from you. ${NOTICE_TAIL}`
+      : `${miss} Woke it again on ${group.length} items: ${what}${count}. ${next} Nothing needed from you. ${NOTICE_TAIL}`)
+    : `${bot}'s webhook did not accept the ${what2} on ${group.length} items: ${what}${count}. ${next} Nothing needed from you. ${NOTICE_TAIL}`;
+  const noteId = notify(db, text, noticeLink, at, o.recovery);
   for (const g of group) {
     db.prepare('UPDATE wake_targets SET retries = ?, woken_at = ?, rewoken_at = ?, notification_id = ?, updated_at = ? WHERE key = ?').run(g.n, at, at, noteId, at, g.t.key);
     if (ok && g.n >= maxRetries()) markLastTry(db, g.t, at);
@@ -451,26 +500,31 @@ async function attemptMany(db: DatabaseSync, b: Json, now: Date, send: RewakeSen
 }
 
 /** Sends reminder number `n` for the target as a wake listing just that item, logs it, tells Eric once (replacing the notice for the miss before), and restarts the clock. */
-async function attempt(db: DatabaseSync, b: Json, now: Date, send: RewakeSend, t: Target, n: number, state?: RunState): Promise<boolean> {
+async function attempt(db: DatabaseSync, b: Json, now: Date, send: RewakeSend, t: Target, n: number, state?: RunState, o: SendOpts = {}): Promise<boolean> {
   const at = now.toISOString();
   const asks: Json[] = t.kind === 'ask' ? (b.asks ?? []).filter((a: Json) => (JSON.parse(t.ask_ids) as string[]).includes(a?.id)) : [];
   const payload = t.kind === 'ask' && asks.length ? rewakePayload(t.bot, t.label, t.item_key, t.link, asks, n) : botRewakePayload(t.bot, t.label, t.item_key, t.link, n);
+  if (o.recovery) payload.instruction = RECOVERY_LEAD + payload.instruction;
   // Eric's own words always make an act wake; a watcher item keeps the kind it was woken with.
   const kind: WakeKind = payload.event === 'ask.rewake' ? 'act' : t.wake_kind;
+  const what2 = o.recovery ? 'recovery re-wake' : 'reminder';
   const ok = await wakeBot<RewakePayload | BotRewakePayload>({
-    db, send, kind, items: [itemOfTarget(t)], track: false, payload, task: 'rewake', bot: t.bot.toLowerCase(), at, refs: [t.kind === 'pr' ? t.pr! : t.item_key, `reminder ${n}`],
-    okLine: `rewake: woke ${t.bot} again on ${t.label} (reminder ${n} of ${maxRetries()})`,
-    failLine: `rewake: ${t.bot}'s webhook did not accept reminder ${n} of ${maxRetries()} on ${t.label}`,
+    db, send, kind, items: [itemOfTarget(t)], track: false, payload, task: 'rewake', bot: t.bot.toLowerCase(), at, refs: [t.kind === 'pr' ? t.pr! : t.item_key, `reminder ${n}`, ...(o.recovery ? [RECOVERY_REF] : [])],
+    okLine: `rewake: woke ${t.bot} again on ${t.label} (${o.recovery ? 'box-pause recovery, ' : ''}reminder ${n} of ${maxRetries()})`,
+    failLine: `rewake: ${t.bot}'s webhook did not accept ${what2} ${n} of ${maxRetries()} on ${t.label}`,
   });
   const every = backoffMs(t.wake_kind, n);
   const next = n < maxRetries() ? `Next retry about ${etTime(new Date(now.getTime() + every))}.` : 'Last try.';
   const said = asks.length ? ` (you said "${clip(asks.map((a) => a.text).join(' / '), 200)}")` : '';
   const what = `${t.label}${said}`;
-  const mins = Math.round(every / 60_000);
+  // Real time since the item's last wake or delivery, never the backoff interval.
+  const miss = missLine(t.bot, elapsedWords(now.getTime() - lastWakeMs(db, t, now)), state);
   const text = ok
-    ? `${missLine(t.bot, mins, state)} Woke it again on ${what}: reminder ${n} of ${maxRetries()}. ${next} Nothing needed from you. ${NOTICE_TAIL}`
-    : `${t.bot}'s webhook did not accept reminder ${n} of ${maxRetries()} on ${what}. ${next} Nothing needed from you. ${NOTICE_TAIL}`;
-  const noteId = notify(db, text, t.link, at);
+    ? (o.recovery
+      ? `Box-pause recovery re-wake: ${miss} The box was paused, so the board woke it again on ${what}: reminder ${n} of ${maxRetries()}. ${next} Nothing needed from you. ${NOTICE_TAIL}`
+      : `${miss} Woke it again on ${what}: reminder ${n} of ${maxRetries()}. ${next} Nothing needed from you. ${NOTICE_TAIL}`)
+    : `${t.bot}'s webhook did not accept ${what2} ${n} of ${maxRetries()} on ${what}. ${next} Nothing needed from you. ${NOTICE_TAIL}`;
+  const noteId = notify(db, text, t.link, at, o.recovery);
   db.prepare('UPDATE wake_targets SET retries = ?, woken_at = ?, rewoken_at = ?, notification_id = ?, updated_at = ? WHERE key = ?').run(n, at, at, noteId, at, t.key);
   if (ok && n >= maxRetries()) markLastTry(db, t, at);
   releaseNotice(db, t.notification_id, at);
@@ -706,6 +760,33 @@ function markedStuck(db: DatabaseSync, bot: string): boolean {
   return !!row.at && silenceStart(db, bot) <= row.at;
 }
 
+/** How long a work claim stays live without a handoff: the routed-run TTL (AB_SESSION_RUN_TTL_MIN, default 60, as src/session-route.ts routingConfig). */
+function claimTtlMs(): number {
+  const m = Number(process.env.AB_SESSION_RUN_TTL_MIN?.trim());
+  return Number.isFinite(m) && m > 0 ? Math.round(m * 60_000) : 60 * 60_000;
+}
+
+/**
+ * The target's bot is working the item right now: an open job on its active task session for that work item (an `ab brief` claim, brief:..., or a
+ * routed run, run:..., src/work-claim.ts / src/session-registry.ts) added within the claim TTL, or an ab call naming the item (telemetry: the brief's
+ * item / claim_work_item, the card id in the args, or the PR) since the item's last wake and within that TTL.
+ */
+function workingOn(db: DatabaseSync, t: Target, now: Date): boolean {
+  const ttl = claimTtlMs();
+  const live = new Date(now.getTime() - ttl).toISOString();
+  const hasSessions = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_session_jobs'").get();
+  if (hasSessions && db.prepare(`SELECT 1 FROM task_session_jobs j JOIN task_sessions s ON s.id = j.session_id
+      WHERE lower(j.role) = ? AND j.work_item = ? AND j.done_at IS NULL AND s.status = 'active' AND (j.job_id LIKE 'brief:%' OR j.job_id LIKE 'run:%') AND j.added_at >= ? AND j.added_at <= ? LIMIT 1`)
+    .get(t.bot.toLowerCase(), t.item_key, live, now.toISOString())) return true;
+  const since = new Date(Math.max(lastWakeMs(db, t, now), now.getTime() - ttl)).toISOString();
+  const card = t.item_key.startsWith('decision:') ? t.item_key.slice('decision:'.length) : null;
+  const pr = t.pr ?? null;
+  const hit = withTelemetryDb((tdb) => !!tdb.prepare(`SELECT 1 FROM events WHERE source = 'ab_cli' AND lower(bot) = ? AND coalesce(ended_at, occurred_at) > ? AND coalesce(ended_at, occurred_at) <= ?
+      AND (json_extract(meta, '$.item') = ? OR json_extract(meta, '$.claim_work_item') = ? OR (? IS NOT NULL AND json_extract(meta, '$.args_shape') LIKE ?) OR (? IS NOT NULL AND pr = ?)) LIMIT 1`)
+    .get(t.bot.toLowerCase(), since, now.toISOString(), t.item_key, t.item_key, card, `%"${card ?? ''}"%`, pr, pr));
+  return hit === true;
+}
+
 /**
  * After a box pause (card eggbot-bots-wake-stuck-box-pause): once per recovery, each bot with waiting items (not the work ledger's) gets ONE wake
  * listing them, through wakeBot (batching and dedup unchanged), even when it still counts as silent from wakes after the recovery.
@@ -729,12 +810,18 @@ async function afterBoxPause(db: DatabaseSync, b: Json, pauses: PauseWindow[], n
     UNION ALL SELECT 1 FROM wake_outbox WHERE state IN ('completed', 'coalesced') AND lower(bot) = ? AND completed_at >= ? AND completed_at <= ? LIMIT 1`);
   const freshAfterPause = (t: Target) => {
     const w = Date.parse(t.woken_at);
+    // Eric's answer delivered since the pause began (ui_ask_delivered / ask_rewakes, not bot_wake_log or wake_outbox): fresh too.
+    // Dec 31 2026: his 10:07 AM ET answer reached Planner at 10:08:21 as the box came back, and this sweep re-woke Planner 34 s later, burning its only retry.
+    if (answerDeliveries(db, t, now).some((d) => { const x = Date.parse(d); return x >= pause.start && x >= w - 5_000; })) return true;
     if (!(w >= pause.start)) return false;
     const b = t.bot.toLowerCase(), lo = new Date(w - 5_000).toISOString(), hi = new Date(w + 5_000).toISOString();
     return !!deliveredSince.get(b, lo, hi, b, lo, hi);
   };
   for (const t of db.prepare(`SELECT ${TARGET_COLS} FROM wake_targets WHERE state = 'waiting' ORDER BY rowid`).all() as Target[]) {
     if (freshAfterPause(t)) continue;
+    // The bot is on it: a live claim on the item (ab brief, or a routed run) or ab calls on the item since its wake. Skipped, not marked handled:
+    // the ordinary reminder path still follows it.
+    if (workingOn(db, t, now)) continue;
     if (pausedBot(db, t.bot) || (!legacyRewake() && ledgerOwned(t.item_key)) || hadLastTry(db, t) || targetHandled(db, b, t) || waitsElsewhere(db, t, now.toISOString())) continue;
     if (!(byBot.get(t.bot) ?? []).some((x) => sameItem(x, t))) byBot.set(t.bot, [...(byBot.get(t.bot) ?? []), t]);
   }
@@ -743,7 +830,7 @@ async function afterBoxPause(db: DatabaseSync, b: Json, pauses: PauseWindow[], n
     const last = metaGet(db, 'box_pause_rewake:' + k);
     if (markedStuck(db, bot) || (last && silenceStart(db, bot) <= last)) { done.add(k); continue; }
     // A recovery re-wake is a reminder like any other: it uses the item's next try (with one try per item, its last), never a fresh "1 of 1".
-    await attemptMany(db, b, now, send, ts.map((t) => ({ t, n: Math.min(t.retries + 1, maxRetries()) })));
+    await attemptMany(db, b, now, send, ts.map((t) => ({ t, n: Math.min(t.retries + 1, maxRetries()) })), undefined, { recovery: true });
     metaSet(db, 'box_pause_rewake:' + k, now.toISOString());
     done.add(k);
   }
@@ -769,14 +856,16 @@ async function runRetries(db: DatabaseSync, now: Date, send: RewakeSend, b: Json
     const acted = targetHandled(db, b, t);
     if (acted) { endTarget(db, t, 'acted', at); continue; }
     if (pausedBot(db, t.bot)) continue; // a paused bot: no reminder, no stuck or unresponsive card, no retry used
-    const dueAt = Date.parse(t.woken_at) + backoffMs(t.wake_kind, t.retries);
+    // Counted from the item's last wake or recorded delivery of Eric's answer (lastWakeMs), so a fresh delivery restarts the clock.
+    const dueAt = lastWakeMs(db, t, now) + backoffMs(t.wake_kind, t.retries);
     if (now.getTime() < dueAt) continue;
     if (!legacyRewake() && ledgerOwned(t.item_key)) { endTarget(db, t, 'gave-up', at); releaseNotice(db, t.notification_id, at); continue; }
     // Waiting on someone else with nothing new: no reminder, no try used, not handed back. It is judged again on every pass.
     if (waitsElsewhere(db, t, at)) continue;
     // Busy right now (an ab call in the last 10 minutes): hold and check again next tick, but never past MAX_BUSY_HOLD_MS after it came due. Then the item
     // is re-woken or, with no retries left, handed back as stuck, the same path as any other miss (Eric t1314u, Dec 13 2026: rows froze at 4h44m).
-    if (stateOf(t) === 'busy' && now.getTime() - dueAt < MAX_BUSY_HOLD_MS) continue;
+    // A live claim or ab calls on this very item since its wake (workingOn) hold it the same way: the bot is on it.
+    if ((stateOf(t) === 'busy' || workingOn(db, t, now)) && now.getTime() - dueAt < MAX_BUSY_HOLD_MS) continue;
     // One last try per item (card eggbot-bots-reminder-cap): once any path sent the item its last reminder, none sends another; it is handed back instead.
     const used = hadLastTry(db, t) ? maxRetries() : t.retries;
     if (used >= maxRetries() && !undelivered(db, t)) exhausted.push(t);
