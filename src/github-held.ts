@@ -56,6 +56,7 @@ const upsert = (db: DatabaseSync, r: { kind: HeldRow['kind']; key: string; pr: s
 /** A gh call gh-guard held (src/gh.ts calls this). The replay of a row (caller github-held) is not recorded again: its row is already there. */
 export function recordHeldGh(db: DatabaseSync, args: string[], input: string | undefined, caller: string, at = new Date().toISOString(), guardPr?: number): void {
   if (caller === 'github-held' || POST_CALLERS.has(caller)) return; // a held Post is counted from its card (refreshPosts)
+  if (args[0] === 'run' && args[1] === 'cancel') return; // a test-run cancel (src/not-dev-ci.ts) is stale by the time writes are on: pr-watch decides again then
   const key = 'gh:' + createHash('sha256').update(JSON.stringify([args, input ?? null])).digest('hex').slice(0, 24);
   const label = 'gh ' + args.filter((a) => !a.startsWith('If-')).slice(0, 4).join(' ');
   try { upsert(db, { kind: 'gh', key, pr: prOfArgs(args) ?? (guardPr ? 'rows-backend#' + guardPr : null), label, args, input: input ?? null }, at); } catch (e) { console.error('github-held: could not record a held write: ' + errText(e)); }

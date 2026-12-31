@@ -25,6 +25,7 @@ import { autoPassMergeOnly } from './merge-pass.ts';
 import { closeStaleReadyCards } from './ready-upkeep.ts';
 import { draftHeld } from './pr-blockers.ts';
 import { handsOffReason, isNotReady, noteNotReady } from './not-ready.ts';
+import { cancelNotDevTests, withBoardCancels } from './not-dev-ci.ts';
 import { rerequestChangesReviewers } from './rereview.ts';
 import type { ThreadGh } from './review-threads.ts';
 import { checkDiagnosisNote } from './ci-diagnosis.ts';
@@ -90,8 +91,8 @@ const reviewsOf = (pr: Json): ReviewLike[] => (pr?.reviews?.nodes ?? []).map((r:
 //   target is closed and its untouched placeholder is closed (clearGoneBlockers).
 // - Taken-over PRs: open rows-backend PRs by zachflower are watched like Eric's. The first time one is read, its old comments and reviews are seeded as backlog,
 //   but its current failed checks and merge blockers are sent.
-// - `node --env-file-if-exists=.env src/pr-watch.ts --dry-run` prints what the next pass would send, on a throwaway copy of the DB.
-//   `--once` runs one real pass.
+// - `node --env-file-if-exists=.env src/pr-watch.ts --dry-run` prints what the next pass would send, on a throwaway copy of the DB, and the test runs
+//   it would cancel on Eric's PRs not based on dev (src/not-dev-ci.ts: "not-dev-ci: ... would cancel run <id>"; GitHub reads only). `--once` runs one real pass.
 
 type Json = Record<string, any>;
 
@@ -703,8 +704,10 @@ export async function runPrWatch(db: DatabaseSync, now: Date, send: PrWatchSend,
       continue;
     }
     if (!data) { result.failed++; continue; }
+    data = withBoardCancels(db, key, data); // test runs the board cancelled while the PR was not based on dev are no failed checks (src/not-dev-ci.ts)
     const draft = !!data.isDraft;
-    if (!deps.dryRun) noteNotReady(db, key, !!handsOffReason(data), data.headRefName); // a hands-off PR (not based on dev) sends nothing (src/not-ready.ts); reconcilePrWork adds or lifts the label
+    if (!deps.dryRun) noteNotReady(db, key, !!handsOffReason(data), data.headRefName); // a hands-off PR (not based on dev) sends nothing (src/not-ready.ts); reconcilePrWork adds or lifts the label, and cancels its test runs
+    else if (!deps.prData && handsOffReason(data) === 'not_dev') await cancelNotDevTests(db, ref, data, now, { dryRun: true }); // --dry-run: print the runs it would cancel (reads only)
     (changed as Partial<PrGate> | undefined)?.note?.(key, data.headRefOid ? String(data.headRefOid) : null);
     info.set(key, { link: String(data.url ?? `https://github.com/ROWSHR/${ref.repo}/pull/${ref.number}`), title: data.title ? String(data.title) : undefined, draft, sha: data.headRefOid ? String(data.headRefOid) : null });
     // What GraphQL's page limits may have dropped; GraphQL's own copy of an event wins.

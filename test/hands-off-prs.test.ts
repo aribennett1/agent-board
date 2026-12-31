@@ -54,7 +54,7 @@ function setup(data: Record<number, Json>, work: Json = {}) {
     work: {
       failureLog: async () => state.log, rerun: async (a: Json) => (reruns.push(a.pr), true), rerunRun: async (_r: string, id: string) => (reruns.push('run ' + id), true),
       jobs: { start: (kind: string, pr: string) => (jobs.push(kind + ' ' + pr), null), result: () => 'running' }, lastCall: () => null, grokSend: async (p: Json) => (grok.push(p), true),
-      unlabel: async (_r: string, n: number, l: string) => (unlabeled.push(n + ' ' + l), data[n].labels.nodes = data[n].labels.nodes.filter((x: Json) => x.name !== l), true), addLabel: async (_r: string, n: number) => (labeled.push(n), true), ...work,
+      unlabel: async (_r: string, n: number, l: string) => (unlabeled.push(n + ' ' + l), data[n].labels.nodes = data[n].labels.nodes.filter((x: Json) => x.name !== l), true), addLabel: async (_r: string, n: number) => (labeled.push(n), data[n].labels.nodes.push({ name: LABEL }), true), ...work,
     },
   };
   return { db, state, sent, grok, reruns, jobs, unlabeled, labeled, run: (ms: number) => runPrWatch(db, at(ms), async (p: PrWatchPayload) => (sent.push(p), true), deps as any) };
@@ -142,6 +142,27 @@ test('a failed label add is tried again no sooner than 30 minutes, with no activ
   await e.run(40 * MIN);
   assert.equal(n, 2);
   assert.equal(lines(e.db, 'work.label_added').length, 0);
+});
+
+test('GB-353: a label that landed and is missing again (taken off, or retargeted away and back) is restored at the next pass after 5 minutes, not 30', async () => {
+  setWrites(true);
+  const data: Record<number, Json> = { 54: prData(54, { base: 'ericb/parent' }) };
+  const e = setup(data);
+  await e.run(0);
+  assert.deepEqual(e.labeled, [54]);
+  data[54] = prData(54, { base: 'ericb/parent' }); // someone takes the label off
+  await e.run(2 * MIN);
+  assert.deepEqual(e.labeled, [54], 'not within 5 minutes of the edit that landed');
+  await e.run(6 * MIN);
+  assert.deepEqual(e.labeled, [54, 54], 'restored at the next pass after that');
+  // Retargeted to dev (label lifted), then back onto a stack 2 minutes later: labeled again at once (the add landed 6+ minutes ago).
+  data[54] = prData(54, { labels: [LABEL] });
+  await e.run(13 * MIN);
+  assert.deepEqual(e.unlabeled, ['54 ' + LABEL]);
+  data[54] = prData(54, { base: 'ericb/parent' });
+  await e.run(15 * MIN);
+  assert.deepEqual(e.labeled, [54, 54, 54]);
+  assert.equal(lines(e.db, 'work.label_added').length, 3);
 });
 
 test('a draft based on dev, with or without the label, goes through the draft steps: marked ready once checks are green and QA passed the head', async () => {

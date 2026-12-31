@@ -30,6 +30,7 @@ import { phpCheckActiveBranches, phpCheckTimeout, type PhpCheckTimeout } from '.
 import { endTarget, makeRewakeSend, tellBotNoCard } from './rewake.ts';
 import { handsOffReason, noteNotReady, notReadyLabelOf, NOT_READY_LABEL_NAME } from './not-ready.ts';
 import { readGithubWrites, syncNotReadyAccess } from './github-writes.ts';
+import { cancelNotDevTests, rerunBoardCancels, withBoardCancels, type NotDevCiDeps } from './not-dev-ci.ts';
 import { DEDUPE_MS } from './failure-hook.ts';
 import { latestQaReview, qaHandoffs, type QaReview } from './item-brief.ts';
 import { HOLD_MAX_MS } from './review-push-inflight.ts';
@@ -709,6 +710,8 @@ export type PrWorkDeps = {
   sameEdits?: (base: string, oldSha: string, newSha: string) => boolean;
   /** pr-watch's seeding pass: observe only, dispatch nothing (a brand-new board stays quiet). */
   seedPass?: boolean;
+  /** Cancelling the test runs of a PR not based on dev (src/not-dev-ci.ts cancelNotDevTests; pr-watch only, with ericPr). Tests stub gh and cancel here. */
+  notDevCi?: NotDevCiDeps;
   /** Eric chose to keep this draft (src/my-pr-status.ts readyChoice 'hold'). */
   heldDraft?: boolean;
   /** Background script runs (ops/pint-fix, dev-merge-loop.sh --merge-one). */
@@ -863,7 +866,8 @@ export type StaleCheckDeps = {
  * resolves through settleCheckItem, the code pr-watch uses; one still running stays; one failing again, or a new head, is left to pr-watch's
  * rerun and escalation path. Then the PR's draft item, when it waits on prerequisites at that head, is re-evaluated (draftPrerequisites):
  * the remaining ones are recorded, and none left is ready_due, a script wait that makes pr-watch's next pass read the PR and mark it ready.
- * GitHub is only read here; nothing is marked ready, rerun or woken.
+ * GitHub is only read here; nothing is marked ready, rerun, cancelled, labeled or woken (the test-run cancels and Not Ready label edits of GB-353 are
+ * pr-watch's: src/not-dev-ci.ts, labelStep).
  * Eric's draft rows-backend#2897: QA passed ffa5990 at 12:00 PM ET; the box was suspended from 12:45 to 1:53 PM ET while the `test` rerun
  * went green, and the `ab gh-refresh` at 1:55 PM changed nothing in the ledger, which still said ci_running / prereq:checks_running.
  *
@@ -913,20 +917,27 @@ export async function settleStaleChecks(db: DatabaseSync, now: Date, deps: Stale
   return out;
 }
 
-const LABEL_RETRY_MS = 30 * 60_000;
+// LABEL_RETRY_MS: a label edit that failed (or was held) is tried again after this long, so a failing call never repeats each poll.
+// LABEL_REPEAT_MS: after a label edit that landed, the same edit waits this long (GB-353: a label taken off, or a PR retargeted away and back, is put right
+// at the next pass after it, not up to 30 minutes later; still at most one edit per PR and step per 5 minutes if something keeps taking it off).
+const LABEL_RETRY_MS = 30 * 60_000, LABEL_REPEAT_MS = 5 * 60_000;
 /**
  * Puts "Not Ready For Tests 🚧" on a PR not based on dev, or lifts it from one based on dev (src/not-ready.ts handsOffReason). While GitHub writes are paused
- * the hooks would hold it, so nothing is tried (the board's own state already follows the base); it happens once writes are on. Tried at most every 30
- * minutes whatever the result, so a held or failing call never repeats each poll; one activity line, only when it lands.
+ * the hooks would hold it, so nothing is tried (the board's own state already follows the base); it happens once writes are on. A failed call is tried at
+ * most every 30 minutes (LABEL_RETRY_MS), so it never repeats each poll; one that landed may repeat after 5 minutes (LABEL_REPEAT_MS) when the label is
+ * missing again. One activity line, only when it lands. pr_watch_meta not_ready_label_<step>:<n> = {"at", "ok"} (a bare timestamp, from before, counts as failed).
  */
 async function labelStep(db: DatabaseSync, ref: { repo: string; number: number }, step: 'add' | 'remove', label: string, data: Json, deps: PrWorkDeps, now: Date): Promise<boolean> {
   if (!readGithubWrites().on) return false;
   const key = 'not_ready_label_' + step + ':' + ref.number;
-  const last = (db.prepare('SELECT value FROM pr_watch_meta WHERE key = ?').get(key) as { value: string } | undefined)?.value;
-  if (last && now.getTime() - Date.parse(last) < LABEL_RETRY_MS) return false;
-  db.prepare('INSERT INTO pr_watch_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, now.toISOString());
+  const raw = (db.prepare('SELECT value FROM pr_watch_meta WHERE key = ?').get(key) as { value: string } | undefined)?.value;
+  const last = ((): { at: string; ok: boolean } | null => { if (!raw) return null; try { const v = JSON.parse(raw); if (v?.at) return { at: String(v.at), ok: v.ok === true }; } catch { /* a bare timestamp */ } return { at: raw, ok: false }; })();
+  if (last && now.getTime() - Date.parse(last.at) < (last.ok ? LABEL_REPEAT_MS : LABEL_RETRY_MS)) return false;
+  const mark = (ok: boolean) => db.prepare('INSERT INTO pr_watch_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, JSON.stringify({ at: now.toISOString(), ok }));
+  mark(false); // recorded before the call: a call that hangs or crashes the pass still waits LABEL_RETRY_MS
   const ok = step === 'add' ? await (deps.addLabel ?? addNotReadyLabel)(ref.repo, ref.number).catch(() => false) : await (deps.unlabel ?? removeNotReadyLabel)(ref.repo, ref.number, label).catch(() => false);
   if (!ok) return false;
+  mark(true);
   const pr = `${ref.repo}#${ref.number}`, base = data?.baseRefName ?? null;
   recordActivity(db, step === 'add'
     ? { kind: 'work.label_added', category: 'recovery', bot: 'Grok Bot', source: 'script', pr, text: 'Added "' + label + '" to ' + pr + ': its base is ' + base + ', not dev. Nothing is pushed, merged, rerun or woken on it until it is based on dev.', data: { pr, label, base }, at: now.toISOString() }
@@ -1022,6 +1033,9 @@ function recordSupersededCancels(db: DatabaseSync, ref: { repo: string; number: 
  * not dispatched and not retried at that head, until GitHub stops showing the conflict.
  * Checks are read at their newest attempt (src/ci-checks.ts latestAttempts): a rerun's first attempt that failed or was cancelled is no failure,
  * and a check item no longer failing settles through settleCheckItem, the same code ab gh-refresh uses (settleStaleChecks, board idea 113).
+ * rawData is the PR as read; it is used through src/not-dev-ci.ts withBoardCancels. On a PR not based on dev it adds the label and (with deps.ericPr; GB-353)
+ * cancels its test runs (cancelNotDevTests, deps.notDevCi); once based on dev, those cancelled runs are pending, not failures, and are rerun once (out.reran
+ * "board_cancelled:<run id>").
  *
  * @example
  * ```ts
@@ -1040,11 +1054,12 @@ function recordSupersededCancels(db: DatabaseSync, ref: { repo: string; number: 
  * }).then(() => assert.equal(getWork(db, id)?.state, 'resolved'))
  * ```
  */
-export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; number: number }, data: Json, now: Date, deps: PrWorkDeps = {}): Promise<{ dispatched: string[]; resolved: string[]; reran: string[]; escalated: string[]; readied: boolean; waiting: string[] }> {
+export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; number: number }, rawData: Json, now: Date, deps: PrWorkDeps = {}): Promise<{ dispatched: string[]; resolved: string[]; reran: string[]; escalated: string[]; readied: boolean; waiting: string[] }> {
   ensureWorkLedger(db);
   const out = { dispatched: [] as string[], resolved: [] as string[], reran: [] as string[], escalated: [] as string[], readied: false, waiting: [] as string[] };
   const at = now.toISOString();
   const pr = `${ref.repo}#${ref.number}`;
+  const data = withBoardCancels(db, pr, rawData); // test runs the board cancelled while the PR was not based on dev are pending, never failures (src/not-dev-ci.ts)
   const sha = String(data?.headRefOid ?? '') || null;
   const branch = String(data?.headRefName ?? '');
   const quiet = !!deps.dryRun || !!deps.seedPass;
@@ -1057,6 +1072,8 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
     if (!deps.dryRun) {
       noteNotReady(db, pr, true, data?.headRefName); closeNotReadyTargets(db, pr, at); syncNotReadyAccess(db);
       if (!label && handsOff === 'not_dev') await labelStep(db, ref, 'add', NOT_READY_LABEL_NAME, data, deps, now);
+      // GB-353 (Eric, Dec 31 2026 10:48 AM ET): labeled or not, its test runs are cancelled, on every pr-watch read (Eric's PRs only), quietly.
+      if (handsOff === 'not_dev' && deps.ericPr === true) await cancelNotDevTests(db, ref, data, now, deps.notDevCi);
     }
     return out;
   }
@@ -1065,6 +1082,8 @@ export async function reconcilePrWork(db: DatabaseSync, ref: { repo: string; num
     syncNotReadyAccess(db);
     await labelStep(db, ref, 'remove', label, data, deps, now);
   }
+  // Based on dev now: the test runs the board cancelled at this head run again (once), with no wake.
+  if (deps.ericPr === true && !quiet) for (const id of await rerunBoardCancels(db, ref, data, now, deps.rerunRun ?? defaultRerunRun, deps.notDevCi?.writesOn)) out.reran.push(`board_cancelled:${id}`);
   const ci = ciState(data);
   const contexts = contextsOf(data);
   ciChecks(pr, sha, contexts); // flow telemetry: ci_begins / ci_completes once per check and sha; never throws
