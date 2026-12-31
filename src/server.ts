@@ -42,6 +42,7 @@ import { openPrs } from './dev-merge.ts';
 import { prAuthors } from './pr-authors.ts';
 import { defaultEnv } from './live-work.ts';
 import { flushRefusalWakes } from './refusal-debounce.ts';
+import { startAutoMerge } from './auto-merge.ts';
 
 // shortcut: no auth here; run the board behind an auth proxy (e.g. Cloudflare Access) and never expose it directly. Linear signatures are not verified yet; add before exposing.
 
@@ -287,6 +288,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   startPrOpenedTimer(db, makePrOpenedSend(db, { envFile }));
   // Eric's drafts that may be ready now (every check green at the head, or the base PR merged): one QA wake per PR, head and reason (src/pr-ready-watch.ts). AB_PR_READY_WATCH=0 turns it off.
   startPrReadyTimer(db, makePrReadySend(db, { envFile }));
+  // Eric's mergeable PRs based on dev are squash-merged by the board, then the PR stacked on each gets dev (src/auto-merge.ts). AB_AUTO_MERGE=0 turns it off.
+  startAutoMerge(db, makeRewakeSend(db, { envFile }) as unknown as (p: Record<string, any>) => Promise<boolean>, startPoller);
   // Replies to product Slack threads a bot posted in: wakes that bot. Reads with SLACK_USER_TOKEN, else AB_SLACK_BOT_TOKEN; off with neither, and Eric's own messages never wake a bot (src/slack-replies.ts).
   startSlackReplyTimer(db, { token: loadSlackToken(), send: makeSlackReplySend(db, { envFile }) });
   // Post answers the board could not finish (restart mid-post, a board write that failed): adopt or post, QA only on failure (src/review-auto-post.ts).
